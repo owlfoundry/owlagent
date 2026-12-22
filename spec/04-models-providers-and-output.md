@@ -18,10 +18,8 @@ Provider completion, accepted generation, and a validated Agent result are three
 | `OutputContract`       | Accepted value, representation and validation                         | Agent definition          |
 | `RealtimeSession`      | Optional duplex conversation and media controls                       | Live connection scope     |
 
-A Provider definition can be inspected, compared, and validated without opening a connection,
-reading account files, refreshing credentials, or starting a login flow.
-A Host supplies authorized endpoint, credential, and client bindings when it activates the route.
-The resource owner closes a client it creates; a borrowed client retains its original owner.
+Inspecting a Provider or catalog entry is inert. Activation binds the authorized endpoint,
+credentials and client. The creator closes an owned client; a borrowed client keeps its owner.
 
 ## Catalog and resolution
 
@@ -30,15 +28,21 @@ Entries distinguish API dialect, provider model ID, aliases, known profile limit
 An alias resolves to one declared target in its catalog scope.
 A display label or a substring of a model ID supplies no capability evidence.
 
-The catalog distinguishes a provider's published model identity from a Host deployment or gateway alias.
-For example, an OpenAI Responses route and a chat-completions-compatible endpoint can expose the same
-model name while requiring different request adapters and continuation rules.
-A catalog update can add entries or revise defaults for new selections. It cannot change a captured route,
-move a pending provider continuation to another origin, or reinterpret historical usage.
+The catalog separates each API dialect from deployment aliases. These first-party route families
+use HTTP streaming by default. Features depend on the selected profile and account. Google
+Generative Language (GLA) and Vertex AI share a family but have separate account bindings.
 
-A catalog query has no account side effects. A Host can restrict the available selection,
-register another compatible adapter, or supply a concrete Model outside the catalog.
-Availability to a particular account and permission to spend remain Host decisions.
+| API family                         | Transport         | Credential binding                 | Profile-dependent behavior                                             |
+| ---------------------------------- | ----------------- | ---------------------------------- | ---------------------------------------------------------------------- |
+| OpenAI Responses                   | HTTP or WebSocket | API key or Codex / ChatGPT OAuth   | Predecessors, native tools, schemas; Codex live via `realtime`         |
+| OpenAI Chat Completions-compatible | HTTP streaming    | Host or Copilot / Grok via `oauth` | Function calls and structured output                                   |
+| Anthropic Messages                 | HTTP streaming    | Scoped provider credentials        | Cache breakpoints, reasoning, redacted groups, tools and native output |
+| Google GLA / Vertex AI             | HTTP streaming    | API or deployment credentials      | Multimodal parts, thought signatures and served Vertex `traffic_type`  |
+
+Anthropic Messages also supports tool-based output where the profile permits it. Other vendors
+and internal gateways implement the public `Model` and `ModelProfile` contracts.
+Catalog changes affect future selections. Captured routes, provider continuations and historical
+usage keep their original identities. Hosts control account access and spend.
 [Usage accounting](14-usage-pricing-and-observability.md) defines how the Host values observed work.
 
 Resolution follows one precedence order:
@@ -48,21 +52,22 @@ Resolution follows one precedence order:
 3. Without a resolver, use the configured catalog and provider construction rules for that ID.
 4. Reject an unknown, ambiguous, unsupported, or unauthorized selection before generation.
 
-A resolver rejection or invalid return ends resolution. It cannot fall through to a more permissive catalog lookup.
-A gateway is an explicit route with its own destination and credential authority.
-An application can map several logical names to the same serving Model while retaining the requested identity for audit.
+A resolver rejection or invalid return ends resolution without catalog fallback. A gateway is
+an explicit route with its own destination and credential authority.
 
-The effective selection records the requested ID, actual provider and model, and applicable profile.
-A configured fallback must satisfy the same output, tool, disclosure, and authorization constraints.
-Changing the actual route requires a fresh projection, including an origin check on provider artifacts.
-An in-Run recovery request keeps its selected route unless a separate authorized routing decision changes it.
+Record the requested ID, actual provider and Model, and effective profile. `ModelFallback` tries
+the next explicitly authorized route in order only on a configured availability failure before
+stream exposure, with evidence that the failed route did not begin generation. Recheck tools,
+output, origin, disclosure and spend on a fresh projection. Admission or authorization denial,
+invalid input, cancellation and possible dispatch without conclusive evidence stop fallback.
+Driver recovery retains the selected route unless the Host authorizes a new routing decision.
 
 ## ModelProfile and request projection
 
-The effective `ModelProfile` describes what the serving route can represent.
-Provider defaults, model-specific declarations, endpoint restrictions, and explicit Host constraints
-compose before the Harness prepares a request. Unsupported and unknown capabilities remain distinct.
-A feature that requires affirmative support cannot rely on an unknown flag.
+Start with provider defaults and apply the explicit model profile. Endpoint restrictions and Host
+constraints can only narrow the result: intersect supported sets, take the smallest applicable
+limit and reject conflicts with required behavior before disclosure. Unknown support stays unknown
+unless an authoritative declaration supplies it. Required features need affirmative support.
 
 | Dimension                 | Preparation decision                                            |
 | ------------------------- | --------------------------------------------------------------- |
@@ -91,8 +96,32 @@ Protected account, authorization, endpoint, and routing fields stay under their 
 Request-specific headers merge case-insensitively within the permitted set and never mutate shared defaults.
 
 The Harness supplies content authorized for the selected route.
-The model crate consumes that content without resolving arbitrary Agent object handles or private state locators.
+The model crate consumes resolved content; it has no authority to dereference private locators.
 An auxiliary request receives its own projection, permitted capabilities, limits, and accounting correlation.
+
+## Generation admission
+
+The model binding supplies the [generation gate](14-usage-pricing-and-observability.md#generation-admission).
+Before each new generation, including repair and fallback, enforce local limits and call the
+bound Host `ModelCallCheck`. The model crate consumes this contract independently of the Harness.
+A refused, cancelled or failed check stops before dispatch. `RequestBudget` applies when supplied.
+
+| Path                                        | `call_id`, check and budget | Attempt and route                       | Eligibility                                                 |
+| ------------------------------------------- | --------------------------- | --------------------------------------- | ----------------------------------------------------------- |
+| Primary, validation retry or model recovery | New                         | New attempt, selected route             | Driver authorizes a fresh decision                          |
+| Fallback                                    | New                         | Same attempt, next authorized route     | Eligible establishment failure and fresh projection         |
+| Exact repair, including item-count trimming | New                         | Same attempt and route                  | One effective change before stream exposure                 |
+| Authentication replay                       | Reuse                       | Same attempt and route                  | Pre-generation rejection and eligible credential recovery   |
+| Transport retry or handshake fallback       | Reuse                       | Same attempt and route                  | Proven pre-generation stop, replayable body, bounded policy |
+| Provider continuation                       | Reuse original scope        | Same route; fresh attempt in a new Run  | Confirmed compatible continuation with exact predecessor    |
+| Realtime `response.create`                  | New per response            | Bound route, no primary attempt         | Ready session and authorized input                          |
+| Auxiliary generation                        | New                         | Separate operation and authorized route | Current attribution and limits                              |
+
+Reuse preserves the original admission only while its authority remains valid. If generation
+may have begun, resolve the original evidence before retrying. A lost response never authorizes
+transparent regeneration. The [driver](03-run-driver-steering-and-recovery.md) separately decides
+whether a fresh generation is safe. A provider suspension carries the generation identity,
+continuation evidence and usage scope across the `Waiting` boundary.
 
 ## Incremental generation
 
@@ -107,7 +136,9 @@ stateDiagram-v2
     Establishing --> Open: stream established
     Establishing --> Rejected: request failed
     Open --> Open: part or usage update
-    Open --> Finished: provider disposition
+    Open --> Finished: final provider disposition
+    Open --> Suspended: confirmed continuation
+    Suspended --> [*]
     Open --> Interrupted: error or cancellation
     Open --> Interrupted: missing required completion
     Finished --> [*]
@@ -148,33 +179,33 @@ Composition reuses an explicitly wrapped Model; stacking wrappers cannot multipl
 1. Invoke the selected Model with the prepared request.
 2. On establishment rejection, match the first configured rule with exact provider evidence.
 3. Construct a detached replacement and verify an actual permitted change.
-4. Establish the stream once more with the same route, settings, and unaffected request parameters.
+4. Obtain fresh generation admission and establish once more on the same route with unaffected settings.
 5. Propagate a second failure without another repair.
 
 A leading provider error read before the adapter returns the stream can qualify even after HTTP success.
-Once the adapter exposes the stream, a subsequent failure cannot enter repair, even before the first text token.
+Stream exposure ends repair eligibility, even before the first text token.
 An unmatched error or a repair that changes nothing propagates the original failure.
 
-| Exact rejection                                 | Permitted request-only change                                                               |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Invalid provider item or predecessor            | Drop invalid provider locators and dependent replay metadata; send a valid independent view |
-| Incomplete, modified or invalid signed thinking | Omit affected historical thinking and its dependent private group                           |
-| Explicitly stale or unverifiable reasoning      | Omit incompatible reasoning artifacts as a unit                                             |
-| Explicit oversized inline media payload         | Replace eligible media with a removal notice only under an allowed lossy projection         |
+| Exact rejection                                 | Permitted request-only change                                                                                                 |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Invalid provider item or predecessor            | Drop invalid provider locators and dependent replay metadata; send a valid independent view                                   |
+| Incomplete, modified or invalid signed thinking | Omit affected historical thinking and its dependent private group                                                             |
+| Explicitly stale or unverifiable reasoning      | Omit incompatible reasoning artifacts as a unit                                                                               |
+| Explicit oversized inline media payload         | Replace eligible media with a notice only under an allowed lossy projection                                                   |
+| Confirmed top-level input-item-count HTTP 400   | Evict replaceable overlays under [context recovery](07-checkpoints-context-and-compaction.md#context-recovery-and-item-count) |
 
 A generic status, model name, gateway label, authentication signature error, or malformed current call
 cannot establish a historical thinking rejection.
-A repair preserves ordinary call names, arguments, results, portable summaries, and current output constraints.
+Preserve ordinary call names, arguments, results, portable summaries and output constraints.
 When a required group cannot be projected safely, the request fails.
 
-The original request, canonical history, prior checkpoints, and future projections remain unchanged.
-The wrapper never edits an earlier response, switches accounts, dispatches tools, or restarts the Run.
-Accounting identifies each actual request without inventing another primary attempt.
+Only the detached request changes. Canonical history, saved checkpoints and future projections
+retain their original values.
 
 ## Responses transport
 
 The Responses adapter uses one request dialect over HTTP streaming or WebSocket.
-HTTP is the default for API-key and Codex routes. Effective Model and request settings select WebSocket explicitly.
+API-key and Codex routes default to HTTP. Model or request settings select WebSocket explicitly.
 Transport choice changes connection behavior, not the meaning of output or tool calls.
 
 | Decision     | Rule                                                                               |
@@ -219,7 +250,7 @@ The namespace, byte encoding, and rendering form one compatibility contract.
 
 Supported gateway affinity, automatic prompt-cache keys, and Codex session defaults use this value.
 Explicit permitted native settings take precedence and remain unchanged.
-Affinity does not replace internal Thread identity, authorize access, or prove a provider retained any history.
+Affinity is a routing hint, not proof of identity, authority or history retention.
 A provider-issued turn token remains scoped to its own compatible route and session.
 
 ## OAuth and credential sources
@@ -228,10 +259,9 @@ A provider-issued turn token remains scoped to its own compatible route and sess
 A Host chooses the source and account. A Model request never starts interactive authorization,
 searches an unrelated CLI installation, or switches to an ambient API key after authentication failure.
 
-The integration uses the provider SDK's supported credential lifecycle when it supplies one.
-The Host binds load and save operations to the expected account and persistence scope.
-For rotating credentials that need coordinated exchange, the source owns atomic rotation across its writers.
-An in-process single-flight guarantee applies only to cooperating callers in that process.
+The Host binds load and save to an account and persistence scope. An SDK-managed source follows
+its provider lifecycle. A rotating source coordinates all writers that share a token; process-local
+coordination covers only cooperating callers in that process.
 
 | Source contract           | Observable obligation                                                                                  |
 | ------------------------- | ------------------------------------------------------------------------------------------------------ |
@@ -253,7 +283,8 @@ stateDiagram-v2
     Current --> Reserved: expected generation still current
     Reserved --> Current: RefreshNotDispatched
     Reserved --> Replaced: publish complete new set
-    Reserved --> Uncertain: possible dispatch without safe publication
+    Reserved --> Reauthenticate: definitive rejection
+    Reserved --> Uncertain: possible dispatch or unconfirmed publication
     Uncertain --> Replaced: authoritative replacement
     Uncertain --> Reauthenticate: no recoverable replacement
     Replaced --> [*]
@@ -268,12 +299,23 @@ A stale writer cannot overwrite a newer account or credential generation.
 
 `RefreshNotDispatched` means the token request provably did not leave the client.
 Only this proof permits releasing the reservation without a replacement and reusing the old token.
-A timeout, cancellation after possible dispatch, lost response, or failed replacement publication retains uncertainty.
-A durable source preserves that fence across workers and restarts until authoritative recovery or reauthentication.
+Timeout, cancellation after possible dispatch, a lost reply or failed publication leaves the
+exchange uncertain. Keep the durable fence across workers and restarts until recovery or login.
 
-An eligible authentication rejection permits at most one refresh-or-adopt and one authentication replay.
-A second rejection propagates. A rejected WebSocket handshake follows the same bound before response dispatch.
-A provider that has already begun delivering a response cannot trigger transparent authentication replay.
+A definitive refresh rejection such as `invalid_grant` retires the rejected generation and
+requires reauthentication unless the source can adopt a verified newer set. Mismatched issuer,
+account or application fails closed. A stale generation can only observe the current record or
+reconcile its own reservation. It cannot reserve or publish over a successor.
+
+After a crash with an outstanding reservation, recover the exact exchange state before allowing
+another writer. If publication acknowledgement was lost, reread the authoritative generation:
+adopt the matching committed replacement or a verified newer one; otherwise retain the fence.
+An SDK-managed save failure reports a persistence error even when the SDK still holds usable
+credentials in memory. An atomic source keeps the old token fenced until recovery resolves it.
+
+An eligible pre-generation authentication rejection permits one refresh-or-adopt and one replay,
+including a rejected WebSocket handshake. Propagate a second rejection. Once generation may have
+started, transparent authentication replay is forbidden.
 
 ### Request isolation
 
@@ -289,31 +331,34 @@ Tokens, account secrets, and raw authentication responses stay out of history, d
 
 ## Duplex conversation
 
-`RealtimeSession` adds an optional duplex interface for live text, audio, and supported media.
-`CodexLiveModel` binds its live route to the same account, origin, and affinity constraints.
-A live session has explicit connect, send, media commit or clear, response creation, interruption, and close semantics.
-Support comes from the live profile; ordinary Responses WebSocket support alone is insufficient.
+`owlagent-model/realtime` provides `RealtimeSession` for live text, audio and supported media.
+`CodexLiveModel` uses the authorized account, origin and affinity of its live route. A live profile
+must declare duplex support independently of ordinary Responses WebSocket support.
 
-Initial instructions and tool declarations belong to the connection setup.
-A successful send establishes local delivery evidence, independent of provider acknowledgement or playback.
-Audio playback position uses one declared unit per interruption.
-A playback estimate cannot prove a user heard the response.
+| Transition              | Required evidence and behavior                                                  |
+| ----------------------- | ------------------------------------------------------------------------------- |
+| Connect → ready         | Authenticate the live route and establish instructions and advertised tools     |
+| Ready → active          | Admit each `response.create` as a generation and bind its response identity     |
+| Active → ready          | Settle completed output and usage for that response                             |
+| Active → draining       | Interrupt the named response, recording the declared playback unit and position |
+| Draining → ready        | Consume or fence late updates and settle available usage before a successor     |
+| Any live state → closed | Stop new sends, close owned waits and report unresolved sends or effects        |
 
-Live tool calls use current preparation, authorization, and execution ownership.
-Connection-time advertisement never bypasses a later denial.
-A confirmed tool-result send can establish connection-local context presence.
-An interrupted or ambiguous send leaves delivery unresolved; reconnect rebuilds connection-local evidence.
-A reconnect never reissues a mutation to reconstruct a missing tool result.
-
-Live interruption targets an active response, while closing ends the session and its owned waits.
-A live conversation produces observations and conversation history, not a validated business `O`.
+Automatic creation requires the same admission before its triggering action. Disable automatic
+creation or reject the mode if the provider can bypass this check. Send, media commit and clear
+report local acceptance separately from provider acknowledgement.
+Playback position is an estimate. Live tool calls require current preparation, authority and
+execution ownership. Only a confirmed result send establishes connection-local context presence.
+An interrupted or ambiguous send stays unresolved. Reconnect establishes a new ready scope and
+rebuilds context from confirmed facts; never reissue a mutation to reconstruct a missing result.
+A live conversation yields observations and history independently of business output validation.
 [Live desktop](11-multi-browser-and-live-desktop.md) owns screen sharing and browser-specific control.
 
 ## OutputContract
 
 The Agent definition fixes one business output contract.
 A typed registration or a declarative schema supplies the value contract, decoder, and validation rules.
-A text convenience definition selects text explicitly. Conflicting or missing required declarations fail construction.
+The text convenience selects text explicitly. Reject conflicting or missing declarations at build.
 A per-Run override cannot replace the contract during recovery or continuation.
 
 | Mode         | Provider-facing representation             | Local acceptance                                  |
@@ -330,40 +375,65 @@ An output declaration cannot collide with an ordinary function, proxy control, o
 
 A declarative object contract validates against its supplied JSON Schema, including nested requirements,
 without coercing strings into numbers or retrieving remote schemas.
-Typed output can use synchronous or asynchronous validators. Validation runs in the loop before terminal selection.
-A correctable failure consumes the output-validation budget and provides a safe retry prompt.
-Exhaustion fails the Run. A validator failure cannot trigger model transport recovery.
+Run synchronous or asynchronous typed validators inside the loop before terminal selection.
+A correctable failure supplies a safe retry prompt within the correction limit. It never enters
+transport recovery.
 
 `DeferredToolRequests` is a control outcome, excluded from business outputs and nested output alternatives.
 A parsed partial value, successful tool return, or provider stop marker alone cannot complete a Run.
-After interruption the output comes from a complete accepted candidate; the Harness never stitches JSON fragments
-or concatenates unrelated partial text into the final value.
+After interruption, require a complete accepted candidate. Never stitch partial JSON or unrelated
+text fragments into the final value.
 
 ### Mixed batch settlement
 
-The Harness indexes all calls in emission order before scheduling work.
-It partitions ordinary functions from output candidates without changing their `CallKey` values.
-The first emitted output call has precedence, even if another candidate's arguments close first.
-Later candidates receive explicit unused dispositions and cannot replace an invalid first choice by winning a race.
+Index every call in emission order before scheduling. The first emitted output call wins
+selection; argument closure and task completion order cannot promote a later candidate.
+Independent functions may run in parallel. A sequential tool waits for predecessor foreground
+settlement, including permitted receipts. A Thread-wide barrier requires actual completion under
+[execution ordering](06-execution-ownership-and-effect-recovery.md#ordering-and-barriers).
 
-1. Settle ordinary function obligations under the [tool pipeline](05-tools-permissions-and-deferred.md).
-2. Respect every sequential barrier. Work before a barrier settles before it starts; later work waits for it.
-3. Preserve any pending approval or external result as suspension, with the original batch and completed siblings.
-4. If a function requests correction, suppress output acceptance and return the required corrective replies.
-5. Otherwise validate the selected eligible output and settle every remaining output slot explicitly.
-6. Resolve accepted steering before allowing the driver to close with the candidate.
+Resolve the batch in this order:
 
-Independent functions can finish in parallel. Settlement and candidate priority follow emission, never completion time.
-A function retry prevents output conversion from committing a result for the rejected batch.
-A terminal execution failure or unresolved effect follows its own recovery boundary before any output can win.
-A plain text preamble accompanying function calls is not an implicit final answer.
+1. Settle ordinary functions through the [tool pipeline](05-tools-permissions-and-deferred.md).
+   Preserve actual replies and all pending work. Required execution failure or an unowned unknown
+   effect blocks success; reconcile or fail before choosing an output. A permitted receipt with
+   a live owner settles the foreground obligation unless completion is required.
+2. For a pending approval or external result, suspend with the complete batch, output candidates,
+   completed siblings and any corrections. Resume remaining obligations before validating output.
+3. A function correction suppresses output for the whole batch. An ordinary denial or tool failure
+   follows its declared reply policy: a terminal or corrective disposition blocks acceptance;
+   a settled informational reply alone leaves an explicit output call eligible.
+4. Validate the selected output call once if still eligible. Without an output call, a response
+   containing ordinary functions continues with their replies. Accompanying text, native structured
+   values and prompted values cannot finish that batch. In a function-free response, validate
+   the complete candidate under the prepared representation.
+5. Resolve accepted steering at the [closing fence](03-run-driver-steering-and-recovery.md).
+   If another step is required, preserve the replies, withhold success and incorporate the input.
 
-An outstanding deferred batch cannot publish a successful business output.
-Resume evaluates remaining obligations against the compatible contract without repeating completed functions.
-When steering requires another step, the driver preserves the batch replies and queued input and withholds terminal success.
-[Admission and closing](03-run-driver-steering-and-recovery.md) resolve races with late submissions.
+| Output slot                                   | One canonical reply after resolution                                                           |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Selected and accepted                         | Acknowledge selection, even on terminal success, without inventing a serialized business value |
+| Selected but invalid                          | Call-bound correction or safe failure on exhaustion                                            |
+| Later candidate                               | Explicit unused disposition; it cannot replace the first choice                                |
+| Suppressed by a function, failure or steering | Explicit skipped disposition with the safe reason                                              |
 
-## Conformance Vectors
+Emit these replies in the original call order alongside function replies. A pending sibling delays
+final disposition of the selected slot. An invalid candidate without a call produces one general
+output retry. Only genuinely outstanding work remains pending in the display projection.
+
+### Correction limits
+
+A configured output retry limit counts replacement requests for rejected business candidates
+within one logical Run, once per rejected response regardless of validator count. A function
+correction consumes one allowance per corrected invocation against the actual target's Run limit.
+A malformed proxy envelope consumes only its control allowance. Forwarding adds no second charge.
+Carry consumed allowances with an unresolved batch through suspension.
+A retry limit of zero permits initial evaluation only. On exhaustion, preserve known results and
+outstanding obligations, close the affected slots with safe failures and stop before further
+dispatch. Cancellation or an unresolved effect takes precedence over scheduling any correction.
+Every replacement remains subject to generation admission and Run limits.
+
+## Conformance vectors
 
 1. **Resolver denial.** A logical ID exists in the catalog but the bound resolver rejects it.
    No fallback client is constructed and no credentials are requested for another route.
@@ -377,7 +447,19 @@ When steering requires another step, the driver preserves the batch replies and 
    the other adopts it. A lost exchange reply instead fences reuse without `RefreshNotDispatched` proof.
 6. **Output race.** Two output calls close in reverse order. The first emitted call retains priority.
    A sibling function retry suppresses both outputs and produces one complete corrective batch.
-7. **Barrier and steering.** A sequential function separates two parallel groups and steering arrives during execution.
+7. **Barrier and steering.** Steering arrives while a sequential tool separates two parallel groups.
    Neither group crosses the barrier, and a valid candidate cannot discard the input.
 8. **Live reconnect.** A result send loses its connection. The new session starts without confirmed delivery
    and never dispatches the completed tool again to reconstruct the send.
+9. **Admission count.** A proven pre-generation authentication rejection and its authorized
+   replay share one check. Exact repair and an eligible fallback each require a fresh check.
+   A rejected check sends nothing. An item-count repair consumes the same single repair allowance.
+10. **Rotation loss.** Crash with a reservation and no dispatch proof. Fence the token across
+    restart. A matching committed replacement resolves a lost save reply; a stale writer cannot
+    overwrite it. A definitive `invalid_grant` requires reauthentication and a second rejection
+    ends authentication replay.
+11. **Deferred correction.** One function needs correction while a sibling is deferred. Resume
+    the sibling once, preserve the correction and pair every suppressed output with a reply.
+    No validation budget is charged for an output that never reached validation.
+12. **Live admission.** Interrupt an active response, drain late usage and create a new response.
+    The two responses have independent checks and accounting even on one connection.

@@ -1,159 +1,544 @@
-# 15. AG-UI Stream Protocol and Display
+# AG-UI stream protocol and display
 
-## Design Position
+`owlagent-stream-protocol` converts ordered public Harness observations into AG-UI 1.0 events.
+`DisplayFold` turns the visible events into incremental display items. A Host can reconnect a
+viewer by restoring a display cut and replaying the visible suffix while the original execution
+continues.
 
-`owlagent-stream-protocol` is the process-local observation and display-projection crate downstream of `owlagent-harness`. It depends solely on `owlagent-core` and `owlagent-harness` (never the reverse) and opens no database, filesystem handle, or network connection.
+| Boundary                                            | Responsibility                                                                       |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| [Run stream](14-usage-pricing-and-observability.md) | Ordered observations, child provenance and classified outcome                        |
+| `HarnessAguiObserver`                               | Conversion for a single Thread and Run                                               |
+| `HarnessAguiStreamObserver`                         | Root stream, inline invocations, attribution and grammar                             |
+| Host `AguiEventProcessor`                           | Replay-stable visibility, redaction and truncation                                   |
+| `DisplayFold`                                       | Item identity, updates, attribution, fragments and display continuation              |
+| Host                                                | Audience, content retention, journal, cursors, replay, paging, transport and fan-out |
 
-The crate guarantees **strict AG-UI 1.0 wire compatibility** using canonical camelCase standard fields, `protocolVersion: "1.0"`, all 31 standard AG-UI 1.0 event types, and namespaced `owlagent.*` `CUSTOM` extensions for public Harness observations without a direct standard representation. Unlike legacy raw-history replay observers, `owlagent-stream-protocol` intentionally omits `observer.resume(raw_history)`: continuity across live reconnects and Host display checkpoints is owned exclusively by `DisplayFold`, versioned `DisplayContinuation`, and incremental `ItemPatch` deltas.
+The stream crate observes `owlagent-harness` downstream and shares values with `owlagent-core`.
+It performs no storage or transport I/O. `owlagent/stream-protocol` selects it independently of
+`owlagent/envd-client`. The facade weakly forwards ACP and realtime projections only when the
+stream crate is enabled. The [feature matrix](00-architecture-and-crate-boundaries.md) owns the
+complete build surface.
 
-## Ownership Matrix
+## Wire contract
 
-| Concern                                                                                | Owner                                                 |
-| -------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Canonical source stream (`HarnessEvent`, `HarnessRunResultEvent`)                      | `owlagent-harness`                                    |
-| Standard AG-UI 1.0 conversion, inline `subagentRunId`, grammar enforcement, framing    | `HarnessAguiObserver` / `HarnessAguiStreamObserver`   |
-| Content redaction, truncation, and whole-entity visibility policy                      | Host `AguiEventProcessor`                             |
-| Incremental block normalization, `(scope, CallKey)` arg buffers, `DisplayContinuation` | `DisplayFold`                                         |
-| Compliant ACP v1 and Realtime transcript projection into AG-UI 1.0                     | `AcpRunStream` / Realtime adapter (`stream-protocol`) |
-| Event journal persistence, replay cursors, paging, HTTP/SSE/WS transport, fan-out      | Host                                                  |
+Use the [AG-UI 1.0 schema][schema] and [behavioral specification][agui] together. Validate
+producer fixtures against the pinned schema, including all 31 standard event discriminators.
+A particular Run emits only the applicable families.
 
-## Strict AG-UI 1.0 Wire Contract
+| Family             | Standard events                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Run                | `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`                                                                 |
+| Step               | `STEP_STARTED`, `STEP_FINISHED`                                                                            |
+| Text               | `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_END`, `TEXT_MESSAGE_CHUNK`                     |
+| Tool               | `TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_END`, `TOOL_CALL_CHUNK`, `TOOL_CALL_RESULT`                |
+| Reasoning span     | `REASONING_START`, `REASONING_END`                                                                         |
+| Reasoning message  | `REASONING_MESSAGE_START`, `REASONING_MESSAGE_CONTENT`, `REASONING_MESSAGE_END`, `REASONING_MESSAGE_CHUNK` |
+| Encrypted artifact | `REASONING_ENCRYPTED_VALUE`                                                                                |
+| State and history  | `STATE_SNAPSHOT`, `STATE_DELTA`, `MESSAGES_SNAPSHOT`                                                       |
+| Activity           | `ACTIVITY_SNAPSHOT`, `ACTIVITY_DELTA`                                                                      |
+| Subagent           | `SUBAGENT_STARTED`, `SUBAGENT_FINISHED`, `SUBAGENT_ERROR`                                                  |
+| Passthrough        | `RAW`, `CUSTOM`                                                                                            |
 
-Every emitted frame conforms to the [AG-UI 1.0 JSON Schema](https://docs.ag-ui.com/spec/1.0/schema.json) and the [upstream behavior rules](https://docs.ag-ui.com/spec/1.0):
+### Production and consumption
 
-- **Canonical encoding:** Lower camelCase standard fields (`threadId`, `runId`, `protocolVersion`, `messageId`, `toolCallId`, `toolCallName`, `parentMessageId`, `subagentRunId`, `encryptedValue`), omitting absent optional fields while preserving required fields whose value may be `null` (such as `CUSTOM.value`). Timestamps and numeric counters remain within JavaScript safe integer bounds (`|n| <= 2^53 - 1`).
-- **All 31 standard event discriminators:** `TEXT_MESSAGE_{START,CONTENT,END,CHUNK}`, `TOOL_CALL_{START,ARGS,END,CHUNK,RESULT}`, `STATE_{SNAPSHOT,DELTA}`, `MESSAGES_SNAPSHOT`, `ACTIVITY_{SNAPSHOT,DELTA}`, `RAW`, `CUSTOM`, `RUN_{STARTED,FINISHED,ERROR}`, `STEP_{STARTED,FINISHED}`, `REASONING_{START,END}`, `REASONING_MESSAGE_{START,CONTENT,END,CHUNK}`, `REASONING_ENCRYPTED_VALUE`, and `SUBAGENT_{STARTED,FINISHED,ERROR}`. Legacy `THINKING_*` discriminators are never emitted.
+Emit the schema's lower camelCase fields. Each root `RUN_STARTED` declares
+`protocolVersion: "1.0"`, `threadId` and `runId`. Omit absent optional fields. Preserve required
+JSON values even when null, including `CUSTOM.value` and `RAW.event`. Keep timestamps and token
+counts within their schema ranges and the JavaScript safe integer bound of `2^53 - 1`.
+Private additions belong in permitted `metadata` or `CUSTOM` payloads.
 
-### Standard Harness-to-AG-UI Mapping
+Apply the [processing model][processing] to live, replay and reconnect paths:
 
-| Public Harness observation                         | AG-UI 1.0 representation                                                                                        |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Logical `run_started`                              | `RUN_STARTED` with `protocolVersion: "1.0"`                                                                     |
-| Assistant text start, delta, end                   | `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_END`                                                |
-| Disclosed reasoning and authorized opaque artifact | `REASONING_MESSAGE_{START,CONTENT,END}` and `REASONING_ENCRYPTED_VALUE`                                         |
-| Canonical tool call in an accepted model response  | `TOOL_CALL_START`, complete `TOOL_CALL_ARGS`, `TOOL_CALL_END`                                                   |
-| Admitted function or output tool return            | `TOOL_CALL_RESULT` (`role: "tool"`, the same projected `toolCallId` as the opener)                              |
-| Completed / cancelled / suspended terminal result  | `RUN_FINISHED` (`outcome.type`: `success`, `cancelled`, or `interrupt`; only `interrupt` lists pending targets) |
-| Failed terminal result                             | `RUN_ERROR` carrying Harness `SafeFailure` code and message                                                     |
-| Inline child lifecycle                             | `SUBAGENT_STARTED`, `SUBAGENT_FINISHED`, `SUBAGENT_ERROR`                                                       |
-| Tool extra extension (`<name>`)                    | `CUSTOM` named `owlagent.harness.tool.<name>`                                                                   |
-| Other Harness extension (`<kind>`)                 | `CUSTOM` named `owlagent.harness.<kind>`                                                                        |
-| Native `CapabilityEvent`                           | `CUSTOM` preserving unchanged `CapabilityEvent.kind`                                                            |
-| Input text / media event                           | `CUSTOM` named `owlagent.input.{user,steering,context,recovery,async_subagent,background_process,media}`        |
+1. Decode and apply compatibility translation, then consumer middleware. Validate known values
+   before any expansion that could conceal a malformed chunk.
+2. Warn and drop unknown event types. Strip unknown members of closed objects and unrecognized
+   union variants at their containing boundary. Remove the enclosing value when a required
+   position cannot survive, or just the unknown list entry where applicable. Preserve open
+   objects, including metadata and extra JSON Patch operation members.
+3. A malformed known value is fatal. Expand shorthand into explicit events, verify sequence
+   grammar, then expose the result to application code. A protocol violation is distinct from a
+   valid `RUN_ERROR` reporting an execution failure.
+4. Apply the same distinction between unknown and malformed input when sending or receiving
+   `RunAgentInput`. Admission of an operation requires separate Host validation.
 
-Generic `owlagent.harness.*` observations carry `{thread_id, run_id, sequence, occurred_at, event}` in `CUSTOM.value`. Dedicated extensions use their own payload contracts below. Only an authorized compatible opaque artifact projects as `REASONING_ENCRYPTED_VALUE`; that event does not expose raw reasoning or arbitrary provider signatures. Tool-call parts remain provisional `CUSTOM` progress, even after `PartEndEvent`. Once the [Run driver accepts the complete response](03-run-driver-steering-and-recovery.md), publish one standard `TOOL_CALL_START`/`TOOL_CALL_ARGS`/`TOOL_CALL_END` sequence for each canonical call. Rejection or steering that prevents acceptance discards the provisional standard projection. On terminal or response rejection, close open text and reasoning presentations without inventing calls. Only announced standard calls participate in [upstream pending-call inference](https://docs.ag-ui.com/spec/1.0/events/tool-calls).
+`RAW` carries authorized native data with optional source. `CUSTOM` carries a name and JSON
+value. Both are standalone observations. Treat unrecognized application payloads as opaque data.
+Neither route can disclose private checkpoint contents or bypass the audience policy.
 
-### AG-UI 1.0 Stream Grammar, Identity, and Lifecycle Rules
+### Runs, steps and termination
 
-`owlagent-stream-protocol` enforces the full upstream AG-UI 1.0 grammar rather than an ad-hoc subset:
+A stream starts with `RUN_STARTED` or a first-frame `RUN_ERROR` for a pre-start failure. Open
+one Run at a time. Steps may overlap; pair each start and finish by exact `(owner, stepName)`.
+Reject a duplicate open, orphan finish or conflicting attribution.
 
-1. **Legal lifecycle sequences:** A stream may emit a first-frame `RUN_ERROR` (pre-start failure); a single late `RUN_ERROR` after `RUN_FINISHED` marks presentation failed without rolling back committed business effects; and sequential Runs on one connection may start a new `RUN_STARTED`. Interleaved `STEP_STARTED` and `STEP_FINISHED` events pair strictly by `(owner, stepName)`.
-2. **Flat-unique entity IDs and legal reopen:** Distinct entities across root and all inline children in one stream MUST carry flat-unique `messageId` (and generated `toolCallId`) values so AG-UI 1.0 clients indexing by ID alone never collide. Reopening or appending to the **same** entity after `*_END` is legal when carrying that entity's exact owner; a continuation omitting owner inherits its opener, whereas a conflicting owner fails validation atomically.
-3. **`*_CHUNK` normalization:** `TEXT_MESSAGE_CHUNK`, `REASONING_MESSAGE_CHUNK`, and `TOOL_CALL_CHUNK` normalize in owner lanes under the [upstream streaming grammar](https://docs.ag-ui.com/spec/1.0/basic/patterns/streaming). A new item closes its prior lane item before opening. A continuation with neither identifier nor owner selects the active root stream of its kind, otherwise the sole active stream of that kind. Missing required opening fields and ambiguous continuations fail. This lane selection is separate from explicit entity and argument correlation.
-4. **Root-owned state lane:** `STATE_SNAPSHOT` and `STATE_DELTA` always represent root state; inline children never overwrite or partition the root state lane.
-5. **Inline child usage aggregation vs billing isolation:** Terminal `usage` aggregates measured contributions for the logical Run, including its interrupted and recovered `ModelAttempt`s and inline child calls. Report per provider and model under the [upstream accounting rules](https://docs.ag-ui.com/spec/1.0/events/lifecycle); omit unknown counts rather than fabricating zero. Exclude independent async Runs and contributions already reported by a predecessor Run, even when it shares a resumed usage ledger. This rollup is display-only; [Usage, Pricing, and Observability](14-usage-pricing-and-observability.md) owns attribution and billing inputs.
-6. **Frontend tool calls vs true interrupts:** Unanswered client-side tool calls continuing as ordinary turns travel in subsequent `RunAgentInput.messages`. True `RUN_FINISHED` with `outcome.type = "interrupt"` suspensions require complete `RunAgentInput.resume` entries (`resolved` or `cancelled`) matching pending interrupt IDs; expired interrupts may only be `cancelled`.
+| Source disposition | Projection                                                                |
+| ------------------ | ------------------------------------------------------------------------- |
+| Completed          | `RUN_FINISHED` with `outcome.type = "success"`                            |
+| Cancelled          | `RUN_FINISHED` with `outcome.type = "cancelled"`, no result or interrupts |
+| Waiting for input  | Select the specific interaction route below                               |
+| Failed             | `RUN_ERROR` with the public `SafeFailure` message and code                |
 
-## Observers and Grammar-Preserving Processor
+Close all open messages, calls, spans, steps and announced subagents before `RUN_FINISHED`,
+including cancellation. An absent outcome means success on input. Omit `result` when there is
+no return value. For a valid typed result with no wire representation, including JSON `null`,
+omit the field and set `metadata["owlagent.result_omitted"] = true`.
 
-`HarnessAguiObserver` binds to one `(thread_id, run_id)`. `HarnessAguiStreamObserver` binds to one root Run and forwards inline children in source order, maintaining independent per-Run multipart state, suppressing child `RUN_*` frames, attributing child events with `subagentRunId`, closing open child parts before `SUBAGENT_FINISHED` / `SUBAGENT_ERROR`, and releasing child converter state at parent delegation completion.
+`RUN_ERROR` abandons remaining open work for presentation. Preserve previously delivered
+content. A single late `RUN_ERROR` after `RUN_FINISHED` changes presentation to failed, for
+example after a transport flush failure. It is not a second Harness terminal item and cannot
+reverse committed effects. After an error only a new `RUN_STARTED` can follow. After a finish
+only that late error or a new Run can follow.
 
-Each `observe(item)` call executes atomically in six steps: stage multipart state -> convert -> run optional `AguiEventProcessor` -> validate processor output -> fragment oversized `CUSTOM` frames -> commit staged state and return detached frames. Any error leaves observer state completely untouched.
+Sequential Runs start with empty open sets. Thread messages and shared state persist until
+replaced. Restate existing history with snapshots; streaming the same message again appends.
+Unexpected end of delivery with an open Run is truncation. The consumer never invents a
+terminal event for missing evidence.
 
-`AguiEventProcessor` MUST be **replay-stable** (pure function of source item, converted event, and immutable Host config) and **grammar-preserving**:
+### Identity, ownership and reopening
 
-| Event category                                                        | Permitted processor actions                                                            |
-| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `TEXT_MESSAGE_CONTENT`, `REASONING_MESSAGE_CONTENT`, `TOOL_CALL_ARGS` | Mutate `delta` only; cannot drop frame or change type/IDs/correlation                  |
-| `REASONING_ENCRYPTED_VALUE`                                           | Mutate `encryptedValue` or drop frame                                                  |
-| `TOOL_CALL_RESULT`                                                    | Mutate `content` only; cannot drop frame or alter `toolCallId`/role                    |
-| `RUN_FINISHED`, `RUN_ERROR`                                           | Mutate `result` (on finish) or `message` (on error) only; cannot drop lifecycle frames |
-| `CUSTOM`                                                              | Retain unchanged or drop whole event (evaluated before fragmentation)                  |
-| `RUN_STARTED`, `SUBAGENT_*`, `*_START`, `*_END`                       | Structural/lifecycle frames; cannot be dropped individually (whole-entity filter only) |
+Allocate a flat, Thread-unique `messageId` for each distinct message across the root and all
+inline children. A tool result has its own message ID. Each projected `toolCallId` identifies
+one canonical call occurrence across those same owners. Preserve the inverse association to
+scope and [CallKey](01-messages-content-and-history.md#response-and-call-identity). A repeated
+provider label in another response gets a different projected ID.
 
-## Display Fold and Continuation (No `resume(raw_history)`)
+An explicit opener establishes owner and identity. Append deltas in order while the entity is
+open. Reject a second open or content or end without a matching opener. Text defaults to role
+`assistant`; reasoning messages use `reasoning`. Reopening a closed message or call appends to
+the same entity. Keep its owner, role and name or its tool name and `parentMessageId` unchanged.
+A continuation omitting attribution inherits its opener; reject conflicting attribution. A
+call attached to a message shares that message's owner.
 
-`owlagent-stream-protocol` deliberately provides **no** `observer.resume(raw_history)` API. Hosts never retain or replay raw Harness token streams to reconstruct display state.
+A reasoning span and a reasoning message have independent open sets. They may share an ID. A
+span can contain multiple messages; the span alone cannot receive message deltas. Project only
+public reasoning content. For an authorized public encrypted artifact, `subtype` and `entityId`
+select the message or tool call that holds `encryptedValue`. Keep it opaque and return the exact
+value only to its issuer. Warn if preservation is impossible or the entity is unknown; a missing
+target permits omission. A replacement message snapshot also replaces its encrypted value.
+[Private replay artifacts](01-messages-content-and-history.md) stay outside public observations.
+
+### Inline subagents
+
+`SUBAGENT_STARTED` announces a unique invocation with `subagentRunId` before its attributed
+events. `parentSubagentRunId` names an already announced parent for nested delegation. Omit the
+parent field for a direct child and omit `subagentRunId` on root events. A consumer also accepts
+legal attribution without lifecycle announcements. Track parallel invocations independently.
+
+Forward inline observations in root production order and suppress child `RUN_*` frames. Close
+the child's own presentations before its terminal event. Use `SUBAGENT_FINISHED` for success;
+`SUBAGENT_ERROR` carries a safe error or a distinct `cancelled` code when a child stops without
+completion. A child error leaves the parent free to continue. On a root error abandon remaining
+open children. No child lifecycle event carries a separate token rollup.
+
+On input, accept the standard `suspended` subagent outcome and its optional `interruptIds`.
+Only the invocation's own interrupts are attributed to it. A descendant can suspend an ancestor
+without the ancestor owning an interrupt. Native
+[inline delegation](08-delegation-and-external-acp.md) resolves decisions inline.
+
+### Shorthand streams
+
+Follow [chunk expansion][streaming] independently per owner lane. The first text or reasoning
+chunk needs `messageId`; the first tool chunk needs both `toolCallId` and `toolCallName`.
+Resolve a tagged continuation in its lane. An identified continuation inherits its opener's
+owner. With neither ID nor owner, prefer the active root stream of the same kind, otherwise the
+sole matching stream. Reject unresolved or ambiguous continuations.
+
+Repeated fields must agree with the opener, including defaults and omissions. A metadata-only
+continuation retains its metadata. Never mix explicit and shorthand forms within one item.
+Synthesize the shorthand end before:
+
+- a different item opens in the same lane, or another message, call, step, state, custom or
+  reasoning event interrupts that lane;
+- that subagent terminates, closing only its lane;
+- a Run lifecycle event or `MESSAGES_SNAPSHOT` closes every lane.
+
+`RAW`, both activity events and `REASONING_ENCRYPTED_VALUE` leave shorthand open.
+`SUBAGENT_STARTED` opens another lane. A lossy observation cannot determine a durable boundary:
+OwlAgent uses explicit streamed items around transient emissions. When consuming shorthand,
+normalize it with all received events before separating transient observations from the journal.
+
+### State, activity and metadata
+
+`STATE_SNAPSHOT` replaces the whole shared document. `STATE_DELTA` patches the current value,
+initially the input state. Apply a child's state events to the same document as the root's;
+attribution records provenance only.
+
+Apply each RFC 6902 patch atomically. Malformed operations are fatal. A well-formed patch that
+cannot apply leaves the baseline intact; warn, skip the failed patch and resynchronize with a
+fresh snapshot of that document or activity. Never expose partial changes.
+
+`MESSAGES_SNAPSHOT` reconciles the conversation by ID. Replace matching messages in place,
+append new ones in snapshot order and remove absent ones. Preserve absent activity or reasoning
+messages only when the snapshot has no message of that respective role. Each message supplies
+its own attribution. Strip activity messages from outgoing Run input.
+
+`ACTIVITY_SNAPSHOT` creates an activity or replaces its content, type and owner while preserving
+accumulated metadata. With `replace: false`, create if absent; otherwise retain the existing
+content, type and owner. `ACTIVITY_DELTA` patches the content and supplies its new type. The
+result must remain an object. Warn and skip a delta for a missing or non-activity target.
+
+`metadata` is an optional object. Merge by key, last value wins, preserving null values and
+replacing nested objects wholesale. Reserve `ag-ui` for the protocol. Message events merge into
+their message, tool arguments into their call, a result into its own tool message and activity
+events into the activity. Standalone event metadata stays on its event. A message snapshot
+replaces stored metadata with the message.
+
+## Tool calls and continuation input
+
+### From fragments to canonical calls
+
+Before [response acceptance](03-run-driver-steering-and-recovery.md), correlate provisional
+parts by source scope, attempt, response occurrence and part identity. Keep argument deltas
+separate even if provider labels repeat. A closed part can still belong to a rejected response.
+Show provisional progress only as a Harness extension. On rejection or preemption discard the
+provisional call projection and close exposed text and reasoning presentations.
+
+At acceptance bind each occurrence once to `(scope, CallKey)` in canonical emission order.
+Allocate its wire ID once. Return the association to the Host alongside the projected frames.
+The Host retains this correlation with the filtered journal for folding and resume preflight.
+A standalone wire consumer tracks the projected ID without guessing a private `CallKey`.
+
+A visible standard call opens with `TOOL_CALL_START`, carries its
+complete argument text through `TOOL_CALL_ARGS` and closes with `TOOL_CALL_END`. End establishes
+argument completeness, not validation or execution. Use the same projected ID for replies,
+interrupt links, item correlation and every associated extension's `tool_call_id`.
+
+- Project a Harness-owned function or output call with its actual accepted reply. A denial,
+  call-bound correction, safe failure, unused or suppressed output and retained receipt are
+  replies when they close that canonical slot. Emit one `TOOL_CALL_RESULT` with role `tool`;
+  a receipt records handoff, not later completion. A general retry closes no slot.
+- A proxy exposes the outer call and its reply. Nested targets, provider-native activity and
+  later retained completion observations use attributed extensions unless an independently
+  representable call and matching result exist. Never create another frontend obligation from
+  an inner effect.
+- A waiting approval can link to the announced call by `toolCallId`. Retain genuine pending
+  calls. Delay a display-only call whose reply depends on unresolved sibling settlement until
+  its disposition is known. Do not expose an unfinished output candidate as a frontend tool.
+- An ordinary frontend call is the application's to answer. The producer leaves it unanswered.
+  Gate publication of frontend proposals until the adapter can represent the whole turn.
+
+### Turn mapping and preflight
+
+The [tool contract](05-tools-permissions-and-deferred.md#client-turns-and-interrupts) identifies
+which obligations require input. Classify them by the admitted delivery path, not the tool name.
+
+1. **Ordinary frontend turn.** Finish with `success`. If present, `pendingToolCallIds` lists
+   exactly the calls started and unanswered, in opening order. Consumers derive them from the
+   stream when the list is absent or empty. A continuing application answers every frontend
+   call through `RunAgentInput.messages`, including failures and declines. The producer cannot
+   supply a synthetic `TOOL_CALL_RESULT` or interrupt for one.
+2. **True interruption.** A blocking `DeferredToolRequests` batch, including mixed approvals
+   and blocking external results, finishes with `outcome.type = "interrupt"`. Supply a nonempty
+   `interrupts` list with unique IDs, reasons and applicable call links. Keep the categories
+   distinct. An explicit question or elicitation that suspends the Run follows this route.
+   Infer any unanswered calls separately; this outcome has no `pendingToolCallIds` field.
+3. **Incompatible mix.** Ordinary frontend calls and true interrupts require different terminal
+   outcomes. Reject an inseparable mixed projection rather than relabeling either. A Host can
+   arrange separate ordinary turns or negotiate blocking external requests before admission.
+4. **Provider-only suspension.** Preserve the provider's `Waiting` cut under the
+   [driver contract](03-run-driver-steering-and-recovery.md#provider-suspension). With no
+   outside decision there is no AG-UI interrupt to answer. Reject an unsupported standalone
+   projection and use the Host's provider continuation path.
+
+Reject a known incompatible route before exposing proposals. If discovered during conversion,
+return an explicit projection error. A Host ending an open wire stream can report `RUN_ERROR`
+for that adapter failure while retaining the actual Harness disposition and original obligations.
+
+Before sending a resume, cover every interrupt from the latest interrupted Run on that Thread
+exactly once in `RunAgentInput.resume`. Entries identify `interruptId` and status `resolved` or
+`cancelled`; expired entries permit only `cancelled`. Preserve Thread, messages and state under
+a fresh Run ID. `resolved` supplies typed feedback, not authorization.
+
+The Host maps wire IDs back to the authoritative predecessor, original `CallKey`, category,
+actual target and current grants. Preflight the whole submission, including outstanding sibling
+coverage, before consuming a decision or dispatching approved work. Reject ambiguous, duplicate,
+missing, wrong-kind, stale or already settled answers. An unrelated entry cannot satisfy a
+known obligation. A display cut alone cannot establish the pending batch.
+
+### Terminal usage
+
+`RUN_FINISHED.usage` and `RUN_ERROR.usage`, when available, aggregate this Run's measured work
+by provider and model. Include interrupted and recovered attempts and inline children. Exclude
+independent Runs and predecessor contributions, including the prior baseline of a continued
+generation. Use [normalized counts](14-usage-pricing-and-observability.md#counter-semantics).
+Unknown counts remain absent. A late wire error cannot charge the same usage again.
+
+## Observers and visibility
+
+The observer validates source kind, Thread, Run, production order and multipart correlation.
+For each `observe(item)`, stage conversion, apply the optional `AguiEventProcessor`, validate the
+visible grammar and schema, then fragment eligible custom events. Commit the staged conversion
+and return detached frames together. `AguiObservationError` leaves the prior observer state
+intact and exposes no partial output. Release child conversion state after its terminal while
+preserving identity evidence needed to reject reuse.
+
+The processor is replay-stable for the same source item, event and immutable audience policy.
+These are the allowed individual edits; other standard events pass unchanged:
+
+| Event                                     | Permitted action                                             |
+| ----------------------------------------- | ------------------------------------------------------------ |
+| Text or reasoning content, tool arguments | Replace `delta` only                                         |
+| `REASONING_ENCRYPTED_VALUE`               | Preserve exactly or omit the entire event before publication |
+| `TOOL_CALL_RESULT`                        | Replace `content` only                                       |
+| `RUN_FINISHED`                            | Redact or omit `result` within its schema                    |
+| `RUN_ERROR`                               | Redact `message` only                                        |
+| `CUSTOM`                                  | Keep unchanged or omit before fragmentation                  |
+
+A processor cannot rewrite `encryptedValue`, change identity or attribution, or drop Run
+lifecycle frames. A whole-entity visibility decision precedes its first visible frame and
+covers every continuation, reopen, dependent result, snapshot appearance, image and citation.
+Preserve required references, interrupt coverage and usage. If hiding an entity would leave an
+orphan, conceal an actionable obligation or break grammar, reject the projection atomically.
+A display redaction never changes the operands the Host reviews or executes.
+
+## OwlAgent namespace registry
+
+The following registry separates event names, metadata and stored state. OwlAgent-owned segments
+use `snake_case`. Reserve `owlagent.*` for the registered owner. A third-party `CapabilityEvent`
+may keep its validated `kind` as a `CUSTOM` name in its own namespace. Reject attempts to claim
+an OwlAgent name, inject reserved metadata or impersonate a built-in event through a generic
+extension. Only trusted producers supply built-in semantics.
+
+### Custom events
+
+| Name or family                                                 | Producer and payload                                               |
+| -------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `owlagent.harness.<kind>`                                      | Public Harness observation with source envelope                    |
+| `owlagent.harness.tool.<name>`                                 | Authorized tool supplement with exact target correlation           |
+| `owlagent.harness.context`                                     | Context projection, including `memory_context` and `memory_recall` |
+| `owlagent.harness.usage_report`                                | Changed usage records and reporting frontier                       |
+| `owlagent.harness.tool_progress`                               | Transient tool progress                                            |
+| `owlagent.input.<kind>`                                        | Authored input, projected context or media descriptor              |
+| `owlagent.tool_images`                                         | Authorized tool-image supplement                                   |
+| `owlagent.text_citations`                                      | Citation supplement for one text message                           |
+| `owlagent.browser.human_control`                               | Transient browser handback wait                                    |
+| `owlagent.desktop.overlay`                                     | Transient desktop overlay snapshot                                 |
+| `owlagent.acp.tool`, `owlagent.acp.plan`, `owlagent.acp.usage` | ACP observations                                                   |
+| `owlagent.realtime.transcript`                                 | Corrected realtime transcript snapshot                             |
+| `owlagent.stream.fragment`                                     | One ordered slice of an authorized custom event                    |
+
+Generic Harness events carry `{thread_id, run_id, sequence, occurred_at, event}` in `value`.
+Context and usage use that envelope with their respective event payloads. Dedicated payloads
+below take precedence over generic naming. Inline supplements carry the same `subagentRunId`
+as their owner on the outer event.
+
+### Metadata, state and Host projections
+
+| Name                            | Carrier and meaning                                                |
+| ------------------------------- | ------------------------------------------------------------------ |
+| `owlagent.system_failure`       | Trusted tool-result metadata; `true` marks a system failure        |
+| `owlagent.result_omitted`       | Terminal metadata; `true` marks an unrepresentable typed result    |
+| `owlagent.object_ref`           | Authorized media metadata containing a structured reference        |
+| `owlagent.acp`                  | Standard event metadata for ACP session or tool provenance         |
+| `owlagent.supports_object_refs` | Trusted tool declaration for reference transport                   |
+| `owlagent.cold_start`           | Internal result metadata; `preserve` exempts cold-start shortening |
+| `owlagent.codeact`              | Versioned capability state for explicit JSON values                |
+| `owlagent.usage`                | Versioned accounting snapshot, independent of display delivery     |
+
+Tool declarations, internal tags and state namespaces are not automatically projected onto the
+wire. The [telemetry instruments](14-usage-pricing-and-observability.md#metrics-and-lifecycle)
+use a separate measurement namespace. `DisplayContinuation`, `ContentRef` and the Host's
+`PendingInteractions` sidecar are not standard fields or custom event discriminators.
+
+### Transient observations
+
+During an open Run these events may be coalesced or lost. They create no durable item, patch,
+checkpoint entry, fragment assembly, continuation data or model message.
+
+- `owlagent.harness.tool_progress` carries `tool_call_id`, optional progress and total, and up
+  to 512 characters of plain text. Coalesce over approximately 250 ms. Apply only to the
+  matching in-progress item and clear on settlement.
+- `owlagent.browser.human_control` carries `browser_key`, `tool_call_id` and phase `waiting`,
+  `resumed` or `yielded` for opt-in waits. The Host owns the actual control epoch and notice.
+- `owlagent.desktop.overlay` carries `revision`, `target`, `items`, `virtual_cursor` and
+  `ttl_ms`. Apply full replacements, expiry and clears under the
+  [Live Desktop rules](11-multi-browser-and-live-desktop.md#input-and-overlays).
+
+### Media, input and citations
+
+Tool results use a string or an ordered list of standard content parts. Encode structured data
+as text. Use authorized URL or file sources for images, audio, video and documents. Keep inline
+bytes, base64 and `BlobRef` out of the projection. Where a source is unavailable, put a
+payload-omitted descriptor in permitted metadata or a dedicated extension and retain a valid
+result, even if its content becomes an empty string.
+
+`owlagent.object_ref` holds an object with `object_ref` set to the canonical
+`owlagent-object://obj_*` URI. The Host checks catalog and audience rights before resolving it.
+`owlagent.tool_images` associates `{tool_call_id, images, unavailable}` with that exact item.
+The Host can supply separately authorized display references. A display `ContentRef` cannot
+substitute for an Agent object grant.
+
+`owlagent.input.<kind>` uses `user`, `steering`, `context`, `recovery`, `async_subagent`,
+`background_process` or `media`. Only `user` and `steering` are authored input. Input metadata
+can carry `display`, `source_id`, media information, an authorized preview and caller JSON.
+`display: false` hides presentation while retaining correlation.
+
+At `TEXT_MESSAGE_END`, attach `memory_sources` from the same request and inline scope. Preserve
+kind, memory identity, delivery status, file or record digests, optional cursor and truncation
+flag. These are historical delivery observations, distinct from quoted sources and file text.
+
+`owlagent.text_citations` carries `{message_id, citations, replace?}`. Append distinct entries
+unless replacement is requested. Limit a message to 64 citations and 24 KiB of compact UTF-8
+JSON. Each citation has 1–4 sources, titles up to 256 characters and at most two excerpts of
+512 characters each. Omit locators over 2,048 characters instead of shortening them.
+
+An anchor identifies `content` or `marker` with zero-based half-open Unicode code-point offsets.
+Validate `0 <= start < end <= visible_length` against the filtered message. Remap after edits
+only with an exact correspondence; otherwise omit the invalid attachment. Keep the request's
+text tail revisable until settlement so late citations survive a cut or same-entity append.
+
+### Pending interactions
+
+`PendingInteractions` is a full-replacement Host view of active MCP elicitations. Each entry
+binds a request ID, Thread, Run, projected tool call, server, expiry, message and bounded form
+schema or HTTPS destination with display host. An empty set clears the view. The
+[MCP owner](13-mcp-codeact-and-connectors.md#input-reconciliation) validates responses and
+can clear a retained task after Run closure without appending to a closed stream.
+
+## Fragmentation and reassembly
+
+Measure the complete serialized UTF-8 `CustomEvent` after filtering. Up to 48 KiB travels
+intact. For a larger durable event, serialize the entire original event once and divide that
+JSON text into ordered `owlagent.stream.fragment` events. `value` contains:
+
+- `id`: unique within the producing Run across all owners, stable on replay;
+- `index`: zero-based consecutive position, starting at zero;
+- `count`: fixed positive fragment count;
+- `data`: a nonempty substring of the original JSON text at Unicode scalar boundaries.
+
+Each serialized outer envelope must fit 64 KiB, including escaped `data`, correlation, metadata
+and attribution. If the overhead leaves no room for a valid slice or the original exceeds the
+assembly limit, fail before publishing any fragment. Fragment events cannot nest. Bound or drop
+an oversized transient event before publication; it cannot become durable through fragmentation.
+
+`CustomEventAssembler` admits at most eight concurrent assemblies and 64 MiB of combined UTF-8
+text. Key by producer, Run and `id`; require consistent owner, count and next index. Interleaving
+different IDs is legal. Concatenate data byte-for-byte, then verify one complete non-fragment
+custom event with matching owner before exposing its payload.
+
+On invalid order, conflicting owner, malformed JSON, exceeded budget or missing pieces at
+terminal, discard the affected assembly and report an observation gap. Keep unrelated assemblies
+intact. A transport pause at an intact watermark preserves incomplete visible assemblies for
+reconnect; a broken suffix requires resynchronization.
+
+## Display fold and continuation
 
 ```mermaid
 flowchart LR
-    Stream["Live Harness Stream"] --> Obs["HarnessAguiStreamObserver"]
-    Obs --> Fold["DisplayFold"]
-    Fold -->|"live update"| Out["Observed(sequence, event, ItemPatch?)"]
-    Fold -->|"pure detached cut"| Snap["DisplaySnapshot(items, DisplayContinuation)"]
-    Snap -->|"same live producer reconnect"| Restored["Restored DisplayFold"]
-    Suffix["Filtered Suffix after Host Watermark"] --> Restored
+    P[Live producer] --> O[Resident observer and processor]
+    O --> J[Visible durable frames]
+    J --> F[DisplayFold]
+    F --> I[Items and patches]
+    F --> S[DisplaySnapshot]
+    S --> R[Restored fold]
+    J -->|Suffix after watermark| R
 ```
 
-### Items, Patches, and Versioned `DisplayContinuation`
+### Items and patches
 
-1. **Display items and `ItemPatch`:** `DisplayFold` projects ordered `Item` records (`text_message`, `reasoning_message`, `tool_call`, `observation`) with stable IDs, dense ordinals (`>= 1`), stream positions, timestamps, states (`in_progress`, `waiting`, `completed`, `interrupted`, `failed`), bounded inline content (262,144 characters per field and 32,768 bytes per observation), and optional Host-owned `ContentRef` handles. Each frame returns an optional `ItemPatch` whose `changes` apply in order:
-   - `create`: insert complete initial `item` with its ordinal.
-   - `update`: apply `fields`, then `set`, then `unset`, then `append` (extending local inline strings while preserving referenced fields until replaced).
-   - At `RUN_FINISHED` with `outcome.type = "interrupt"`, tool calls named in `interrupts` settle as `waiting`; other unfinished items at a terminal boundary settle as `interrupted`. First-party tool results marked `owlagent.system-failure = true` settle as `failed` while keeping public content.
-2. **Versioned `DisplayContinuation`:** Captures a pure detached cut (never synthesizing `END`, interrupting active blocks, or hiding live delivery deltas) containing:
-   - schema version, Run identity, Host watermark, retention/processor policy version, and next display ordinal;
-   - sufficient information to continue open entities and revise the open-request tail, including inline child ownership and outstanding attribution;
-   - active streamed arguments correlated by **`(scope, CallKey)`**, isolated across calls and children;
-   - incomplete visible custom-event assemblies and unresolved memory source and citation attachments.
-3. **Reconnect vs restarted Run:**
-   - **Same live producer reconnect:** Restore `DisplayFold` from `DisplaySnapshot`, advance from the Host watermark cursor, and fold the filtered suffix without emitting a duplicate `RUN_STARTED`.
-   - **Restarted Harness execution:** Open a new AG-UI Run with its own `RUN_STARTED` and fresh `DisplayFold`, linked to prior Runs through Host Thread/Lineage metadata.
-4. **Cut-equivalence invariant:** For every valid event boundary, folding the full stream yields the exact same items, identities, ordinals, and lifecycle states as restoring the snapshot at that cut and folding the intact suffix.
+`DisplayFold` projects ordered `text_message`, `reasoning_message`, `tool_call` and `observation`
+items. Each has a stable ID, dense creation ordinal starting at one, stream position, timestamps
+and status. Reopen updates the existing item. Limit inline fields to 262,144 characters and
+observations to 32,768 bytes. The Host can externalize content under a scoped `ContentRef`.
 
-## Fragmentation, Transient Lanes, and Media/Metadata Extensions
+A visible frame yields an observation with its position, event and optional `ItemPatch`.
+Apply changes in order. `create` supplies the complete initial item and ordinal. `update`
+applies `fields`, `set`, `unset` and `append` in that order. Append extends inline strings;
+referenced fields remain intact until explicitly replaced. Reject a patch that changes identity,
+skips a creation ordinal or targets a missing item without partially updating the display.
 
-### UTF-8 Byte-Budgeted Custom Fragmentation (`owlagent.stream.fragment`)
+Items begin `in_progress`. Settle a matching reply as `completed` or `failed` using trusted
+failure evidence, retaining public content. At an interrupt, mark correlated unresolved items
+`waiting`. At a frontend turn mark the unanswered application calls `waiting`. Mark other
+unfinished items `interrupted` at terminal. A late presentation failure preserves delivered
+items and their original effect evidence.
 
-Oversized `CUSTOM` events apply lossless framing **after** whole-event processor filtering:
+### Snapshot contract
 
-1. Any `CUSTOM` event whose serialized UTF-8 JSON size is `<= 48 KiB` stays intact.
-2. Larger `CUSTOM` events split into ordered `CUSTOM` frames named `owlagent.stream.fragment` with `{id, index, count, data}`. Splitting enforces a strict **UTF-8 byte ceiling `<= 64 KiB` on the entire serialized outer `CustomEvent` JSON envelope** (accounting for `timestamp`, `subagentRunId`, `name`, metadata, and JSON-escaped `data`), always slicing on valid UTF-8 character boundaries rather than raw code-point heuristics.
-3. `CustomEventAssembler` supports interleaved assemblies up to **8 concurrent pending events** and **64 MiB** combined UTF-8 text budget. Out-of-order indices, mismatched counts, invalid JSON, or exceeded budgets discard the broken assembly and flag an explicit observation gap without emitting partial domain content.
+`DisplaySnapshot` pairs detached visible items with a versioned `DisplayContinuation`. Export
+is a pure cut: it emits no synthetic end, terminal or patch. The format must preserve:
 
-### Lossy Transient Lanes
+1. Schema version, Thread, Run, producer incarnation, audience, processor and retention policy
+   versions, the last committed visible frame watermark and next creation ordinal.
+2. Stable item identities, ordinals and positions, open lanes and entities, closed entities
+   eligible to reopen, owner and parent associations, step and subagent lifecycle, and any
+   state, message or activity baselines needed by the next visible event.
+3. Incomplete visible part occurrences, accepted `(scope, CallKey)` argument buffers and inverse
+   wire correlations, with independent buffers per call and inline owner. The live observer
+   retains source-side provisional fragments that have not become visible.
+4. The revisable request tail, pending attribution, memory and citation associations, incomplete
+   visible fragment assemblies and their bounds, and scoped content references.
 
-Three ephemeral observations travel on a lossy transient lane and are **excluded** from observer history, durable display items, checkpoint deltas, `DisplayContinuation`, and canonical model messages:
+A source item can yield zero, one or many durable frames. The Host watermark identifies the
+last included frame **after** processing and fragmentation, including its offset within a
+multi-frame conversion or an equivalent unique journal position. Neither a source sequence
+alone nor a transient delivery advances a cut through a partially consumed conversion.
 
-| Custom event name                | Payload and display behavior                                                                                                               |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `owlagent.harness.tool_progress` | `{tool_call_id, progress?, total?, message?}` (<= 512 chars, coalesced ~250 ms); overlays matching `in_progress` tool item, clears on end. |
-| `owlagent.desktop.overlay`       | `{revision, target, items, virtual_cursor, ttl_ms}`; full snapshot replacement with client-local TTL expiry; `item = None`.                |
-| `owlagent.browser.human_control` | `{browser_key, tool_call_id, phase: "waiting"|"resumed"|"yielded"}`; mirrors opt-in handback wait during open Runs; `item = None`.         |
+### Restore and reconnect
 
-### Multimodal Results, `owlagent.tool_images`, Memory Sources, Citations, and Pending Interactions
+Validate the entire snapshot and continuation together before publication. Check supported
+version or explicit migration, exact Thread, Run and producer, current audience and policy,
+watermark, unique IDs, ordinal continuity, ownership and references, valid open and closed sets,
+argument correlations, tail dependencies and assembly budgets. Reject an incompatible cut or
+migration atomically. A policy change requires a newly authorized projection.
 
-1. **Payload-free media & `ObjectRef` bridge:** `TOOL_CALL_RESULT` and `owlagent.input.media` never embed inline binary bytes or base64 on AG-UI. Standard AG-UI `ImagePart` / `AudioPart` / `VideoPart` / `DocumentPart` with `UrlSource` or `FileSource` are preferred whenever an authorized URL or provider handle exists; otherwise use a payload-omitted descriptor in allowed event metadata or a dedicated extension, not a standard part missing its required source. The descriptor may carry `owlagent.object_ref` containing a structured `object_ref` (`owlagent-object://obj_*`). An authorized Host integration may resolve an Agent object or separate display `ContentRef` into `owlagent.tool_images` supplements (`{tool_call_id, images, unavailable}` plus optional `subagentRunId`), attached to the matching tool item. Private checkpoint `BlobRef` values never enter the public stream. Legacy `a13n.harness-ui.tool_images` aliases are not supported.
-2. **Input visibility (`ContentMetadata`):** `owlagent.input.*` carries `metadata` (`display`, `source_id?`, `media`, `preview?`, caller JSON); authored input events are strictly `owlagent.input.user` and `owlagent.input.steering`. Consumers hide `display: false` items without altering correlation.
-3. **Reply `memory_sources`:** At `TEXT_MESSAGE_END`, assistant text items receive `content.memory_sources` from automatic file/record memory delivery observations in the same inline scope (`kind`, `memory`, `memory_id?`, `status`, digest-only `files`/`records`, `cursor?`, `sources_truncated`). Sources are historical delivery evidence, never file text or citations.
-4. **Reply `citations` (`owlagent.text_citations`):** Supplements assistant text in its scope (`{message_id, citations, replace?}`, up to **64 distinct citations**, **24 KiB** compact UTF-8 JSON budget, **1..=4 sources** per citation, titles <= 256 chars, <= 2 excerpts <= 512 chars each, locators <= 2,048 chars omitted rather than truncated). Optional anchors use zero-based half-open **Unicode code-point** offsets (`0 <= start < end`, `kind: "content" | "marker"`). Open-request assistant text stays in the revisable tail until request settlement so late annotations survive checkpoint cuts.
-5. **`PendingInteractions`:** Full-replacement Host projection for active MCP Elicitations (`request_id`, Thread/Run/tool-call correlation, MCP server attribution, expiry, message, bounded form schema or HTTPS URL with display host); an empty set clears pending interactions.
+An expired `ContentRef` marks optional display content unavailable. If its value is required to
+apply the suffix, obtain a fresh compatible snapshot. Neither case grants access to a different
+object or a private state blob.
 
-## Compliant ACP and Realtime Projections
+For a reconnect to a live producer, keep its converter resident. Restore the fold and consume
+the filtered journal strictly after the watermark. Skip verified identical redelivery. A
+conflicting duplicate, gap or reordered position stops advancement and requests a consistent
+snapshot or intact suffix. Restore cannot reopen a Run, reconstruct the source observer or
+cause dispatch. A restarted execution opens a new Run and fold under Host lineage correlation.
 
-1. **External ACP (`AcpRunStream`, `feature = "acp"`):** Projects ACP v1 session updates into strictly compliant AG-UI 1.0 frames:
-   - Always emits `protocolVersion: "1.0"` on root `RUN_STARTED`.
-   - Places ACP session/tool provenance inside the `owlagent.acp` key in standard AG-UI `metadata` or namespaced `owlagent.acp.*` `CUSTOM` events (`owlagent.acp.tool`, `owlagent.acp.plan`, `owlagent.acp.usage`)—**never** as non-standard top-level fields on standard AG-UI events.
-   - Suppresses ACP user-message echoes containing hidden Host prompt context.
-2. **Realtime transcripts:** Projects `SpeechPart` start/delta/end updates into `owlagent.realtime.transcript` (`{message_id, role, text, final}` carrying full corrected text snapshots), while raw audio streams travel exclusively on the Host's separate binary media channel.
+At every valid frame boundary, uninterrupted folding and restoring that cut plus its intact
+suffix produce identical visible items, identities, ordinals, content and lifecycle states.
 
-## Failure Semantics and Compatibility
+## ACP and realtime projections
 
-| Failure condition                                                         | Required outcome                                                                                 |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Invalid source type, changed Run correlation, conflicting multipart kind  | Atomic `AguiObservationError`; observer and fold state remain unchanged                          |
-| `AguiEventProcessor` drops `*_START`/`*_END`/`RUN_*` or alters struct IDs | Atomic `AguiObservationError`; frame is not committed                                            |
-| Missing fragment, out-of-order fragment, or > 64 MiB assembly budget      | Discards incomplete assembly and records explicit observation gap; emits no partial domain event |
-| Valid code-first Run output lacking a JSON representation                 | Omits `RUN_FINISHED.result` and sets `metadata["owlagent.result_omitted"] = true`                |
-| Expired interrupt answered with `resolved` in `RunAgentInput.resume`      | Rejected; expired interrupts permit `cancelled` only                                             |
+`owlagent-stream-protocol/acp` maps [ACP turns](08-delegation-and-external-acp.md) into root
+AG-UI Runs. Use the AG-UI version on `RUN_STARTED` independently of ACP's numeric handshake.
+Preserve native session and tool provenance in `owlagent.acp` metadata or the registered ACP
+custom events. Suppress historical load traffic and peer echoes containing hidden Host context.
+Project authored input separately. A peer stop retains its reported reason and actual outcome.
 
-## Conformance Vectors
+`owlagent-stream-protocol/realtime` maps speech updates into `owlagent.realtime.transcript`
+with `{message_id, role, text, final}`. Each update replaces the corrected text snapshot for
+that message. Raw audio travels separately on the Host's media channel.
 
-1. **Strict AG-UI 1.0 Schema Validation:** Validate every frame across ordinary Runs, inline subagents, suspended interrupts, ACP turns, and Realtime turns against the pinned upstream AG-UI 1.0 JSON Schema, asserting `protocolVersion: "1.0"`, zero `THINKING_*` events, zero private top-level fields, and flat-unique `messageId` across distinct root/child entities.
-2. **Legal Lifecycle & Reopen Grammar:** Verify first-frame `RUN_ERROR`, single late `RUN_ERROR` after `RUN_FINISHED`, sequential `RUN_STARTED`, interleaved `(owner, stepName)` steps, same-entity reopen after `*_END`, missing-owner inheritance, and replacement of the active shorthand item by a new ID in its lane. Resolve an untagged continuation to a matching root lane, then to a unique child lane, and reject remaining ambiguity or owner conflicts.
-3. **Inline Child Usage Aggregate vs Billing Isolation:** Complete a root Run with two inline children and one async child; interrupt and recover one model attempt before finishing the root Run. Verify `RUN_FINISHED.usage` counts this Run’s root and inline-child contributions, including the interrupted attempt. Exclude earlier Runs and the async child; the Host reporter still retains separate, deduplicated accounting records.
-4. **Grammar-Preserving Processor Rejection:** Configure `AguiEventProcessor` to drop `TEXT_MESSAGE_END` or `TOOL_CALL_START`; verify `observe()` fails atomically with `AguiObservationError` and leaves observer state unchanged.
-5. **Concurrent `(scope, CallKey)` Argument Buffering:** Interleave streamed `args_delta` chunks across two parallel tool calls and one inline child; verify `DisplayFold` isolates each buffer cleanly across snapshot export and restore.
-6. **UTF-8 Byte-Budget Fragmentation:** Emit a `CUSTOM` event containing 4-byte Unicode characters and heavily escaped quotes exceeding 48 KiB; verify every `owlagent.stream.fragment` serialized outer JSON frame is `<= 64 KiB` UTF-8 bytes, splits strictly on valid UTF-8 boundaries, and reassembles byte-identically.
-7. **DisplayContinuation Cut Equivalence & Transient Exclusion:** Cut a stream containing interleaved inline children, fragmented custom events, late citations, `owlagent.harness.tool_progress`, `owlagent.desktop.overlay`, and `owlagent.browser.human_control` at every index; verify restored folding matches full-stream folding identically and none of the three transient events appear in `DisplaySnapshot.items` or `DisplayContinuation`.
-8. **Rejected response with closed call part:** Close a tool-call part, then preempt the model attempt or reject the response as truncated. Complete the same logical Run after recovery. Assert that no standard tool-call sequence or inferred pending call refers to the rejected response.
+## Conformance vectors
+
+1. **Wire inventory.** Validate all 31 event types and representative root, child, ACP and
+   realtime projections against the pinned schema. Preserve required nulls; omit null results.
+   Unknown closed fields are stripped on input, malformed known fields fail.
+2. **Lifecycle.** Accept a first-frame error, sequential Runs and one late error after finish.
+   Reject an open step at finish. Truncation cannot turn into cancellation or success.
+3. **Owners.** Reopen text with the same owner; reject a conflicting child tag. Give a reasoning
+   span and its message the same ID. Interleave equal step names under different owners.
+4. **Chunks.** Exercise required openers, root and sole-child resolution, ambiguity, conflicting
+   repeats, cross-family closure and every stand-aside event. Dropping an overlay leaves the
+   same durable item boundaries.
+5. **Snapshots.** Patch shared state from a child. Fail the second operation atomically and
+   recover by snapshot. Reconcile missing reasoning and activity roles and `replace: false`.
+   Check shallow metadata replacement with null preserved.
+6. **Calls.** Interleave two calls and an inline child with repeated provider labels. Reject a
+   response after part close. Only accepted calls receive canonical IDs and standard results.
+7. **Continuation input.** Round-trip ordinary frontend results and a mixed blocking batch on
+   their respective paths. Reject partial feedback, a resolved expired interrupt, incompatible
+   mixed delivery and unsupported provider-only suspension without invented input.
+8. **Visibility.** Reject encrypted-value rewriting and an orphaned result atomically. Return an
+   authorized artifact unchanged to its issuer. Drop a citation invalidated by redaction.
+9. **Accounting.** Include interrupted attempts and two inline children once. Exclude an async
+   child and predecessor usage while preserving separate Host records.
+10. **Fragments.** Split escaped quotes and four-byte characters, interleave owners and verify
+    complete envelope budgets. A missing terminal slice reports a gap without partial content.
+11. **Cut equivalence.** Cut after every visible frame, including within one conversion, across
+    open calls, fragmented events, late citations and transient observations. Restore equal
+    items with no transient state. A changed audience or corrupt continuation commits nothing.
+
+[agui]: https://docs.ag-ui.com/spec/1.0
+[schema]: https://docs.ag-ui.com/spec/1.0/schema.json
+[processing]: https://docs.ag-ui.com/spec/1.0/basic/processing
+[streaming]: https://docs.ag-ui.com/spec/1.0/basic/patterns/streaming

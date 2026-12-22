@@ -1,26 +1,24 @@
 # Run driver, steering, and recovery
 
-One `RunDriver` owns the transitions of a logical Run.
-It orders input acceptance, primary generation, tool settlement, recovery, and termination.
-Collecting a result, streaming observations, and continuing from a checkpoint all enter this driver.
-A Host controls authorization and persistence independently of the driver's local progress.
+One `RunDriver` orders input, primary generation, tool settlement, recovery and termination
+for a logical Run. Collection, streaming and checkpoint restoration use the same transitions.
 
 ## Units of execution
 
 | Unit            | Begins                                     | Ends                                                 |
 | --------------- | ------------------------------------------ | ---------------------------------------------------- |
 | Run             | Host admission with fresh `RunId`          | Local terminal settlement after cleanup              |
-| Step            | Preparation of one primary decision        | Response disposition or abandonment                  |
+| Step            | Primary preparation or batch restoration   | Response disposition or abandonment                  |
 | `ModelAttempt`  | Entry into cancellable primary model work  | Producer settlement and attempt cleanup              |
 | Tool batch      | Acceptance of a response requiring replies | Complete reply group or recorded pending obligations |
 | Owned execution | Admission by an execution owner            | Owner's terminal evidence                            |
 
 A Run retains its identity, bound context, usage accumulator, and accepted progress across attempts.
-Each primary generation receives a fresh `ModelAttemptId`.
+Each new unit of primary model work receives a fresh `ModelAttemptId`. A provider repair or
+fallback can start another metered generation inside that attempt.
 An attempt covers request hooks, streaming, response classification, and settlement of that model work.
 Its cancellation scope excludes tool execution, review, external waits, and child Runs.
 
-Provider-local repairs can make multiple provider requests inside one attempt.
 A compaction request or inference performed by a tool belongs to its own operation.
 It never becomes the primary preemption target merely because it uses the same Model.
 
@@ -31,28 +29,35 @@ stateDiagram-v2
     [*] --> Binding
     Binding --> Restoring: selected predecessor
     Binding --> Preparing: fresh input
-    Restoring --> Settling: pending batch
-    Restoring --> Preparing: ready history
+    Restoring --> Settling: rebind pending batch
+    Restoring --> Preparing: ready history or suspended generation
     Restoring --> Closing: incompatible or blocked
     Preparing --> Generating: step ready
     Generating --> Draining: preempt or interruption
     Generating --> Settling: accepted response
+    Generating --> Waiting: provider suspension
+    Waiting --> Closing: sealed suspension
+    note right of Waiting
+        A new Run restores a suspended generation
+        with a fresh attempt and resumed usage.
+    end note
     Draining --> Preparing: preempted
     Draining --> Recovering: eligible failure
     Draining --> Closing: terminal cause
     Recovering --> Preparing: continuation ready
     Settling --> Preparing: replies or more input
-    Settling --> Closing: output or suspension
+    Settling --> Waiting: deferred batch
+    Settling --> Closing: output or terminal failure
     Binding --> Closing: binding failure
     Preparing --> Closing: preparation failure
     Recovering --> Closing: cancelled or exhausted
-    Closing --> Terminal: ownership settled and cleanup complete
+    Closing --> Terminal: ownership classified and cleanup attempted
     Terminal --> [*]
 ```
 
 Cancellation and unrecoverable failure can enter closing from any active state.
 An active producer first drains or is fenced. An entered scope always follows its exit contract.
-A rejected admission creates no live driver. A Run that has started reports a single local outcome.
+A rejected Host admission creates no driver. Every admitted Run that settles has one local outcome.
 
 ### Start and restore
 
@@ -61,10 +66,26 @@ The driver validates the lineage, state, active capability data, and pending evi
 It applies each accepted deferred result once and preserves completed siblings.
 A restoration failure cannot fall through to a fresh conversation.
 
-The streaming entry point separates binding from consumption.
-Creating a stream does not start generation or invoke tools. The first drive request starts execution.
-Closing an unstarted stream releases any resources it acquired.
-A collecting caller drives the same stream to settlement.
+Creating a stream acquires bindings but starts no generation or tool work. The first drive
+request starts execution. Closing an unstarted stream releases acquired resources. A collecting
+caller drains the same stream.
+
+Emit `run_started` once after successful Run preparation, including for a zero-request Run.
+Binding or setup failure before that point produces a failed outcome without `run_started`;
+[AG-UI](15-ag-ui-stream-protocol-and-display.md) can project it as a first-frame `RUN_ERROR`.
+
+### Provider suspension
+
+An explicit [provider suspension](04-models-providers-and-output.md) closes the attempt with
+its original generation correlation, provider origin, continuation requirements, partial usage
+and pending inputs. Seal a `Waiting` cut and unwind to a suspended result. No open response
+becomes an accepted batch merely by suspending.
+
+A Host resumes by starting a fresh Run and attempt. Validate the exact predecessor, compatible
+route, current authority and [continued usage scope](14-usage-pricing-and-observability.md)
+with `resume_usage = true`. Continue the original generation without new admission or a second
+contribution. If validation fails, stop before dispatch. Keep queued inputs for the next legal
+request rather than changing the suspended request.
 
 ### Step and acceptance
 
@@ -81,27 +102,42 @@ If preemption wins, no call from that response dispatches.
 If acceptance wins, the batch keeps its obligations and subsequent steering follows settlement rules.
 A late provider update cannot cross that boundary and create a second disposition.
 
-[Output selection](04-models-providers-and-output.md) determines whether an accepted response yields a candidate.
-[Tool settlement](05-tools-permissions-and-deferred.md) determines which replies or pending requests it creates.
+[Output selection](04-models-providers-and-output.md) identifies eligible candidates.
+[Tool settlement](05-tools-permissions-and-deferred.md) determines replies and pending requests.
 The driver resolves queued input before sealing an otherwise final candidate.
 
 ## Steering admission
 
-`SteeringAdmission` specifies the caller's requirement for accepting one semantic input.
-`HandoffMode` describes the action selected at acceptance.
-`DeliveryEvidence` records what the driver can prove about that input afterward.
-These dimensions remain separate in both the API and observations.
+`SteeringAdmission` is the submission and its admission result event. The caller supplies a
+requested `HandoffMode`. The receipt records that mode, the actual action, submission identity
+and committed position. `DeliveryEvidence` tracks subsequent delivery independently.
 
-| `SteeringAdmission` | Readiness requirement                               | Selection when preemption is unavailable        |
-| ------------------- | --------------------------------------------------- | ----------------------------------------------- |
-| `Queued`            | Active accepting mailbox                            | Queue for the next eligible boundary            |
-| `BestEffortPreempt` | Active accepting mailbox                            | Queue once without waiting for unsupported work |
-| `StrictPreempt`     | Active mailbox, bound runtime and supported handoff | Wait within budget or reject                    |
+Before submitting, the authorized source supplies `(source, input_id)` for the semantic input
+and a `submission_id` for the offer. Scope both correlations to the lineage and source. The
+admission owner serializes duplicates: an identical retry returns the recorded disposition or
+joins the in-flight submission. Reusing an identity for different content, or a submission ID for
+a different request, conflicts. Another submission cannot enqueue an already pending or consumed
+input. The Host retains these correlations through its redelivery and recovery window. After
+retention loss, absence alone cannot establish eligibility to submit again.
 
-Strict admission requires a Host-supplied `ToolExecutionRuntime`, including during generation.
-A missing runtime rejects strict input immediately.
-Best effort without a runtime selects ordinary queueing.
-An invalid payload, closed Run, guard rejection, or exhausted readiness deadline remains a failure in every mode.
+| Driver state                                                                  | `Queued`                   | `BestEffortPreempt`        | `StrictPreempt`                 |
+| ----------------------------------------------------------------------------- | -------------------------- | -------------------------- | ------------------------------- |
+| Unstarted, binding or not yet accepting                                       | Wait for admission to open | Wait for admission to open | Wait for a supported action     |
+| Between steps, ready to use input now                                         | Queue                      | Queue                      | Queue for immediate preparation |
+| Active primary attempt, including request hooks                               | Queue                      | CancelAttempt              | CancelAttempt                   |
+| Transferable tool waits                                                       | Queue                      | ReleaseWait                | ReleaseWait                     |
+| Interruptible observation only                                                | Queue                      | YieldObservation           | YieldObservation                |
+| Active handoff accepting another input                                        | Queue                      | Join                       | Join                            |
+| Non-transferable call, pending approval or mixed batch with a blocking member | Queue                      | Queue                      | Wait for eligibility or reject  |
+| Recovery delay or preparation without a supported handoff                     | Queue when accepting       | Queue when accepting       | Wait for eligibility or reject  |
+| Sealed waiting or deferred cut, closing or terminal                           | Reject                     | Reject                     | Reject                          |
+
+Strict mode requires a Host-bound `ToolExecutionRuntime` even during generation. A known missing
+runtime rejects it immediately. Best effort without a runtime queues. While admission is closed
+temporarily, wait within the same budget. Invalid input, guard rejection or closure fails every mode.
+
+A mixed batch qualifies for immediate handoff only when every active blocking wait supports the
+selected transition. Later admissions in that batch retain the same eligibility checks.
 
 ### Readiness budget
 
@@ -110,14 +146,10 @@ It covers initial binding readiness, transitions through recovery, and waiting o
 A wake-up, spurious notification, or change of step never resets the deadline.
 A shorter caller deadline or cancellation takes precedence.
 
-Waiting leaves input with the caller. It reserves no queue position and requests no interruption.
-An unsupported call keeps its original ownership while strict admission waits.
-A timeout returns `steering_timeout`; closure or termination returns `run_not_active`.
-Neither outcome cancels the call or schedules a later submission.
-
-Readiness means the driver can select a legal handoff for its current state.
-An inactive mailbox, closing scope, or attempt still in a non-admitting transition cannot accept by prediction.
-Repeated requests during an existing handoff can share its signal when the input can join the same pending sequence.
+While waiting, ownership stays with the caller and active work continues. Waiting reserves no
+position. Expiry yields `steering_timeout`; closure yields `run_not_active`. Both leave the
+submission unaccepted. An existing handoff can accept another input only while it can join the
+same ordered sequence.
 
 ### Atomic acceptance
 
@@ -125,14 +157,14 @@ Validation, capacity preparation, and other potentially failing preparation prec
 At the acceptance boundary the driver performs one non-yielding critical section:
 
 1. Recheck liveness, caller cancellation, deadline, capacity, readiness, and active work ownership.
-2. Select the allowed `HandoffMode` and prepare the identity, enqueue position, and handoff signal.
+2. Choose the action for the requested `HandoffMode` and reserve the position and signal.
 3. Invoke the optional synchronous `before_accept` guard as the **last fallible action**.
 4. On guard success, enqueue exactly once and commit the selected handoff signal before yielding.
 
 The guard runs at most once per submission. It reads current Host authority synchronously,
 performs no I/O or reentrant driver operation, and returns approval or rejection.
-A readiness retry happens before guard invocation. Guard rejection ends the submission.
-No remaining allocation failure, asynchronous send, policy check, or deadline test can reject a successful guard before enqueue.
+A readiness retry precedes guard invocation. Rejection ends the submission; success leaves
+only infallible work before commitment.
 
 ```mermaid
 sequenceDiagram
@@ -147,29 +179,30 @@ sequenceDiagram
         H-->>D: authorized
         D->>D: enqueue and commit signal
     end
-    D-->>H: accepted identity and selected mode
+    D-->>H: accepted identity, requested mode and actual action
     D->>W: carry out handoff if selected
     W-->>D: settlement evidence
     D->>D: incorporate input at eligible boundary
 ```
 
-Caller cancellation observed before acceptance leaves no queued input.
-Cancellation after acceptance cannot retract the input, even if the caller misses the acknowledgement.
-An uncertain caller consults the accepted identity or Host delivery record before submitting again.
-An event sink, observer, or durable journal cannot veto an already committed enqueue.
+Cancellation observed before commitment leaves the input with its caller. After commitment,
+caller cancellation, a lost reply or observer backpressure cannot retract acceptance. Resolve an
+uncertain acknowledgement by the original submission identity.
 
-### Handoff modes
+### Handoff actions
 
-| Selected behavior                 | Driver action                                         | Preserved facts                            |
-| --------------------------------- | ----------------------------------------------------- | ------------------------------------------ |
-| Queue                             | Keep ordinary work running                            | Ordered pending inputs                     |
-| Preempt primary generation        | Signal cancellation once and drain the active attempt | Accepted prefix, usage and earlier batches |
-| Release eligible foreground waits | Request supported handoff for the current batch       | Invocation identity, review and ownership  |
-| Join an active handoff            | Append pending input to the same handoff              | Original signal and cleanup progress       |
+| Receipt action     | Observable result                                                                          |
+| ------------------ | ------------------------------------------------------------------------------------------ |
+| `Queue`            | Preserve input order for the next eligible boundary; between steps, prepare it immediately |
+| `CancelAttempt`    | Signal primary cancellation once and drain the attempt                                     |
+| `ReleaseWait`      | Request eligible batch wait release through the execution owner                            |
+| `Join`             | Append to the same handoff while its original signal and cleanup continue                  |
+| `YieldObservation` | End only the bounded observation, preserving the observed resource or child                |
 
-A supported immediate transition between steps can proceed directly to the next preparation with pending input.
-Strict admission never converts an unsupported handoff to an ordinary queue acknowledgement.
-Best effort makes its selection once; no catch-and-resubmit path creates a second enqueue.
+Strict mode permits `Queue` only at a boundary ready for immediate incorporation. Best effort
+selects once. [Child waits](08-delegation-and-external-acp.md) and
+[browser handback](11-multi-browser-and-live-desktop.md) can yield observation immediately
+without issuing a retained execution receipt.
 
 During primary generation, the driver fences the producer, drains model work, and normalizes eligible history.
 It starts replacement generation only after settling the old attempt.
@@ -183,29 +216,29 @@ The next primary step starts with ordinary foreground policy.
 
 An unsupported invocation keeps its owner even when a caller requests background execution.
 An auxiliary request inside a tool follows that tool's ownership.
-Repeated steering never issues another mutation, cancels an already transferred execution, or restarts attempt cleanup.
+Repeated steering cannot repeat a mutation, cancel transferred work or restart attempt cleanup.
 
 ### Delivery evidence
 
-| Evidence             | Required basis                                                    |
-| -------------------- | ----------------------------------------------------------------- |
-| Accepted             | Committed input identity and position in the Run                  |
-| Pending              | Accepted input without canonical incorporation evidence           |
-| Incorporated         | Matching input identity in the accepted canonical request history |
+| `DeliveryEvidence`      | Required evidence and action                                                                                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Accepted`              | The driver committed the input and its position. Track the original submission.                                                                            |
+| `Pending`               | An accepted input is still queued at the observed frontier. Preserve its place.                                                                            |
+| `Incorporated`          | The accepted canonical request contains the semantic identity. Keep it consumed across recovery.                                                           |
+| `ConfirmedNotDelivered` | The owner proves non-acceptance or final exclusion before incorporation, with no pending delivery left. Only then may policy authorize another submission. |
+| `Unknown`               | Acceptance or disposition cannot be established. Reconcile the original identity before considering resubmission.                                          |
 
-A handoff request proves neither completed interruption nor incorporation.
-The admission deadline ends at enqueue. It does not bound event delivery or the next model response.
-Durable acknowledgement is a separate Host fact, established only by a fenced commit.
-A Host can acknowledge persistence while local delivery evidence still says pending.
-Incorporation records canonical input, independent of provider receipt, generation, or display delivery.
+`Pending` refines acceptance; it does not reset it. Missing acknowledgement, worker loss or
+absence from an older cut cannot overturn known evidence. A caller with no authoritative answer
+reports `Unknown`. Durable publication is a separate Host fact. Neither a provider response nor
+display delivery is required to establish canonical incorporation.
 
-The driver consumes pending input in acceptance order at the next legal history boundary.
-It preserves the identity when an interrupted request already incorporated the input.
-A checkpoint retains accepted but unincorporated input under [continuation rules](07-checkpoints-context-and-compaction.md).
-There is no unconditional checkpoint write on enqueue.
+At the next legal boundary, incorporate queued inputs in acceptance order. Keep their identities
+through interruption. A [checkpoint](07-checkpoints-context-and-compaction.md) carries pending
+inputs at its own frontier; enqueue alone does not publish a cut.
 
 Terminal selection and admission share a fence.
-If acceptance wins, the driver continues with the input when possible, or reports it pending for explicit Host disposition.
+If acceptance wins, process the input or report it pending for explicit Host disposition.
 If closing wins, admission fails. A pending item cannot disappear behind a completed output.
 Cancellation stops automatic continuation; the Host decides any subsequent delivery.
 
@@ -218,7 +251,7 @@ An enabled policy defaults to five attempts per failure streak, including the fi
 
 ### Classification
 
-The driver classifies the cause at the primary model boundary, retaining specific causes through adapter wrapping.
+The driver classifies primary model failures using the specific cause preserved by the adapter.
 A more specific permanent cause takes precedence over a generic transient status.
 
 | Cause                                                                        | Disposition                                                |
@@ -239,9 +272,9 @@ A partial response alone supplies no transient classification.
 An explicit output limit rejects the response before output validation or ordinary tool dispatch.
 A retained raw context-limit cause overrides a generic length marker.
 A missing optional finish reason alone is not truncation.
-An explicit context failure enters [context management](07-checkpoints-context-and-compaction.md) only when eligible.
+Eligible context failures enter [context management](07-checkpoints-context-and-compaction.md).
 
-Tool errors, validator retries, usage limits, failed capabilities, and storage failures belong to their own boundaries.
+Tool, validator, limit, capability and storage errors follow their own failure policies.
 A provider-local exact repair belongs to [model projection](04-models-providers-and-output.md).
 The driver never classifies a failed tool's network operation as a failed primary model request.
 
@@ -253,7 +286,7 @@ Transient failures and output-limit continuations share this counter.
 `max_attempts = 1` permits the initial attempt and no replacement for failure.
 
 An accepted complete primary response resets the streak and backoff, including a response that requests tools.
-Headers, tokens, closed parts, rejected responses, successful auxiliary calls, and completed tool work do not reset it.
+Partial streams, rejected responses, auxiliary requests and tool results do not reset it.
 A steering preemption neither spends nor replenishes the budget.
 A failure already classified before steering keeps its charge.
 
@@ -264,25 +297,31 @@ Run-wide usage limits apply independently and can prevent an otherwise eligible 
 For one-based retry index `n`, the transient delay ceiling is `min(initial × 2^(n-1), maximum)`.
 The delay is sampled uniformly from half the ceiling through the ceiling.
 The default initial and maximum delays are one and thirty seconds.
-A zero delay setting disables waiting. Output-limit continuation uses zero delay and the same retry index sequence.
+Zero disables waiting. Output-limit continuation uses zero delay and the same retry index.
 All waits and continuation factories observe cancellation.
 
 ### Replacement generation
 
 1. Fence further updates from the failed attempt and settle its known usage.
-2. Preserve completed messages and normalize only the explicitly interrupted boundary under [history rules](01-messages-content-and-history.md).
-3. Retain pending input, completed replies, unresolved effects, and the selected Run bindings.
-4. Check budget and Run limits, wait when required, and obtain the continuation input.
-5. Prepare a fresh step and allocate a new attempt identity.
+2. Preserve completed messages. Normalize only the interrupted boundary under
+   [history rules](01-messages-content-and-history.md).
+3. Retain pending input, completed replies, unresolved effects and current Run bindings.
+4. Inspect provider-native activity. Reconcile the original operation or establish that the new
+   projection excludes any possible repeat. If neither is possible, stop with unresolved effect
+   evidence. A transient error or continuation prompt alone never permits replay.
+5. Check budgets and limits, wait when required and obtain the continuation input.
+6. Prepare a fresh step and allocate a new attempt identity.
 
 The default continuation asks for unfinished text without repetition, a complete replacement structured value
 or call rather than a suffix, and verification before repeating uncertain work.
-For truncated undispatched function calls it can name the tools and request smaller arguments or split operations.
+For truncated undispatched calls it can name the tools and request smaller or split operations.
 It excludes raw partial arguments and distinguishes output calls from executable tools.
 
 A configured prompt or factory takes precedence and receives the current retry index and safe cause.
-A failed factory ends recovery. Replacement generation keeps the chosen Model and output limit.
-It never reinjects consumed deferred results, repeats completed tools, or retracts observations already emitted.
+A failed factory ends recovery. Keep the selected route and output limit for replacement.
+Apply queued input once in acceptance order at the next legal boundary, after any required tool
+replies and before the new request is sealed. Preserve earlier observations, completed tools and
+consumed deferred results.
 
 ## Cancellation and teardown
 
@@ -293,19 +332,24 @@ Abandoning the owning Run stream initiates shutdown unless another explicit owne
 The driver settles its resources in causal order:
 
 1. Seal ordinary admission and fence late producers against the chosen closing boundary.
-2. Drain active model work and settle tool waits through completion, supported transfer, or recorded uncertainty.
+2. Drain model work and settle tool waits by completion, transfer or recorded uncertainty.
 3. Preserve known usage, pending input, call dispositions, and evidence needed for reconciliation.
 4. Leave entered scopes in [reverse lifecycle order](02-sdk-composition-and-capabilities.md).
 5. Finalize the outcome and release it to the terminal consumer.
 
-An owner applies its cleanup deadline. If work cannot drain, the driver fences late writes and records
-what remains outstanding under an identified owner or as an uncertain effect.
-A deadline cannot manufacture successful cleanup, verified non-dispatch, or rollback.
-A transferred execution can remain active after the Run terminates.
+When a cleanup deadline expires, fence late writes and identify each outstanding owner or
+uncertain effect. A transferred execution can outlive its Run. A deadline proves neither
+non-dispatch nor rollback.
 
-The terminal item follows required cleanup. No producer can append another Run item after it.
-An observer disconnect can prevent delivery without changing a settled effect.
-Host publication, optional post-run work, and later execution-owner notices use their own boundaries.
+After cause classification and all required cleanup attempts, a drained `HarnessRunStream`
+delivers exactly one `HarnessRunResultEvent`, including when cleanup failed or work remains
+under an identified owner. Preserve the primary cause and structured cleanup issues. A required
+cleanup failure turns otherwise clean completion or suspension into `failed`; cancellation stays
+`cancelled`. Preserve pending obligations on either path.
+
+The terminal item closes production. A crash, abandoned consumer or broken stream can leave
+[delivery](14-usage-pricing-and-observability.md#terminal-delivery) truncated. Never synthesize
+a missing outcome. Later Host publication and execution notices have their own boundaries.
 
 ## Terminal outcomes and SafeFailure
 
@@ -327,14 +371,12 @@ It cannot be reported as an observed clean cancellation.
 `SafeFailure` carries a stable category and code, safe explanatory text, allowed correlation,
 and relevant retry or effect evidence. A recovery hint is not authorization to replay.
 Private diagnostics retain underlying causes under Host access policy.
-Credentials, opaque reasoning, raw provider bodies, and unrestricted tool arguments stay out of public failures.
+Public failures exclude credentials, private reasoning, raw provider bodies and unrestricted arguments.
 
-Cleanup failure preserves an earlier primary cause and prevents an otherwise clean success.
-A cancellation retains its cancellation disposition and any cleanup issues.
-Readers preserve unknown safe codes as failures and use the category when supported.
-An unknown effect disposition remains unresolved across versions.
+Unknown safe codes remain failures within their category. Unknown effect dispositions remain
+unresolved across versions.
 
-## Conformance Vectors
+## Conformance vectors
 
 1. **Admission race.** Strict steering wakes twice during unsupported work, then expires.
    The guard never runs, input stays unaccepted, and the invocation continues once.
@@ -352,3 +394,14 @@ An unknown effect disposition remains unresolved across versions.
    The driver incorporates it or reports it pending; a submission after the fence is rejected.
 8. **Exit failure.** Cleanup fails after a valid answer. The terminal item follows all required exits,
    reports failure, and preserves the actual dispositions of previously dispatched work.
+9. **Lost acknowledgement.** Lose a successful submission reply. Resolve the original identity;
+   an identical retry returns its evidence with one guard call in total. Different input conflicts.
+   A missing record after loss stays `Unknown` until the owner proves non-delivery.
+10. **Observation yield.** Immediate steering releases a browser handback wait without a retained
+    execution. Queued steering leaves that same wait intact.
+11. **Suspension.** Resume a confirmed provider suspension with fresh Run and attempt identities
+    but the same accounting contribution. Reject a missing usage scope before provider contact.
+12. **Uncertain native work.** Lose a stream after a native action. A transient classification
+    alone cannot schedule a replacement that repeats the action.
+13. **Pre-start failure.** Binding fails on first drive. A drained stream reports a single failed
+    terminal without `run_started`. Cancelling during cleanup retains cancellation and cleanup issues.

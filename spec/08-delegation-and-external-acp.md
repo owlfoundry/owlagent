@@ -27,20 +27,18 @@ accounting.
 
 A declared edge sets context projection, identity derivation, and limit ceilings. Parent input
 can project selected history, an explicit summary, or only the requested task according to that
-edge. Source annotations and instruction authority survive the projection. A requested summary
-is not access to raw parent history; selecting parent task context is not a grant to copy
-credentials, provider clients, or unrelated state.
+edge. Preserve source annotations and instruction authority. A summary-only edge carries the
+summary alone. The Host supplies authorized resources separately from projected content.
 
-Each child receives a fresh `RunId` on invocation. A new child continuation starts with a fresh
-`ThreadId`; linked resume preserves the exact child Thread. A child instance can carry
-parent/edge provenance without sharing identity with the parent. Derive child authority from the
-approved edge and the fresh bindings. Inheriting a stable actor claim, when selected, is not
-inheriting its Environment or browser capabilities.
+First creation allocates a fresh child `ThreadId` and `RunId`. Each continuation advances the
+same child Thread under a new `RunId`. Restoring a parent restores its references; a child
+advances only on a separately admitted invocation. The child retains parent and edge provenance.
+Its authority comes from the approved edge and fresh bindings, including explicit resource
+grants even when the child shares the parent's actor identity.
 
-Captured `RunConfiguration` and the cost policy propagate to inline children. The child uses its
-own effective definition and edge ceilings and its own usage ledger; a Host's effective
-constraints can narrow admitted work. Shared policy does not mean the parent's counters absorb
-the child's requests. Attributed usage and display rollup follow
+Inline children inherit the captured `RunConfiguration` and cost policy. Each applies its own
+definition, edge ceilings and any narrower Host limits, and records usage in a separate ledger.
+Attributed usage and display rollup follow
 [Usage, pricing, and observability](14-usage-pricing-and-observability.md) and
 [AG-UI stream protocol and display](15-ag-ui-stream-protocol-and-display.md).
 
@@ -64,9 +62,10 @@ sequenceDiagram
 Inline `delegate` runs to a completed child frontier before returning its result. An opaque
 inline reference identifies this continuation within the parent state. `resume_subagent`
 resolves that exact reference, stable child name, and compatible stored definition identity
-before advancing it. A misleading or unknown reference fails before child dispatch. Competing
-advances of the same inline child cannot both modify its continuation; separate eligible
-children may run independently.
+before advancing it. Admission claims the expected child frontier exclusively. An unknown or
+stale reference, or a competing advance of the same frontier, fails before child dispatch. A
+caller retrying after a conflict must first select the current frontier. Separate eligible
+children may advance independently.
 
 The nested `HarnessState` stores child identity, canonical history, versioned state, and
 references under the parent checkpoint. If externalized, its ref closure includes both its own
@@ -96,11 +95,16 @@ failure contract; unexpected deferral becomes a bounded child failure. A pending
 never converted into parent deferred input, and `resume_subagent` consumes new child input, not
 deferred feedback.
 
-Parent interruption cancels the inline stack and awaits its owned cleanup under the normal Run
-contract. It preserves the latest complete safe child frontier, subject to parent checkpoint
-selection. An effect that escaped the stack remains governed by the admitted execution/effect
-owner and evidence; child cancellation is not rollback. A child that needs durable waiting,
-independent scheduling, or deferred human decisions uses `SubagentOperator`.
+Parent interruption cancels the inline stack and drains owned work under the Run cleanup
+budget. Report the child failure or cancellation and the last complete safe child cut available
+to the selected parent checkpoint. With no such cut the interrupted advance supplies no
+resumable state. An earlier complete cut remains usable only after reconciling later effects.
+
+Correlate each escaped effect with its original child invocation, target and operation under
+[effect recovery](06-execution-ownership-and-effect-recovery.md). A parent publication failure
+can leave the child cut behind native work. Recover the original result or retained owner first;
+keep an unresolved mutation fenced even when the selected cut predates it. A child needing
+independent scheduling or deferred human decisions uses `SubagentOperator`.
 
 Forward each child observation with original child Run/Thread provenance. The display adapter
 projects `subagentRunId` without treating the child output, tool returns, or `RUN_FINISHED` as
@@ -149,23 +153,26 @@ stateDiagram-v2
     Accepted --> Running
     Accepted --> Terminal: Settled before start
     Running --> Waiting: Supported child suspension
-    Waiting --> Running: Authorized continuation
+    Waiting --> Running: New Run in the same execution
     Running --> Terminal: Completion, failure, cancellation, or loss
     Waiting --> Terminal: Cancelled, expired, or lost
 ```
 
-If admission is uncertain, the Host reconciles the original request using durable identity or
-its backend's idempotency evidence before allowing a replacement. The originating `CallKey`
-assists correlation; a provider's bare tool label does not deduplicate work. A confirmed
-rejection before admission creates no child receipt. Acceptance may be followed by failure to
-start, loss of the worker, or a normal terminal outcome. A successful result follows the Host's
-child completion and checkpoint acknowledgement contract.
+The operator binds an admission identity to the parent lineage, originating `CallKey`, operation,
+child plan and, for linked resume, exact predecessor execution and checkpoint. Repeating that
+identity with the same request recovers the original disposition; changed operands conflict.
+A durable Host fences competing writers at the selected child head. Only its current owner can
+publish an advance. An uncertain admission blocks replacement until the operator establishes
+acceptance or non-admission under the original identity.
+
+Rejection before admission creates no child receipt. An accepted execution can fail to start,
+lose its worker, or reach a normal terminal outcome. Success follows the Host's child completion
+and checkpoint acknowledgement contract.
 
 A Host supporting deferred child tools retains the exact suspended requests and child checkpoint
-under the child's authority. It validates feedback and resumes the child directly. A suspend
-event, parent tool result, or child execution receipt is not the canonical pending batch. Parent
-history never invents a child's approval, and child suspension does not suspend the parent
-stack.
+under the child's authority. It preflights the complete feedback against the pending batch and
+continues the waiting execution under a fresh child Run and the same `ExecutionId`. The parent
+can proceed independently. A child receipt or suspend event cannot supply the pending batch.
 
 Wait expiry or an immediate-steering handoff of a top-level wait releases observation and leaves
 the child running. A queued parent input does not preempt that wait. `steer` distinguishes
@@ -182,9 +189,9 @@ does not close the operator or terminate accepted child work.
 
 The operator can let a compatible independent worker survive parent loss, or record loss when
 the execution owner is gone. A persisted execution record alone cannot restart a lost child.
-Restore uses current authorization, exact retained checkpoint, and a new Run identity. Linked
-async `resume` names a resumable execution, retains child Thread and stable roster identity,
-validates the fresh definition against the checkpoint, and produces a new execution ID with a
+A linked `resume` starts a distinct execution from a resumable predecessor, preserving child
+Thread and stable roster identity. It validates current authority and the fresh definition
+against the exact retained checkpoint, and allocates a new `RunId` and `ExecutionId` with a
 `resumed_from` link. If the Host offers independent child-definition configuration, only
 separately authorized selection can replace it and must remain within current edge ceilings.
 
@@ -198,27 +205,26 @@ operator's explicit cleanup policy, independently of ordinary Run closure.
 
 ## External Agent Client Protocol sessions
 
-The `acp` feature supplies a client for [ACP v1](https://agentclientprotocol.com/). The peer
-owns its agent loop, authentication, transcript, and native session progression. It is never
-adapted to `Model`: a peer prompt can run multiple of its own model and tool steps. The Host
-owns placement, current authority, negotiated callbacks, session association, retention, and
-delivery. The native model/tool loop is not run for the peer's own turns.
+`owlagent-harness/acp` supplies a client for [ACP v1](https://agentclientprotocol.com/).
+The peer owns its agent loop, authentication, transcript and native session progression. A
+prompt turn can span multiple peer model and tool steps. The Host owns placement, authority,
+negotiated callbacks, session association, retention and delivery.
 
-| Surface                | Responsibility                                                                  |
-| ---------------------- | ------------------------------------------------------------------------------- |
-| `AcpSessionRuntime`    | Initialize a connection; manage admitted session and prompt lifetimes           |
-| `LocalStdioTransport`  | Own local process pipes, separate stderr, and settle the owned process tree     |
-| `StreamChannel`        | Use Host-provided connected streams under a single admitted channel             |
-| `AcpEnvironmentClient` | Route file and terminal callbacks through the current prompt's Environment view |
-| `AcpHostToolBridge`    | Expose authorized prepared tools over the selected MCP integration              |
-| Observation channel    | Carry root and recognized child updates independently of callback authority     |
+| Surface               | Responsibility                                                              |
+| --------------------- | --------------------------------------------------------------------------- |
+| Session client        | Initialize a connection; manage admitted session and prompt lifetimes       |
+| Local stdio           | Own local process pipes, separate stderr, and settle the owned process tree |
+| Connected streams     | Use a single admitted Host channel                                          |
+| Environment callbacks | Route files and terminals through the current prompt's Environment view     |
+| Host tool bridge      | Expose authorized prepared tools over the selected MCP integration          |
+| Observation channel   | Carry root and recognized child updates independently of callback authority |
 
 ### Connection, session, and prompt
 
 ```mermaid
 sequenceDiagram
     participant H as Host
-    participant R as AcpSessionRuntime
+    participant R as Session client
     participant A as ACP peer
     H->>R: Open transport and bind Thread/configuration
     R->>A: initialize
@@ -232,25 +238,30 @@ sequenceDiagram
     R-->>H: Settled prompt outcome
 ```
 
-Use advertised peer capabilities and profile features. With a saved session, prefer
+Initialize each connection with numeric `protocolVersion: 1`. Verify the peer's selected
+version, capabilities, required authentication and any negotiated extension profile before
+session use. An incompatible version or missing requirement fails setup. Only a fresh admission
+without a saved association requests `session/new`. With a saved session, prefer
 `session/resume` when supported and use `session/load` when load is the advertised recovery
 path. Neither absent support nor a failed negotiated recovery quietly creates a new session.
 Updates replayed by `session/load` remain historical and are excluded from the new prompt's live
 observations. The Host records a peer session association independently of `HarnessState` and
 checks Thread, peer, and configuration compatibility when restoring it.
 
-A resident connection can serve successive prompts for one admitted association. Each prompt
-carries one fresh binding and callback authority. Concurrent prompts that would violate the
-admitted turn boundary fail without replacing the active correlation. Session close, when
-negotiated, requires an idle session and releases session scope without necessarily closing the
-carrier. Closing the connection revokes its admissions. A connected resident process may have an
-Environment scope independent of any prompt's callbacks.
+A resident connection serves one Thread and configuration association at a time. Bind each
+prompt to its connection incarnation, native session, outstanding `session/prompt` request and
+fresh callback scope. Admit one prompt at a time. A competing prompt fails without disturbing
+the active one. Check callback session and capture the current turn on receipt; check that same
+turn again at dispatch. Reject stale callbacks and quarantine late updates. If turn attribution
+is ambiguous, retire the connection before another prompt.
+
+Negotiated session close requires an idle session and can leave the carrier open. Connection
+close revokes all admissions. A resident peer's own Environment scope can outlive its callbacks.
 
 A local transport uses actual ACP stdin/stdout pipes, isolated from bounded Environment command
 output; stderr is diagnostic. The trusted Host selects executable and inherited environment. It
-closes the child input and settles owned descendants on transport close. `StreamChannel`
-consumes an already connected channel rather than provisioning a host, searching processes, or
-treating replayed output as a live transport.
+closes the child input and settles owned descendants on transport close. For remote placement
+the Host supplies a connected channel and its lifetime contract.
 
 ### Steering and cancellation
 
@@ -260,27 +271,39 @@ where the primary extension is absent. Unavailable steering reports unsupported.
 delivered operation cannot be sent again through a different extension, requeued as a new
 prompt, or treated as a rejection. Verify delivery evidence at the level the peer exposes.
 
-`session/cancel` dispatch reports a local request; the peer's prompt stop reason and settlement
-distinguish completion from cancellation. Locally abandoning the prompt awaiter revokes the
-binding and invalidates reuse when the turn cannot safely drain. Late permissions are denied,
-and already admitted effects settle under their original scope. Cancellation never rolls back
-provider effects by implication.
+Follow the [ACP prompt turn](https://agentclientprotocol.com/protocol/v1/prompt-turn):
+
+1. Fence new callbacks when cancellation wins. Send `session/cancel` for the active session and
+   answer every pending `session/request_permission` with outcome `cancelled`, distinct from
+   selecting a denial option. Discard later decisions for those prompts.
+2. Drain correlated updates through the original prompt response. Already admitted actions
+   settle with their original scope and evidence. Dispatch of cancellation alone proves neither
+   peer stop nor rollback.
+3. Preserve the peer's stop reason. `end_turn` completes the turn; `cancelled` confirms a stop.
+   Report `max_tokens`, `max_turn_requests` and `refusal` as distinct non-completion outcomes.
+   A racing completed turn keeps its actual disposition.
+4. On timeout, broken transport, abandonment without a safe drain or missing terminal evidence,
+   revoke the binding and prohibit connection reuse. Preserve uncertain delivery and effects;
+   resume only through a newly negotiated association.
 
 ### Callback authority and Host tools
 
-`AcpEnvironmentClient` matches the peer's paths against an authorized aggregate view using
+The client matches the peer's paths against an authorized aggregate view using
 [Environments and operations](09-environments-and-operations.md). The Host configures the path
 correspondence. Terminal selectors are prompt-scoped; bounded output and truncation are reported
 independently of completion. Missing filesystem, terminal, approval, or elicitation authority
 does not escalate to the resident peer's own placement authority.
 
-`AcpHostToolBridge` snapshots discovery metadata for setup and idle use. Discovery is not
-invocation authority. `tools/call` requires a current admitted root prompt, resolves the exact
-prepared target, and applies current argument, policy, permission, and effect checks. A tool
-withheld from the prompt remains unavailable even if previously advertised. Tools requiring
-approval use the Host's inline callback; if it cannot resolve authorized feedback, the bridge
-refuses execution instead of suspending an ACP turn into Harness deferred state. Explicit async
-external work is governed by its normal retained execution contract.
+The Host tool bridge snapshots discovery metadata for setup and idle use. During a prompt,
+`tools/list` reflects its prepared catalog. `tools/call` requires an admitted root prompt,
+resolves the exact prepared target and applies current argument, policy, permission and effect
+checks. A previously advertised tool now withheld returns `isError: true` and guidance to skip
+it. An unknown name returns a JSON-RPC parameter error. Grouped members remain behind proxy
+controls.
+
+The bridge resolves approvals through the Host's inline callback. If authorized feedback is
+unavailable, refuse execution without suspending the ACP turn. Explicit async external work
+follows its normal retained execution contract.
 
 | Bridge transport | Admission rule                                                                      |
 | ---------------- | ----------------------------------------------------------------------------------- |
@@ -288,8 +311,9 @@ external work is governed by its normal retained execution contract.
 | Stdio MCP        | Host-selected local forwarding endpoint with the same dispatcher and tool authority |
 | MCP-over-ACP     | Negotiated peer profile binds each call to the admitted root session                |
 
-Discovery names in the bridge fit a 45-character wire budget, leaving space for peer namespacing
-within a 64-character model name. Valid names within budget retain their spelling. Longer or
+The bridge reserves space for peer namespacing by limiting each exported name to 45 characters.
+The [ordinary MCP client](13-mcp-codeact-and-connectors.md) instead budgets 64 characters for
+the whole projected name. Valid bridge names within budget retain their spelling. Longer or
 invalid names receive stable compact aliases; an alias collision fails preparation. A call
 resolves the alias to its exact underlying authority identity, not to a best-effort name match.
 A peer-supplied anchored tool ID can correlate an execution; an ambiguous tool label or fallback
@@ -304,10 +328,8 @@ Host's authored input separately from peer echoes containing projected context. 
 extension updates can be ignored or delivered through an explicitly negotiated adapter; they
 cannot silently change prompt bindings or canonical Host history.
 
-Use standard ACP v1 message envelopes with ACP's numeric `protocolVersion: 1` during
-initialization. Additional feature state lives in negotiated metadata or extension messages. The protocol's session transcript and ACP callbacks are separate
-from [AG-UI display](15-ag-ui-stream-protocol-and-display.md). Replaying protocol events or
-reconstructing display does not reopen an ACP session or issue another prompt.
+The [AG-UI adapter](15-ag-ui-stream-protocol-and-display.md) consumes authorized observations.
+Rebuilding a display leaves the peer session and its prompt position unchanged.
 
 ## Conformance vectors
 
@@ -338,3 +360,12 @@ reconstructing display does not reopen an ACP session or issue another prompt.
 11. **Uncertain steer.** The negotiated steering send fails after possible delivery. The runtime
     reports unknown and does not send again as text, as a new prompt, or through another
     extension.
+12. **Inline conflict.** Race two advances from one child cut. One enters; the loser dispatches
+    nothing. Interrupt the winner after dispatch but before capture. Restoration reconciles the
+    original effect before using the prior cut; without a complete cut the child is not resumable.
+13. **Deferred child.** Continue a waiting execution once with fresh bindings. A stale writer
+    cannot publish. A later linked resume has a new execution ID; duplicate admission returns it.
+14. **ACP drain.** Cancel with two pending permission requests. Both receive `cancelled`.
+    A final tool update belongs to the old turn. A missing prompt response retires the channel.
+15. **Bridge authority.** Invoke a previously listed but now withheld tool, then an unknown
+    tool. The first reports a tool error, the second a parameter error. Neither dispatches.

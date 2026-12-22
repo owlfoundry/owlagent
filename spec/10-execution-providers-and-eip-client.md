@@ -7,11 +7,9 @@ native adapters expose the smaller Files and Shell surface.
 
 [Environments and operations](09-environments-and-operations.md) owns routing and effective
 action permissions. This chapter owns the fixed-target provider boundary and the EIP client
-compatibility contract. Upstream
-[Envd specifications](https://github.com/converge-ai-labs/agent-foundation/tree/main/spec/a13n-envd)
-and the
-[EIP v1 IDL](https://github.com/converge-ai-labs/agent-foundation/tree/main/proto/a13n-envd/eip/v1)
-own native protocol behavior and exact wire shapes.
+compatibility contract. The upstream [Envd specifications][envd] and [EIP v1 IDL][idl] own
+native protocol behavior and wire shapes. A client release records the reviewed upstream
+revision for the IDL, generated descriptors, carrier profiles and conformance fixtures together.
 
 ## Fixed-target execution
 
@@ -39,12 +37,9 @@ execution-owned clients, observations, protocol Sessions or attachment leases ac
 ownership. It does not destroy a container, terminate an unrelated daemon, or renew management
 resources.
 
-The provider boundary is database-free. A Host may use a durable store for provisioned state,
-binding authority, and Session recovery without passing transactions, principals, or database
-handles into the provider. Execution is not I/O-free: it can use filesystem, network,
-subprocess, and authorized vendor calls to access the selected target. A Host can prepare an
-explicit resource through `EnvironmentSource` before passing its fixed-target connector; those
-management effects remain outside connector logic.
+The Host persists provisioned state, binding authority and Session recovery evidence. Its
+`EnvironmentSource` can prepare the selected resource before supplying a fixed-target connector.
+The connector receives scoped access inputs and owns only execution I/O.
 
 ### Configuration, identity, and state
 
@@ -65,12 +60,12 @@ owner epochs.
 
 ### Execution backend boundary
 
-| Backend                | Feature      | Native access and ceiling                                                       |
-| ---------------------- | ------------ | ------------------------------------------------------------------------------- |
-| `DirectLocal`          | `env-local`  | Host-selected local Files and Shell, under process account and declared limits  |
-| `Envd`                 | `envd`       | EIP-based access; general OS sandbox, egress, ports, Computer, and metrics path |
-| Optional native Docker | `env-docker` | Vendor-native Files and Shell on one existing container                         |
-| Optional native E2B    | `env-e2b`    | Vendor-native Files and Shell on one existing sandbox                           |
+| Backend                | Feature                       | Native access and ceiling                       |
+| ---------------------- | ----------------------------- | ----------------------------------------------- |
+| `DirectLocal`          | Built into `owlagent-harness` | Local Files and Shell under the process account |
+| `Envd`                 | `owlagent-harness/envd`       | EIP execution, isolation, ports and Computer    |
+| Optional native Docker | `owlagent-harness/docker`     | Files and Shell on an existing container        |
+| Optional native E2B    | `owlagent-harness/e2b`        | Files and Shell on an existing sandbox          |
 
 Actual actions and limits come from the activated backend and Host policy. Direct Local does not
 become an OS sandbox because model-visible paths are scoped. Native Docker or E2B does not
@@ -89,26 +84,35 @@ calls or a different target.
 ## EIP v1 wire contract
 
 `owlagent-envd-client` implements JSON-RPC 2.0 control and each carrier's binary data mapping.
-The checked EIP v1 service IDL contains 152 RPCs and expresses method, scope, errors, replay
-classification, and framing metadata. Protobuf defines the IDL and code-generation input;
-neither gRPC nor ProtoJSON is the EIP wire format. The client uses the canonical EIP JSON
-profile, including field presence, discriminators, method names, and typed error pairs. Native
-file bytes are streamed as raw bytes, not embedded as protobuf or JSON file payloads.
+The reviewed IDL is the code-generation input. Validate the complete method inventory against
+its artifacts: wire names, Device or Session scope, typed errors, replay and admission classes,
+transfer direction and framing. Test canonical field presence, discriminators and error pairs
+with upstream fixtures. EIP uses its own JSON profile, neither gRPC nor ProtoJSON. Binary
+transfers carry raw bytes.
 
-The client maintains no parallel handwritten catalog that competes with upstream IDL. Validate
-compatibility using the shared method inventory, wire fixtures, descriptor rules, and carrier
-profiles rather than a product-specific negotiation of version strings. EIP v1 identifies the
-source namespace; `initialize` does not negotiate an alternate protocol after rejection. Ignore
-additive response fields as the EIP profile permits. Unknown methods cannot satisfy exact
-required capabilities. Known unavailable methods and malformed fields fail explicitly.
+EIP v1 names the source schema. `initialize` verifies compatibility without negotiating an
+alternate version. Reject duplicate advertised method names before ignoring unknown names.
+Accept compatible additive response fields. Reject unknown typed discriminators and distinguish
+unknown methods from known but unsupported ones.
 
-Control uses one bounded request and result/error envelope, no batch or application
-notifications. Each in-flight ID is correlated in its Device or Session scope and is distinct
-from `OperationId`. A Session selector is routing data, not a credential. Validate response
-routing before payload admission; malformed correlated Session payloads can fail that Session
-without closing siblings. Framing corruption that prevents routing fails the carrier. A
-cancelled local waiter does not make an outstanding request ID safe to reuse until its
-correlation settles.
+Expose the intersection of client, carrier or proxy, Device, applicable Session and Host
+capabilities. Check every required method against that intersection. Apply the smallest
+applicable request, response and frame limits, including selectors and framing. Advertise the
+effective response budget on each control request. Reject oversized sends before dispatch and
+an inadequate binary frame capacity at initialization, preserving native descriptor evidence.
+
+Control uses one bounded request and result/error envelope, without batching or application
+notifications. Device calls, including `initialize`, `session.open` and the browser methods,
+omit Session selectors and epochs. Session requests carry `eip_session` and `eip_owner_epoch`;
+responses echo `eip_session`. Only `session.attach` proposes a newer epoch. The selector is
+routing data, not a credential.
+
+Correlate outstanding request IDs within Device or Session scope on the original carrier,
+independently of `OperationId`. Check the route before decoding the payload. Never deliver a
+wrongly routed response by ID alone. Isolate a malformed correlated response to its scope;
+unrouteable framing corruption fails the carrier. Cancellation releases the local waiter but
+preserves correlation until settlement or carrier failure. A late response can update original
+evidence only; it cannot satisfy a new call.
 
 ### Replay classes and evidence
 
@@ -163,12 +167,9 @@ flowchart LR
 
 ### EIPD transfer profile
 
-WebSocket and stdio use EIPD binary profile 1. The 24-byte network-order header contains magic,
-version, kind, terminal status, Session length, handle length, stream offset, and payload
-length. It is followed by the Session selector, transfer handle, and payload in that order.
-Validate checked lengths before buffer admission and route to the exact attachment, Session,
-handle, and direction. Scope resets to the affected transfer when it can be identified safely;
-malformed framing that defeats routing fails the carrier.
+WebSocket and stdio follow [EIPD binary profile 1][carriers]. Validate header and aggregate
+lengths before allocation and route to the exact attachment, Session, handle and direction.
+Reset an identifiable broken transfer; fail the carrier when safe routing is impossible.
 
 `ATTACH` and `ATTACHED` establish one attachment before data. Non-empty `CHUNK` frames advance
 contiguous byte offsets. A sender stops after eight uncredited chunks; payload-free `CREDIT`
@@ -178,10 +179,23 @@ before `END`. Backpressure is per transfer: control, cancellation, keepalive, an
 Sessions retain bounded progress. HTTP translates that capacity behavior into raw-body
 backpressure without extra credit requests.
 
-A finite reader follows `END` with consumer drain, byte-count and digest verification, and
-explicit `file.close_reader`. `END` alone is producer completion; there is no reader `END_ACK`.
-Abandonment resets or deletes the attachment under the carrier rules; a cleanup
-acknowledgement is not acceptance of content.
+Finite readers drain through `END` or HTTP body completion and verify byte count and SHA-256
+before accepting content. Readers have no `END_ACK`. Use the close method matching the resource:
+
+| Resource              | Close method                   | Completion evidence                         |
+| --------------------- | ------------------------------ | ------------------------------------------- |
+| File                  | `file.close_reader`            | Finite transfer verified                    |
+| Computer observation  | `computer.close_observation`   | Image verified; geometry expires separately |
+| Live screen           | `computer.close_screen_stream` | Capture stopped and reader released         |
+
+The [screen stream][computer] carries `ESF1` records. A record can cross EIPD chunks or HTTP
+body boundaries; one chunk can contain parts of several frames. Bound each header and JPEG,
+check frame sequence and geometry, and reject partial trailing records. Credit tracks bytes.
+There is no finite-file digest. Detach ends capture; a reattached Session opens a new reader.
+
+On abandonment use the scoped RESET or HTTP transfer DELETE even after buffered delivery.
+Distinguish cleanup failure from accepted content and keep uncertain capacity charged until
+its owner confirms release.
 
 A writer receives `END_ACK` after sealing its uploaded candidate. It publishes the destination
 only through explicit `file.commit_writer`. RESET, typed abort, or Session cleanup can reclaim
@@ -216,10 +230,11 @@ sequenceDiagram
 `initialize` verifies expected Device identity and learns the generation and capabilities
 without opening a Session. Only an explicit trusted registration workflow omits expected
 identity. `session.open` checks the verified Device/generation, exact required methods,
-authorized configuration, and resolved cwd. Before readiness, only EIP's permitted readiness and
-Session control calls are valid. Publish ordinary operations only after the readiness result and
-Session descriptor match the admission. A lost open response can leave an unclaimed Session; do
-not automatically open another to disguise it.
+authorized configuration and resolved cwd. Until initial readiness, admit only
+`environment.readiness`, `session.keepalive`, `session.attach`, `session.detach` and
+`session.close` within the Session. Publish ordinary operations only after `ready` is true and
+the returned Device, generation and Session match the authorized descriptor. A lost open
+response can leave an unclaimed Session. Reconcile it before another acquisition.
 
 A Session owns native commands, output resources, operation receipts, and transfer capacity. It
 has one current attachment owner epoch independent of Host publication fences and Device
@@ -231,11 +246,11 @@ transfer handles and pending response delivery do not.
 ### Reattach, retire, and close
 
 Persist the takeover epoch before sending `session.attach`, and verify the returned descriptor
-and readiness before publishing operations. A lost attach response retains the reserved epoch;
-query or advance it under the same Host authorization rather than assuming the previous owner
-stayed active. Verify that immutable descriptor facts are unchanged and allowed methods and
-limits have not widened. A failed validation releases the newly acquired attachment without
-retargeting work.
+and readiness before publishing operations. On a lost attach response, retain the reservation
+and fence both unverified owners. Reconcile from authoritative Host evidence or reserve and
+persist a strictly newer epoch for another authorized attach to the same Session. Verify that
+immutable descriptor facts are unchanged and methods and limits have not widened. On failed
+validation release only the newly acquired attachment under its own fence.
 
 Active borrowers keep the Session under current ownership, including quiet periods. Keepalive,
 carrier liveness, command output, and Session idle or maximum lifetime are separate facts. Final
@@ -247,9 +262,10 @@ end on EOF and need not survive Host loss.
 
 Exact retained recovery opens no successor. Ordinary authorized acquisition can open a successor
 only after verified loss of the stored Session or an explicit Host retirement/reset. Verify the
-responder's Device and generation in absence evidence; a stale route or replacement generation
-cannot attest that the original owner is gone. A previous HTTP handshake alone does not identify
-the later responder behind a mutable route. Successor acquisition never relaunches old commands.
+responder's Device and generation on `session_expired` or `session_not_found` from attach or
+close. Missing identity evidence on a mutable route leaves absence unverified, even after an
+earlier HTTP handshake. A replacement generation cannot attest to the old Session. Successor
+acquisition never relaunches old commands.
 
 ### Reconciling the original operation
 
@@ -264,10 +280,11 @@ the later responder behind a mutable route. Successor acquisition never relaunch
    terminal result. A missing/collected receipt or handle leaves the effect unresolved when no
    stronger evidence exists.
 
-Observation and cancellation use their own fresh request correlation and bounded capacity. Stuck
-data transfers cannot make eligible control and reconciliation requests depend on the same
-consumed window. A Host records retained result and cleanup evidence independently of EIP
-resource release.
+Keepalive has dedicated capacity. Controls such as `operation.cancel`, release and close have a
+bounded reserve distinct from reconciliation. Reconciliation can use ordinary capacity or its
+own reserve. Neither stalled binary transfers nor polling may exhaust control progress.
+Cancellation and observation use fresh correlation. Preserve the native cancellation response
+separately from actual termination and resource cleanup.
 
 ## Device browser tunnel
 
@@ -276,7 +293,7 @@ Agent's browser scope. The low-level EIP client exposes the four Device methods 
 accepted `a13n.cdp.v1` tunnel to ordered CDP messages. The Host authorizes the Device/attachment
 and upgrade, chooses whether it may prepare or stop a browser, and owns transport admission. The
 CDP consumer lives in the [browser subsystem](11-multi-browser-and-live-desktop.md); Harness
-bridges the path only when both `browser` and `envd` are enabled.
+bridges this path only with both `owlagent-harness/browser` and `owlagent-harness/envd`.
 
 | Method             | Slot contract                                                                             |
 | ------------------ | ----------------------------------------------------------------------------------------- |
@@ -285,20 +302,24 @@ bridges the path only when both `browser` and `envd` are enabled.
 | `browser.open_cdp` | Accept one Host-issued token for the prepared slot and initiate outbound upgrade          |
 | `browser.stop`     | Disconnect or stop the selected slot; only owned managed browser processes can be stopped |
 
-Preparation belongs to the authorized reverse EIP attachment. It can require local human
-approval (the upstream `awaiting_approval` window is at most 120 seconds) or an Envd-managed
-browser launch. An unclaimed prepared slot expires after 30 seconds.
-Opening is acceptance of the upgrade attempt, not connection success. Host token admission binds
-the single-use secret to the exact Device, generation, carrier attachment, and slot. Reconcile a
-lost lifecycle response by describing the slot, never by blindly issuing a new open or stop. An
-attached human-owned browser is not an Envd-managed process.
+The [Device browser profile][browser] owns preparation modes, approval and expiry windows,
+upgrade authentication, message framing, deadlines and liveness. Envd alone attaches locally,
+launches managed processes and implements `disconnect` versus `stop`.
 
-On a compatible reverse-WebSocket deployment, Envd dials the same configured URL with the
-separate `a13n.cdp.v1` subprotocol. Binary messages carry one flag byte and 1–262,143 payload
-bytes; bit 0 marks END. Each nonfinal chunk has exactly 262,143 payload bytes. A direction
-carries one contiguous logical message at a time. At END, reassemble and validate one UTF-8 CDP
-message of at most 32 MiB. Invalid flags, size, UTF-8, or timeout close the tunnel under its
-profile; do not replay undelivered chunks.
+1. Verify the expected Device and generation. Read the current slot, including when idle.
+   `prepare`, `open_cdp` and `stop` require `expected_slot`. New preparation rotates it and
+   binds the claim to the exact reverse EIP attachment. A same-mode request on the current
+   active slot observes progress. A stale slot, conflicting mode or second open conflicts.
+2. Observe `prepared` before opening. The Host first registers a single-use tunnel token for
+   the Device, credential, generation, attachment and slot, then requests `browser.open_cdp`.
+   On the separate `a13n.cdp.v1` upgrade, validate those facts and consume the admission once.
+3. Match the authenticated socket and accepted `opening` response in either order. Publish the
+   transport only after both match, or authoritative slot reconciliation establishes the lost
+   acknowledgement for that same opening. A socket alone never selects a browser.
+4. On rejection, timeout, slot change or attachment loss, revoke pending admission and close
+   unmatched or late sockets. Reconcile a lost lifecycle reply with `browser.describe` before
+   any new action. The client delivers complete ordered CDP messages from an accepted tunnel;
+   a failed message closes the tunnel without replay.
 
 Tunnel loss alone leaves the EIP carrier and Sessions usable. Loss or revocation of the owning
 EIP attachment tears down its browser tunnel and detaches affected EIP Sessions under their
@@ -334,4 +355,14 @@ browser scope's lifecycle.
    leaves sibling Session operations usable. Carrier loss clears tunnel admission without
    replaying chunks.
 10. **Feature separation.** The EIP client works without a browser dependency; a browser scope
-    without `envd` does not expose the Device tunnel bridge.
+    without `owlagent-harness/envd` does not expose the Device tunnel bridge.
+11. **Reader boundaries.** Split a live frame across chunks and combine two in one body read.
+    Close each reader by resource kind. Reattach starts a fresh stream, not an old frame tail.
+12. **Late upgrade.** Deliver a socket before the opening reply, then revoke the attachment.
+    The late reply cannot publish the socket or transfer admission to a successor slot.
+
+[envd]: https://github.com/converge-ai-labs/agent-foundation/tree/main/spec/a13n-envd
+[idl]: https://github.com/converge-ai-labs/agent-foundation/tree/main/proto/a13n-envd/eip/v1
+[carriers]: https://github.com/converge-ai-labs/agent-foundation/blob/main/spec/a13n-envd/03-transports-and-sessions.md
+[computer]: https://github.com/converge-ai-labs/agent-foundation/blob/main/spec/a13n-envd/10-computer-use.md
+[browser]: https://github.com/converge-ai-labs/agent-foundation/blob/main/spec/a13n-envd/12-browser.md

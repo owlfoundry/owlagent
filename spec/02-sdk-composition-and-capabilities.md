@@ -1,15 +1,13 @@
 # SDK composition and capabilities
 
-`Agent<D, O>` gives an application a typed dependency input `D` and a validated output `O`.
-It uses the same process-local `AgentDefinition`, Run bindings, and driver as a Host that selects Agents by name.
-The type boundary sits at registration, invocation, and result extraction.
-The execution loop handles a heterogeneous collection of Models, tools, and capabilities through their public contracts.
+`Agent<D, O>` accepts dependencies of type `D` and returns validated output of type `O`.
+Typed and erased callers share one `AgentDefinition` and execution loop. Registration,
+invocation and result extraction provide the type boundary.
 
 ## SDK surface
 
-A caller defines the Agent once, supplies dependencies and input for each Run, and chooses how to consume it.
-A text Agent with no custom dependencies can use the default dependency and text output contracts.
-A typed Agent can accept the same message forms and participate in the same steering and continuation protocols.
+Define an Agent once, supply dependencies and input per Run, then choose streaming or collection.
+A text Agent can use default dependency and text output contracts.
 
 | Surface                   | Caller supplies                                                | Observable contract                                        |
 | ------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -25,9 +23,9 @@ A collecting call drains the same execution that a streaming call exposes increm
 The caller chooses one consumption path for an invocation.
 Reading a terminal result or converting it to the typed view never starts another Run.
 
-A completed result exposes the validated output, its correlation, and the public history and usage views.
-Suspension exposes continuation obligations. Failure exposes a safe cause. Cancellation preserves its own disposition.
-None of those alternatives requires a fabricated `O`, including when `O` itself accepts a null value.
+Completion exposes validated output, correlation, public history and usage. Suspension carries
+continuation obligations; failure carries a safe cause. Cancellation has its own disposition.
+Only completion carries `O`, including when `O` permits a null value.
 
 ### Typed registration
 
@@ -38,22 +36,23 @@ they never appear as model-supplied parameters.
 
 1. Registration verifies the tool identity, schema compatibility, and required dependency type.
 2. Preparation projects the registered schema into the selected Model's supported surface.
-3. The [tool pipeline](05-tools-permissions-and-deferred.md) validates the effective input and invokes the registered callable.
+3. The [pipeline](05-tools-permissions-and-deferred.md) validates the input and invokes the callable.
 4. The result projection produces canonical return content under the same output policy as an erased tool.
 
 Type erasure preserves tool identity, policy metadata, scheduling constraints, and validation semantics.
 A conversion failure before dispatch has no tool effect.
-A conversion failure after dispatch preserves the original execution evidence and cannot justify calling the tool again.
+After dispatch, a conversion failure preserves execution evidence and cannot justify a retry.
 
-The output registration binds the decoder and validators to the [output contract](04-models-providers-and-output.md).
-A typed value becomes available only after the driver accepts it inside the loop.
-An erased Host can inspect the accepted public representation without repeating validation or executing user code again.
-A mismatched typed view fails extraction and leaves the original outcome intact.
+The [output contract](04-models-providers-and-output.md) binds the registered decoder and validators.
+The driver accepts the typed value inside the loop. A mismatched view fails extraction and
+leaves the result intact. An erased Host can inspect any available public representation.
+For valid non-JSON output, the [display adapter](15-ag-ui-stream-protocol-and-display.md)
+marks `owlagent.result_omitted` without changing the typed outcome.
 
 ## Immutable definitions
 
-`AgentDefinition` describes one process-local behavior. Its identity distinguishes the Agent from a particular Run,
-Model route, user principal, and display label. It can be shared by concurrent Runs.
+`AgentDefinition` identifies reusable behavior independently of a Run, Model route, principal
+or display label. Concurrent Runs can share a definition.
 A Host that changes behavior creates a new definition and selects it at a new admission boundary.
 
 | Definition owns                                      | Run binding supplies                                 |
@@ -67,7 +66,7 @@ A Host that changes behavior creates a new definition and selects it at a new ad
 
 Definitions can hold executable code and immutable registration data.
 A captured resource shared across Runs must explicitly support that sharing and isolate per-Run authority.
-Definitions exclude mutable conversation state, live Run contexts, approval decisions, and active transport sessions.
+Conversation state, live contexts, approval decisions and active sessions stay outside the definition.
 A checkpoint references behavior identity where required; it never serializes executable definitions.
 
 `HarnessBuilder` validates the complete contribution set before exposing a definition.
@@ -77,15 +76,9 @@ A failed build leaves earlier definitions usable and publishes no partially comp
 
 ### Host configuration
 
-A Host maps its configuration to registered constructors, named resources, and typed options.
-Configuration selects from code the application compiled and registered.
-OwlAgent has one `Capability` contract, with no separate dynamic `Plugin` layer or runtime code loader.
-An identifier in a file, model response, or checkpoint cannot resolve an arbitrary executable.
-
-The Host validates resource names and resolves its selection before binding.
-A configuration reload affects subsequent admissions. A running invocation keeps its captured definition,
-subject to current authorization and resource revocation at the owning boundary.
-A display label, alias, or catalog entry never substitutes for a missing required binding.
+The Host selects compiled, registered constructors and typed options. All extensions use one
+`Capability` contract. Configuration, model output and checkpoints cannot load arbitrary code.
+Resolve named resources against the current Host bindings before use.
 
 Override rules are field-specific:
 
@@ -106,10 +99,10 @@ An explicit instance identity distinguishes repeated configurations of the same 
 An ID identifies its owner across binding and continuation; changing a description leaves it intact.
 Reusing an ID for an unrelated meaning requires explicit state compatibility handling.
 
-The builder expands composite contributions in their declared order.
-Ordering is deterministic across builds with the same inputs and independent of lookup iteration.
-A required dependency must resolve in the effective composition.
-Cycles, duplicate expansion, and order constraints that cannot be satisfied fail the build.
+The builder expands contributions in declaration order and verifies unique identities and all
+required dependencies. Resolve a stable topological order: among contributions whose predecessors
+are satisfied, choose the earliest declaration. Missing dependencies, duplicate expansion, cycles
+or contradictory order constraints fail construction.
 
 A capability can provide several Toolsets or share a declared collaborator with another capability.
 Wrapping a Toolset for discovery retains its owning capability and Run binding.
@@ -122,19 +115,33 @@ The Harness does not expose another capability's private mutable state through a
 
 ## Binding a Run
 
-`RunBindings` captures the inputs and live services that turn a definition into one authorized execution.
-The Host supplies the binding scope. The Harness validates required contracts before invoking dependent behavior.
-A convenience call supplies local defaults only for resources the application explicitly permits it to provide.
+`RunConfiguration` captures the effective limits and options at admission. Permitted overrides
+replace defaults; independent restrictions intersect, including limits inherited by a child.
+`RunBindings` supplies the live authority and services for that invocation. Reload affects later
+admissions. Revocation and tighter resource policy take effect at the owner before further use.
 
-| Binding group            | Examples                                                       | Lifetime                   |
-| ------------------------ | -------------------------------------------------------------- | -------------------------- |
-| Identity and authority   | `ThreadId`, `RunId`, principal, cancellation and limits        | Admitted Run               |
-| Application dependencies | Typed `D`, authorized metadata and policy inputs               | Bound invocation           |
-| Model access             | `RunModelResolver`, credential sources and profile constraints | Authorized requests        |
-| Work ownership           | `ToolExecutionRuntime`, reviewers and interaction services     | Run or explicit transfer   |
-| Resources                | Environment, browser, memory and object access                 | Granted scope              |
-| Continuation             | Selected predecessor, state blob access and resume evidence    | Validated lineage          |
-| Observation              | Event sink, usage reporter and diagnostics                     | Declared observation scope |
+| Input or service                   | Owner and requirement                                            | Absence or restriction                                          |
+| ---------------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------- |
+| `ModelCostCapability`              | Builder selects one immutable policy, including explicit opt-out | Missing or conflicting policy fails build                       |
+| `allowed_hosts`                    | Host egress ceiling in the captured configuration                | Inherit policy; reject adapters unable to enforce it            |
+| `deferred_tools_supported`         | Host and mode must support suspension                            | Disable when absent and in every inline child                   |
+| Admission scope                    | Host binds Thread, Run, principal, limits and cancellation       | Reject missing required identity or authority                   |
+| Dependencies and metadata          | Host binds the declared `D` and authorized inputs                | Use a declared default or fail binding                          |
+| Model routes and credentials       | Host binds a Model, resolver or catalog route                    | Reject unsupported choices before generation                    |
+| `model_call_check`                 | Host selects a per-generation admission check                    | Local limits still apply; missing mandatory check fails binding |
+| `usage_reporter`                   | Host may require direct durable accounting                       | Local accounting only, or binding failure if required           |
+| `ToolExecutionRuntime`             | Host binds retained work and strict steering                     | Foreground only; reject required transfer                       |
+| Reviewers and interaction handlers | Host binds collaborators required by tool policy                 | Apply declared failure policy; no implicit approval             |
+| Resource access                    | Host scopes Environments, browsers, memory and objects           | Reject missing required resources; omit optional capabilities   |
+| Continuation                       | Host selects predecessor, blobs and resume evidence              | Missing required evidence blocks restore                        |
+| `BoundarySink`                     | Host selects required publication cuts                           | Local progress only; block transitions requiring publication    |
+| `EffectGate`                       | Host supplies the required intent policy for managed effects     | A missing required gate blocks dispatch                         |
+| Public observation and diagnostics | Host chooses optional audiences and sinks                        | Local execution remains available without observers             |
+
+[Accounting](14-usage-pricing-and-observability.md) defines generation and reporting obligations.
+[Execution ownership](06-execution-ownership-and-effect-recovery.md) and
+[checkpoint publication](07-checkpoints-context-and-compaction.md) define the two acknowledgement
+boundaries. A convenience call can provide local defaults only with application permission.
 
 The Harness exposes an `AgentContext` over the active bindings.
 Tools and capabilities see the current identities, cancellation, allowed services, and relevant state.
@@ -158,14 +165,17 @@ flowchart TD
     Build[Build and validate] --> Definition[Immutable definition]
     Definition --> Bind[Validate bindings and stage state]
     Bind --> Enter[Enter Run scope]
-    Enter --> Step[Prepare step and surface]
+    Enter -->|fresh decision| Step[Prepare step and surface]
+    Enter -->|restored batch| Resume[Rebind pending targets]
+    Resume --> Batch[Settle output and tools]
     Step --> Attempt[Enter model attempt]
     Attempt --> Leave[Settle and leave attempt]
-    Leave -->|accepted response| Batch[Settle output and tools]
+    Leave -->|accepted response| Batch
+    Leave -->|exit failure or suspension| CloseStep
     Leave -->|recover or preempt| CloseStep[Leave step]
     Batch --> CloseStep
     CloseStep -->|continue| Step
-    CloseStep -->|candidate| Exit[Unwind Run scope]
+    CloseStep -->|candidate or failure| Exit[Unwind Run scope]
     Enter -->|entry failure| Exit
     Exit --> Terminal[Deliver terminal outcome]
     Terminal -. Host settlement .-> Post[Optional post-run session]
@@ -182,10 +192,17 @@ flowchart TD
 | Run exit         | Finalize candidate data and release owned resources          | Cleanup complete or failure recorded        |
 | Post-run         | Optional Host-invoked work on settled facts                  | Independent session outcome                 |
 
-A step covers preparation, model work, and the disposition of that response.
-A replacement generation prepares a fresh step after the previous attempt and step exit.
-A provider-local repair operates within one attempt.
-Tool execution, approval waits, and output validation lie outside the model attempt.
+A fresh step prepares one primary decision. Provider-local repair stays in the attempt. Response
+acceptance commits the canonical response and opens its slots before attempt exit; tool work,
+review and output validation follow successful exit. If a required exit fails after acceptance,
+stop dispatch, settle identifiable failures and retain exact outstanding obligations. Driver recovery
+enters a fresh step only after both attempt and step exit.
+
+A restored pending batch enters fresh Run scope and a settlement-only step. Prepare and validate
+its target bindings under current authority, then apply the [feedback](05-tools-permissions-and-deferred.md).
+Skip the original semantic input factory, request hooks and attempt lifecycle. Preserve completed
+siblings, run step exit once and either close or prepare a new primary decision. A restored
+provider generation instead enters a new attempt against its saved continuation.
 
 Entries run in composition order. Exits run in reverse order for successfully entered scopes.
 For contributions A then B, the observable sequence within a scope is A enter, B enter, B exit, A exit.
@@ -199,19 +216,15 @@ It cannot change a known dispatch into non-execution or reopen a settled scope.
 
 ### Transformations and observations
 
-A hook that transforms semantic input returns a replacement for validation before use.
-A hook that transforms a candidate result returns a complete candidate under the same output,
-correlation, state, and pending-work constraints as the original.
-A short circuit still passes these checks and unwinds all entered scopes.
+Validate a transformed input before use. Every replacement candidate, including a short circuit,
+passes the output decoder, validators, correlation, state and pending-work checks before acceptance.
+An unchanged accepted candidate keeps its validation evidence through collection and extraction.
+All entered scopes unwind on either path.
 
-A wrapping contribution can invoke its continuation at most once.
-It cannot start the inner driver again after a failure or replay an invocation to obtain a different output.
-[Run recovery](03-run-driver-steering-and-recovery.md) owns the decision to generate again.
-
-Observation hooks receive immutable facts and can emit validated, attributed extensions.
-They cannot rewrite prior items, manufacture a terminal event, or suppress a required ownership record.
-Presentation-only changes belong to [display projection](15-ag-ui-stream-protocol-and-display.md).
-The Host decides which public observations it persists and delivers.
+A wrapper may invoke its continuation at most once. [Run recovery](03-run-driver-steering-and-recovery.md)
+controls replacement generation. Observation hooks receive immutable facts and emit validated,
+attributed extensions. Only the driver can close the stream or record execution ownership.
+The Host selects public observations for persistence and [display](15-ag-ui-stream-protocol-and-display.md).
 
 A required hook failure enters the owning scope's failure path.
 Cleanup errors preserve the primary cause and any effect evidence.
@@ -249,8 +262,8 @@ The Harness stages the complete set of namespaces before making restored state a
 4. Preserve inactive entries, including their version and opaque payload, without loading their code.
 5. Validate the full staged result and install it as one consistent view.
 
-Migration is a data transformation. It cannot dispatch a tool, consume an approval, or acquire a provider session.
-An unknown active version without a migration, a malformed active payload, or cancellation rejects the whole activation.
+Migration transforms data only. Tool dispatch, approval consumption and provider sessions are
+forbidden. An unsupported active version, invalid payload or cancellation rejects activation.
 The original checkpoint and all previously installed namespaces remain unchanged.
 
 An inactive entry round-trips even when the current definition lacks its decoder.
@@ -270,17 +283,18 @@ when bound capabilities declare post-run work. Cancellation or missing terminal 
 The Host invokes it explicitly after its own settlement boundary or discards it.
 A session is single-use and absent from continuation state.
 
-The session receives settled identities, authorized result views, captured facts, and Host settlement metadata.
+The session receives settled identities, authorized results, captured facts and Host settlement metadata.
 It invokes the participating bound capabilities in reverse order without reopening Run resources.
 Ordinary hook failures are collected after the remaining hooks run. Cancellation stops the session.
 Neither outcome changes the delivered Run result, its usage ledger, or its continuation.
 
-Optional follow-up inference requires a separately permitted model binding and usage scope.
-A replayable prefix preserves the original origin and disclosure constraints.
-Follow-up work cannot dispatch the main Agent's tools or append to its canonical history.
-An ineligible prefix yields no replay, even if an older request happened to be eligible.
+A follow-up may reuse the last settled primary request prefix only when the captured parts are
+complete, the origin and disclosure rules still hold, and the Host permits that exact replay.
+If it fails those checks, omit replay entirely. Follow-up inference requires its own model
+binding, generation admission and usage scope. It cannot invoke the main Agent's tools or append
+to the settled history.
 
-## Conformance Vectors
+## Conformance vectors
 
 1. **Typed parity.** A typed and an erased invocation use the same tool schema and validator.
    Both reject invalid arguments before dispatch; collecting a result invokes no second validator.
@@ -296,3 +310,9 @@ An ineligible prefix yields no replay, even if an older request happened to be e
    The active definition stays fixed and the resource owner still enforces a revoked grant.
 7. **Post-run separation.** A delivered result exposes a session. The last registered hook fails.
    Earlier hooks still run, another invocation is rejected, and the delivered result stays unchanged.
+8. **Pending restore.** Resume two approved calls with one completed sibling. Enter the fresh Run
+   once, settle the saved batch without an input factory or synthetic attempt and preserve the sibling.
+9. **Committed response.** An attempt exit fails after acceptance. Keep the call identities and
+   failure dispositions, stop new dispatch and unwind the step before emitting the failed result.
+10. **Replacement.** Replace a validated candidate with an invalid value. Validation blocks it;
+    extracting the unchanged original typed view alone performs no additional validation.

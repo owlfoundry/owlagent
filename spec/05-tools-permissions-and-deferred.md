@@ -17,10 +17,13 @@ The actual target keeps its identity and execution constraints through every pre
 | Discovery control       | Harness presentation                            | Bounded directory result or forwarded invocation            |
 
 `ToolIdentity` names a registered target for policy and routing.
-A managed tool keeps its stable `tool_id`. Other local tools derive identity from the stable source and original name.
-Ordinary source identities use `tool/<source-id>/<original-name>`; local MCP uses `mcp/<source-id>/<original-name>`.
-Each variable segment is independently percent-encoded so a separator cannot change the namespace.
-MCP requires a stable source ID. An unnamed ordinary source uses `native`.
+Managed tools keep their stable `tool_id`. Other local tools use `tool/<source-id>/<original-name>`
+or, for local MCP, `mcp/<source-id>/<original-name>`.
+Encode each nonempty segment separately from its exact UTF-8 bytes. Preserve ASCII letters,
+digits and `-._~`; encode every other byte as `%` plus two uppercase hex digits. Thus `/`, `%`
+and `*` become `%2F`, `%25` and `%2A`. Compare canonical strings without decoding separators,
+case folding or Unicode normalization. MCP requires a stable source ID. An unnamed ordinary
+source uses `native`.
 
 A display rename, group, or provider prefix preserves identity.
 The trusted registration supplies policy metadata, ownership, and effect declarations.
@@ -48,21 +51,22 @@ A Toolset cannot depend on an incomplete view of siblings prepared earlier in th
 5. Resolve supersession from the complete surviving candidate set.
 6. Apply direct, proxy, and supported native discovery presentations.
 7. Build any [CodeAct catalog](13-mcp-codeact-and-connectors.md) from this effective inventory.
-8. Check final names, schemas, control collisions, policy support, and output declarations; freeze the surface.
+8. Check final names, schemas, controls, policy support and output declarations.
 
-The surface retains the exact source binding and target mapping behind each visible route.
-The Model sees only the advertised schema projection.
-A changed credential, revoked resource, or disconnected server can still stop dispatch.
-A new source or renamed tool cannot enter an already advertised step.
-A subsequent step prepares a fresh surface.
+Freeze the source and target mapping behind each advertised schema until that step ends.
+Current grants or a disconnect can still stop dispatch. Prepare a new surface for the next step.
 
 ### Deferred support and supersession
 
-`defer` describes a declaration that needs a supported pending-work path.
-It is independent of lazy schema discovery and foreground wait release.
-When unsupported, the Harness removes such tools and their now-inapplicable guidance before discovery.
-A dynamically requested approval then resolves to denial; a dynamic external deferral resolves to failure.
-The driver can continue with those replies without inventing a suspended Run.
+`defer` means the tool needs a pending-work path, independently of discovery or wait release.
+Remove unsupported declarations and their guidance before discovery. For dynamic requests:
+
+| Scope                                                   | Unresolved request                                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Run supporting deferral                                 | Preserve a pending approval or external request                                      |
+| Run without deferral                                    | Deny a dynamic approval; fail a dynamic external request                             |
+| [Inline child](08-delegation-and-external-acp.md)       | Disable suspension; unexpected child deferral becomes a bounded child failure        |
+| [Nested CodeAct call](13-mcp-codeact-and-connectors.md) | Resolve inline or fail the callback; the interpreter cannot suspend for a later turn |
 
 A managed function can declare `superseded_by_tool_ids` with exact managed target IDs.
 The resolution set contains all eligible managed functions after deferred filtering and before supersession.
@@ -75,8 +79,7 @@ Every candidate uses the same set, independent of iteration order.
 - External, provider-native, output, and unmanaged tools neither declare nor satisfy these relations.
 - A later denial or health failure never restores a superseded route in the same step.
 
-Supersession simplifies a prepared inventory. It cannot resolve a name collision or choose a more permissive fallback.
-Guidance specific to an omitted function disappears with it.
+Supersession cannot hide an ambiguous registration. Omit guidance tied to a removed function.
 
 ## ToolSearch
 
@@ -109,28 +112,32 @@ and appends the unchanged local name. Outer provider prefixing follows this tran
 For example, `(a_, b)` becomes `a_u__b`, while `(a, _b)` becomes `a___b`.
 The effective directory supplies the inverse mapping; callers need not guess a split point.
 
-Overlapping selections, nested groups, duplicate pairs, conflicting descriptions, or control collisions fail preparation.
+Reject overlap, nested groups, duplicate pairs, conflicting descriptions and control collisions.
 A partial group selection leaves unselected tools direct.
 A configured group cannot activate an absent source or import a parent's tool inventory.
 Search, listing, description, dispatch, and deferred feedback all use the same scoped directory.
 
 ### Discovery and forwarding
 
-Discovery ranks exact local or canonical names first, then keyword matches with deterministic tie-breaking.
-An explicit group filter applies before matching. A blank query browses the directory.
-A page reports its representation, entries, total matches, and next offset or exhaustion.
-Summary results omit full schemas. Full results contain complete definitions within the response budget.
-An oversized definition produces an explicit size error instead of a truncated executable schema.
+Apply the group filter first. Rank exact local or canonical names ahead of keyword matches.
+Within a rank, sort by canonical grouped name in ascending UTF-8 byte order. A blank query
+browses all eligible entries in that order.
 
-A well-formed miss reports unavailability and invites rediscovery on that surface.
-It discloses no other surface's inventory, dispatches no target, and consumes no target retry allowance.
-Malformed control input follows ordinary correction rules.
+A page identifies the prepared directory, query, filter and representation. Its zero-based
+offset counts entries in that result, not bytes. Report total matches and the next unreturned
+offset or exhaustion. The end offset yields an empty final page. Reject negative, out-of-range
+or stale offsets; a changed directory requires a fresh query. Return bounded summaries or whole
+definitions. If the next definition cannot fit even on an empty page, report a size error.
+
+A well-formed miss invites rediscovery in the current scope without dispatch or a target retry
+charge. Malformed control input follows ordinary correction rules.
 
 `call_tool` resolves a single target and invokes the normal pipeline with its original identity.
 The proxy envelope and the target have distinct argument contracts and usage attribution.
-The envelope is sequential in a model batch. Only the actual target enters the execution runtime.
-It keeps its own sequencing, approval, timeout, output policy, and retry accounting.
-A target error maps back to the outer call without spending a second correction allowance for the envelope.
+The envelope is sequential in a model batch. At top level only the target enters the execution
+runtime. Inside CodeAct the outer runner retains ownership. The target keeps its own sequencing,
+approval, timeout, output policy and retry accounting. A target error maps to the outer call
+without a second correction charge.
 
 A provider's native tool search can coexist for a disjoint ungrouped inventory.
 A grouped member cannot simultaneously be directly callable or advertised through native search.
@@ -146,6 +153,7 @@ flowchart TD
     P -->|admissible input| V[Validation]
     P -->|deny| R[Reply without dispatch]
     P -->|wait| A[Pending approval]
+    A -->|decision| P
     V -->|effective values covered| O[ObjectRef substitution]
     V -->|changed authority required| A
     V -->|invalid| R
@@ -154,25 +162,34 @@ flowchart TD
     D --> F[Output policy]
     F --> C[Correlated reply]
     D -->|external result needed| E[Pending external request]
+    E -->|validated feedback| F
 ```
 
 The Harness enforces this order for direct functions and actual local targets reached through wrappers.
 An extension can contribute checks within a stage, never bypass a mandatory stage.
-Provider-native tools and [output declarations](04-models-providers-and-output.md) follow their own settlement paths.
+Native tools and [output declarations](04-models-providers-and-output.md) have separate settlement paths.
 An external declaration reaches an external request boundary without a local function invocation.
 A stage with no applicable transformation passes its input through; an external declaration alone
 never requests server-side object expansion. A terminal external result still passes through output policy.
 
 ### Permissions and review
 
-The front gate resolves the target and checks the relevant execution and disclosure permissions.
-It uses the bounded call envelope, declared schema, requested arguments, and available passive scope facts.
-A deny precedes custom argument validation, resource reads, object substitution, and dispatch.
-A syntactically undecodable envelope cannot identify an executable invocation.
+Resolve the real target from the bounded envelope, declared schema, requested arguments and
+passive scope facts. An undecodable envelope cannot identify a dispatch. Deny before custom
+validation, resource preparation or object reads. Once policy permits preparation, obtain the
+minimum authorized target evidence needed for review, such as an incarnation, frame identity,
+object digest and size. Metadata checks precede approval where required; privileged object bytes
+remain unavailable until final coverage succeeds.
 
-`ToolPermissions` selects exactly one rule: exact identity, longest matching namespace prefix ending in `.*` or `/*`,
-then `*`, then the configured default. `inherit` resolves the tool's declared default.
-The ordinary local default is `allow`. Resource grants and obligatory tool checks still apply.
+`ToolPermissions` selects exactly one rule, in order:
+
+1. Exact, case-sensitive canonical identity.
+2. Longest namespace prefix ending in `.*` or `/*`. Match the literal separator and a nonempty
+   descendant on the encoded identity. A wildcard is special only in the rule's final position.
+3. Global `*`, then the configured default.
+
+`inherit` selects source policy directly, skipping broader rules. Ordinary local tools default to
+`allow`. Resource grants and mandatory tool checks still apply.
 
 | Mode     | Front-gate behavior                                                 |
 | -------- | ------------------------------------------------------------------- |
@@ -181,11 +198,11 @@ The ordinary local default is `allow`. Resource grants and obligatory tool check
 | `ask`    | Require a correlated approval for the operation                     |
 | `review` | Obtain the selected assessment and apply the configured risk policy |
 
-Installing a reviewer alone does not select `review`.
-MCP annotations influence inherited defaults only under explicit Host policy;
-they never override a concrete permission rule or supply a resource grant.
-Blocking external tools support admission or denial, not local execution review or local approval modes.
-An incompatible declaration fails preparation.
+Installing a reviewer alone leaves the selected mode unchanged. For local MCP, match the
+original unprefixed native name in its canonical source identity. Apply the
+[MCP annotation rules](13-mcp-codeact-and-connectors.md) only for inherited defaults under
+explicit Host policy. A concrete permission rule wins. Blocking external tools support admission
+or denial; incompatible local review or approval modes fail preparation.
 
 A `ToolReviewer` assesses risk. The policy decides the consequence.
 The request carries the actual identity, redacted arguments, schema, relevant task context,
@@ -193,16 +210,15 @@ source correlation, and bounded prior evidence. It excludes credential values, p
 raw unrelated history, live handles, and object bytes unavailable before authorization.
 A nested call inherits the issuing response's provenance, independent of concurrently completing calls.
 
-The assessment supplies an ordered risk level (`low`, `medium`, `high`, `extra_high`) and an optional bounded reason.
+An assessment supplies ordered risk (`low`, `medium`, `high`, `extra_high`) and an optional bounded reason.
 Review policy selects the most specific matching rule, using the same identity precedence as permissions.
-Omitted fields inherit the global threshold and action. Risk at or above the threshold triggers denial or approval.
+Omitted fields inherit global settings. Risk at or above the threshold triggers denial or approval.
 A lower assessment adds no restriction. A reviewer cannot override a denial or approve its own request.
 A required reviewer that fails, times out, or cannot assess the complete required input follows the declared
 failure policy without silently approving the operation. Reviewer inference has its own usage attribution.
 
-Previous review facts can inform a later assessment. They never serve as the current approval.
-The Harness distinguishes a policy recommendation, a confirmed human decision, a dispatch observation,
-and an actual tool result. A string saying “approved” establishes none of them.
+Previous assessments are context for review. A new approval requires a correlated decision
+from an authorized party.
 
 ### Validation and effective arguments
 
@@ -221,7 +237,7 @@ object selection, or other reviewed meaning cannot inherit approval for the earl
 A semantic no-op can retain its evidence. A changed proposal receives a new decision or denial.
 The final coverage check uses the validated values without invoking a transforming validator twice.
 
-An override is a new proposal for policy purposes. It passes current checks even when attached to a positive decision.
+An override requires current policy checks even when attached to a positive decision.
 When review depends on a value available only after conversion, the front gate reserves that decision
 and the coverage check obtains the assessment on the final proposal before any privileged read.
 A failure returns a bounded correction or denial under the relevant retry budget.
@@ -236,14 +252,14 @@ A text string outside a declared field remains text.
 
 Substitution preserves the approved object identity and the expected value type.
 A missing or denied object stops dispatch. Partial resolution never invokes a function with missing values.
-A replacement that would reinterpret bytes as an unreviewed command or destination requires separate authority.
+Interpreting bytes as an unreviewed command or destination requires separate authority.
 [Object and media access](12-memory-objects-and-media.md) owns transport, lifetime, and disclosure policy.
 
 ### Dispatch and sequencing
 
-The dispatch boundary checks cancellation, remaining budgets, current target authority, and ownership.
-A permission decision can become stale before the effect. The resource owner enforces the final operation grant.
-The Harness invokes the selected Toolset once for the admitted execution and records known dispatch evidence.
+Recheck cancellation, remaining budgets, target authority and ownership at dispatch. A managed
+effect crosses the [before-effect gate](06-execution-ownership-and-effect-recovery.md#before-effect-gate).
+Invoke the selected Toolset once for the admitted execution and record known evidence.
 
 Independent calls can run concurrently. A sequential call waits for earlier applicable work,
 runs without later calls crossing it, and releases the barrier at its defined settlement boundary.
@@ -257,7 +273,7 @@ reconciliation, and the evidence required for safe replay.
 
 ### Output policy
 
-The Harness applies the target's return contract, disclosure policy, and size limits before admitting result content.
+Apply the target's return contract, disclosure policy and size limits before admitting content.
 It preserves typed status, authorized attachments, and known execution identity.
 A large value follows its declared rejection, bounded presentation, or object-admission policy.
 A truncated preview identifies the omission; it cannot pose as a complete structured value.
@@ -271,24 +287,25 @@ Late evidence belongs to that execution and cannot create a second reply for the
 
 A supported Run can suspend with `DeferredToolRequests` and matching continuation state.
 The request batch separates pending approvals from pending external results.
-A function can defer dynamically; its original local target identity survives even when it awaits an external result.
+A dynamically deferred function keeps its local target identity while awaiting an external result.
 A fully resolved inline decision needs no suspended Run.
 
-Each entry preserves these associations:
+The authoritative suspended result and its required Host publication identify the actionable
+batch. An interrupt observation alone cannot authorize external execution. For each open request,
+retain the following evidence in the cut or a verified companion record:
 
-- The canonical model `CallKey`, original name, and original arguments.
-- The actual target call, target correlation, stable identity, kind, and source route.
-- The requested operation, effective proposal where available, and required target-binding evidence.
-- The pending category and the review or execution facts needed to interpret it.
+| Association        | Required evidence                                                                                          |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Batch and slot     | Lineage, response, batch and request IDs, pending category and original model `CallKey`                    |
+| Model presentation | Original name, arguments and proxy envelope when present                                                   |
+| Actual invocation  | Scoped target occurrence, stable identity, source and version, route, kind and target binding              |
+| Compatibility      | Input and output schemas, validator and policy identity or equivalent compatibility evidence               |
+| Decision           | Requested and normalized proposal, authorized overrides, decision scope, expiry and receipt when available |
+| Execution          | Known owner, execution and operation correlations, intent and outcome receipts                             |
 
-A direct invocation and a forwarded invocation can coexist in one batch.
-Host decisions and results identify the pending target within that batch.
-History replies always close the original model slot. A target override never rewrites the proxy envelope.
-A provider call string alone cannot identify a pending operation across responses.
-
-An interrupt event can notify a Host. The authoritative suspended result and applicable Host publication
-establish the pending request available for action. A partial stream cannot authorize external execution.
-Completed siblings remain settled while the Host collects outstanding feedback.
+Keep completed siblings, corrections and unresolved output candidates with the batch. A direct
+call and a forwarded call can coexist. Feedback addresses the specific pending target; its reply
+closes the original model slot without changing the proxy envelope.
 
 ### Three independent decisions
 
@@ -298,42 +315,68 @@ Completed siblings remain settled while the Host collects outstanding feedback.
 | `ApprovalDecision`  | Did the authorized decision maker permit this exact proposal?                | Replay safety, current resource authority or result |
 | `ExternalResult`    | What did the external owner report for this pending request?                 | Permission to invoke a local function               |
 
-The execution owner establishes replay eligibility from effect evidence.
-A positive approval cannot make an uncertain mutation replayable.
-A denied approval settles that slot without dispatch. An approved, eligible local call re-enters current policy.
-An external result settles the corresponding obligation without calling the target or proxy again.
+The execution owner determines replay eligibility. A denial closes the original approval slot
+without dispatch. An eligible approval re-enters current policy: reuse the authorized decision
+for the same covered proposal rather than asking again. A changed proposal, target or policy
+requiring new coverage gets a fresh request identity or a denial. Approval cannot make an
+uncertain mutation replayable. An external result closes the original slot through output policy
+without invoking the local target or proxy again.
 
-Mutating Environment approval binds to the reviewed target, not merely its alias.
-Within a Run, the target incarnation must still match.
-Across Runs, a compatible stable target and fresh resource authorization are required.
-A remounted alias cannot inherit the old grant.
-[Environment operations](09-environments-and-operations.md) define route and target evidence.
+A decision is valid only for its recorded scope and lifetime. Cancellation closes that pending
+request; expiry prevents acceptance of a positive answer. Late feedback cannot reopen it. For
+already dispatched work, cancellation and actual effects remain separate recorded facts.
 
-A volatile browser page reference cannot survive suspension as authority for a later action.
-An action requiring it uses inline review while valid or a fresh observation and a newly reviewed proposal.
-[Browser scope](11-multi-browser-and-live-desktop.md) owns reference invalidation and human handback.
+- [Environment mutations](09-environments-and-operations.md#target-bound-approval) bind to the
+  exact reviewed target and operands. Across Runs, require verified durable continuity and fresh
+  authority or obtain a new decision.
+- [Browser actions](11-multi-browser-and-live-desktop.md) use inline review while volatile
+  references remain valid, or fresh observation and a newly reviewed proposal after suspension.
 
 ### DeferredToolResume
 
-A deferred continuation starts a new Run with fresh bindings, the selected predecessor,
-the authoritative pending batch, and the complete typed feedback for that batch.
-The driver performs a whole-submission preflight before applying a result or dispatching approved work.
+A deferred continuation starts a new Run with fresh bindings and the selected predecessor.
+The Host submits complete typed feedback for that pending batch. Validate the whole submission
+before applying a single reply or dispatching an approved sibling:
 
-1. Match the originating response, open slots, original calls, target associations, and pending categories.
-2. Reject duplicate, unknown, overlapping, missing, wrong-kind, or already settled feedback.
-3. Compare the retained surface identity and required declarations with the newly prepared targets.
-4. Check target scope, decision authority, operation eligibility, and external-result shape as applicable.
-5. Accept the consistent feedback set once, then settle each obligation through its proper path.
+1. Match the lineage, originating response, batch and request identities, open slots and target
+   associations. Reject duplicate, missing, overlapping, wrong-kind, foreign or settled entries.
+2. Compare each affected target with its retained declaration evidence. Require compatible
+   source, route, kind, schema, validation, policy and result semantics. An unrelated directory
+   change is harmless; a same-named replacement without compatibility evidence fails preflight.
+3. Validate current decision authority, scope, expiry, external responder, result schema, size
+   and attachment limits. Reject malformed or oversized submissions as a unit. Preserve evidence
+   of external work: a rejected payload does not authorize another execution.
+4. Check replay eligibility for proposed dispatch. Accept the complete feedback once under the
+   Host's fenced batch claim, then settle each entry through its own path.
 
-A failed preflight changes no slot and dispatches no approved sibling.
-The Host retains the authoritative surface or equivalent identity evidence where a name cannot prove compatibility.
-A missing or changed target cannot be replaced by a same-named implementation.
-An unsupported pending format needs explicit migration preserving the full association.
+A failed preflight leaves every slot unchanged. An unsupported format requires migration of the
+complete association. A durable Host compares the predecessor and open batch in one claim or
+equivalent atomic transition. Concurrent contenders cannot both consume it. On a lost reply,
+resolve the original claim and accepted payload: an identical submission observes its prior
+result; a conflict fails. Unresolved ownership blocks replacement dispatch.
 
-Acceptance of feedback is atomic; execution of several approved calls is not a transaction.
-A later failure preserves every recorded result and effect.
-Recovery uses the existing evidence before deciding what can still execute.
-The driver prepares subsequent steps normally once the old batch closes.
+After acceptance, execute approved work under the
+[effect gate](06-execution-ownership-and-effect-recovery.md#before-effect-gate).
+A later failure preserves every consumed decision, sibling result and operation record. Resume
+from those facts. Complete [mixed output settlement](04-models-providers-and-output.md#mixed-batch-settlement)
+before preparing another primary request.
+
+### Client turns and interrupts
+
+| Host interaction                      | [AG-UI projection](15-ag-ui-stream-protocol-and-display.md) | Follow-up                                              |
+| ------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------ |
+| Ordinary frontend tool turn           | `RUN_FINISHED` with `success`                               | Correlated result in the next `RunAgentInput.messages` |
+| Suspended approval or external result | `RUN_FINISHED` with `interrupt`                             | One `RunAgentInput.resume` entry per interrupt ID      |
+
+A `DeferredToolRequests` batch follows the interrupt path. A mixed batch of approvals and
+blocking external results preserves both categories and every completed sibling. `resolved`
+carries typed feedback for verification; it grants no permission by itself. Expired interrupts
+accept only `cancelled`.
+
+Ordinary frontend turns and true interrupts require distinct terminal outcomes. Arrange separate
+turns or choose blocking external delivery before admission. Reject an inseparable mix under
+[turn mapping](15-ag-ui-stream-protocol-and-display.md#turn-mapping-and-preflight) without
+reclassifying a call or discarding its original obligation.
 
 ## UserInteraction
 
@@ -369,11 +412,10 @@ An asynchronous declaration uses a managed admission function and the Host's ext
 Both modes retain the original client source and name behind any grouped presentation.
 Neither a control event nor a receipt establishes client completion.
 
-A Host without deferred support omits blocking declarations.
-An asynchronous declaration requires its own execution binding and cannot stand in for an unsupported approval.
-[Delegation](08-delegation-and-external-acp.md) governs inline children and externally operated Runs.
+Asynchronous declarations require their own execution binding. [Delegation](08-delegation-and-external-acp.md)
+controls child eligibility.
 
-## Conformance Vectors
+## Conformance vectors
 
 1. **Pruning.** A is superseded by deferred B in a Run without deferred support.
    A survives. With support, B hides A even if a later call to B is denied.
@@ -393,3 +435,11 @@ An asynchronous declaration requires its own execution binding and cannot stand 
    A later answer supplies new evidence without changing the receipt or approving a separate operation.
 9. **Rejected output.** A mutation completes but its return exceeds the permitted size.
    The result reports the rejection and preserves completion evidence without redispatch.
+10. **Resume race.** Two workers submit the same feedback. Only one claim admits execution.
+    Lose its acknowledgement and reconcile the claim; a conflicting answer cannot replace it.
+11. **Mixed interrupt.** Answer an external request and cancel an expired approval. Reject a
+    `resolved` entry for the expired ID. Valid feedback closes each original slot once.
+12. **Directory and identity.** A source segment containing `/` remains one encoded segment.
+    Equal-ranked results page in canonical order. Reject an offset from an incompatible surface.
+13. **External preflight.** Supply a malformed or oversized external result alongside an approved
+    mutation. Keep the external effect evidence and dispatch no sibling until feedback is valid.

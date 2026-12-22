@@ -1,167 +1,351 @@
-# 13. MCP, CodeAct, and Connectors
+# MCP, CodeAct, and connectors
 
-## Design Position
+A Host can bind external tools, let a restricted program coordinate prepared tools, or connect
+an account to a versioned provider. The execution path determines who sees credentials, who
+can dispatch and which evidence can settle an invocation.
 
-OwlAgent integrates external tool ecosystems, restricted programmatic tool orchestration, and third-party Web and application Connector providers through explicit, feature-gated Capabilities in `owlagent-harness`:
+| Surface                        | Owning contract                                                                          |
+| ------------------------------ | ---------------------------------------------------------------------------------------- |
+| `owlagent-harness/mcp`         | MCP client transports, local tool bindings, tasks and elicitation                        |
+| `owlagent-harness/codeact`     | Runner catalog, limits and nested tool dispatch                                          |
+| Host-supplied `CodeActRuntime` | Restricted computation and interpreter lifetime                                          |
+| Harness provider interfaces    | Inert connector and Web definitions, discovery and verification                          |
+| Host                           | Accounts, credentials, network policy, setup UI, webhook serving and durable supervision |
 
-- **MCP Client (`feature = "mcp"`):** Connects to local stdio and remote streamable HTTP Model Context Protocol servers, binds fresh per-Run headers through `ContextualMCP`, enforces bounded tool-name projection, supervises **SEP-2663 Recoverable MCP Tasks** and **MCP Elicitation**, and loads read-only Skills over MCP.
-- **Restricted CodeAct (`feature = "codeact"`):** Allows a model to coordinate multiple eligible tools inside one tool call behind an abstract `CodeActRuntime` trait without pulling an embedded script VM into default workspace builds.
-- **Web and Connector Providers:** Provides inert provider definitions, conditional authentication declarations, setup-identity verification, versioned tool-catalog discovery, verified webhook event hooks, and egress-constrained web search/scrape operations.
+## MCP trust paths
 
-Across all three surfaces, external tool schemas, server annotations, web content, and sandbox scripts never widen authority beyond the Run's prepared tool surface, permission policy, and Host bindings.
+A remote server can be reached by the Harness, a model provider or an external agent. Choose the
+path at preparation. Failure on one path cannot silently transfer a call to another.
 
-## Ownership Matrix
+| Path                 | Dispatcher                 | Scope and policy                                              |
+| -------------------- | -------------------------- | ------------------------------------------------------------- |
+| Local MCP client     | Harness sends `tools/call` | Prepared local tool, Host-bound transport and ordinary policy |
+| Provider-native MCP  | Serving model provider     | Provider capability, approved disclosure and native evidence  |
+| ACP Host tool bridge | Peer requests a Host tool  | Active root prompt and Host dispatcher                        |
 
-| Concern                                                                     | Owner                                                        |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| MCP server trust, OAuth credentials, transport lifetime, elicitation UI     | Host                                                         |
-| `ContextualMCP`, `BoundedPrefixToolset`, MCP Tasks supervision, MCP Skills  | `owlagent-harness` (`mcp` feature)                           |
-| `CodeActCapability`, typed eligibility, limits, nested dispatch bridge      | `owlagent-harness` (`codeact` feature)                       |
-| Restricted script execution, memory/recursion/wall-time enforcement         | Concrete `CodeActRuntime` implementation                     |
-| Connector & Web definitions, credential schemas, setup/event verification   | `owlagent-harness` provider interfaces                       |
-| Connector account persistence, webhook HTTP serving, Web egress deployment  | Host                                                         |
-| Retained execution records (`ToolExecutionRecord`) and durable scheduling   | `ToolExecutionRuntime` & Host (chapter 06)                   |
+The local client owns prefix projection, argument validation, local review, authorized object
+expansion and task supervision. The Host approves the server and binds credentials to the
+selected account and endpoint. The provider-native path discloses only explicitly authorized
+connection inputs. It requires provider support for applicable egress and authorization rules;
+withhold it if those guarantees are unavailable. A provider-owned call stays in its native
+[message group](01-messages-content-and-history.md).
 
-## Model Context Protocol (MCP)
+The [ACP bridge](08-delegation-and-external-acp.md#callback-authority-and-host-tools) exports
+Host tools to a peer. It owns its shorter name budget, discovery during setup and idle periods,
+and the difference between withheld and unknown tools. `owlagent-harness/acp` is independent of
+the MCP client. A bridge exporting a locally bound MCP target also applies that target's client
+policy.
 
-### Transports, Contextual Binding, and Tool Surface
+### Transport and discovery
 
-The MCP client supports two local-execution transports:
+- **Stdio.** Start the trusted Host-selected command with explicit environment inheritance.
+  Drain stderr separately from the protocol. On close settle the owned process tree and report
+  incomplete cleanup under its original owner.
+- **Streamable HTTP.** Check `RunConfiguration.allowed_hosts`, endpoint trust and TLS policy on
+  the initial request and before every redirect. Honor the Host's proxy routing, including
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` where enabled. Strip authorization
+  on redirect. A new origin needs a separately authorized binding. Do not replay a possibly
+  dispatched mutation to follow a redirect or recover a failed connection.
 
-- **Stdio transport:** Launches a trusted local command with explicit opt-in environment inheritance, separate stderr draining, and process-tree cleanup on close.
-- **Streamable HTTP transport:** Honors `RunConfiguration.allowed_hosts` on the target URL and every redirect hop, applies Host TLS and standard proxy routing (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`), and never forwards authorization headers across redirects or cross-origin hops.
+Resolve contextual headers and transport options once for the logical Run. Reuse the binding
+across `ModelAttempt` retries, recheck current grants at dispatch and isolate other Runs.
+Transport loss, cancellation or timeout after possible dispatch leaves `UnknownEffect` unless
+stronger evidence exists. Close ends local waits; the original execution owner reconciles
+remote work.
 
-Binding, schema, and permission contracts:
+Negotiate the supported MCP profile and validate the server identity and advertised operations
+before discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
+source, account and schema identity for the step. Refresh changed catalogs at a new preparation
+boundary. A revoked or replaced target fails the current dispatch.
 
-1. **`ContextualMCP`:** Resolves fresh per-Run headers and transport options once per logical Run on `AgentContext`, reusing that bound replacement across internal `ModelAttempt` retries while isolating independent Runs and never mutating shared definitions.
-2. **`BoundedPrefixToolset`:** Projects local MCP tool names into a 64-character wire budget as `<prefix>_<native>` (`ToolPrefix`: 1..=20 lowercase ASCII chars starting with a letter). Long or invalid names receive a deterministic digest alias; projected collisions fail preparation loudly. Dispatch, `ToolPermissions`, `object_ref_tools`, and `CodeActToolPolicy` always match the **original unprefixed native tool name** and canonical `mcp/<source-id>/<native-name>` identity.
-3. **External schema compatibility:** Locally executed MCP tools expose `ToolDefinition.strict = false` so arbitrary upstream JSON Schemas remain intact; execution-side validation, permissions, and approvals remain authoritative.
-4. **Annotations are hints, never authority:**
+Read-only MCP Skill catalogs feed [Skill discovery](07-checkpoints-context-and-compaction.md).
+Apply the same discovery limits, retain source identity for rereads and project escaped,
+untrusted content. Skill text supplies neither executable Host code nor resource grants.
 
-| Matched permission rule                  | Policy default | `respect_mcp_annotations` | `readOnlyHint: true` | `destructiveHint: true` (not read-only) | Effective mode        |
-| ---------------------------------------- | -------------- | ------------------------- | -------------------- | --------------------------------------- | --------------------- |
-| Explicit (`allow`/`deny`/`ask`/`review`) | Any            | Any                       | Any                  | Any                                     | Matched rule          |
-| `inherit`                                | Explicit       | Any                       | Any                  | Any                                     | Tool declared default |
-| `inherit`                                | `inherit`      | `false` (default)         | Any                  | Any                                     | Tool declared default |
-| `inherit`                                | `inherit`      | `true`                    | `true`               | Any                                     | `allow`               |
-| `inherit`                                | `inherit`      | `true`                    | `false` / absent     | `true`                                  | `ask`                 |
+### Tool names and permissions
 
-MCP approval requests always surface annotation risk (`low` for read-only, `high` for destructive) independently of `respect_mcp_annotations`.
+Budget 64 characters for the full model name `<prefix>_<native>`. `ToolPrefix` has 1–20
+lowercase ASCII characters and starts with a letter. Use a stable digest alias for a long or
+invalid native name. Reject invalid prefixes and projected collisions before model work. Preserve
+upstream JSON Schema semantics with a non-strict provider declaration and local validation.
 
-5. **Object Reference Transport:** Local MCP servers opt into `owlagent-object://obj_*` substitution via `object_ref_tools` rules defined in [Memory, Objects, and Media](12-memory-objects-and-media.md).
-6. **No opaque replay:** Transport failure, timeout, or disconnect after dispatching `tools/call` settles as `UnknownEffect` and never automatically replays the business tool call. Teardown cancels local client waits and terminates owned stdio process trees without claiming remote rollback.
+Resolve the alias to the original unprefixed name and stable source. Apply
+[tool identity and permissions](05-tools-permissions-and-deferred.md) to the canonical
+`mcp/<source-id>/<native-name>` with each segment independently percent-encoded. Dispatch,
+CodeAct eligibility and [object disclosure](12-memory-objects-and-media.md) use that same target.
+A server cannot grant object export through its own annotations.
 
-### SEP-2663 Recoverable MCP Tasks and Elicitation
+Select the most specific permission rule first. Without a match select the configured default.
+An explicitly matched `inherit` selects source policy directly, not the next broader rule.
+`respect_mcp_annotations` defaults to false. The following table applies in order:
 
-An MCP server supporting SEP-2663 may answer `tools/call` with a durable task handle instead of an immediate result. OwlAgent persists MCP task supervision directly on `ToolExecutionRecord` under [Execution Ownership and Effect Recovery](06-execution-ownership-and-effect-recovery.md):
+| Selection                                  | Respect hints | Server hints                                         | Effective policy                            |
+| ------------------------------------------ | ------------- | ---------------------------------------------------- | ------------------------------------------- |
+| Concrete rule or selected concrete default | Either        | Any                                                  | Selected `allow`, `deny`, `ask` or `review` |
+| `inherit`                                  | No            | Any                                                  | Trusted tool default                        |
+| `inherit`                                  | Yes           | `destructiveHint: true`, including conflicting hints | `ask`                                       |
+| `inherit`                                  | Yes           | `readOnlyHint: true` without destructive hint        | `allow`                                     |
+| `inherit`                                  | Yes           | Neither affirmative hint                             | Trusted tool default                        |
+
+Indicate destructive or contradictory hints as high risk and unopposed read-only hints as low
+risk in approval prompts, even when ignored for policy. Missing hints leave risk unspecified.
+These hints never grant resource access, replay eligibility or CodeAct admission.
+
+## Elicitation and recoverable tasks
+
+A direct elicitation belongs to the active request under its negotiated MCP profile. Bind the
+interaction to the server, account, originating call, request identity and expiry. Validate a
+bounded form or present a verified HTTPS destination with its display host. Recheck responder
+authority and validate input before sending. Decline, cancellation and expiry are distinct
+from supplying an answer. Close stale prompts and reject late replies.
+
+When the profile uses a multi-round-trip input request, continue only the original correlated
+exchange with its continuation evidence. This differs from sending an uncorrelated replacement
+`tools/call`. A task already created receives input through `tasks/update` only.
+
+### Negotiation and handoff
+
+Use [MCP Tasks 2026-07-28][tasks] (SEP-2663). Verify `io.modelcontextprotocol/tasks` in the
+server's discovery capabilities and advertise it in the per-request client capabilities of
+eligible `tools/call` requests. The server chooses an immediate result or `resultType: "task"`.
+Reject a task result on an unnegotiated or unsupported method. Over Streamable HTTP, task
+methods carry the JSON-RPC method in `Mcp-Method` and the exact `taskId` in `Mcp-Name`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Dispatched: tools/call
-    Dispatched --> Completed: Immediate tool result
-    Dispatched --> Checkpointed: Server returns SEP-2663 task handle
-    Checkpointed --> Polling: Save binding + task_id + poll deadline on ToolExecutionRecord
-    Polling --> InputRequired: tasks/get returns input_required
-    InputRequired --> Polling: Host sends tasks/update & publishes updated handle
-    Polling --> Completed: tasks/get returns terminal MCP result
-    Polling --> CancelledOrExpired: Explicit cancel or task expiry
-    InputRequired --> CancelledOrExpired: Explicit cancel or task expiry
+    [*] --> Dispatched
+    Dispatched --> Settled: Immediate result
+    Dispatched --> Recording: Task handle
+    Dispatched --> UnknownEffect: Reply lost
+    Recording --> Observing: Supervision accepted
+    Recording --> UnknownEffect: Lost before recoverable handoff
+    Observing --> AwaitingInput: Outstanding input requests
+    AwaitingInput --> Observing: Partial reply or refresh
+    Observing --> Reconciling: Cancel requested
+    AwaitingInput --> Reconciling: Update or cancel sent
+    Reconciling --> Observing: Acknowledged or uncertain delivery
+    Observing --> Settled: Verified terminal task
+    Observing --> SupervisionLost: Original evidence unavailable
 ```
 
-1. **Checkpoint before polling:** Harness checkpoints `McpTaskExecutionState` (task ID, originating connection binding, poll deadline, expiration timestamp, and optional `input_required` elicitation entries) onto the `ToolExecutionRecord` before issuing the first poll.
-2. **Handoff and crash recovery:** Foreground waits follow ordinary `ToolExecutionConfig` policy and return an `exec-*` receipt on timeout or Immediate Steering. Recovery after worker restart or handoff polls the original handle with `tasks/get` and **never** replays `tools/call`.
-3. **Progress vs terminal:** MCP request progress notifications coalesce (~250 ms window, <= 512 chars plain text) onto transient `owlagent.harness.tool_progress` events and never establish task completion. Only terminal `tasks/get` evidence settles the `ToolExecutionRecord`.
-4. **MCP Elicitation (`input_required`):** Polling parks whenever `tasks/get` reports `input_required`, retaining the server's elicitation IDs and payload (bounded form schema or HTTPS URL with display host). Hosts project active elicitations via `PendingInteractions` in [AG-UI Stream Protocol and Display](15-ag-ui-stream-protocol-and-display.md), authorize the user's reply, invoke `tasks/update`, and publish the updated handle to resume polling.
+Before polling or releasing a wait, associate the task with the original
+[execution record](06-execution-ownership-and-effect-recovery.md). Preserve the task ID,
+stable server and account binding, tool identity, supervision deadline, latest timing evidence
+and outstanding input state. A durable Host acknowledges that association before offering
+restart recovery. Store reconstructible references, never live connections or headers.
 
-### Skills over MCP
+On worker loss before a recoverable handoff, preserve `UnknownEffect` and look for the original
+admission. If the handle survives, reauthorize the same server and account and resume observation
+of that ID. Do not resend `tools/call`. A supervision write failure while the owner is still
+alive leaves it responsible for the known handle and any necessary cleanup.
 
-MCP servers may expose read-only Skill catalogs consumed by the Skills layer in [Checkpoints, Context, and Compaction](07-checkpoints-context-and-compaction.md). Discovery respects server timeouts, byte budgets, and untrusted-content escaping; MCP Skills never execute host code or grant Environment permissions.
+A foreground timeout or accepted immediate steering can release an `exec-*` receipt only to a
+retained owner with the full authorized scope. Without one, keep the invocation foreground and
+respect its deadline. If observation must end, report the last evidence and unresolved work.
+A receipt never substitutes for a durable task checkpoint.
 
-## Restricted CodeAct Orchestration
+### Observation and settlement
 
-`CodeActCapability` (`feature = "codeact"`) exposes `run_code` (inline script) and/or `run_program` (file-backed script read through an authorized Environment `FileOperator`) to coordinate multiple eligible tools within one model tool call.
+Use `tasks/get` to observe the original task. A negotiated subscription can supply the same
+complete evidence through `notifications/tasks`. Verify identity and reject conflicting or
+stale transitions. Refresh `pollIntervalMs` and `ttlMs` from current evidence. Measure TTL from
+`createdAt`, not from the last poll. A null TTL leaves the Host's supervision deadline in force.
 
-### `CodeActRuntime` Trait Boundary and Limits
+| Observed status  | Action                                                               |
+| ---------------- | -------------------------------------------------------------------- |
+| `working`        | Continue bounded observation                                         |
+| `input_required` | Reconcile the current `inputRequests` set and await authorized input |
+| `completed`      | Apply the original tool result, including a possible `isError: true` |
+| `failed`         | Preserve the task's JSON-RPC error                                   |
+| `cancelled`      | Record confirmed task cancellation and retain known effects          |
 
-OwlAgent decouples orchestration from the script engine via a `CodeActRuntime` trait so default builds incur zero embedded VM dependencies while concrete sandboxes (restricted Python, Wasm, or JS engines) enforce pure-compute isolation:
+`tasks/update` and `tasks/cancel` acknowledge requests, not final state. Either acknowledgement
+can precede more `working`, `input_required` or terminal evidence, including completion after
+cancellation. Use `tasks/cancel` for task cancellation. Continue supervision after an ACK or an
+uncertain send until evidence settles or supervision is lost. A transient poll error remains
+pending. Expiry without a terminal result, a verified missing task or loss of the original
+supervision scope yields `SupervisionLost`, not proof that the work stopped.
 
-| Limit field            | Default    | Enforced boundary                                                    |
-| ---------------------- | ---------- | -------------------------------------------------------------------- |
-| `max_source_bytes`     | `256 KiB`  | Inline script or file-backed program source UTF-8 size               |
-| `max_output_bytes`     | `10 MiB`   | Outer returned value and captured runner output                      |
-| `max_state_bytes`      | `10 MiB`   | Aggregate serialized JSON size of explicit `store` namespace         |
-| `max_state_entries`    | `256`      | Distinct keys stored in the CodeAct `AgentContextState` namespace    |
-| `max_tool_calls`       | `128`      | Admitted nested host tool attempts per runner invocation             |
-| `max_concurrency`      | `16`       | Concurrent in-flight nested tool callbacks per runner invocation     |
-| `timeout_seconds`      | `300.0`    | Wall-time deadline per runner invocation                             |
-| `max_memory_bytes`     | `100 MiB`  | Sandbox heap ceiling                                                 |
-| `max_recursion_depth`  | `1000`     | Sandbox call-stack depth ceiling                                     |
+Ordinary request progress can produce transient `owlagent.harness.tool_progress` during an
+open Run. The task subscription carries task status instead of ordinary progress notifications.
 
-Sandboxed code has no ambient filesystem, network, subprocess, environment-variable, or credential access. A Host may lower any limit but never widen runtime or deployment ceilings; unsupported limits fail construction or execution rather than being silently ignored.
+### Input reconciliation
 
-### Typed Eligibility and Nested Dispatch
+Track each input by server, account, task ID and input key. A repeated key identifies the same
+request. Reject incompatible reuse. A new snapshot replaces the outstanding set: retire absent
+keys and surface newly requested keys, including replacements with new identities.
 
-Eligibility is an owner-controlled typed policy (`CodeActToolPolicy`), never inferred from tool names, descriptions, JSON Schemas, or `readOnlyHint` annotations. Runner tools, external client tools, provider-native tools, deferred-loading controls, delegation tools, compaction/handoff tools, structured user interaction, and tools requiring cross-turn suspension are permanently excluded. Valid final names are deterministically mapped to collision-free sandbox identifiers; any canonical or sanitized collision fails preparation.
+Before `tasks/update`, validate current outstanding keys and record the intended responses.
+Bind each outcome to its key. Send only supported, authorized responses; a permitted partial
+update leaves other keys outstanding. Preserve sent, acknowledged and uncertain answers across
+handoff. Repeated snapshots during eventual consistency cannot cause another prompt or an
+automatic resend for those keys. Reconcile uncertainty before considering new input.
+
+The Host publishes [pending interactions](15-ag-ui-stream-protocol-and-display.md) as a full
+replacement for the authorized audience. Remove answered, superseded, expired and revoked
+interactions. On terminal settlement or supervision loss clear that task's entries even if the
+originating Run already closed. This sidecar can follow retained work independently of a Run
+suspension or the lifetime of a display stream.
+
+## Restricted CodeAct orchestration
+
+`CodeActCapability` exposes `run_code`, `run_program` or both. The Host supplies a restricted
+`CodeActRuntime`. The sandbox has no ambient filesystem, network, subprocess, environment or
+credential access. It reaches Host services only through its admitted callback catalog.
+
+### Source and session identity
+
+- `run_code` admits one active feed per inline session in a logical Run. Successful feeds can
+  retain temporary bindings until restart or Run exit. An unsuccessful feed clears them. A
+  concurrent feed returns `busy` without evaluating source or resetting the active session,
+  including when `restart` was requested or the first feed returned a receipt.
+- `run_program` reads bounded UTF-8 source through a pinned, authorized
+  [Environment file operation](09-environments-and-operations.md). Bind execution to the exact
+  admitted source and inputs. Each invocation starts a fresh session; independent programs can
+  overlap each other and an inline feed subject to ordinary sequencing.
+- Root, child and forked Threads have separate sessions, catalogs and state owners. A new Run
+  can restore explicit values but starts with fresh interpreter state.
+
+### Resource limits
+
+| Boundary              | Default | Measurement                               |
+| --------------------- | ------- | ----------------------------------------- |
+| `max_source_bytes`    | 256 KiB | UTF-8 program or inline source            |
+| `max_output_bytes`    | 10 MiB  | Outer result and captured output combined |
+| `max_state_bytes`     | 10 MiB  | Serialized explicit JSON namespace        |
+| `max_state_entries`   | 256     | Distinct stored keys                      |
+| `max_tool_calls`      | 128     | Nested Host call attempts per invocation  |
+| `max_concurrency`     | 16      | Simultaneous nested callbacks             |
+| `timeout_seconds`     | 300     | Wall time including callbacks             |
+| `max_memory_bytes`    | 100 MiB | Sandbox heap                              |
+| `max_recursion_depth` | 1,000   | Sandbox call depth                        |
+
+The runtime binding also declares three positive finite byte ceilings: one encoded argument
+set, one returned callback value and cumulative callback traffic per invocation. Charge the
+UTF-8 JSON bytes of each input and result, including errors, to that shared allowance. Bound
+program inputs before evaluation and each callback input before admission. Check returned data
+before it enters the sandbox. These checks apply even if the program prints nothing. Final
+object expansion also obeys its target's independent dispatch budget.
+
+Enforce the most restrictive applicable runtime, Host, tool and deployment limits. Unsupported
+limits fail binding or execution before affected work. Concurrent callbacks share reservations;
+a failed result-size check preserves the already dispatched effect and prevents redelivery as a
+new call.
+
+### Catalog and nested calls
+
+`CodeActToolPolicy` is a typed decision of the tool owner. Descriptions, schemas, names and
+server annotations cannot establish eligibility. Reject canonical, sanitized and reserved-name
+collisions before exposing sandbox identifiers. Exclude runners, delegation, client and
+provider-native tools, deferred-loading controls, compaction, handoff, structured interaction
+and any target requiring cross-turn suspension.
 
 ```mermaid
 flowchart LR
-    Call["Model Call (run_code / run_program)"] --> Sandbox["CodeActRuntime Sandbox"]
-    Sandbox -->|"await tool(**kwargs)"| Bridge["CodeAct Dispatch Bridge"]
-    Bridge -->|"count, byte, concurrency & usage check"| Surface["Immutable PreparedSurface Snapshot"]
-    Surface --> Gate["Ordinary tool pipeline for the resolved target"]
-    Gate --> Owner["Original Owning Toolset"]
-    Owner --> Sandbox
-    Sandbox --> Outer["Bounded Result or Outer exec-* Receipt"]
+    R[Runner] --> C[Captured prepared surface]
+    C --> P[Resolve direct or proxy target]
+    P --> A[Eligibility and shared budgets]
+    A --> T[Ordinary tool policy and dispatch]
+    T --> O[Bounded result and effect evidence]
+    O --> R
 ```
 
-Nested dispatch and lifecycle invariants:
+Each invocation captures the step's immutable `PreparedSurface`. A `ToolSearch` proxy can expose
+its discovery, description and invocation controls for already prepared grouped members.
+This enumerates the captured directory, not a way to load new tools. Resolve `(group, tool,
+arguments)` against that directory and check the real member's eligibility. Keep grouped
+members behind the proxy and enforce conservative sequential ordering for proxy dispatch.
 
-1. **Shared policy and surface:** Each runner invocation captures one immutable snapshot of the step's `PreparedSurface`. Every nested callback checks `max_tool_calls`, cumulative argument/result byte budgets, `max_concurrency`, and parent `UsageLimits.tool_calls_limit` (waiting on pending callbacks before rejecting a borderline projection), then enters the [ordinary tool pipeline](05-tools-permissions-and-deferred.md) on the exact target, including the same front gate, validation, effective-value checks, and authorized object substitution.
-2. **Proxy `ToolSearch` composition:** When proxy `ToolSearch` precedes CodeAct, only the discovery/description/call controls are exported for grouped sources. A nested proxy call resolves `(group, tool, arguments)` against the same `PreparedSurface`, independently verifies the resolved target's typed CodeAct eligibility, and dispatches the target directly with conservative sequential barrier ordering.
-3. **Zero orphaned tasks:** Every nested tool callback spawned by a runner MUST settle or cancel and join before the runner exits—including on timeout, memory exhaustion, sandbox exception, or cancellation.
-4. **Outer-only retention and compaction fence:** Only the outer runner enters `ToolExecutionRuntime` and may release a foreground wait with an `exec-*` receipt. Nested calls always await real results (or run-local process handles) without independent runtime admission. While a retained runner holds a live `PreparedSurface` catalog dependency, history replacement is deferred per [Checkpoints, Context, and Compaction](07-checkpoints-context-and-compaction.md). This does not defer Immediate Steering or release of the outer foreground wait under [execution ownership](06-execution-ownership-and-effect-recovery.md).
-5. **Inline-only deferral:** Nested approvals or deferred calls succeed only through inline Host handlers that settle before the runner continues; unresolved cross-turn deferral fails the nested callback inside the sandbox rather than suspending interpreter state.
-6. **Opt-in final output submission (`allow_final_output`):** When enabled with structured output targets, the runner stays foreground-only, stops execution immediately upon calling an output target, drains prior callbacks, and submits arguments to `OutputContract` validation.
-7. **Explicit stored values:** `store`, `load`, and `forget` persist explicit JSON values in the CodeAct `AgentContextState` namespace (surviving Host checkpoint/restore independently of sandbox exceptions), never interpreter heaps or closures. Root, child, and forked Threads never share a catalog, interpreter, or state namespace.
+Before each attempt reserve callback count, bytes and concurrency and check the parent tool-call
+limit. If the decision depends on pending callbacks, settle those reservations first. Apply the
+[ordinary tool pipeline](05-tools-permissions-and-deferred.md) with current authority, effective
+value checks and a distinct nested effect correlation. Only inline Host handlers may resolve
+approval or feedback. Unresolved deferral fails the callback inside the sandbox.
 
-## Web and Connector Providers
+### Settlement, retention and explicit values
 
-Provider definitions are inert immutable values declaring stable `type` (`^[a-z][a-z0-9_]{0,63}$`), `display_name` (<= 128 chars), configuration and credential JSON Schemas (self-contained, no remote `$ref`), conditional `Authentication` rules (`required`, `optional`, `forbidden` with exact JSON scalar cases), and domain operations. Constructing or inspecting a definition performs zero I/O and grants zero authority.
+Only the outer runner can enter `ToolExecutionRuntime` and release an `exec-*` receipt. Nested
+calls await actual results or original-scope process observations. A task requiring independent
+retention is ineligible; advertise task support only if the outer owner can supervise it through
+settlement. Retain every required scope and apply the
+[compaction fence](07-checkpoints-context-and-compaction.md) while the runner depends on the
+live catalog. Immediate steering can still release the outer wait under
+[execution ownership](06-execution-ownership-and-effect-recovery.md).
 
-### Connector Provider Contract
+On return, timeout, cancellation, sandbox failure or resource exhaustion, seal admission and
+drain or cancel and join all callbacks. If the cleanup deadline expires, fence late writes,
+identify the owner of each outstanding operation and report unresolved effects. The supervisor
+keeps cleanup responsibility; the runner cannot report a clean completion with orphaned work.
 
-| Boundary           | Normative requirement                                                                                                                                                                          |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Setup identity     | `SetupStarted.expected_metadata` captures provider-resolved string predicates at setup start; every key MUST match `ConnectionInspection.safe_metadata` before granting account authority.     |
-| Catalog pagination | `tool_catalog(connector_key, provider_version?)` holds one exact upstream version across every discovery page and sparse detail fetch; version mismatches or unavailable versions fail closed. |
-| Event verification | Optional `verify_event` validates webhook signatures and versioned event schemas before normalizing messages; the Host owns HTTP serving, storage, and delivery.                               |
-| Secret isolation   | Credentials stay out of representations, `safe_metadata`, and `HarnessState`, revealed only at the outbound HTTP transport boundary.                                                           |
+With `allow_final_output` and an eligible structured output target the runner stays foreground.
+The first admitted submission stops further source execution and closes callback admission.
+Competing submissions fail. Drain earlier callbacks and pass the single candidate to the
+[output contract](04-models-providers-and-output.md). Validation alone decides acceptance.
 
-### Web Provider Contract
+`store`, `load` and `forget` operate on detached, finite JSON values in the versioned
+`owlagent.codeact` state namespace. A successful mutation survives subsequent script failure.
+A retained runner can publish later writes only through its still-authorized state owner. The
+next eligible checkpoint from that owner includes acknowledged writes through its cut; an
+earlier cut stays immutable. Across Run boundaries the Host must preserve writer continuity or
+fence the old writer before admitting a successor. A receipt alone cannot merge detached state.
 
-Web providers expose optional `search` and `scrape` operations with explicit declared support for restricted-host scraping:
+## Connectors and Web providers
 
-1. **Egress safety:** Every outbound HTTP request and redirect hop validates against `RunConfiguration.allowed_hosts` and Host endpoint/TLS policy (audience-safe HTTP(S), no embedded credentials, no HTTPS downgrade, bounded redirects, bounded response bytes and timeouts). Under restrictive `allowed_hosts`, provider-managed native web search is disabled in favor of Host-checked web tools, and failed proxies never fall back to direct connections.
-2. **Untrusted provenance:** All search snippets, URLs, titles, and scraped text enter model context as untrusted data with explicit source provenance; web responses never escalate permissions or modify instructions.
+The built-in interfaces describe immutable providers without performing I/O. A definition has a
+stable `type` matching `^[a-z][a-z0-9_]{0,63}$`, a `display_name` of at most 128 characters,
+self-contained configuration and credential schemas, and supported operations. Conditional
+authentication uses exact JSON scalar matches to select `required`, `optional` or `forbidden`.
+Reject ambiguous rules, remote schema references and incompatible credential inputs at setup.
 
-## Failure Semantics and Compatibility
+### Account and catalog binding
 
-| Condition                                                  | Required outcome                                                                                                |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Projected MCP name collision or invalid `ToolPrefix`       | Fails preparation before model work                                                                             |
-| Previously advertised MCP tool withheld from active Run    | Returns MCP tool error (`isError: true`) with skip guidance; unknown tool remains parameter error               |
-| Dispatched `tools/call` interrupted by transport loss      | Settles as `UnknownEffect`; never automatically replayed                                                        |
-| CodeAct sandbox timeout, OOM, recursion overflow, or panic | Tears down sandbox, cancels/joins all nested callbacks, preserves committed `store` writes, reports uncertainty |
-| CodeAct unsupported configured limit                       | Fails construction or execution; never silently ignored                                                         |
-| Connector `expected_metadata` mismatch or missing key      | Fails account activation closed                                                                                 |
-| Connector catalog version mismatch across pages            | Fails discovery without blending schemas from multiple versions                                                 |
+1. Bind setup to the authorized principal, provider type and version, connector instance,
+   configuration and credential selection. Retain provider-resolved `expected_metadata` as
+   exact string predicates for that setup attempt.
+2. On return verify the current attempt and every predicate against inspected `safe_metadata`.
+   Missing keys, a changed instance or credentials, or stale callbacks cannot activate an
+   account. Reveal credentials only to their intended outbound transport.
+3. Pin one catalog version for every discovery page and sparse detail lookup. A changed or
+   unavailable version rejects the incomplete discovery. Recheck the selected account, version,
+   tool and grant at dispatch.
+4. For webhooks, verify the signature against the original payload and intended connection,
+   then validate the versioned schema before normalization. The Host authorizes routing,
+   deduplicates deliveries by scoped event identity and owns persistence and delivery. A verified
+   message remains untrusted content.
 
-## Conformance Vectors
+### Web access
 
-1. **MCP Prefix Collision & Annotation Precedence:** Mount an MCP server whose `tool_prefix` collides with another tool and verify preparation fails; mount a server with `destructiveHint: true` and verify an explicit `allow` rule overrides the hint while `inherit` with `respect_mcp_annotations = true` triggers `ask`.
-2. **SEP-2663 Task Recovery Without Replay:** Dispatch an MCP tool returning a task handle, checkpoint `ToolExecutionRecord`, simulate restart, and verify recovery polls `tasks/get` rather than re-sending `tools/call`.
-3. **MCP Elicitation Park & Resume:** Return `input_required` from `tasks/get`; verify polling pauses, `PendingInteractions` projects the elicitation, and polling resumes only after Host `tasks/update`.
-4. **CodeAct Eligibility & Zero Orphan Tasks:** Attempt to call an excluded tool or spawn 8 slow callbacks when `timeout_seconds` fires; verify the excluded call fails pre-dispatch and every nested callback cancels and joins before `run_code` returns.
-5. **CodeAct Nested Deferred Refusal:** Trigger an unresolved `ApprovalRequired` inside `run_code` without an inline handler; verify the runner does not suspend the interpreter and returns a bounded failure inside the sandbox.
-6. **Connector Setup Identity & Version Pinning:** Capture `expected_metadata = {"auth_config_id": "cfg_1"}` and inspect `"cfg_2"` -> verify closed rejection; request `tool_catalog` with pinned version and simulate a page returning a different version -> verify closed failure.
-7. **Web Egress Redirect Hop Check:** Issue `scrape` to an allowed host that 302-redirects to a disallowed host under `RunConfiguration.allowed_hosts`; verify rejection before dialing the disallowed host.
+`search` and `scrape` are independently declared operations. Before every outbound request and
+redirect, validate the destination against `RunConfiguration.allowed_hosts`, endpoint and TLS
+policy. Reject embedded credentials and HTTPS downgrade. Bound redirects, response bytes and
+deadlines. A required proxy failure cannot fall back to a direct connection.
+
+Under restrictive host policy withhold provider-native search. A remote scrape requires evidence
+that the service enforces the same destination and redirect restrictions downstream; checking
+only the service endpoint is insufficient. Use an authorized Host-checked route or refuse before
+disclosure. Project snippets, URLs, titles and page text as untrusted data with source provenance.
+
+## Conformance vectors
+
+1. **Routing.** Project two same-named tools from different servers. Their canonical grants
+   remain separate. A final alias collision fails preparation. A concrete default beats hints
+   when no rule matches; contradictory inherited hints require approval when enabled.
+2. **Recoverable task.** Persist a handle, lose the worker and resume on the same account. Check
+   `Mcp-Name` and observe the original task without repeating `tools/call`.
+3. **Cancellation race.** Acknowledge cancel, observe `working`, then `completed` with a tool
+   error. Keep that result distinct from `failed`. A missing task reports supervision loss.
+4. **Input.** Answer one of two keys, lose the reply and receive the same snapshot twice.
+   Reconcile without duplicate prompts or sends. A replacement key supersedes its predecessor.
+   Clear the final interaction after Run closure.
+5. **Nested policy.** A grouped member remains ineligible through its proxy. An unresolved
+   approval fails inline. A second feed cannot restart an active retained session.
+6. **Runner cleanup.** Time out with eight callbacks active. Drain them or retain cleanup
+   responsibility with fenced late writes. Preserve previously acknowledged explicit values.
+7. **Output race.** Competing structured submissions produce one foreground candidate.
+   Excess callback traffic fails even when the outer result would fit.
+8. **Connector.** Reject a stale setup response and a catalog changing version mid-page. A
+   duplicate authenticated webhook is delivered once under the Host's deduplication policy.
+9. **Egress.** Reject a disallowed redirect before dialing it and a remote scrape whose service
+   cannot enforce redirect policy.
+
+[tasks]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks

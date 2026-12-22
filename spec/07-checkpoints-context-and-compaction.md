@@ -1,16 +1,7 @@
 # Checkpoints, context, and compaction
 
-The Harness produces detached, semantically complete cuts of a Run. The Host selects and
-publishes durable continuations. Canonical history, provider request projection, and display
-observations serve different consumers. A prefix can be safe to display and still be unsafe to
-resume.
-
-This chapter owns candidate publication, the continuation envelope, context layering, and
-canonical history replacement.
-[Messages, content, and history](01-messages-content-and-history.md) owns message integrity.
-[Execution ownership and effect recovery](06-execution-ownership-and-effect-recovery.md) owns
-effect evidence. [AG-UI stream protocol and display](15-ag-ui-stream-protocol-and-display.md)
-owns display reconstruction.
+The Harness captures a complete continuation at each producer boundary. The Host selects and
+publishes the cuts that become durable. Restoration uses those cuts and current authority.
 
 ## Producer boundaries and durable selection
 
@@ -23,50 +14,59 @@ owns display reconstruction.
 | Input incorporation evidence    | `RunDriver`, correlated by Host input identity |
 | Execution and effect settlement | Execution owner and effect provider            |
 
-`BoundarySink` receives `CheckpointCandidate` values at explicit producer-side cuts. It is
-independent of public stream polling and delivery. Dropping an observer does not grant authority
-to publish an older cut or cause an otherwise running producer to skip its boundary policy. A
-sink can decline to save an optional cut or return publication failure; the Host defines which
-boundaries require an acknowledgement before proceeding. An effectful invocation still needs its
-own gate acknowledgement.
+A `CheckpointCandidate` binds a complete frontier to the Host's selected predecessor:
 
-| Candidate field       | Meaning                                                          |
-| --------------------- | ---------------------------------------------------------------- |
-| `run_id`              | Run that produced this cut                                       |
-| `lineage`             | Independently advancing continuation lineage                     |
-| `base_revision`       | Host-provided identity of the selected predecessor or head       |
-| `writer_epoch`        | Host-provided fence for the current publisher                    |
-| `boundary_seq`        | Strictly increasing cut sequence within this producing Run       |
-| `kind`                | Semantic `BoundaryKind`, not a display status                    |
-| `observation_through` | Producer observation watermark captured with the cut             |
-| `state`               | Detached canonical `HarnessState` at the cut                     |
-| `incorporated_inputs` | Exact accepted input identities incorporated through the cut     |
-| `refs`                | Complete transitive continuation blob closure for `state`        |
+| Candidate field       | Meaning                                                                   |
+| --------------------- | ------------------------------------------------------------------------- |
+| `cut_id`              | Stable identity of the exact candidate for publication and reconciliation |
+| `run_id`              | Run that produced this cut                                                |
+| `lineage_id`          | Independently advancing continuation lineage                              |
+| `predecessor_cut_id`  | Authorized starting cut, absent for an empty lineage                      |
+| `base_revision`       | Host-provided revision at selection                                       |
+| `writer_epoch`        | Host-provided publication fence                                           |
+| `boundary_seq`        | Sequence scoped to lineage, producing Run and writer epoch                |
+| `kind`                | Semantic `BoundaryKind`, not a display status                             |
+| `observation_through` | Producer observation watermark captured with the cut                      |
+| `state`               | Detached canonical `HarnessState` at the cut                              |
+| `incorporated_inputs` | Exact accepted input identities incorporated through the cut              |
+| `refs`                | Complete transitive continuation blob closure for `state`                 |
 
-The fields form one immutable candidate. The watermark is a correlation fact, not a display
-delivery acknowledgement or proof that an effect completed. `boundary_seq` orders cuts and never
-substitutes for the Host's revision or writer fence. A later `boundary_seq` from an obsolete
-writer cannot publish over a successor.
+The candidate is immutable. The producer watermark correlates observations with the cut;
+it establishes neither delivery nor effect completion.
 
 ### Boundary kinds
 
-| `BoundaryKind`  | Captured frontier                                                            |
-| --------------- | ---------------------------------------------------------------------------- |
-| `ReadyForModel` | Canonical input/model boundary is sealed for the next request                |
-| `BeforeEffect`  | Prepared invocation and continuation frontier before effectful dispatch      |
-| `Waiting`       | A complete suspension boundary with exact outstanding obligations            |
-| `Interrupted`   | Interruption settles the available canonical frontier and pending inputs     |
-| `Terminal`      | Final canonical continuation state, with unresolved effects reported as such |
+Each kind records the evidence below in addition to the common state. Only finalized parts enter
+canonical history. An explicit obligation describes any work still open at the cut. A suspended
+Run exposes its resumable obligations at `Waiting`; any later `Terminal` cut retains them.
 
-A cut includes closed history groups and explicitly identified outstanding obligations; it never
-exposes an unfinished provider part as a finalized message. `Waiting` distinguishes a waiting
-Run or exact deferred/tool obligation from a completed result. `Terminal` describes the Run, not
-every retained execution, tool reply, or external delivery that outlives it.
+| `BoundaryKind`  | Frontier and required evidence                                                                                                                             |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ReadyForModel` | Sealed canonical request, incorporated and pending input identities, compatible definition and next decision                                               |
+| `BeforeEffect`  | Prepared target occurrence, proposal and decision, known execution and exact operation correlation before dispatch                                         |
+| `Waiting`       | Pending batch, open slots, settled siblings, decisions and accepted feedback, or exact provider origin, continuation token and generation accounting scope |
+| `Interrupted`   | Normalized prefix, pending inputs, known replies, open operations and reconciliation or barrier obligations                                                |
+| `Terminal`      | Local outcome at capture, cleanup issues, pending input dispositions and references to outstanding work                                                    |
 
-`latest_candidate()` is a diagnostic pull of the last emitted candidate. It neither forces the
-running producer to reach a fresh safe cut nor acknowledges storage. A Host that requires a cut
-before admission, dispatch, or shutdown obtains it at the corresponding producer boundary and
-records its own publication result.
+### Delivery policy
+
+`BoundarySink` receives detached cuts independently of public stream delivery. The Host declares
+which transitions require acknowledged publication. `latest_candidate()` returns the last emitted
+cut for diagnosis; it neither forces a cut nor confirms publication.
+
+| Sink outcome                         | Driver behavior                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Acknowledged                         | Proceed past the protected boundary; `BeforeEffect` still requires a separate gate acknowledgement     |
+| Optional decline or failure          | Report the disposition and continue under Host policy without claiming persistence                     |
+| Required refusal or definite failure | Stop the dependent transition, preserve obligations and report failure                                 |
+| Cancellation                         | Stop new work, settle the publication evidence and unwind under the cancellation policy                |
+| Timeout or lost acknowledgement      | Treat publication as unknown unless non-commit is proven; block a required transition until reconciled |
+
+If a required acknowledgement cannot be resolved within the deadline, close with the uncertainty
+and original cut identity. A required `Terminal` publication failure prevents clean success;
+retain any earlier primary failure or cancellation and record the publication issue. The local
+[terminal event](03-run-driver-steering-and-recovery.md) reports the resulting disposition once.
+A failed save cannot rewrite an emitted candidate or roll back a completed effect.
 
 ### Publication and retention
 
@@ -81,21 +81,27 @@ flowchart TD
     E --> H[Restore with fresh bindings]
 ```
 
-A durable Host writes the state and every referenced blob before it makes the new head visible;
-it checks the current revision and writer epoch again in the atomic head publication. A Host
-can let a writer advance its own published head using the current expected revision, provided
-that revision is the candidate's `base_revision` or a verified intermediate publication of the
-same Run and epoch based on it. The new cut must advance `boundary_seq` past the current cut;
-otherwise it is stale or an exact idempotent duplicate. The Host never mutates the candidate's
-captured `base_revision`. A conflicting head or epoch requires reselection or recovery, not a
-write with a fabricated predecessor.
+Write and verify the state, companions and referenced blobs before publishing the new head.
+Check the current writer fence and expected head atomically with selection:
 
-A publish operation can be idempotent by exact candidate identity and payload. Lost publication
-acknowledgement is resolved against the durable head, not by reapplying the underlying tool or
-input. A stale, rejected, or interrupted publication leaves the previous head valid. GC traces
-the closure of retained checkpoints and in-flight publication pins; it can reclaim abandoned,
-unreferenced blobs without reading every nested child. Blob retention must bridge the entire
-publish race.
+- The first publication compares against the authorized empty head. A successor Run compares
+  against its authorized `predecessor_cut_id` and expected revision under the current writer
+  epoch. Its sequence starts independently of its predecessor's sequence.
+- Within `(lineage_id, run_id, writer_epoch)`, `boundary_seq` strictly increases. A writer may
+  advance a verified intermediate head of its own chain using the current expected revision.
+  Keep the candidate's captured base and predecessor intact. A delayed lower sequence cannot
+  replace a later head.
+- An exact identity and payload duplicate is idempotent even after further advancement. Reusing
+  a sequence in that scope with different content conflicts. A different writer or predecessor
+  requires fresh selection and authorization.
+
+A definite rejection leaves the current head intact. A lost acknowledgement can follow a
+successful CAS. Inspect the authoritative head and retained publication evidence for the exact
+cut, including an intermediate commit if the head has advanced. Without proof, retain the
+unknown disposition. Never repeat an input or effect to recover a publication acknowledgement.
+
+GC traces retained checkpoint closures and in-flight publication pins. Keep blobs and companions
+reachable throughout the race. Reclaim only abandoned, unreferenced data.
 
 Hosts can retain multiple cuts for diagnosis or history. Restoring an older cut is a separate
 authorized choice; it does not discard newer effect or admission evidence. Pair previously
@@ -105,22 +111,32 @@ durable candidate are independent failures.
 
 ## Portable `HarnessState`
 
-| Member                    | Portable meaning                                                           |
-| ------------------------- | -------------------------------------------------------------------------- |
-| Envelope version          | Outer contract independent of individual payload codecs                    |
-| Thread ID                 | Stable identity of the canonical history being advanced                    |
-| Canonical history         | Detached messages, finalized parts, and semantic provenance                |
-| Capability states         | Detached values namespaced by stable Capability ID and codec version       |
-| `environment_states`      | Mount-name keyed, versioned, provider-owned portable target references     |
-| Inline child state or ref | Detached child continuation and its transitive references                  |
-| Pending accepted inputs   | Ordered identities and payloads not yet incorporated at the saved frontier |
-| Blob refs                 | Closure of required private continuation values                            |
+| Member                    | Portable meaning                                                                                               |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Envelope version          | Outer contract independent of individual payload codecs                                                        |
+| Thread ID                 | Stable identity of the canonical history being advanced                                                        |
+| Canonical history         | Detached messages, finalized parts, and semantic provenance                                                    |
+| Capability states         | Detached values namespaced by stable Capability ID and codec version                                           |
+| `environment_states`      | Mount-name keyed, versioned, provider-owned portable target references                                         |
+| Inline child state or ref | Detached child continuation and its transitive references                                                      |
+| Pending accepted inputs   | Ordered identities and payloads not yet incorporated at the saved frontier                                     |
+| Blob refs                 | Closure of required private continuation values                                                                |
+| Behavior and obligations  | Compatible definition and output versions, saved batch, target associations, corrections and accepted feedback |
+| Execution evidence        | Intent, operation and receipt references, ordering positions and outstanding barriers                          |
+| Input lifecycle           | Accepted positions, incorporation identities, withdrawal and replay dispositions                               |
+| Generation and usage      | Provider continuation requirements and the [usage snapshot](14-usage-pricing-and-observability.md)             |
+| Context recovery          | Compaction receipts and the current recovery scope with consumed reconstruction allowance                      |
 
-The envelope carries no executable object, live tool, credential, provider client, Session
-handle, approval waiter, queue implementation, durable execution record, or Host lease.
-Environment state identifies a compatible target under new bindings; it never defines which
-mounts to construct. Hosts can keep additional durable queues and deferred-result facts
-alongside the envelope; the precise frontier still governs what can be consumed.
+The envelope carries portable values and scoped references. Rebind executable code, credentials,
+clients, resources and live waiters on restore. The Host retains leases, durable execution records
+and admission claims. Environment state identifies a compatible target under new bindings;
+mount construction follows current Host configuration.
+
+Required cut evidence can live in the envelope or in immutable Host companion records. Bind each
+companion reference to the same cut identity, lineage, version and integrity evidence. Verify
+its authorization and contents before using the cut. A missing, mixed or incompatible required
+record blocks restoration. Resolve newer admission and effect evidence separately under the
+original correlations before allowing fresh dispatch.
 
 Restore creates a new Run with fresh bindings and preserves the Thread identity. It validates
 the supported envelope version and required fields before dispatch. Unknown compatible optional
@@ -129,13 +145,15 @@ active Capability or provider must validate the version and payload it uses; an 
 required payload fails explicitly. Neither missing state nor a parse error generates a silent
 replacement identity.
 
-`fork()` copies detached history and compatible state into a newly allocated root Thread and
-lineage, with fresh Thread identities for every retained inline child. It clears
-`environment_states` throughout the copied tree; a stored child may be forked lazily when
-hydrated using its newly assigned identity. Parent/child snapshots and blob references remain
-content, not authority. The fork does not receive Host execution ownership, async child
-registrations, the source writer fence, or the ability to address old native handles. Historical
-pending input preserved as content is not a new acceptance receipt from the source Thread.
+`fork()` allocates a new root Thread and lineage and fresh Thread identities for retained inline
+children. Clear `environment_states` throughout the detached tree. A stored child may hydrate
+lazily under its new identity. Reauthorize every required blob under the new scope.
+
+Copy only compatible history and state. Closed receipts remain historical content without
+execution control. Pending approvals, external requests, accepted but unincorporated inputs and
+live provider continuations cannot transfer as executable obligations. Reject a fork that still
+requires them; the Host can select an earlier complete frontier or reconcile first. The new
+lineage starts with its own writer, accounting scope and admission records.
 
 ### `StateBlobStore`
 
@@ -146,11 +164,8 @@ restoration. Without a store, newly produced values stay inline where supported.
 unavailable or invalid reference fails restoration; it is never rendered as empty bytes or
 replaced with a user-visible object URL.
 
-`StateBlobStore` retains by checkpoint reachability and Host policy.
-[Memory, objects, and media](12-memory-objects-and-media.md) owns `ObjectStore`, which admits
-separate Agent-facing references and uses its own retention and authority. Identical bytes do
-not make the references convertible and do not couple their deletion, promotion, delivery, or
-access rules. Hydration reconstructs an eligible byte value without rewriting provider metadata.
+`StateBlobStore` retains by checkpoint reachability and Host policy. Hydration preserves provider
+metadata. [Agent objects](12-memory-objects-and-media.md) have separate retention and permissions.
 
 ## Restoring canonical history
 
@@ -182,19 +197,19 @@ are applied; do not overwrite them with a generic interrupted result.
 
 ### `ToolRecoveryMode`
 
+`declared` is the default. A mode governs only an unresolved ordinary call after reconciliation.
+
 | Mode       | Unanswered restored ordinary call                                                     |
 | ---------- | ------------------------------------------------------------------------------------- |
 | `declared` | Consider fresh dispatch only where the prepared tool declares repetition acceptable   |
 | `never`    | Close unresolved calls without fresh dispatch, preserving their known effect evidence |
 | `always`   | Consider fresh dispatch without requiring the tool's declaration                      |
 
-These policies govern the restored pending call frontier. Known completions, admitted retained
-executions, uncertain target-bound mutations awaiting reconciliation, and accepted deferred
-results are handled first; `always` does not override
-[effect recovery](06-execution-ownership-and-effect-recovery.md), authorization, or current
-preparation. Accepted results and denials can be consumed under every mode. Old approval does
-not confer fresh dispatch authority after restoration. A new approved action uses the current
-exact target and its own correlation. The selected `HarnessState` remains immutable.
+Consume recorded results and denials first under every mode. Reconcile admitted executions and
+possible mutations with their original owners. Even `always` requires affirmative
+[replay eligibility](06-execution-ownership-and-effect-recovery.md), current authorization and a
+compatible prepared target. When dispatch is ineligible, close the interrupted slot truthfully
+or preserve the exact waiting obligation. A fresh action uses its own operation correlation.
 
 ### Prompt and input reconciliation
 
@@ -209,12 +224,21 @@ by compaction stays consumed. Pending accepted inputs stay ordered and resume on
 identity and origin. A display echo, enqueue receipt, or processed transport item is not
 incorporation evidence.
 
-`without_input()` removes an exact source-tagged input and its replay entries from a detached
-state before model observation, preserving other content in the same message, completed returns,
-and unrelated state. The Host stops the affected attempt and selects the corrected state before
-dispatch. It cannot use this operation after that input has been observed by a model,
-summarized, or used to derive effects. Withdrawability therefore requires a Host gate before
-observation, not cleanup after delivery.
+`without_input()` constructs a detached successor. It cannot retract an accepted input from a
+live driver. The Host controls withdrawal before disclosure:
+
+1. Fence the old writer, stop the affected attempt and establish that the input reached no model,
+   summary or derived effect. Refuse on a possible send, unknown observation or conflicting writer.
+2. Match exactly one semantic input by `(source, input_id)` in the selected lineage. Reject a
+   missing or ambiguous match. Remove that input, its pending and replay entries and its entry in
+   the successor's incorporation manifest. Preserve neighboring parts, replies and unrelated state.
+3. Remove a now-empty request only when the resulting frontier remains valid. Revalidate the
+   complete successor, including ordering, call groups, reference closure and dependent projections.
+4. Select the successor with a fenced withdrawal disposition before allowing new dispatch. Keep
+   the historical acceptance evidence and suppress later redelivery under that identity.
+
+Failure leaves the selected state unchanged. Resolve an uncertain publication before permitting
+either writer to proceed.
 
 ## Request context projection
 
@@ -235,16 +259,16 @@ provider cache shape under [Models, providers, and output](04-models-providers-a
 | Skills               | Bounded catalog, selected reads, and retained guidance/reread identity |
 | Invocation input     | Authored user or authenticated Host input with semantic origin         |
 
-One ordered projection supplies the effective request. A dynamic snapshot can change between
-requests without mutating durable authority. Content from retrieval, files, tools, skills, and
-summaries cannot grant access, become credentials, or edit the current authority policy. Use
-current source ownership and authorization when regenerating an overlay rather than blindly
-replaying stale rendered text.
+Resolve trusted placements in declared authority order and use composition order for peers.
+Reject incompatible claims to an exclusive position. Keep historical messages and tool groups
+in causal order. Retrieved text, tools, skills and summaries stay data at their assigned position.
+Regenerate overlays from currently authorized sources. A change before a cache breakpoint
+invalidates that breakpoint and its dependent successors, leaving earlier compatible ones usable.
 
-A Host can render a stable product baseline, Workspace instruction and goal text, scope-specific
-guidance, and a bounded invocation delta in distinct blocks. OwlSpace Hosted Flow derives those
-layers from its current authorized Workspace and delivery context. The Harness handles their
-placement and cache needs without interpreting Board, Card, Channel, or Goal fields.
+Reserve output capacity first. Drop obsolete overlays, then remove optional material in declared
+lowest-priority-first order, dropping later peers first. Recompute the projection after each
+reduction. If required material still exceeds the limit, use eligible compaction or fail before
+disclosure. Never trim authored instructions, pending inputs or required call groups to fit.
 
 ### Operational context and skills
 
@@ -257,18 +281,24 @@ eligible or preserves an actionable identity/reread reference; it must not silen
 an unavailable or replaced source as the original. A source can require reread under current
 authority before previously selected guidance is used.
 
-`ContextBreakdown` reports bounded projected text sizes under the method label
-`text_characters_v1`. Separate material categories so consumers can locate major context
-contributions without payload dumps. Characters are a diagnostic, not provider tokens, a media
-byte count, or a guarantee that a request fits. A projection can be measurable without having
-been dispatched or saved.
+[`ContextBreakdown`](14-usage-pricing-and-observability.md) reports projected text under
+`text_characters_v1` using the accounting categories. Its counts measure characters, independently
+of provider tokenization, media sizes and dispatch.
 
 ## Atomic compaction
 
-`CompactionPatch` identifies a target lineage, canonical prefix count and digest, its semantic
-dependencies, and a proposed replacement. Capture uses a complete prefix at message and batch
-boundaries. Summary generation receives historical content as data and never dispatches its
-historical tools. Its own model use follows current admission, budget, and observation policy.
+A `CompactionPatch` carries a lineage-scoped patch ID, prefix count in whole canonical messages,
+versioned basis digest, semantic dependencies and replacement. Capture ends on a complete message
+and batch boundary. Summary generation treats historical calls as data and runs under independent
+model admission, usage and disclosure policy.
+
+The digest version identifies the canonical encoding and digest algorithm shared by capture and
+application. Compare ordered message and part kinds, exact identities, provenance, values, call
+pairings, restricted groups and attachment associations. Preserve absent versus empty fields and
+exact text. Verified inline and referenced bytes with the same content identity and length are
+equivalent; storage locations and transient request overlays are outside the basis. Include
+persistent instruction parts and their positions. A reader must support the recorded version
+before it can apply a patch.
 
 ```mermaid
 flowchart LR
@@ -279,10 +309,9 @@ flowchart LR
     A --> C[Regenerate live context]
 ```
 
-- Compare the same canonical basis at capture and application. Count alone is insufficient. A
-  digest attests to content, not authority. The comparison can exclude independently reconciled
-  typed system blocks only under a defined invariant that preserves canonical position and all
-  semantic non-system content.
+- Recompute the versioned prefix at application.
+  A suffix-only append is compatible when the basis and dependencies still match. The digest
+  establishes content equality, not authority.
 - Verify semantic dependencies, including input provenance, tool-call pairing, live
   result/replay obligations, and required referenced content. A tool batch that straddles the
   candidate cutoff stays entirely in the suffix. Retain unresolved boundaries and authoritative
@@ -297,22 +326,34 @@ flowchart LR
   invalidated. Recheck the patch basis after it settles. A completed background summary has no
   authority to edit the Run while those dependencies remain live.
 
-Apply all changes as one canonical transition or leave history unchanged. Repeated delivery of
-an already applied patch is a no-op for that published frontier. A Host receives the disposition
-separately from summary completion and retires a retained compaction result only once it has the
-appropriate durable selection evidence. Failure before replacement discards the attempt, not
-conversation history.
+| Patch disposition                      | Observable consequence                                                                  |
+| -------------------------------------- | --------------------------------------------------------------------------------------- |
+| Applied                                | Replace atomically and record patch identity, basis and resulting frontier              |
+| Already applied                        | An exact repeated delivery observes the recorded outcome without editing the suffix     |
+| Deferred                               | Preserve the proposal while a live catalog dependency blocks replacement; recheck later |
+| Stale                                  | A prefix or dependency changed; retain history and require a fresh basis                |
+| Rejected                               | Conflicting patch ID, unknown digest version or invalid replacement; retain history     |
+| Failed or cancelled before application | Keep the original history and report the cause                                          |
+
+The driver reports application separately from summary completion. The Host retains the
+correlation and disposition through publication or retry, and retires a retained result only
+with durable selection evidence. Losing the acknowledgement requires checking the selected
+frontier and original patch receipt before applying again.
 
 ### Context recovery and item count
 
-A verified native context-window overflow takes the normal compaction path. If the applicable
-normal compaction request also exceeds context, recovery can build one bounded, lossy
-continuation for the logical recovery scope. An old model's overflow, an estimate, or an
-unrelated provider error is insufficient. This path preserves current task identity, pending
-inputs, exact deferred boundaries, and retained execution ownership. Quoted historical calls are
-data, not dispatchable calls. Prefer the latest semantic input, corrections, and necessary
-effect/retrieval references; report any lost history. If a Host preserves a readable transcript
-separately, it remains historical evidence and not a checkpoint.
+A verified native context-window overflow starts a recovery scope for the current lineage and
+blocked primary decision. Try normal compaction first. If its own summary request also exceeds
+context, the driver can build one bounded, lossy continuation for that scope. An overflow from a
+superseded route, an estimate or an unrelated provider error cannot trigger it.
+
+The scope follows the decision through retries, route changes and Host takeover. Close it when
+that decision advances through accepted generation or the Host definitively abandons it. A later
+independent decision gets its own scope.
+
+Preserve current task identity, pending inputs, exact deferred boundaries and execution ownership.
+Keep quoted historical calls as data. Prefer the latest semantic input, corrections and necessary
+effect or retrieval references. Report lost history separately from the selected continuation.
 
 Persist the consumed reconstruction allowance with the replacement, under the same recovery
 scope across model attempts and authorized Host takeover. A subsequent verified overflow can try
@@ -320,12 +361,11 @@ eligible normal compaction where allowed but cannot trigger another lossy rebuil
 scope. Report exhaustion when the bounded path fails. A warning and bounded diagnostics identify
 recovery explicitly; successful model continuation does not erase the loss.
 
-A provider HTTP 400 for the top-level input-item count is a different request failure. The
-request compatibility path can evict stale, replaceable overlays before retrying. Preserve
-semantic inputs, authored instructions, complete tool groups, and outstanding obligations. This
-changes the request projection, does not start an LLM summary, and does not consume the lossy
-context recovery allowance. If permitted trimming does not suffice, surface the provider
-rejection under its bounded repair policy.
+A confirmed pre-stream HTTP 400 for top-level input-item count uses the single
+[exact request repair](04-models-providers-and-output.md#exact-request-repair) allowance. Evict
+stale replaceable overlays in projection order, preserve semantic inputs, instructions, complete
+tool groups and outstanding obligations, then obtain fresh generation admission. If no safe
+change suffices, propagate the rejection. This path uses neither a summary nor the lossy budget.
 
 ## Conformance vectors
 
@@ -354,3 +394,16 @@ rejection under its bounded repair policy.
    successor under the same recovery scope. A repeated overflow cannot trigger a second rebuild.
 10. **Input count.** Classify a pre-stream HTTP 400 as input-item count, evict an obsolete
     overlay, and recompute the request without spending a compaction model call.
+11. **Sequence reset.** Continue from Run A's cut 90 with Run B's cut 1 under an authorized
+    successor fence. Accept it, then accept B's cut 3. Reject B's delayed cut 2 and any changed
+    payload under cut 3. An exact duplicate leaves the head unchanged.
+12. **Lost acknowledgement.** Commit cut 4, lose its reply and advance to cut 5 under the same
+    writer. Recover cut 4's publication from exact retained evidence without rolling back cut 5.
+13. **Missing companion.** Drop the feedback record required by a `Waiting` cut. Restoration
+    stops before any sibling dispatch. A failed required `BeforeEffect` save never opens the gate.
+14. **Prefix equivalence.** Externalize the same verified bytes and append a complete suffix.
+    Apply the original patch once. Replaying its identity leaves the suffix unchanged; changing
+    a covered decision or provider attachment makes the patch stale.
+15. **Withdrawal race.** If the old writer may already have disclosed the input, refuse removal.
+    Otherwise select the validated successor and its withdrawal record together; no queue retry
+    can insert the removed input again.

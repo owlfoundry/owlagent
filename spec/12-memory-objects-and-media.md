@@ -1,178 +1,345 @@
-# 12. Memory, Objects, and Media
+# Memory, objects, and media
 
-## Design Position
+Objects let tools exchange immutable bytes. Memory carries untrusted knowledge across Threads.
+Media projection adapts the current request to its serving Model. The Host binds each store and
+authorizes each use, including disclosure to another tool or provider.
 
-OwlAgent keeps three binary and knowledge planes strictly separated at both type and runtime boundaries:
+| Boundary            | Owner and lifetime                                                                   |
+| ------------------- | ------------------------------------------------------------------------------------ |
+| `StateBlobStore`    | Private bytes retained with a [checkpoint](07-checkpoints-context-and-compaction.md) |
+| `ObjectStore`       | Host-scoped catalog with explicit admission, promotion and removal                   |
+| `FileMemoryStore`   | Named text trees with guarded writes and change cursors                              |
+| `RecordMemoryStore` | Named collections of records with optional automatic recall                          |
+| Media projection    | Harness capabilities preparing a detached request per attempt                        |
 
-1. **Continuation Blob Storage (`StateBlobStore`):** Host-owned externalization of inline `BytesValue` payloads into `BytesValue::Ref(BlobRef)` and retained inline subagent checkpoints referenced by `HarnessState`, owned by [Checkpoints, Context, and Compaction](07-checkpoints-context-and-compaction.md).
-2. **Scoped Immutable Objects (`ObjectStore`):** Run-bound immutable binary catalog (`owlagent-object://obj_*`) enabling cross-tool byte reuse via Object Reference Transport without embedding base64 in model history.
-3. **Cross-Conversation Agent Memory (`FileMemoryStore` and `RecordMemoryStore`):** Untrusted knowledge persisted across Threads with explicit read/write tools and first-input context projection.
+`owlagent-storage` defines the store contracts and portable reference stores. The Host chooses
+backends, retention and access scopes. Harness capabilities expose the authorized tools and
+context. A `BlobRef` and an `ObjectRef` belong to disjoint namespaces even when the Host stores
+both on one backend.
 
-Alongside these storage planes, OwlAgent defines a deterministic, copy-on-write **Media and Pre-Model Filter Pipeline** (`MediaProfileOverride`, `ContentFilter`, `ImageFilter`, `AudioInputPolicy`, `VideoInputPolicy`, `FileUnderstanding`, `read_media_url`, `ColdStartFilter`, and `NativeImageGeneration`) that adapts multimodal history for each attempt's serving model without mutating canonical history or source bytes.
+## Object catalog
 
-## Ownership Matrix
+`ObjectStoreCapability` requires `RunBindings.object_store`. Missing required stores and orphan
+bindings fail Run preparation. The Host selects a catalog identity and access scope for each
+Run. The model sees `owlagent-object://obj_<opaque-id>`. Within a catalog the store never
+reassigns an issued ID, including after expiry or deletion.
 
-| Concern                                                                        | Owner                                                           |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| `ObjectStore`, `FileMemoryStore`, `RecordMemoryStore` traits & local backends  | `owlagent-storage` (zero HTTP by default; `mem0` feature-gated) |
-| Object scope, authorization, quotas, TTL/LRU eviction, physical persistence    | Host                                                            |
-| Capture, `asset_*` management tools, Object Reference Transport substitution   | `ObjectStoreCapability` (`owlagent-harness`)                    |
-| File memory CAS tools, read-set dependency guards, context cursors, projection | `FileMemoryCapability` (`owlagent-harness`)                     |
-| Record memory tools, bounded parallel recall, untrusted XML-safe projection    | `RecordMemoryCapability` (`owlagent-harness`)                   |
-| Pre-model media profiles, raster preparation, eviction, cold-start reduction   | Media filter Capabilities (`owlagent-harness`)                  |
-| Durable checkpointing of `HarnessState` and `MemoryCursors`                    | Host                                                            |
+A continuation or fork needs a fresh authorized binding to the original catalog to resolve a
+retained reference. Preserve the catalog association outside the URI. A missing association or
+same-spelled ID in a replacement catalog cannot redirect an existing reference. A Host importing
+bytes into a different catalog issues a new reference under that catalog's admission policy.
 
-## Scoped Object Store
+### Operations and retention
 
-`ObjectStoreCapability` requires a Host-supplied `RunBindings.object_store`. Missing stores or orphan bindings fail preparation before model work. Knowing an object ID grants no access; every operation executes under current Host Run authority. `ObjectStore` and `StateBlobStore` are completely isolated namespaces: a `BlobRef` cannot be read through `ObjectStore`, and an `ObjectRef` cannot be loaded through `StateBlobStore`.
+| Operation                       | Observable result                                            |
+| ------------------------------- | ------------------------------------------------------------ |
+| `put(bytes, media_type, name?)` | Admit an immutable temporary entry and return `ObjectInfo`   |
+| `read(object_id)`               | Acquire call-local bytes and refresh temporary LRU access    |
+| `info(object_id)`               | Return current metadata without refreshing temporary access  |
+| `store(object_id)`              | Promote an available entry to stored retention, idempotently |
+| `list(offset, limit)`           | Page through visible metadata without refreshing access      |
+| `delete(object_id)`             | Remove the entry from future lookups                         |
 
-### Store Operations and Retention Lifecycle
+`ObjectInfo` carries ID, media type, byte size, SHA-256, optional name and retention
+(`temporary` or `stored`). List pages default to 50 entries and allow at most 100. Apply current
+scope checks to every operation, including metadata and pagination.
 
-| Operation                       | Contract                                                                                                            |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `put(bytes, media_type, name?)` | Admits immutable bytes into `temporary` retention; returns `ObjectInfo` with unique immutable `obj_*` identifier.   |
-| `read(object_id)`               | Returns call-local owned bytes independently of later eviction or deletion; refreshes temporary LRU access time.    |
-| `info(object_id)`               | Returns payload-free `ObjectInfo` (`object_id`, `media_type`, `size`, `sha256`, `name?`, `retention`).              |
-| `store(object_id)`              | Idempotently promotes an available entry from `temporary` to `stored`; cannot resurrect expired or deleted entries. |
-| `list(offset, limit)`           | Returns bounded metadata page (default `50`, maximum `100`); does not refresh temporary LRU access.                 |
-| `delete(object_id)`             | Removes the entry from future lookup without affecting bytes already owned by completed reads.                      |
+The Host bounds temporary retention by idle TTL, entry count and total bytes. Admission,
+promotion, quota accounting and any associated eviction have one atomic outcome. A failed
+admission leaves the catalog unchanged. Stored entries leave the temporary eviction pool.
+A promotion that loses to expiry or deletion fails; repeated promotion cannot resurrect bytes.
+A read that wins the race keeps its acquired bytes independently of later removal. A later read
+must qualify again. Approval does not pin a temporary entry.
 
-Presentation encodes references as `owlagent-object://obj_<opaque-id>` and never includes raw bytes or base64. Temporary entries are bounded by Host idle TTL, entry count, and total byte quotas; `stored` entries are excluded from temporary eviction. There are **no approval-lifetime pins**: a temporary object may expire while a deferred call awaits approval, and persisted history preserves only the reference string, not object availability.
+### Capture and management
 
-### Capture and Management Tools
+With `capture_media = true`, capture `BinaryContent` from user input and ordinary tool returns
+into temporary storage. `max_object_bytes` defaults to 100 MiB with a 512 MiB ceiling. Attach
+compact reference metadata beside native media, preserving its order and screenshot geometry.
+Capture operates on supplied bytes. If the Host rejects the size, mark capture unavailable and
+keep the original content usable. URL acquisition is a separate operation.
 
-When `capture_media = true`, `ObjectStoreCapability` snapshots `BinaryContent` from user prompts and ordinary tool returns (up to `max_object_bytes`, default 100 MiB, hard ceiling 512 MiB) into temporary storage and attaches compact structured reference metadata beside native media—preserving native vision/audio projection and actionable screenshot geometry. Additive capture never fetches arbitrary URLs and never fails a valid Run on Host size rejection (reporting unavailable capture while keeping native content intact).
+| Tool                             | Contract                                                   |
+| -------------------------------- | ---------------------------------------------------------- |
+| `asset_ref(path, media_type?)`   | Import an authorized regular Environment file as temporary |
+| `asset_store(ref?, path?)`       | Promote one reference or import and promote one file       |
+| `asset_info(ref)`                | Return metadata and the canonical reference                |
+| `asset_list(offset=0, limit=50)` | Return a bounded metadata page                             |
+| `asset_delete(ref)`              | Delete from the bound catalog                              |
 
-| Tool                             | Contract                                                                                                 |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `asset_ref(path, media_type?)`   | Imports one authorized regular Environment file through a pinned file scope into `temporary` retention.  |
-| `asset_store(ref?, path?)`       | Promotes an existing ref or imports and promotes an Environment file; requires exactly one of the two.   |
-| `asset_info(ref)`                | Returns payload-free `ObjectInfo` metadata and canonical `owlagent-object://obj_*` reference.            |
-| `asset_list(offset=0, limit=50)` | Returns a bounded metadata page (`limit <= 100`).                                                        |
-| `asset_delete(ref)`              | Deletes the entry from the current Run's store.                                                          |
+`asset_store` requires exactly one input. Imports pin an authorized
+[Environment file scope](09-environments-and-operations.md) through acquisition. Management
+tools consume references directly and report partial import or promotion effects separately.
 
-Management tools consume references directly, never expand their own arguments, and never interpret Environment paths as raw Host paths.
+### Object reference transport
 
-### Object Reference Transport
+A tool can accept reference-valued inputs for declared base64 string fields. Registration
+identifies each compatible field or supplies an adapter that accepts the reference form and
+encodes the dispatch form. Reject a declared substitution without such a compatible binding at
+composition. The final encoding step runs after semantic validation.
 
-Object Reference Transport substitutes `owlagent-object://obj_*` strings with base64 exclusively at the final target dispatch boundary for opted-in tools whose string arguments accept base64. Targets default to unsupported. Opt-in uses either native tool metadata (`owlagent.harness.supports_object_refs = true`) or a case-sensitive `object_ref_tools` map evaluated against **original unprefixed tool names** (before Host prefixes or `ToolSearch` grouping):
+The trusted default is off. A native declaration can set `owlagent.supports_object_refs`.
+`object_ref_tools` overrides it for matching tools:
 
-1. Exact tool-name entries beat all wildcard patterns.
-2. Among matching `*` wildcard patterns (`*` matches zero or more characters anywhere; all other characters are literal), the pattern with more literal (non-`*`) characters wins.
-3. Ties in literal character count resolve to `false`, independently of mapping order.
-4. Matching rules override native metadata; unmatched tools retain their native declaration (default `false`).
-
-```mermaid
-flowchart LR
-    Args["Reference-valued arguments"] --> Gate["Tool permissions and review"]
-    Gate -->|deny or defer| Stop["No object read"]
-    Gate -->|admissible| Validate["Validate candidate once"]
-    Validate --> Coverage["Check effective target and argument coverage"]
-    Coverage -->|denied or awaiting decision| Stop
-    Coverage -->|authorized| Sub["Authorize reads and substitute base64 in final arguments"]
-    Sub --> Target["Tool or MCP target"]
-```
-
-Target-dispatch and Rust composition invariants:
-
-- **Composition rejection:** Custom Rust tools whose deserialization or validation layer cannot admit `ObjectRef` strings alongside constrained string schemas MUST fail explicitly at composition time rather than silently failing at runtime.
-- **Single-pass validation:** The front gate checks target permissions and review before custom validation. Validate an admitted candidate once and check that the resulting values are covered; an uncovered change needs fresh authorization. A denied or unresolved proposal performs no `ObjectStore::read`. Substitution does not rerun validation.
-- **Target-only recursive substitution:** Final dispatch recursively replaces whole `ObjectRef` string values only at substitutable fields of the resolved target declared under [tool preparation](05-tools-permissions-and-deferred.md), including nested map values, array items, and typed fields, inside a call-local copy—never dictionary keys, substrings, CodeAct program source, or proxy envelopes. Each distinct remaining reference is read at most once per call; references removed by validation hooks are not read. Substitution never re-runs validators, default factories, or hooks, and expanded base64 never enters tool-call history, approval requests, or CodeAct source.
-
-## File Memory
-
-File memory mounts one or more named UTF-8 text trees (`read` or `write` access) backed by `FileMemoryStore`. The model accesses file memory solely through `memory_file_*` tools—never via Environment file or shell tools.
-
-### Store Contract and Format Limits
-
-| Operation                                           | Contract                                                                                             |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `list()` / `read(path)`                             | Returns `FileEntry(path, version, size, description)` or `FileText(path, text, version)`.            |
-| `write(path, text, expected, origin, dependencies)` | Atomic CAS against `expected` (`None` = create-only) AND every observed path in `dependencies`.      |
-| `move(src, dst, expected, origin, dependencies)`    | Atomic rename when `src` equals `expected`, `dst` is absent, and every dependency holds (no copy).   |
-| `delete(path, expected, origin, dependencies)`      | Atomic delete when `path` equals `expected` and every dependency holds.                              |
-| `changes(since)`                                    | Returns cursor captured **before** subsequent reads (`Changes(cursor, paths)` or `FullResync`).      |
-| `search(...)` (optional `SearchableFileStore`)      | Returns matching lines carrying the version from the same snapshot; non-searchable stores fall back. |
-
-Format defaults: `max_file_bytes = 64 KiB`, `path_bytes = 256` (NFC relative path, no leading/trailing `/`, no `.`/`..`/backslashes/control chars), `frontmatter_bytes = 2 KiB` (YAML mapping whose only interpreted key is `description`, <= 200 chars), `context_bytes = 32 KiB`, `always_load_bytes = 8 KiB`, `write_retries = 3`.
-
-### File Memory Tools and Read-Set Dependency Guard
-
-| Tool                 | Precondition at call                                 | Access | Effects                   | Recovery retry |
-| -------------------- | ---------------------------------------------------- | ------ | ------------------------- | -------------- |
-| `memory_file_view`   | File or directory exists                             | read   | `read`                    | Retryable      |
-| `memory_file_grep`   | None (literal, case-insensitive defaults)            | read   | `read`                    | Retryable      |
-| `memory_file_create` | Target path does not exist                           | write  | `write`                   | None           |
-| `memory_file_edit`   | `old_string` matches exactly once in current content | write  | `read`, `write`           | None           |
-| `memory_file_append` | File exists (inserts leading LF if missing)          | write  | `read`, `write`           | None           |
-| `memory_file_move`   | Source exists and destination does not               | write  | `read`, `write`, `delete` | None           |
-| `memory_file_delete` | Current version equals model-supplied viewed version | write  | `delete`                  | None           |
-
-Concurrency and projection invariants:
-
-1. **Same-namespace read-set guard:** `FileMemoryCapability` tracks observed file versions and observed absences per conversation and `cursor_key` (bounded to 2,048 paths per memory with no silent eviction; overflow fails reads with `read_set_full`). Every write submits the observed map for that destination memory as `dependencies`; the store verifies all dependencies and mutates under one namespace lock or transaction. Any mismatch fails with `read_conflict` (carrying the current file) before storage effects—even for an otherwise no-op write—without automatic retry.
-2. **Batch isolation:** Read results become guarded dependencies after a primary model response commits, before its tools run. A reread inside the **same** tool batch never refreshes the guard for a write already chosen by that response; confirmed own mutations advance already-tracked entries so consecutive own edits do not self-conflict.
-3. **First-input context projection:** Escaped `<memory-context>` blocks (`INPUT_PREAMBLE`, `trust="untrusted"`) are injected **only** on the first model request of a logical Run's primary execution for an ordinary input request (never on deferred resume, steering, or compaction). When no cursor exists or `changes()` returns `FullResync`, full context emits owner-configured `always_load` files plus a collapsed index; otherwise it emits `changes` or omits `unchanged` mounts. Budget allocation reserves minimum wrappers and view pointers first, fills `always_load` within `always_load_bytes`, splits remaining space across indexes/change lists (collapsing deepest directories first), and falls back to one fixed-size view reminder if budgets are extremely small. Cursors record the pre-read boundary in `MemoryCursors` and clear alongside read-set guards on primary `ContextRestoredEvent`.
-4. **Delivery observation:** Each projection emits `memory_context` carrying per-mount `status` (`full`, `changes`, `unchanged`, `omitted`, `unavailable`), `cursor`, and SHA-256 digests of delivered `always_load` prefixes (32 KiB source budget, never file text), consumed by [AG-UI Stream Protocol and Display](15-ag-ui-stream-protocol-and-display.md).
-5. **Local `DirectoryFileStore`:** Shipped in `owlagent-storage`; exposes content-based versions, serializes concurrent publication across processes, publishes mutations atomically, rejects symlinks, and supports listing-digest cursors.
-
-## Record Memory
-
-Record memory mounts named similarity-searchable stores (`RecordMemoryStore`, `read` or `write` access) with five tools: `memory_record_search` (1..=20, default 5), `memory_record_list` (1..=100, default 20), `memory_record_add`, `memory_record_update`, and `memory_record_delete` (1..=8,000 non-blank characters). Records are unversioned (last-write-wins), strictly namespace-isolated, and never written implicitly by Harness. An unconfirmed backend write fails with `write_unconfirmed` and is **never retried**.
-
-On the same first-input rule as file memory, mounts with `recall = true` execute bounded parallel searches (input text truncated to 2,000 chars, default `recall_limit = 5`, `recall_bytes = 8192`, shared `recall_seconds = 2.0`) and inject escaped `<memory-recall>` untrusted blocks. Recall failures or timeouts degrade gracefully (`failed` / `timeout` in the `memory_recall` observation carrying record ID + SHA-256 digests) without failing the Run.
-
-Optional `mem0` REST adapters (`owlagent-storage`, `feature = "mem0"`) support `mem0_platform` (`Authorization: Token`, paged <= 200) and `mem0_oss` (`X-API-Key`, unpaged <= 1,000), validating namespace `user_id` (1..=256 printable chars, no spaces or `*`), bounding responses to 8 MiB, checking `user_id` ownership before `update`/`delete`, sending `infer = false` on `add`, and verifying every mutation via readback (`write_unconfirmed` on mismatch or 5xx/transport uncertainty).
-
-## Media Profiles and Pre-Model Filters
-
-All media and cold-start filters execute as deterministic copy-on-write projections at each model attempt after committed context projection. They detach outgoing request envelopes while sharing immutable source bytes and never mutate canonical `HarnessState`.
+1. Select the registered source and original unprefixed name, before renaming or grouping.
+   Scope MCP export rules to the full percent-encoded `mcp/<source-id>/<native-name>` identity
+   from [tool preparation](05-tools-permissions-and-deferred.md). A bare name cannot authorize
+   a second server. An external server's own metadata cannot opt itself in.
+2. Match case-sensitively. An exact entry wins. In patterns `*` matches zero or more characters;
+   all other characters are literal. The pattern with the most literal characters wins.
+3. Equal-specificity pattern ties resolve to `false` regardless of order. Without a match use
+   the trusted declaration. Tool opt-in never substitutes for per-object disclosure rights.
 
 ```mermaid
 flowchart LR
-    History["Committed Canonical History"] --> Integrity["MessageIntegrityFilter"]
-    Integrity --> ColdStart["ColdStartFilter"]
-    ColdStart --> Content["ContentFilter"]
-    Content --> AV["Audio & Video Input Policies"]
-    AV --> Image["ImageFilter"]
-    Image --> Reader["FileUnderstanding Fallback"]
-    Reader --> Model["Attempt Model Request"]
+    A[Reference-valued proposal] --> B[Permission and review]
+    B -->|Authorized| C[Validate once]
+    C --> D[Check effective target and operands]
+    D -->|Covered| E[Authorize reads and bound expansion]
+    E --> F[Encode final arguments and dispatch]
+    B -->|Denied or deferred| G[Stop before reads]
+    D -->|New approval needed| G
 ```
 
-### `MediaProfileOverride` and Multimodal Policies
+Check the effective target and arguments against approval after validation. An unresolved,
+denied or deferred proposal performs no payload read. A changed proposal needs renewed coverage.
+Resolve only surviving references and authorize each object's export to that specific target.
+Missing support reports `object_refs_disabled` or `object_refs_not_supported`; an expired,
+denied or unavailable object stops dispatch before any target call.
 
-| Component               | Default bounds and normative rules                                                                                                                                                                                                                                                                                |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MediaProfileOverride`  | Explicit override of `supports_{image,document,audio_file,video}_input` and `supported_*_media_types`; `None` inherits provider `ModelProfile`.                                                                                                                                                                   |
-| `ContentFilter`         | Optional filter enforcing `accepted_media`, `max_media_items`, `max_binary_bytes`, rejecting credential-bearing URLs, preserving annotations.                                                                                                                                                                     |
-| `AudioInputPolicy`      | 10 MiB Base64-after aggregate budget (newest-to-oldest); admits `wav`, `mpeg`, `ogg`, `flac`, `aiff`, `aac`, `mp4`, `webm` (with alias normalization); non-uploaded `AudioUrl` becomes a `read_media_url` notice.                                                                                                 |
-| `VideoInputPolicy`      | 10 MiB Base64-after aggregate budget (encounter order); YouTube `VideoUrl` requires explicit `url_input.video: [youtube]` and unrestricted `allowed_hosts`; other `VideoUrl` entries become notices.                                                                                                              |
-| `ImageFilter`           | Off-executor decode cap **80M pixels**; EXIF orientation on re-encode; vertical slice (`max_height = 4096`, `overlap = 50`); `max_image_bytes = 5 MiB` Base64-after; `max_image_dimension = 8000`; `max_images = 20`; `image_retention_ratio = 0.6` batch eviction; animated/multipage bypass slicing/conversion. |
-| `FileUnderstanding`     | Triggered only on explicit profile rejection; inlines unsupported text (<= 64 KiB) or dispatches images (<= 100 MiB) and PDF/audio/video (<= 16 MiB) to `RunBindings.file_media_understanding` (<= 4 files/attempt, newest first, <= 16,384 chars, Run-local hash dedupe, skips serving model and compaction).    |
-| `read_media_url`        | Direct HTTP(S) acquisition (<= 100 MiB image, <= 16 MiB audio/video); checks `allowed_hosts` on every hop (<= 5 redirects, no HTTPS downgrade, no redirect into YouTube); 120 s total deadline.                                                                                                                   |
-| `ColdStartFilter`       | After idle interval since latest `ModelResponse`, shortens oversized string leaves in already-consumed tool results before latest response; exempts results tagged `owlagent.cold-start = "preserve"` (such as Skill reads).                                                                                      |
-| `NativeImageGeneration` | Calls Host `NativeImageSaver` on completed generated images before output validation, recording text references in history; save failure fails Run.                                                                                                                                                               |
+Replace only complete reference strings at declared positions in a call-local argument copy,
+including eligible map values, array items and typed fields. Leave keys, substrings, proxy
+envelopes, management inputs and CodeAct source untouched. Read each distinct reference at most
+once per invocation. Verify the acquired bytes against the authorized size and digest.
 
-**Actionable screenshot geometry invariant:** Pixel-mode `computer_observe` images are never resized, rotated, or split by `ImageFilter` (over-limit captures return a reminder to recapture at a smaller `max_dimension`). Normalized `browser_screenshot` captures with `visual_action: true` may convert format or resize proportionally but are **never split or rotated**. Batch eviction computes batch size `max_images - ceil(max_images * image_retention_ratio) + 1` (with defaults, 21 images evict 9 and retain 12, keeping histories 22..=29 prefix-stable for prompt caching).
+Require a finite aggregate dispatch budget from the binding and respect any smaller target
+limit. Count every occurrence at its expanded base64 length, `4 * ceil(byte_size / 3)`, plus
+the rest of the encoded arguments. Reject overflow or excess before allocating the expansion.
+Recheck the actual encoded size before dispatch. Encoding runs no validators, factories or
+hooks again. Keep expanded values out of history, approvals, diagnostics and telemetry.
 
-## Failure Semantics and Compatibility
+## File memory
 
-| Failure condition                                     | Required outcome                                                                                  |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Missing `ObjectStore` or unsupported target tool      | Distinct pre-dispatch developer diagnostic (`object_refs_disabled` / `object_refs_not_supported`) |
-| Expired, evicted, or deleted `ObjectRef`              | Fails without guessing IDs, fabricating base64, or replaying producers                            |
-| File memory `read_conflict` or `version_mismatch`     | Returns structured JSON error with `current` file snapshot; `read_conflict` never retries         |
-| Record memory timeout/failure during automatic recall | Marks mount `timeout` / `failed` in `memory_recall`; Run continues normally                       |
-| Record memory uncertain write (5xx / transport loss)  | Returns `write_unconfirmed`; never retried                                                        |
-| Oversized or corrupt raster image                     | Replaced in detached attempt request with bounded explanatory text; canonical history untouched   |
-| Lowered `FileFormat` size limit on existing file      | Existing file remains readable and is marked truncated when viewed                                |
+File memory mounts named UTF-8 text trees with `read` or `write` access. Each mount has a
+unique name and a stable `cursor_key` identifying its memory and visibility scope. The Host
+uses a new identity when changing tenant, namespace or visible scope. Reject a restored guard
+or cursor bound to a different scope. Only memory tools address this namespace.
 
-## Conformance Vectors
+### Store and format
 
-1. **Store Namespace Isolation:** Save a blob in `StateBlobStore` and verify `ObjectStore::read` rejects its ID; put an object in `ObjectStore` and verify `StateBlobStore::load` rejects its reference.
-2. **ObjectRef Pattern Precedence & Zero-Read on Deny:** Configure `object_ref_tools = {"*": true, "img_*": false, "img_upload": true, "a*b": true, "ab*": false}`; verify `img_upload` expands, `img_crop` refuses expansion, equal-literal tie resolves to `false`, and permission-denied or deferred calls execute zero `ObjectStore::read` calls.
-3. **Single-Read Substitution Without Re-Validation:** Pass the same `owlagent-object://obj_*` in two fields of one authorized tool call; verify `ObjectStore::read` runs once, custom validators run once on the ref (never on expanded base64), and history retains the ref string.
-4. **File Memory Read-Set Guard & Batch Isolation:** Observe `a.md` at v1, modify `a.md` externally to v2, then in one model batch call `[memory_file_view("a.md"), memory_file_edit("b.md", ...)]`; verify `edit` fails with `read_conflict` because the same-batch reread cannot refresh that batch's guard.
-5. **Record Memory Degradation & Unconfirmed Write:** Timeout mount `A` while mount `B` succeeds during recall; verify Run proceeds with `B` and emits `timeout` for `A`. Return HTTP 502 from `memory_record_add` and verify `write_unconfirmed` with zero retries.
-6. **ImageFilter Batch Eviction & Screenshot Protection:** Supply 21 ordinary images plus one pixel-mode `computer_observe` image and one actionable `browser_screenshot`; verify eviction drops exactly 9 oldest images (retaining 12) and neither actionable screenshot is split or rotated.
-7. **ColdStartFilter Skill Preservation:** Elapse idle threshold with one large ordinary tool result and one large Skill read tagged `owlagent.cold-start = "preserve"`; verify only the untagged historical tool result is shortened while canonical `HarnessState` stays intact.
+| Operation         | Contract                                                                        |
+| ----------------- | ------------------------------------------------------------------------------- |
+| `list()`          | Return path, version, size and description for each visible entry               |
+| `read(path)`      | Return text and version from the same observation                               |
+| `changes(since)`  | Return a pre-read cursor with changed paths or a full-resync indication         |
+| Optional `search` | Return matching lines with the version of the content searched                  |
+| `write`           | Compare the target version or require absence for creation                      |
+| `move`            | Compare the source version and require an absent destination; rename atomically |
+| `delete`          | Require the supplied target version                                             |
+
+Each mutation carries its origin and the observed dependencies for that memory. Check the
+complete dependency set and target preconditions and publish the mutation as one atomic
+transition. A failed condition leaves all paths unchanged. Report `read_conflict` for a changed
+dependency even on a no-op; report `version_mismatch` for an independent target mismatch.
+Include an authorized bounded `current` snapshot, or `null` for absence, in the structured error.
+
+Defaults limit a file to 64 KiB, an NFC relative path to 256 UTF-8 bytes and YAML frontmatter
+to 2 KiB. Reject empty, dot and parent components, leading or trailing slashes, backslashes and
+control characters. Frontmatter is a mapping; only `description` is interpreted, up to 200
+characters. Lowering a write limit preserves readable existing files; mark clipped views as
+truncated.
+
+`DirectoryFileStore` exposes content-based versions, rejects symlinks, serializes publication
+across processes and makes each mutation atomic. A listing-digest cursor can request full
+resync on change. Stores without native search use bounded listing and reads.
+
+### Tools and version guards
+
+| Tool                 | Access | Precondition or behavior                                 |
+| -------------------- | ------ | -------------------------------------------------------- |
+| `memory_file_view`   | Read   | View a file or directory                                 |
+| `memory_file_grep`   | Read   | Literal, case-insensitive search by default              |
+| `memory_file_create` | Write  | Require absence                                          |
+| `memory_file_edit`   | Write  | Match `old_string` exactly once                          |
+| `memory_file_append` | Write  | Require an existing file; insert a missing separating LF |
+| `memory_file_move`   | Write  | Require an existing source and absent destination        |
+| `memory_file_delete` | Write  | Require the exact version supplied from a view           |
+
+Record observed file versions and explicit absences per conversation and memory identity.
+Individually listed, matched, viewed or injected files count, including a truncated view with
+its source version. Collapsed directories, omitted files and a search with no matches supply no
+path-level evidence. Bound the set to 2,048 paths per memory without eviction. Refuse new tool
+reads with `read_set_full` at capacity; omit untrackable automatic context and retain its cursor.
+
+Stage newly delivered observations until the primary response that used them commits. Promote
+them before running that response's tools. A reread within the resulting batch cannot refresh
+the guard for a write already chosen by the same response. Confirmed own mutations advance
+already tracked versions or absences, including both sides of a move. Retain active and pending
+guards separately in [capability state](02-sdk-composition-and-capabilities.md) across ordinary
+checkpoint restoration. A primary history replacement clears both sets and the context cursors.
+
+`write_retries = 3` permits up to three local rereads and precondition checks after a proven
+CAS rejection on a previously unobserved target for a read-modify-write or move. The operation
+must still meet its original condition and every guarded dependency. Exhaustion reports
+`conflict_retries_exhausted`. Never retry `read_conflict`, an explicit versioned delete or an
+uncertain mutation. Only read tools declare replay eligibility for general tool recovery.
+
+### Context delivery
+
+On the first ordinary primary input of a logical Run, project escaped `<memory-context>` blocks
+as untrusted preamble data. Steering, deferred feedback, retries and compaction do not trigger a
+second injection. A primary history replacement requests fresh context on the next eligible Run.
+
+1. Obtain the change cursor before reading the content. A missing cursor or `FullResync` selects
+   configured `always_load` files and an index. Otherwise report changed and deleted paths and
+   changed always-loaded content. Omit unchanged trees.
+2. Reserve wrappers and view hints from the 32 KiB context budget. Allocate up to 8 KiB for
+   `always_load`, then share remaining space among indexes and change lists. Collapse deepest
+   directories first. If even wrappers exceed the budget, use a single bounded view reminder.
+3. Advance only the pre-read cursor represented by a delivered projection. A clipped but
+   delivered block carries its own boundary; a failed, suppressed or undelivered block leaves
+   its prior cursor intact. A generic reminder alone cannot acknowledge unseen changes. The Host
+   persists `MemoryCursors` with the corresponding checkpoint and guarded observations.
+4. Emit `memory_context` with per-mount status (`full`, `changes`, `unchanged`, `omitted` or
+   `unavailable`), applicable cursor and SHA-256 of each delivered always-loaded UTF-8 prefix.
+   Limit source details to 32 KiB and mark truncation. The observation carries no file text.
+
+## Record memory
+
+`RecordMemoryStore` exposes named, scope-isolated collections with `read` or `write` access.
+Records are unversioned; the last accepted write wins. Mutations require explicit tool calls.
+
+| Tool                   | Operands and limits                                         |
+| ---------------------- | ----------------------------------------------------------- |
+| `memory_record_search` | Query and 1–20 matches, default 5                           |
+| `memory_record_list`   | Scoped page of 1–100 entries, default 20                    |
+| `memory_record_add`    | Nonblank text, 1–8,000 characters                           |
+| `memory_record_update` | Record ID and nonblank replacement text, 1–8,000 characters |
+| `memory_record_delete` | Record ID in the selected namespace                         |
+
+Bind pagination to the namespace and query. Validate each returned record's scope and reject a
+mismatched or non-advancing page. Updates and deletes must authorize the pair of namespace and
+record ID at mutation time. A prior ownership lookup alone is insufficient. Require a scoped
+backend operation or equivalent enforced isolation; withhold unsupported mutations.
+
+Mounts with `recall = true` follow the file-memory first-input rule. Search in bounded parallel
+using at most 2,000 input characters, five records per mount by default, an 8,192-byte recall
+budget and a shared two-second deadline. Inject escaped, untrusted `<memory-recall>` blocks.
+`memory_recall` reports delivery, record IDs and digests. A failed or timed-out mount reports
+`failed` or `timeout`; other results remain usable.
+
+### Optional REST adapters
+
+`owlagent-storage/mem0` supports `mem0_platform` with Token authorization and pages up to 200,
+and `mem0_oss` with `X-API-Key` and at most 1,000 unpaged records. Limit responses to 8 MiB.
+Validate `user_id` as 1–256 printable characters excluding spaces and `*`. Bind credentials to
+the intended backend and namespace. Send `infer = false` on add.
+
+Verify each mutation by scoped readback. A mismatched, incomplete or indeterminate readback,
+server 5xx or transport uncertainty yields `write_unconfirmed`. Missing data on a partial page
+cannot confirm deletion. Reconcile the original action without reissuing the write.
+
+## Media and request projection
+
+Prepare a detached request for each serving attempt. Preserve the canonical messages, source
+bytes, annotations and order. `MediaProfileOverride` can override support for image, document,
+audio-file and video inputs and their accepted types. An unset field inherits `ModelProfile`.
+The effective route still needs authorization and a compatible representation.
+
+```mermaid
+flowchart LR
+    H[Canonical history] --> I[Integrity and cold-start projection]
+    I --> P[Classify profile support and disclosure]
+    P -->|Native| F[Content limits]
+    P -->|Eligible fallback| U[File understanding]
+    U --> F
+    F --> A[Audio and video policy]
+    A --> B[Image preparation]
+    B --> M[Final request validation]
+```
+
+Determine whether fallback is needed before `ContentFilter` removes unsupported media. Enforce
+disclosure rules, credential-free URLs and acquisition bounds before reading or forwarding any
+source. The filter then limits `accepted_media`, `max_media_items` and `max_binary_bytes` on the
+projected request. Check the final encoded form against the route limits. Only explicitly lossy
+projections may replace content with a bounded notice. If required meaning cannot be preserved,
+fail before dispatch under the [message contract](01-messages-content-and-history.md).
+
+### Cold start and file understanding
+
+After the configured idle interval since the latest `ModelResponse`, `ColdStartFilter` shortens
+oversized string leaves in already consumed tool results preceding that response. Preserve
+results tagged `owlagent.cold_start = "preserve"`, including selected Skill reads.
+
+`FileUnderstanding` applies only to an explicit serving-profile rejection. It can inline up to
+64 KiB of unsupported text, or use `RunBindings.file_media_understanding` for images up to
+100 MiB and PDFs, audio or video up to 16 MiB. Consider at most four files per attempt, newest
+first. Bound each returned description to 16,384 characters and retain its source provenance.
+
+A reader uses a separate authorized route, never the serving Model or a compaction request.
+Apply [generation admission and accounting](14-usage-pricing-and-observability.md) to each
+actual inference. Reuse a successful result only within the Run, keyed by source digest, media
+type, requested interpretation, reader identity, profile and disclosure scope. Recheck current
+authority on reuse. A failed reader follows the required-versus-optional rule above.
+
+### Audio and video
+
+`AudioInputPolicy` budgets 10 MiB after base64 encoding across audio inputs, newest first.
+Normalize aliases for `wav`, `mpeg`, `ogg`, `flac`, `aiff`, `aac`, `mp4` and `webm`. An audio
+URL without an admitted upload path receives a `read_media_url` notice when omission is allowed.
+
+`VideoInputPolicy` uses a separate 10 MiB post-encoding budget in encounter order. Direct
+YouTube input requires explicit `url_input.video: [youtube]` support and unrestricted
+`allowed_hosts`. Other video URLs receive an acquisition notice under the same omission rule.
+
+`read_media_url` acquires direct HTTP(S) images up to 100 MiB and audio or video up to 16 MiB.
+Apply Host endpoint and `allowed_hosts` checks before every hop. Limit redirects to five and
+total time to 120 seconds. Reject HTTPS downgrade and redirects into YouTube.
+
+### Images and actionable coordinates
+
+`ImageFilter` bounds decoding to 80 million pixels and keeps expensive work off the execution
+loop. For ordinary rasters, honor EXIF orientation on re-encoding. Default limits are 8,000
+pixels per dimension and 5 MiB per image after base64 encoding. Vertical slices have a maximum
+height of 4,096 and overlap by 50 pixels. Animated and multipage images bypass slicing and
+conversion but remain subject to limits. Replace optional corrupt or oversized images with a
+bounded notice in the request only.
+
+- A pixel-mode `computer_observe` image keeps its exact size, orientation and extent. Request a
+  smaller `max_dimension` capture when it exceeds limits.
+- An actionable `browser_screenshot` may change format or scale proportionally. Preserve clip
+  geometry and aspect ratio. Never rotate or split either kind of actionable screenshot.
+- With `max_images = 20` and `image_retention_ratio = 0.6`, evict the oldest eligible ordinary
+  images in batches of `max_images - ceil(max_images * image_retention_ratio) + 1`. The first
+  overflow evicts nine. Repeat only while over the limit. If protected content alone exceeds
+  the budget, require recapture or fail the required projection.
+
+### Generated images
+
+`NativeImageGeneration` passes a completed generated image to the Host's `NativeImageSaver`
+before output validation. Bind each save to the generation, output occurrence and digest. Keep
+its confirmed text reference with that occurrence. If validation rejects the response, retries
+and restore reuse recorded evidence for the original occurrence. A new generation has its own
+identity. A save failure fails the Run; reconcile uncertain publication before any replacement
+under [effect recovery](06-execution-ownership-and-effect-recovery.md).
+
+## Conformance vectors
+
+1. **Catalog isolation.** Neither store resolves the other's reference. Delete an object after
+   a successful read. Its acquired bytes survive; the ID cannot be reassigned or promoted.
+2. **Transport.** Deny or defer a call before any object read. On approval, two occurrences
+   share one read and one validation pass but both consume the aggregate expansion budget.
+   A same-named tool on another MCP source gets no export permission.
+3. **Batch guard.** Observe `a.md` at v1 and change it externally to v2. A same-batch reread
+   cannot unblock a write to `b.md`. Restore preserves the dependency and `read_conflict`.
+4. **Cursor.** Suppress a projected block and restore the checkpoint. The unseen change remains
+   available. A different tenant cannot inherit the cursor or its read set.
+5. **Record outcomes.** Let one recall time out while another succeeds. Lose an add response or
+   receive HTTP 502. Return `write_unconfirmed` without a second write.
+6. **Image eviction.** With defaults, 21 ordinary images lose nine and retain 12. With 21
+   ordinary images plus one pixel and one actionable browser screenshot, remove nine ordinary
+   images and retain 12 ordinary plus both screenshots, 14 total. Neither is split or rotated.
+7. **Fallback.** Route an unsupported image to an authorized metered reader before filtering.
+   A changed disclosure scope cannot reuse the cached result. Preserve tagged Skill reads.
+8. **Save recovery.** Reject output after the image saver succeeds. Recover that same image
+   occurrence and reference without a second save.

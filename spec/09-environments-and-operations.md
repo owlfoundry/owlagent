@@ -2,8 +2,7 @@
 
 An Environment catalog routes Run operations to exact Host-selected targets. A mount presents a
 logical route and permission ceiling over one execution source. Target selection, lazy
-preparation, operation authorization, and native dispatch are separate transitions. Knowing a
-path or seeing an available operation does not establish that the operation is authorized.
+preparation, operation authorization and native dispatch are separate transitions.
 
 [Execution providers and EIP client](10-execution-providers-and-eip-client.md) owns fixed-target
 access and native transport.
@@ -24,12 +23,10 @@ fencing, and the provider-neutral operation surfaces.
 | Permission ceiling             | Maximum allowed operation families and actions on this mount                    |
 | `EnvironmentSource`            | Trusted, initially inert recipe for obtaining fixed-target access               |
 
-An empty catalog is valid for model-only work. A sole mount is the implicit default unless the
-Host explicitly removes the default after entry. When several mounts exist, a default must be
-explicitly selected for unqualified operations. If none is selected, an operation requiring a
-default fails with an explicit selection error; operations with an exact mount/path remain
-available. Map order, readiness, backend preference, and the previous call never choose an
-implicit default.
+An empty initial catalog supports model-only work. At initial validation only, a sole mount
+becomes the default if none was supplied. An explicit default must name a registered mount.
+With multiple mounts an omitted default leaves unqualified operations unavailable. Exact
+selectors still work. Dynamic changes follow the explicit rules below.
 
 Catalog validation checks the complete set of aliases, roots, cwd and path styles, configured
 descriptors, and ceilings before publishing routes. An advertised descriptor says which actions
@@ -47,41 +44,47 @@ provider codec and never substitutes for a Host-authorized route.
 
 1. A known process/observation reference routes to its captured incarnation. It cannot be
    redirected by selecting another alias.
-2. An absolute logical path selects the longest complete path-component prefix among eligible
-   roots.
-3. An explicit alias selects that mount; if another selector is supplied, both must identify the
-   same incarnation.
-4. A relative path or cwd uses the explicitly selected or effective default mount. Missing
-   selection is an error, not a search.
+2. Match each absolute logical path or absolute `cwd` against all route boundaries. Select the
+   longest complete component prefix before checking visibility, readiness or permissions.
+3. An explicit alias, reference and absolute selector for one role must agree on the same
+   incarnation. If none selects a mount, use the effective default or return a selection error.
+4. Resolve relative operands from the selected mount's configured working directory, or from
+   the command's resolved `cwd` where that operation accepts one. Resolve a relative `cwd` from
+   the configured directory. Recheck the resulting logical route before any native access.
 
-Normalize POSIX, Windows drive, and UNC forms consistently at the aggregate boundary. Preserve
-their root/type semantics; normalize recognized repeated separators, trailing separators, and
-dot segments in operation paths. Reject empty paths, NUL, ambiguous anchors and parent
-traversal. Check route equivalence using the applicable path style; equivalent roots are invalid
-across mounts. A deeper different root under a parent is legal and wins only on a
-complete-component match. Do not retarget a nonmatching path because it resembles a route or
-looked valid under another path style.
+Preserve the root kind during normalization. POSIX components are case-sensitive. Windows
+routes compare drive letters, UNC server/share and components case-insensitively and accept
+both native separators. Preserve native spelling for I/O. Collapse repeated separators after
+recognizing the anchor, trailing separators and `.`. Reject empty operands, NUL, `..`,
+drive-relative paths, incomplete UNC anchors and ambiguous styles. Reject equivalent roots at
+registration. The selected provider's path style governs native addressing.
 
-Provider paths are interpreted using the selected backend's style, not the Host's filesystem
-defaults. Reproject returned file names under the captured logical root. A path outside every
-available route fails selection without checking native existence. A missing file within an
-authorized selected route is a lookup failure, not a global Host absence. Shell runs on exactly
-one mount. Selecting `cwd` is not an authorization to reach a second mount.
+A deeper route shadows its parent even when the child is unavailable, denied or hidden from a
+borrowed view. Preserve these exclusions in narrowed views without disclosing hidden mounts.
+A failed match or inaccessible winner stops selection. A lookup miss on a selected mount stays
+a lookup miss there. Shell runs on that mount alone.
+
+Map the logical suffix onto the captured provider root. Reproject returned paths through the
+inverse mapping. Listing, search and traversal exclude shadowed descendants. Expose only
+operands that round-trip to the same route and provider path; report an unrepresentable name
+instead of emitting a path that would select a different target.
 
 Borrowed views expose a subset of exact incarnations with their own allowed/default routing.
 They share readiness and operation scopes where explicitly permitted; they omit unselected
 mounts from dispatch, handle resolution, and context. Replacing an alias never expands an
-existing borrowed view to its successor. Ordinary provider calls hold a lease on the captured
-incarnation until operation or cleanup settles.
+existing borrowed view to its successor. Retirement fences new admissions through every view.
+An admitted operation holds its original lease through completion or an owned cleanup handoff.
 
 ### Compound operations
 
-Pin all source and destination roles before I/O. A compound copy validates both exact
-incarnations, paths, and independent source-read and destination-mutation permissions; never
-resolve the destination after the source already starts. Conversion, streaming writes, and
-downloads retain the selected scope until their owned cleanup or verified handoff. A denied role
-causes pre-dispatch failure for that operation. Once admitted, the capture can drain on the
-retired mount when allowed; it cannot redirect later steps to a replacement.
+A copy admits source and destination together. Compare each reviewed route with the current
+snapshot and pin both exact incarnations, paths and independent permissions in one admission
+before source I/O. A stale or denied role rejects the entire operation at this boundary.
+
+After admission, a copy, conversion, streaming write or download may drain on a retired
+incarnation under its original lease. Recheck current authority for each new effect. Revocation
+stops unsent steps; record each completed role, partial destination, staging cleanup and unknown
+outcome separately. No later step resolves the alias again.
 
 ## Preparation and Run lifecycle
 
@@ -106,12 +109,11 @@ publishes the effective descriptor only if the incarnation is still current. The
 may narrow the configured ceiling; it cannot expand it. Ready means the scope is usable, not
 that the next operation is authorized or guaranteed to succeed.
 
-One waiter cancellation ends that wait, not shared preparation. Run closure and mount retirement
-fence new use and settle the flight. A late result cannot revive a removed mount; the owning
-opener closes any acquired unpublished execution. A failed flight affects that incarnation;
-another mount remains unaffected. A trusted Host can replace the source or enter a fresh Run to
-try again. If the Host's preparation involved a management effect, the Host reconciles that
-effect separately; execution failure does not authorize destroy or reallocation.
+Cancellation releases only that waiter. Even when the last waiter leaves, the aggregate owns
+the flight until it publishes readiness or settles failure. Retirement and Run closure fence
+publication and drain the flight; the opener closes any unpublished execution. A failed flight
+stays failed for that incarnation. The Host can replace the source or enter a fresh Run to try
+again and reconciles any management effects of its preparation separately.
 
 | Lifecycle step        | Contract                                                                    |
 | --------------------- | --------------------------------------------------------------------------- |
@@ -122,12 +124,17 @@ effect separately; execution failure does not authorize destroy or reallocation.
 | Retire aggregate      | Fence new work, unwind extensions in reverse order, and drain admitted uses |
 | Release executions    | Close acquired scopes in reverse acquisition order under their owner        |
 
-Extensions are trusted Run-local integration scopes, distinct from provider connectors or
-catalog entries. Partial enter failure unwinds only successfully entered scopes and then
-releases the aggregate's resources. Exit failures join cleanup outcomes without selecting target
-destruction or hiding failure evidence. An ordinary Run close releases the Run's observation and
-leases; work transferred to a retained owner keeps its original execution scope until
+Extensions are trusted Run-local integration scopes. If entry fails while independent mounts
+open in parallel, stop new work, fence late publication and settle all started acquisitions.
+Unwind only successfully entered extensions, then release acquired executions. Record exit
+failures alongside the primary cause. A retained owner keeps its transferred scope until
 settlement.
+
+On [checkpoint export](07-checkpoints-context-and-compaction.md), preserve a validated restored
+`environment_states` entry for an unactivated, unchanged binding. For an opened mount, use the
+current provider's validated export. Removing or replacing an incarnation drops its association
+from future cuts, even under the same alias. A replacement has only its own authorized state;
+late exports from a retired incarnation cannot overwrite it.
 
 ### Dynamic mount changes
 
@@ -137,6 +144,10 @@ settlement.
 | `replace`      | Alias present; retire old incarnation and retain the alias/default selection   |
 | `unmount`      | Alias present; remove route and clear its selected default if applicable       |
 | `set_default`  | Select a current alias or explicitly clear routing default                     |
+
+Mounting preserves the current default, including an absent default. Clearing a default or
+unmounting its target leaves it unset until `set_default` selects one, even if the catalog now
+has exactly one mount. A replacement preserves selection by alias, not the old approval.
 
 The trusted controller atomically validates and commits the prospective full route set. Failure
 leaves the prior snapshot intact. The change linearizes into one new catalog snapshot, visible
@@ -159,12 +170,11 @@ normalized operands to authority at the time of review. Within a Run the binding
 role. Pending admission, readiness, or human review cannot substitute a different target after
 approval.
 
-Before dispatch, resolve the current selection again, compare it with the approved incarnation
-and exact target, and recheck current action authority. If it differs, fail closed before
-sending I/O and require fresh approval when policy would grant the new request. An earlier
-explicit selector, visible root, matching command string, or cached approval by tool name cannot
-bypass the comparison. If an inert source cannot yet provide trusted target evidence, complete
-the necessary preparation before approval can be honored.
+At dispatch admission compare the current route, exact target, incarnation and action authority
+with the reviewed binding and pin the matching scope atomically. A change before that point
+rejects the operation and requires fresh review for the new target. Prepare an inert source
+first when trusted target evidence depends on opening it. A change after admission follows the
+original lease and revocation rules above.
 
 Across Runs, an explicit Host policy can retain an approval only under verified durable target,
 configuration, and authority evidence and the same canonical action and operands. The Host
@@ -234,16 +244,20 @@ stored path does not itself retain bytes.
   native discovery. It creates fresh local references, not durable process identities.
   Inspection of a known reference is a distinct action and does not imply discovery or output
   access.
-- Wait performs bounded observation with independent stdout/stderr offsets. Zero can poll.
-  Returned offsets advance over the bytes actually presented, including empty tails; report
-  gaps, coverage, and unknown producer counts separately. Reads are non-consuming. A timeout or
-  released wait does not stop the process or reset its output budget.
+- Wait observes stdout and stderr independently by byte offset. A zero timeout polls. Report
+  the actual start, any skipped interval, `next_offset` and the reason coverage ended. On a gap
+  advance to the retained start, then past the source bytes represented, not the length of
+  rendered text. Keep an incomplete UTF-8 suffix for the next page or report a decoding gap.
+  A page too small for the next character gives an explicit limit error. An unchanged offset
+  indicates a live wait or terminal boundary, never another immediately available empty page.
+  Reads are non-consuming. Releasing a wait preserves process lifetime and the output budget.
 - Stdin writes and EOF are separate native controls; a signal reports its own acceptance without
   promising exit or cleanup. Unsupported signals do not silently substitute another signal.
   Control and wait can proceed independently when authorized.
-- Release ends the applicable observation lease. Scope close follows the provider contract; it
-  does not blanket-kill unowned processes or destroy the backing target. Reference reuse across
-  an unrelated process, mount, or Run is invalid even if a native PID matches.
+- Release retires the local reference and ends its observation lease. Run close retires all
+  remaining Run-local references. Native termination and output reclamation follow the actual
+  provider ownership contract. Report retained, transferred, stopped or unresolved work under
+  its original owner. A matching native PID cannot revive an observation.
 
 A later Run can use an `exec-*` control only while the same Thread's retained owner can serve it
 and the current caller is authorized for the exact original target and operation. The owner
@@ -286,8 +300,10 @@ dispatch. Revocation before a step yields `NotDispatched` for that step; earlier
 their evidence. A receipt verifies native input only within its declared effect scope.
 `input_cleanup_complete` separately reports whether input such as held keys/buttons was
 released. On partial or unknown effect, or incomplete cleanup, preserve the evidence and require
-inspection before any further mutation. Failure to display the screenshot does not justify
-replaying the input.
+a fresh observation and inspection before further mutation. In particular, when
+`input_cleanup_complete = false`, reconcile held input before admitting new actions. Reject a
+missing, expired or mismatched pointer anchor before dispatch. A new observation can establish
+current geometry; it cannot settle an earlier unknown effect.
 
 ### Screen stream
 
@@ -338,3 +354,11 @@ absence, or authorization to provision a replacement.
 10. **Port and screen reads.** A listening port and current screen frame establish only their
     respective observation facts. Neither grants process, pointer, clipboard, or publication
     authority.
+11. **Shadowed mount.** Hide `/work/private` from a view of `/work`. An absolute path, a
+    relative path under that subtree and a parent traversal listing all preserve the exclusion.
+12. **Default transitions.** Start empty, mount one, select it, add a second and remove the
+    selected mount. Both single-mount transitions leave the dynamic default unset.
+13. **Observation gap.** Drop a prefix and split a multibyte character across output pages.
+    Report the missing interval once when advancing and resume at a complete character boundary.
+14. **Unopened restore.** Export a restored inert mount without activation. Its reference
+    survives; replacing the alias removes that reference from the next cut.

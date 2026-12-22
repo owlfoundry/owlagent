@@ -1,193 +1,375 @@
-# 14. Usage, Pricing, and Observability
+# Usage, pricing, and observability
 
-## Design Position
+The Harness accounts for model work at the generation boundary. The Host decides which requests
+can spend, acknowledges durable usage and settles any charge. A display can disconnect and a
+telemetry exporter can fail while accounting continues.
 
-OwlAgent separates four orthogonal observation concerns that Hosts often conflate:
+| Concern                                                       | Owner                              |
+| ------------------------------------------------------------- | ---------------------------------- |
+| Usage counters, pricing values and context measurements       | `owlagent-core`                    |
+| Provider evidence and generation correlation                  | Model binding and provider adapter |
+| Ordered public events, Run-local ledger and valuation         | `owlagent-harness`                 |
+| Admission, credit holds and durable accounting                | Host                               |
+| [Display projection](15-ag-ui-stream-protocol-and-display.md) | `owlagent-stream-protocol`         |
+| Instrumentation hooks                                         | `owlagent-harness/otel`            |
+| OpenTelemetry providers, sampling, export and shutdown        | Host                               |
 
-1. **Process-Local Run Event Stream (`HarnessRunStream`):** Ordered public observations emitted by one logical Run for its single consumer.
-2. **Model Admission and Usage Accounting (`ModelCallCheck`, `RequestBudget`, `UsageLedger`, `UsageDeltaReporter`):** Authoritative per-generation admission, Host credit/quota holds, and durable accounting independent of display delivery or telemetry export.
-3. **Model-Cost Valuation (`PricingCatalog`, `ModelCostCapability`):** Deterministic build-time valuation from an immutable pricing snapshot with exact `service_tier` matching and inclusive-modality refusal rules.
-4. **OpenTelemetry Observation (`feature = "otel"`):** Inert-by-default structural traces and low-cardinality metrics projected into Host-owned OpenTelemetry providers.
+## Process-local Run stream
 
-Display streams and telemetry backends observe execution; they never become execution, continuation, side-effect, billing, or authorization authority.
+`HarnessRunStream` serves one logical Run and one consumer. A collecting caller drains the same
+stream. The Harness validates each public observation and records its Thread, Run, production
+sequence and occurrence time. Delivery follows production order, including across interrupted
+attempts. The Host owns durable journals, cursors and fan-out.
 
-## Ownership Matrix
+| Observation             | Meaning                                                                    |
+| ----------------------- | -------------------------------------------------------------------------- |
+| `run_started`           | Preparation succeeded, including a Run with zero requests                  |
+| `model_request`         | Request progress and actual transport, such as HTTP or WebSocket           |
+| Model and tool events   | Parts and deltas, acceptance or rejection, calls, returns and pending work |
+| `recovery`              | Scheduled retry with attempt, limit, delay and optional reason             |
+| `delegation`            | Child Run identity and start, completion, failure or cancellation          |
+| `context`               | Memory delivery, compaction or Environment topology changes                |
+| `usage_report`          | Bounded changes for display after direct accounting                        |
+| Transient observations  | Tool progress, desktop overlays and browser control waits                  |
+| `HarnessRunResultEvent` | Classified local outcome after required cleanup attempts                   |
 
-| Concern                                                                          | Owner                                          |
-| -------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Canonical `Usage`, `PricingCatalog`, `ModelCostQuote`, `ContextBreakdown` types  | `owlagent-core`                                |
-| Process-local `HarnessRunStream` correlation, monotonic sequence, terminal event | `owlagent-harness` (`RunDriver`)               |
-| Per-generation admission, credit/quota holds, durable billing ledger             | Host (`ModelCallCheck` + `UsageDeltaReporter`) |
-| Run-local `UsageLedger`, `UsageSnapshot`, `ModelCostCapability` valuation        | `owlagent-harness`                             |
-| OpenTelemetry SDK, `Resource`, sampler, exporter, batching, flush, shutdown      | Host                                           |
-| Structural spans, GenAI semantic attributes, content-policy gating (`otel`)      | `owlagent-harness` (`otel` feature)            |
-| Display projection of `RUN_FINISHED.usage` and `usage_report` chunks             | `owlagent-stream-protocol` (chapter 15)        |
+Use one increasing root sequence for ordered observations, assigning a root position to each
+forwarded inline child item. Preserve the child's own `(thread_id, run_id, sequence)` separately.
+A child terminal closes its invocation only. Recovery retains earlier observations and their
+attribution; it never starts another root sequence.
 
-## Process-Local Run Stream
+A slow consumer backpressures the ordered stream within bounded capacity. Cancellation and
+required cleanup remain possible while delivery is blocked. Lossy observations may coalesce or
+drop independently; they occupy no required position in the replayable sequence. Abandoning the
+owning stream follows [Run cancellation](03-run-driver-steering-and-recovery.md). Losing a
+separate display consumer leaves the owner intact.
 
-One `HarnessRunStream` serves one logical Run and one consumer. Harness validates each source observation at production, attaches `(thread_id, run_id, sequence, occurred_at)`, and delivers items in strict production order.
+### Terminal delivery
 
-| Event category           | Meaning and ownership                                                                               |
-| ------------------------ | --------------------------------------------------------------------------------------------------- |
-| `run_started`            | Logical Run start emitted once after preparation (including Runs making zero model requests).       |
-| Model & tool events      | Native streaming part start/delta/end, model response rejection, tool call/return, deferred events. |
-| `model_request`          | Request-boundary progress and delivered transport (`http` vs `websocket`) observations.             |
-| `recovery`               | Scheduled `ModelAttempt` retry notices (`attempt`, `max_attempts`, `delay_seconds`, `reason?`).     |
-| `delegation`             | Inline subagent lifecycle (`started`, `completed`, `failed`, `cancelled`) with `child_run_id`.      |
-| `context`                | Memory delivery (`memory_context`, `memory_recall`), compaction summaries, environment changes.     |
-| `usage_report`           | Bounded display chunks (<= 64 records, <= 56 KiB) carrying changed usage records.                   |
-| Transient lane events    | `tool_progress`, `desktop.overlay`, and opt-in `browser.human_control` observations.                |
-| `HarnessRunResultEvent`  | Single terminal receipt emitted strictly after Run teardown succeeds.                               |
+After cause classification and all required cleanup attempts, a drained stream emits exactly
+one `HarnessRunResultEvent`. Its disposition is `completed`, `suspended`, `failed` or
+`cancelled`. Preserve the primary cause, cleanup issues, outstanding owners and uncertain
+effects. A required cleanup failure changes otherwise clean completion or suspension to `failed`;
+a cancelled Run remains `cancelled`. Transferred work can still be active at this boundary.
 
-Stream invariants:
+A preparation failure can precede `run_started` and project as a first-frame `RUN_ERROR`.
+A crash, early drop or broken stream can leave the consumer without a terminal observation.
+Treat that sequence as truncated. Later Host delivery errors cannot create another Run outcome.
 
-1. **Single terminal boundary:** Every Harness-handled root outcome (`completed`, `suspended`, `failed`, or `cancelled`) whose teardown succeeds ends with exactly one `HarnessRunResultEvent`. Early stream drop, external cancellation, unhandled errors, or cleanup failures never synthesize a terminal result event.
-2. **No retraction across attempts:** Events from an interrupted `ModelAttempt` remain visible when recovery continues; consumers establish logical outcome from the terminal event rather than intermediate model chunks.
-3. **Inline child forwarding:** Forwarded inline child observations retain their child `(thread_id, run_id)` provenance without granting child control or result authority to the outer consumer.
-4. **No replay buffer:** Harness owns no event store, fan-out broker, or transport cursor; persistence and multi-consumer fan-out belong to the Host.
+## Generation admission
 
-## Model Call Admission and `RequestBudget`
-
-Every actual model generation MUST pass the Host's optional `RunBindings.model_call_check` boundary **before** provider dispatch, across all generation paths without exception:
-
-- primary Run requests and `ModelFallback` candidates;
-- `SelfHealingModel` exact-history replays and semantic recovery attempts;
-- output validation retries;
-- model-backed `ToolReviewer` assessments (carrying `ToolReviewConfig.model` as `selected_model_id`);
-- `FileUnderstanding` auxiliary media readers (carrying Host-named per-kind `selected_model_id`);
-- synchronous, host-triggered, and background compaction summary requests;
-- detached metered calls bound through `ModelUsageBinding`.
+Every new generation goes through one admission boundary before provider dispatch. Apply the
+current route, disclosure, usage and capacity limits. Call `RunBindings.model_call_check` when
+bound. A missing required check fails binding; optional absence leaves local limits in force.
+A Host check can authorize directly or return a `RequestBudget` reservation for this generation.
 
 ```mermaid
 sequenceDiagram
-    participant Caller as RunDriver / Auxiliary Caller
-    participant Gate as Host ModelCallCheck
-    participant Model as Serving Model
-    participant Rep as Host UsageDeltaReporter
-
-    Caller->>Gate: check(call_id, selected_model_id, attribution)
-    alt Refused, exception, or deadline exceeded
-        Gate-->>Caller: ModelCallCheckError (zero provider dispatch)
-    else Permitted
-        Gate-->>Caller: Optional RequestBudget reservation
-        Caller->>Model: Model::stream(...)
-        Model-->>Caller: Observed response or partial failure usage
-        Caller->>Caller: Settle RequestBudget from observed generation evidence
-        Caller->>Rep: report_delta(UsageDelta) before display delivery
+    participant C as Generation caller
+    participant H as Host admission
+    participant P as Provider
+    participant L as Usage owner
+    C->>L: Reserve record capacity and allocate correlation
+    C->>H: Check generation, route and attribution
+    alt Refused before dispatch
+        C->>L: Release unused capacity
+    else Admitted
+        H-->>C: Permit and optional budget
+        C->>P: Begin generation
+        P-->>C: Response, partial usage or failure evidence
+        C->>L: Record observed work and budget disposition
+        L->>H: Report changes before display delivery
     end
 ```
 
-Admission and settlement invariants:
+A refusal, check exception, deadline or callback self-cancellation reports
+`model_call_check_failed` before dispatch. Review and compaction propagate that failure even
+when their ordinary recommendations are optional. A Run usage-limit breach reports `failed`
+with `SafeFailure.code = "usage_limit_exceeded"` and `retry_hint = "dependency_change"`.
+Imported history, queued input and synthetic responses without dispatch consume no generation.
 
-1. **Pre-dispatch refusal:** A refusal, raised exception, Host-owned deadline, or callback self-cancellation becomes `ModelCallCheckError` (`model_call_check_failed`) without invoking the provider or fabricating usage. Neither compaction nor model-backed review may downgrade admission failure into an optional warning.
-2. **Reserve and settle:** `ModelCallCheck` may return a process-local `RequestBudget` reserved before dispatch and settled strictly from observed generation evidence—never from downstream display delivery or telemetry. Provider continuation segments of the same generation consume no second admission slot.
-3. **Inline inheritance:** Inline children inherit `model_call_check` and `usage_reporter` unchanged while retaining independent accounting scopes and child-attributed records.
-4. **Invocation identity:** Every admitted generation receives a stable `call_id` (<= 128 chars) plus `(record_id, response_ordinal)` within its accounting scope. Once dispatch enters the provider boundary, failure before a provider response still retains an unavailable observation with request count and `call_id` (`None` tokens, `not_reached` cost—never fabricated zero cost).
-5. **Non-dispatch exclusion:** Imported history, enqueued steering inputs, and synthetic responses returned without model dispatch create zero usage contributions.
+### Which requests share admission?
 
-## Usage Ledger, Snapshots, and Delta Reporting
+Apply the [model admission rules](04-models-providers-and-output.md#generation-admission):
 
-### Overlapping Dimensions and Replacement Semantics
+- A primary request, output retry or driver recovery starts a new generation. Each fallback
+  candidate and each effective exact repair, including a 400 item-count overlay trim, gets a
+  fresh `call_id`, `ModelCallCheck` and budget even within one `ModelAttempt`.
+- A credential refresh is not a generation. An eligible authentication replay, transport retry
+  or handshake fallback retains the original admission only under current authority and proof
+  that generation never began. If it may have begun, reconcile the original request rather than
+  replaying it transparently.
+- A verified provider continuation retains the original generation, budget obligation and
+  accounting scope. Across Runs it enters a new attempt with `resume_usage = true`. A broken
+  socket alone cannot establish continuation.
+- A realtime response, including an automatically triggered response, needs its own admission.
+  Gate before enabling the triggering action. If a provider can start responses outside that
+  gate, disable automatic creation or reject the incompatible mode. Media delivery alone does
+  not authorize another generation.
+- A model-backed review, auxiliary media reader or compaction summary gets a separate
+  admission, including Host-triggered and background jobs. Attribute the reviewer's configured
+  model or the Host's per-kind reader selection as `selected_model_id`.
 
-`ModelUsageRecord` records exact provider-observed counters alongside `provider_name`, `model_name`, optional `selected_model_id`, calling Agent lineage, invocation source (`agent`, `tool_review`, `media_understanding`, `compaction`), optional tool attribution, pricing provenance, and optional `ContextBreakdown`.
+`ModelUsageBinding` supplies a detached caller with its own authorized route, generation gate,
+usage scope, attribution, valuation policy, reporter and cleanup responsibility. It supports
+metered work outside an active Run, including post-run inference. Record the actual source and
+any originating operation independently of the observer's lifetime.
 
-- **Overlapping subsets:** Cache-read, cache-write, reasoning, and audio token counters are overlapping subsets of total input/output tokens as defined in [Messages, Content, and History](01-messages-content-and-history.md). Unknown counters remain `None` and are **never** fabricated as `0`.
-- **Replacement, never summation:** Each generation owns one stable `(record_id, response_ordinal)` within its scope. Later cumulative updates (streaming finals, provider continuations) **replace** earlier observations for that identity. Hosts and consumers MUST deduplicate by stable record identity and never sum repeated snapshots or `usage_report` chunks.
-- **Hard capacity bounds:** Each accounting scope holds at most **10,000 records** and **16 MiB** serialized snapshot bytes. Exhaustion stops admission with `usage_capacity_exceeded` rather than silently dropping consumption.
+Inline children inherit the admission and reporting policy but use separate ledgers. A
+[Host-managed child](08-delegation-and-external-acp.md) uses its own binding. An external ACP
+peer controls its own generations. Preserve measured peer usage and currency as attributed
+external evidence; a session total cannot stand in for a locally admitted generation.
 
-### Direct Host Reporting and Cleanup Budget
+### Budget disposition
 
-Every observed generation or changed cumulative counter invokes direct Host reporting **before** display delivery:
+Assign each proposed generation a stable `call_id` of at most 128 characters. Bind a returned
+reservation to that identity and the effective route. A Host with durable holds retains enough
+correlation to resolve a lost callback or worker independently of process-local budget objects.
 
-| Reporter interface   | Payload and contract                                                                                             |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `UsageDeltaReporter` | Receives `UsageDelta(scope, after_sequence, changed_records)`; preferred when a Host implements both interfaces. |
-| `UsageReporter`      | Receives the complete detached `UsageSnapshot` at each reporting boundary.                                       |
+1. A cancellation or refusal with proof of no dispatch releases unused reservations and creates
+   no provider contribution. If a reservation response is lost, reconcile the original hold.
+2. Once dispatched, count the request even if no response arrives. Preserve partial evidence;
+   absent token counts stay unknown and valuation can remain `not_reached`. Unknown consumption
+   requires Host reconciliation, not an automatic full refund or a zero-valued charge.
+3. Settle a finished generation against observed evidence. Preserve the outstanding obligation
+   across a confirmed suspension. A continuation rebinds the same obligation under new authority.
+4. A failed or uncertain release or settlement remains pending against the original `call_id`.
+   Reconcile before a replacement settlement or dependent spend. Repeating an acknowledged
+   disposition has no additional accounting effect. Display delivery never settles a hold.
 
-Reporting invariants:
+## Usage records and snapshots
 
-1. **Durable acknowledgement:** Returning `Ok` acknowledges durable persistence of both changed contributions and `scope.sequence`. Hosts reject sequence gaps, accept overlapping intervals after uncertain commits, deduplicate retries, and serialize each scope's writer. Reporter failure produces `usage_report_failed` and retains pending deltas without replaying the model.
-2. **5-second shielded cleanup budget:** On model failure, cancellation, or failed/cancelled terminal teardown, Harness flushes unacknowledged accounting facts to the Host reporter under a dedicated **5-second shielded cleanup budget**, preserving the original failure or cancellation afterward. Persisted acknowledgement and display progress track independently so display interruption never re-persists acknowledged usage.
-3. **Display chunking:** After direct reporting, Usage emits bounded `usage_report` display extensions (<= 64 records and <= 56 KiB per chunk) carrying only changed records, `usage_id`, `scope.sequence`, and current observer identity.
+A `ModelUsageRecord` retains accounting scope, `call_id`, record identity, response ordinal,
+revision, observed provider and model, selected model if known, Agent lineage, invocation source,
+optional tool correlation, normalized usage and valuation evidence. Sources distinguish primary
+work, review, media understanding, compaction, realtime and other detached work. A record can
+also carry a bounded `ContextBreakdown`.
 
-### Continuation, `resume_usage`, and Delegation
+### Counter semantics
 
-`HarnessState` carries the latest detached `UsageSnapshot` under namespace `owlagent.usage` (built lazily on read/export; excludes live accumulators, collaborators, and pricing catalogs):
+Normalize provider evidence once at the adapter boundary before aggregation or pricing.
 
-- Ordinary `run()`, `stream()`, `fork()`, and HITL-answer continuations default to `resume_usage = false` and open a fresh accounting scope.
-- `resume_usage = true` continues the exact same single writer (`usage_id` and sequence domain under a fresh `run_id`) and is **mandatory** when continuing a provider-suspended generation (`usage_resume_required` if omitted) so cumulative provider tokens cannot be recounted.
-- Inline children use independent accumulators and inherit the root Run's build-time `ModelCostCapability`. `HarnessRunResult.usage` and `HarnessRunResult.usage_records` cover the local Run only; Hosts compute tree-wide billing totals by joining stable record identities across lineage.
+- Input includes every prompt token, including cache reads, cache writes and non-text input.
+  Cache reads and writes are disjoint subsets of input. Output includes reasoning tokens.
+  Add a separately reported subset only when the provider explicitly excludes it from its total.
+- Audio and other modality counters can overlap cache or reasoning dimensions. Preserve those
+  dimensions as breakdowns. Never add them again to an inclusive total. Derive total tokens as
+  normalized input plus output only when both are known.
+- Preserve the distinction between a measured zero and an absent count. Flag conflicting
+  evidence, such as known disjoint subsets exceeding their total. Leave an indeterminate
+  normalized count unavailable and preserve the evidence needed for reconciliation.
+- For incremental reports add each distinct ordered increment once to its generation baseline.
+  For cumulative reports replace that baseline. Retain source position across a provider
+  continuation. If the reporting mode or overlap cannot be established, keep the uncertainty
+  instead of guessing a sum.
 
-## Pricing Catalog and Model-Cost Valuation
+A contribution is keyed by `(usage_id, record_id, response_ordinal)`. A changed observation
+advances its revision and the scope sequence. The newer revision replaces the prior value.
+An identical repeat is idempotent, an older revision cannot regress the record and a different
+payload at the same revision is a conflict. Apply these rules to estimates replaced by final
+counts, changed valuation and resumed provider usage alike.
 
-Every built Agent contains exactly one compile-time `ModelCostCapability`: `CatalogModelCostCapability` (pinning an immutable `PricingCatalog` snapshot at build time), a custom implementation (such as `TokenPricingCapability` keyed by `selected_model_id`), or explicit opt-out `NoModelCostCapability`. Refreshing a process catalog never mutates an already-built Agent or active Run.
+### Capacity and concurrency
 
-Valuation rules:
+Each accounting scope admits at most 10,000 records and 16 MiB of serialized snapshot data.
+Before dispatch reserve a record and enough space for its bounded final representation,
+including changes still possible on open records. Concurrent admissions count outstanding
+reservations. Exhaustion rejects new work with `usage_capacity_exceeded` without evicting
+observed work. Release unused capacity at settlement. Optional diagnostic detail can be bounded
+before admission; accounting identities and observed counts are required evidence.
 
-1. **Exact decimal quote:** On a normal completed response, valuation receives content-free `ModelCostInput` (`selected_model_id`, response provider/model, safe provider URL, request-start and response timestamps, usage copy with cost cleared, and served `service_tier`) and returns an optional `ModelCostQuote` carrying an exact finite non-negative decimal amount, ISO currency (default `USD`), pricing catalog revision, matched rule identifier, and status (`applied`, `declined`, `failed`, `disabled`, or `not_reached`).
-2. **Exact `service_tier` matching:** `service_tier` comes strictly from actual served response metadata (such as provider `service_tier` or Vertex `traffic_type`), never from requested routing preferences. Exact-tier rules win; absent or standard identifiers (`default`, `standard`, `on_demand`) fall back to the active untiered rule; OpenAI `fast` maps to `priority`; any unrecognized nonstandard tier **declines** valuation rather than silently applying standard rates.
-3. **Inclusive modality and context-bound refusal:** Missing tariffs for unused modalities (deterministically zero usage) do not block valuation. Positive or ambiguous usage in any required unpriced modality, cache, or reasoning bucket—or input tokens exceeding a rule's inclusive `max_input_tokens` ceiling—**declines** valuation rather than assuming a free tariff or extrapolating unpublished long-context rates.
-4. **Non-fatal fallback:** Declined or failed valuation leaves cost unset without failing the Run and never fabricates `0.00`.
+## Reporting and recovery
 
-## Context Breakdown
+A bound Host reporter receives new or changed contributions before their display delivery.
+`UsageDeltaReporter` is preferred when both interfaces are available. It receives a scope, the
+exclusive `after_sequence` and changed records through the inclusive `scope.sequence`.
+`UsageReporter` instead receives a detached complete `UsageSnapshot`. Without an optional
+reporter, the Harness still accounts locally; missing required reporting fails binding.
 
-Each `ModelUsageRecord` may carry an optional detached `ContextBreakdown` (`method = "text_characters_v1"`) measuring model-neutral text input across nine canonical groups: `system`, `tools`, `skills`, `memory`, `environment_context`, `runtime_state`, `conversation`, `tool_calls`, and `other`, plus an explicit `unmeasured_content` list (`audio`, `other`). Items expose bounded character, occurrence, distinct-version, call, argument, and result counts with fixed detail names—never prompt text, file paths, or secret identifiers.
+### Acknowledgement
 
-## OpenTelemetry Observation (`feature = "otel"`)
+The Host serializes writers within a scope and atomically persists the record revisions and
+covered high-water mark before acknowledging. Compare the offered interval to the committed
+frontier:
 
-OpenTelemetry observation is **inert by default** (`trace = off`, `metrics = off`). Signals are independently opt-in via explicit Host-supplied providers or bounded environment variables resolved once at builder construction:
+| Interval                                 | Disposition                                               |
+| ---------------------------------------- | --------------------------------------------------------- |
+| Starts after the committed frontier      | Reject the gap and recover missing evidence               |
+| Extends an acknowledged prefix           | Verify overlap, apply newer revisions and advance once    |
+| Already covered                          | Acknowledge compatible duplicates without changing totals |
+| Conflicting identity, revision or writer | Reject and retain the original committed state            |
 
-| Variable                     | Values                     | Default    | Effect                                                            |
-| ---------------------------- | -------------------------- | ---------- | ----------------------------------------------------------------- |
-| `OWLAGENT_TRACE_LEVEL`       | `off`, `verbose`           | `off`      | Selects Host-configured global tracer provider when `verbose`.    |
-| `OWLAGENT_TRACE_CONTENT`     | `none`, `standard`, `full` | `standard` | Dormant while tracing is off; governs content capture when on.    |
-| `OWLAGENT_METRICS`           | `off`, `standard`          | `off`      | Selects Host-configured global meter provider when `standard`.    |
+An acknowledgement applies only to its scope, writer and offered interval. A stale reply cannot
+advance another writer or erase newer pending changes. A rejection, callback failure or lost
+reply reports `usage_report_failed` and retains unacknowledged changes. Reconcile the Host
+frontier before resending an overlapping interval. Never repeat the model call to recover usage.
 
-| Trace content | Normal prompt/output/tool text | Harness root I/O projection | Binary content | Full request parameters |
-| ------------- | ------------------------------ | --------------------------- | -------------- | ----------------------- |
-| `none`        | Excluded                       | Excluded                    | Excluded       | Excluded                |
-| `standard`    | Included                       | Bounded (<= 8 KiB/dir)      | Excluded       | Excluded                |
-| `full`        | Included                       | Bounded (<= 8 KiB/dir)      | Included       | Included                |
+On generation failure, cancellation or failed teardown, flush outstanding changes under a
+separate five-second cleanup budget shielded from ordinary cancellation. Preserve the primary
+failure or cancellation. On expiry report the unconfirmed interval and cleanup issue. Keep the
+last acknowledged frontier, pending contributions and unresolved holds available to the Host
+for recovery from its retained records or selected checkpoint. If an abrupt loss leaves only
+partial evidence, the Host reconciles that gap before resuming the writer.
 
-When either signal is disabled, Harness binds an explicit no-op provider for that signal so disabled signals never fall back to global providers. Competing instrumentation wrappers on the same executable fail composition (`single owner` invariant).
+### Display delivery
+
+After the direct reporting boundary, emit `usage_report` observations with `usage_id`, scope
+sequence, observing Run and changed records. Each display chunk holds at most 64 records and
+56 KiB of compact UTF-8 JSON. Multiple chunks can share one frontier. Correlate by contribution
+and revision, not by chunk arrival or frontier alone.
+
+For one oversized record, omit optional context detail first and mark the omission. If the
+required display representation still cannot fit, mark a display gap and refer the Host to the
+accounting snapshot. Preserve the direct record and its acknowledgement. Retrying display
+delivery cannot trigger a second accounting write or charge.
+
+### Continuation and attribution
+
+`HarnessState` carries a detached snapshot in `owlagent.usage`. Restore validates scope identity,
+revision and sequence continuity. Live reporters, budget handles and pricing catalogs are fresh
+bindings. The Host owns the current writer fence and durable acknowledgement evidence.
+
+- Ordinary continuation, including HITL answers, defaults to `resume_usage = false` and a fresh
+  scope. A fork always starts fresh; it cannot acquire the source writer through a copied cut.
+- `resume_usage = true` preserves `usage_id` and its sequence domain under a new `RunId`.
+  Verify the exact predecessor and fence the prior writer before admitting changes. A provider
+  suspension requires this mode; reject missing or incompatible continuity before dispatch with
+  `usage_resume_required`.
+- `HarnessRunResult.usage` and `usage_records` cover local work. For a generation continued
+  across Runs, keep its full cumulative record in the ledger. Display only this Run's increment
+  over the verified entry baseline. Omit an indeterminate difference rather than recounting an
+  earlier Run or publishing a negative count.
+- Hosts join stable identities across lineage for tree-wide billing. The
+  [AG-UI terminal rollup](15-ag-ui-stream-protocol-and-display.md) includes this Run's inline
+  children and recovered attempts, excluding independent async Runs and prior contributions.
+
+## Pricing
+
+Each built Agent selects one `ModelCostCapability`: a pinned immutable `PricingCatalog`, a
+custom policy such as a tariff keyed by `selected_model_id`, or explicit opt-out. An inline
+child uses the root's captured policy. Catalog refresh affects later builds. A resumed valuation
+preserves its generation's original pricing basis and revision.
+
+For a normal completed response, supply content-free `ModelCostInput`: selected model, served
+provider and model, safe provider origin, request-start and response timestamps, normalized
+usage without prior cost and the actual served `service_tier`.
+
+1. Select the catalog revision and uniquely applicable provider, model and route rules active at
+   request start. A rule's start is inclusive and end exclusive. Reject ambiguous matches rather
+   than relying on catalog ordering. A custom policy declares its own matching basis.
+2. Use served metadata, including a provider's `traffic_type` mapping where applicable. Normalize
+   OpenAI `fast` to `priority`. Prefer an exact tier. Only absent, `default`, `standard` or
+   `on_demand` can fall back to an untiered rule. An unknown nonstandard tier declines pricing.
+3. Apply the smallest eligible inclusive `max_input_tokens` ceiling within the selected tier,
+   using an explicitly unbounded rule where applicable. Decline when required input counts are
+   unavailable or beyond the published bands.
+4. Partition usage into priced units once. Subtract separately priced subsets from inclusive
+   base units. An overlapping bucket needs explicit intersection evidence or a tariff covering
+   the overlap. An unpriced bucket is harmless only if known unused or explicitly included.
+5. Compute in exact decimal units, applying the rule's explicit unit divisor and rounding only
+   at the specified stage and precision. Without a rounding rule preserve the exact result;
+   decline an unrepresentable quote. Keep different currencies separate.
+
+`ModelCostQuote` records status, pricing provenance and matched rule where available. Only
+`applied` carries a finite nonnegative amount and ISO currency (default USD). `declined`,
+`failed`, `disabled` and `not_reached` have no amount. A failed or declined valuation leaves
+usage intact and does not fail the Run. Host settlement is a separate decision.
+
+## Context measurements
+
+`ContextBreakdown` uses `text_characters_v1` on the final model-neutral request projection.
+Count Unicode scalar values in each delivered text occurrence, including whitespace, before
+provider-specific framing or escaping. For structured textual arguments and results count the
+compact projected JSON once. Assign each occurrence to one group by provenance:
+
+- `system`, `tools`, `skills`, `memory` and `environment_context`;
+- `runtime_state`, `conversation`, `tool_calls` and `other`.
+
+Measure repeated occurrences separately from distinct versions. Include bounded counts of
+calls, arguments and results, using fixed detail names. Record unmeasured media as `audio` or
+`other`; byte payloads are not text. Measurements expose no prompt text, paths or identifiers.
+They describe projected characters, not provider tokens.
+
+## OpenTelemetry
+
+`owlagent-harness/otel` exposes instrumentation through the OpenTelemetry API. Tracing and
+metrics are independently off by default. Resolve explicit Host selections first, including an
+explicit off, then any permitted environment settings once at build time. Enabled signals use
+the selected Host provider; disabled signals cannot fall back to global providers. Reject
+competing instrumentation owners on one executable.
+
+| Variable                 | Values                     | Default                                 |
+| ------------------------ | -------------------------- | --------------------------------------- |
+| `OWLAGENT_TRACE_LEVEL`   | `off`, `verbose`           | `off`                                   |
+| `OWLAGENT_TRACE_CONTENT` | `none`, `standard`, `full` | `standard`, dormant when tracing is off |
+| `OWLAGENT_METRICS`       | `off`, `standard`          | `off`                                   |
+
+`none` emits structure only. `standard` permits authorized prompt, output and tool text with
+root input and output each bounded to 8 KiB. `full` can additionally include authorized binary
+content and request parameters within Host capture limits. All levels exclude credentials,
+private reasoning and replay artifacts, expanded object bytes or base64, and sensitive transport
+material. Apply exclusions before recording, including on errors. If safe projection is not
+possible, omit the affected content.
+
+### Span ownership
 
 ```mermaid
 flowchart TD
-    Host["Host Span (optional)"] --> Run["harness.run (logical Run)"]
-    Run --> Prep["harness.prepare / skills"]
-    Run --> Att1["agent.attempt (ModelAttempt 1)"]
-    Att1 --> Mod["gen_ai.chat / model.request"]
-    Att1 --> Tool["execute_tool"]
-    Tool --> Child["harness.run (Inline Child)"]
-    Tool --> Aux["tool_review / media_understanding"]
-    Run --> Rec["harness.operation (recovery / compaction)"]
-    Run --> Att2["agent.attempt (ModelAttempt 2)"]
-    AsyncChild["Async Child Trace (independent)"] -.->|SpanLink| Tool
+    Host[Optional Host span] --> Run[Logical Run]
+    Run --> Prep[Preparation]
+    Run --> A[Model attempt]
+    A --> M[Provider request]
+    Run --> T[Tool execution]
+    T --> C[Inline child Run]
+    T --> X[Tool review]
+    Run --> R[Recovery or compaction]
+    D[Independent async child trace] -. Span link .-> T
 ```
 
-Telemetry lifecycle invariants:
+The Run span covers preparation through cleanup and classification. An attempt ends before tool
+settlement. Attribute auxiliary requests to the operation that issued them. A retained execution
+closes its foreground span at handoff. Subsequent work can link to that context without keeping
+an idle span open. An async child starts an independent trace with a link to its delegating span
+when valid context is available. Without it, keep the separate trace and rely on authorized
+Host execution correlation; never fabricate a parent span.
 
-1. **Host owns SDK lifecycle:** Harness uses only the OpenTelemetry API surface (`owlagent-harness` scope) and never installs global providers, configures samplers/exporters, spawns export threads, or flushes/shuts down the SDK.
-2. **Independent async child traces:** Durable asynchronous subagents execute in independent traces linked to their delegating tool span via OpenTelemetry **SpanLinks**—never as open parent-child spans crossing worker or process boundaries.
-3. **No live spans across retained executions:** When `ToolExecutionRuntime` releases a foreground wait with an `exec-*` receipt, the foreground tool span closes with its handoff outcome rather than staying open across Runs or idle background lifetimes.
-4. **Failure isolation:** Export timeouts, dropped batches, or collector failures remain strictly diagnostic and **never** fail, cancel, retry, or alter a Run outcome or checkpoint.
+### Metrics and lifecycle
 
-## Failure Semantics and Compatibility
+Use instrumentation scope `owlagent-harness` and the following low-cardinality instruments:
 
-| Condition                                             | Required outcome                                                                                     |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `ModelCallCheck` refusal, timeout, or error           | `model_call_check_failed` before provider dispatch; zero usage fabricated                            |
-| `UsageLimitExceeded`                                  | `status = "failed"`, `SafeFailure.code = "usage_limit_exceeded"`, `retry_hint = "dependency_change"` |
-| Accounting scope exceeds 10,000 records / 16 MiB      | Fails closed with `usage_capacity_exceeded`                                                          |
-| Provider-suspended resume with `resume_usage = false` | Fails pre-dispatch with `usage_resume_required`                                                      |
-| Unrecognized `service_tier` or unpriced modality      | Pricing returns `declined` (no `0.00` charge); Run continues                                         |
-| OTel exporter timeout or drop                         | Diagnostic only; never affects Run status, checkpoints, or usage persistence                         |
+| Instrument                            | Kind and unit            | Allowed dimensions     |
+| ------------------------------------- | ------------------------ | ---------------------- |
+| `owlagent.harness.run.duration`       | Histogram, `s`           | Run outcome            |
+| `owlagent.harness.run.active`         | Up-down counter, `{run}` | None                   |
+| `owlagent.harness.run.model_attempts` | Histogram, `{attempt}`   | Run outcome            |
+| `owlagent.harness.operation.duration` | Histogram, `s`           | Bounded operation kind |
 
-## Conformance Vectors
+Record one duration and attempt count per classified Run, including zero attempts. Balance each
+active increment once at cleanup. Use fixed outcome and operation categories; exclude user,
+Thread, Run, endpoint and free-form tool identifiers from dimensions. Metrics work independently
+of spans. The Host configures the SDK, resource, sampling, exporters, batching, flush and
+shutdown. Export drops and failures remain diagnostic; they cannot change execution, accounting
+or checkpoint publication.
 
-1. **Universal Admission Gate:** Execute primary generation, `SelfHealingModel` replay, `ToolReviewer`, `FileUnderstanding`, and compaction in one Run; verify every generation passes `ModelCallCheck` before provider I/O and settles its `RequestBudget` from observed evidence.
-2. **Replacement vs Summation:** Emit three cumulative usage updates sharing `(record_id, response_ordinal)` across two `UsageDeltaReporter` flushes; verify durable totals count the generation once and never sum intermediate snapshots.
-3. **5-Second Shielded Cleanup Flush:** Cancel a Run immediately after a model response commits before reporting finishes; verify `UsageDeltaReporter` receives the unacknowledged delta within the 5-second shielded window while the Run ends `cancelled`.
-4. **Pricing Refusal on Unknown Tier or Modality:** Submit usage with `service_tier = "custom_tier"` or positive audio tokens against a text-only rule; verify `declined` status with no fabricated `0.00` charge.
-5. **`resume_usage` Guard:** Attempt to continue a provider-suspended generation with `resume_usage = false`; verify pre-dispatch failure `usage_resume_required`.
-6. **OTel Isolation & Async SpanLink:** Enable `trace_content = none` with a failing exporter and delegate one inline child plus one async child; verify inline child nests under the tool span, async child runs in an independent trace with a SpanLink, zero prompt text leaks, no live span spans a retained `exec-*` handoff, and exporter errors never fail the Run.
+## Conformance vectors
+
+1. **Terminal delivery.** Fail cleanup after success and after cancellation. A drained stream
+   delivers one failed or cancelled result respectively. A broken stream stays truncated.
+2. **Generation identity.** Exercise fallback, exact repair, review, reader, summary and live
+   response creation. Each new generation checks admission. A proven pre-generation auth retry
+   retains its check. A refused check never reaches the provider.
+3. **Reservation race.** Cancel between permit and send, then lose settlement after a different
+   dispatch. Release the first hold and reconcile the second without another generation.
+4. **Normalization.** Combine incremental counts, an inclusive cumulative final and disjoint
+   cache reads and writes. An out-of-order earlier revision cannot increase the final total.
+5. **Capacity and reporting.** Race the last record reservation. Lose a durable ACK and report
+   an overlapping interval. Reject a gap. Oversized display detail leaves direct usage intact.
+6. **Cleanup budget.** Delay a reporter beyond five seconds after cancellation. Preserve the
+   cancellation, pending interval and cleanup issue; recover against the Host frontier.
+7. **Continuation.** Reject a suspended generation without `resume_usage`. Resume an input count
+   of 80 at 110. Display 30 new tokens while the ledger retains 110. A fork cannot take over.
+8. **Pricing.** Charge an inclusive ceiling exactly once. Decline unknown tiers, missing required
+   tariffs and ambiguous overlaps. Only a measured, priced zero can yield a zero quote.
+9. **Telemetry.** With an explicit off override and a failing exporter, keep Run outcomes intact.
+   Verify redaction at every level, balanced active counts and async children with and without
+   parent span context.

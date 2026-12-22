@@ -5,22 +5,17 @@ actual I/O. A Host-bound `ToolExecutionRuntime` can take over an admitted invoca
 independently of the Run that requested it. Each owner reports the evidence it has; foreground
 release, native completion, history incorporation, and durable settlement are separate facts.
 
-[Tools, permissions, and deferred calls](05-tools-permissions-and-deferred.md) owns preparation
-and approval. [Run driver, steering, and recovery](03-run-driver-steering-and-recovery.md) owns
-admission of steering input. This chapter owns execution identity, ownership transfer, and
-reconciliation after interrupted or uncertain I/O.
-
 ## Ownership
 
-| Concern                                   | Owner                             |
-| ----------------------------------------- | --------------------------------- |
-| Call identity and position in history     | Harness                           |
-| Prepared target and invocation policy     | Harness and current Host bindings |
-| Admission and retained live work          | Bound `ToolExecutionRuntime`      |
-| Native resources and operation evidence   | Provider or external executor     |
-| Effect intent policy and durable records  | Host                              |
-| Authentication, receipts, and wakes       | Host                              |
-| Canonical return or handoff incorporation | `RunDriver`                       |
+| Concern                                   | Owner                                                    |
+| ----------------------------------------- | -------------------------------------------------------- |
+| Call identity and position in history     | Harness                                                  |
+| Prepared target and invocation policy     | Harness and current Host bindings                        |
+| Foreground and retained admission         | Run until transfer; `ToolExecutionRuntime` on acceptance |
+| Native resources and operation evidence   | Provider or external executor                            |
+| Effect intent policy and durable records  | Host                                                     |
+| Authentication, receipts, and wakes       | Host                                                     |
+| Canonical return or handoff incorporation | `RunDriver`                                              |
 
 A live runtime can use an in-memory store. Persistence of an execution record does not persist a
 task, provider connection, or interpreter. A Host that needs continuity across worker loss
@@ -39,22 +34,14 @@ flowchart LR
     O2 --> X
 ```
 
-- `CallKey(response_id, ordinal)` identifies one canonical call occurrence within a lineage. The
-  ordinal is assigned by the canonical response, not by task completion order. The scoped key is
-  stable across retries of observation, handoff, and restoration of the same response.
-- The prepared real target includes the tool's stable identity, authority-relevant arguments,
-  and the resolved provider or external surface. The exposed alias and the provider's
-  `tool_call_id` are projections, not interchangeable with this binding.
-- `ExecutionId` identifies an admitted execution, independent of the canonical call key. An
-  `exec-*` handle presents that identity in the originating Thread's authorized retention scope.
-  Neither knowing a handle nor copying history grants access.
-- `OperationId` correlates one effect attempt with the authority that may dispatch or reconcile
-  it. The provider scope is part of its identity; EIP scope includes Device, generation, and
-  Session. One execution can produce more than one operation.
+The [canonical call](01-messages-content-and-history.md#response-and-call-identity) identifies
+one history slot. Bind it to the prepared target, authority-relevant arguments and provider or
+external surface. Repeated provider labels or equal arguments in separate responses remain
+distinct. A fork retains history without inheriting the original control route.
 
-Two responses can legally repeat a provider call label or repeat the same arguments. A lookup
-for one response must not find the other response's execution, return, or cancellation. A key
-copied into a new lineage is historical evidence, not a route to the original live invocation.
+`ExecutionId` identifies admitted work within its owner's retention scope. Each `OperationId`
+identifies one effect attempt within the target's scope, including Device, generation and Session
+for EIP. A single execution can produce multiple operations.
 
 A proxy or runner resolves and checks the actual called target at each dispatch. It retains the
 enclosing call identity and uses a distinct, scoped occurrence for each nested invocation. Each
@@ -69,71 +56,87 @@ eligible only under ordinary admission policy.
 
 ## Before-effect gate
 
-`EffectGate.before_effect` is the last effect-intent boundary after validation, approval,
-readiness, and exact target binding. It registers enough information to reconcile the original
-operation before permitting external I/O. Reads that change resources, allocate externally
-visible work, or trigger actions cross the same effect boundary as explicit mutations.
+`EffectGate.before_effect` registers an exact operation after validation, approval, readiness
+and target binding. Reads that mutate resources, allocate visible work or trigger actions use
+the same boundary. Bind the intent to the Run, invocation, execution when present, scoped
+operation, target incarnation, immutable operands and current authority fence.
 
-An intent ties the Run and call to its execution (where retained), operation identity, exact
-target incarnation, action/argument identity, and current Host authority or fence. It needs no
-raw credentials. The Host can refuse admission, for example when its worker lease or target
-generation no longer matches.
-
-The checkpoint candidate emitted for this boundary describes continuation progress; a candidate
-alone is not an intent acknowledgement. Conversely, committing an intent does not publish a new
-continuation head. A durably supervised Host defines what acknowledgement of the gate guarantees
-and denies effects if it cannot establish that contract. See
-[Checkpoints, context, and compaction](07-checkpoints-context-and-compaction.md).
+The Host defines the required acknowledgement and retention for managed effects. A durable
+policy requires a recoverable intent before dispatch. The
+[checkpoint](07-checkpoints-context-and-compaction.md) captures the continuation frontier;
+the gate authorizes one operation. Neither acknowledgement
+substitutes for the other.
 
 ```mermaid
 sequenceDiagram
-    participant H as Harness invocation
+    participant H as Invocation owner
+    participant S as BoundarySink
     participant G as EffectGate
-    participant P as Authorized target
-    H->>G: Register exact operation intent
-    alt Gate refuses
-        G-->>H: Refusal, no dispatch
-    else Intent acknowledged
-        G-->>H: Permission to dispatch once
-        H->>P: Invoke original operation
-        P-->>H: Dispatch, receipt, or outcome evidence
+    participant P as Target
+    H->>S: Emit BeforeEffect cut
+    break Required cut not confirmed
+        S-->>H: Stop before requesting permission
+    end
+    H->>G: Register scoped operation and operands
+    alt Intent acknowledged and authority current
+        G-->>H: Single dispatch permission
+        H->>P: Dispatch once
+        P-->>H: Receipt or outcome evidence
+    else Refusal or unresolved acknowledgement
+        H->>H: Stop and resolve original evidence
     end
 ```
 
-A crash between acknowledgement and any later dispatch marker leaves a window in which dispatch
-may have occurred. The absence of the marker never proves `NotDispatched`. A timeout,
-cancellation, lost carrier, or missing receipt also does not close that window. A refusal that
-conclusively preceded dispatch, or authoritative evidence that the target rejected the original
-operation before dispatch, establishes `NotDispatched`.
+| Gate or dispatch evidence                               | Required action                                                                     |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Required cut not confirmed                              | Stop before requesting permission                                                   |
+| Gate refusal or stale fence before send                 | Stop; record `NotDispatched` for the invocation proven to have stopped              |
+| Timeout or lost gate reply                              | Withhold dispatch and reconcile the exact intent, including any prior owner         |
+| Repeated key with identical operands                    | Return existing evidence, never a second dispatch permit                            |
+| Same key with changed scope, method or operands         | Reject as a conflict                                                                |
+| Cancellation or revoked authority after acknowledgement | Stop if still possible; establish `NotDispatched` only with positive pre-send proof |
+| Crash after acknowledgement, before a dispatch marker   | Preserve `UnknownEffect` until the original owner or provider supplies proof        |
 
-The gate does not make remote I/O atomic with Host storage. The execution owner reconciles
-separately with the target. An SDK integration that bypasses managed dispatch cannot claim these
-recovery guarantees for that I/O.
+Recheck current authority and cancellation immediately before dispatch. Knowing that the current
+worker sent nothing cannot exclude another owner's prior send. Never reuse an old permission
+after recovery. A missing dispatch marker is not proof of non-dispatch.
+
+For effects outside a local tool, correlate by the owning operation. The provider owns native
+activity and its evidence under the generation and provider correlation. A Host `NativeImageSaver`
+owns its save under the generated media identity and save operation. Apply the relevant Host
+intent and reconciliation policy without fabricating a model `CallKey`. Unmanaged I/O has only
+the guarantees its owner actually supplies.
 
 ## Tool execution runtime
 
-| Operation           | Observable contract                                                                                 |
-| ------------------- | --------------------------------------------------------------------------------------------------- |
-| `admit`             | Bind the validated invocation and record its identity before effectful dispatch                     |
-| `release_or_result` | Deliver the real result if ready or release only the foreground wait and return a receipt           |
-| `reconcile`         | Resolve the original identity and available evidence without repeating the invocation               |
-| `cancel`            | Record and route a cancellation request, returning acknowledgement and the latest known observation |
+Without a runtime, the Run owns ordinary foreground calls, waits and cleanup. A call whose
+resources cannot transfer also remains foreground. Retention, strict steering and automatic
+backgrounding require a bound runtime. Run-control and execution-control calls stay foreground.
 
-The runtime may hold the prepared tool, exact target scope, clients, permissions needed for the
-admitted work, and the cleanup obligation until settlement. This ownership is scoped to the
-invocation; it confers no general authority from the originating Run on later control calls. The
-Run stops borrowing resources it no longer owns but does not destroy resources transferred to
-the runtime.
+| Operation           | Observable contract                                                                                      |
+| ------------------- | -------------------------------------------------------------------------------------------------------- |
+| `admit`             | Accept one validated invocation under a caller-known admission identity or report refusal or uncertainty |
+| `release_or_result` | Deliver a ready result or release an eligible foreground wait with a receipt                             |
+| `inspect`           | Read current status, outcome availability and permitted correlation                                      |
+| `wait`              | Observe until terminal, deadline or wait release, without consuming the result                           |
+| `result`            | Return the retained result, pending status or explicit unavailability; repeated reads are non-consuming  |
+| `reconcile`         | Resolve the original identities and evidence without invoking the target again                           |
+| `cancel`            | Record one cancellation intent, route it to its owner and return the latest observation                  |
+| `close`             | Seal admission and drain or transfer owned resources; repeated close observes the same shutdown          |
 
-An admission refusal that proves nothing was accepted leaves no retained receipt. If the
-external admission is uncertain, return uncertainty and reconcile the identity; do not pretend
-admission failed cleanly or accept a replacement to bypass the uncertainty. A runtime whose
-record boundary is uncertain must fence affected new admissions until it can uphold ownership
-and ordering.
+Before `admit`, establish the lineage, original call, target occurrence and stable admission
+correlation. On acceptance the runtime binds its `ExecutionId` and takes the exact invocation
+scope, clients, permitted resources and cleanup obligation. The originating Run releases its
+borrow without destroying transferred resources. Later control calls require current authority.
 
-A tool that cannot transfer its necessary scope stays foreground. A store alone does not support
-strict steering or automatic backgrounding. Run-control tools and retained-execution controls do
-not recursively offload.
+A proven refusal leaves ownership with the Run and creates no receipt. If acknowledgement is
+lost, look up the original admission before any replacement or competing cleanup. An identical
+request observes the same record; changed operands conflict. Fence affected admissions and
+ordering while ownership is unresolved. Neither a store nor a missing reply proves transfer.
+
+An authorized lookup distinguishes pending work, available terminal result, `lost` supervision,
+expired retention and unknown identity where disclosure permits. Missing or expired records do
+not prove non-dispatch. Cancellation of a settled execution returns its terminal observation.
 
 ### Foreground wait and steering
 
@@ -173,12 +176,16 @@ status query, or display event does not.
 | Execution and process controls  | No execution-completion barrier                                         | The bounded independent control returns                |
 | Ownerless external admission    | No managed execution-completion barrier                                 | The external record is admitted or refused             |
 
-Only an explicit Thread-wide policy creates a completion dependency across Runs. Foreground-only
-calls still participate in that policy. Returning a receipt for a retained operation does not
-satisfy a completion dependency. Cancelling a queued barrier does not erase unfinished
-predecessor obligations from successors that were already waiting behind that barrier. Recovery
-restores the original ordering fact and position before allowing later work past a saved
-barrier.
+The Host's ordering authority assigns positions atomically with admission in the originating
+Thread. Only an explicit Thread-wide barrier creates a completion dependency across Runs.
+Foreground-only calls participate. Restore the original ordering positions, predecessor sets
+and unresolved barriers before accepting later ordered work.
+
+A receipt satisfies a foreground wait, not a completion dependency. Cancelling a queued barrier
+passes unfinished predecessor obligations to waiting successors. New arrivals respect that same
+outstanding order. An unknown effect or lost owner blocks dependent work until reconciliation
+or a recorded Host decision explicitly releases that dependency under current policy. Release
+preserves the uncertainty and grants no permission to replay the predecessor.
 
 ## Evidence and settlement
 
@@ -186,7 +193,11 @@ barrier.
 stateDiagram-v2
     [*] --> Admitted
     Admitted --> NotDispatched: Refusal or proven pre-dispatch stop
-    Admitted --> PossibleDispatch: Gate opened and send begins
+    Admitted --> IntentAcknowledged: gate authorizes one dispatch
+    Admitted --> UnknownEffect: recovery cannot exclude prior dispatch
+    IntentAcknowledged --> NotDispatched: proven stop before send
+    IntentAcknowledged --> UnknownEffect: crash before dispatch marker
+    IntentAcknowledged --> PossibleDispatch: send begins
     PossibleDispatch --> Settled: Authoritative terminal evidence
     PossibleDispatch --> UnknownEffect: Outcome cannot be established
     PossibleDispatch --> NotDispatched: Authoritative rejection before dispatch
@@ -207,10 +218,10 @@ evidence to the record; it does not rewrite a previously delivered receipt.
 | Authoritative terminal outcome    | The target verifies a result, failure, or cancellation with its effect scope   |
 | `UnknownEffect`                   | Dispatch or completion is unresolved and the operation could have taken effect |
 
-An operation may fail after doing work. A cancelled task, final failed Tool result, released
-claim, or expired observation does not imply external rollback. A successful tool return means
-only what the target's terminal evidence asserts. If exact evidence cannot be regained, preserve
-`UnknownEffect` and let current Host policy decide any later, distinct action.
+A permitted receipt with an identified owner can satisfy a foreground obligation while work
+continues. An unowned unresolved effect instead requires reconciliation or an explicit failure
+with `UnknownEffect`. A failed or cancelled operation can have partial effects. If exact evidence
+is lost, the Host decides whether to authorize a later distinct action without claiming rollback.
 
 ### Cancellation and loss
 
@@ -221,11 +232,10 @@ against the original target. Before dispatch, a confirmed cancellation can settl
 actual resulting evidence when it becomes available. Repeated cancellation observes the same
 intent rather than creating another operation.
 
-Close stops new admissions, signals live work according to Host policy, and preserves
-task-affine cleanup until it drains. An explicit recoverable handoff can keep native work alive
-while surrendering the local observer; it saves exact identities and cancellation intent before
-doing so. A bounded shutdown reports outstanding cleanup; it cannot claim those resources are
-closed. An abrupt loss may leave no live task and no recoverable native handle.
+Close stops admission, signals live work under Host policy and leaves cleanup with its owner.
+An explicit recoverable handoff saves exact identities and cancellation intent before releasing
+local observation. Bounded shutdown reports outstanding resources; abrupt loss can leave no
+surviving task or native handle.
 
 When a runtime publishes completion, it binds the terminal result and its availability to the
 same execution and emits completion only after its owned invocation scopes settle. Failure to
@@ -287,30 +297,11 @@ Retaining an `exec-*` result need not keep its native process controllable. Copy
 retain an independently discoverable process. See
 [Environments and operations](09-environments-and-operations.md).
 
-### Local UI pattern
-
-A local UI can persist admission records, frozen composition references, cancellation intent,
-completion delivery, and native start correlation in SQLite alongside immutable payloads. Local
-process or application ownership keeps live execution scopes separate from the database. After
-restart the Host can reattach an exact surviving native Shell under current authority. An
-arbitrary in-process invocation cannot be reconstructed from a row; inspection can still report
-its lost result and effect uncertainty.
-
-### Leased service pattern
-
-A service can reserve capacity under a short durable claim, execute outside transactions, and
-settle once under the same identity and fence. The Host owns lease renewal, cancellation policy,
-credential scope, and delivery retries. It can persist the terminal result before retrying
-publication without executing again. Stale workers cannot publish a successor's outcome.
-
-OwlSpace Cloud Hosted Flow illustrates this pattern: Reserve → Execute → Settle preserves credit
-accounting independently of tool effects. Host invocation authority comes from the current
-delivery claim and run lease/generation; Card revision fences Card writes and Channel or Agent
-DM epoch fences conversation scope. An attention enqueue does not settle the attention delivery
-until incorporation is verified. A lost stop, uncertain steer, or expired claim requires the
-Host's own reconciliation rules. Credit release or expiry does not reverse a committed Card or
-Channel action. These product identities stay in Host bindings and policies, not in the Harness
-data model.
+A local Host can reconnect to a surviving process by exact start correlation under current
+permission. A persisted row alone cannot reconstruct an in-process task. A leased Host can
+persist an outcome and retry publication under the original claim without repeating the effect.
+The [Host publication fence](00-architecture-and-crate-boundaries.md#owlspace-hosted-flow)
+rejects stale workers.
 
 ## Conformance vectors
 
@@ -342,3 +333,9 @@ data model.
 10. **Leased publication.** A remote mutation succeeds and the worker loses its lease before
     reporting completion. A late report cannot overwrite a successor's record; a saved matching
     outcome can be reconciled without a duplicate mutation.
+11. **Lost admission acknowledgement.** Submit the same invocation twice under one admission
+    identity. Observe the original owner or unresolved admission; a changed target conflicts.
+12. **Required cut.** Withhold the `BeforeEffect` acknowledgement. The gate and provider see no
+    request. Losing the gate reply blocks dispatch and requires reconciliation of the intent.
+13. **Unresolved predecessor.** Losing supervision leaves the Thread barrier blocked. Restore
+    its position before admitting successors. An explicit Host resolution preserves uncertainty.

@@ -2,7 +2,7 @@
 
 Canonical history records what the Agent received, what the Model emitted, and how each call settled.
 The Harness maintains this ordered record independently of provider request formats and display events.
-A caller can continue a conversation with a different supported Model without interpreting a provider's wire transcript.
+A change of Model requires a compatible projection of the retained conversation.
 
 ## Direction and authorship
 
@@ -19,18 +19,18 @@ A tool return travels toward the Model without becoming user-authored input.
 | Retry prompt | Validator or policy                         | Corrective input, optionally bound to a call |
 | Continuation | Driver or authorized history transformation | Reason and context for continued generation  |
 
-| Response part                  | Source               | Meaning                                 |
-| ------------------------------ | -------------------- | --------------------------------------- |
-| Text or media                  | Model                | Answer content in emission order        |
-| Reasoning or thought signature | Originating provider | Restricted data for compatible replay   |
-| Function call                  | Model                | Request to invoke a prepared tool       |
-| Output call                    | Model                | Candidate for an output contract        |
-| Native call or result          | Provider             | Provider-owned activity and correlation |
-| Opaque artifact                | Originating provider | Typed replay data with a defined owner  |
+| Response part                         | Source               | Meaning                                              |
+| ------------------------------------- | -------------------- | ---------------------------------------------------- |
+| Text or media                         | Model                | Answer content in emission order                     |
+| Reasoning or thought signature        | Originating provider | Restricted data for compatible replay                |
+| Function call                         | Model                | Request to invoke a prepared tool                    |
+| Output call                           | Model                | Candidate for an output contract                     |
+| Native call or result                 | Provider             | Provider-owned activity and correlation              |
+| Opaque replay artifact                | Originating provider | Private replay data bound to its origin              |
+| Public encrypted reasoning or summary | Provider adapter     | Explicitly disclosed artifact or public summary text |
 
 A message can mix compatible parts. Text on both sides of a call remains at its original positions.
-The author of a quoted string stays the author of the enclosing part.
-A retrieved document containing an instruction marker remains document content.
+Quoted instructions retain the enclosing part's authority. A retrieved document remains data.
 
 The Harness distinguishes persistent message parts from instructions computed for one request.
 Rendering a request repeatedly does not append another copy of transient instructions.
@@ -92,18 +92,12 @@ flowchart LR
     R -->|authorized tool substitution| V[Effective value]
 ```
 
-`BlobRef` serves state reconstruction. A Model receives supported content, never a private state locator.
-A missing, corrupt, inaccessible, or out-of-scope required blob makes reconstruction fail.
-Replacing missing bytes with empty content changes the conversation and fails integrity validation.
+`BlobRef` serves private state reconstruction. A Model receives supported content, never a
+private locator. Missing, corrupt or unauthorized required bytes fail reconstruction.
 
-`ObjectRef` names an Agent-visible object under [object access](12-memory-objects-and-media.md).
-It is neither a third `BytesValue` case nor an alternate spelling of `BlobRef`.
-The Harness admits an object explicitly before presenting an object reference to the Agent.
-[Tool substitution](05-tools-permissions-and-deferred.md) controls how an authorized invocation uses it.
-
-A checkpoint can retain an object reference in ordinary content.
-Preserving the reference does not pin the object, copy it to state storage, or renew its access rights.
-Conversely, a state blob becomes an Agent object only through a separate authorized admission.
+`ObjectRef` names an explicitly admitted [Agent object](12-memory-objects-and-media.md).
+[Tool substitution](05-tools-permissions-and-deferred.md) resolves it under current authority.
+Saving the reference in a message neither pins the object nor renews access.
 
 ## Provider origin and restricted content
 
@@ -112,13 +106,14 @@ It binds the adapter and API family, endpoint or deployment, and the account, mo
 that the issuing provider places on replay. It contains no credential material.
 An adapter must establish compatibility from trusted binding data before forwarding such a value.
 
-| Value                    | Preservation                                  | Disclosure                                         |
-| ------------------------ | --------------------------------------------- | -------------------------------------------------- |
-| Public answer content    | Canonical parts                               | Authorized history, output and display projections |
-| Private reasoning        | Original restricted representation            | Compatible provider replay only                    |
-| Thought signature        | Exact value and associated part               | Compatible signed sequence only                    |
-| Opaque replay artifact   | Original payload, origin, type and attachment | Issuing compatibility scope only                   |
-| Public reasoning summary | Separately identified public content          | Only audiences permitted by policy                 |
+| Value                                          | Preservation                                             | Disclosure                                         |
+| ---------------------------------------------- | -------------------------------------------------------- | -------------------------------------------------- |
+| Public answer content                          | Canonical parts                                          | Authorized history, output and display projections |
+| Private reasoning                              | Original restricted representation                       | Compatible provider replay only                    |
+| Thought signature                              | Exact value and associated part                          | Compatible signed sequence only                    |
+| Private origin-bound replay artifact           | Exact payload, origin, type and attachment               | Compatible provider replay only                    |
+| Authorized public encrypted reasoning artifact | Exact encrypted value and adapter disclosure designation | Unmodified projection to an authorized audience    |
+| Public reasoning summary                       | Separate public text with summary provenance             | Audiences permitted by policy                      |
 
 A provider can associate a signature with a call, a text fragment, or a sequence.
 The Harness preserves that association, including relative order and required opaque companions.
@@ -135,11 +130,16 @@ The provider adapter evaluates the entire dependent group when preparing replay:
 
 An origin change never converts restricted data to instructions, text, or tool arguments.
 Unknown origin cannot establish replay permission.
-An omitted request artifact remains intact in canonical history unless an authorized history transformation removes it.
+Only an authorized history transformation can remove an omitted artifact from canonical history.
 
-Public streams, ordinary diagnostics, search indexes, and usage reports exclude restricted content.
-A displayable summary has its own public provenance; rendering hidden content to create that summary is not a projection.
-A Host that persists private replay data applies the corresponding access and retention policy to state blobs as well.
+Public streams and telemetry exclude private replay data. Diagnostics, indexes and usage reports
+also exclude it. Checkpoint blobs inherit its access and retention policy.
+
+A public reasoning summary is separately supplied public text with summary provenance. The
+Harness never generates one by exposing hidden content. For public encrypted reasoning, the
+adapter must explicitly designate that exact value for disclosure and Host audience policy must
+permit it. [Display projection](15-ag-ui-stream-protocol-and-display.md) forwards it unchanged as
+`REASONING_ENCRYPTED_VALUE`. Unmarked opaque values default to private replay data.
 
 ## From stream to response
 
@@ -152,10 +152,12 @@ A complete part delivered atomically has the same meaning as its assembled equiv
 stateDiagram-v2
     [*] --> Collecting
     Collecting --> Collecting: part or usage update
+    Collecting --> Suspended: confirmed provider continuation
+    Suspended --> Collecting: same generation resumes
     Collecting --> Complete: valid response boundary
     Collecting --> Interrupted: cancellation or stream failure
     Complete --> Committed: driver accepts response
-    Complete --> Interrupted: explicit truncation
+    Complete --> Interrupted: truncation or preemption before acceptance
     Interrupted --> Prefix: eligible normalized content
     Interrupted --> Discarded: no eligible content
     Committed --> [*]
@@ -163,15 +165,15 @@ stateDiagram-v2
     Discarded --> [*]
 ```
 
-A closed part alone cannot authorize a tool invocation.
-The driver accepts the complete response before dispatching any Harness-owned call in it.
-Usage and observations from rejected generation remain attributable to the original attempt.
-[Model streaming](04-models-providers-and-output.md) owns completion and provider error classification.
+Only an accepted response opens Harness or output slots. Even a closed call part from a rejected,
+truncated or preempted generation produces neither a dispatch nor a standard display call.
+Provider-native activity can already have occurred. Preserve its evidence for reconciliation and
+attribute all observed work under [usage accounting](14-usage-pricing-and-observability.md),
+which defines overlapping counters and cumulative updates.
 
-An interrupted response can contribute a marked incomplete prefix at a recovery boundary.
-Only content valid independently of discarded fragments survives.
-An unfinished function, output candidate, or broken native group cannot enter the next request as an executable call.
-An incomplete prefix never satisfies a final output contract.
+[Model streaming](04-models-providers-and-output.md) determines completion and error classification.
+An interrupted response can retain a marked prefix of independently valid content. It excludes
+unaccepted local calls and broken native groups and cannot satisfy a final output contract.
 
 ## Response and call identity
 
@@ -179,10 +181,9 @@ Every canonical response occurrence has an immutable `ResponseId` unique across 
 This includes responses without calls and retained incomplete prefixes.
 A provider's response ID remains separate metadata. Repeated provider IDs cannot collapse two occurrences.
 
-The history owner allocates identities across restored history, new Runs, and retained predecessor references.
-Compaction does not make removed identities available for reuse.
-A continuation preserves the original identity of retained responses and allocates fresh identities for new ones.
-An import validates uniqueness before joining an existing lineage.
+The lineage owner retains enough allocation evidence to reject reuse even after compaction or
+removal of the visible response. Import checks both visible and retired identities. Continuation
+preserves retained identities and allocates fresh ones for new occurrences.
 
 `CallKey(response_id, ordinal)` identifies a call within its canonical response.
 The ordinal is the zero-based position among call parts in emission order.
@@ -212,7 +213,7 @@ A repeated ID in a later response is independent of the earlier `CallKey`.
 A proxy call retains the outer model-visible name and arguments.
 The invocation record identifies the actual target and effective arguments separately.
 Neither a proxy target name nor a provider string replaces the canonical key.
-Display adapters derive wire identities in their own scope under [stream projection](15-ag-ui-stream-protocol-and-display.md).
+[Display adapters](15-ag-ui-stream-protocol-and-display.md) derive wire identities in their own scope.
 
 ## Complete tool batches
 
@@ -223,7 +224,10 @@ The Harness never redispatches provider-owned activity to complete a local batch
 Each open slot belongs to exactly one `CallKey`.
 The Harness tracks settlement independently from the order in which results arrive.
 A tool return or call-bound retry closes one slot. A general output retry closes none.
-A terminal output call has an explicit disposition so subsequent history can project a complete exchange.
+[Mixed batch settlement](04-models-providers-and-output.md#mixed-batch-settlement) assigns each
+output call one selected, unused, suppressed or corrective reply. An output slot awaiting a
+suspended sibling stays in that exact batch until disposition. The display projection uses the
+same settled replies, including those attached to a terminal answer.
 
 | Disposition                         | History consequence                                         |
 | ----------------------------------- | ----------------------------------------------------------- |
@@ -259,10 +263,20 @@ remains authoritative for replay. A missing arbitrary historical return is an in
 
 ## History integrity and evolution
 
-The Harness validates history at import, restoration, transformation, and projection boundaries.
-Validation covers direction, part legality, source scope, response uniqueness, call linkage,
-required group completeness, reference integrity, and pending obligations.
-The consumer sees the previous consistent history or the complete validated replacement.
+The Harness validates direction, part legality, provenance, identities, references, call linkage
+and group completeness at import, restore, transformation and projection. Consumers see the
+previous consistent history or the complete validated replacement.
+
+| History frontier                                                                 | Next legal action                                                                      |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Empty history                                                                    | Start with an input allowed by the definition                                          |
+| Complete groups, including consecutive requests or independent completed answers | Continue in semantic order; project only if the route preserves that order             |
+| Open call batch or provider suspension                                           | Restore with exact pending evidence and settle or resume the original obligation first |
+| Explicitly interrupted boundary                                                  | Normalize the prefix and reconcile outstanding work before continuing                  |
+| Orphan or duplicate reply, reused ID, unexplained gap or invalid required data   | Reject before dispatch or replacement                                                  |
+
+A request cannot skip an outstanding reply group. Adjacent responses require independent legal
+boundaries; a provider adapter may fold roles only when provenance and all obligations survive.
 
 A provider request is a derived view. Role folding, wire ID adaptation, schema lowering,
 and exact provider repair leave the original semantic messages untouched.
@@ -275,11 +289,11 @@ and required provider attachments survive according to their own retention rules
 A generated summary identifies its source as a transformation, never as a user decision or tool result.
 
 Unknown optional annotations can pass through their declared opaque namespace.
-A reader rejects an unknown required part, unsupported byte representation, or unrecognized settlement meaning.
+Readers reject unknown required parts, unsupported byte forms and unrecognized settlements.
 A migration preserves stable identities, content order, origin restrictions, and pending obligations.
 Cancellation during migration leaves the original state usable.
 
-## Conformance Vectors
+## Conformance vectors
 
 1. **Direction.** A tool returns text beginning with a system instruction marker.
    The next request contains tool content with the original key and no new instruction.
@@ -292,8 +306,14 @@ Cancellation during migration leaves the original state usable.
 5. **Reused provider ID.** Two responses emit `call_1` before and after a checkpoint.
    A result for the earlier response cannot settle the newer call.
 6. **Mixed settlement.** One call returns, one awaits approval, and steering arrives.
-   No primary request crosses the open batch. Resume keeps the first return and places steering after both replies.
+   Resume keeps the first return and places steering after both replies before the next request.
 7. **Interrupted emission.** Text precedes an unfinished call when generation stops.
    The eligible prefix can survive, the call never dispatches, and prior usage remains visible.
 8. **History replacement.** A compactor keeps a return while deleting its call.
    Validation rejects the replacement and leaves the complete predecessor available.
+9. **Disclosure.** Two opaque values arrive together. Only the explicitly public encrypted value
+   is eligible for unchanged display. The unlabeled one stays private even under a permissive UI.
+10. **Closed provisional call.** A call closes before the response is preempted. It opens no
+    pending slot or standard call sequence. Recorded provider activity still requires settlement.
+11. **Retired identity.** Import a response with an ID removed by compaction. Reject reuse even
+    when no visible message still carries that ID.
