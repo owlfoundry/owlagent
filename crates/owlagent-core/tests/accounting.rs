@@ -941,3 +941,100 @@ fn accumulator_rejects_an_inconsistent_cumulative_baseline_and_duplicate_issue_k
     );
     assert_eq!(accumulator.position(), Some(1));
 }
+
+fn raw_input_with_excluded_audio(cache_write: u64) -> RawUsageReport {
+    use SubsetInclusion::{Excluded, Inclusive};
+    use UsageCounter::{CacheRead, CacheWrite, InputAudio};
+    RawUsageReport {
+        counts: Usage {
+            cache_read_tokens: Some(6),
+            cache_write_tokens: Some(cache_write),
+            input_modalities: ModalityUsage {
+                audio_tokens: Some(4),
+                other_tokens: None,
+            },
+            ..counts(10, 0)
+        },
+        inclusion: BTreeMap::from([
+            (CacheRead, Inclusive),
+            (CacheWrite, Inclusive),
+            (InputAudio, Excluded),
+        ]),
+    }
+}
+
+#[test]
+fn excluded_audio_cannot_mask_inclusive_cache_counts_beyond_the_raw_total() {
+    let raw = raw_input_with_excluded_audio(6);
+    let normalized = raw.normalize();
+    assert_eq!(normalized.counts.input_tokens, None);
+    assert_eq!(
+        normalized.issues,
+        [UsageIssue {
+            counter: UsageCounter::Input,
+            kind: UsageIssueKind::ConflictingCounts,
+            evidence: Some(raw)
+        }]
+    );
+    assert_eq!(
+        declined(evaluate_cost(
+            &catalog(band("1", "0")),
+            &cost_input(normalized.counts)
+        )),
+        PricingDecline::UnknownCount
+    );
+}
+
+#[test]
+fn inclusive_cache_counts_can_fill_the_raw_total_before_adding_excluded_audio() {
+    let normalized = raw_input_with_excluded_audio(4).normalize();
+    assert_eq!(normalized.counts.input_tokens, Some(14));
+    assert_eq!(normalized.issues, []);
+    assert_eq!(
+        applied(evaluate_cost(
+            &catalog(band("1", "0")),
+            &cost_input(normalized.counts)
+        ))
+        .0,
+        "14"
+    );
+}
+
+#[test]
+fn restored_incremental_baseline_must_cover_its_last_increment() {
+    let mut accumulator = UsageAccumulator::default();
+    assert_eq!(
+        accumulator.apply(update(1, UsageUpdateMode::Incremental, counts(30, 0))),
+        Ok(true)
+    );
+    let state = accumulator.export_state();
+    assert_eq!(UsageAccumulator::from_state(state.clone()), Ok(accumulator));
+    let mut smaller = state.clone();
+    smaller.usage.counts.input_tokens = Some(1);
+    assert_eq!(
+        UsageAccumulator::from_state(smaller),
+        Err(UsageMergeError::InvalidAccumulatorState)
+    );
+    let mut unreported = state;
+    unreported.usage.counts.intersections.reasoning_audio = Some(0);
+    assert_eq!(
+        UsageAccumulator::from_state(unreported),
+        Err(UsageMergeError::InvalidAccumulatorState)
+    );
+}
+
+#[test]
+fn restored_unknown_update_cannot_have_known_baseline_counts() {
+    let mut accumulator = UsageAccumulator::default();
+    assert_eq!(
+        accumulator.apply(update(1, UsageUpdateMode::Unknown, counts(30, 0))),
+        Ok(true)
+    );
+    let mut state = accumulator.export_state();
+    assert_eq!(UsageAccumulator::from_state(state.clone()), Ok(accumulator));
+    state.usage.counts.input_tokens = Some(30);
+    assert_eq!(
+        UsageAccumulator::from_state(state),
+        Err(UsageMergeError::InvalidAccumulatorState)
+    );
+}

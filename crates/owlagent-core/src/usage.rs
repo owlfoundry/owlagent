@@ -253,15 +253,31 @@ impl RawUsageReport {
         let Some(raw_total) = self.counts.count(direction.total) else {
             return Ok(None);
         };
+        // Separately reported exclusions must not make impossible inclusive counts look valid.
+        let is_inclusive = |counter| self.inclusion.get(&counter) == Some(&Inclusive);
+        let mut inclusive = Usage::default();
+        inclusive.set(direction.total, Some(raw_total));
+        for &subset in direction.rows.iter().chain(direction.columns) {
+            if is_inclusive(subset) {
+                inclusive.set(subset, self.counts.count(subset));
+            }
+        }
+        for (row, &row_counter) in direction.rows.iter().enumerate() {
+            for (column, &column_counter) in direction.columns.iter().enumerate() {
+                if is_inclusive(row_counter) && is_inclusive(column_counter) {
+                    let intersection = direction.intersections[row][column];
+                    inclusive.set(intersection, self.counts.count(intersection));
+                }
+            }
+        }
+        direction.check(&inclusive)?;
+
         let mut total = u128::from(raw_total);
         for &subset in direction.rows.iter().chain(direction.columns) {
             match (
                 self.counts.count(subset),
                 self.inclusion.get(&subset).copied(),
             ) {
-                (Some(value), Some(Inclusive)) if value > raw_total => {
-                    return Err(UsageIssueKind::ConflictingCounts);
-                }
                 (_, Some(Inclusive)) | (Some(0), _) | (None, None) => (),
                 (Some(value), Some(Excluded)) => total += u128::from(value),
                 (None, Some(Excluded)) => return Err(UsageIssueKind::MissingExcludedCount),
@@ -438,13 +454,29 @@ impl UsageAccumulator {
         match &state.last_update {
             Some(update) if state.last_position == Some(update.position) => {
                 update.usage.check_issues()?;
+                let counts = &state.usage.counts;
+                let compatible = match update.mode {
+                    UsageUpdateMode::Cumulative => true,
+                    UsageUpdateMode::Incremental => Counter::ALL.into_iter().all(|counter| {
+                        counts.count(counter).is_none_or(|base| {
+                            update
+                                .usage
+                                .counts
+                                .count(counter)
+                                .is_some_and(|inc| base >= inc)
+                        })
+                    }),
+                    UsageUpdateMode::Unknown => Counter::ALL
+                        .into_iter()
+                        .all(|counter| counts.count(counter).is_none()),
+                };
                 let mut baseline = if update.mode == UsageUpdateMode::Cumulative {
                     update.usage.clone()
                 } else {
                     state.usage.clone()
                 };
                 baseline.validate_counts();
-                if baseline != state.usage {
+                if !compatible || baseline != state.usage {
                     return Err(UsageMergeError::InvalidAccumulatorState);
                 }
             }
