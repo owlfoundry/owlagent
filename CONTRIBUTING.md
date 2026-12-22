@@ -59,7 +59,9 @@ Preview and production target the same Worker. Cloudflare's Preview write permis
 
 ## Releases
 
-Keep source manifests on `0.0.0-dev`, with exact, versioned local paths for first-party dependencies. A `vMAJOR.MINOR.PATCH` tag, optionally with a SemVer prerelease, selects an immutable checkout for release. The workflow injects the release version, refreshes workspace lock entries, runs workspace checks and local packaging, and publishes in the order defined by `scripts/release/prepare_release.py`.
+Keep source manifests on `0.0.0-dev`, with exact, versioned local paths for first-party dependencies. Tag a commit reachable from `main` with `vMAJOR.MINOR.PATCH` or a SemVer prerelease such as `v0.1.0-rc.1`. The workflow fetches `origin/main` and verifies the tagged commit is an ancestor. It then injects the release version, refreshes workspace lock entries, runs workspace checks and local packaging, and publishes in the order defined by `scripts/release/prepare_release.py`.
+
+After all crates are published, the workflow creates a GitHub Release with notes grouped by the PR labels in [`.github/release.yml`](.github/release.yml). It uses `--prerelease` for prerelease tags and preserves any existing release for the tag on reruns.
 
 Run the **Release Crates** workflow manually with an unprefixed `version` and `dry_run=true` to rehearse version preparation and packaging. Manual runs cannot publish. `make release-check` packages the development workspace locally without uploading anything.
 

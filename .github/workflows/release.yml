@@ -35,6 +35,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       - name: Reject manual publication
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run != true
@@ -43,7 +45,16 @@ jobs:
           exit 1
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Require the tagged commit to be on main
+        if: github.event_name == 'push'
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "Release commit $GITHUB_SHA is not an ancestor of origin/main." >&2
+            exit 1
+          fi
       - name: Install the release toolchain
         run: |
           rustup toolchain install "$RELEASE_RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
@@ -58,7 +69,11 @@ jobs:
             tag="v$REHEARSAL_VERSION"
           fi
           version=$(python3 scripts/release/prepare_release.py --tag "$tag")
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          is_prerelease=false
+          if [[ "$version" == *-* ]]; then
+            is_prerelease=true
+          fi
+          printf 'version=%s\ntag=%s\nis_prerelease=%s\n' "$version" "$tag" "$is_prerelease" >> "$GITHUB_OUTPUT"
           cargo update --workspace
       - run: make rust-check rust-test
       - run: cargo package --workspace --locked --allow-dirty --no-verify
@@ -100,3 +115,29 @@ jobs:
           while IFS= read -r crate; do
             scripts/release/publish-crate.sh "crates/$crate/Cargo.toml" "$VERSION"
           done <<< "$order"
+
+  create-release:
+    name: Create GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [prepare, publish-crates]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; keeping it unchanged."
+            exit 0
+          fi
+          flags=()
+          if [[ "$IS_PRERELEASE" == 'true' ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "OwlAgent ${TAG}" --generate-notes --verify-tag "${flags[@]}"
