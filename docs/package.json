@@ -17,10 +17,10 @@
     "deploy:preview": "wrangler preview --config wrangler.jsonc"
   },
   "devDependencies": {
-    "mermaid": "11.17.2",
+    "mermaid": "13.0.0",
     "vitepress": "1.6.4",
-    "vue": "3.5.45",
-    "wrangler": "4.173.1"
+    "vue": "3.5.48",
+    "wrangler": "4.176.0"
   },
   "pnpm": {
     "onlyBuiltDependencies": ["esbuild", "workerd"],
