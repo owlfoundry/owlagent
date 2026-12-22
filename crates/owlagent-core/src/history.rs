@@ -6,9 +6,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BatchId, BytesValue, CallDisposition, CallKey, Content, HistoryScope, Message, ModelCallId,
-    ModelRequest, ModelResponse, OutputSettlement, PartRange, ProviderOrigin, RequestPart,
-    ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, ToolReturnPart, UsageId,
+    BatchId, BytesValue, CallDisposition, CallKey, Content, EffectDisposition, HistoryScope,
+    Message, ModelCallId, ModelRequest, ModelResponse, OperationId, OutputSettlement, PartRange,
+    ProviderOrigin, RequestPart, ResponseId, ResponsePart, ResponseStatus, RetryPromptSource,
+    ToolReturnPart, UsageId,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -49,27 +50,68 @@ pub enum CallReply {
 impl CallReply {
     #[must_use]
     pub fn call(&self) -> &CallKey {
-        match self {
-            Self::Return(part) => &part.call,
-            Self::Retry { call, .. } => call,
-        }
+        self.view().call()
     }
 
-    fn from_part(part: &RequestPart) -> Option<Self> {
+    fn view(&self) -> ReplyView<'_> {
+        match self {
+            Self::Return(part) => ReplyView::Return(part),
+            Self::Retry {
+                call,
+                source,
+                content,
+                annotations,
+            } => ReplyView::Retry {
+                call,
+                source: *source,
+                content,
+                annotations,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReplyView<'a> {
+    Return(&'a ToolReturnPart),
+    Retry {
+        call: &'a CallKey,
+        source: RetryPromptSource,
+        content: &'a [Content],
+        annotations: &'a crate::Annotations,
+    },
+}
+
+impl<'a> ReplyView<'a> {
+    fn from_part(part: &'a RequestPart) -> Option<Self> {
         match part {
-            RequestPart::ToolReturn(part) => Some(Self::Return(part.clone())),
+            RequestPart::ToolReturn(part) => Some(Self::Return(part)),
             RequestPart::RetryPrompt {
                 call: Some(call),
                 source,
                 content,
                 annotations,
             } => Some(Self::Retry {
-                call: call.clone(),
+                call,
                 source: *source,
-                content: content.clone(),
-                annotations: annotations.clone(),
+                content,
+                annotations,
             }),
             _ => None,
+        }
+    }
+
+    fn call(self) -> &'a CallKey {
+        match self {
+            Self::Return(part) => &part.call,
+            Self::Retry { call, .. } => call,
+        }
+    }
+
+    fn content(self) -> &'a [Content] {
+        match self {
+            Self::Return(part) => &part.content,
+            Self::Retry { content, .. } => content,
         }
     }
 }
@@ -133,10 +175,43 @@ impl CallBatch {
     /// # Errors
     /// Rejects incorrect correlations, kinds, order, or changes to previously completed slots.
     pub fn with_completed_replies(mut self, replies: Vec<CallReply>) -> Result<Self, HistoryError> {
-        check_replies(&self, &replies, false)?;
+        check_replies(&self, replies.iter().map(CallReply::view), false)?;
         self.completed_replies = replies;
         Ok(self)
     }
+
+    fn unsettled_slots(&self) -> impl Iterator<Item = &CallSlot> {
+        self.slots.iter().filter(|slot| {
+            self.completed_replies
+                .binary_search_by_key(&slot.key.ordinal, |reply| reply.call().ordinal)
+                .is_err()
+        })
+    }
+}
+
+/// A deferred local call or an output held by its batch's unresolved functions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingSlot {
+    pub key: CallKey,
+    pub kind: PendingSlotKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PendingSlotKind {
+    Approval { request_id: String },
+    ExternalResult { request_id: String },
+    AwaitingOutput,
+}
+
+/// An unsettled slot and whatever effect evidence was available at interruption.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnansweredCall {
+    pub key: CallKey,
+    pub effect: Option<EffectDisposition>,
+    pub operations: Vec<OperationId>,
 }
 
 /// Evidence kept beside history at an unresolved continuation boundary.
@@ -148,7 +223,7 @@ pub enum FrontierEvidence {
         response_id: ResponseId,
         batch_id: BatchId,
         completed_replies: Vec<CallReply>,
-        pending_slots: Vec<CallKey>,
+        pending_slots: Vec<PendingSlot>,
     },
     ProviderSuspended {
         scope: HistoryScope,
@@ -161,7 +236,7 @@ pub enum FrontierEvidence {
         scope: HistoryScope,
         response_id: ResponseId,
         completed_replies: Vec<CallReply>,
-        unanswered: Vec<CallKey>,
+        unanswered: Vec<UnansweredCall>,
     },
 }
 
@@ -192,9 +267,16 @@ impl fmt::Debug for FrontierEvidence {
 pub enum HistoryFrontier {
     Empty,
     Complete,
-    PendingBatch { batch_id: BatchId, batch: CallBatch },
+    PendingBatch {
+        batch_id: BatchId,
+        batch: CallBatch,
+        pending_slots: Vec<PendingSlot>,
+    },
     ProviderSuspended(FrontierEvidence),
-    Interrupted(CallBatch),
+    Interrupted {
+        batch: CallBatch,
+        unanswered: Vec<UnansweredCall>,
+    },
     InterruptedPrefix(ResponseId),
 }
 
@@ -257,7 +339,7 @@ pub fn validate_batch_for_request(
     let mut replies = Vec::new();
     let mut leading = true;
     for part in &request.parts {
-        if let Some(reply) = CallReply::from_part(part) {
+        if let Some(reply) = ReplyView::from_part(part) {
             if !leading {
                 return Err(HistoryError::ReplyOutOfOrder);
             }
@@ -266,7 +348,7 @@ pub fn validate_batch_for_request(
             leading = false;
         }
     }
-    check_replies(batch, &replies, true)
+    check_replies(batch, replies, true)
 }
 
 /// Checks visible history, retired identity allocation evidence, and the exact final frontier.
@@ -300,7 +382,9 @@ pub fn validate_history(
                     {
                         return Err(HistoryError::DuplicateInput);
                     }
-                    check_request_part(part)?;
+                    if !is_reply(part) {
+                        check_request_part(part)?;
+                    }
                 }
                 last_prefix = None;
             }
@@ -324,6 +408,15 @@ pub fn validate_history(
             }
         }
     }
+    resolve_frontier(open, last_prefix, history.messages.is_empty(), tail)
+}
+
+fn resolve_frontier(
+    open: Option<CallBatch>,
+    last_prefix: Option<&ResponseId>,
+    empty_history: bool,
+    tail: Option<&FrontierEvidence>,
+) -> Result<HistoryFrontier, HistoryError> {
     match tail {
         Some(FrontierEvidence::PendingBatch {
             response_id,
@@ -332,10 +425,17 @@ pub fn validate_history(
             pending_slots,
             ..
         }) => {
-            let batch = verify_frontier(open, response_id, completed_replies, pending_slots)?;
+            let batch = verify_frontier(
+                open,
+                response_id,
+                completed_replies,
+                pending_slots.iter().map(|slot| &slot.key),
+            )?;
+            validate_pending_slots(&batch, pending_slots)?;
             Ok(HistoryFrontier::PendingBatch {
                 batch_id: batch_id.clone(),
                 batch,
+                pending_slots: pending_slots.clone(),
             })
         }
         Some(FrontierEvidence::Interrupted {
@@ -350,8 +450,16 @@ pub fn validate_history(
             {
                 return Ok(HistoryFrontier::InterruptedPrefix(response_id.clone()));
             }
-            verify_frontier(open, response_id, completed_replies, unanswered)
-                .map(HistoryFrontier::Interrupted)
+            let batch = verify_frontier(
+                open,
+                response_id,
+                completed_replies,
+                unanswered.iter().map(|call| &call.key),
+            )?;
+            Ok(HistoryFrontier::Interrupted {
+                batch,
+                unanswered: unanswered.clone(),
+            })
         }
         Some(
             evidence @ FrontierEvidence::ProviderSuspended {
@@ -363,14 +471,17 @@ pub fn validate_history(
             if open.is_some()
                 || last_prefix.is_some()
                 || !origin.is_known()
-                || matches!(continuation_token_or_ref, BytesValue::Inline(bytes) if bytes.is_empty())
+                || match continuation_token_or_ref {
+                    BytesValue::Inline(bytes) => bytes.is_empty(),
+                    BytesValue::Ref(blob) => blob.expected_len == 0,
+                }
             {
                 return Err(HistoryError::EvidenceMismatch);
             }
             Ok(HistoryFrontier::ProviderSuspended(evidence.clone()))
         }
         None if open.is_some() => Err(HistoryError::MissingEvidence),
-        None if history.messages.is_empty() => Ok(HistoryFrontier::Empty),
+        None if empty_history => Ok(HistoryFrontier::Empty),
         None => Ok(last_prefix.map_or(HistoryFrontier::Complete, |id| {
             HistoryFrontier::InterruptedPrefix(id.clone())
         })),
@@ -406,33 +517,46 @@ fn check_content(content: &Content) -> Result<(), HistoryError> {
     Ok(())
 }
 
-fn verify_frontier(
+fn verify_frontier<'a>(
     batch: Option<CallBatch>,
     id: &ResponseId,
     completed: &[CallReply],
-    pending: &[CallKey],
+    pending: impl Iterator<Item = &'a CallKey>,
 ) -> Result<CallBatch, HistoryError> {
-    let batch = batch
+    let mut batch = batch
         .filter(|batch| batch.response_id() == id)
         .ok_or(HistoryError::EvidenceMismatch)?;
-    let batch = batch.with_completed_replies(completed.to_vec())?;
-    let done: BTreeSet<_> = completed.iter().map(CallReply::call).collect();
-    if pending.is_empty()
-        || !batch
-            .slots
-            .iter()
-            .map(|slot| &slot.key)
-            .filter(|key| !done.contains(key))
-            .eq(pending)
-    {
+    check_replies(&batch, completed.iter().map(CallReply::view), false)?;
+    batch.completed_replies = completed.to_vec();
+    let mut unsettled = batch.unsettled_slots().map(|slot| &slot.key).peekable();
+    if unsettled.peek().is_none() || !unsettled.eq(pending) {
         return Err(HistoryError::EvidenceMismatch);
     }
     Ok(batch)
 }
 
-fn check_replies(
+fn validate_pending_slots(batch: &CallBatch, pending: &[PendingSlot]) -> Result<(), HistoryError> {
+    let mut requests = BTreeSet::new();
+    for (slot, evidence) in batch.unsettled_slots().zip(pending) {
+        match (slot.kind, &evidence.kind) {
+            (
+                CallSlotKind::Function,
+                PendingSlotKind::Approval { request_id }
+                | PendingSlotKind::ExternalResult { request_id },
+            ) if !request_id.is_empty() && requests.insert(request_id) => {}
+            (CallSlotKind::Output, PendingSlotKind::AwaitingOutput) => {}
+            _ => return Err(HistoryError::EvidenceMismatch),
+        }
+    }
+    if requests.is_empty() {
+        return Err(HistoryError::EvidenceMismatch);
+    }
+    Ok(())
+}
+
+fn check_replies<'a>(
     batch: &CallBatch,
-    replies: &[CallReply],
+    replies: impl IntoIterator<Item = ReplyView<'a>>,
     complete: bool,
 ) -> Result<(), HistoryError> {
     let slots: BTreeMap<_, _> = batch
@@ -452,21 +576,17 @@ fn check_replies(
             return Err(HistoryError::ReplyOutOfOrder);
         }
         previous = Some(key.ordinal);
-        if let CallReply::Return(part) = reply
+        if let ReplyView::Return(part) = reply
             && matches!(part.disposition, CallDisposition::Output(_))
                 != (*kind == CallSlotKind::Output)
         {
             return Err(HistoryError::WrongReplyKind);
         }
-        let content = match reply {
-            CallReply::Return(part) => &part.content,
-            CallReply::Retry { content, .. } => content,
-        };
-        content.iter().try_for_each(check_content)?;
+        reply.content().iter().try_for_each(check_content)?;
     }
     for prior in batch.completed_replies() {
         match seen.get(prior.call()) {
-            Some(&reply) if reply == prior => (),
+            Some(&reply) if reply == prior.view() => (),
             _ => return Err(HistoryError::ConflictingSettlement),
         }
     }
@@ -478,30 +598,30 @@ fn check_replies(
 
 fn check_outputs(
     slots: &[CallSlot],
-    replies: &BTreeMap<&CallKey, &CallReply>,
+    replies: &BTreeMap<&CallKey, ReplyView<'_>>,
 ) -> Result<(), HistoryError> {
     let functions = slots
         .iter()
         .filter(|slot| slot.kind == CallSlotKind::Function);
     let correcting = functions
         .clone()
-        .any(|slot| matches!(replies.get(&slot.key), Some(CallReply::Retry { .. })));
+        .any(|slot| matches!(replies.get(&slot.key), Some(ReplyView::Retry { .. })));
     let pending_function = functions
         .clone()
         .any(|slot| !replies.contains_key(&slot.key));
-    let unknown_effect = functions.clone().any(|slot| {
-        let Some(CallReply::Return(part)) = replies.get(&slot.key) else {
+    let unresolved_effect = functions.clone().any(|slot| {
+        let Some(ReplyView::Return(part)) = replies.get(&slot.key) else {
             return false;
         };
-        match &part.disposition {
-            CallDisposition::Interrupted { effect, .. } => {
-                *effect == crate::EffectDisposition::UnknownEffect
-            }
-            CallDisposition::Failed(failure) => {
-                failure.effect == Some(crate::EffectDisposition::UnknownEffect)
-            }
-            _ => false,
-        }
+        let effect = match &part.disposition {
+            CallDisposition::Interrupted { effect, .. } => Some(*effect),
+            CallDisposition::Failed(failure) => failure.effect,
+            _ => None,
+        };
+        matches!(
+            effect,
+            Some(EffectDisposition::Dispatched | EffectDisposition::UnknownEffect)
+        )
     });
     let mut selection_suppressed = false;
     let mut missing_output = false;
@@ -516,14 +636,14 @@ fn check_outputs(
         };
         let suppressed = matches!(
             reply,
-            CallReply::Return(ToolReturnPart {
+            ReplyView::Return(ToolReturnPart {
                 disposition: CallDisposition::Output(OutputSettlement::Suppressed),
                 ..
             })
         );
         let unused = matches!(
             reply,
-            CallReply::Return(ToolReturnPart {
+            ReplyView::Return(ToolReturnPart {
                 disposition: CallDisposition::Output(OutputSettlement::Unused),
                 ..
             })
@@ -531,7 +651,7 @@ fn check_outputs(
         if index == 0 {
             selection_suppressed = suppressed;
         }
-        let valid = if correcting || unknown_effect {
+        let valid = if correcting || unresolved_effect {
             suppressed
         } else if index == 0 {
             !unused
@@ -547,12 +667,13 @@ fn check_outputs(
 
 fn response_slots(response: &ModelResponse) -> Result<Vec<CallSlot>, HistoryError> {
     if response.status == ResponseStatus::InterruptedPrefix
-        && response.parts.iter().all(|part| {
-            matches!(
-                part,
-                ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_)
-            )
-        })
+        && (response.parts.is_empty()
+            || response.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_)
+                )
+            }))
     {
         return Err(HistoryError::InvalidPrefix);
     }
@@ -568,12 +689,10 @@ fn response_slots(response: &ModelResponse) -> Result<Vec<CallSlot>, HistoryErro
         };
         if let Some((key, kind)) = local {
             check_ordinal(&response.id, key, &mut ordinal)?;
-            if response.status == ResponseStatus::Accepted {
-                slots.push(CallSlot {
-                    key: key.clone(),
-                    kind,
-                });
-            }
+            slots.push(CallSlot {
+                key: key.clone(),
+                kind,
+            });
             continue;
         }
         match part {

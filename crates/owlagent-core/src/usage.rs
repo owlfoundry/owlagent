@@ -146,7 +146,7 @@ pub struct RawUsageReport {
     pub inclusion: BTreeMap<UsageCounter, SubsetInclusion>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageIssueKind {
     UnknownInclusion,
@@ -157,11 +157,20 @@ pub enum UsageIssueKind {
     UnknownUpdateMode,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageIssue {
     pub counter: UsageCounter,
     pub kind: UsageIssueKind,
+    /// Count and inclusion evidence from normalization. Contains no provider payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<RawUsageReport>,
+}
+
+impl UsageIssue {
+    fn key(&self) -> (UsageCounter, UsageIssueKind) {
+        (self.counter, self.kind)
+    }
 }
 
 /// Normalized contribution with structured evidence for unavailable or conflicting counts.
@@ -169,23 +178,52 @@ pub struct UsageIssue {
 #[serde(deny_unknown_fields)]
 pub struct RequestUsage {
     pub counts: Usage,
+    /// One issue per counter and kind; repeated evidence retains the latest raw report.
     pub issues: Vec<UsageIssue>,
 }
 
 impl RequestUsage {
     fn invalidate(&mut self, counter: Counter, kind: UsageIssueKind) {
         self.counts.set(counter, None);
-        let issue = UsageIssue { counter, kind };
-        if !self.issues.contains(&issue) {
-            self.issues.push(issue);
+        self.remember_issue(&UsageIssue {
+            counter,
+            kind,
+            evidence: None,
+        });
+    }
+
+    fn remember_issue(&mut self, issue: &UsageIssue) {
+        if let Some(existing) = self
+            .issues
+            .iter_mut()
+            .find(|existing| existing.key() == issue.key())
+        {
+            if issue.evidence.is_some() {
+                existing.clone_from(issue);
+            }
+        } else {
+            self.issues.push(issue.clone());
+        }
+    }
+
+    fn check_issues(&self) -> Result<(), UsageMergeError> {
+        let mut keys = BTreeSet::new();
+        if self.issues.iter().all(|issue| keys.insert(issue.key())) {
+            Ok(())
+        } else {
+            Err(UsageMergeError::DuplicateUsageIssue)
+        }
+    }
+
+    fn validate_direction(&mut self, direction: Direction) {
+        if let Err(kind) = direction.check(&self.counts) {
+            self.invalidate(direction.total, kind);
         }
     }
 
     fn validate_counts(&mut self) {
         for direction in DIRECTIONS {
-            if let Err(kind) = direction.check(&self.counts) {
-                self.invalidate(direction.total, kind);
-            }
+            self.validate_direction(direction);
         }
     }
 }
@@ -202,22 +240,28 @@ impl RawUsageReport {
                 Ok(count) => result.counts.set(direction.total, count),
                 Err(kind) => result.invalidate(direction.total, kind),
             }
+            result.validate_direction(direction);
         }
-        result.validate_counts();
+        for issue in &mut result.issues {
+            issue.evidence = Some(self.clone());
+        }
         result
     }
 
     fn normalize_direction(&self, direction: Direction) -> Result<Option<u64>, UsageIssueKind> {
         use SubsetInclusion::{Excluded, Inclusive, Unknown};
-        let Some(total) = self.counts.count(direction.total) else {
+        let Some(raw_total) = self.counts.count(direction.total) else {
             return Ok(None);
         };
-        let mut total = u128::from(total);
+        let mut total = u128::from(raw_total);
         for &subset in direction.rows.iter().chain(direction.columns) {
             match (
                 self.counts.count(subset),
                 self.inclusion.get(&subset).copied(),
             ) {
+                (Some(value), Some(Inclusive)) if value > raw_total => {
+                    return Err(UsageIssueKind::ConflictingCounts);
+                }
                 (_, Some(Inclusive)) | (Some(0), _) | (None, None) => (),
                 (Some(value), Some(Excluded)) => total += u128::from(value),
                 (None, Some(Excluded)) => return Err(UsageIssueKind::MissingExcludedCount),
@@ -304,22 +348,33 @@ impl Direction {
             columns_union += u128::from(col_count.unwrap_or_default()).max(cell_sum);
         }
         within(columns_union, total)?;
-        // A pair of measured marginals must fit in the inclusive total once their overlap is removed.
-        for (row, &row_counter) in self.rows.iter().enumerate() {
-            for (column, &col_counter) in self.columns.iter().enumerate() {
-                if let (Some(row_count), Some(col_count), Some(overlap)) = (
-                    counts.count(row_counter),
-                    counts.count(col_counter),
-                    self.overlap(counts, row, column),
-                ) {
-                    within(
-                        u128::from(row_count) + u128::from(col_count) - u128::from(overlap),
-                        total,
-                    )?;
+        // Disjoint marginals on each axis form a union across the two axes. Require the
+        // measured bounds for every fully known rectangle (at most 2×2), not just each cell.
+        for rows in 1..(1 << self.rows.len()) {
+            for columns in 1..(1 << self.columns.len()) {
+                if let Some(union) = self.known_union(counts, rows, columns) {
+                    within(union, total)?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn known_union(self, counts: &Usage, rows: usize, columns: usize) -> Option<u128> {
+        let selected = |len, mask| (0..len).filter(move |&index| mask & (1_usize << index) != 0);
+        let mut marginals = 0;
+        let mut overlaps = 0;
+        for row in selected(self.rows.len(), rows) {
+            marginals += u128::from(counts.count(self.rows[row])?);
+            for col in selected(self.columns.len(), columns) {
+                overlaps += u128::from(counts.count(self.intersections[row][col])?);
+            }
+        }
+        for col in selected(self.columns.len(), columns) {
+            marginals += u128::from(counts.count(self.columns[col])?);
+        }
+        // Row and column checks already bound each intersection by its marginals.
+        Some(marginals - overlaps)
     }
 }
 
@@ -331,20 +386,28 @@ pub enum UsageUpdateMode {
     Unknown,
 }
 
-/// A positioned update of already normalized counts from one generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// A positioned update of normalized counts and evidence from one generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageUpdate {
     pub position: u64,
     pub mode: UsageUpdateMode,
-    pub counts: Usage,
+    pub usage: RequestUsage,
 }
 
-/// One generation's high-water mark and observed updates, retained across continuation.
+/// Detached baseline and replay evidence for one generation. No position history is retained.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageAccumulatorState {
+    pub usage: RequestUsage,
+    pub last_position: Option<u64>,
+    pub last_update: Option<UsageUpdate>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UsageAccumulator {
     usage: RequestUsage,
-    observed: BTreeMap<u64, UsageUpdate>,
+    last_update: Option<UsageUpdate>,
 }
 
 impl UsageAccumulator {
@@ -355,40 +418,72 @@ impl UsageAccumulator {
 
     #[must_use]
     pub fn position(&self) -> Option<u64> {
-        self.observed
-            .last_key_value()
-            .map(|(&position, _)| position)
+        self.last_update.as_ref().map(|update| update.position)
     }
 
-    /// Applies an update beyond the high-water mark. Older observations cannot revise the current
-    /// baseline; repeated positions still have to carry the same evidence.
+    #[must_use]
+    pub fn export_state(&self) -> UsageAccumulatorState {
+        UsageAccumulatorState {
+            usage: self.usage.clone(),
+            last_position: self.position(),
+            last_update: self.last_update.clone(),
+        }
+    }
+
+    /// Restores the baseline and evidence needed to recognize a replay at its high-water mark.
     ///
     /// # Errors
-    /// Returns `ConflictingPosition` for different evidence at an observed position.
+    /// Rejects inconsistent baseline or cursor evidence and duplicate issue keys.
+    pub fn from_state(state: UsageAccumulatorState) -> Result<Self, UsageMergeError> {
+        match &state.last_update {
+            Some(update) if state.last_position == Some(update.position) => {
+                update.usage.check_issues()?;
+                let mut baseline = if update.mode == UsageUpdateMode::Cumulative {
+                    update.usage.clone()
+                } else {
+                    state.usage.clone()
+                };
+                baseline.validate_counts();
+                if baseline != state.usage {
+                    return Err(UsageMergeError::InvalidAccumulatorState);
+                }
+            }
+            None if state.last_position.is_none() && state.usage == RequestUsage::default() => (),
+            _ => return Err(UsageMergeError::InvalidAccumulatorState),
+        }
+        state.usage.check_issues()?;
+        Ok(Self {
+            usage: state.usage,
+            last_update: state.last_update,
+        })
+    }
+
+    /// Advances the high-water mark. Older updates are ignored; a replay at the current position
+    /// is idempotent only when it carries identical counts, mode and evidence.
+    ///
+    /// # Errors
+    /// Rejects conflicting evidence at the current position or duplicate issue keys in new updates.
     pub fn apply(&mut self, update: UsageUpdate) -> Result<bool, UsageMergeError> {
-        if let Some(prior) = self.observed.get(&update.position) {
-            return if *prior == update {
-                Ok(false)
-            } else {
-                Err(UsageMergeError::ConflictingPosition)
-            };
+        if let Some(prior) = &self.last_update {
+            match update.position.cmp(&prior.position) {
+                std::cmp::Ordering::Less => return Ok(false),
+                std::cmp::Ordering::Equal if &update == prior => return Ok(false),
+                std::cmp::Ordering::Equal => return Err(UsageMergeError::ConflictingPosition),
+                std::cmp::Ordering::Greater => (),
+            }
         }
-        let previous = self.position();
-        self.observed.insert(update.position, update);
-        if previous.is_some_and(|position| update.position < position) {
-            return Ok(false);
-        }
+        update.usage.check_issues()?;
         if update.mode == UsageUpdateMode::Cumulative
-            || (update.mode == UsageUpdateMode::Incremental && previous.is_none())
+            || (update.mode == UsageUpdateMode::Incremental && self.last_update.is_none())
         {
-            self.usage = RequestUsage {
-                counts: update.counts,
-                issues: Vec::new(),
-            };
+            self.usage.clone_from(&update.usage);
         } else {
+            for issue in &update.usage.issues {
+                self.usage.remember_issue(issue);
+            }
             for counter in Counter::ALL {
                 let prior = self.usage.counts.count(counter);
-                let increment = update.counts.count(counter);
+                let increment = update.usage.counts.count(counter);
                 match (update.mode, prior, increment) {
                     (UsageUpdateMode::Incremental, Some(prior), Some(increment)) => {
                         if let Some(sum) = prior.checked_add(increment) {
@@ -409,6 +504,7 @@ impl UsageAccumulator {
             }
         }
         self.usage.validate_counts();
+        self.last_update = Some(update);
         Ok(true)
     }
 }
@@ -461,14 +557,20 @@ pub struct UsageSnapshot {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum UsageMergeError {
-    #[error("different usage update at an observed position")]
+    #[error("different usage update at the current position")]
     ConflictingPosition,
+    #[error("invalid usage accumulator baseline or cursor")]
+    InvalidAccumulatorState,
+    #[error("usage repeats an issue for the same counter and kind")]
+    DuplicateUsageIssue,
     #[error("usage record is outside its snapshot scope")]
     ScopeMismatch,
     #[error("snapshot repeats a contribution key")]
     DuplicateRecord,
     #[error("different records share a revision in one contribution")]
     ConflictingRevision,
+    #[error("usage revision changes the generation attribution")]
+    ConflictingAttribution,
     #[error("usage sequence is exhausted")]
     SequenceOverflow,
     #[error("usage record or snapshot byte limit exceeded")]
@@ -517,7 +619,18 @@ impl UsageSnapshot {
                 std::cmp::Ordering::Less => return Ok(false),
                 std::cmp::Ordering::Equal if &record == prior => return Ok(false),
                 std::cmp::Ordering::Equal => return Err(UsageMergeError::ConflictingRevision),
-                std::cmp::Ordering::Greater => (),
+                std::cmp::Ordering::Greater => {
+                    if record.call_id != prior.call_id
+                        || record.lineage_id != prior.lineage_id
+                        || record.source != prior.source
+                        || record.tool != prior.tool
+                        || record.provider != prior.provider
+                        || record.model != prior.model
+                        || record.selected_model_id != prior.selected_model_id
+                    {
+                        return Err(UsageMergeError::ConflictingAttribution);
+                    }
+                }
             }
         } else if self.records.len() >= MAX_USAGE_RECORDS {
             return Err(UsageMergeError::CapacityExceeded);

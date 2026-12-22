@@ -21,7 +21,7 @@ homepage = "https://owlagent-docs.owlfoundry.org"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 bytes = "1"
 insta = { version = "1", default-features = false, features = ["json", "redactions"] }
-iso_currency = { version = "0.7", features = ["with-serde"] }
+iso_currency = "0.7"
 num-bigint = "0.5"
 pretty_assertions = "1"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }

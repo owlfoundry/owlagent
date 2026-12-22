@@ -15,7 +15,8 @@ pub use error::{
 };
 pub use history::{
     CallBatch, CallReply, CallSlot, CallSlotKind, CanonicalHistory, FrontierEvidence, HistoryError,
-    HistoryFrontier, validate_batch_for_request, validate_history,
+    HistoryFrontier, PendingSlot, PendingSlotKind, UnansweredCall, validate_batch_for_request,
+    validate_history,
 };
 pub use id::{
     BatchId, BlobIntegrity, BlobRef, BytesValue, CallKey, ContributionKey, CutId, ExecutionId,
@@ -40,7 +41,7 @@ pub use usage::{
     ContextBreakdown, ContextCounts, ContextGroup, ContextMeasurementError,
     ContextMeasurementMethod, ContextOccurrence, ContextTextKind, MAX_USAGE_RECORDS,
     MAX_USAGE_SNAPSHOT_BYTES, ModalityUsage, ModelUsageRecord, ModelUsageSource, RawUsageReport,
-    RequestUsage, SubsetInclusion, UnmeasuredMedia, Usage, UsageAccumulator, UsageCounter,
-    UsageIntersections, UsageIssue, UsageIssueKind, UsageMergeError, UsageScope, UsageSnapshot,
-    UsageUpdate, UsageUpdateMode, text_characters,
+    RequestUsage, SubsetInclusion, UnmeasuredMedia, Usage, UsageAccumulator, UsageAccumulatorState,
+    UsageCounter, UsageIntersections, UsageIssue, UsageIssueKind, UsageMergeError, UsageScope,
+    UsageSnapshot, UsageUpdate, UsageUpdateMode, text_characters,
 };

@@ -17,7 +17,10 @@ fn update(position: u64, mode: UsageUpdateMode, counts: Usage) -> UsageUpdate {
     UsageUpdate {
         position,
         mode,
-        counts,
+        usage: RequestUsage {
+            counts,
+            issues: vec![],
+        },
     }
 }
 
@@ -56,7 +59,8 @@ fn normalization_adds_only_excluded_subsets_and_preserves_unknown_and_zero() {
         request.issues,
         [UsageIssue {
             counter: UsageCounter::Input,
-            kind: UsageIssueKind::UnknownInclusion
+            kind: UsageIssueKind::UnknownInclusion,
+            evidence: Some(raw.clone()),
         }]
     );
     assert_eq!(counts(u64::MAX, 1).total_tokens(), None);
@@ -87,11 +91,13 @@ fn normalization_detects_disjoint_overflow_inconsistent_reasoning_and_overlap() 
         [
             UsageIssue {
                 counter: Input,
-                kind: UsageIssueKind::Overflow
+                kind: UsageIssueKind::Overflow,
+                evidence: Some(raw.clone()),
             },
             UsageIssue {
                 counter: Output,
-                kind: UsageIssueKind::ConflictingCounts
+                kind: UsageIssueKind::ConflictingCounts,
+                evidence: Some(raw.clone()),
             }
         ]
     );
@@ -110,7 +116,8 @@ fn normalization_detects_disjoint_overflow_inconsistent_reasoning_and_overlap() 
         raw.normalize().issues,
         [UsageIssue {
             counter: Input,
-            kind: UsageIssueKind::MissingIntersection
+            kind: UsageIssueKind::MissingIntersection,
+            evidence: Some(raw.clone()),
         }]
     );
     raw.counts.intersections.cache_read_audio = Some(5);
@@ -120,7 +127,8 @@ fn normalization_detects_disjoint_overflow_inconsistent_reasoning_and_overlap() 
         raw.normalize().issues,
         [UsageIssue {
             counter: Input,
-            kind: UsageIssueKind::ConflictingCounts
+            kind: UsageIssueKind::ConflictingCounts,
+            evidence: Some(raw.clone()),
         }]
     );
 }
@@ -130,7 +138,7 @@ fn positioned_updates_merge_once_and_continuation_reports_only_delta() {
     use UsageUpdateMode::{Cumulative, Incremental, Unknown};
     let mut accumulator = UsageAccumulator::default();
     let first = update(1, Incremental, counts(50, 0));
-    assert_eq!(accumulator.apply(first), Ok(true));
+    assert_eq!(accumulator.apply(first.clone()), Ok(true));
     assert_eq!(accumulator.apply(first), Ok(false));
     assert_eq!(
         accumulator.apply(update(1, Incremental, counts(51, 0))),
@@ -232,8 +240,36 @@ fn usage_revisions_and_capacity_preserve_previous_scope_sequence_on_failure() {
         Err(UsageMergeError::ScopeMismatch)
     );
     let before = snapshot.clone();
+    for reassigned in [
+        ModelUsageRecord {
+            call_id: ModelCallId::new("other-call").unwrap(),
+            revision: 2,
+            ..record.clone()
+        },
+        ModelUsageRecord {
+            lineage_id: LineageId::new("other-lineage"),
+            revision: 2,
+            ..record.clone()
+        },
+        ModelUsageRecord {
+            source: ModelUsageSource::Compaction,
+            revision: 2,
+            ..record.clone()
+        },
+        ModelUsageRecord {
+            model: "other-served".to_owned(),
+            revision: 2,
+            ..record.clone()
+        },
+    ] {
+        assert_eq!(
+            snapshot.merge_record(reassigned),
+            Err(UsageMergeError::ConflictingAttribution)
+        );
+        assert_eq!(snapshot, before);
+    }
     let mut oversized = record.clone();
-    oversized.revision += 1;
+    oversized.key.record_id = UsageRecordId::new("oversized");
     oversized.model = "x".repeat(MAX_USAGE_SNAPSHOT_BYTES);
     assert_eq!(
         snapshot.merge_record(oversized),
@@ -712,4 +748,196 @@ fn unbounded_bands_are_explicit_and_half_even_rounds_at_the_selected_scale() {
         applied(evaluate_cost(&catalog, &cost_input(counts(7, 0)))).0,
         "4"
     );
+}
+
+#[test]
+fn normalization_and_pricing_reject_impossible_joint_marginals() {
+    use SubsetInclusion::Inclusive;
+    use UsageCounter::{CacheRead, CacheWrite, Input, InputAudio};
+    let mut raw = RawUsageReport {
+        counts: Usage {
+            cache_read_tokens: Some(4),
+            cache_write_tokens: Some(4),
+            input_modalities: ModalityUsage {
+                audio_tokens: Some(6),
+                other_tokens: None,
+            },
+            intersections: UsageIntersections {
+                cache_read_audio: Some(0),
+                cache_write_audio: Some(0),
+                ..UsageIntersections::default()
+            },
+            ..counts(10, 0)
+        },
+        inclusion: BTreeMap::from([
+            (CacheRead, Inclusive),
+            (CacheWrite, Inclusive),
+            (InputAudio, Inclusive),
+        ]),
+    };
+    let catalog = catalog(band("1", "0"));
+    let normalized = raw.normalize();
+    assert_eq!(normalized.counts.input_tokens, None);
+    assert_eq!(
+        normalized.issues,
+        [UsageIssue {
+            counter: Input,
+            kind: UsageIssueKind::ConflictingCounts,
+            evidence: Some(raw.clone())
+        }]
+    );
+    assert_eq!(
+        declined(evaluate_cost(&catalog, &cost_input(raw.counts))),
+        PricingDecline::ConflictingUsage
+    );
+    raw.counts.input_tokens = Some(14);
+    assert_eq!(raw.normalize().counts.input_tokens, Some(14));
+    assert_eq!(raw.normalize().issues, []);
+    assert_eq!(
+        applied(evaluate_cost(&catalog, &cost_input(raw.counts))).0,
+        "14"
+    );
+    raw.counts.input_tokens = Some(10);
+    raw.counts.intersections.cache_write_audio = None;
+    assert_eq!(raw.normalize().counts.input_tokens, Some(10)); // The unknown intersection is not zero.
+}
+
+#[test]
+fn inclusive_subset_must_fit_the_raw_total_before_adding_exclusions() {
+    use SubsetInclusion::{Excluded, Inclusive};
+    use UsageCounter::{CacheRead, Input, InputAudio};
+    let raw = RawUsageReport {
+        counts: Usage {
+            cache_read_tokens: Some(10),
+            input_modalities: ModalityUsage {
+                audio_tokens: Some(15),
+                other_tokens: None,
+            },
+            intersections: UsageIntersections {
+                cache_read_audio: Some(0),
+                ..UsageIntersections::default()
+            },
+            ..counts(10, 0)
+        },
+        inclusion: BTreeMap::from([(CacheRead, Excluded), (InputAudio, Inclusive)]),
+    };
+    let result = raw.normalize();
+    assert_eq!(result.counts.input_tokens, None);
+    assert_eq!(
+        result.issues,
+        [UsageIssue {
+            counter: Input,
+            kind: UsageIssueKind::ConflictingCounts,
+            evidence: Some(raw)
+        }]
+    );
+}
+
+#[test]
+fn detached_accumulator_preserves_normalization_evidence_and_replays_only_the_cursor() {
+    use UsageCounter::Reasoning;
+    use UsageUpdateMode::{Cumulative, Incremental};
+    let raw_baseline = RawUsageReport {
+        counts: Usage {
+            reasoning_tokens: Some(21),
+            ..counts(80, 20)
+        },
+        inclusion: BTreeMap::from([(Reasoning, SubsetInclusion::Inclusive)]),
+    };
+    let baseline = UsageUpdate {
+        position: 7,
+        mode: Cumulative,
+        usage: raw_baseline.normalize(),
+    };
+    let mut accumulator = UsageAccumulator::default();
+    assert_eq!(accumulator.apply(baseline.clone()), Ok(true));
+    assert_eq!(accumulator.usage(), &baseline.usage);
+    let exported = accumulator.export_state();
+    let detached =
+        serde_json::from_str::<UsageAccumulatorState>(&serde_json::to_string(&exported).unwrap())
+            .unwrap();
+    let mut restored = UsageAccumulator::from_state(detached).unwrap();
+    assert_eq!(restored.apply(baseline.clone()), Ok(false));
+    assert_eq!(
+        restored.usage().issues[0].evidence.as_ref(),
+        Some(&raw_baseline)
+    );
+
+    let increment = UsageUpdate {
+        position: 8,
+        mode: Incremental,
+        usage: RawUsageReport {
+            counts: Usage {
+                reasoning_tokens: Some(1),
+                ..counts(30, 2)
+            },
+            inclusion: BTreeMap::from([(Reasoning, SubsetInclusion::Unknown)]),
+        }
+        .normalize(),
+    };
+    assert_eq!(restored.apply(increment.clone()), Ok(true));
+    assert_eq!(restored.position(), Some(8));
+    assert_eq!(restored.usage().counts.input_tokens, Some(110));
+    assert_eq!(
+        restored
+            .usage()
+            .counts
+            .since(&baseline.usage.counts)
+            .input_tokens,
+        Some(30)
+    );
+    assert_eq!(
+        restored.usage().issues,
+        [
+            baseline.usage.issues[0].clone(),
+            increment.usage.issues[0].clone()
+        ]
+    );
+    let mut restored = UsageAccumulator::from_state(restored.export_state()).unwrap();
+    assert_eq!(restored.apply(increment.clone()), Ok(false));
+    assert_eq!(restored.usage().counts.input_tokens, Some(110));
+    let mut conflicting = increment;
+    conflicting.usage.issues.clear();
+    assert_eq!(
+        restored.apply(conflicting),
+        Err(UsageMergeError::ConflictingPosition)
+    );
+    assert_eq!(
+        restored.apply(update(7, Incremental, counts(95, 20))),
+        Ok(false)
+    );
+    let mut invalid = restored.export_state();
+    invalid.last_position = Some(9);
+    assert_eq!(
+        UsageAccumulator::from_state(invalid),
+        Err(UsageMergeError::InvalidAccumulatorState)
+    );
+}
+
+#[test]
+fn accumulator_rejects_an_inconsistent_cumulative_baseline_and_duplicate_issue_keys() {
+    use UsageUpdateMode::Cumulative;
+    let mut accumulator = UsageAccumulator::default();
+    assert_eq!(
+        accumulator.apply(update(1, Cumulative, counts(80, 0))),
+        Ok(true)
+    );
+    let mut inconsistent = accumulator.export_state();
+    inconsistent.usage.counts.input_tokens = Some(81);
+    assert_eq!(
+        UsageAccumulator::from_state(inconsistent),
+        Err(UsageMergeError::InvalidAccumulatorState)
+    );
+    let issue = UsageIssue {
+        counter: UsageCounter::Input,
+        kind: UsageIssueKind::Overflow,
+        evidence: None,
+    };
+    let mut duplicate = update(2, Cumulative, Usage::default());
+    duplicate.usage.issues = vec![issue.clone(), issue];
+    assert_eq!(
+        accumulator.apply(duplicate),
+        Err(UsageMergeError::DuplicateUsageIssue)
+    );
+    assert_eq!(accumulator.position(), Some(1));
 }

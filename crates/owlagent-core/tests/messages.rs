@@ -186,19 +186,19 @@ fn binary_round_trip_keeps_media_order_and_strict_blob_object_shapes() {
         image(inline.clone()),
         Content::Text("after".into()),
     ];
-    let original = contents.clone();
+    assert_eq!(
+        serde_json::from_str::<Vec<Content>>(&serde_json::to_string(&contents).unwrap()).unwrap(),
+        contents
+    );
     contents[1] = image(BytesValue::Ref(blob.clone()));
     assert_eq!(
         serde_json::from_value::<Vec<Content>>(serde_json::to_value(&contents).unwrap()).unwrap(),
         contents
     );
     assert_ne!(inline, BytesValue::Ref(blob));
-    contents[1] = image(inline.clone()); // Materialized bytes already verified by the state reader.
-    assert_eq!(original, contents);
-    assert_eq!(
-        serde_json::to_value(inline).unwrap(),
-        json!({"inline":"/wA="})
-    );
+    let wire = serde_json::to_string(&inline).unwrap();
+    assert_eq!(wire, r#"{"inline":"/wA="}"#);
+    assert_eq!(serde_json::from_str::<BytesValue>(&wire).unwrap(), inline);
     assert_eq!(
         serde_json::to_value(BytesValue::Inline(Bytes::new())).unwrap(),
         json!({"inline":""})
@@ -350,7 +350,7 @@ fn restricted_artifacts_keep_origin_and_have_redacted_debug() {
     let ResponsePart::ThoughtSignature(signature) = &mut parts[1] else {
         unreachable!()
     };
-    signature.origin = other;
+    let valid_origin = std::mem::replace(&mut signature.origin, other);
     assert_eq!(
         validate(&history(vec![Message::Response(response(
             "r",
@@ -361,6 +361,7 @@ fn restricted_artifacts_keep_origin_and_have_redacted_debug() {
     let ResponsePart::ThoughtSignature(signature) = &mut parts[1] else {
         unreachable!()
     };
+    signature.origin = valid_origin;
     signature.associated_parts.end = 100;
     assert_eq!(
         validate(&history(vec![Message::Response(response("r", parts))])),
@@ -571,7 +572,18 @@ fn pending_approval_preserves_completed_siblings_and_steering_order() {
         response_id: ResponseId::new("r"),
         batch_id: BatchId::new("batch"),
         completed_replies: vec![CallReply::Return(completed.clone())],
-        pending_slots: vec![key("r", 1), key("r", 2)],
+        pending_slots: vec![
+            PendingSlot {
+                key: key("r", 1),
+                kind: PendingSlotKind::Approval {
+                    request_id: "review-01".into(),
+                },
+            },
+            PendingSlot {
+                key: key("r", 2),
+                kind: PendingSlotKind::AwaitingOutput,
+            },
+        ],
     };
     let frontier = validate_history(
         &pending_history.scope,
@@ -641,15 +653,18 @@ fn pending_approval_preserves_completed_siblings_and_steering_order() {
 }
 
 #[test]
-fn interrupted_prefix_never_opens_a_slot_and_known_effects_survive_in_evidence() {
+fn interrupted_prefix_accepts_text_but_rejects_unaccepted_local_calls() {
     let mut prefix = response(
         "r",
-        vec![
-            ResponsePart::Content(Content::Text("finished fragment".into())),
-            function("r", 0),
-        ],
+        vec![ResponsePart::Content(Content::Text(
+            "finished fragment".into(),
+        ))],
     );
     prefix.status = ResponseStatus::InterruptedPrefix;
+    assert_eq!(
+        validate(&history(vec![Message::Response(prefix.clone())])),
+        Ok(HistoryFrontier::InterruptedPrefix(ResponseId::new("r")))
+    );
     assert_eq!(
         CallBatch::from_response(scope("lineage"), &prefix),
         Err(HistoryError::InvalidPrefix)
@@ -663,11 +678,35 @@ fn interrupted_prefix_never_opens_a_slot_and_known_effects_survive_in_evidence()
     );
     assert_eq!(
         validate(&history(vec![
-            Message::Response(prefix),
+            Message::Response(prefix.clone()),
             Message::Request(request(vec![reply("r", 0)]))
         ])),
         Err(HistoryError::OrphanReply)
     );
+    for local in [function("r", 0), answer("r", 0)] {
+        let mut malformed = prefix.clone();
+        malformed.parts.push(local);
+        assert_eq!(
+            validate(&history(vec![Message::Response(malformed.clone())])),
+            Err(HistoryError::InvalidPrefix)
+        );
+        assert_eq!(
+            validate(&history(vec![
+                Message::Response(malformed),
+                Message::Request(request(vec![input("chat", "again")]))
+            ])),
+            Err(HistoryError::InvalidPrefix)
+        );
+    }
+    prefix.parts.clear();
+    assert_eq!(
+        validate(&history(vec![Message::Response(prefix)])),
+        Err(HistoryError::InvalidPrefix)
+    );
+}
+
+#[test]
+fn interrupted_frontier_preserves_unanswered_effect_and_operation_evidence() {
     let h = history(vec![Message::Response(response(
         "r",
         vec![function("r", 0), function("r", 1)],
@@ -680,34 +719,70 @@ fn interrupted_prefix_never_opens_a_slot_and_known_effects_survive_in_evidence()
             operations: vec![OperationId::new("original operation")],
         },
     ));
+    let unanswered = UnansweredCall {
+        key: key("r", 1),
+        effect: Some(EffectDisposition::Dispatched),
+        operations: vec![OperationId::new("unanswered operation")],
+    };
     let evidence = FrontierEvidence::Interrupted {
         scope: h.scope.clone(),
         response_id: ResponseId::new("r"),
         completed_replies: vec![uncertain.clone()],
-        unanswered: vec![key("r", 1)],
+        unanswered: vec![unanswered.clone()],
     };
+    let wire = serde_json::to_value(&evidence).unwrap();
+    assert_eq!(
+        serde_json::from_value::<FrontierEvidence>(wire).unwrap(),
+        evidence
+    );
     let result = validate_history(&h.scope, &h, &BTreeSet::new(), Some(&evidence)).unwrap();
-    let HistoryFrontier::Interrupted(batch) = result else {
+    let HistoryFrontier::Interrupted {
+        batch,
+        unanswered: actual,
+    } = result
+    else {
         panic!("expected interrupted batch")
     };
     assert_eq!(batch.completed_replies(), &[uncertain]);
+    assert_eq!(actual, vec![unanswered]);
 }
 
 #[test]
 fn provider_suspension_carries_bound_generation_and_ledger_identity() {
     let h = history(vec![Message::Request(request(vec![input("chat", "1")]))]);
-    let evidence = FrontierEvidence::ProviderSuspended {
+    let suspension = |continuation_token_or_ref| FrontierEvidence::ProviderSuspended {
         scope: h.scope.clone(),
         call_id: ModelCallId::new("admitted").unwrap(),
         origin: origin("provider account"),
-        continuation_token_or_ref: BytesValue::Inline(Bytes::from_static(b"private continuation")),
+        continuation_token_or_ref,
         usage_id: UsageId::new("existing usage"),
     };
+    let evidence = suspension(BytesValue::Inline(Bytes::from_static(
+        b"private continuation",
+    )));
     assert_eq!(
         validate_history(&h.scope, &h, &BTreeSet::new(), Some(&evidence)),
         Ok(HistoryFrontier::ProviderSuspended(evidence.clone()))
     );
     assert!(!format!("{evidence:?}").contains("private continuation"));
+    let blob = |expected_len| {
+        BytesValue::Ref(BlobRef {
+            locator: "private replay token".into(),
+            expected_len,
+            integrity: BlobIntegrity::Sha256("digest".into()),
+        })
+    };
+    let retained = suspension(blob(1));
+    assert_eq!(
+        validate_history(&h.scope, &h, &BTreeSet::new(), Some(&retained)),
+        Ok(HistoryFrontier::ProviderSuspended(retained.clone()))
+    );
+    for empty in [BytesValue::Inline(Bytes::new()), blob(0)] {
+        assert_eq!(
+            validate_history(&h.scope, &h, &BTreeSet::new(), Some(&suspension(empty))),
+            Err(HistoryError::EvidenceMismatch)
+        );
+    }
     assert!(serde_json::from_value::<FrontierEvidence>(json!({"provider_suspended":{"scope": h.scope,"call_id":"admitted","origin":origin("provider account"), "continuation_token_or_ref":{"inline":"dG9rZW4="}}})).is_err());
 }
 
@@ -779,54 +854,172 @@ fn no_call_responses_and_prefixes_reserve_ids_and_inputs_are_source_scoped() {
 }
 
 #[test]
-fn prefix_frontier_and_unowned_failed_effect_do_not_imply_success() {
-    let mut prefix = response("r", vec![function("r", 0)]);
-    prefix.status = ResponseStatus::InterruptedPrefix;
-    assert_eq!(
-        validate(&history(vec![Message::Response(prefix.clone())])),
-        Err(HistoryError::InvalidPrefix)
-    );
-    prefix.parts.insert(
-        0,
-        ResponsePart::Content(Content::Text("partial answer".into())),
-    );
-    assert_eq!(
-        validate(&history(vec![Message::Response(prefix)])),
-        Ok(HistoryFrontier::InterruptedPrefix(ResponseId::new("r")))
-    );
-
+fn unresolved_dispatch_suppresses_output_without_equating_retained_or_terminal_effects() {
     let expected = scope("lineage");
     let batch = CallBatch::from_response(
         expected.clone(),
         &response("r", vec![function("r", 0), answer("r", 1)]),
     )
     .unwrap();
-    let failure = SafeFailure {
-        kind: ErrorKind::ToolOrExecution,
-        code: "effect_unresolved".into(),
-        message: "original operation must be reconciled".into(),
-        correlation: Some(FailureCorrelation::Operation(OperationId::new("original"))),
-        retry_hint: Some(RetryHint::Reconcile),
-        effect: Some(EffectDisposition::UnknownEffect),
+    let failure = |effect| {
+        CallDisposition::Failed(SafeFailure {
+            kind: ErrorKind::ToolOrExecution,
+            code: "effect_evidence".into(),
+            message: "tool returned failure evidence".into(),
+            correlation: Some(FailureCorrelation::Operation(OperationId::new("original"))),
+            retry_hint: None,
+            effect: Some(effect),
+        })
     };
-    let reply = RequestPart::ToolReturn(returned("r", 0, CallDisposition::Failed(failure)));
-    assert_eq!(
+    let interrupted = |effect| CallDisposition::Interrupted {
+        effect,
+        operations: vec![OperationId::new("original")],
+    };
+    let check = |disposition, settlement| {
         validate_batch_for_request(
             &expected,
             &batch,
             &request(vec![
-                reply.clone(),
-                settle("r", 1, OutputSettlement::Selected)
-            ])
-        ),
-        Err(HistoryError::InvalidOutputSettlement)
+                RequestPart::ToolReturn(returned("r", 0, disposition)),
+                settle("r", 1, settlement),
+            ]),
+        )
+    };
+    for effect in [
+        EffectDisposition::Dispatched,
+        EffectDisposition::UnknownEffect,
+    ] {
+        for disposition in [interrupted(effect), failure(effect)] {
+            assert_eq!(
+                check(disposition.clone(), OutputSettlement::Selected),
+                Err(HistoryError::InvalidOutputSettlement)
+            );
+            assert_eq!(check(disposition, OutputSettlement::Suppressed), Ok(()));
+        }
+    }
+    for disposition in [
+        CallDisposition::Retained {
+            execution_id: ExecutionId::new("original owner"),
+        },
+        failure(EffectDisposition::Terminal {
+            outcome: TerminalEffectOutcome::Failed,
+        }),
+    ] {
+        assert_eq!(check(disposition, OutputSettlement::Selected), Ok(()));
+    }
+}
+
+#[test]
+fn interrupted_prefix_keeps_a_complete_native_group_but_rejects_a_broken_group() {
+    let origin = origin("account");
+    let call_key = key("r", 0);
+    let native = NativeToolCallPart {
+        key: call_key.clone(),
+        origin: origin.clone(),
+        provider_call_id: "native".into(),
+        kind: "provider_tool".into(),
+        payload: Value::Null,
+        annotations: Annotations::new(),
+    };
+    let result = NativeToolResultPart {
+        call_key,
+        origin,
+        provider_call_id: "native".into(),
+        payload: Value::Null,
+        annotations: Annotations::new(),
+    };
+    let mut prefix = response(
+        "r",
+        vec![
+            ResponsePart::NativeToolCall(native),
+            ResponsePart::NativeToolResult(result),
+        ],
     );
+    prefix.status = ResponseStatus::InterruptedPrefix;
     assert_eq!(
-        validate_batch_for_request(
-            &expected,
-            &batch,
-            &request(vec![reply, settle("r", 1, OutputSettlement::Suppressed)])
+        validate(&history(vec![Message::Response(prefix.clone())])),
+        Ok(HistoryFrontier::InterruptedPrefix(ResponseId::new("r")))
+    );
+    prefix.parts.pop();
+    assert_eq!(
+        validate(&history(vec![Message::Response(prefix)])),
+        Err(HistoryError::InvalidNativeGroup)
+    );
+}
+
+#[test]
+fn pending_batch_requires_typed_ordered_slots_and_distinct_deferred_requests() {
+    use PendingSlotKind::{Approval, AwaitingOutput, ExternalResult};
+    let pending = |kind0, kind1, kind2| {
+        vec![
+            PendingSlot {
+                key: key("r", 0),
+                kind: kind0,
+            },
+            PendingSlot {
+                key: key("r", 1),
+                kind: kind1,
+            },
+            PendingSlot {
+                key: key("r", 2),
+                kind: kind2,
+            },
+        ]
+    };
+    let validate_pending = |h: &CanonicalHistory, pending_slots| {
+        let evidence = FrontierEvidence::PendingBatch {
+            scope: h.scope.clone(),
+            response_id: ResponseId::new("r"),
+            batch_id: BatchId::new("batch"),
+            completed_replies: vec![],
+            pending_slots,
+        };
+        let restored: FrontierEvidence =
+            serde_json::from_value(serde_json::to_value(&evidence).unwrap()).unwrap();
+        validate_history(&h.scope, h, &BTreeSet::new(), Some(&restored))
+    };
+    let h = history(vec![Message::Response(response(
+        "r",
+        vec![function("r", 0), function("r", 1), answer("r", 2)],
+    ))]);
+    let approval = |id: &str| Approval {
+        request_id: id.into(),
+    };
+    let external = |id: &str| ExternalResult {
+        request_id: id.into(),
+    };
+    let valid = pending(approval("a"), external("b"), AwaitingOutput);
+    let HistoryFrontier::PendingBatch { pending_slots, .. } =
+        validate_pending(&h, valid.clone()).unwrap()
+    else {
+        panic!("expected pending batch")
+    };
+    assert_eq!(pending_slots, valid);
+    for malformed in [
+        pending(AwaitingOutput, external("b"), AwaitingOutput),
+        pending(approval("a"), external("b"), approval("c")),
+        pending(approval(""), external("b"), AwaitingOutput),
+        pending(approval("a"), external("a"), AwaitingOutput),
+        {
+            let mut reordered = valid;
+            reordered.swap(0, 1);
+            reordered
+        },
+    ] {
+        assert_eq!(
+            validate_pending(&h, malformed),
+            Err(HistoryError::EvidenceMismatch)
+        );
+    }
+    let output_only = history(vec![Message::Response(response("r", vec![answer("r", 0)]))]);
+    assert_eq!(
+        validate_pending(
+            &output_only,
+            vec![PendingSlot {
+                key: key("r", 0),
+                kind: AwaitingOutput
+            }]
         ),
-        Ok(())
+        Err(HistoryError::EvidenceMismatch)
     );
 }

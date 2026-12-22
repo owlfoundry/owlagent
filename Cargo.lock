@@ -218,7 +218,6 @@ dependencies = [
  "iso_country",
  "proc-macro2",
  "quote",
- "serde",
 ]
 
 [[package]]
