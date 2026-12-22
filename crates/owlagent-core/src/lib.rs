@@ -1,103 +1,46 @@
-//! Identifiers, message primitives, usage, and error categories shared by OwlAgent.
+//! Canonical, executor-independent OwlAgent values and validators.
+//!
+//! Hosts and adapters supply scoped identities and evidence. These values preserve that evidence
+//! for history, accounting and replay without dispatching work or granting authority.
 
-macro_rules! identifier {
-    ($(#[$docs:meta])* $name:ident) => {
-        $(#[$docs])*
-        #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-        pub struct $name(String);
+mod error;
+mod history;
+mod id;
+mod message;
+mod pricing;
+mod usage;
 
-        impl $name {
-            /// Wraps an identifier supplied by the owning runtime or host.
-            pub fn new(value: impl Into<String>) -> Self {
-                Self(value.into())
-            }
-
-            /// Returns the identifier exactly as supplied.
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-    };
-}
-
-identifier!(
-    /// Identifies a host-owned conversation thread.
-    ThreadId
-);
-identifier!(
-    /// Identifies one logical run, independently of individual model requests.
-    RunId
-);
-identifier!(
-    /// Identifies one model attempt within a run.
-    ModelAttemptId
-);
-
-/// The origin of a basic conversation message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Role {
-    /// Input supplied by the user.
-    User,
-    /// Output supplied by a model.
-    Assistant,
-}
-
-/// A transport-independent message content part.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Content {
-    /// Plain text content.
-    Text(String),
-}
-
-/// An ordered collection of content parts from one origin.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Message {
-    /// The origin of this message.
-    pub role: Role,
-    /// Content in message order.
-    pub content: Vec<Content>,
-}
-
-/// Token usage reported for model work.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Usage {
-    /// Tokens supplied as model input.
-    pub input_tokens: u64,
-    /// Tokens received as model output.
-    pub output_tokens: u64,
-}
-
-/// Host-reported monetary value of usage, kept separate from token counts.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Valuation {
-    /// The unit in which the amount is denominated.
-    pub currency: String,
-    /// An exact decimal amount supplied by the valuation owner.
-    pub amount: String,
-}
-
-/// Layer-neutral categories for reporting errors to hosts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ErrorKind {
-    /// The input did not satisfy the receiving boundary's contract.
-    InvalidInput,
-    /// The operation was cancelled.
-    Cancelled,
-    /// The requested operation or resource is unavailable.
-    Unavailable,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ModelAttemptId, RunId, ThreadId};
-
-    #[test]
-    fn identifiers_preserve_their_opaque_values() {
-        assert_eq!(ThreadId::new("thread-ä").as_str(), "thread-ä");
-        let run = RunId::new("run-001");
-        assert_eq!(run.as_str(), "run-001");
-        assert_ne!(run, RunId::new("run-1"));
-        assert_eq!(ModelAttemptId::new("attempt-01").as_str(), "attempt-01");
-    }
-}
+pub use error::{
+    EffectDisposition, ErrorKind, FailureCorrelation, RetryHint, SafeFailure, TerminalEffectOutcome,
+};
+pub use history::{
+    CallBatch, CallReply, CallSlot, CallSlotKind, CanonicalHistory, FrontierEvidence, HistoryError,
+    HistoryFrontier, validate_batch_for_request, validate_history,
+};
+pub use id::{
+    BatchId, BlobIntegrity, BlobRef, BytesValue, CallKey, ContributionKey, CutId, ExecutionId,
+    HistoryScope, InputId, InputKey, InputSource, LineageId, ModelAttemptId, ModelCallId,
+    ModelCallIdError, ObjectRef, OccurrenceId, OperationId, ResponseId, RunId, SubmissionId,
+    TargetOccurrence, ThreadId, UsageId, UsageRecordId,
+};
+pub use message::{
+    Annotations, CallArguments, CallDisposition, Content, ContinuationSource, InstructionSource,
+    MediaSource, MediaTiming, Message, ModelRequest, ModelResponse, NativeToolCallPart,
+    NativeToolResultPart, OpaqueReplayArtifact, OutputCallPart, OutputSettlement, PartRange,
+    PrivateReasoningPart, ProviderOrigin, PublicEncryptedReasoning, RequestPart, ResponsePart,
+    ResponseStatus, RetryPromptSource, ThoughtSignaturePart, ToolCallPart, ToolReturnPart,
+};
+pub use pricing::{
+    CurrencyCode, CurrencyCodeError, DecimalValueError, DimensionTariff, ModelCostInput,
+    ModelCostQuote, NonNegativeDecimal, PricingBand, PricingCatalog, PricingDecline,
+    PricingMatcher, PricingProvenance, PricingRuleFamily, PricingTier, RoundingMode,
+    RoundingPolicy, RoundingPrecisionError, RoundingStage, ServiceTier, evaluate_cost,
+};
+pub use usage::{
+    ContextBreakdown, ContextCounts, ContextGroup, ContextMeasurementError,
+    ContextMeasurementMethod, ContextOccurrence, ContextTextKind, MAX_USAGE_RECORDS,
+    MAX_USAGE_SNAPSHOT_BYTES, ModalityUsage, ModelUsageRecord, ModelUsageSource, RawUsageReport,
+    RequestUsage, SubsetInclusion, UnmeasuredMedia, Usage, UsageAccumulator, UsageCounter,
+    UsageIntersections, UsageIssue, UsageIssueKind, UsageMergeError, UsageScope, UsageSnapshot,
+    UsageUpdate, UsageUpdateMode, text_characters,
+};
