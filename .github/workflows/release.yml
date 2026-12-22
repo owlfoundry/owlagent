@@ -18,6 +18,8 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # Keep archive bytes stable across retries of the same tag.
   RELEASE_RUST_TOOLCHAIN: "1.100.1"
 
@@ -75,6 +77,12 @@ jobs:
           fi
           printf 'version=%s\ntag=%s\nis_prerelease=%s\n' "$version" "$tag" "$is_prerelease" >> "$GITHUB_OUTPUT"
           cargo update --workspace
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: owlagent-release-${{ env.RELEASE_RUST_TOOLCHAIN }}-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - run: make rust-check rust-test
       - run: cargo package --workspace --locked --allow-dirty --no-verify
 
@@ -103,6 +111,12 @@ jobs:
           version=$(python3 scripts/release/prepare_release.py --tag "$GITHUB_REF_NAME")
           test "$version" = "$EXPECTED_VERSION"
           cargo update --workspace
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: owlagent-release-${{ env.RELEASE_RUST_TOOLCHAIN }}-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: false
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
       - name: Authenticate with crates.io via Trusted Publishing (OIDC)
         id: crates-io-auth
         uses: rust-lang/crates-io-auth-action@v1

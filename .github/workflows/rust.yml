@@ -13,31 +13,28 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 permissions:
   contents: read
 
 jobs:
-  checks:
-    name: Rust formatting and Clippy
+  linux:
+    name: Rust checks and tests (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: owlagent-ci-linux-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: make rust-check
-
-  test:
-    name: Rust tests (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: rustup show active-toolchain
       - run: make rust-test
 
   native:
@@ -54,6 +51,11 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: owlagent-ci-native-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --no-default-features --locked
       - run: cargo test --workspace --all-features --locked
 
@@ -83,7 +85,7 @@ jobs:
 
   verify:
     name: Rust CI Gate
-    needs: [checks, test, native, deny, package]
+    needs: [linux, native, deny, package]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
