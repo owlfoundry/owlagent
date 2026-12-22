@@ -18,19 +18,44 @@ def test_dispatches_expensive_checks_only_for_relevant_inputs():
     assert not any(GATE.select_checks({"spec/README.md"}, "pull_request").values())
     assert not any(GATE.select_checks({".github/FUNDING.yml"}, "push").values())
     assert GATE.select_checks({"deny.toml"}, "push") == {
-        "rust": True, "docs": False, "package": False, "native_platforms": False,
+        "rust": True, "docs": False, "package": False, "native_platforms": True,
     }
     assert GATE.select_checks({"LICENSE"}, "pull_request") == {
         "rust": True, "docs": False, "package": True, "native_platforms": False,
-    }
-    assert GATE.select_checks({"crates/owlagent-core/src/lib.rs"}, "pull_request") == {
-        "rust": True, "docs": False, "package": True, "native_platforms": True,
     }
     for path in ("docs/zh/guide/architecture.md", ".github/workflows/docs-preview-cleanup.yml"):
         assert GATE.select_checks({path}, "push") == {
             "rust": False, "docs": True, "package": False, "native_platforms": False,
         }
-    assert all(GATE.select_checks({"scripts/ci-gate.py"}, "push").values())
+
+
+def test_native_matrix_is_scoped_only_on_pull_requests():
+    cases = {
+        "Cargo.lock": True,
+        "crates/owlagent-envd-client/tests/session.rs": True,
+        "crates/owlagent-storage/src/lib.rs": True,
+        "crates/owlagent-harness/src/browser/session.rs": True,
+        "crates/owlagent-harness/src/process.rs": True,
+        "crates/owlagent-core/src/lib.rs": False,
+        "crates/owlagent-model/src/lib.rs": False,
+        "crates/owlagent-stream-protocol/src/lib.rs": False,
+        "crates/owlagent/src/lib.rs": False,
+        "crates/owlagent-harness/src/steering.rs": False,
+    }
+    for path, native_on_pr in cases.items():
+        assert GATE.select_checks({path}, "pull_request") == {
+            "rust": True, "docs": False, "package": True, "native_platforms": native_on_pr,
+        }, path
+        assert GATE.select_checks({path}, "push") == {
+            "rust": True, "docs": False, "package": True, "native_platforms": True,
+        }, path
+        for event in ("schedule", "workflow_dispatch"):
+            assert all(GATE.select_checks({path}, event).values()), (path, event)
+
+
+def test_dispatch_changes_and_full_events_run_everything():
+    for event in ("pull_request", "push"):
+        assert all(GATE.select_checks({"scripts/ci-gate.py"}, event).values())
     for event in ("schedule", "workflow_dispatch"):
         assert all(GATE.select_checks(set(), event).values())
 
@@ -74,20 +99,27 @@ def test_outer_gate_requires_selected_docs_and_expected_skip():
 
 
 def test_rust_gate_requires_every_selected_job_and_accepts_expected_skips():
-    jobs = {name: {"result": "success"} for name in ("checks", "test", "deny", "native")}
-    jobs["package"] = {"result": "skipped"}
-    options = {"NATIVE_PLATFORMS": "true", "RUN_PACKAGE": "false"}
+    jobs = {name: {"result": "success"} for name in ("linux", "deny", "package")}
+    jobs["native"] = {"result": "skipped"}
+    options = {"NATIVE_PLATFORMS": "false", "RUN_PACKAGE": "true"}
     assert run_gate("verify-rust", jobs, **options).returncode == 0
-    jobs["native"]["result"] = "skipped"
-    assert run_gate("verify-rust", jobs, **options).returncode == 1
-    del jobs["test"]
-    result = run_gate("verify-rust", jobs, **options)
-    assert result.returncode == 1 and "test: None" in result.stdout
+    assert run_gate("verify-rust", jobs, **{**options, "NATIVE_PLATFORMS": "true"}).returncode == 1
     assert run_gate("verify-rust", jobs, **{**options, "RUN_PACKAGE": ""}).returncode == 1
+    assert run_gate(
+        "verify-rust", {**jobs, "native": {"result": "success"}, "package": {"result": "skipped"}},
+        NATIVE_PLATFORMS="true", RUN_PACKAGE="false",
+    ).returncode == 0
+    jobs["linux"]["result"] = "failure"
+    assert run_gate("verify-rust", jobs, **options).returncode == 1
+    del jobs["linux"]
+    result = run_gate("verify-rust", jobs, **options)
+    assert result.returncode == 1 and "linux: None" in result.stdout
 
 
 if __name__ == "__main__":
     test_dispatches_expensive_checks_only_for_relevant_inputs()
+    test_native_matrix_is_scoped_only_on_pull_requests()
+    test_dispatch_changes_and_full_events_run_everything()
     test_first_push_runs_full_checks()
     test_outer_gate_catches_inconsistent_dispatch_and_failed_checks()
     test_outer_gate_requires_selected_docs_and_expected_skip()

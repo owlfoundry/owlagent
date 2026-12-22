@@ -7,12 +7,16 @@ import os
 import subprocess
 import sys
 
-NATIVE_INPUTS = (
-    "Cargo.*", "rust-toolchain.toml", ".cargo/*", "crates/*", "Makefile",
-    ".github/workflows/rust.yml",
+WORKSPACE_INPUTS = ("Cargo.*", "rust-toolchain.toml", ".cargo/*", "Makefile", ".github/workflows/rust.yml")
+NATIVE_PR_INPUTS = (
+    *WORKSPACE_INPUTS,
+    "crates/owlagent-envd-client/*", "crates/owlagent-storage/*",
+    "crates/owlagent-harness/src/env*", "crates/owlagent-harness/src/browser*",
+    "crates/owlagent-harness/src/mcp*", "crates/owlagent-harness/src/acp*",
+    "crates/owlagent-harness/src/process*",
 )
 PACKAGE_INPUTS = (
-    *NATIVE_INPUTS, "LICENSE", ".gitignore", ".gitattributes", "scripts/release/*",
+    *WORKSPACE_INPUTS, "crates/*", "LICENSE", ".gitignore", ".gitattributes", "scripts/release/*",
     ".github/workflows/release.yml",
 )
 RUST_INPUTS = (*PACKAGE_INPUTS, "rustfmt.toml", "clippy.toml", "deny.toml")
@@ -26,11 +30,12 @@ def select_checks(paths, event, *, run_all=False):
     def matches(patterns):
         return any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in patterns)
 
+    rust = full or matches(RUST_INPUTS)
     return {
-        "rust": full or matches(RUST_INPUTS),
+        "rust": rust,
         "docs": full or matches(DOCS_INPUTS),
         "package": full or matches(PACKAGE_INPUTS),
-        "native_platforms": full or matches(NATIVE_INPUTS),
+        "native_platforms": full or (rust if event == "push" else matches(NATIVE_PR_INPUTS)),
     }
 
 
@@ -86,8 +91,7 @@ def verify_checks(needs):
 
 def verify_rust(needs, options):
     return verify_results(needs, {
-        "checks": True,
-        "test": True,
+        "linux": True,
         "native": flag(options, "NATIVE_PLATFORMS"),
         "deny": True,
         "package": flag(options, "RUN_PACKAGE"),

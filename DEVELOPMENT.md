@@ -1,26 +1,45 @@
 # OwlAgent development
 
-The [architecture specification](spec/00-architecture-and-crate-boundaries.md) owns the crate graph and runtime contracts.
+The [specification](spec/README.md) defines crate ownership, runtime contracts, and conformance vectors. Use [Contributing](CONTRIBUTING.md) for setup and checks available in this checkout.
 
-## Rust and Tokio
+## Code quality and naming
 
-- Use Rust 2024 and workspace lint settings in every crate. Keep `unsafe` forbidden. Write function-style tests.
-- Keep canonical data and validation independent of async executors. Add Tokio where process, timer, networking, or coordination work needs it. Library APIs run on the host's executor and do not install a global runtime or tracing subscriber.
-- Keep synchronous locks and storage transactions short. Release them before async I/O, provider calls, or user approval. Keep steering acceptance as one non-yielding state transition.
-- Carry cancellation and uncertain outcomes through boundaries. Give owned work deadlines, and make task ownership explicit when a wait is released without cancelling the work.
-- Add dependencies for real capabilities. `cargo deny` enforces the permissive-license and source policies for the all-feature graph.
+- Organize modules by feature and name them for the domain or the resource they own. Avoid generic `Manager`, `Helper`, `Common`, and `Utils` buckets and crate or repository prefixes that repeat the module path.
+- Give each rule one owner. Use direct calls that make admission, execution, and publication easy to trace. Fix rules at their owner and check affected callers.
+- Keep stable wire fields, `owlagent.*` keys, and error codes unchanged in refactors. Use Rust 2024 and workspace lints, including `unsafe_code = "forbid"`.
+- Keep canonical data independent of async executors. Use Tokio for process, timer, networking, and coordination work. Libraries run on the Host's executor and leave global runtime and subscriber setup to the Host. Add dependencies for concrete capabilities and check the all-feature graph with `cargo deny`.
 
-## Library boundaries
+## Cargo profiles and features
 
-- The harness composes models, storage, and environments. The facade may expose the optional stream observer and envd client; those features must not couple the harness to display or hosting infrastructure.
-- Production durable state belongs to the host. Library storage contracts and portable reference stores have no SQL driver or embedded database dependency.
-- Keep protocol adapters at the edge. Use EIP v1 for remote environments and AG-UI 1.0 for display projections. Provider HTTP/SSE belongs to `owlagent-model`, separate from display streaming.
-- Treat host bindings, authorization, and credentials according to the host's policy. A library-level observation or retained work receipt does not authorize an operation or assert completion.
+Root `Cargo.toml` keeps `[profile.dev]` and `[profile.test]` compact for parallel `.worktrees/`: workspace crates use `debug = "line-tables-only"` for file-and-line backtraces, both profiles set `incremental = false`, and dependency overrides set `debug = false`. CI sets both profile debug levels to `0`.
+
+Follow the [Cargo feature contract](spec/00-architecture-and-crate-boundaries.md#cargo-features) when implementing a capability:
+
+- Keep the facade at `default = []` with the execution core available. Add each optional feature with the code or forwarding it enables, without empty stubs. Build each affected crate and each enabled feature in isolation with defaults off; the all-feature build can hide missing dependency edges.
+- Keep `owlagent-harness/browser` independent of Agent composition, Model selection, and Store access. Enable the envd CDP bridge only under `all(feature = "browser", feature = "envd")`.
+- Forward facade `acp` and `realtime` to the stream crate through `owlagent-stream-protocol?/acp` and `owlagent-stream-protocol?/realtime` so they do not select the observer. Keep `owlagent/full` the curated union specified in chapter 00, distinct from Cargo's `--all-features`.
+
+## Authority, admission, and storage
+
+- The Host supplies bindings, current authority, and durable publication. Keep the observer downstream of the Harness. EIP v1 governs remote execution, AG-UI 1.0 governs display projection, and `owlagent-model` owns provider HTTP/SSE. A receipt or observation neither grants authority nor proves completion.
+- Release locks and storage transactions before awaiting I/O, calling providers, executing tools, or waiting for approvals. Give owned work a deadline and preserve cancellation and uncertain outcomes. Use the synchronous, non-yielding `before_accept` guard as the [last fallible action](spec/03-run-driver-steering-and-recovery.md#atomic-acceptance), with no I/O or reentrant driver call.
+- Keep private checkpoint bytes in [`StateBlobStore`](spec/07-checkpoints-context-and-compaction.md#stateblobstore) and scoped Agent objects in [`ObjectStore`](spec/12-memory-objects-and-media.md). Preserve separate references, authorization, and retention. A denied `ObjectRef` use reads zero payload bytes; authorize the specific use before reading.
+- Send every new generation through [model admission](spec/14-usage-pricing-and-observability.md#generation-admission) before provider dispatch. Invoke the bound `ModelCallCheck` for each generation; a missing required check fails binding. Keep unknown token counts unknown and declined valuation without an amount. Zero represents a measured count or an applied amount, not absence.
 
 ## Testing strategy
 
-Use the cheapest layer that exposes the regression. Test canonical data and state transitions in process. Exercise storage contracts with real temporary directories where file semantics matter, and transport contracts with real sockets, subprocesses, or compatible fixtures where framing and process behavior matter.
+Choose the cheapest layer that can expose the regression. Use function-style tests and the owning chapter's conformance vectors. Exercise real boundaries when a pure test or fixture cannot verify their behavior.
 
-Use observable synchronization rather than fixed sleeps for concurrent tests. Cover steering before acceptance, after acceptance, and during model or tool work; distinguish terminal results from retained receipts. Test replay and resume at the boundary that owns them, including failed replay without partial publication. Keep runtime conformance claims tied to tests that exercise the actual boundary.
+| Crate                      | Test at the owning boundary                                                                                                                                                                                    |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `owlagent-core`            | Pure tests for identities, messages, schema values, and usage; no async executor.                                                                                                                              |
+| `owlagent-storage`         | Scoped reads, authorization, and retention with reference stores; use real temporary directories for file semantics and assert zero payload reads on denial.                                                   |
+| `owlagent-model`           | Deterministic projection and accounting fixtures; loopback HTTP/SSE or realtime transports for framing, admission, and provider failure evidence.                                                              |
+| `owlagent-envd-client`     | EIP v1 wire fixtures for codecs; loopback sockets for carrier framing, flow control, and session recovery.                                                                                                     |
+| `owlagent-harness`         | Controlled bindings for admission, handoff, effect recovery, and checkpoint publication. Use real subprocesses for native process or ACP lifecycles and Chromium for CDP behavior that depends on the browser. |
+| `owlagent-stream-protocol` | Projection and fold fixtures against the pinned AG-UI 1.0 schema; test cut/replay equivalence and reject invalid continuations without partial publication.                                                    |
+| `owlagent`                 | Compile embedding examples and isolated feature combinations; check reexport identity and weak forwarding without duplicating the owning crates' behavioral suites.                                            |
 
-Run the [local validation](CONTRIBUTING.md#local-validation) matching changed inputs. CI always runs repository hygiene and workflow lint; Rust packaging and native platform tests follow their input paths on PRs and `main`. Scheduled and manual CI cover the complete matrix.
+Give each test isolated mutable state. Wait for observable events or drive a controllable clock; use a fixed sleep only when elapsed time is the behavior under test. Assert ordering only where the contract guarantees it. Distinguish accepted input, retained work, and terminal outcomes in race and recovery tests.
+
+Run the [local checks](CONTRIBUTING.md#local-validation) for the changed inputs and use the [CI coverage matrix](CONTRIBUTING.md#ci-coverage) to confirm which platforms run.

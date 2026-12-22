@@ -21,6 +21,12 @@ New files must be visible to Git for `make lint`; stage them with `git add -N <p
 | `make docs-check`     | Verify built HTML, sitemap, robots, Preview cleanup and Worker bundle |
 | `make check`          | All local checks                                                      |
 
+## CI coverage
+
+Repository hygiene and workflow lint run on every Repository CI event. Rust inputs run formatting, Clippy, both workspace test builds on Linux, and dependency policy checks. Inputs that can affect crate archives also run local packaging without verification builds or publication.
+
+Pull requests add macOS and Windows tests for workspace build inputs, envd and storage crates, and Harness environment, browser, MCP, ACP, and process modules. Other Rust changes receive native coverage on the next `main` push that touches Rust inputs. CI dispatch changes, weekly runs, and manual Repository CI runs exercise the full matrix.
+
 ## Writing issues and pull requests
 
 Use the issue form for a bug, proposal, or question. Lead with the scenario and outcome. Identify the affected crate, contract, and caller; include sanitized evidence and concrete reproduction steps when relevant. Use the [private reporting process](SECURITY.md) for security vulnerabilities.
