@@ -1,0 +1,17 @@
+name: Question
+description: Ask about OwlAgent design, use, or contributions
+title: "[Question]: "
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Explain what you want to understand or accomplish and where you are blocked.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Link relevant documentation and share what you tried. Redact private data and credentials.

@@ -1,0 +1,260 @@
+name: Docs
+
+on:
+  push:
+    branches: [main, "preview/**", "feat/**", "fix/**", "docs/**", "ci/**", "chore/**"]
+    paths:
+      - "docs/**"
+      - ".github/workflows/docs*.yml"
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  WORKER_NAME: owlagent-docs
+  PREVIEW_WARN_COUNT: "15"
+  PREVIEW_MAX_COUNT: "20"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref_name }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+jobs:
+  build:
+    uses: ./.github/workflows/docs-check.yml
+
+  preview:
+    name: Deploy branch preview
+    if: >-
+      github.ref_type == 'branch' && (
+        startsWith(github.ref_name, 'preview/') || startsWith(github.ref_name, 'feat/') ||
+        startsWith(github.ref_name, 'fix/') || startsWith(github.ref_name, 'docs/') ||
+        startsWith(github.ref_name, 'ci/') || startsWith(github.ref_name, 'chore/')
+      )
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: docs-preview
+      url: ${{ steps.upload.outputs.preview_url }}
+    concurrency:
+      group: docs-preview-writes
+      queue: max
+    defaults:
+      run:
+        working-directory: docs
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the branch still exists and look up its pull request
+        id: pr
+        uses: actions/github-script@v9
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+        with:
+          script: |
+            const branch = process.env.BRANCH_NAME;
+            const skip = async (reason) => {
+              await core.summary.addHeading('Docs Preview Skipped').addRaw(reason).write();
+              core.setOutput('skip', true);
+            };
+            // Cleanup shares this job's write queue. The built commit must still
+            // belong to the branch before this job can write a Cloudflare preview.
+            try {
+              const { data: ref } = await github.rest.git.getRef({ ...context.repo, ref: `heads/${branch}` });
+              if (ref.object.sha !== context.sha) {
+                const { data: compare } = await github.rest.repos.compareCommitsWithBasehead({
+                  ...context.repo, basehead: `${context.sha}...${ref.object.sha}`,
+                });
+                if (!['ahead', 'identical'].includes(compare.status)) {
+                  await skip('The built commit is no longer on this branch.');
+                  return;
+                }
+              }
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              await skip('The branch or built commit no longer exists.');
+              return;
+            }
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...context.repo, state: 'open', head: `${context.repo.owner}:${branch}`,
+            });
+            const draft = pulls.find(({ draft }) => draft);
+            if (draft) {
+              await skip(`PR #${draft.number} is a draft.`);
+              return;
+            }
+            core.setOutput('skip', false);
+            core.setOutput('number', pulls[0]?.number ?? '');
+      - name: Check Cloudflare preview quota
+        id: quota
+        if: steps.pr.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          alias=$(bash scripts/preview-alias.sh "$BRANCH_NAME")
+          api="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/workers/${WORKER_NAME}/previews"
+          auth="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
+          response=$(curl -q -fsS --max-time 20 -H "$auth" "$api?per_page=1")
+          active=$(jq -er 'select(.success == true) | .result_info.total_count | select(type == "number" and . >= 0 and floor == .)' <<< "$response")
+          status=$(curl -q -sS --max-time 20 -H "$auth" -o /dev/null -w '%{http_code}' "$api/$alias")
+          blocked=false
+          case "$status" in
+            200) ;;
+            404)
+              if ((active >= PREVIEW_MAX_COUNT)); then blocked=true; else active=$((active + 1)); fi
+              ;;
+            *) echo "Could not inspect preview '$alias' (HTTP $status)" >&2; exit 1 ;;
+          esac
+          if ((active >= PREVIEW_WARN_COUNT)); then
+            echo "::warning::Active Cloudflare docs previews: $active/$PREVIEW_MAX_COUNT"
+          fi
+          {
+            printf 'alias=%s\n' "$alias"
+            printf 'short_sha=%s\n' "${HEAD_SHA:0:7}"
+            printf 'active=%s\n' "$active"
+            printf 'blocked=%s\n' "$blocked"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        if: steps.quota.outputs.blocked == 'false'
+        with:
+          node-version: "24"
+      - name: Enable Corepack pnpm and locate its store
+        id: pnpm
+        if: steps.quota.outputs.blocked == 'false'
+        run: |
+          corepack enable pnpm
+          store=$(pnpm store path --silent)
+          printf 'store=%s\n' "$store" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        if: steps.quota.outputs.blocked == 'false'
+        with:
+          path: ${{ steps.pnpm.outputs.store }}
+          key: pnpm-${{ runner.os }}-${{ runner.arch }}-docs-${{ hashFiles('docs/pnpm-lock.yaml') }}
+      - run: pnpm install --frozen-lockfile
+        if: steps.quota.outputs.blocked == 'false'
+      - uses: actions/download-artifact@v8
+        if: steps.quota.outputs.blocked == 'false'
+        with:
+          name: owlagent-docs
+          path: docs/.vitepress/dist
+      - name: Disallow crawlers in the preview only
+        if: steps.quota.outputs.blocked == 'false'
+        run: |
+          printf 'User-agent: *\nDisallow: /\n' > .vitepress/dist/robots.txt
+      - name: Upload Cloudflare Worker branch preview
+        id: upload
+        if: steps.quota.outputs.blocked == 'false'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          ALIAS: ${{ steps.quota.outputs.alias }}
+          SHORT_SHA: ${{ steps.quota.outputs.short_sha }}
+        run: |
+          raw=$(pnpm exec wrangler preview --config wrangler.jsonc --name "${ALIAS}" --tag "${ALIAS}" --message "${BRANCH_NAME} (${SHORT_SHA})" --json)
+          json=$(sed -n '/^{/,$p' <<< "$raw")
+          preview=$(jq -er '.preview.urls[0] // .deployment.urls[0] | select(type == "string" and startswith("https://"))' <<< "$json")
+          deployment=$(jq -r '.deployment.urls[0] // empty' <<< "$json")
+          printf 'preview_url=%s\ndeployment_url=%s\n' "$preview" "$deployment" >> "$GITHUB_OUTPUT"
+      - name: Summarize the preview and upsert its PR comment
+        if: steps.pr.outputs.skip == 'false'
+        uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          BLOCKED: ${{ steps.quota.outputs.blocked }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ steps.quota.outputs.short_sha }}
+          PREVIEW_URL: ${{ steps.upload.outputs.preview_url }}
+          DEPLOYMENT_URL: ${{ steps.upload.outputs.deployment_url }}
+          ACTIVE_COUNT: ${{ steps.quota.outputs.active }}
+        with:
+          script: |
+            const { PR_NUMBER, BLOCKED, BRANCH_NAME, SHORT_SHA, PREVIEW_URL, DEPLOYMENT_URL,
+              ACTIVE_COUNT, PREVIEW_MAX_COUNT, PREVIEW_WARN_COUNT } = process.env;
+            const marker = '<!-- owlagent-docs-preview -->';
+            const blocked = BLOCKED === 'true';
+            const base = PREVIEW_URL.replace(/\/$/, '');
+            const body = [
+              marker,
+              blocked ? '### Docs Preview Blocked' : '### Docs Preview Ready',
+              '',
+              `- Branch: \`${BRANCH_NAME}\` (\`${SHORT_SHA}\`)`,
+              `- Active previews: ${ACTIVE_COUNT}/${PREVIEW_MAX_COUNT}`,
+            ];
+            if (blocked) {
+              body.push('', 'The preview cap has been reached. Run **Docs Preview Cleanup**, then retry. Existing previews can still update.');
+            } else {
+              body.push(`- Locales: [EN](${base}/) · [简中](${base}/zh/)`);
+              if (DEPLOYMENT_URL) body.push(`- Immutable deployment: ${DEPLOYMENT_URL}`);
+              body.push('', 'Previews are removed on branch deletion or after seven days of inactivity.');
+              if (Number(ACTIVE_COUNT) >= Number(PREVIEW_WARN_COUNT)) {
+                body.push('', 'Preview usage is nearing its cap. Use **Docs Preview Cleanup** to reclaim stale previews.');
+              }
+            }
+            const message = body.join('\n');
+            await core.summary.addRaw(message).write();
+            if (PR_NUMBER) {
+              const issue_number = Number(PR_NUMBER);
+              const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number });
+              const existing = comments.find((comment) =>
+                comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body: message });
+              } else {
+                await github.rest.issues.createComment({ ...context.repo, issue_number, body: message });
+              }
+            }
+            if (blocked) core.setFailed(`Active docs previews reached the cap (${PREVIEW_MAX_COUNT}).`);
+
+  deploy:
+    name: Deploy production docs
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: docs-production
+      url: https://owlagent-docs.owlfoundry.org
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Enable Corepack pnpm and locate its store
+        id: pnpm
+        run: |
+          corepack enable pnpm
+          store=$(pnpm store path --silent)
+          printf 'store=%s\n' "$store" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ steps.pnpm.outputs.store }}
+          key: pnpm-${{ runner.os }}-${{ runner.arch }}-docs-${{ hashFiles('docs/pnpm-lock.yaml') }}
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          name: owlagent-docs
+          path: docs/.vitepress/dist
+      - name: Deploy the verified artifact to Cloudflare Workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm run deploy
+      - name: Summarize the production deployment
+        run: |
+          printf '### Docs deployed\n\n- URL: https://owlagent-docs.owlfoundry.org/\n- Source: %s\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

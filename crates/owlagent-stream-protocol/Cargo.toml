@@ -1,0 +1,18 @@
+[package]
+name = "owlagent-stream-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Process-local AG-UI observer boundary for OwlAgent"
+readme = "README.md"
+keywords = ["agent", "ag-ui", "streaming"]
+categories = ["encoding"]
+
+[dependencies]
+owlagent-core.workspace = true
+owlagent-harness.workspace = true
+
+[lints]
+workspace = true

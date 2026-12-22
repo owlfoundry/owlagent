@@ -1,0 +1,19 @@
+[global]
+cache = false
+disable = ["MD013"]
+
+[per-file-ignores]
+".github/pull_request_template.md" = ["MD041"]
+# VitePress home pages render an H1 from hero frontmatter.
+"docs/index.md" = ["MD041"]
+"docs/zh/index.md" = ["MD041"]
+# Guide frontmatter supplies metadata; the body H1 supplies the visible heading.
+"docs/guide/*.md" = ["MD025"]
+"docs/zh/guide/*.md" = ["MD025"]
+
+[MD029]
+style = "ordered"
+
+[MD060]
+enabled = true
+style = "aligned"

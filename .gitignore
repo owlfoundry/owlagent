@@ -1,0 +1,25 @@
+# Rust
+/target/
+*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Documentation site
+/docs/node_modules/
+/docs/.vitepress/cache/
+/docs/.vitepress/dist/
+/docs/.wrangler/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local state and secrets
+.env*
+!.env.example
+/.local/
+/.worktrees/

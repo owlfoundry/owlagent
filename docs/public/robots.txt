@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://owlagent-docs.owlfoundry.org/sitemap.xml

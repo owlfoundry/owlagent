@@ -1,0 +1,99 @@
+name: Rust Workspace
+
+on:
+  workflow_call:
+    inputs:
+      run-package:
+        type: boolean
+        required: true
+      native-platforms:
+        type: boolean
+        required: true
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Rust formatting and Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: make rust-check
+
+  test:
+    name: Rust tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: make rust-test
+
+  native:
+    name: Rust tests (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' || inputs.native-platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: cargo test --workspace --no-default-features --locked
+      - run: cargo test --workspace --all-features --locked
+
+  deny:
+    name: Rust dependency policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  package:
+    name: Package all workspace crates
+    if: github.event_name == 'workflow_dispatch' || inputs.run-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: make release-check
+
+  verify:
+    name: Rust CI Gate
+    needs: [checks, test, native, deny, package]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify expected Rust check results
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+          RUN_PACKAGE: ${{ github.event_name == 'workflow_dispatch' || inputs.run-package }}
+          NATIVE_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' || inputs.native-platforms }}
+        run: python3 scripts/ci-gate.py verify-rust

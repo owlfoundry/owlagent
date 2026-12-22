@@ -1,0 +1,11 @@
+doc-valid-idents = [
+    "..",
+    "AG-UI",
+    "GitHub",
+    "OAuth",
+    "OwlAgent",
+    "OwlFoundry",
+    "OwlSpace",
+    "Pydantic",
+    "WebSocket",
+]

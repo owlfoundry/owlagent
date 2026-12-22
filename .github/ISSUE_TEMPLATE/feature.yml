@@ -1,0 +1,24 @@
+name: Feature or design proposal
+description: Propose a capability or change to an OwlAgent contract
+title: "[Proposal]: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe who needs the change and what is difficult today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Explain the expected host or library behavior with an example when useful.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints and alternatives
+      description: Identify affected crates, contracts, and compatibility or authority boundaries.

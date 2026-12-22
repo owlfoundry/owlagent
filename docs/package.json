@@ -1,0 +1,31 @@
+{
+  "name": "@owlfoundry/owlagent-docs",
+  "version": "0.0.0-dev",
+  "private": true,
+  "description": "Bilingual documentation for the OwlAgent Rust SDK",
+  "license": "BSD-3-Clause",
+  "type": "module",
+  "packageManager": "pnpm@10.30.3",
+  "engines": { "node": "^24.9.0" },
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview",
+    "check": "node scripts/check-output.mjs && bash scripts/test-preview.sh",
+    "check:worker": "wrangler deploy --dry-run --config wrangler.jsonc",
+    "deploy": "wrangler deploy --config wrangler.jsonc",
+    "deploy:preview": "wrangler preview --config wrangler.jsonc"
+  },
+  "devDependencies": {
+    "mermaid": "11.17.2",
+    "vitepress": "1.6.4",
+    "vue": "3.5.45",
+    "wrangler": "4.173.1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild", "workerd"],
+    "overrides": {
+      "vitepress>vite": "6.4.6"
+    }
+  }
+}

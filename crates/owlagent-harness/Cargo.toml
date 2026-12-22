@@ -1,0 +1,24 @@
+[package]
+name = "owlagent-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Embeddable agent execution harness for OwlAgent"
+readme = "README.md"
+keywords = ["agent", "harness", "llm"]
+categories = ["asynchronous"]
+
+[features]
+default = []
+envd = ["dep:owlagent-envd-client"]
+
+[dependencies]
+owlagent-core.workspace = true
+owlagent-model.workspace = true
+owlagent-storage.workspace = true
+owlagent-envd-client = { workspace = true, optional = true }
+
+[lints]
+workspace = true

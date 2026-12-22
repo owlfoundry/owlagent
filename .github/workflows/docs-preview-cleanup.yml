@@ -1,0 +1,76 @@
+name: Docs Preview Cleanup
+
+on:
+  delete:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      ttl_days:
+        description: Delete previews inactive for more than N days
+        required: false
+        default: "7"
+        type: string
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  WORKER_NAME: owlagent-docs
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup-preview:
+    name: Delete preview on branch removal
+    if: >-
+      github.event_name == 'delete' && github.event.ref_type == 'branch' && (
+        startsWith(github.event.ref, 'preview/') || startsWith(github.event.ref, 'feat/') ||
+        startsWith(github.event.ref, 'fix/') || startsWith(github.event.ref, 'docs/') ||
+        startsWith(github.event.ref, 'ci/') || startsWith(github.event.ref, 'chore/')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: docs-preview
+    concurrency:
+      group: docs-preview-writes
+      queue: max
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Remove the deleted branch's preview
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ github.event.ref }}
+        run: bash docs/scripts/sweep-previews.sh "$TARGET_BRANCH"
+
+  gc-stale-previews:
+    name: Sweep orphaned and expired previews
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: docs-preview
+    concurrency:
+      group: docs-preview-writes
+      queue: max
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Sweep preview inventory
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          TTL_DAYS: ${{ inputs.ttl_days || '7' }}
+        run: bash docs/scripts/sweep-previews.sh

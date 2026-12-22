@@ -1,0 +1,17 @@
+[package]
+name = "owlagent-envd-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "EIP v1 client boundary for OwlAgent environments"
+readme = "README.md"
+keywords = ["agent", "envd", "eip"]
+categories = ["network-programming"]
+
+[dependencies]
+owlagent-core.workspace = true
+
+[lints]
+workspace = true

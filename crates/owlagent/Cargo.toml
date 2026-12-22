@@ -1,0 +1,28 @@
+[package]
+name = "owlagent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Embeddable Rust agent SDK and harness"
+readme = "README.md"
+keywords = ["agent", "harness", "llm"]
+categories = ["asynchronous"]
+
+[features]
+default = []
+stream-protocol = ["dep:owlagent-stream-protocol"]
+envd-client = ["dep:owlagent-envd-client", "owlagent-harness/envd"]
+full = ["stream-protocol", "envd-client", "owlagent-model/oauth"]
+
+[dependencies]
+owlagent-core.workspace = true
+owlagent-model.workspace = true
+owlagent-storage.workspace = true
+owlagent-harness.workspace = true
+owlagent-stream-protocol = { workspace = true, optional = true }
+owlagent-envd-client = { workspace = true, optional = true }
+
+[lints]
+workspace = true

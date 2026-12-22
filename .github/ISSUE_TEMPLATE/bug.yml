@@ -1,0 +1,29 @@
+name: Bug report
+description: Report incorrect OwlAgent behavior
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search for related issues first. Use private vulnerability reporting for security issues.
+  - type: input
+    id: crate
+    attributes:
+      label: Crate and version
+      description: Include the crate and version or commit, enabled features, Rust version, and operating system.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include the smallest run, input, or example that demonstrates the issue. Redact private data and credentials.
+    validations:
+      required: true

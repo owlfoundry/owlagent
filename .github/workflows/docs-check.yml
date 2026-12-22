@@ -1,0 +1,48 @@
+name: Docs Check
+
+on:
+  workflow_call:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  WRANGLER_SEND_METRICS: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Check and build docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Enable Corepack pnpm and locate its store
+        id: pnpm
+        run: |
+          corepack enable pnpm
+          store=$(pnpm store path --silent)
+          printf 'store=%s\n' "$store" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ steps.pnpm.outputs.store }}
+          key: pnpm-${{ runner.os }}-${{ runner.arch }}-docs-${{ hashFiles('docs/pnpm-lock.yaml') }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Verify bilingual HTML, production sitemap and robots.txt, and preview scripts
+        run: pnpm check
+      - run: pnpm check:worker
+      - uses: actions/upload-artifact@v7
+        with:
+          name: owlagent-docs
+          path: docs/.vitepress/dist
+          if-no-files-found: error
+          retention-days: 7
