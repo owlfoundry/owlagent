@@ -1,5 +1,6 @@
-import { defineConfig } from "vitepress";
+import { defineConfig, type HeadConfig } from "vitepress";
 
+const origin = "https://owlagent-docs.owlfoundry.org";
 const github = "https://github.com/owlfoundry/owlagent";
 const en = [
   { text: "Getting started", link: "/guide/getting-started" },
@@ -14,8 +15,44 @@ export default defineConfig({
   title: "OwlAgent",
   description: "An embeddable Rust agent SDK and harness",
   cleanUrls: true,
-  sitemap: { hostname: "https://owlagent-docs.owlfoundry.org" },
+  lastUpdated: true,
+  sitemap: {
+    hostname: origin,
+    transformItems(items) {
+      return items.map((item) => {
+        const english = item.links?.find(({ lang }) => lang === "en-US");
+        // VitePress already pairs the English and Chinese sitemap entries.
+        return english && item.links
+          ? { ...item, links: [...item.links, { lang: "x-default", url: english.url }] }
+          : item;
+      });
+    },
+  },
   head: [["link", { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }]],
+  transformHead({ page, siteData, title, description }) {
+    if (page === "404.md") return [];
+
+    const route = page.replace(/(^|\/)index\.md$/, "$1").replace(/\.md$/, "");
+    const canonical = new URL(route, origin).href;
+    const englishRoute = route.replace(/^zh\//, "");
+    const english = new URL(englishRoute, origin).href;
+    const chinese = new URL(`zh/${englishRoute}`, origin).href;
+    const alternates: HeadConfig[] = Object.entries({
+      "en-US": english,
+      "zh-CN": chinese,
+      "x-default": english,
+    }).map(([hreflang, href]) => ["link", { rel: "alternate", hreflang, href }]);
+
+    return [
+      ["link", { rel: "canonical", href: canonical }],
+      ...alternates,
+      ["meta", { property: "og:site_name", content: siteData.title }],
+      ["meta", { property: "og:type", content: englishRoute ? "article" : "website" }],
+      ["meta", { property: "og:title", content: title }],
+      ["meta", { property: "og:description", content: description }],
+      ["meta", { property: "og:url", content: canonical }],
+    ];
+  },
   vite: {
     build: {
       // Mermaid is lazy-loaded on diagram pages only.
@@ -46,6 +83,7 @@ export default defineConfig({
         sidebar: [{ text: "指南", items: zh }],
         outline: { label: "页面导航" },
         docFooter: { prev: "上一页", next: "下一页" },
+        lastUpdated: { text: "最后更新" },
         returnToTopLabel: "返回顶部",
         sidebarMenuLabel: "菜单",
         darkModeSwitchLabel: "外观",
@@ -70,6 +108,7 @@ export default defineConfig({
     logo: "/favicon.svg",
     nav: en,
     sidebar: [{ text: "Guide", items: en }],
+    lastUpdated: { text: "Last updated" },
     socialLinks: [{ icon: "github", link: github }],
     search: {
       provider: "local",
