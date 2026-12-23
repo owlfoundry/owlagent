@@ -29,5 +29,27 @@ observation and retains unconfirmed evidence for reconciliation. A post-run sess
 only on terminal delivery. Use `testing::TestHost` for in-memory admissions, holds and usage
 reporting with the model crate's deterministic fixtures.
 
-The fresh Run driver supports text, native structured, and prompted structured output. Tools,
-deferred work and provider continuation require a later driver extension.
+## Checkpoint and restore
+
+Bind a `BoundarySink`, `PublicationSelection`, and stable `CheckpointCompatibility` to
+publish immutable candidates with a Host writer. Configure required acknowledgements by
+`BoundaryKind` in `HostConfiguration`. The sink owns compare-and-swap and must distinguish
+proof that a cut was not committed from an uncertain result. Retain `stream.checkpoint()`
+(or use `result.checkpoint`) for sealed candidates and their individual publication status.
+A candidate without a Host receipt is not proof of a durable commit. A sink requires stable
+compatibility keys; a custom pricing policy also needs a revision to publish a resumable
+provider suspension.
+
+Bind a Run-level `StateBlobStore` for private byte dependencies. Without it, new private
+values can be inline unless the Host requires external storage. Existing references must be
+loaded and verified; an externalization failure never falls back to inline data. Diagnostics
+without a sink leave new bytes inline unless external storage is required. Forced external
+local diagnostics retire replaced pins. A Host can inspect `local_pin_cuts()` and release
+remaining local pins with `retire_local()` without affecting durable or uncertain offers.
+
+Use `Agent::stream_from` or `Agent::run_from` (or the erased equivalents) with a Host-selected
+cut, a successor writer, and a live `RestoreAuthority`. Completed cuts require a new input.
+Provider suspension requires `RestoreRequest::resume_usage` and authoritative reattachment
+of the original hold. Any queued input waits until the next legal request; the continued
+generation does not admit a new call. Live tools and deferred batch/effect recovery are not
+available in this driver.

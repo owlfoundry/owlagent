@@ -7,8 +7,8 @@ use std::{
 };
 
 use owlagent_core::{
-    ErrorKind, HistoryScope, LineageId, ModelCallId, ModelUsageRecord, RunId, SafeFailure,
-    ThreadId, UsageId, UsageScope, UsageSnapshot,
+    ErrorKind, FrontierEvidence, HistoryScope, LineageId, ModelCallId, ModelUsageRecord, RunId,
+    SafeFailure, ThreadId, UsageId, UsageScope, UsageSnapshot,
 };
 use owlagent_model::{
     AdmittedGeneration, BudgetDisposition, CancellationToken, GenerationAdmission,
@@ -17,9 +17,13 @@ use owlagent_model::{
 use tokio::sync::Notify;
 
 use crate::{
+    checkpoint::{
+        CheckpointCandidate, CheckpointCompatibility, ContinuationBinding, PublicationSelection,
+        ReattachedGeneration, RestoreAuthority, RestoreRequest,
+    },
     failure,
     run::{EgressPolicy, ModelBinding, RunBindings, RunIdentity},
-    usage::{UsageAck, UsageDeltaReporter, UsageReporter},
+    usage::{UsageAck, UsageDeltaReporter, UsageReporter, usage_resume_required},
 };
 
 /// Reporter selection for an isolated test Host's bindings.
@@ -42,12 +46,15 @@ pub struct TestHostEvidence {
     pub snapshots: BTreeMap<UsageId, UsageSnapshot>,
     pub writers: BTreeMap<UsageId, RunId>,
     confirmed: Vec<UsageAck>,
+    obligations: BTreeMap<ModelCallId, owlagent_model::GenerationBinding>,
+    pub settlements: Vec<(ModelCallId, BudgetDisposition)>,
 }
 
 #[derive(Default)]
 struct HostState {
     evidence: Mutex<TestHostEvidence>,
     reject: AtomicBool,
+    fail_finish: AtomicBool,
     lose_ack: AtomicBool,
     pause_report: AtomicBool,
     pause_admit: AtomicBool,
@@ -63,6 +70,7 @@ pub struct TestHost {
     model: Arc<dyn Model>,
     state: Arc<HostState>,
     reporting: TestReporting,
+    checkpoints: Arc<super::TestCheckpoints>,
 }
 
 impl TestHost {
@@ -72,6 +80,7 @@ impl TestHost {
             model,
             state: Arc::new(HostState::default()),
             reporting: TestReporting::default(),
+            checkpoints: Arc::new(super::TestCheckpoints::default()),
         }
     }
 
@@ -93,6 +102,10 @@ impl TestHost {
             run_id: RunId::new(id),
             principal: "test-host".into(),
         };
+        self.bind_identity(identity)
+    }
+
+    fn bind_identity(&self, identity: RunIdentity) -> (RunBindings<'static>, CancellationToken) {
         let token = CancellationToken::new();
         let mut bindings = RunBindings::new(
             identity,
@@ -108,6 +121,90 @@ impl TestHost {
             bindings = bindings.with_usage_reporter(self.state.clone());
         }
         (bindings, token)
+    }
+
+    /// Bind a different adapter while retaining the same test Host state.
+    #[must_use]
+    pub fn with_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.model = model;
+        self
+    }
+
+    #[must_use]
+    pub fn checkpoints(&self) -> Arc<super::TestCheckpoints> {
+        self.checkpoints.clone()
+    }
+
+    /// # Panics
+    /// If a generated fixture lineage already exists.
+    #[must_use]
+    pub fn checkpoint_bindings(&self) -> (RunBindings<'static>, CancellationToken) {
+        let (bindings, token) = self.bindings();
+        let selection = self
+            .checkpoints
+            .select(&bindings.identity, None)
+            .expect("fresh lineage");
+        (self.attach_checkpoints(bindings, selection), token)
+    }
+
+    /// # Errors
+    /// Rejects a predecessor that is no longer the authoritative selected cut.
+    pub fn successor_bindings(
+        &self,
+        predecessor: &CheckpointCandidate,
+    ) -> Result<(RunBindings<'static>, CancellationToken), SafeFailure> {
+        let identity = RunIdentity {
+            history: predecessor.state().history.scope.clone(),
+            run_id: RunId::new(uuid::Uuid::new_v4().to_string()),
+            principal: "test-host".into(),
+        };
+        let selection = self.checkpoints.select(&identity, Some(predecessor))?;
+        let (bindings, token) = self.bind_identity(identity);
+        Ok((self.attach_checkpoints(bindings, selection), token))
+    }
+
+    fn attach_checkpoints(
+        &self,
+        bindings: RunBindings<'static>,
+        selection: PublicationSelection,
+    ) -> RunBindings<'static> {
+        bindings
+            .with_boundary_sink(self.checkpoints.clone())
+            .with_publication_selection(selection)
+            .with_restore_authority(Arc::new(self.clone()))
+            .with_checkpoint_store(self.checkpoints.blobs())
+            .with_checkpoint_compatibility(CheckpointCompatibility {
+                definition: "fixture-definition".into(),
+                output: "fixture-output".into(),
+            })
+    }
+
+    fn permit(
+        &self,
+        binding: owlagent_model::GenerationBinding,
+        call: ModelCallId,
+    ) -> AdmittedGeneration {
+        let abandon = self.state.clone();
+        AdmittedGeneration::new(
+            binding,
+            call.clone(),
+            Some(Box::new(Hold {
+                host: self.state.clone(),
+                call,
+            })),
+            move |pending| {
+                abandon
+                    .evidence
+                    .lock()
+                    .expect("test Host state")
+                    .abandoned
+                    .push(pending);
+            },
+        )
+    }
+
+    pub fn fail_next_budget_finish(&self) {
+        self.state.fail_finish.store(true, Ordering::SeqCst);
     }
 
     pub fn reject_admission(&self, reject: bool) {
@@ -180,23 +277,98 @@ impl GenerationAdmission for TestHost {
             }
             let call =
                 ModelCallId::new(binding.contribution.record_id.as_str()).expect("fixture call ID");
-            let abandon = Arc::clone(&self.state);
-            Ok(AdmittedGeneration::new(
-                binding,
-                call.clone(),
-                Some(Box::new(Hold {
-                    host: Arc::clone(&self.state),
-                    call,
-                })),
-                move |pending| {
-                    abandon
-                        .evidence
-                        .lock()
-                        .expect("test Host state")
-                        .abandoned
-                        .push(pending);
-                },
-            ))
+            self.state
+                .evidence
+                .lock()
+                .expect("test Host state")
+                .obligations
+                .insert(call.clone(), binding.clone());
+            Ok(self.permit(binding, call))
+        })
+    }
+}
+
+impl RestoreAuthority for TestHost {
+    fn verify<'a>(
+        &'a self,
+        identity: &'a RunIdentity,
+        selection: &'a PublicationSelection,
+        request: &'a RestoreRequest,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async move {
+            self.checkpoints.verify(identity, selection, &request.cut)?;
+            if request.resume_usage {
+                let snapshot = request.cut.usage_snapshot();
+                let usage = &snapshot.scope.usage_id;
+                let mut host = self.state.evidence.lock().expect("test Host state");
+                let ack = request.cut.acknowledged_usage_through();
+                let durable = host.snapshots.get(usage);
+                let sequence = durable.map_or(0, |snapshot| snapshot.scope.sequence);
+                if sequence < ack
+                    || sequence > snapshot.scope.sequence
+                    || durable
+                        .is_some_and(|actual| actual.scope == snapshot.scope && actual != snapshot)
+                    || host
+                        .writers
+                        .get(usage)
+                        .is_some_and(|writer| writer != request.cut.run_id())
+                    || sequence > ack
+                        && request
+                            .cut
+                            .uncertain_usage()
+                            .is_none_or(|offer| !host.confirmed.contains(offer))
+                {
+                    return Err(usage_resume_required());
+                }
+                if !matches!(
+                    request.cut.state().history_evidence,
+                    Some(FrontierEvidence::ProviderSuspended { .. })
+                ) {
+                    host.writers.insert(usage.clone(), identity.run_id.clone());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn rebind<'a>(
+        &'a self,
+        request: ContinuationBinding<'a>,
+    ) -> ModelFuture<'a, Result<ReattachedGeneration, SafeFailure>> {
+        Box::pin(async move {
+            let suspension = request.suspension;
+            let call = suspension.call_id();
+            let usage_id = &suspension.contribution().usage_id;
+            let mut host = self.state.evidence.lock().expect("test Host state");
+            let prior = host
+                .obligations
+                .get(call)
+                .ok_or_else(usage_resume_required)?;
+            if host.holds.get(call) != Some(&BudgetDisposition::PreserveSuspended)
+                || host.writers.get(usage_id) != Some(suspension.run())
+                || prior.run != *suspension.run()
+                || prior.contribution != *suspension.contribution()
+                || prior.response != request.binding.response
+                || prior.route != request.binding.route
+            {
+                return Err(usage_resume_required());
+            }
+            host.writers
+                .insert(usage_id.clone(), request.binding.run.clone());
+            host.holds.remove(call);
+            host.obligations
+                .insert(call.clone(), request.binding.clone());
+            let permit = self.permit(request.binding.clone(), call.clone());
+            let fence = owlagent_model::UsageWriterFence::verified_by_host(
+                suspension.run().clone(),
+                request.binding.run.clone(),
+                usage_id.clone(),
+            );
+            Ok(ReattachedGeneration {
+                permit,
+                fence,
+                provider_predecessor: suspension.requirements().predecessor.clone(),
+            })
         })
     }
 }
@@ -211,12 +383,14 @@ impl RequestBudget for Hold {
         disposition: BudgetDisposition,
     ) -> ModelFuture<'_, Result<(), SafeFailure>> {
         Box::pin(async move {
-            self.host
-                .evidence
-                .lock()
-                .expect("test Host state")
+            if self.host.fail_finish.swap(false, Ordering::SeqCst) {
+                return Err(host_failure("test_budget_finish_failed"));
+            }
+            let mut evidence = self.host.evidence.lock().expect("test Host state");
+            evidence
                 .holds
-                .insert(self.call.clone(), disposition);
+                .insert(self.call.clone(), disposition.clone());
+            evidence.settlements.push((self.call.clone(), disposition));
             Ok(())
         })
     }
@@ -363,11 +537,11 @@ impl HostState {
 
     fn reconciled(&self, offer: UsageAck) -> Result<Option<UsageAck>, SafeFailure> {
         let host = self.evidence.lock().expect("test Host state");
-        if host.writers.get(&offer.scope.usage_id) != Some(&offer.writer) {
-            return Err(host_failure("test_usage_writer_conflict"));
-        }
         if host.confirmed.contains(&offer) {
             return Ok(Some(offer));
+        }
+        if !host.writers.contains_key(&offer.scope.usage_id) {
+            return Err(host_failure("test_usage_writer_conflict"));
         }
         let frontier = host
             .snapshots

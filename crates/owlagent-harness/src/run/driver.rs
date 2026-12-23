@@ -4,29 +4,36 @@ use std::{
 };
 
 use owlagent_core::{
-    CallKey, CanonicalHistory, Content, ContributionKey, EffectDisposition, ErrorKind, Message,
-    ModelAttemptId, ModelRequest, ModelResponse, RequestPart, ResponseId, ResponsePart,
-    ResponseStatus, RetryPromptSource, SafeFailure, UsageRecordId, validate_history,
+    BlobRef, CallKey, CanonicalHistory, Content, ContributionKey, EffectDisposition, ErrorKind,
+    FrontierEvidence, InputKey, Message, ModelAttemptId, ModelRequest, ModelResponse, RequestPart,
+    ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, SafeFailure, Usage, UsageRecordId,
+    validate_history,
 };
 use owlagent_model::{
-    CancellationToken, FinishReason, GenerationBinding, NewGenerationReason, OutputRequirement,
-    PreparedModelRequest, ProjectionOptions, ResponseCandidate, TransientInstruction, prepare,
+    CancellationToken, FinishReason, GenerationBinding, GenerationPath, NewGenerationReason,
+    OutputRequirement, PreparedModelRequest, ProjectionOptions, ResponseCandidate,
+    TransientInstruction, prepare,
 };
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    AttemptFacts, BoundRun, CleanupIssue, EnteredRun, EventHeader, HarnessObservation,
+    AttemptFacts, BindPlan, BoundRun, CleanupIssue, EnteredRun, EventHeader, HarnessObservation,
     HarnessRunResult, HarnessRunResultEvent, ModelRequestFacts, ModelResponseFacts, RunDisposition,
     RunIdentity, RunInput, RunOutcome, StepFacts,
-    bindings::{check_running, interrupted},
-    generation::{usage_limit, validate_attribution},
+    bindings::{LiveRun, check_running, interrupted},
+    boundary::BoundaryDelivery,
+    generation::{GenerationEnd, usage_limit, validate_attribution},
     output,
     step::{Entry, Exit},
-    stream::Finished,
+    stream::{Finished, Launch},
 };
 use crate::{
-    capability::CapabilityId,
+    capability::{CapabilityId, CapabilityState},
+    checkpoint::{
+        CheckpointHandle, Frontier, HarnessState, NextModel, PendingInput, RestoreRequest, restore,
+        state_failure,
+    },
     composition::{AcceptedOutput, AgentDefinition},
     failure,
     usage::{Reporters, Reporting, UsageRecoveryHandle, display_chunks, measure},
@@ -37,7 +44,7 @@ type Observed = (EventHeader, HarnessObservation);
 pub(super) struct RunDriver {
     definition: AgentDefinition,
     identity: RunIdentity,
-    bound: Option<Result<BoundRun, RunDisposition>>,
+    launch: Option<Result<Launch, SafeFailure>>,
     cancellation: CancellationToken,
     deadline: Option<Instant>,
     pub(super) recovery: UsageRecoveryHandle,
@@ -50,6 +57,21 @@ pub(super) struct RunDriver {
     delivery_interrupted: bool,
     reporting: Reporting,
     displayed: u64,
+    boundary: BoundaryDelivery,
+    incorporated: Vec<InputKey>,
+    retries: u32,
+    pub(super) history_evidence: Option<FrontierEvidence>,
+    retired: BTreeSet<ResponseId>,
+    pending_inputs: Vec<PendingInput>,
+    withdrawn_inputs: Vec<InputKey>,
+    companions: Vec<BlobRef>,
+    extensions: BTreeMap<String, serde_json::Value>,
+    continuation: Option<(GenerationBinding, GenerationPath)>,
+    prepared_restore: Option<Box<PreparedModelRequest>>,
+    usage_start: u64,
+    continuation_usage: Option<(ContributionKey, Usage)>,
+    pub(super) continuation_accounting: bool,
+    pub(super) public_parts: BTreeMap<owlagent_model::PartId, bool>,
 }
 
 impl RunDriver {
@@ -60,32 +82,22 @@ impl RunDriver {
     pub(super) fn new(
         definition: AgentDefinition,
         identity: RunIdentity,
-        input: RunInput,
-        bound: Result<BoundRun, RunDisposition>,
+        launch: Result<Launch, SafeFailure>,
         cancellation: CancellationToken,
         recovery: UsageRecoveryHandle,
+        checkpoint: CheckpointHandle,
         tx: mpsc::Sender<Observed>,
         finish: oneshot::Sender<Finished>,
     ) -> Self {
         let history = CanonicalHistory {
             scope: identity.history.clone(),
-            messages: vec![Message::Request(ModelRequest {
-                parts: vec![RequestPart::UserInput {
-                    input: input.key,
-                    content: input.content,
-                    annotations: BTreeMap::new(),
-                }],
-                annotations: BTreeMap::new(),
-            })],
+            messages: Vec::new(),
         };
-        let deadline = bound
-            .as_ref()
-            .ok()
-            .and_then(|bound| bound.live.configuration.limits().deadline);
+        let deadline = launch.as_ref().ok().and_then(Launch::deadline);
         Self {
             definition,
             identity,
-            bound: Some(bound),
+            launch: Some(launch),
             cancellation,
             deadline,
             recovery,
@@ -98,6 +110,21 @@ impl RunDriver {
             delivery_interrupted: false,
             reporting: Reporting::default(),
             displayed: 0,
+            boundary: BoundaryDelivery::new(checkpoint),
+            incorporated: Vec::new(),
+            retries: 0,
+            history_evidence: None,
+            retired: BTreeSet::new(),
+            pending_inputs: Vec::new(),
+            withdrawn_inputs: Vec::new(),
+            companions: Vec::new(),
+            extensions: BTreeMap::new(),
+            continuation: None,
+            prepared_restore: None,
+            usage_start: 0,
+            continuation_usage: None,
+            continuation_accounting: false,
+            public_parts: BTreeMap::new(),
         }
     }
 
@@ -112,7 +139,8 @@ impl RunDriver {
         self.recovery.lock().pending.cleanup = outcome.cleanup_issues().to_vec();
         let (usage, usage_snapshot, pending) = {
             let ledger = self.recovery.lock();
-            (ledger.totals(), ledger.snapshot.clone(), ledger.pending())
+            let usage = ledger.totals_since(self.usage_start, self.continuation_usage.as_ref());
+            (usage, ledger.snapshot.clone(), ledger.pending())
         };
         let event = HarnessRunResultEvent {
             header: header(
@@ -128,6 +156,7 @@ impl RunDriver {
                 usage,
                 usage_snapshot,
                 pending,
+                checkpoint: self.boundary.handle.clone(),
                 post_run: None,
             },
         };
@@ -139,9 +168,22 @@ impl RunDriver {
     }
 
     async fn execute(&mut self) -> (RunOutcome, Option<AcceptedOutput>) {
-        let bound = match self.bound.take().expect("drive once") {
+        let launched = match self.launch.take().expect("drive once") {
+            Ok(Launch::Fresh(bound, input)) => Box::pin(self.start_fresh(*bound, input)).await,
+            Ok(Launch::Restore(plan, request)) => {
+                Box::pin(self.start_restore(*plan, request)).await
+            }
+            Err(error) => Err(error),
+        };
+        let bound = match launched {
             Ok(bound) => bound,
-            Err(disposition) => {
+            Err(error) => {
+                self.history.messages.clear();
+                let disposition = if self.cancellation.is_cancelled() {
+                    RunDisposition::Cancelled
+                } else {
+                    RunDisposition::Failed(error)
+                };
                 return (
                     RunOutcome::prestart(self.identity.clone(), disposition),
                     None,
@@ -152,67 +194,287 @@ impl RunDriver {
             Ok(entered) => entered,
             Err(outcome) => return (*outcome, None),
         };
-        let result = if let Err(error) = self.preflight(&entered) {
-            Err(error)
-        } else {
+        let live = entered.live().clone();
+        if let Err(error) = self.preflight(entered.live()) {
+            return (
+                entered
+                    .exit_with(self.disposition(Some(&error)), Vec::new())
+                    .await,
+                None,
+            );
+        }
+        if self.continuation.is_none() {
             self.emit(HarnessObservation::RunStarted, true).await;
-            self.steps(&mut entered).await
-        };
+        }
+        let result = self.steps(&mut entered).await;
+        let started = self.sequence != 0;
+        // A required unknown cut fences subsequent publication by this Run.
+        if started && result.is_err() && !self.suspended() && !self.boundary.blocked {
+            let _ = self
+                .save(&live, entered.state(), Frontier::Interrupted)
+                .await;
+        }
         let disposition = self.disposition(result.as_ref().err());
         let output = result.ok().flatten();
-        let reporters = entered.live().reporters.clone();
-        let required = entered.live().configuration.requires_usage_reporting();
+        let required = live.configuration.requires_usage_reporting();
         let mut outcome = entered
             .exit_with(disposition, std::mem::take(&mut self.issues))
             .await;
+        if !started {
+            if self.continuation_accounting {
+                self.report_usage(&live.reporters, required, true).await;
+                outcome.add_cleanup(std::mem::take(&mut self.issues));
+            }
+            self.history.messages.clear();
+            outcome.discard_delivery();
+            return (outcome, None);
+        }
         if !matches!(outcome.disposition(), RunDisposition::Completed)
             || !outcome.cleanup_issues().is_empty()
         {
-            self.report_usage(&reporters, required, true).await;
+            self.report_usage(&live.reporters, required, true).await;
+            outcome.add_cleanup(std::mem::take(&mut self.issues));
+        }
+        if !self.boundary.blocked {
+            let frontier = Frontier::Terminal {
+                disposition: outcome.disposition().clone(),
+                cleanup: outcome.cleanup_issues().to_vec(),
+            };
+            let _ = self.save(&live, outcome.state(), frontier).await;
+            outcome.cancel_if_clean(&self.cancellation);
             outcome.add_cleanup(std::mem::take(&mut self.issues));
         }
         (outcome, output)
     }
 
-    fn preflight(&self, run: &EnteredRun) -> Result<(), SafeFailure> {
+    async fn start_fresh(
+        &mut self,
+        bound: BoundRun,
+        mut input: RunInput,
+    ) -> Result<BoundRun, SafeFailure> {
+        if bound
+            .live
+            .checkpoint
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.predecessor_cut_id.is_some())
+        {
+            return Err(state_failure("checkpoint_restore_required"));
+        }
+        restore::hydrate_input(&bound.live, &mut input).await?;
+        self.queue(input)?;
+        self.incorporate();
+        Ok(bound)
+    }
+
+    async fn start_restore(
+        &mut self,
+        plan: BindPlan,
+        mut request: RestoreRequest,
+    ) -> Result<BoundRun, SafeFailure> {
+        let restore::DetachedRestore {
+            mut state,
+            suspension,
+            public_parts,
+        } = restore::prepare(&plan, &request).await?;
+        let capabilities = std::mem::take(&mut state.capabilities);
+        let uncertain = state.usage.uncertain.clone();
+        let original = suspension.as_ref().map(|suspension| {
+            (
+                suspension.contribution().clone(),
+                suspension.usage().usage.counts,
+            )
+        });
+        self.incorporated = request.cut.incorporated_inputs().to_vec();
+        self.pending_inputs = state.pending_inputs;
+        self.withdrawn_inputs = state.withdrawn_inputs;
+        if let Some(mut input) = request.input.take() {
+            restore::hydrate_input(&plan.live, &mut input).await?;
+            self.queue(input)?;
+        }
+        let Some(saved) =
+            (state.retries <= self.definition.0.max_output_retries).then_some(state.retries)
+        else {
+            return Err(state_failure("checkpoint_retry_invalid"));
+        };
+        self.retries = saved;
+        self.history = state.history;
+        self.retired = state.retired.into_iter().collect();
+        self.history_evidence = state.history_evidence;
+        self.extensions = state.extensions;
+        self.companions = state.companions;
+        if request.resume_usage {
+            self.recovery.restore(
+                *state.usage,
+                &self.identity.history.lineage_id,
+                suspension.as_deref(),
+            )?;
+            self.usage_start = self.recovery.lock().snapshot.scope.sequence;
+            self.displayed = self.usage_start;
+            self.reporting.uncertain = uncertain;
+            self.continuation_usage = original;
+            self.public_parts = public_parts;
+        }
+        if suspension.is_none() && !matches!(state.frontier, Frontier::ReadyForModel { .. }) {
+            self.retries = 0;
+            if self.pending_inputs.is_empty() {
+                if !matches!(state.frontier, Frontier::Interrupted) {
+                    return Err(state_failure("checkpoint_new_input_required"));
+                }
+                self.history.messages.push(Message::Request(ModelRequest {
+                    parts: vec![RequestPart::Continuation {
+                        source: owlagent_core::ContinuationSource::Driver,
+                        reason: "interrupted".into(),
+                        context: Vec::new(),
+                        annotations: BTreeMap::new(),
+                    }],
+                    annotations: BTreeMap::new(),
+                }));
+            } else {
+                self.incorporate();
+            }
+        }
+        self.preflight(&plan.live)?;
+        self.prepared_restore = Some(Box::new(self.prepare(&plan.live)?));
+        if let Some(suspension) = suspension {
+            let mut binding = self.generation_binding(&plan.live);
+            binding.response = suspension.assembler().response_id().clone();
+            binding.contribution = suspension.contribution().clone();
+            if plan
+                .live
+                .configuration
+                .limits()
+                .budget
+                .exceeded(self.recovery.lock().totals())
+            {
+                return Err(usage_limit());
+            }
+            let proof = restore::rebind(&plan.live, &request.cut, suspension, &binding).await?;
+            self.continuation = Some((binding, GenerationPath::ProviderContinuation(proof)));
+        }
+        plan.bind(capabilities)
+    }
+
+    fn queue(&mut self, input: RunInput) -> Result<(), SafeFailure> {
+        if input.key.source.as_str().is_empty()
+            || input.key.input_id.as_str().is_empty()
+            || input.content.is_empty()
+            || self.incorporated.contains(&input.key)
+            || self.withdrawn_inputs.contains(&input.key)
+            || self
+                .pending_inputs
+                .iter()
+                .any(|pending| pending.key == input.key)
+        {
+            return Err(failure(
+                ErrorKind::InputOrBinding,
+                "invalid_run_input",
+                "Run input requires a new semantic identity and content.",
+            ));
+        }
+        self.pending_inputs.push(PendingInput {
+            key: input.key,
+            content: input.content,
+        });
+        Ok(())
+    }
+
+    fn take_inputs(&mut self) -> Vec<RequestPart> {
+        self.pending_inputs
+            .drain(..)
+            .map(|input| {
+                self.incorporated.push(input.key.clone());
+                RequestPart::UserInput {
+                    input: input.key,
+                    content: input.content,
+                    annotations: BTreeMap::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn incorporate(&mut self) {
+        let parts = self.take_inputs();
+        self.history.messages.push(Message::Request(ModelRequest {
+            parts,
+            annotations: BTreeMap::new(),
+        }));
+    }
+
+    async fn save(
+        &mut self,
+        live: &LiveRun,
+        capabilities: &CapabilityState,
+        frontier: Frontier,
+    ) -> Result<(), SafeFailure> {
+        let usage = self
+            .recovery
+            .lock()
+            .checkpoint(self.reporting.uncertain.as_ref());
+        let mut state = HarnessState::with_usage(
+            self.history.clone(),
+            live.model.profile.clone(),
+            frontier,
+            usage,
+        );
+        state.capabilities = capabilities.clone();
+        state
+            .compatibility
+            .clone_from(&live.checkpoint.compatibility);
+        state.history_evidence.clone_from(&self.history_evidence);
+        state.retries = self.retries;
+        state.retired = self.retired.iter().cloned().collect();
+        state.pending_inputs.clone_from(&self.pending_inputs);
+        state.withdrawn_inputs.clone_from(&self.withdrawn_inputs);
+        state.extensions.clone_from(&self.extensions);
+        state.companions.clone_from(&self.companions);
+        if let Some(issue) = self
+            .boundary
+            .deliver(live, state, self.incorporated.clone(), self.sequence)
+            .await
+        {
+            let result = if issue.required {
+                Err(issue.failure.clone())
+            } else {
+                Ok(())
+            };
+            self.issues.push(issue);
+            result
+        } else {
+            Ok(())
+        }
+    }
+
+    fn suspended(&self) -> bool {
+        matches!(
+            self.history_evidence,
+            Some(FrontierEvidence::ProviderSuspended { .. })
+        )
+    }
+
+    fn preflight(&self, run: &LiveRun) -> Result<(), SafeFailure> {
         check_running(&self.cancellation, self.deadline)?;
-        if run.live().configuration.deferred_tools() {
+        if run.configuration.deferred_tools() {
             return Err(failure(
                 ErrorKind::InputOrBinding,
                 "unsupported_tool_surface",
                 "Deferred tools are not available in this Run driver.",
             ));
         }
-        if run.live().model.model.recovery_plan().is_some() {
+        if run.model.model.recovery_plan().is_some() {
             return Err(failure(
                 ErrorKind::InputOrBinding,
                 "model_recovery_unsupported",
                 "This Run driver requires one bound model route without recovery wrappers.",
             ));
         }
-        let Message::Request(first) = &self.history.messages[0] else {
-            unreachable!("fresh input")
-        };
-        let RequestPart::UserInput { input, content, .. } = &first.parts[0] else {
-            unreachable!("fresh input")
-        };
-        if input.source.as_str().is_empty()
-            || input.input_id.as_str().is_empty()
-            || content.is_empty()
-        {
-            return Err(failure(
-                ErrorKind::InputOrBinding,
-                "invalid_run_input",
-                "Fresh input requires a semantic identity and content.",
-            ));
-        }
-        validate_attribution(run.live())?;
+        validate_attribution(run)?;
         self.check_history()
     }
 
     async fn steps(&mut self, run: &mut EnteredRun) -> Result<Option<AcceptedOutput>, SafeFailure> {
         let limit = self.definition.0.max_output_retries;
-        let mut retries = 0;
+        let mut retries = self.retries;
         loop {
             check_running(&self.cancellation, self.deadline)?;
             let reason = if retries == 0 {
@@ -257,13 +519,16 @@ impl RunDriver {
                     }
                     self.reporting.resume();
                     retries += 1;
+                    self.retries = retries;
+                    let mut parts = vec![RequestPart::RetryPrompt {
+                        call: None,
+                        source: RetryPromptSource::Validator,
+                        content: vec![Content::Text(output::CORRECTION_PROMPT.into())],
+                        annotations: BTreeMap::new(),
+                    }];
+                    parts.extend(self.take_inputs());
                     self.history.messages.push(Message::Request(ModelRequest {
-                        parts: vec![RequestPart::RetryPrompt {
-                            call: None,
-                            source: RetryPromptSource::Validator,
-                            content: vec![Content::Text(output::CORRECTION_PROMPT.into())],
-                            annotations: BTreeMap::new(),
-                        }],
+                        parts,
                         annotations: BTreeMap::new(),
                     }));
                     self.emit(
@@ -285,17 +550,17 @@ impl RunDriver {
         run: &mut EnteredRun,
         step: &StepFacts,
     ) -> Result<Option<AcceptedOutput>, StepFailure> {
-        let prepared = self.prepare(run)?;
-        if run
-            .live()
-            .configuration
-            .limits()
-            .budget
-            .exhausted(self.recovery.lock().totals())
-        {
-            return Err(usage_limit().into());
-        }
-        let binding = self.generation_binding(run);
+        let prepared = match self.prepared_restore.take() {
+            Some(prepared) => *prepared,
+            None => self.prepare(run.live())?,
+        };
+        self.protect_request(run.live(), run.state(), step).await?;
+        let (binding, path) = self.continuation.take().unwrap_or_else(|| {
+            (
+                self.generation_binding(run.live()),
+                GenerationPath::NewGeneration(step.reason),
+            )
+        });
         let mut attempt = AttemptFacts {
             step: step.ordinal,
             attempt: binding.attempt.clone(),
@@ -310,20 +575,55 @@ impl RunDriver {
             .hooks(Entry::Attempt(&attempt), Some(&mut entered))
             .await
         {
-            Ok(()) => self.attempt(run, binding, step.reason, prepared).await,
+            Ok(()) => {
+                self.attempt(run, binding, step.reason, path, prepared)
+                    .await
+            }
             Err(error) => Err(error),
         };
-        attempt.disposition = Some(self.disposition(accepted.as_ref().err()));
+        attempt.disposition = Some(
+            if matches!(&accepted, Ok(GenerationEnd::Suspended(_)))
+                && !self.cancellation.is_cancelled()
+            {
+                RunDisposition::Suspended
+            } else {
+                self.disposition(accepted.as_ref().err())
+            },
+        );
         run.unwind(Exit::Attempt(&attempt), entered, &mut self.issues)
             .await;
         let shield = accepted.is_err() || self.issues.len() > issue_base;
-        self.report_usage(
-            &run.live().reporters,
-            run.live().configuration.requires_usage_reporting(),
-            shield,
-        )
-        .await;
-        let candidate = accepted?;
+        if self.sequence != 0 {
+            self.report_usage(
+                &run.live().reporters,
+                run.live().configuration.requires_usage_reporting(),
+                shield,
+            )
+            .await;
+        }
+        let candidate = match accepted? {
+            GenerationEnd::Complete(candidate, _) => candidate,
+            GenerationEnd::Suspended(suspension) => {
+                self.history_evidence = Some(restore::suspension_tail(
+                    &self.identity.history,
+                    &suspension,
+                    std::mem::take(&mut self.public_parts),
+                )?);
+                self.recovery.lock().pending.suspension = Some(suspension);
+                self.save(run.live(), run.state(), Frontier::Waiting)
+                    .await?;
+                if run
+                    .live()
+                    .configuration
+                    .limits()
+                    .budget
+                    .exceeded(self.recovery.lock().totals())
+                {
+                    return Err(usage_limit().into());
+                }
+                return Ok(None);
+            }
+        };
         check_running(&self.cancellation, self.deadline)?;
         if run
             .live()
@@ -348,13 +648,46 @@ impl RunDriver {
         }
     }
 
+    async fn protect_request(
+        &mut self,
+        live: &LiveRun,
+        state: &CapabilityState,
+        step: &StepFacts,
+    ) -> Result<(), SafeFailure> {
+        if self.continuation.is_none() {
+            self.save(
+                live,
+                state,
+                Frontier::ReadyForModel {
+                    reason: if step.ordinal == 0 {
+                        NextModel::Primary
+                    } else {
+                        NextModel::OutputRetry
+                    },
+                },
+            )
+            .await?;
+            check_running(&self.cancellation, self.deadline)?;
+            if live
+                .configuration
+                .limits()
+                .budget
+                .exhausted(self.recovery.lock().totals())
+            {
+                return Err(usage_limit());
+            }
+        }
+        Ok(())
+    }
+
     async fn attempt(
         &mut self,
         run: &mut EnteredRun,
         binding: GenerationBinding,
         reason: NewGenerationReason,
+        path: GenerationPath,
         prepared: PreparedModelRequest,
-    ) -> Result<Box<ResponseCandidate>, SafeFailure> {
+    ) -> Result<GenerationEnd, SafeFailure> {
         let context = measure(&prepared);
         run.hooks(
             Entry::Request(&ModelRequestFacts {
@@ -366,8 +699,11 @@ impl RunDriver {
             None,
         )
         .await?;
-        let (candidate, native_observed) =
-            Box::pin(self.generate(run.live(), binding, reason, prepared, context)).await?;
+        let end =
+            Box::pin(self.generate(run.live(), binding, reason, path, prepared, context)).await?;
+        let GenerationEnd::Complete(candidate, native_observed) = end else {
+            return Ok(end);
+        };
         let facts = ModelResponseFacts {
             attempt: candidate.metadata.attempt.clone(),
             response: candidate.id.clone(),
@@ -395,7 +731,7 @@ impl RunDriver {
         )
         .await;
         decision?;
-        Ok(candidate)
+        Ok(GenerationEnd::Complete(candidate, native_observed))
     }
 
     fn acceptance(
@@ -492,7 +828,7 @@ impl RunDriver {
                 failure,
             });
         }
-        let (scope, changes) = {
+        let (scope, mut changes) = {
             let ledger = self.recovery.lock();
             (
                 ledger.snapshot.scope.clone(),
@@ -500,19 +836,26 @@ impl RunDriver {
             )
         };
         self.displayed = scope.sequence;
+        for record in &mut changes {
+            record.usage.counts = crate::usage::run_counts(
+                &record.key,
+                record.usage.counts,
+                self.continuation_usage.as_ref(),
+            );
+        }
         for chunk in display_chunks(&scope, changes) {
             self.emit(HarnessObservation::UsageReport(chunk), true)
                 .await;
         }
     }
 
-    fn generation_binding(&self, run: &EnteredRun) -> GenerationBinding {
+    fn generation_binding(&self, run: &LiveRun) -> GenerationBinding {
         let fresh = || uuid::Uuid::new_v4().to_string();
         GenerationBinding {
             run: self.identity.run_id.clone(),
             attempt: ModelAttemptId::new(fresh()),
             response: ResponseId::new(fresh()),
-            route: run.live().model.profile.route.clone(),
+            route: run.model.profile.route.clone(),
             contribution: ContributionKey {
                 usage_id: self.recovery.lock().snapshot.scope.usage_id.clone(),
                 record_id: UsageRecordId::new(fresh()),
@@ -521,9 +864,8 @@ impl RunDriver {
         }
     }
 
-    fn prepare(&self, run: &EnteredRun) -> Result<PreparedModelRequest, SafeFailure> {
+    fn prepare(&self, live: &LiveRun) -> Result<PreparedModelRequest, SafeFailure> {
         self.check_history()?;
-        let live = run.live();
         let (output, fallback) = output::requirements(&self.definition);
         let instructions = if self.definition.instructions().is_empty() {
             Vec::new()
@@ -562,8 +904,8 @@ impl RunDriver {
         validate_history(
             &self.identity.history,
             &self.history,
-            &BTreeSet::new(),
-            None,
+            &self.retired,
+            self.history_evidence.as_ref(),
         )
         .map(|_| ())
         .map_err(|_| {
@@ -600,6 +942,8 @@ impl RunDriver {
             RunDisposition::Cancelled
         } else if let Some(error) = error {
             RunDisposition::Failed(error.clone())
+        } else if self.suspended() {
+            RunDisposition::Suspended
         } else {
             RunDisposition::Completed
         }

@@ -13,13 +13,14 @@ use owlagent_model::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent, RunBindings, RunInput, RunOverrides,
+    BindPlan, BoundRun, HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent, RunBindings,
+    RunInput, RunOverrides,
     driver::RunDriver,
     event::{EventHeader, HarnessObservation},
-    lifecycle::RunDisposition,
 };
 use crate::{
     capability::CapabilityState,
+    checkpoint::{CheckpointHandle, RestoreRequest},
     composition::{AcceptedOutput, AgentDefinition},
     usage::UsageRecoveryHandle,
 };
@@ -44,13 +45,34 @@ pub struct HarnessRunStream<O> {
     finished: Option<Finished>,
     cancellation: CancellationToken,
     recovery: UsageRecoveryHandle,
+    checkpoint: CheckpointHandle,
     project: fn(AcceptedOutput) -> O,
     done: bool,
 }
 
+pub(crate) enum RunStart {
+    Fresh(RunInput),
+    Restore(RestoreRequest),
+}
+
+pub(super) enum Launch {
+    Fresh(Box<BoundRun>, RunInput),
+    Restore(Box<BindPlan>, RestoreRequest),
+}
+
+impl Launch {
+    pub(super) fn deadline(&self) -> Option<std::time::Instant> {
+        let live = match self {
+            Self::Fresh(bound, _) => &bound.live,
+            Self::Restore(plan, _) => &plan.live,
+        };
+        live.configuration.limits().deadline
+    }
+}
+
 pub(crate) fn start<O>(
     definition: &AgentDefinition,
-    input: RunInput,
+    start: RunStart,
     mut bindings: RunBindings<'_>,
     overrides: RunOverrides,
     project: fn(AcceptedOutput) -> O,
@@ -59,24 +81,23 @@ pub(crate) fn start<O>(
     let cancellation = bindings.cancellation.child_token();
     bindings.cancellation = cancellation.clone();
     let recovery = UsageRecoveryHandle::new(UsageId::new(uuid::Uuid::new_v4().to_string()));
-    let bound = definition
-        .bind(bindings, overrides, &CapabilityState::default())
-        .map_err(|error| {
-            if cancellation.is_cancelled() {
-                RunDisposition::Cancelled
-            } else {
-                RunDisposition::Failed(error)
-            }
-        });
+    let checkpoint = CheckpointHandle::default();
+    let launch = match start {
+        RunStart::Fresh(input) => definition
+            .bind(bindings, overrides, &CapabilityState::default())
+            .map(|bound| Launch::Fresh(Box::new(bound), input)),
+        RunStart::Restore(request) => BindPlan::resolve(definition.clone(), bindings, overrides)
+            .map(|plan| Launch::Restore(Box::new(plan), request)),
+    };
     let (tx, events) = mpsc::channel(QUEUE_CAPACITY);
     let (finish, terminal) = oneshot::channel();
     let launch = Some(RunDriver::new(
         definition.clone(),
         identity,
-        input,
-        bound,
+        launch,
         cancellation.clone(),
         recovery.clone(),
+        checkpoint.clone(),
         tx,
         finish,
     ));
@@ -87,6 +108,7 @@ pub(crate) fn start<O>(
         finished: None,
         cancellation,
         recovery,
+        checkpoint,
         project,
         done: false,
     }
@@ -96,6 +118,11 @@ impl<O> HarnessRunStream<O> {
     #[must_use]
     pub fn usage_recovery(&self) -> UsageRecoveryHandle {
         self.recovery.clone()
+    }
+
+    #[must_use]
+    pub fn checkpoint(&self) -> CheckpointHandle {
+        self.checkpoint.clone()
     }
 
     /// # Errors
@@ -157,6 +184,7 @@ impl<O> Stream for HarnessRunStream<O> {
             usage,
             usage_snapshot,
             pending,
+            checkpoint,
             ..
         } = result;
         let post_run = outcome.delivered();
@@ -171,6 +199,7 @@ impl<O> Stream for HarnessRunStream<O> {
                     usage,
                     usage_snapshot,
                     pending,
+                    checkpoint,
                     post_run,
                 },
             },

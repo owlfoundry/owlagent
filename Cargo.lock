@@ -822,14 +822,17 @@ dependencies = [
 name = "owlagent-harness"
 version = "0.0.0-dev"
 dependencies = [
+ "bytes",
  "futures-core",
  "futures-util",
+ "hex",
  "owlagent-core",
  "owlagent-envd-client",
  "owlagent-model",
  "owlagent-storage",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "time",
  "tokio",

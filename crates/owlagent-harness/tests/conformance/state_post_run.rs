@@ -1,15 +1,19 @@
 use std::{sync::Arc, time::Duration};
 
-use owlagent_core::{BlobIntegrity, BlobRef, BytesValue, SafeFailure};
+use owlagent_core::{BlobIntegrity, BlobRef, BytesValue, CutId, SafeFailure};
 use owlagent_harness::{
     capability::{
         CapabilityBinding, CapabilityId, CapabilityState, Namespace, PostRunContext,
         PostRunParticipant, ResourceRequirement, SettledFacts, StateCodec,
     },
+    checkpoint::{
+        BoundarySink, CheckpointCandidate, Publication, PublicationReceipt, RestoreRequest,
+    },
     run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunOverrides},
-    testing::TestRunContext,
+    testing::{TestHost, TestRunContext},
 };
 use owlagent_model::{CancellationToken, ModelFuture, testing::TestModel};
+use owlagent_storage::state::{PinId, StateBlobStore};
 use serde_json::json;
 
 use crate::common::{Events, TestCapability, bindings, failure, identity, text_builder};
@@ -102,6 +106,116 @@ fn envelope_rejects_duplicates_and_preserves_exact_ids_and_reference_closure() {
     assert!(CapabilityState::new([namespace("", 0, "")]).is_err());
     second.refs[0].expected_len = 6;
     assert!(CapabilityState::new([second]).is_err());
+}
+
+fn restore_input(content: &str) -> owlagent_harness::RunInput {
+    use owlagent_core::{Content, InputId, InputKey, InputSource};
+    owlagent_harness::RunInput {
+        key: InputKey {
+            source: InputSource::new("fixture"),
+            input_id: InputId::new(content),
+        },
+        content: vec![Content::Text(content.into())],
+    }
+}
+
+#[tokio::test]
+async fn restore_stages_all_active_codecs_and_preserves_inactive_state() {
+    for migration_fails in [true, false] {
+        let host = TestHost::new(Arc::new(TestModel::new()));
+        let checkpoint_host = host.checkpoints();
+        let first = text_builder()
+            .build()
+            .unwrap()
+            .run(
+                (),
+                restore_input("seed"),
+                host.checkpoint_bindings().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        let first = first.checkpoint.latest_candidate().unwrap();
+        let reference = checkpoint_host
+            .blobs()
+            .put(&PinId::new("fixture/source"), "opaque".into())
+            .await
+            .unwrap();
+        let mut inactive = namespace("inactive", 900, "opaque");
+        inactive.payload = BytesValue::Ref(reference.clone());
+        inactive.refs.push(reference.clone());
+        let mut one = namespace("one", 1, "old");
+        one.payload = BytesValue::Ref(reference.clone());
+        let two = namespace("two", 1, "old");
+        let mut state = first.state().clone();
+        state.capabilities = CapabilityState::new([one.clone(), two, inactive.clone()]).unwrap();
+        state
+            .extensions
+            .insert("future_optional".into(), json!({"opaque": [1, "two"]}));
+        let writer = PublicationReceipt::for_cut(&first, 0).selection;
+        let predecessor = Arc::new(
+            CheckpointCandidate::new(
+                CutId::new("fixture/predecessor"),
+                &writer,
+                first.boundary_seq() + 1,
+                first.observation_through(),
+                state,
+                first.incorporated_inputs().to_vec(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(predecessor.refs(), std::slice::from_ref(&reference));
+        assert!(matches!(
+            checkpoint_host.publish(predecessor.clone()).await,
+            Publication::Committed(_)
+        ));
+
+        let events = Events::default();
+        let mut a = TestCapability::new("one", &events);
+        a.codec = Some(Arc::new(Codec::new(&events)));
+        let mut b = TestCapability::new("two", &events);
+        let mut codec = Codec::new(&events);
+        codec.migration_fails = migration_fails;
+        b.codec = Some(Arc::new(codec));
+        let agent = text_builder()
+            .capability(Arc::new(a))
+            .capability(Arc::new(b))
+            .build()
+            .unwrap();
+        let mut request = RestoreRequest::new(predecessor.clone());
+        request.input = Some(restore_input("new"));
+        let result = agent
+            .run_from(
+                (),
+                request,
+                host.successor_bindings(&predecessor).unwrap().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        if migration_fails {
+            assert!(
+                matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "migration_failed")
+            );
+            assert_eq!(events.get(), ["migrate:one", "validate:one", "migrate:two"]);
+            assert!(result.checkpoint.latest_candidate().is_none());
+            assert_eq!(
+                checkpoint_host.head(&writer.scope).unwrap().cut_id(),
+                predecessor.cut_id()
+            );
+            assert_eq!(predecessor.state().capabilities.get(&one.id), Some(&one));
+        } else {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+            let cut = result.checkpoint.latest_candidate().unwrap();
+            assert_eq!(cut.state().capabilities.get(&inactive.id), Some(&inactive));
+            assert_eq!(cut.state().extensions, predecessor.state().extensions);
+            let active = cut.state().capabilities.get(&one.id).unwrap();
+            assert_eq!(active.version, 2);
+            assert!(
+                matches!(&active.payload, BytesValue::Ref(payload) if cut.refs().contains(payload) && payload != &reference)
+            );
+        }
+    }
 }
 
 #[test]

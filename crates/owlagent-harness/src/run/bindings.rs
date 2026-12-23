@@ -15,7 +15,11 @@ use owlagent_model::{
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
 
 use super::{
-    BudgetUsage, EgressPolicy, HostConfiguration, RunConfiguration, configuration::binding_failure,
+    BudgetUsage, EgressPolicy, HostConfiguration, RunConfiguration, boundary::BoundaryBindings,
+    configuration::binding_failure,
+};
+use crate::checkpoint::{
+    BoundarySink, CheckpointCompatibility, PublicationSelection, RestoreAuthority,
 };
 use crate::usage::{Reporters, UsageDeltaReporter, UsageReporter};
 use crate::{capability::CapabilityId, composition::DependencyValue, failure};
@@ -49,6 +53,7 @@ impl RunIdentity {
 pub enum RunUse<'a> {
     EnterRun,
     Model(&'a ModelRoute),
+    Restore(&'a owlagent_core::CutId),
     Grant {
         owner: &'a CapabilityId,
         grant: &'a str,
@@ -148,6 +153,7 @@ impl<'a> ModelBinding<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct BoundModel {
     pub(crate) model: Arc<dyn Model>,
     pub(crate) profile: ModelProfile,
@@ -169,6 +175,7 @@ pub struct RunBindings<'a> {
     pub(crate) model: ModelBinding<'a>,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) reporters: Reporters,
+    pub(crate) checkpoint: BoundaryBindings,
     pub(crate) dependencies: Option<DependencyValue>,
     pub(crate) host: HostConfiguration,
     pub(crate) parent: Option<&'a RunConfiguration>,
@@ -189,6 +196,7 @@ impl<'a> RunBindings<'a> {
             model,
             model_call_check: None,
             reporters: Reporters::default(),
+            checkpoint: BoundaryBindings::default(),
             dependencies: None,
             host: HostConfiguration::default(),
             parent: None,
@@ -244,6 +252,37 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
+    pub fn with_boundary_sink(mut self, sink: Arc<dyn BoundarySink>) -> Self {
+        self.checkpoint.sink = Some(sink);
+        self
+    }
+
+    #[must_use]
+    pub fn with_publication_selection(mut self, selection: PublicationSelection) -> Self {
+        self.checkpoint.selection = Some(selection);
+        self
+    }
+
+    /// Explicit durable behavior and output revisions supplied by the Host.
+    #[must_use]
+    pub fn with_checkpoint_compatibility(mut self, compatibility: CheckpointCompatibility) -> Self {
+        self.checkpoint.compatibility = Some(compatibility);
+        self
+    }
+
+    #[must_use]
+    pub fn with_restore_authority(mut self, authority: Arc<dyn RestoreAuthority>) -> Self {
+        self.checkpoint.restore = Some(authority);
+        self
+    }
+
+    #[must_use]
+    pub fn with_checkpoint_store(mut self, store: Arc<dyn StateBlobStore>) -> Self {
+        self.checkpoint.store = Some(store);
+        self
+    }
+
+    #[must_use]
     pub fn with_state_store(mut self, owner: CapabilityId, store: Arc<dyn StateBlobStore>) -> Self {
         self.resources.entry(owner).or_default().state_store = Some(store);
         self
@@ -256,6 +295,7 @@ impl<'a> RunBindings<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LiveRun {
     pub(crate) identity: RunIdentity,
     pub(crate) cancellation: CancellationToken,
@@ -265,6 +305,7 @@ pub(crate) struct LiveRun {
     pub(crate) model: BoundModel,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) reporters: Reporters,
+    pub(crate) checkpoint: BoundaryBindings,
 }
 
 impl LiveRun {
@@ -277,7 +318,7 @@ impl LiveRun {
             && (self.authority)(&self.identity, RunUse::Grant { owner, grant })
     }
 
-    fn model_authorized(&self) -> bool {
+    pub(crate) fn model_authorized(&self) -> bool {
         let route = &self.model.profile.route;
         self.model.model.profile().route == *route
             && (self.authority)(&self.identity, RunUse::Model(route))

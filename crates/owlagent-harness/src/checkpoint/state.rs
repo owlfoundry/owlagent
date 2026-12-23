@@ -1,0 +1,506 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use owlagent_core::{
+    BlobRef, BytesValue, CanonicalHistory, Content, CutId, ErrorKind, ExecutionId,
+    FrontierEvidence, HistoryFrontier, InputKey, LineageId, Message, OperationId, RequestPart,
+    ResponseId, RunId, SafeFailure, TargetOccurrence, validate_history,
+};
+use owlagent_model::ModelProfile;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::Value;
+
+use super::{PublicationSelection, blobs};
+use crate::{
+    capability::CapabilityState,
+    failure,
+    run::{CleanupIssue, RunDisposition},
+};
+
+/// The semantic transition protected by a cut, independent of observation delivery.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryKind {
+    ReadyForModel,
+    BeforeEffect,
+    Waiting,
+    Interrupted,
+    Terminal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointCompatibility {
+    pub definition: String,
+    pub output: String,
+}
+
+impl CheckpointCompatibility {
+    pub(crate) fn valid(&self) -> bool {
+        !self.definition.is_empty() && !self.output.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingInput {
+    pub key: InputKey,
+    pub content: Vec<Content>,
+}
+
+/// Versioned, owner-interpreted data. Explicit dependencies are never inferred from JSON.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableState {
+    pub version: u32,
+    pub payload: BytesValue,
+    pub refs: Vec<BlobRef>,
+}
+
+/// Checkpoint correlation for an already prepared effect. This record does not grant dispatch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectFrontier {
+    pub occurrence: TargetOccurrence,
+    pub target: String,
+    pub operands: Value,
+    pub proposal: Value,
+    pub decision: Value,
+    #[serde(deserialize_with = "required_option")]
+    pub execution: Option<ExecutionId>,
+    pub operation: OperationId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextModel {
+    Primary,
+    OutputRetry,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Frontier {
+    ReadyForModel {
+        reason: NextModel,
+    },
+    BeforeEffect {
+        effect: Box<EffectFrontier>,
+    },
+    Waiting,
+    Interrupted,
+    Terminal {
+        disposition: RunDisposition,
+        cleanup: Vec<CleanupIssue>,
+    },
+}
+
+impl Frontier {
+    #[must_use]
+    pub fn kind(&self) -> BoundaryKind {
+        match self {
+            Self::ReadyForModel { .. } => BoundaryKind::ReadyForModel,
+            Self::BeforeEffect { .. } => BoundaryKind::BeforeEffect,
+            Self::Waiting => BoundaryKind::Waiting,
+            Self::Interrupted => BoundaryKind::Interrupted,
+            Self::Terminal { .. } => BoundaryKind::Terminal,
+        }
+    }
+}
+
+/// Portable state at a producer frontier. Only detached data belongs here.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HarnessState {
+    #[serde(rename = "version")]
+    format: Format,
+    pub history: CanonicalHistory,
+    pub retired: Vec<ResponseId>,
+    pub capabilities: CapabilityState,
+    #[serde(rename = "owlagent.usage")]
+    pub(crate) usage: Box<crate::usage::UsageCheckpoint>,
+    #[serde(deserialize_with = "required_option")]
+    pub compatibility: Option<CheckpointCompatibility>,
+    pub model_profile: ModelProfile,
+    pub retries: u32,
+    pub frontier: Frontier,
+    #[serde(deserialize_with = "required_option")]
+    pub history_evidence: Option<FrontierEvidence>,
+    pub pending_inputs: Vec<PendingInput>,
+    pub withdrawn_inputs: Vec<InputKey>,
+    pub obligations: Vec<OperationId>,
+    pub environments: BTreeMap<String, PortableState>,
+    pub children: Vec<PortableState>,
+    pub companions: Vec<BlobRef>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+impl HarnessState {
+    #[must_use]
+    pub fn new(history: CanonicalHistory, model_profile: ModelProfile, frontier: Frontier) -> Self {
+        Self::with_usage(
+            history,
+            model_profile,
+            frontier,
+            crate::usage::UsageCheckpoint::empty(),
+        )
+    }
+
+    pub(crate) fn with_usage(
+        history: CanonicalHistory,
+        model_profile: ModelProfile,
+        frontier: Frontier,
+        usage: crate::usage::UsageCheckpoint,
+    ) -> Self {
+        Self {
+            format: Format,
+            history,
+            retired: Vec::new(),
+            capabilities: CapabilityState::default(),
+            usage: Box::new(usage),
+            compatibility: None,
+            model_profile,
+            retries: 0,
+            frontier,
+            history_evidence: None,
+            pending_inputs: Vec::new(),
+            withdrawn_inputs: Vec::new(),
+            obligations: Vec::new(),
+            environments: BTreeMap::new(),
+            children: Vec::new(),
+            companions: Vec::new(),
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn validate(&self, incorporated: &[InputKey]) -> Result<(), SafeFailure> {
+        let invalid = || state_failure("checkpoint_frontier_invalid");
+        if self
+            .capabilities
+            .namespaces()
+            .any(|namespace| namespace.id.as_str() == "owlagent.usage")
+        {
+            return Err(invalid());
+        }
+        let retired: BTreeSet<_> = self.retired.iter().cloned().collect();
+        if retired.len() != self.retired.len()
+            || self.history.scope.thread_id.as_str().is_empty()
+            || self.history.scope.lineage_id.as_str().is_empty()
+            || self.compatibility.as_ref().is_some_and(|key| !key.valid())
+            || self.obligations.iter().any(|id| id.as_str().is_empty())
+            || self.obligations.iter().collect::<BTreeSet<_>>().len() != self.obligations.len()
+        {
+            return Err(invalid());
+        }
+        let mut inputs = BTreeSet::new();
+        for input in incorporated
+            .iter()
+            .chain(&self.withdrawn_inputs)
+            .chain(self.pending_inputs.iter().map(|pending| &pending.key))
+        {
+            if input.source.as_str().is_empty()
+                || input.input_id.as_str().is_empty()
+                || !inputs.insert(input)
+            {
+                return Err(invalid());
+            }
+        }
+        if self
+            .pending_inputs
+            .iter()
+            .any(|input| input.content.is_empty())
+        {
+            return Err(invalid());
+        }
+        let incorporated: BTreeSet<_> = incorporated.iter().collect();
+        let canonical_inputs = self
+            .history
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Request(request) => Some(&request.parts),
+                Message::Response(_) => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                RequestPart::UserInput { input, .. } => Some(input),
+                _ => None,
+            });
+        if canonical_inputs
+            .into_iter()
+            .any(|input| !incorporated.contains(input))
+        {
+            return Err(invalid());
+        }
+        let history = validate_history(
+            &self.history.scope,
+            &self.history,
+            &retired,
+            self.history_evidence.as_ref(),
+        )
+        .map_err(|_| invalid())?;
+        if self.matches_frontier(history) {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+
+    fn matches_frontier(&self, history: HistoryFrontier) -> bool {
+        let sealed_request = self.history.messages.last().is_some_and(
+            |message| matches!(message, Message::Request(request) if !request.parts.is_empty()),
+        );
+        match (&self.frontier, history) {
+            (Frontier::ReadyForModel { reason }, HistoryFrontier::Complete) => {
+                sealed_request
+                    && matches!(
+                        (self.retries, reason),
+                        (0, NextModel::Primary) | (1.., NextModel::OutputRetry)
+                    )
+            }
+            (
+                Frontier::BeforeEffect { effect },
+                HistoryFrontier::PendingBatch { pending_slots, .. },
+            ) => {
+                !effect.target.is_empty()
+                    && !effect.operation.as_str().is_empty()
+                    && !effect.occurrence.path.is_empty()
+                    && effect
+                        .occurrence
+                        .path
+                        .iter()
+                        .all(|id| !id.as_str().is_empty())
+                    && !effect
+                        .execution
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().is_empty())
+                    && pending_slots.iter().any(|slot| {
+                        slot.key == effect.occurrence.call
+                            && !matches!(slot.kind, owlagent_core::PendingSlotKind::AwaitingOutput)
+                    })
+            }
+            (Frontier::Waiting, HistoryFrontier::ProviderSuspended(_)) => sealed_request,
+            (Frontier::Waiting, HistoryFrontier::PendingBatch { .. })
+            | (
+                Frontier::Interrupted,
+                HistoryFrontier::Complete
+                | HistoryFrontier::Interrupted { .. }
+                | HistoryFrontier::InterruptedPrefix(_),
+            )
+            | (
+                Frontier::Terminal {
+                    disposition: RunDisposition::Completed,
+                    ..
+                },
+                HistoryFrontier::Complete,
+            )
+            | (
+                Frontier::Terminal {
+                    disposition: RunDisposition::Suspended,
+                    ..
+                },
+                HistoryFrontier::ProviderSuspended(_) | HistoryFrontier::PendingBatch { .. },
+            )
+            | (
+                Frontier::Terminal {
+                    disposition: RunDisposition::Failed(_) | RunDisposition::Cancelled,
+                    ..
+                },
+                _,
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Format;
+
+impl Serialize for Format {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(1)
+    }
+}
+
+impl<'de> Deserialize<'de> for Format {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u32::deserialize(deserializer)? {
+            1 => Ok(Self),
+            _ => Err(de::Error::custom("unsupported checkpoint schema version")),
+        }
+    }
+}
+
+pub(crate) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+/// Immutable payload shared with the Host. The wire form is validated on decode.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "CandidateFields")]
+pub struct CheckpointCandidate(CandidateFields);
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateFields {
+    cut_id: CutId,
+    run_id: RunId,
+    lineage_id: LineageId,
+    #[serde(deserialize_with = "required_option")]
+    predecessor_cut_id: Option<CutId>,
+    base_revision: u64,
+    writer_epoch: u64,
+    boundary_seq: u64,
+    kind: BoundaryKind,
+    observation_through: u64,
+    state: HarnessState,
+    incorporated_inputs: Vec<InputKey>,
+    refs: Vec<BlobRef>,
+}
+
+impl CheckpointCandidate {
+    /// Construct a detached cut with the exact declared transitive closure.
+    ///
+    /// # Errors
+    /// Rejects incompatible scope, identity, frontier or reference evidence.
+    pub fn new(
+        cut_id: CutId,
+        selection: &PublicationSelection,
+        boundary_seq: u64,
+        observation_through: u64,
+        state: HarnessState,
+        incorporated_inputs: Vec<InputKey>,
+    ) -> Result<Self, SafeFailure> {
+        if selection.scope != state.history.scope {
+            return Err(state_failure("checkpoint_scope_mismatch"));
+        }
+        let refs = blobs::closure(&state)?;
+        Self::sealed(
+            cut_id,
+            selection,
+            boundary_seq,
+            observation_through,
+            state,
+            incorporated_inputs,
+            refs,
+        )
+    }
+
+    pub(crate) fn sealed(
+        cut_id: CutId,
+        selection: &PublicationSelection,
+        boundary_seq: u64,
+        observation_through: u64,
+        state: HarnessState,
+        incorporated_inputs: Vec<InputKey>,
+        refs: Vec<BlobRef>,
+    ) -> Result<Self, SafeFailure> {
+        Self::checked(CandidateFields {
+            cut_id,
+            run_id: selection.writer_run.clone(),
+            lineage_id: selection.scope.lineage_id.clone(),
+            predecessor_cut_id: selection.predecessor_cut_id.clone(),
+            base_revision: selection.base_revision,
+            writer_epoch: selection.writer_epoch,
+            boundary_seq,
+            kind: state.frontier.kind(),
+            observation_through,
+            state,
+            incorporated_inputs,
+            refs,
+        })
+    }
+
+    fn checked(fields: CandidateFields) -> Result<Self, SafeFailure> {
+        if fields.cut_id.as_str().is_empty()
+            || fields.run_id.as_str().is_empty()
+            || fields
+                .predecessor_cut_id
+                .as_ref()
+                .is_some_and(|id| id.as_str().is_empty() || id == &fields.cut_id)
+            || fields.writer_epoch == 0
+            || (fields.base_revision == 0) != fields.predecessor_cut_id.is_none()
+            || fields.boundary_seq == 0
+            || fields.lineage_id != fields.state.history.scope.lineage_id
+            || fields.kind != fields.state.frontier.kind()
+        {
+            return Err(state_failure("checkpoint_manifest_invalid"));
+        }
+        fields.state.validate(&fields.incorporated_inputs)?;
+        Ok(Self(fields))
+    }
+
+    #[must_use]
+    pub fn cut_id(&self) -> &CutId {
+        &self.0.cut_id
+    }
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        &self.0.run_id
+    }
+    #[must_use]
+    pub fn lineage_id(&self) -> &LineageId {
+        &self.0.lineage_id
+    }
+    #[must_use]
+    pub fn predecessor_cut_id(&self) -> Option<&CutId> {
+        self.0.predecessor_cut_id.as_ref()
+    }
+    #[must_use]
+    pub fn base_revision(&self) -> u64 {
+        self.0.base_revision
+    }
+    #[must_use]
+    pub fn writer_epoch(&self) -> u64 {
+        self.0.writer_epoch
+    }
+    #[must_use]
+    pub fn boundary_seq(&self) -> u64 {
+        self.0.boundary_seq
+    }
+    #[must_use]
+    pub fn kind(&self) -> BoundaryKind {
+        self.0.kind
+    }
+    #[must_use]
+    pub fn observation_through(&self) -> u64 {
+        self.0.observation_through
+    }
+    #[must_use]
+    pub fn state(&self) -> &HarnessState {
+        &self.0.state
+    }
+    #[must_use]
+    pub fn incorporated_inputs(&self) -> &[InputKey] {
+        &self.0.incorporated_inputs
+    }
+    #[must_use]
+    pub fn refs(&self) -> &[BlobRef] {
+        &self.0.refs
+    }
+}
+
+impl TryFrom<CandidateFields> for CheckpointCandidate {
+    type Error = &'static str;
+
+    fn try_from(fields: CandidateFields) -> Result<Self, Self::Error> {
+        if blobs::closure(&fields.state).map_err(|_| "invalid checkpoint blob closure")?
+            != fields.refs
+        {
+            return Err("invalid checkpoint blob manifest");
+        }
+        if fields.state.usage.positions(&fields.lineage_id).is_none() {
+            return Err("invalid checkpoint usage evidence");
+        }
+        Self::checked(fields).map_err(|_| "invalid checkpoint candidate")
+    }
+}
+
+pub(crate) fn state_failure(code: &str) -> SafeFailure {
+    failure(
+        ErrorKind::StateOrIntegrity,
+        code,
+        "Checkpoint state or publication could not be verified.",
+    )
+}

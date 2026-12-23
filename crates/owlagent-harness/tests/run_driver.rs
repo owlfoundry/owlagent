@@ -17,13 +17,14 @@ use owlagent_harness::{
         Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, PostRunContext,
         PostRunParticipant,
     },
+    checkpoint::{BoundaryKind, Frontier},
     composition::{JsonProjection, ModelCostPolicy, OutputCandidate, OutputContract, OutputSchema},
     run::{
         AgentContext, AttemptFacts, BindContext, BudgetLimits, HarnessObservation,
         HostConfiguration, ModelRequestFacts, ModelResponseFacts, RunDisposition, RunLimits,
         RunOverrides, StepFacts,
     },
-    testing::{TestHost, TestReporting},
+    testing::{CutFault, TestHost, TestReporting},
 };
 use owlagent_model::{
     DispatchError, DispatchFailure, FinishReason, ModelFuture, ModelStreamEvent,
@@ -889,7 +890,7 @@ async fn provider_suspension_keeps_its_hold_and_private_recovery_evidence() {
     let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
     let (_, result) =
         drain(text_agent().stream((), input(), host.bindings().0, RunOverrides::default())).await;
-    assert_eq!(failed(&result).code, "unsupported_provider_suspension");
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
     assert_eq!(result.usage.tokens.input_tokens, Some(9));
     let suspension = result.pending.suspension().unwrap();
     assert_eq!(suspension.requirements().continuation, "private");
@@ -929,6 +930,107 @@ async fn host_cancel_and_drain_returns_one_cancelled_terminal_and_no_post_run() 
     assert!(
         matches!(result.history.messages.last(), Some(Message::Response(response)) if response.status == ResponseStatus::InterruptedPrefix)
     );
+}
+
+#[tokio::test]
+async fn required_terminal_rejection_classifies_all_outcomes_after_cleanup() {
+    for case in ["completed", "suspended", "failed", "cancelled"] {
+        let (mut barrier, waiter) = StepBarrier::pair();
+        let steps = match case {
+            "suspended" => vec![
+                Step::Emit(ModelStreamEvent::Usage(usage(1, Some(9), Some(2)))),
+                Step::Emit(ModelStreamEvent::Suspended(SuspensionRequirements {
+                    predecessor: "prior".into(),
+                    continuation: "private".into(),
+                })),
+            ],
+            "cancelled" => text("prefix")
+                .into_iter()
+                .chain([Step::Pause(waiter)])
+                .collect(),
+            _ => text("accepted")
+                .into_iter()
+                .chain([finish(FinishReason::Stop)])
+                .collect(),
+        };
+        let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
+        let checkpoints = host.checkpoints();
+        checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Reject);
+        let (bindings, cancellation) = host.checkpoint_bindings();
+        let config = HostConfiguration {
+            required_boundaries: [BoundaryKind::Terminal].into_iter().collect(),
+            ..HostConfiguration::default()
+        };
+        let (builder, owner) = owners((case == "failed").then_some("attempt_exit"), true);
+        let stream = builder.build().unwrap().stream(
+            (),
+            input(),
+            bindings.with_host_configuration(config),
+            RunOverrides::default(),
+        );
+        let task = tokio::spawn(drain(stream));
+        if case == "cancelled" {
+            barrier.arrived().await.unwrap();
+            cancellation.cancel();
+        }
+        let (_, result) = task.await.unwrap();
+        let cut = result.checkpoint.latest_candidate().unwrap();
+        let Frontier::Terminal {
+            disposition,
+            cleanup,
+        } = &cut.state().frontier
+        else {
+            panic!("last offer must be a Terminal");
+        };
+        match case {
+            "completed" => assert_eq!(*disposition, RunDisposition::Completed),
+            "suspended" => {
+                assert_eq!(*disposition, RunDisposition::Suspended);
+                assert!(cut.state().history_evidence.is_some());
+                assert!(result.pending.suspension().is_some());
+            }
+            "failed" => assert!(
+                matches!(disposition, RunDisposition::Failed(f) if f.code == "attempt_exit")
+            ),
+            _ => assert_eq!(*disposition, RunDisposition::Cancelled),
+        }
+        assert!(
+            cleanup
+                .iter()
+                .all(|issue| issue.owner.as_str() != "owlagent.checkpoint")
+        );
+        assert!(
+            result
+                .outcome
+                .cleanup_issues()
+                .iter()
+                .any(|issue| { issue.owner.as_str() == "owlagent.checkpoint" && issue.required })
+        );
+        assert!(result.output.is_none() && result.public_view.is_none());
+        if case == "cancelled" {
+            assert_eq!(*result.outcome.disposition(), RunDisposition::Cancelled);
+            assert!(result.post_run.is_none());
+        } else {
+            assert_eq!(
+                failed(&result).code,
+                if case == "failed" {
+                    "attempt_exit"
+                } else {
+                    "checkpoint_rejected"
+                }
+            );
+            assert!(result.post_run.is_some());
+        }
+        assert_eq!(owner.post.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            checkpoints
+                .offers()
+                .iter()
+                .filter(|id| *id == cut.cut_id())
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
