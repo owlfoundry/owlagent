@@ -94,7 +94,10 @@ async fn overlapping_runs_isolate_scratch_and_state_while_attempts_reuse_binding
         .unwrap()
     };
     let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(bind("first").enter(), bind("second").enter())
+        tokio::join!(
+            Box::pin(bind("first").enter()),
+            Box::pin(bind("second").enter())
+        )
     })
     .await
     .unwrap();

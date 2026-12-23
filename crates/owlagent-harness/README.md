@@ -30,6 +30,28 @@ observation and retains unconfirmed evidence for reconciliation. A post-run sess
 only on terminal delivery. Use `testing::TestHost` for in-memory admissions, holds and usage
 reporting with the model crate's deterministic fixtures.
 
+## Steering and model recovery
+
+Clone `HarnessRunStream::steering()` before the first poll to retain a `SteeringHandle`.
+Submit a stable input key and submission ID with `Queued`, `BestEffortPreempt`, or
+`StrictPreempt`. The returned receipt fixes the acceptance position and handoff action;
+it does not confirm delivery to a model. Strict preemption requires a bound runtime and
+waits for an eligible handoff. Best-effort can queue instead. The readiness budget covers
+the whole offer, including hydration. The synchronous `before_accept` guard must not
+perform I/O or re-enter the Harness.
+
+After losing an acknowledgement, query `delivery` with the original source and submission
+ID. Do not assign a new ID to bypass an uncertain result. `pending_inputs` remains available
+after settlement, even without a checkpoint sink. A runtime release relinquishes only the
+foreground wait and does not cancel the retained operation.
+
+`RunBindings::with_model_recovery` opts into bounded, jittered recovery of primary model
+failures. Output-token exhaustion requires separate opt-in. A typed transient cause is not
+proof that a request was never dispatched. The driver only repeats a request with positive
+non-dispatch evidence; otherwise it needs a safe fresh projection or the Host's verification
+of the exact generation and its native effects. Unresolved evidence remains available for
+reconciliation instead of authorizing a new dispatch.
+
 ## Checkpoint and restore
 
 Bind a `BoundarySink`, `PublicationSelection`, and stable `CheckpointCompatibility` to
@@ -49,7 +71,17 @@ local diagnostics retire replaced pins. A Host can inspect `local_pin_cuts()` an
 remaining local pins with `retire_local()` without affecting durable or uncertain offers.
 
 Use `Agent::stream_from` or `Agent::run_from` (or the erased equivalents) with a Host-selected
-cut, a successor writer, and a live `RestoreAuthority`. Completed cuts require a new input.
+cut, a successor writer, and a live `RestoreAuthority`. Terminal cuts require pending or new
+input to start another model step. Supply accepted input newer than the cut as verified
+`RestoreRequest::pending` evidence, not as new input. The original submission remains
+queryable after hydration and delivery.
+
+`CheckpointCandidate::without_input` creates a detached successor. It cannot remove live
+input. The Host must prove the input was unobserved and atomically recheck that proof and
+its writer fence through `BoundarySink::claim_withdrawal`. A lost acknowledgement is
+reconciled on the same successor; it is not permission to try another cut or submit the
+withdrawn input again.
+
 Provider suspension requires `RestoreRequest::resume_usage` and authoritative reattachment
 of the original hold. Any queued input waits until the next legal request; the continued
 generation does not admit a new call. Ordinary interrupted calls close in original reply order

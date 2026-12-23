@@ -788,6 +788,7 @@ async fn truncation_is_a_model_failure_and_possible_dispatch_counts() {
         (DispatchFailure::NeverStarted, 0),
     ] {
         let model = ScriptedModel::new([Turn::Reject(DispatchError {
+            cause: None,
             failure: Box::new(error("dispatch", ErrorKind::ModelOrTransport)),
             disposition,
         })]);
@@ -1506,6 +1507,8 @@ async fn real_host_cancel_during_admission_preserves_unknown_hold_without_counti
 
 #[tokio::test]
 async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
+    use owlagent_harness::steering::{DeliveryEvidence, HandoffMode, SteeringOptions};
+
     let (model, blocked, pulls) = backpressured_model();
     let host = TestHost::new(Arc::new(model));
     let (bindings, token) = host.bindings();
@@ -1524,8 +1527,32 @@ async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
     ));
     blocked.notified().await;
     assert_eq!(pulls.load(Ordering::SeqCst), 16);
+    let handle = stream.steering();
+    let offer = steering::offer("full-queue", HandoffMode::Queued);
+    let guard_calls = AtomicUsize::new(0);
+    let receipt = handle
+        .submit(offer.clone(), SteeringOptions::default(), |_| {
+            guard_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
     token.cancel();
     host.wait_for_reports(1).await;
+    assert_eq!(
+        handle.delivery(&receipt.input.source, &receipt.submission_id),
+        DeliveryEvidence::Pending(receipt.clone())
+    );
+    assert_eq!(
+        handle
+            .submit(offer, SteeringOptions::default(), |_| panic!(
+                "lost receipt runs no guard"
+            ))
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(guard_calls.load(Ordering::SeqCst), 1);
     let mut last = 1;
     let mut terminal = false;
     while let Some(event) = stream.next().await {
@@ -1609,3 +1636,5 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
 
 #[path = "run_driver/review.rs"]
 mod review;
+#[path = "run_driver/steering.rs"]
+mod steering;

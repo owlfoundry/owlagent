@@ -2,9 +2,12 @@ use owlagent_core::{ErrorKind, SafeFailure};
 use reqwest::StatusCode;
 use serde_json::Value;
 
-use crate::{DispatchError, DispatchFailure, LocatorTarget, Rejection, stream::protocol};
+use crate::{
+    DispatchError, DispatchFailure, LocatorTarget, PrimaryFailureCause, PrimaryFailureKind,
+    Rejection, stream::protocol,
+};
 
-use super::super::http::non_consumption_envelope;
+use super::super::http::{http_cause, non_consumption_envelope};
 
 use super::lower::{InputSource, ResponsesRequest};
 
@@ -165,6 +168,10 @@ pub(super) fn error(
     rejection: Option<Rejection>,
 ) -> DispatchError {
     DispatchError {
+        cause: status.map(|status| http_cause(status, code)).or_else(|| {
+            (rejection == Some(Rejection::Availability))
+                .then_some(PrimaryFailureCause::new(PrimaryFailureKind::Availability))
+        }),
         failure: Box::new(failure(
             status,
             code,

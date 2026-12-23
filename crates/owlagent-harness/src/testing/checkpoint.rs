@@ -4,7 +4,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use owlagent_core::{BatchId, BlobRef, Content, CutId, HistoryScope, ResponseId, SafeFailure};
+use owlagent_core::{
+    BatchId, BlobRef, Content, CutId, HistoryScope, InputKey, ResponseId, SafeFailure,
+};
 use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError, StoreFuture,
@@ -17,9 +19,11 @@ use tokio::sync::{Barrier, Notify};
 use crate::{
     checkpoint::{
         BoundaryKind, BoundarySink, CheckpointCandidate, DeferredClaim, Publication,
-        PublicationReceipt, PublicationSelection, state_failure,
+        PublicationReceipt, PublicationSelection, RestorePendingInput, WithdrawalCandidate,
+        WithdrawalProof, state_failure,
     },
     run::RunIdentity,
+    steering::AdmissionRecord,
     tools::{
         AcceptedFeedback, ApprovalDecision, DeferredBatch, DeferredBinding, DeferredFeedback,
         DeferredVerification, ExternalResult, ReplayEligibility,
@@ -46,6 +50,17 @@ struct Head {
 type BatchKey = (HistoryScope, ResponseId, BatchId);
 
 #[derive(Default)]
+struct InputFacts {
+    version: u64,
+    accepted: BTreeMap<InputKey, AdmissionRecord>,
+    incorporated: BTreeSet<InputKey>,
+    disclosed: BTreeSet<InputKey>,
+    withdrawn: BTreeSet<InputKey>,
+    proofs: BTreeMap<String, WithdrawalProof>,
+    withdrawal_unknown: bool,
+}
+
+#[derive(Default)]
 struct Transactions {
     heads: BTreeMap<HistoryScope, Head>,
     retained: BTreeMap<CutId, (Arc<CheckpointCandidate>, PublicationReceipt)>,
@@ -53,6 +68,7 @@ struct Transactions {
     faults: BTreeMap<BoundaryKind, CutFault>,
     offers: Vec<CutId>,
     claims: BTreeMap<BatchKey, (Vec<AcceptedFeedback>, PublicationReceipt)>,
+    input_facts: BTreeMap<HistoryScope, InputFacts>,
     uncertain_claims: BTreeSet<BatchKey>,
     claim_barrier: Option<Arc<Barrier>>,
     revoked: bool,
@@ -133,6 +149,13 @@ impl TestCheckpoints {
         predecessor: Option<&CheckpointCandidate>,
     ) -> Result<PublicationSelection, SafeFailure> {
         let mut state = self.transaction();
+        if state
+            .input_facts
+            .get(&identity.history)
+            .is_some_and(|facts| facts.withdrawal_unknown)
+        {
+            return Err(conflict());
+        }
         let mut selection = PublicationSelection {
             scope: identity.history.clone(),
             writer_run: identity.run_id.clone(),
@@ -191,8 +214,33 @@ impl TestCheckpoints {
         identity: &RunIdentity,
         selection: &PublicationSelection,
         cut: &CheckpointCandidate,
+        pending: &[RestorePendingInput],
     ) -> Result<(), SafeFailure> {
         let state = self.transaction();
+        let facts = state.input_facts.get(&identity.history);
+        let records = cut.state().admissions.as_deref().unwrap_or_default();
+        let represented = |record: &AdmissionRecord| records.contains(record);
+        if facts.is_some_and(|facts| {
+            facts.withdrawal_unknown
+                || facts.accepted.values().any(|record| {
+                    !represented(record) && !pending.iter().any(|delta| delta.record == *record)
+                })
+                || cut.state().pending_inputs.iter().any(|input| {
+                    facts.incorporated.contains(&input.key)
+                        || facts.disclosed.contains(&input.key)
+                        || facts.withdrawn.contains(&input.key)
+                })
+        }) || pending.iter().any(|delta| {
+            let input = &delta.record.receipt.input;
+            facts.is_none_or(|facts| {
+                facts.accepted.get(input) != Some(&delta.record)
+                    || (!represented(&delta.record)
+                        && (facts.incorporated.contains(input) || facts.disclosed.contains(input)))
+                    || facts.withdrawn.contains(input)
+            })
+        }) {
+            return Err(conflict());
+        }
         let head = state.heads.get(&identity.history).ok_or_else(conflict)?;
         let (retained, receipt) = state.retained.get(cut.cut_id()).ok_or_else(conflict)?;
         let selected = if let Some(batch) = &cut.state().deferred {
@@ -211,6 +259,128 @@ impl TestCheckpoints {
         } else {
             Err(conflict())
         }
+    }
+
+    /// Fixture Host guard: one current writer records acceptance before Enqueue is observable.
+    ///
+    /// # Errors
+    /// Rejects a stale writer, a prior input, or uncertain withdrawal.
+    pub fn accept_steering(
+        &self,
+        identity: &RunIdentity,
+        admission: &AdmissionRecord,
+    ) -> Result<(), SafeFailure> {
+        let receipt = &admission.receipt;
+        let mut state = self.transactions.try_lock().map_err(|_| conflict())?;
+        if state
+            .heads
+            .get(&identity.history)
+            .is_none_or(|head| head.writer.writer_run != identity.run_id)
+        {
+            return Err(conflict());
+        }
+        let facts = state
+            .input_facts
+            .entry(identity.history.clone())
+            .or_default();
+        if facts.withdrawal_unknown
+            || facts.withdrawn.contains(&receipt.input)
+            || facts.accepted.contains_key(&receipt.input)
+        {
+            return Err(conflict());
+        }
+        facts.version += 1;
+        facts
+            .accepted
+            .insert(receipt.input.clone(), admission.clone());
+        Ok(())
+    }
+
+    /// Fixture Host observation or incorporation; uses the same transaction as withdrawal.
+    ///
+    /// # Errors
+    /// Rejects fenced writers and permanently excluded input.
+    pub fn record_input(
+        &self,
+        identity: &RunIdentity,
+        key: &InputKey,
+        disclosed: bool,
+    ) -> Result<(), SafeFailure> {
+        let mut state = self.transaction();
+        if state
+            .heads
+            .get(&identity.history)
+            .is_none_or(|head| head.writer.writer_run != identity.run_id)
+        {
+            return Err(conflict());
+        }
+        let facts = state
+            .input_facts
+            .entry(identity.history.clone())
+            .or_default();
+        if facts.withdrawal_unknown || facts.withdrawn.contains(key) {
+            return Err(conflict());
+        }
+        facts.version += 1;
+        if disclosed {
+            facts.disclosed.insert(key.clone());
+        } else {
+            facts.incorporated.insert(key.clone());
+        }
+        Ok(())
+    }
+
+    /// Prepare a detached withdrawal proof and a proposed next fence, without selecting it.
+    ///
+    /// # Errors
+    /// Rejects non-current cuts, observed input, and unresolved withdrawal.
+    pub fn prove_withdrawal(
+        &self,
+        cut: &CheckpointCandidate,
+        key: &InputKey,
+        next: &RunIdentity,
+    ) -> Result<(WithdrawalProof, PublicationSelection), SafeFailure> {
+        let mut state = self.transaction();
+        let head = state.heads.get(&next.history).ok_or_else(conflict)?;
+        if head.current.as_ref() != Some(cut.cut_id())
+            || cut.run_id() != &head.writer.writer_run
+            || cut.writer_epoch() != head.writer.writer_epoch
+            || cut.state().history.scope != next.history
+            || next.principal != "test-host"
+        {
+            return Err(conflict());
+        }
+        let selection = PublicationSelection {
+            scope: next.history.clone(),
+            writer_run: next.run_id.clone(),
+            predecessor_cut_id: Some(cut.cut_id().clone()),
+            base_revision: head.revision,
+            writer_epoch: head
+                .writer
+                .writer_epoch
+                .checked_add(1)
+                .ok_or_else(conflict)?,
+        };
+        let facts = state.input_facts.entry(next.history.clone()).or_default();
+        if facts.withdrawal_unknown
+            || facts.disclosed.contains(key)
+            || facts.withdrawn.contains(key)
+        {
+            return Err(conflict());
+        }
+        let proof = WithdrawalProof {
+            scope: next.history.clone(),
+            cut_id: cut.cut_id().clone(),
+            input: key.clone(),
+            writer_run: cut.run_id().clone(),
+            writer_epoch: cut.writer_epoch(),
+            admission_watermark: facts.version,
+            evidence_id: uuid::Uuid::new_v4().to_string(),
+        };
+        facts
+            .proofs
+            .insert(proof.evidence_id.clone(), proof.clone());
+        Ok((proof, selection))
     }
 
     pub fn synchronize_claims(&self, contenders: usize) {
@@ -270,6 +440,13 @@ impl TestCheckpoints {
             self.resume.notified().await;
         }
         let mut state = self.transaction();
+        if state
+            .input_facts
+            .get(&cut.state().history.scope)
+            .is_some_and(|facts| facts.withdrawal_unknown)
+        {
+            return Publication::Rejected(conflict());
+        }
         let Some(batch) = &cut.state().deferred else {
             return Publication::Rejected(conflict());
         };
@@ -381,6 +558,82 @@ impl TestCheckpoints {
 }
 
 impl BoundarySink for TestCheckpoints {
+    fn claim_withdrawal(&self, candidate: &WithdrawalCandidate) -> ModelFuture<'_, Publication> {
+        let cut = candidate.cut().clone();
+        let proof = candidate.proof().clone();
+        Box::pin(async move {
+            let fault = {
+                let mut tx = self.transaction();
+                tx.offers.push(cut.cut_id().clone());
+                tx.faults.remove(&cut.kind())
+            };
+            if fault == Some(CutFault::Pause) {
+                self.arrived.notify_one();
+                self.resume.notified().await;
+            }
+            let mut tx = self.transaction();
+            let reject = || Publication::Rejected(conflict());
+            if let Some((prior, receipt)) = tx.retained.get(cut.cut_id()) {
+                return if **prior == *cut {
+                    Publication::Committed(receipt.clone())
+                } else {
+                    reject()
+                };
+            }
+            let Some(head) = tx.heads.get(&proof.scope) else {
+                return reject();
+            };
+            if head.current.as_ref() != Some(&proof.cut_id)
+                || head.revision != cut.base_revision()
+                || head.writer.writer_run != proof.writer_run
+                || head.writer.writer_epoch != proof.writer_epoch
+                || proof.writer_epoch.checked_add(1) != Some(cut.writer_epoch())
+                || tx.revoked
+            {
+                return reject();
+            }
+            let Some(revision) = head.revision.checked_add(1) else {
+                return reject();
+            };
+            let Some(facts) = tx.input_facts.get_mut(&proof.scope) else {
+                return reject();
+            };
+            if facts.withdrawal_unknown
+                || facts.version != proof.admission_watermark
+                || facts.disclosed.contains(&proof.input)
+                || facts.withdrawn.contains(&proof.input)
+                || facts.proofs.get(&proof.evidence_id) != Some(&proof)
+            {
+                return reject();
+            }
+            if matches!(fault, Some(CutFault::Reject | CutFault::Decline)) {
+                return reject();
+            }
+            if fault == Some(CutFault::Unknown) {
+                facts.withdrawal_unknown = true;
+                return Publication::Unknown(conflict());
+            }
+            facts.withdrawn.insert(proof.input);
+            facts.version += 1;
+            let receipt = PublicationReceipt::for_cut(&cut, revision);
+            tx.heads.insert(
+                proof.scope,
+                Head {
+                    writer: receipt.selection.clone(),
+                    current: Some(cut.cut_id().clone()),
+                    revision,
+                    sequence: cut.boundary_seq(),
+                },
+            );
+            tx.retained
+                .insert(cut.cut_id().clone(), (cut, receipt.clone()));
+            if fault == Some(CutFault::LoseAck) {
+                Publication::Unknown(conflict())
+            } else {
+                Publication::Committed(receipt)
+            }
+        })
+    }
     fn supports_deferred_claim(&self) -> bool {
         true
     }
@@ -464,6 +717,13 @@ impl BoundarySink for TestCheckpoints {
             }
             let mut tx = self.transaction();
             let id = cut.cut_id();
+            if tx
+                .input_facts
+                .get(&cut.state().history.scope)
+                .is_some_and(|facts| facts.withdrawal_unknown)
+            {
+                return Publication::Rejected(conflict());
+            }
             if let Some((prior, receipt)) = tx.retained.get(id) {
                 return if **prior == *cut {
                     Publication::Committed(receipt.clone())
@@ -742,6 +1002,50 @@ mod tests {
         ));
         assert_eq!(host.publish(b3).await, receipt);
         assert_eq!(host.head(&writer.scope).unwrap().cut_id(), b5.cut_id());
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cannot_leave_an_empty_ready_frontier_or_target_duplicate_input() {
+        use crate::checkpoint::PendingInput;
+
+        let host = TestCheckpoints::default();
+        let writer = identity("original");
+        let selection = host.select(&writer, None).unwrap();
+        let cut = candidate(&selection, 1, "ready", "only input");
+        let input = &cut.incorporated_inputs()[0];
+        assert!(matches!(
+            host.publish(cut.clone()).await,
+            Publication::Committed(_)
+        ));
+        let (proof, successor) = host
+            .prove_withdrawal(&cut, input, &identity("successor"))
+            .unwrap();
+        assert!(
+            cut.without_input(input, proof, &successor, CutId::new("empty"), 1)
+                .is_err()
+        );
+        let mut state = cut.state().clone();
+        state.pending_inputs.push(PendingInput {
+            key: input.clone(),
+            content: vec![Content::Text("duplicate".into())],
+        });
+        assert!(
+            CheckpointCandidate::new(
+                CutId::new("duplicate"),
+                &selection,
+                2,
+                7,
+                state,
+                vec![input.clone()]
+            )
+            .is_err()
+        );
+        host.record_input(&writer, input, true).unwrap();
+        assert!(
+            host.prove_withdrawal(&cut, input, &identity("successor"))
+                .is_err()
+        );
+        assert_eq!(host.head(&writer.history).unwrap().cut_id(), cut.cut_id());
     }
 
     #[test]

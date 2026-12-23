@@ -315,6 +315,11 @@ impl RunDriver {
                 owner
             }
         };
+        let wait = self.steering.wait(if matches!(owner, Owner::Runtime(_)) {
+            crate::steering::WaitKind::Runtime
+        } else {
+            crate::steering::WaitKind::Blocker
+        });
         let live = live.clone();
         Ok(Box::pin(async move {
             let evidence = match owner {
@@ -333,6 +338,7 @@ impl RunDriver {
                         &admission.effect,
                         control,
                         release_at.expect("transferred invocation has a wait policy"),
+                        &wait.token,
                     )
                     .await;
                     return (position, evidence);
@@ -1027,6 +1033,10 @@ async fn select_owner(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the foreground wait retains the exact owner and wait fence"
+)]
 async fn wait_runtime(
     runtime: &dyn crate::tools::ToolExecutionRuntime,
     live: &LiveRun,
@@ -1035,6 +1045,7 @@ async fn wait_runtime(
     effect: &EffectFrontier,
     control: ExecutionControl,
     wait_until: Instant,
+    release: &CancellationToken,
 ) -> EffectEvidence {
     let now = tokio::time::Instant::now().into_std();
     let deadline = live.configuration.limits().deadline;
@@ -1044,6 +1055,7 @@ async fn wait_runtime(
             _ = interrupted(&live.cancellation, deadline) => {
                 let _ = tokio::time::timeout(OWNER_CONTACT, runtime.cancel(&control)).await;
             }
+            () = release.cancelled() => (),
             _ = tokio::time::timeout_at(wait_until.into(), runtime.wait(&control, wait_until)) => (),
         }
     }

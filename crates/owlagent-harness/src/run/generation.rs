@@ -45,7 +45,7 @@ pub(super) enum GenerationEnd {
 
 #[derive(Clone, Copy)]
 pub(super) enum GenerationPurpose<'a> {
-    Primary,
+    Primary(&'a CancellationToken),
     Review {
         occurrence: &'a TargetOccurrence,
         deadline: Instant,
@@ -142,12 +142,13 @@ impl RunDriver {
             limits: GenerationLimits::default(),
             authorize_reuse: None,
         };
-        let cancellation = run.cancellation.child_token();
-        let primary = matches!(purpose, GenerationPurpose::Primary);
-        let deadline = match purpose {
-            GenerationPurpose::Primary => run.configuration.limits().deadline,
-            GenerationPurpose::Review { deadline, .. } => Some(deadline),
+        let primary = matches!(purpose, GenerationPurpose::Primary(_));
+        let (parent, deadline) = match purpose {
+            GenerationPurpose::Primary(attempt) => (attempt, run.configuration.limits().deadline),
+            GenerationPurpose::Review { deadline, .. } => (&run.cancellation, Some(deadline)),
         };
+        // Drain contacts the producer after cancellation rather than dropping the owning future.
+        let cancellation = CancellationToken::new();
         let continued = matches!(&request.path, GenerationPath::ProviderContinuation(_));
         let mut initial_usage = UsageAccumulatorState::default();
         let started = {
@@ -176,7 +177,7 @@ impl RunDriver {
                 started
             }
         };
-        let mut drain = Drain::new(&run.cancellation, &cancellation, deadline);
+        let mut drain = Drain::new(parent, &cancellation, deadline);
         let admission: &dyn GenerationAdmission = if continued {
             &ContinuationAdmission
         } else {
@@ -219,6 +220,15 @@ impl RunDriver {
                 return Err(drain.interruption.unwrap_or(*error.failure));
             }
             Ok(Err(error)) => {
+                if primary {
+                    self.primary_work.failed =
+                        drain.interruption.is_none() || error.cause.is_some();
+                    self.primary_work.cause = error.cause;
+                    self.primary_work.rejection = error.rejection;
+                    self.primary_work.evidence = error.evidence.as_deref().cloned();
+                    self.primary_work.producer_settled =
+                        error.cleanup_failure.is_none() && error.reuse.is_none();
+                }
                 let had_evidence = error.evidence.is_some();
                 let evidence = error.evidence.as_deref();
                 if let Some(evidence) = evidence {
@@ -270,7 +280,11 @@ impl RunDriver {
                 }
                 // A reuse proof owns the original reservation. This driver never starts a replay.
                 drop(error.reuse);
-                return Err(drain.interruption.unwrap_or(*error.failure));
+                return Err(if primary && error.cause.is_some() {
+                    *error.failure
+                } else {
+                    drain.interruption.unwrap_or(*error.failure)
+                });
             }
             Err(error) => {
                 let unfenced = self.retain_unfenced(&expected);
@@ -414,6 +428,23 @@ impl RunDriver {
             }
         }
         let outcome = model.collect().await;
+        if primary {
+            self.primary_work.failed = !continued
+                && matches!(outcome.disposition, StreamDisposition::Interrupted { .. })
+                && (drain.interruption.is_none() || outcome.cause.is_some());
+            self.primary_work.cause = outcome.cause;
+            self.primary_work.evidence = Some(outcome.evidence.clone());
+            self.primary_work.producer_settled = outcome.cleanup_failure.is_none();
+            self.primary_work.plain = match &outcome.disposition {
+                StreamDisposition::Completed(candidate) => {
+                    super::recovery::plain_prefix(&candidate.parts)
+                }
+                StreamDisposition::Interrupted { prefix, .. } => {
+                    super::recovery::plain_prefix(prefix)
+                }
+                StreamDisposition::Suspended(_) => false,
+            };
+        }
         let metadata = &outcome.metadata;
         if continued {
             self.history_evidence = None;
@@ -474,7 +505,11 @@ impl RunDriver {
                 if let Err(error) = final_record {
                     self.model_cleanup(error);
                 }
-                Err(drain.interruption.unwrap_or(failure))
+                Err(if primary && !continued && outcome.cause.is_some() {
+                    failure
+                } else {
+                    drain.interruption.unwrap_or(failure)
+                })
             }
             StreamDisposition::Suspended(suspension) => {
                 if primary {
@@ -647,11 +682,11 @@ fn new_record(
         selected_model_id: Some(binding.route.model_id.clone()),
         lineage_id: run.identity.history.lineage_id.clone(),
         source: match purpose {
-            GenerationPurpose::Primary => ModelUsageSource::Primary,
+            GenerationPurpose::Primary(_) => ModelUsageSource::Primary,
             GenerationPurpose::Review { .. } => ModelUsageSource::Review,
         },
         tool: match purpose {
-            GenerationPurpose::Primary => None,
+            GenerationPurpose::Primary(_) => None,
             GenerationPurpose::Review { occurrence, .. } => Some(occurrence.clone()),
         },
         usage: RequestUsage::default(),

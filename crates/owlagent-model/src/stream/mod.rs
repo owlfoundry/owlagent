@@ -269,6 +269,13 @@ pub enum ModelStreamEvent<S = ()> {
     },
     Suspended(#[serde(skip_serializing)] S),
     Interrupted(SafeFailure),
+    /// Adapter-only terminal evidence. The consumer sees `Interrupted` and reads the cause
+    /// from the settled stream outcome.
+    #[serde(skip)]
+    InterruptedWithCause {
+        failure: SafeFailure,
+        cause: crate::PrimaryFailureCause,
+    },
 }
 
 pub type ProviderEvent = ModelStreamEvent<SuspensionRequirements>;

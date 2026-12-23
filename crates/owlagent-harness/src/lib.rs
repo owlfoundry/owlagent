@@ -19,7 +19,7 @@ pub use run::{
 pub mod tools;
 
 /// Boundary for strict Immediate Steering and its `before_accept` guard.
-pub mod steering {}
+pub mod steering;
 
 /// Boundary for child runs and subagent snapshots.
 pub mod subagents {}

@@ -255,6 +255,7 @@ impl BindPlan {
             dependencies,
             model,
             model_call_check: bindings.model_call_check,
+            model_recovery: bindings.model_recovery,
             reporters: bindings.reporters,
             checkpoint: bindings.checkpoint,
             execution: bindings.execution,
@@ -527,11 +528,20 @@ impl EnteredRun {
     pub(super) async fn hooks(
         &mut self,
         entry: Entry<'_>,
+        entered: Option<&mut usize>,
+    ) -> Result<(), SafeFailure> {
+        self.hooks_with(entry, entered, None).await
+    }
+
+    pub(super) async fn hooks_with(
+        &mut self,
+        entry: Entry<'_>,
         mut entered: Option<&mut usize>,
+        attempt: Option<&CancellationToken>,
     ) -> Result<(), SafeFailure> {
         let live = &self.0.live;
         let deadline = live.configuration.limits().deadline;
-        let token = &live.cancellation;
+        let token = attempt.unwrap_or(&live.cancellation);
         for bound in &mut self.0.owners {
             check_running(token, deadline)?;
             let owner = &self.0.definition.0.capabilities[bound.index];
@@ -555,7 +565,7 @@ impl EnteredRun {
                 result = hook => match result {
                     Ok(()) => {},
                     Err(error) if token.is_cancelled() => {
-                        self.1 = Some(error);
+                        if live.cancellation.is_cancelled() { self.1 = Some(error); }
                         return check_running(token, deadline);
                     }
                     Err(error) => return Err(error),

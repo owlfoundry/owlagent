@@ -1786,6 +1786,7 @@ async fn fallback_preserves_uncertain_post_and_keeps_auth_reuse_same_generation(
     }
 
     let primary = ScriptedModel::new([Turn::Reject(DispatchError {
+        cause: None,
         failure: Box::new(common::failure("credentials_rejected")),
         disposition: DispatchFailure::ReplayableNeverStarted,
     })]);

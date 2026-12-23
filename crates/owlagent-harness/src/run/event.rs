@@ -30,6 +30,7 @@ pub struct EventHeader {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HarnessObservation {
     RunStarted,
+    SteeringAccepted(crate::steering::SteeringReceipt),
     ModelRequest {
         attempt: ModelAttemptId,
         call_id: ModelCallId,
@@ -75,6 +76,8 @@ pub struct HarnessRunResult<O> {
     pub pending: PendingUsage,
     pub execution_obligations: Vec<crate::tools::ExecutionObligation>,
     pub checkpoint: crate::checkpoint::CheckpointHandle,
+    pub steering: crate::steering::SteeringHandle,
+    pub unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub post_run: Option<PostRunSession>,
     pub deferred: Option<crate::tools::DeferredToolRequests>,
 }

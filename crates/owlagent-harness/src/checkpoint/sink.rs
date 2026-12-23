@@ -81,6 +81,19 @@ pub trait BoundarySink: Send + Sync {
     /// Look up evidence of the original offer without reissuing the write.
     fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication>;
 
+    /// In one Host CAS recheck head, writer epoch, admission watermark, and current
+    /// non-disclosure proof, select this successor, and permanently fence redelivery
+    /// while retaining the original acceptance. Unknown must fence both writers until
+    /// `reconcile` resolves this exact cut. A regular `publish` is not a withdrawal.
+    fn claim_withdrawal(
+        &self,
+        _withdrawal: &super::WithdrawalCandidate,
+    ) -> ModelFuture<'_, Publication> {
+        Box::pin(async {
+            Publication::Rejected(state_failure("checkpoint_withdrawal_unsupported"))
+        })
+    }
+
     /// Explicit opt-in to the atomic deferred claim protocol.
     fn supports_deferred_claim(&self) -> bool {
         false

@@ -170,16 +170,37 @@ async fn cold_mixed_before_effect_restore_closes_missing_output_without_replay()
             cut.state().history.scope.thread_id.clone(),
             Arc::new(|_, _| true),
         )));
+    let mut restore = RestoreRequest::new(Arc::new(cut));
+    let input = steering_offer(
+        "after-effect",
+        owlagent_harness::steering::HandoffMode::Queued,
+    )
+    .input;
+    let input_key = input.key.clone();
+    restore.input = Some(input);
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(Arc::new(cut)),
-            bindings,
-            RunOverrides::default(),
-        )
+        .run_from((), restore, bindings, RunOverrides::default())
         .await
         .unwrap();
     assert_eq!(restored.output.as_deref(), Some("restored output"));
+    let terminal = restored.checkpoint.latest_candidate().unwrap();
+    let order: Vec<_> = terminal
+        .state()
+        .history
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Request(request) => Some(request.parts.iter()),
+            Message::Response(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            RequestPart::ToolReturn(_) => Some("reply"),
+            RequestPart::UserInput { input, .. } if input == &input_key => Some("new input"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["reply", "reply", "new input", "reply"]);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         disposition(&reply_group(&restored, 0)[0]),
@@ -401,4 +422,424 @@ async fn ownership_is_rechecked_after_foreground_release_and_after_async_output_
         );
         assert_eq!(disposition(&replies[2]), &CallDisposition::Returned);
     }
+}
+
+fn steering_offer(
+    name: &str,
+    mode: owlagent_harness::steering::HandoffMode,
+) -> owlagent_harness::steering::SteeringAdmission {
+    let mut input = input();
+    input.key.input_id = InputId::new(name);
+    owlagent_harness::steering::SteeringAdmission {
+        input,
+        mode,
+        submission_id: owlagent_core::SubmissionId::new(name),
+    }
+}
+
+#[tokio::test]
+async fn steering_during_output_tool_validation_suppresses_before_reply_group_closes() {
+    use owlagent_harness::steering::{HandoffAction, HandoffMode, SteeringOptions};
+    use tokio::sync::oneshot;
+
+    for steer in [false, true] {
+        let (arrived, observed) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let latch = std::sync::Mutex::new(Some((arrived, released)));
+        let output = OutputContract::with_async_validator(
+            output_schema(),
+            |candidate| match candidate {
+                OutputCandidate::Tool { arguments, .. } => {
+                    Ok(arguments["answer"].as_str().unwrap().to_owned())
+                }
+                _ => unreachable!(),
+            },
+            move |_| {
+                let pair = latch.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some((arrived, released)) = pair {
+                        arrived.send(()).unwrap();
+                        released.await.unwrap();
+                    }
+                    Ok(())
+                })
+            },
+            |_| None,
+        );
+        let agent = builder().output(output).build().unwrap();
+        let host = TestHost::new(model([output_turn("old"), output_turn("new")]));
+        let stream = agent.stream((), input(), host.bindings().0, RunOverrides::default());
+        let handle = stream.steering();
+        let task = tokio::spawn(stream.collect());
+        observed.await.unwrap();
+        let offer = steering_offer("output-fence", HandoffMode::Queued);
+        if steer {
+            let receipt = handle
+                .submit(offer.clone(), SteeringOptions::default(), |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(receipt.action, HandoffAction::Queue);
+        }
+        release.send(()).unwrap();
+        let result = task.await.unwrap().unwrap();
+        let group = reply_group(&result, 0);
+        assert_eq!(
+            disposition(&group[0]),
+            &CallDisposition::Output(if steer {
+                OutputSettlement::Suppressed
+            } else {
+                OutputSettlement::Selected
+            })
+        );
+        if steer {
+            assert!(
+                matches!(&group[1], RequestPart::UserInput { input, .. } if input == &offer.input.key)
+            );
+        } else {
+            assert_eq!(
+                handle
+                    .submit(offer, SteeringOptions::default(), |_| panic!(
+                        "closed guard"
+                    ))
+                    .await
+                    .unwrap_err()
+                    .code,
+                "run_not_active"
+            );
+        }
+        assert_eq!(
+            result.output.as_deref(),
+            Some(if steer { "new" } else { "old" })
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_wait_does_not_cancel_and_does_not_carry_to_the_next_batch() {
+    use owlagent_harness::steering::{HandoffAction, HandoffMode, SteeringOptions};
+
+    let old = Arc::new(Latch::default());
+    let next = Arc::new(Latch::default());
+    let runtime = Arc::new(TestExecution::default());
+    let agent = builder()
+        .output(output_contract())
+        .tool(latched("old", OrderingPolicy::Independent, &old, true))
+        .tool(latched("next", OrderingPolicy::Independent, &next, true))
+        .build()
+        .unwrap();
+    let model = model([mixed(&["old"]), mixed(&["next"])]);
+    let host = TestHost::new(model.clone()).with_execution(runtime, true);
+    let stream = agent.stream((), input(), host.bindings().0, RunOverrides::default());
+    let handle = stream.steering();
+    let task = tokio::spawn(stream.collect());
+    started(&old).await;
+    let receipt = handle
+        .submit(
+            steering_offer("release", HandoffMode::StrictPreempt),
+            SteeringOptions::default(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.action, HandoffAction::ReleaseWait);
+    started(&next).await;
+    assert!(!task.is_finished());
+    next.release.notify_one();
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(model.received().len(), 2);
+    assert_eq!(old.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(next.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        disposition(&reply_group(&result, 0)[1]),
+        CallDisposition::Retained { .. }
+    ));
+    assert_eq!(
+        disposition(&reply_group(&result, 1)[1]),
+        &CallDisposition::Returned
+    );
+    old.release.notify_one();
+}
+
+type HookLatch = std::sync::Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+>;
+
+struct ResponseLatch {
+    wait: HookLatch,
+    exit: HookLatch,
+    exits: AtomicUsize,
+    id: owlagent_harness::capability::CapabilityId,
+}
+
+impl owlagent_harness::capability::Capability for ResponseLatch {
+    fn id(&self) -> &owlagent_harness::capability::CapabilityId {
+        &self.id
+    }
+
+    fn on_model_response<'a>(
+        &'a self,
+        _: owlagent_harness::run::AgentContext<'a>,
+        _: &'a owlagent_harness::run::ModelResponseFacts,
+    ) -> owlagent_model::ModelFuture<'a, Result<(), SafeFailure>> {
+        let wait = self.wait.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((arrived, release)) = wait {
+                arrived.send(()).unwrap();
+                let _ = release.await;
+            }
+            Ok(())
+        })
+    }
+
+    fn on_attempt_exit<'a>(
+        &'a self,
+        _: owlagent_harness::run::AgentContext<'a>,
+        _: &'a owlagent_harness::run::AttemptFacts,
+    ) -> owlagent_model::ModelFuture<'a, Result<(), SafeFailure>> {
+        self.exits.fetch_add(1, Ordering::SeqCst);
+        let exit = self.exit.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((arrived, release)) = exit {
+                arrived.send(()).unwrap();
+                release.await.unwrap();
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn preempt_and_response_commit_order_tool_dispatch() {
+    use owlagent_harness::steering::{HandoffAction, HandoffMode, SteeringOptions};
+    use tokio::sync::oneshot;
+
+    for preempt_wins in [true, false] {
+        let (arrived, observed) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let (exit_started, exiting) = oneshot::channel();
+        let (finish_exit, wait_to_finish) = oneshot::channel();
+        let capability = Arc::new(ResponseLatch {
+            wait: std::sync::Mutex::new(Some((arrived, released))),
+            exit: std::sync::Mutex::new(preempt_wins.then_some((exit_started, wait_to_finish))),
+            exits: AtomicUsize::new(0),
+            id: owlagent_harness::capability::CapabilityId::new("response-latch"),
+        });
+        let tool = Arc::new(Latch::default());
+        let agent = builder()
+            .output(output_contract())
+            .capability(capability.clone())
+            .tool(latched("first", OrderingPolicy::Independent, &tool, true))
+            .build()
+            .unwrap();
+        let host = TestHost::new(model([mixed(&["first"]), output_turn("new")]))
+            .with_execution(Arc::new(TestExecution::default()), true);
+        let stream = agent.stream((), input(), host.bindings().0, RunOverrides::default());
+        let handle = stream.steering();
+        let task = tokio::spawn(stream.collect());
+        observed.await.unwrap();
+        let steering = steering_offer("response", HandoffMode::StrictPreempt);
+        if preempt_wins {
+            let receipt = handle
+                .submit(steering, SteeringOptions::default(), |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(receipt.action, HandoffAction::CancelAttempt);
+            drop(release);
+            exiting.await.unwrap();
+            let joined = handle
+                .submit(
+                    steering_offer("during-exit", HandoffMode::StrictPreempt),
+                    SteeringOptions::default(),
+                    |_| Ok(()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(joined.action, HandoffAction::Join);
+            assert_eq!(joined.position, receipt.position + 1);
+            finish_exit.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            started(&tool).await;
+            let receipt = handle
+                .submit(steering, SteeringOptions::default(), |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(receipt.action, HandoffAction::ReleaseWait);
+        }
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result.output.as_deref(), Some("new"));
+        assert_eq!(
+            tool.calls.load(Ordering::SeqCst),
+            usize::from(!preempt_wins)
+        );
+        assert_eq!(capability.exits.load(Ordering::SeqCst), 2);
+        tool.release.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_media() {
+    use owlagent_core::{BytesValue, CutId, MediaSource};
+    use owlagent_harness::steering::{HandoffMode, SteeringOptions};
+    use owlagent_model::{DispatchError, DispatchFailure, Support, testing::Turn};
+
+    let (mut barrier, waiter) = StepBarrier::pair();
+    let mut first = argument_turn("work", &json!({}));
+    first.insert(first.len() - 1, Step::Pause(waiter));
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.capabilities.media_bytes = Support::Yes;
+    profile.capabilities.image_mime = Some(["image/png".into()].into());
+    let model = Arc::new(
+        ScriptedModel::new([
+            first.into(),
+            Turn::Reject(DispatchError {
+                cause: None,
+                failure: Box::new(failure("not_dispatched")),
+                disposition: DispatchFailure::NeverStarted,
+            }),
+        ])
+        .with_profile(profile),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = builder()
+        .tool(counting_tool(
+            ToolDeclaration::new("work", json!({"type":"object"})),
+            &calls,
+            true,
+        ))
+        .build()
+        .unwrap();
+    let host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), false);
+    let checkpoints = host.checkpoints();
+    checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Reject);
+    checkpoints.fault_next(BoundaryKind::Interrupted, CutFault::Reject);
+    let bindings = host.checkpoint_bindings().0;
+    let writer = bindings.identity().clone();
+    let stream = agent.stream((), input(), bindings, RunOverrides::default());
+    let handle = stream.steering();
+    let task = tokio::spawn(stream.collect());
+    barrier.arrived().await.unwrap();
+    let mut removal = steering_offer("withdraw", HandoffMode::Queued);
+    removal.input.content.push(Content::Image {
+        media_type: "image/png".into(),
+        source: MediaSource::Bytes(BytesValue::Inline("private bytes".into())),
+        detail: None,
+    });
+    let neighbor = steering_offer("neighbor", HandoffMode::Queued);
+    let target = handle
+        .submit(removal, SteeringOptions::default(), |record| {
+            checkpoints.accept_steering(&writer, record)
+        })
+        .await
+        .unwrap();
+    let other = handle
+        .submit(neighbor, SteeringOptions::default(), |record| {
+            checkpoints.accept_steering(&writer, record)
+        })
+        .await
+        .unwrap();
+    barrier.release();
+    let result = task.await.unwrap().unwrap();
+    assert!(matches!(
+        result.outcome.disposition(),
+        RunDisposition::Failed(_)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let cut = checkpoints.head(&writer.history).unwrap();
+    assert_eq!(cut.kind(), BoundaryKind::ReadyForModel);
+    assert_ne!(cut.refs(), []);
+    let successor = host.thread_bindings(&writer.history).0.identity().clone();
+    let (proof, selection) = checkpoints
+        .prove_withdrawal(&cut, &target.input, &successor)
+        .unwrap();
+    let withdrawal = cut
+        .without_input(
+            &target.input,
+            proof,
+            &selection,
+            CutId::new("withdraw-detached"),
+            1,
+        )
+        .unwrap();
+    assert_eq!(withdrawal.cut().refs(), []);
+    assert!(cut.incorporated_inputs().contains(&target.input));
+    assert!(
+        !withdrawal
+            .cut()
+            .incorporated_inputs()
+            .contains(&target.input)
+    );
+    let Some(Message::Request(merged)) = withdrawal.cut().state().history.messages.last() else {
+        panic!("reply group")
+    };
+    assert!(
+        matches!(merged.parts.as_slice(), [RequestPart::ToolReturn(reply), RequestPart::UserInput { input, .. }] if reply.disposition == CallDisposition::Returned && input == &other.input)
+    );
+    assert_eq!(
+        checkpoints.head(&writer.history).unwrap().cut_id(),
+        cut.cut_id()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_tool_response_resets_primary_recovery_streak() {
+    use owlagent_harness::run::ModelRecoveryPolicy;
+    use owlagent_model::{
+        DispatchError, DispatchFailure, PrimaryFailureCause, PrimaryFailureKind, testing::Turn,
+    };
+
+    let timeout = || {
+        Turn::Reject(DispatchError {
+            cause: Some(PrimaryFailureCause::new(PrimaryFailureKind::Timeout)),
+            failure: Box::new(failure("timeout")),
+            disposition: DispatchFailure::NeverStarted,
+        })
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = builder()
+        .tool(counting_tool(
+            ToolDeclaration::new("work", json!({"type":"object"})),
+            &calls,
+            true,
+        ))
+        .build()
+        .unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        timeout(),
+        argument_turn("work", &json!({})).into(),
+        timeout(),
+        text("finished").into(),
+    ]));
+    let host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), false);
+    let bindings = host
+        .bindings()
+        .0
+        .with_model_recovery(Some(ModelRecoveryPolicy {
+            max_attempts: 2,
+            ..Default::default()
+        }));
+    let result = agent
+        .run((), input(), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("finished"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let reasons: Vec<_> = host
+        .evidence()
+        .admissions
+        .iter()
+        .map(|request| request.reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            NewGenerationReason::Primary,
+            NewGenerationReason::Recovery,
+            NewGenerationReason::Primary,
+            NewGenerationReason::Recovery
+        ]
+    );
 }

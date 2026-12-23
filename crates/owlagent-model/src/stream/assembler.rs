@@ -221,7 +221,9 @@ impl StreamAssembler {
                 self.terminal = true;
                 Ok(())
             }
-            ModelStreamEvent::Suspended(_) | ModelStreamEvent::Interrupted(_) => {
+            ModelStreamEvent::Suspended(_)
+            | ModelStreamEvent::Interrupted(_)
+            | ModelStreamEvent::InterruptedWithCause { .. } => {
                 self.terminal = true;
                 Ok(())
             }

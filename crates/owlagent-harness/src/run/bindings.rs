@@ -196,6 +196,7 @@ pub struct RunBindings<'a> {
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) model: ModelBinding<'a>,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
     pub(crate) execution: ExecutionBindings,
@@ -209,6 +210,11 @@ pub struct RunBindings<'a> {
 }
 
 impl<'a> RunBindings<'a> {
+    #[must_use]
+    pub fn identity(&self) -> &RunIdentity {
+        &self.identity
+    }
+
     pub fn new(
         identity: RunIdentity,
         model: ModelBinding<'a>,
@@ -221,6 +227,7 @@ impl<'a> RunBindings<'a> {
             authority,
             model,
             model_call_check: None,
+            model_recovery: None,
             reporters: Reporters::default(),
             checkpoint: BoundaryBindings::default(),
             execution: ExecutionBindings::default(),
@@ -302,6 +309,12 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
+    pub fn with_model_recovery(mut self, policy: Option<super::ModelRecoveryPolicy>) -> Self {
+        self.model_recovery = policy;
+        self
+    }
+
+    #[must_use]
     pub fn with_model_call_check(mut self, check: Arc<dyn GenerationAdmission>) -> Self {
         self.model_call_check = Some(check);
         self
@@ -378,6 +391,7 @@ pub(crate) struct LiveRun {
     pub(crate) dependencies: DependencyValue,
     pub(crate) model: BoundModel,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
     pub(crate) execution: ExecutionBindings,

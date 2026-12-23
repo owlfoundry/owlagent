@@ -290,6 +290,7 @@ async fn cancelled_metadata_frame_and_uncertain_dispatch_preserve_observed_attri
         native_effects: Vec::new(),
     };
     let fixture = ScriptedModel::new([Turn::Reject(DispatchError {
+        cause: None,
         failure: Box::new(error("uncertain", ErrorKind::ModelOrTransport)),
         disposition: DispatchFailure::UncertainObserved(Box::new(observed)),
     })]);

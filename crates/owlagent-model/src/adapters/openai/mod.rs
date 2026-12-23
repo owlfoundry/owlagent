@@ -31,7 +31,7 @@ use crate::{
 use super::{
     AuthSource, EndpointPolicy, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, scoped_client},
-    http::{SseConnection, SseResponse, after_send, before_send, headers},
+    http::{ReadFailure, SseConnection, SseResponse, after_send, before_send, headers, http_cause},
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
     ws::{SocketKey, WsLane, WsLease},
@@ -176,15 +176,16 @@ impl Connection {
             body.insert("type".into(), Value::String("error".into()));
             return Ok(Wire::Single {
                 frame: Some(Frame::Json(Value::Object(std::mem::take(body)))),
-                gateway,
+                status,
             });
-        }
-        if gateway {
-            return Err(after_send(protocol("openai_gateway_uncertain")));
         }
         let code = body
             .as_ref()
             .and_then(|body| body["error"]["code"].as_str());
+        if gateway {
+            return Err(after_send(protocol("openai_gateway_uncertain"))
+                .with_cause(Some(http_cause(status, code))));
+        }
         Err(rejection::error(Some(status), code, rejection))
     }
 }
@@ -721,7 +722,7 @@ enum Wire {
     Unauthorized(Box<Unauthorized>),
     Single {
         frame: Option<Frame>,
-        gateway: bool,
+        status: StatusCode,
     },
     Sse(Box<SseReader>),
     WebSocket {
@@ -737,7 +738,7 @@ enum Frame {
 }
 
 impl Wire {
-    async fn next(&mut self) -> Result<Option<Frame>, SafeFailure> {
+    async fn next(&mut self) -> Result<Option<Frame>, ReadFailure> {
         let (event, text) = match self {
             Self::Single { frame, .. } => return Ok(frame.take()),
             #[cfg(feature = "oauth")]
@@ -759,10 +760,10 @@ impl Wire {
                 *remaining = remaining
                     .checked_sub(data.len())
                     .ok_or_else(|| protocol("provider_response_limit"))?;
-                return parse_wire_frame(data.as_str(), None).map(Some);
+                return Ok(Some(parse_wire_frame(data.as_str(), None)?));
             }
         };
-        parse_wire_frame(&text, event).map(Some)
+        Ok(Some(parse_wire_frame(&text, event)?))
     }
 }
 
@@ -839,7 +840,7 @@ async fn open(
     let first = wire
         .next()
         .await
-        .map_err(after_send)?
+        .map_err(ReadFailure::after_send)?
         .ok_or_else(|| after_send(protocol("missing_terminal_frame")))?;
     if let Wire::WebSocket { socket, .. } = &wire
         && let Some(previous) = socket.previous_response()
@@ -859,23 +860,39 @@ async fn open(
             return Err(after_send(protocol("openai_websocket_stale_lane")));
         }
     }
-    let gateway = matches!(wire, Wire::Single { gateway: true, .. });
-    if !gateway
+    let status = match &wire {
+        Wire::Single { status, .. } => Some(*status),
+        _ => None,
+    };
+    if status.is_none()
         && let Frame::Json(value) = &first
         && leading_rejection(value)
         && let Some(rejection) = rejection::classify(None, value, lowered)
     {
         return Err(rejection::error(None, None, Some(rejection)));
     }
+    let code = match &first {
+        Frame::Json(value) => value["error"]["code"].as_str(),
+        Frame::ChatDone => None,
+    };
+    let cause = status.map(|status| http_cause(status, code));
     let mut events = events::Events::new();
     decoder.decode(first, &mut events);
     let initial = events.front().and_then(DispatchObservation::from_event);
-    if gateway {
-        let mut error = after_send(protocol("openai_gateway_uncertain"));
+    if status.is_some_and(|status| {
+        matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+        )
+    }) {
+        let mut error = after_send(protocol("openai_gateway_uncertain")).with_cause(cause);
         if let Some(observed) = initial {
             error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
         }
         return Err(error);
+    }
+    if let Some(cause) = cause {
+        annotate_interruption(&mut events, cause);
     }
     let on_complete = match &wire {
         Wire::WebSocket { socket, .. } => {
@@ -891,30 +908,7 @@ async fn open(
             decoder,
             events,
         },
-        |mut state| async move {
-            loop {
-                if let Some(event) = state.events.pop_front() {
-                    if let (
-                        ProviderEvent::Finished {
-                            reason: FinishReason::Stop | FinishReason::ToolRequest,
-                            ..
-                        },
-                        Wire::WebSocket { socket, .. },
-                        Decoder::Responses(decoder),
-                    ) = (&event, &mut state.wire, &state.decoder)
-                        && let Some(id) = decoder.response_id()
-                    {
-                        socket.completed(id);
-                    }
-                    return Some((event, state));
-                }
-                match state.wire.next().await {
-                    Ok(Some(frame)) => state.decoder.decode(frame, &mut state.events),
-                    Ok(None) => return None,
-                    Err(failure) => return Some((ProviderEvent::Interrupted(failure), state)),
-                }
-            }
-        },
+        StreamState::next,
     );
     let mut opened = DispatchStream::new(source, transport);
     if let Some(observed) = initial {
@@ -924,6 +918,44 @@ async fn open(
     }
     opened.on_complete = on_complete;
     Ok(opened)
+}
+
+fn annotate_interruption(events: &mut events::Events, cause: crate::PrimaryFailureCause) {
+    for event in events {
+        if let ProviderEvent::Interrupted(failure) = event {
+            *event = ProviderEvent::InterruptedWithCause {
+                failure: failure.clone(),
+                cause,
+            };
+        }
+    }
+}
+
+impl StreamState {
+    async fn next(mut self) -> Option<(ProviderEvent, Self)> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                if let (
+                    ProviderEvent::Finished {
+                        reason: FinishReason::Stop | FinishReason::ToolRequest,
+                        ..
+                    },
+                    Wire::WebSocket { socket, .. },
+                    Decoder::Responses(decoder),
+                ) = (&event, &mut self.wire, &self.decoder)
+                    && let Some(id) = decoder.response_id()
+                {
+                    socket.completed(id);
+                }
+                return Some((event, self));
+            }
+            match self.wire.next().await {
+                Ok(Some(frame)) => self.decoder.decode(frame, &mut self.events),
+                Ok(None) => return None,
+                Err(failure) => return Some((failure.into_event(), self)),
+            }
+        }
+    }
 }
 
 #[cfg(feature = "oauth")]
