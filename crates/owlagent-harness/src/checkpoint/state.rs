@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use owlagent_core::{
-    BlobRef, BytesValue, CanonicalHistory, Content, CutId, ErrorKind, ExecutionId,
+    BlobRef, BytesValue, CallSlotKind, CanonicalHistory, Content, CutId, ErrorKind,
     FrontierEvidence, HistoryFrontier, InputKey, LineageId, Message, OperationId, RequestPart,
-    ResponseId, RunId, SafeFailure, TargetOccurrence, validate_history,
+    ResponseId, RunId, SafeFailure, validate_history,
 };
 use owlagent_model::ModelProfile;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -14,6 +14,7 @@ use crate::{
     capability::CapabilityState,
     failure,
     run::{CleanupIssue, RunDisposition},
+    tools::{EffectOwner, ExecutionState},
 };
 
 /// The semantic transition protected by a cut, independent of observation delivery.
@@ -56,19 +57,7 @@ pub struct PortableState {
     pub refs: Vec<BlobRef>,
 }
 
-/// Checkpoint correlation for an already prepared effect. This record does not grant dispatch.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EffectFrontier {
-    pub occurrence: TargetOccurrence,
-    pub target: String,
-    pub operands: Value,
-    pub proposal: Value,
-    pub decision: Value,
-    #[serde(deserialize_with = "required_option")]
-    pub execution: Option<ExecutionId>,
-    pub operation: OperationId,
-}
+pub use crate::tools::effect::EffectFrontier;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,7 +115,15 @@ pub struct HarnessState {
     pub history_evidence: Option<FrontierEvidence>,
     pub pending_inputs: Vec<PendingInput>,
     pub withdrawn_inputs: Vec<InputKey>,
-    pub obligations: Vec<OperationId>,
+    #[serde(default)]
+    pub execution: ExecutionState,
+    #[serde(
+        rename = "obligations",
+        default,
+        skip_serializing,
+        deserialize_with = "legacy_obligations"
+    )]
+    legacy_obligations: (),
     pub environments: BTreeMap<String, PortableState>,
     pub children: Vec<PortableState>,
     pub companions: Vec<BlobRef>,
@@ -164,7 +161,8 @@ impl HarnessState {
             history_evidence: None,
             pending_inputs: Vec::new(),
             withdrawn_inputs: Vec::new(),
-            obligations: Vec::new(),
+            execution: ExecutionState::default(),
+            legacy_obligations: (),
             environments: BTreeMap::new(),
             children: Vec::new(),
             companions: Vec::new(),
@@ -186,8 +184,7 @@ impl HarnessState {
             || self.history.scope.thread_id.as_str().is_empty()
             || self.history.scope.lineage_id.as_str().is_empty()
             || self.compatibility.as_ref().is_some_and(|key| !key.valid())
-            || self.obligations.iter().any(|id| id.as_str().is_empty())
-            || self.obligations.iter().collect::<BTreeSet<_>>().len() != self.obligations.len()
+            || !self.execution.valid(&self.history.scope.thread_id)
         {
             return Err(invalid());
         }
@@ -257,26 +254,37 @@ impl HarnessState {
                         (0, NextModel::Primary) | (1.., NextModel::OutputRetry)
                     )
             }
-            (
-                Frontier::BeforeEffect { effect },
-                HistoryFrontier::PendingBatch { pending_slots, .. },
-            ) => {
-                !effect.target.is_empty()
-                    && !effect.operation.as_str().is_empty()
-                    && !effect.occurrence.path.is_empty()
-                    && effect
-                        .occurrence
-                        .path
-                        .iter()
-                        .all(|id| !id.as_str().is_empty())
-                    && !effect
-                        .execution
-                        .as_ref()
-                        .is_some_and(|id| id.as_str().is_empty())
-                    && pending_slots.iter().any(|slot| {
-                        slot.key == effect.occurrence.call
-                            && !matches!(slot.kind, owlagent_core::PendingSlotKind::AwaitingOutput)
-                    })
+            (Frontier::BeforeEffect { effect }, history) => {
+                let owner = effect.owner.admission_owner();
+                let operations = self.execution.entries.iter().filter(|entry| {
+                    entry.admission.scope == self.history.scope
+                        && entry.admission.owner == owner
+                        && entry.execution.as_ref() == effect.owner.execution()
+                        && entry.operations.iter().any(|operation| {
+                            operation.operation == effect.operation
+                                && operation.target == effect.target
+                        })
+                });
+                effect.valid()
+                    && operations.count() == 1
+                    && match (&effect.owner, history) {
+                        (
+                            EffectOwner::Tool { occurrence, .. },
+                            HistoryFrontier::Interrupted { batch, unanswered },
+                        ) => {
+                            batch.slots().iter().any(|slot| {
+                                slot.key == occurrence.call && slot.kind == CallSlotKind::Function
+                            }) && unanswered.iter().any(|slot| {
+                                slot.key == occurrence.call
+                                    && slot.operations.contains(&effect.operation)
+                            })
+                        }
+                        (
+                            EffectOwner::Provider { .. } | EffectOwner::MediaSave { .. },
+                            HistoryFrontier::Complete,
+                        ) => true,
+                        _ => false,
+                    }
             }
             (Frontier::Waiting, HistoryFrontier::ProviderSuspended(_)) => sealed_request,
             (Frontier::Waiting, HistoryFrontier::PendingBatch { .. })
@@ -327,6 +335,16 @@ impl<'de> Deserialize<'de> for Format {
             1 => Ok(Self),
             _ => Err(de::Error::custom("unsupported checkpoint schema version")),
         }
+    }
+}
+
+fn legacy_obligations<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    if Vec::<OperationId>::deserialize(deserializer)?.is_empty() {
+        Ok(())
+    } else {
+        Err(de::Error::custom(
+            "legacy obligations are missing execution correlation",
+        ))
     }
 }
 

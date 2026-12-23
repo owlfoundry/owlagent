@@ -1,0 +1,810 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+use owlagent_core::{
+    CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope, OperationId, RunId,
+    SafeFailure, ThreadId,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use super::{
+    Admission, EffectEvidence, EffectOwner, EffectTarget, ExecutionStatus, ReleaseReceipt,
+};
+use crate::{
+    failure,
+    run::{RunAuthority, RunIdentity, RunUse},
+};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionKey {
+    pub scope: HistoryScope,
+    /// Carries the original occurrence or native correlation, without a runtime-issued ID.
+    pub owner: EffectOwner,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderingPolicy {
+    Independent,
+    BatchSequential,
+    Barrier,
+    Control,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DependencyDecision {
+    Resolve(EffectDisposition),
+    ReleaseDependency { decision: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationEvidence {
+    pub target: EffectTarget,
+    pub operation: OperationId,
+    pub disposition: Option<EffectDisposition>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExecutionOwner {
+    Foreground,
+    Admitting,
+    Runtime,
+    AdmissionUnknown,
+    Unowned,
+    Settled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionEntry {
+    pub admission: AdmissionKey,
+    pub position: u64,
+    pub producing_run: RunId,
+    pub principal: String,
+    pub policy: OrderingPolicy,
+    pub predecessors: Vec<u64>,
+    pub parent: Option<u64>,
+    pub execution: Option<ExecutionId>,
+    pub owner: ExecutionOwner,
+    pub foreground_done: bool,
+    pub receipt: Option<ReleaseReceipt>,
+    pub operations: Vec<OperationEvidence>,
+    pub resolution: Option<DependencyDecision>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionState {
+    pub high_water: u64,
+    pub entries: Vec<ExecutionEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExecutionObligation {
+    RetainedPending {
+        admission: AdmissionKey,
+        execution: ExecutionId,
+    },
+    AdmissionUnknown(AdmissionKey),
+    UnownedUnknown(AdmissionKey),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Reservation {
+    New(u64),
+    Existing(u64),
+}
+
+#[derive(Default)]
+struct Ledger {
+    state: ExecutionState,
+    admissions: BTreeMap<AdmissionKey, Admission>,
+    replies: BTreeMap<u64, Arc<CallReply>>,
+}
+
+/// One ordering authority lives with the Host's Thread, not with an individual Run or writer.
+/// No mutation of its admission graph or release facts holds a lock across I/O.
+pub struct ThreadOrdering {
+    thread: ThreadId,
+    authority: Arc<RunAuthority>,
+    ledger: Mutex<Ledger>,
+    changed: watch::Sender<()>,
+}
+
+impl ThreadOrdering {
+    #[must_use]
+    pub fn new(thread: ThreadId, authority: Arc<RunAuthority>) -> Self {
+        Self {
+            thread,
+            authority,
+            ledger: Mutex::default(),
+            changed: watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn thread(&self) -> &ThreadId {
+        &self.thread
+    }
+
+    /// # Panics
+    /// If a prior panic poisoned the Thread ordering state.
+    #[must_use]
+    pub fn snapshot(&self) -> ExecutionState {
+        self.ledger.lock().expect("ordering lock").state.clone()
+    }
+
+    /// Merge a validated checkpoint into Host state. Never replace newer observations or
+    /// reconstruct a live owner from a serialized receipt.
+    ///
+    /// # Errors
+    /// Returns an error if the cut has invalid or conflicting ordering references.
+    ///
+    /// # Panics
+    /// If a prior panic poisoned the Thread ordering state.
+    pub fn merge(&self, saved: ExecutionState) -> Result<(), SafeFailure> {
+        if !saved.valid(&self.thread) {
+            return Err(conflict());
+        }
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        for entry in &saved.entries {
+            let by_position = ledger
+                .state
+                .entries
+                .iter()
+                .find(|current| current.position == entry.position);
+            if let Some(current) = by_position {
+                if current.admission != entry.admission
+                    || current.producing_run != entry.producing_run
+                    || current.principal != entry.principal
+                    || current.policy != entry.policy
+                    || current.parent != entry.parent
+                    || (entry.execution.is_some() && current.execution != entry.execution)
+                    || current.predecessors != entry.predecessors
+                    || (current.receipt.is_some()
+                        && entry.receipt.is_some()
+                        && current.receipt != entry.receipt)
+                    || entry.operations.iter().any(|operation| {
+                        !current.operations.iter().any(|known| {
+                            known.operation == operation.operation
+                                && known.target == operation.target
+                        })
+                    })
+                {
+                    return Err(conflict());
+                }
+            } else if ledger.state.entries.iter().any(|current| {
+                current.admission == entry.admission
+                    || current.operations.iter().any(|known| {
+                        entry.operations.iter().any(|saved| {
+                            known.target == saved.target && known.operation == saved.operation
+                        })
+                    })
+            }) {
+                return Err(conflict());
+            }
+        }
+        for mut entry in saved.entries {
+            if let Some(current) = ledger
+                .state
+                .entries
+                .iter_mut()
+                .find(|current| current.position == entry.position)
+            {
+                if current.receipt.is_none() && entry.receipt.is_some() {
+                    current.receipt = entry.receipt;
+                    current.foreground_done = true;
+                }
+                continue;
+            }
+            entry.owner = match entry.owner {
+                ExecutionOwner::Admitting
+                | ExecutionOwner::Runtime
+                | ExecutionOwner::AdmissionUnknown => ExecutionOwner::AdmissionUnknown,
+                ExecutionOwner::Foreground => ExecutionOwner::Unowned,
+                owner => owner,
+            };
+            for operation in &mut entry.operations {
+                if matches!(
+                    operation.disposition,
+                    None | Some(EffectDisposition::Dispatched)
+                ) {
+                    operation.disposition = Some(EffectDisposition::UnknownEffect);
+                }
+            }
+            ledger.state.entries.push(entry);
+        }
+        ledger.state.high_water = ledger.state.high_water.max(saved.high_water);
+        ledger
+            .state
+            .entries
+            .sort_unstable_by_key(|entry| entry.position);
+        drop(ledger);
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    /// Authoritatively resolve an operation, or explicitly release its dependency without
+    /// changing effect evidence. This never makes an admission key eligible for replay.
+    ///
+    /// # Errors
+    /// Rejects unauthorized, conflicting, or unsupported decisions.
+    ///
+    /// # Panics
+    /// If a prior panic poisoned the Thread ordering state.
+    pub fn decide(
+        &self,
+        caller: &RunIdentity,
+        admission: &AdmissionKey,
+        operation: &OperationId,
+        decision: DependencyDecision,
+    ) -> Result<(), SafeFailure> {
+        if caller.history != admission.scope
+            || caller.history.thread_id != self.thread
+            || !(self.authority)(
+                caller,
+                RunUse::Reconcile {
+                    admission,
+                    operation,
+                },
+            )
+        {
+            return Err(conflict());
+        }
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let entry = ledger
+            .state
+            .entries
+            .iter_mut()
+            .find(|entry| &entry.admission == admission)
+            .ok_or_else(conflict)?;
+        let evidence = entry
+            .operations
+            .iter_mut()
+            .find(|record| &record.operation == operation)
+            .ok_or_else(conflict)?;
+        match &decision {
+            DependencyDecision::Resolve(proof) if settled(*proof) => {
+                if evidence
+                    .disposition
+                    .is_some_and(|known| settled(known) && known != *proof)
+                {
+                    return Err(conflict());
+                }
+                evidence.disposition = Some(*proof);
+                if matches!(entry.owner, ExecutionOwner::Unowned)
+                    && entry
+                        .operations
+                        .iter()
+                        .all(|operation| operation.disposition.is_some_and(settled))
+                {
+                    entry.owner = ExecutionOwner::Settled;
+                    entry.foreground_done = true;
+                }
+                if entry.resolution.is_none() {
+                    entry.resolution = Some(decision);
+                }
+            }
+            DependencyDecision::ReleaseDependency { decision: reason }
+                if !reason.is_empty()
+                    && evidence.disposition == Some(EffectDisposition::UnknownEffect)
+                    && entry
+                        .resolution
+                        .as_ref()
+                        .is_none_or(|prior| prior == &decision) =>
+            {
+                entry.resolution.get_or_insert(decision);
+            }
+            _ => return Err(conflict()),
+        }
+        drop(ledger);
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    pub(crate) fn reserve(&self, admission: &Admission) -> Result<Reservation, SafeFailure> {
+        let key = &admission.key;
+        if key.scope.thread_id != self.thread || !admission.effect.valid() {
+            return Err(conflict());
+        }
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        if let Some(entry) = ledger
+            .state
+            .entries
+            .iter()
+            .find(|entry| &entry.admission == key)
+        {
+            let original = ledger.admissions.get(key).ok_or_else(|| {
+                failure(
+                    ErrorKind::ToolOrExecution,
+                    "execution_admission_unavailable",
+                    "The original immutable admission could not be verified.",
+                )
+            })?;
+            if original.effect != admission.effect || original.policy != admission.policy {
+                return Err(conflict());
+            }
+            return Ok(Reservation::Existing(entry.position));
+        }
+        if ledger
+            .state
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.operations)
+            .any(|record| {
+                record.target == admission.effect.target
+                    && record.operation == admission.effect.operation
+            })
+        {
+            return Err(conflict());
+        }
+        let position = ledger
+            .state
+            .high_water
+            .checked_add(1)
+            .ok_or_else(conflict)?;
+        let execution = admission.effect.owner.execution().cloned();
+        let parent = if let Some(execution) = &execution {
+            Some(
+                ledger
+                    .state
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        entry.parent.is_none()
+                            && entry.execution.as_ref() == Some(execution)
+                            && entry.owner == ExecutionOwner::Runtime
+                            && nested_under(key, &entry.admission)
+                    })
+                    .ok_or_else(conflict)?,
+            )
+        } else {
+            None
+        };
+        let predecessors = if let Some(parent) = parent {
+            // The parent already holds its place in the barrier graph. Waiting behind a
+            // barrier that waits for the parent would deadlock the nested operation.
+            parent.predecessors.clone()
+        } else {
+            ledger.state.predecessors(admission)
+        };
+        let parent = parent.map(|parent| parent.position);
+        ledger.state.high_water = position;
+        ledger.state.entries.push(ExecutionEntry {
+            admission: key.clone(),
+            position,
+            producing_run: admission.origin.run_id.clone(),
+            principal: admission.origin.principal.clone(),
+            policy: admission.policy,
+            predecessors,
+            parent,
+            execution,
+            owner: ExecutionOwner::Foreground,
+            foreground_done: false,
+            receipt: None,
+            operations: vec![OperationEvidence {
+                target: admission.effect.target.clone(),
+                operation: admission.effect.operation.clone(),
+                disposition: None,
+            }],
+            resolution: None,
+        });
+        ledger.admissions.insert(key.clone(), admission.clone());
+        Ok(Reservation::New(position))
+    }
+
+    pub(crate) async fn ready(&self, position: u64) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let ready = {
+                let ledger = self.ledger.lock().expect("ordering lock");
+                let state = &ledger.state;
+                let entry = state.entry(position).expect("reserved entry");
+                entry.predecessors.is_empty()
+                    || state.predecessors_done(entry, &state.dependencies())
+            };
+            if ready {
+                return;
+            }
+            let _ = changed.changed().await;
+        }
+    }
+
+    pub(crate) fn owner(&self, position: u64, owner: ExecutionOwner) {
+        self.update(position, |entry| entry.owner = owner);
+    }
+
+    pub(crate) fn accept(&self, position: u64, execution: ExecutionId) {
+        self.update(position, |entry| {
+            entry.execution = Some(execution);
+            entry.owner = ExecutionOwner::Runtime;
+        });
+    }
+
+    /// Attach the verified, immutable Host admission to its restored ordering position.
+    /// This does not restore a scope or authorize dispatch.
+    ///
+    /// # Errors
+    /// Rejects an admission that conflicts with the restored record or its original operands.
+    ///
+    /// # Panics
+    /// If a prior panic poisoned the Thread ordering state.
+    pub fn restore_admission(&self, admission: Admission) -> Result<(), SafeFailure> {
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let entry = ledger
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.admission == admission.key)
+            .ok_or_else(conflict)?;
+        if !admission.effect.valid()
+            || entry.policy != admission.policy
+            || entry.producing_run != admission.origin.run_id
+            || entry.principal != admission.origin.principal
+            || entry.admission.scope != admission.origin.history
+            || entry.admission.owner != admission.effect.owner.admission_owner()
+            || !entry.operations.iter().any(|record| {
+                record.operation == admission.effect.operation
+                    && record.target == admission.effect.target
+            })
+        {
+            return Err(conflict());
+        }
+        if let Some(original) = ledger.admissions.get(&admission.key) {
+            if original != &admission {
+                return Err(conflict());
+            }
+        } else {
+            ledger.admissions.insert(admission.key.clone(), admission);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn original(&self, key: &AdmissionKey) -> Option<Admission> {
+        self.ledger
+            .lock()
+            .expect("ordering lock")
+            .admissions
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn lost_owner(&self, position: u64) {
+        self.update(position, |entry| {
+            for operation in &mut entry.operations {
+                if !operation.disposition.is_some_and(settled) {
+                    operation.disposition = Some(EffectDisposition::UnknownEffect);
+                }
+            }
+            entry.foreground_done = true;
+            entry.owner = if entry
+                .operations
+                .iter()
+                .all(|operation| operation.disposition.is_some_and(settled))
+            {
+                ExecutionOwner::Settled
+            } else {
+                ExecutionOwner::Unowned
+            };
+        });
+    }
+
+    pub(crate) fn release(&self, position: u64, receipt: ReleaseReceipt) {
+        self.update(position, |entry| {
+            entry.foreground_done = true;
+            entry.receipt.get_or_insert(receipt);
+        });
+    }
+
+    pub(crate) fn record(
+        &self,
+        position: u64,
+        operation: &OperationId,
+        evidence: &EffectEvidence,
+        live_owner: bool,
+    ) {
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let entry = ledger
+            .state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.position == position)
+            .expect("reserved entry");
+        let record = entry
+            .operations
+            .iter_mut()
+            .find(|record| &record.operation == operation)
+            .expect("reserved operation");
+        if record
+            .disposition
+            .is_some_and(|known| settled(known) && known != evidence.disposition)
+        {
+            return;
+        }
+        record.disposition = Some(evidence.disposition);
+        if !live_owner {
+            entry.foreground_done = true;
+        }
+        if !live_owner && !matches!(entry.owner, ExecutionOwner::AdmissionUnknown) {
+            entry.owner = if settled(evidence.disposition) {
+                ExecutionOwner::Settled
+            } else {
+                ExecutionOwner::Unowned
+            };
+        }
+        if let Some(reply) = &evidence.reply {
+            ledger
+                .replies
+                .entry(position)
+                .or_insert_with(|| reply.clone());
+        }
+        drop(ledger);
+        self.changed.send_replace(());
+    }
+
+    pub(crate) fn duplicate(&self, position: u64) -> (ExecutionEntry, Option<Arc<CallReply>>) {
+        let ledger = self.ledger.lock().expect("ordering lock");
+        (
+            ledger
+                .state
+                .entry(position)
+                .expect("reserved entry")
+                .clone(),
+            ledger.replies.get(&position).cloned(),
+        )
+    }
+
+    fn update(&self, position: u64, update: impl FnOnce(&mut ExecutionEntry)) {
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        update(
+            ledger
+                .state
+                .entries
+                .iter_mut()
+                .find(|entry| entry.position == position)
+                .expect("reserved entry"),
+        );
+        drop(ledger);
+        self.changed.send_replace(());
+    }
+}
+
+impl ExecutionState {
+    pub(crate) fn entry(&self, position: u64) -> Option<&ExecutionEntry> {
+        self.entries
+            .binary_search_by_key(&position, |entry| entry.position)
+            .ok()
+            .map(|index| &self.entries[index])
+    }
+
+    pub(crate) fn valid(&self, thread: &ThreadId) -> bool {
+        let mut keys = BTreeSet::new();
+        let mut prior = BTreeSet::new();
+        let mut operations = BTreeSet::new();
+        self.entries.iter().all(|entry| {
+            entry.position != 0
+                && entry.position <= self.high_water
+                && prior.last().is_none_or(|last| *last < entry.position)
+                && entry.admission.scope.thread_id == *thread
+                && !entry.admission.scope.lineage_id.as_str().is_empty()
+                && entry.admission.owner.valid()
+                && entry.admission.owner.execution().is_none()
+                && !entry.producing_run.as_str().is_empty()
+                && !entry.principal.is_empty()
+                && keys.insert(&entry.admission)
+                && entry.predecessors.windows(2).all(|pair| pair[0] < pair[1])
+                && entry
+                    .predecessors
+                    .iter()
+                    .all(|position| prior.contains(position))
+                && entry.parent.is_none_or(|position| {
+                    prior.contains(&position)
+                        && self.entry(position).is_some_and(|parent| {
+                            parent.parent.is_none()
+                                && entry.execution.is_some()
+                                && entry.execution == parent.execution
+                                && nested_under(&entry.admission, &parent.admission)
+                                && entry.predecessors == parent.predecessors
+                        })
+                })
+                && prior.insert(entry.position)
+                && entry
+                    .execution
+                    .as_ref()
+                    .is_none_or(|id| !id.as_str().is_empty())
+                && (entry.owner != ExecutionOwner::Runtime || entry.execution.is_some())
+                && !entry.operations.is_empty()
+                && entry.operations.iter().all(|record| {
+                    !record.operation.as_str().is_empty()
+                        && !record.target.surface.is_empty()
+                        && operations.insert((&record.target, &record.operation))
+                })
+                && entry.receipt.as_ref().is_none_or(|receipt| {
+                    entry.foreground_done
+                        && entry.parent.is_none()
+                        && entry.execution.as_ref() == Some(&receipt.execution)
+                        && matches!(
+                            receipt.status_at_release,
+                            ExecutionStatus::Queued | ExecutionStatus::Running
+                        )
+                })
+                && (entry.owner != ExecutionOwner::Settled
+                    || (entry.foreground_done
+                        && entry
+                            .operations
+                            .iter()
+                            .all(|operation| operation.disposition.is_some_and(settled))))
+                && match &entry.resolution {
+                    None => true,
+                    Some(DependencyDecision::Resolve(proof)) => {
+                        settled(*proof)
+                            && entry
+                                .operations
+                                .iter()
+                                .any(|record| record.disposition == Some(*proof))
+                    }
+                    Some(DependencyDecision::ReleaseDependency { decision }) => {
+                        !decision.is_empty()
+                            && entry
+                                .operations
+                                .iter()
+                                .any(|record| record.disposition.is_some())
+                    }
+                }
+        })
+    }
+
+    fn predecessors(&self, admission: &Admission) -> Vec<u64> {
+        if admission.policy == OrderingPolicy::Control {
+            return Vec::new();
+        }
+        let needs_graph = admission.policy == OrderingPolicy::Barrier
+            || self
+                .entries
+                .iter()
+                .any(|entry| entry.policy == OrderingPolicy::Barrier);
+        let complete = needs_graph.then(|| self.dependencies());
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let completion_edge = (entry.policy == OrderingPolicy::Barrier
+                    || admission.policy == OrderingPolicy::Barrier)
+                    && entry.policy != OrderingPolicy::Control;
+                let needs_foreground = admission.policy == OrderingPolicy::BatchSequential
+                    && entry.parent.is_none()
+                    && admission.key.scope == entry.admission.scope
+                    && admission
+                        .key
+                        .owner
+                        .call()
+                        .zip(entry.admission.owner.call())
+                        .is_some_and(|(left, right)| left.response_id == right.response_id)
+                    && !entry.foreground_released();
+                (needs_foreground
+                    || (completion_edge
+                        && complete.as_ref().is_some_and(|done| !done[&entry.position])))
+                .then_some(entry.position)
+            })
+            .collect()
+    }
+
+    fn predecessors_done(&self, entry: &ExecutionEntry, completed: &BTreeMap<u64, bool>) -> bool {
+        entry.predecessors.iter().all(|position| {
+            let predecessor = self.entry(*position).expect("validated predecessor");
+            if entry.policy == OrderingPolicy::Barrier
+                || predecessor.policy == OrderingPolicy::Barrier
+            {
+                completed[position]
+            } else {
+                predecessor.foreground_released()
+            }
+        })
+    }
+
+    fn dependencies(&self) -> BTreeMap<u64, bool> {
+        let blocked_parents: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.operation_done())
+            .filter_map(|entry| entry.parent)
+            .collect();
+        let mut done = BTreeMap::new();
+        for entry in &self.entries {
+            let complete = entry.operation_done()
+                && !blocked_parents.contains(&entry.position)
+                && (entry.policy != OrderingPolicy::Barrier
+                    || self.predecessors_done(entry, &done));
+            done.insert(entry.position, complete);
+        }
+        done
+    }
+
+    #[must_use]
+    pub fn obligations(&self) -> Vec<ExecutionObligation> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.owner {
+                ExecutionOwner::Runtime => {
+                    entry
+                        .execution
+                        .clone()
+                        .map(|execution| ExecutionObligation::RetainedPending {
+                            admission: entry.admission.clone(),
+                            execution,
+                        })
+                }
+                ExecutionOwner::Admitting | ExecutionOwner::AdmissionUnknown => Some(
+                    ExecutionObligation::AdmissionUnknown(entry.admission.clone()),
+                ),
+                ExecutionOwner::Unowned => {
+                    Some(ExecutionObligation::UnownedUnknown(entry.admission.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl ExecutionEntry {
+    fn operation_done(&self) -> bool {
+        self.owner == ExecutionOwner::Settled || self.released()
+    }
+
+    fn foreground_released(&self) -> bool {
+        self.receipt.is_some()
+            || self.released()
+            || (self.foreground_done
+                && !matches!(
+                    self.owner,
+                    ExecutionOwner::AdmissionUnknown | ExecutionOwner::Unowned
+                ))
+    }
+
+    fn released(&self) -> bool {
+        matches!(
+            self.resolution,
+            Some(DependencyDecision::ReleaseDependency { .. })
+        )
+    }
+}
+
+fn nested_under(child: &AdmissionKey, parent: &AdmissionKey) -> bool {
+    let (
+        EffectOwner::Tool {
+            occurrence: child_occurrence,
+            ..
+        },
+        EffectOwner::Tool {
+            occurrence: parent_occurrence,
+            ..
+        },
+    ) = (&child.owner, &parent.owner)
+    else {
+        return false;
+    };
+    child.scope == parent.scope
+        && child_occurrence.call == parent_occurrence.call
+        && child_occurrence.path.len() > parent_occurrence.path.len()
+        && child_occurrence.path.starts_with(&parent_occurrence.path)
+}
+
+pub(crate) fn settled(effect: EffectDisposition) -> bool {
+    matches!(
+        effect,
+        EffectDisposition::NotDispatched | EffectDisposition::Terminal { .. }
+    )
+}
+
+fn conflict() -> SafeFailure {
+    failure(
+        ErrorKind::ToolOrExecution,
+        "execution_admission_conflict",
+        "The execution correlation or ordering record conflicts with the original admission.",
+    )
+}

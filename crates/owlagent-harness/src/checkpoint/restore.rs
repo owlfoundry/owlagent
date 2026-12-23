@@ -40,7 +40,7 @@ use owlagent_model::{
     UsageWriterFence,
 };
 
-use super::{CheckpointCandidate, Frontier, HarnessState, PublicationSelection, blobs};
+use super::{CheckpointCandidate, HarnessState, PublicationSelection, blobs};
 use crate::{
     run::{
         BindPlan, RunIdentity, RunInput, RunUse,
@@ -134,6 +134,22 @@ pub(crate) async fn prepare(
     }
 }
 
+fn ordinary_slots(state: &HarnessState) -> bool {
+    let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &state.history_evidence else {
+        return true;
+    };
+    let Some(owlagent_core::Message::Response(response)) = state.history.messages.last() else {
+        return false;
+    };
+    unanswered.iter().all(|slot| {
+        response.parts.iter().any(|part| matches!(part, owlagent_core::ResponsePart::ToolCall(call) if call.key == slot.key))
+            && slot.operations.iter().all(|operation| state.execution.entries.iter().any(|entry| {
+                entry.admission.scope == state.history.scope && entry.admission.owner.call() == Some(&slot.key)
+                    && entry.operations.iter().any(|record| &record.operation == operation)
+            }))
+    })
+}
+
 async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedRestore, SafeFailure> {
     let run = &plan.live;
     let cut = &request.cut;
@@ -162,14 +178,14 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     let mut state = cut.state().clone();
     blobs::hydrate(&mut state, &loaded, &run.checkpoint.active_codecs);
     state.validate(cut.incorporated_inputs())?;
-    if !state.obligations.is_empty()
-        || !state.children.is_empty()
+    if !state.children.is_empty()
         || !state.environments.is_empty()
-        || matches!(state.frontier, Frontier::BeforeEffect { .. })
+        || !ordinary_slots(&state)
         || matches!(
             state.history_evidence,
-            Some(FrontierEvidence::PendingBatch { .. } | FrontierEvidence::Interrupted { .. })
+            Some(FrontierEvidence::PendingBatch { .. })
         )
+        || (state.execution.high_water != 0 && run.execution.ordering.is_none())
     {
         return Err(binding_failure(
             "checkpoint_obligation_unsupported",

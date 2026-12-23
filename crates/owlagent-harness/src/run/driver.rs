@@ -31,11 +31,12 @@ use super::{
 use crate::{
     capability::{CapabilityId, CapabilityState},
     checkpoint::{
-        CheckpointHandle, Frontier, HarnessState, NextModel, PendingInput, RestoreRequest, restore,
-        state_failure,
+        CheckpointHandle, Frontier, HarnessState, NextModel, PendingInput, PublicationReceipt,
+        RestoreRequest, restore, state_failure,
     },
     composition::{AcceptedOutput, AgentDefinition},
     failure,
+    tools::ThreadOrdering,
     usage::{Reporters, Reporting, UsageRecoveryHandle, display_chunks, measure},
 };
 
@@ -43,13 +44,15 @@ type Observed = (EventHeader, HarnessObservation);
 
 pub(super) struct RunDriver {
     definition: AgentDefinition,
-    identity: RunIdentity,
+    pub(super) identity: RunIdentity,
+    ordering: Option<std::sync::Arc<ThreadOrdering>>,
     launch: Option<Result<Launch, SafeFailure>>,
+    prepared_fixture: Option<super::execution::PreparedBatch>,
     cancellation: CancellationToken,
     deadline: Option<Instant>,
     pub(super) recovery: UsageRecoveryHandle,
     pub(super) issues: Vec<CleanupIssue>,
-    history: CanonicalHistory,
+    pub(super) history: CanonicalHistory,
     tx: mpsc::Sender<Observed>,
     finish: oneshot::Sender<Finished>,
     sequence: u64,
@@ -83,6 +86,7 @@ impl RunDriver {
         definition: AgentDefinition,
         identity: RunIdentity,
         launch: Result<Launch, SafeFailure>,
+        prepared_fixture: Option<super::execution::PreparedBatch>,
         cancellation: CancellationToken,
         recovery: UsageRecoveryHandle,
         checkpoint: CheckpointHandle,
@@ -98,6 +102,8 @@ impl RunDriver {
             definition,
             identity,
             launch: Some(launch),
+            prepared_fixture,
+            ordering: None,
             cancellation,
             deadline,
             recovery,
@@ -156,6 +162,10 @@ impl RunDriver {
                 usage,
                 usage_snapshot,
                 pending,
+                execution_obligations: self
+                    .ordering
+                    .as_ref()
+                    .map_or_else(Vec::new, |ordering| ordering.snapshot().obligations()),
                 checkpoint: self.boundary.handle.clone(),
                 post_run: None,
             },
@@ -190,6 +200,8 @@ impl RunDriver {
                 );
             }
         };
+        self.ordering.clone_from(&bound.live.execution.ordering);
+        let fixture = self.prepared_fixture.take();
         let mut entered = match bound.enter().await {
             Ok(entered) => entered,
             Err(outcome) => return (*outcome, None),
@@ -206,7 +218,13 @@ impl RunDriver {
         if self.continuation.is_none() {
             self.emit(HarnessObservation::RunStarted, true).await;
         }
-        let result = self.steps(&mut entered).await;
+        let result = if let Some(fixture) = fixture {
+            Box::pin(self.prepared_fixture(&mut entered, fixture))
+                .await
+                .map(|()| None)
+        } else {
+            self.steps(&mut entered).await
+        };
         let started = self.sequence != 0;
         // A required unknown cut fences subsequent publication by this Run.
         if started && result.is_err() && !self.suspended() && !self.boundary.blocked {
@@ -288,10 +306,6 @@ impl RunDriver {
         self.incorporated = request.cut.incorporated_inputs().to_vec();
         self.pending_inputs = state.pending_inputs;
         self.withdrawn_inputs = state.withdrawn_inputs;
-        if let Some(mut input) = request.input.take() {
-            restore::hydrate_input(&plan.live, &mut input).await?;
-            self.queue(input)?;
-        }
         let Some(saved) =
             (state.retries <= self.definition.0.max_output_retries).then_some(state.retries)
         else {
@@ -303,6 +317,11 @@ impl RunDriver {
         self.history_evidence = state.history_evidence;
         self.extensions = state.extensions;
         self.companions = state.companions;
+        Box::pin(self.recover_execution(&plan.live, &state.frontier, state.execution)).await?;
+        if let Some(mut input) = request.input.take() {
+            restore::hydrate_input(&plan.live, &mut input).await?;
+            self.queue(input)?;
+        }
         if request.resume_usage {
             self.recovery.restore(
                 *state.usage,
@@ -318,7 +337,10 @@ impl RunDriver {
         if suspension.is_none() && !matches!(state.frontier, Frontier::ReadyForModel { .. }) {
             self.retries = 0;
             if self.pending_inputs.is_empty() {
-                if !matches!(state.frontier, Frontier::Interrupted) {
+                if !matches!(
+                    state.frontier,
+                    Frontier::Interrupted | Frontier::BeforeEffect { .. }
+                ) {
                     return Err(state_failure("checkpoint_new_input_required"));
                 }
                 self.history.messages.push(Message::Request(ModelRequest {
@@ -401,12 +423,12 @@ impl RunDriver {
         }));
     }
 
-    async fn save(
+    pub(super) async fn save(
         &mut self,
         live: &LiveRun,
         capabilities: &CapabilityState,
         frontier: Frontier,
-    ) -> Result<(), SafeFailure> {
+    ) -> Result<Option<PublicationReceipt>, SafeFailure> {
         let usage = self
             .recovery
             .lock()
@@ -418,6 +440,9 @@ impl RunDriver {
             usage,
         );
         state.capabilities = capabilities.clone();
+        if let Some(ordering) = &live.execution.ordering {
+            state.execution = ordering.snapshot();
+        }
         state
             .compatibility
             .clone_from(&live.checkpoint.compatibility);
@@ -428,20 +453,21 @@ impl RunDriver {
         state.withdrawn_inputs.clone_from(&self.withdrawn_inputs);
         state.extensions.clone_from(&self.extensions);
         state.companions.clone_from(&self.companions);
-        if let Some(issue) = self
+        match self
             .boundary
             .deliver(live, state, self.incorporated.clone(), self.sequence)
             .await
         {
-            let result = if issue.required {
-                Err(issue.failure.clone())
-            } else {
-                Ok(())
-            };
-            self.issues.push(issue);
-            result
-        } else {
-            Ok(())
+            Ok(receipt) => Ok(receipt),
+            Err(issue) => {
+                let result = if issue.required {
+                    Err(issue.failure.clone())
+                } else {
+                    Ok(None)
+                };
+                self.issues.push(*issue);
+                result
+            }
         }
     }
 

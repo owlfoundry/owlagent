@@ -14,6 +14,7 @@ use owlagent_model::{
 };
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
 
+use super::execution::PreparedBatch;
 use super::{
     BudgetUsage, EgressPolicy, HostConfiguration, RunConfiguration, boundary::BoundaryBindings,
     configuration::binding_failure,
@@ -21,6 +22,7 @@ use super::{
 use crate::checkpoint::{
     BoundarySink, CheckpointCompatibility, PublicationSelection, RestoreAuthority,
 };
+use crate::tools::{AdmissionKey, EffectGate, EffectTarget, ThreadOrdering, ToolExecutionRuntime};
 use crate::usage::{Reporters, UsageDeltaReporter, UsageReporter};
 use crate::{capability::CapabilityId, composition::DependencyValue, failure};
 
@@ -54,6 +56,16 @@ pub enum RunUse<'a> {
     EnterRun,
     Model(&'a ModelRoute),
     Restore(&'a owlagent_core::CutId),
+    Effect {
+        target: &'a EffectTarget,
+        method: &'a str,
+        /// When present, check the original execution's current grant, not the Run writer.
+        execution: Option<&'a owlagent_core::ExecutionId>,
+    },
+    Reconcile {
+        admission: &'a AdmissionKey,
+        operation: &'a owlagent_core::OperationId,
+    },
     Grant {
         owner: &'a CapabilityId,
         grant: &'a str,
@@ -166,6 +178,13 @@ pub(crate) struct OwnerResources {
     pub(crate) object_store: Option<Arc<dyn ObjectStore>>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ExecutionBindings {
+    pub(crate) gate: Option<Arc<dyn EffectGate>>,
+    pub(crate) ordering: Option<Arc<ThreadOrdering>>,
+    pub(crate) runtime: Option<Arc<dyn ToolExecutionRuntime>>,
+}
+
 /// Live values consumed by exactly one binding. Borrowed resolution is used once; no
 /// resolver or catalog reference is retained in a definition or bound Run.
 pub struct RunBindings<'a> {
@@ -176,10 +195,12 @@ pub struct RunBindings<'a> {
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
+    pub(crate) execution: ExecutionBindings,
     pub(crate) dependencies: Option<DependencyValue>,
     pub(crate) host: HostConfiguration,
     pub(crate) parent: Option<&'a RunConfiguration>,
     pub(crate) resources: BTreeMap<CapabilityId, OwnerResources>,
+    pub(crate) prepared_fixture: Option<PreparedBatch>,
 }
 
 impl<'a> RunBindings<'a> {
@@ -197,11 +218,31 @@ impl<'a> RunBindings<'a> {
             model_call_check: None,
             reporters: Reporters::default(),
             checkpoint: BoundaryBindings::default(),
+            execution: ExecutionBindings::default(),
+            prepared_fixture: None,
             dependencies: None,
             host: HostConfiguration::default(),
             parent: None,
             resources: BTreeMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_thread_ordering(mut self, ordering: Arc<ThreadOrdering>) -> Self {
+        self.execution.ordering = Some(ordering);
+        self
+    }
+
+    #[must_use]
+    pub fn with_effect_gate(mut self, gate: Arc<dyn EffectGate>) -> Self {
+        self.execution.gate = Some(gate);
+        self
+    }
+
+    #[must_use]
+    pub fn with_tool_execution_runtime(mut self, runtime: Arc<dyn ToolExecutionRuntime>) -> Self {
+        self.execution.runtime = Some(runtime);
+        self
     }
 
     #[must_use]
@@ -306,6 +347,7 @@ pub(crate) struct LiveRun {
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
+    pub(crate) execution: ExecutionBindings,
 }
 
 impl LiveRun {

@@ -71,6 +71,7 @@ pub struct TestHost {
     state: Arc<HostState>,
     reporting: TestReporting,
     checkpoints: Arc<super::TestCheckpoints>,
+    execution: Option<(Arc<super::TestExecution>, bool)>,
 }
 
 impl TestHost {
@@ -81,12 +82,19 @@ impl TestHost {
             state: Arc::new(HostState::default()),
             reporting: TestReporting::default(),
             checkpoints: Arc::new(super::TestCheckpoints::default()),
+            execution: None,
         }
     }
 
     #[must_use]
     pub const fn with_reporting(mut self, reporting: TestReporting) -> Self {
         self.reporting = reporting;
+        self
+    }
+
+    #[must_use]
+    pub fn with_execution(mut self, execution: Arc<super::TestExecution>, retained: bool) -> Self {
+        self.execution = Some((execution, retained));
         self
     }
 
@@ -105,6 +113,19 @@ impl TestHost {
         self.bind_identity(identity)
     }
 
+    /// Fresh Run in an existing test Thread, without selecting another checkpoint writer.
+    #[must_use]
+    pub fn thread_bindings(
+        &self,
+        scope: &HistoryScope,
+    ) -> (RunBindings<'static>, CancellationToken) {
+        self.bind_identity(RunIdentity {
+            history: scope.clone(),
+            run_id: RunId::new(uuid::Uuid::new_v4().to_string()),
+            principal: "test-host".into(),
+        })
+    }
+
     fn bind_identity(&self, identity: RunIdentity) -> (RunBindings<'static>, CancellationToken) {
         let token = CancellationToken::new();
         let mut bindings = RunBindings::new(
@@ -119,6 +140,9 @@ impl TestHost {
         }
         if matches!(self.reporting, TestReporting::Full | TestReporting::Both) {
             bindings = bindings.with_usage_reporter(self.state.clone());
+        }
+        if let Some((execution, retained)) = &self.execution {
+            bindings = execution.attach(bindings, *retained);
         }
         (bindings, token)
     }

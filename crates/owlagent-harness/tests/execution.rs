@@ -1,0 +1,1186 @@
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use owlagent_core::{
+    CallArguments, CallDisposition, CallKey, CallReply, Content, EffectDisposition, HistoryScope,
+    InputId, InputKey, InputSource, Message, ModelResponse, OccurrenceId, OperationId, RequestPart,
+    ResponseId, ResponsePart, ResponseStatus, RunId, TargetOccurrence, TerminalEffectOutcome,
+    ThreadId, ToolCallPart, ToolReturnPart,
+};
+use owlagent_harness::{
+    Agent, HarnessBuilder, RunInput,
+    checkpoint::{BoundaryKind, EffectFrontier, Frontier, RestoreRequest},
+    composition::{ModelCostPolicy, OutputContract},
+    run::{HarnessRunResult, HostConfiguration, RunDisposition, RunIdentity, RunOverrides},
+    testing::{
+        AdmitFault, CutFault, ExecutionEvent, GateFault, TestExecution, TestHost, TestInvocation,
+        prepared_execution,
+    },
+    tools::{
+        CloseStatus, DependencyDecision, EffectEvidence, EffectOwner, EffectTarget,
+        ExecutionControl, ExecutionObligation, ExecutionStatus, Foreground, OrderingPolicy,
+        RetainedResult, ToolExecutionRuntime,
+    },
+};
+use owlagent_model::testing::TestModel;
+use serde_json::json;
+use tokio::sync::Notify;
+
+fn fixture(retained: bool) -> (Agent<(), String>, TestHost, Arc<TestExecution>) {
+    let execution = Arc::new(TestExecution::default());
+    let host =
+        TestHost::new(Arc::new(TestModel::new())).with_execution(execution.clone(), retained);
+    let agent = HarnessBuilder::new("fixture")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    (agent, host, execution)
+}
+
+fn input(id: &str) -> RunInput {
+    RunInput {
+        key: InputKey {
+            source: InputSource::new("fixture"),
+            input_id: InputId::new(id),
+        },
+        content: vec![Content::Text(id.into())],
+    }
+}
+
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+fn required() -> HostConfiguration {
+    HostConfiguration {
+        required_boundaries: [BoundaryKind::BeforeEffect].into_iter().collect(),
+        ..HostConfiguration::default()
+    }
+}
+
+fn call(response: &str, ordinal: u32) -> CallKey {
+    CallKey {
+        response_id: ResponseId::new(response),
+        ordinal,
+    }
+}
+
+fn response(id: &str, count: u32) -> ModelResponse {
+    ModelResponse {
+        status: ResponseStatus::Accepted,
+        id: ResponseId::new(id),
+        provider_response_id: None,
+        parts: (0..count)
+            .map(|ordinal| {
+                ResponsePart::ToolCall(ToolCallPart {
+                    key: call(id, ordinal),
+                    provider_call_id: Some("repeated-label".into()),
+                    tool_name: "fixture".into(),
+                    arguments: Some(CallArguments::Json(json!({"value": 1}))),
+                    annotations: BTreeMap::new(),
+                })
+            })
+            .collect(),
+        annotations: BTreeMap::new(),
+    }
+}
+
+fn effect(owner: EffectOwner, op: &str) -> EffectFrontier {
+    EffectFrontier {
+        owner,
+        target: EffectTarget {
+            surface: "fixture".into(),
+            provider: Some("local".into()),
+            device: None,
+            generation: Some("generation".into()),
+            session: Some("session".into()),
+        },
+        method: "operate".into(),
+        operands: json!({"value":1}).into(),
+        proposal: json!("prepared").into(),
+        decision: json!("allow").into(),
+        operation: OperationId::new(op),
+    }
+}
+
+fn tool(key: CallKey, path: &[&str], op: &str) -> EffectFrontier {
+    effect(
+        EffectOwner::Tool {
+            occurrence: TargetOccurrence {
+                call: key,
+                path: path.iter().map(|part| OccurrenceId::new(*part)).collect(),
+            },
+            execution: None,
+        },
+        op,
+    )
+}
+
+#[derive(Default)]
+struct Target {
+    dispatches: AtomicUsize,
+    cleanups: AtomicUsize,
+    sent: Notify,
+    release: Notify,
+}
+
+#[derive(Clone, Copy)]
+enum TargetMode {
+    Immediate,
+    Hold,
+    CancelUnknown,
+}
+
+fn invocation(
+    effect: EffectFrontier,
+    policy: OrderingPolicy,
+    target: &Arc<Target>,
+    mode: TargetMode,
+) -> TestInvocation {
+    let released = target.clone();
+    let cleanup = target.clone();
+    TestInvocation::new(
+        effect,
+        policy,
+        move |effect, cancellation| {
+            released.dispatches.fetch_add(1, Ordering::Relaxed);
+            released.sent.notify_one();
+            Box::pin(async move {
+                match mode {
+                    TargetMode::Immediate => (),
+                    TargetMode::Hold => released.release.notified().await,
+                    TargetMode::CancelUnknown => {
+                        cancellation.cancelled().await;
+                        return EffectEvidence::operation(EffectDisposition::UnknownEffect);
+                    }
+                }
+                let reply = if let EffectOwner::Tool { occurrence, .. } = &effect.owner {
+                    Some(Arc::new(CallReply::Return(ToolReturnPart {
+                        call: occurrence.call.clone(),
+                        disposition: CallDisposition::Returned,
+                        content: vec![Content::Text(effect.operation.as_str().into())],
+                        annotations: BTreeMap::new(),
+                    })))
+                } else {
+                    None
+                };
+                EffectEvidence {
+                    disposition: EffectDisposition::Terminal {
+                        outcome: TerminalEffectOutcome::Succeeded,
+                    },
+                    reply,
+                }
+            })
+        },
+        move || {
+            Box::pin(async move {
+                cleanup.cleanups.fetch_add(1, Ordering::Relaxed);
+            })
+        },
+    )
+}
+
+fn replies(messages: &[Message]) -> Vec<&ToolReturnPart> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Request(request) => Some(&request.parts),
+            Message::Response(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            RequestPart::ToolReturn(reply) => Some(reply),
+            _ => None,
+        })
+        .collect()
+}
+
+fn latest_replies(result: &HarnessRunResult<String>) -> Vec<ToolReturnPart> {
+    replies(
+        &result
+            .checkpoint
+            .latest_candidate()
+            .unwrap()
+            .state()
+            .history
+            .messages,
+    )
+    .into_iter()
+    .cloned()
+    .collect()
+}
+
+fn successor(scope: &HistoryScope) -> RunIdentity {
+    RunIdentity {
+        history: scope.clone(),
+        run_id: RunId::new("successor"),
+        principal: "test-host".into(),
+    }
+}
+
+fn control(result: &HarnessRunResult<String>) -> ExecutionControl {
+    let latest = latest_replies(result);
+    let CallDisposition::Retained { execution_id } = &latest.last().unwrap().disposition else {
+        panic!("expected retained reply, got {latest:?}")
+    };
+    ExecutionControl {
+        caller: successor(&result.history.scope),
+        execution: execution_id.clone(),
+    }
+}
+
+#[tokio::test]
+async fn required_before_effect_cut_withholds_gate_and_reconciles_exact_ack() {
+    for (fault, gates) in [
+        (CutFault::Reject, 0),
+        (CutFault::Unknown, 0),
+        (CutFault::WrongReceipt, 1),
+        (CutFault::LoseAck, 1),
+    ] {
+        let (agent, host, execution) = fixture(false);
+        host.checkpoints()
+            .fault_next(BoundaryKind::BeforeEffect, fault);
+        let (bindings, _) = host.checkpoint_bindings();
+        let target = Arc::new(Target::default());
+        let bindings = prepared_execution(
+            bindings.with_host_configuration(required()),
+            Some(response("call", 1)),
+            vec![invocation(
+                tool(call("call", 0), &["target"], "operation"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            )],
+        );
+        let result = agent
+            .run((), input("input"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            execution
+                .events()
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::Gate(_)))
+                .count(),
+            gates,
+            "{fault:?}"
+        );
+        assert_eq!(
+            target.dispatches.load(Ordering::Relaxed),
+            gates,
+            "{fault:?}: {:?}",
+            result.outcome.disposition()
+        );
+        assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+        if gates > 0 {
+            let cut = host
+                .checkpoints()
+                .retained()
+                .into_iter()
+                .find(|cut| cut.kind() == BoundaryKind::BeforeEffect)
+                .unwrap();
+            let decoded =
+                serde_json::from_value::<owlagent_harness::checkpoint::CheckpointCandidate>(
+                    serde_json::to_value(&*cut).unwrap(),
+                )
+                .unwrap();
+            assert!(decoded == *cut);
+            assert_eq!(latest_replies(&result).len(), 1);
+        } else {
+            assert!(matches!(
+                result.outcome.disposition(),
+                RunDisposition::Failed(_)
+            ));
+        }
+        if fault == CutFault::Unknown {
+            assert_eq!(host.checkpoints().offers().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn gate_faults_and_lost_intent_never_dispatch() {
+    for (fault, disposition) in [
+        (GateFault::Refuse, EffectDisposition::NotDispatched),
+        (GateFault::ExpiredPermit, EffectDisposition::NotDispatched),
+        (
+            GateFault::LoseAcknowledgement,
+            EffectDisposition::UnknownEffect,
+        ),
+    ] {
+        let (agent, host, execution) = fixture(false);
+        execution.fault_gate(fault);
+        let target = Arc::new(Target::default());
+        let bindings = prepared_execution(
+            host.checkpoint_bindings()
+                .0
+                .with_host_configuration(required()),
+            Some(response("call", 1)),
+            vec![invocation(
+                tool(call("call", 0), &["target"], "operation"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            )],
+        );
+        let result = agent
+            .run((), input("input"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
+        assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+        assert!(
+            matches!(latest_replies(&result).as_slice(), [ToolReturnPart { disposition: CallDisposition::Interrupted { effect, .. }, .. }] if *effect == disposition)
+        );
+        assert_eq!(
+            result.execution_obligations.len(),
+            usize::from(disposition == EffectDisposition::UnknownEffect)
+        );
+    }
+}
+
+#[tokio::test]
+async fn identical_admission_reuses_evidence_but_changed_operands_conflict() {
+    for changed in [false, true] {
+        let (agent, host, execution) = fixture(false);
+        let target = Arc::new(Target::default());
+        let first = tool(call("call", 0), &["repeat"], "operation");
+        let mut second = first.clone();
+        if changed {
+            second.operands = json!({"value":2}).into();
+        }
+        let bindings = prepared_execution(
+            host.checkpoint_bindings().0,
+            Some(response("call", 1)),
+            [first, second]
+                .map(|effect| {
+                    invocation(
+                        effect,
+                        OrderingPolicy::Independent,
+                        &target,
+                        TargetMode::Immediate,
+                    )
+                })
+                .into(),
+        );
+        let result = agent
+            .run((), input("input"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(target.cleanups.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            execution
+                .events()
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::Gate(_)))
+                .count(),
+            1
+        );
+        if changed {
+            assert!(
+                matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "execution_admission_conflict")
+            );
+        } else {
+            assert!(matches!(
+                latest_replies(&result).as_slice(),
+                [ToolReturnPart {
+                    disposition: CallDisposition::Returned,
+                    ..
+                }]
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn foreground_signals_then_drains_before_and_after_send() {
+    for sent in [false, true] {
+        let (agent, host, execution) = fixture(false);
+        let target = Arc::new(Target::default());
+        if !sent {
+            execution.fault_gate(GateFault::Pause);
+        }
+        let (bindings, cancellation) = host.checkpoint_bindings();
+        let bindings = prepared_execution(
+            bindings.with_host_configuration(required()),
+            Some(response("call", 1)),
+            vec![invocation(
+                tool(call("call", 0), &["target"], "operation"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::CancelUnknown,
+            )],
+        );
+        let task = tokio::spawn(agent.run((), input("input"), bindings, RunOverrides::default()));
+        if sent {
+            target.sent.notified().await;
+        } else {
+            execution.wait_for_gate().await;
+        }
+        cancellation.cancel();
+        if !sent {
+            execution.resume_gate();
+        }
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), usize::from(sent));
+        assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            result.outcome.disposition(),
+            RunDisposition::Cancelled
+        ));
+        let expected = if sent {
+            EffectDisposition::UnknownEffect
+        } else {
+            EffectDisposition::NotDispatched
+        };
+        assert!(
+            matches!(latest_replies(&result).as_slice(), [ToolReturnPart { disposition: CallDisposition::Interrupted { effect, .. }, .. }] if *effect == expected)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_loss_never_lends_the_scope_to_two_owners() {
+    for (fault, sends) in [
+        (AdmitFault::LoseAcknowledgement, 1),
+        (AdmitFault::Unresolved, 0),
+        (AdmitFault::Refuse, 0),
+    ] {
+        let (agent, host, execution) = fixture(true);
+        execution.fault_admit(fault);
+        let target = Arc::new(Target::default());
+        let bindings = prepared_execution(
+            host.checkpoint_bindings()
+                .0
+                .with_host_configuration(required()),
+            Some(response("call", 1)),
+            vec![
+                invocation(
+                    tool(call("call", 0), &["target"], "operation"),
+                    OrderingPolicy::Independent,
+                    &target,
+                    TargetMode::Immediate,
+                )
+                .retain(now() + Duration::from_secs(10)),
+            ],
+        );
+        let result = agent
+            .run((), input("input"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            execution.close(now() + Duration::from_secs(1)).await,
+            CloseStatus::Closed
+        );
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), sends);
+        assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+        if fault == AdmitFault::Unresolved {
+            assert!(matches!(
+                result.execution_obligations.as_slice(),
+                [ExecutionObligation::AdmissionUnknown(_)]
+            ));
+            assert!(
+                !execution
+                    .events()
+                    .iter()
+                    .any(|event| matches!(event, ExecutionEvent::Gate(_)))
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_release_and_completion_each_freeze_one_canonical_reply() {
+    for ready_wins in [false, true] {
+        let (agent, host, execution) = fixture(true);
+        let target = Arc::new(Target::default());
+        let (wait, mode) = if ready_wins {
+            (Duration::from_secs(15), TargetMode::Immediate)
+        } else {
+            (Duration::ZERO, TargetMode::Hold)
+        };
+        let bindings = prepared_execution(
+            host.checkpoint_bindings().0,
+            Some(response("call", 1)),
+            vec![
+                invocation(
+                    tool(call("call", 0), &["target"], "operation"),
+                    OrderingPolicy::Independent,
+                    &target,
+                    mode,
+                )
+                .retain(now() + wait),
+            ],
+        );
+        let result = agent
+            .run((), input("input"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        let canonical = latest_replies(&result);
+        assert_eq!(canonical.len(), 1);
+        if ready_wins {
+            assert_eq!(canonical[0].disposition, CallDisposition::Returned);
+            assert_eq!(canonical[0].content, [Content::Text("operation".into())]);
+        } else {
+            let control = control(&result);
+            let first = execution.release_or_result(&control).await.unwrap();
+            assert!(matches!(first, Foreground::Released(_)));
+            assert!(matches!(
+                execution.result(&control).await.unwrap(),
+                RetainedResult::Pending(_)
+            ));
+            target.release.notify_one();
+            assert_eq!(
+                execution
+                    .wait(&control, now() + Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+                ExecutionStatus::Succeeded
+            );
+            assert_eq!(execution.release_or_result(&control).await.unwrap(), first);
+            let result = execution.result(&control).await.unwrap();
+            assert!(matches!(result, RetainedResult::Ready(_)));
+            assert_eq!(execution.result(&control).await.unwrap(), result);
+            let mut wrong = control;
+            wrong.caller.history.thread_id = ThreadId::new("wrong");
+            assert!(execution.result(&wrong).await.is_err());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_lease_loss_before_send_or_completion_never_publishes_a_result() {
+    for sent in [false, true] {
+        let (agent, host, execution) = fixture(true);
+        let target = Arc::new(Target::default());
+        if !sent {
+            execution.fault_gate(GateFault::Pause);
+        }
+        let bindings = prepared_execution(
+            host.checkpoint_bindings().0,
+            Some(response("call", 1)),
+            vec![
+                invocation(
+                    tool(call("call", 0), &["target"], "operation"),
+                    OrderingPolicy::Independent,
+                    &target,
+                    TargetMode::Hold,
+                )
+                .retain(now()),
+            ],
+        );
+        let result = agent
+            .run((), input("input"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        if sent {
+            target.sent.notified().await;
+        } else {
+            execution.wait_for_gate().await;
+        }
+        execution.lose_leases();
+        if sent {
+            target.release.notify_one();
+        } else {
+            execution.resume_gate();
+        }
+        let control = control(&result);
+        assert_eq!(
+            execution
+                .wait(&control, now() + Duration::from_secs(1))
+                .await
+                .unwrap(),
+            ExecutionStatus::Lost
+        );
+        assert_eq!(
+            execution.result(&control).await.unwrap(),
+            RetainedResult::Lost
+        );
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), usize::from(sent));
+        assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_and_close_are_idempotent_and_do_not_rewrite_release() {
+    let (agent, host, execution) = fixture(true);
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 1)),
+        vec![
+            invocation(
+                tool(call("call", 0), &["target"], "operation"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::CancelUnknown,
+            )
+            .retain(now()),
+        ],
+    );
+    let result = agent
+        .run((), input("input"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    target.sent.notified().await;
+    let control = control(&result);
+    let receipt = execution.release_or_result(&control).await.unwrap();
+    execution.cancel(&control).await.unwrap();
+    execution.cancel(&control).await.unwrap();
+    assert_eq!(
+        execution.close(now() + Duration::from_secs(1)).await,
+        CloseStatus::Closed
+    );
+    assert_eq!(execution.close(now()).await, CloseStatus::Closed);
+    assert_eq!(
+        execution.release_or_result(&control).await.unwrap(),
+        receipt
+    );
+    assert_eq!(
+        execution
+            .events()
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Cancel(_) | ExecutionEvent::Close))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn media_and_nested_operations_own_distinct_effects_without_new_tool_surfaces() {
+    let (agent, host, execution) = fixture(false);
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 2)),
+        vec![
+            invocation(
+                tool(call("call", 0), &["outer", "inner-1"], "inner-1"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            ),
+            invocation(
+                tool(call("call", 0), &["outer", "inner-2"], "inner-2"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            ),
+            invocation(
+                tool(call("call", 1), &["same-target"], "second-call"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            ),
+        ],
+    );
+    let result = agent
+        .run((), input("input"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        execution
+            .events()
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Gate(_)))
+            .count(),
+        3
+    );
+    assert_eq!(latest_replies(&result).len(), 2);
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        None,
+        vec![invocation(
+            effect(
+                EffectOwner::MediaSave {
+                    media_id: "image".into(),
+                },
+                "save",
+            ),
+            OrderingPolicy::Independent,
+            &target,
+            TargetMode::Immediate,
+        )],
+    );
+    let result = agent
+        .run((), input("media"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 4);
+    assert_eq!(latest_replies(&result), []);
+    assert!(host.checkpoints().retained().iter().any(|cut| matches!(&cut.state().frontier, Frontier::BeforeEffect { effect } if matches!(effect.owner, EffectOwner::MediaSave { .. }))));
+}
+
+#[tokio::test]
+async fn restored_open_batch_preserves_sibling_and_never_replays_lost_effect() {
+    let (agent, host, execution) = fixture(false);
+    let target = Arc::new(Target::default());
+    host.checkpoints()
+        .fault_next(BoundaryKind::Terminal, CutFault::Reject);
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 2)),
+        vec![
+            invocation(
+                tool(call("call", 0), &["sibling"], "sibling"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            ),
+            invocation(
+                tool(call("call", 1), &["original"], "original"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            ),
+        ],
+    );
+    let result = agent
+        .run((), input("input"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    let cut = host.checkpoints().head(&result.history.scope).unwrap();
+    assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
+    let (bindings, _) = host.successor_bindings(&cut).unwrap();
+    let restored = agent
+        .run_from(
+            (),
+            RestoreRequest::new(cut),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    let replies = latest_replies(&restored);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0].content, [Content::Text("sibling".into())]);
+    assert_eq!(replies[1].content, [Content::Text("original".into())]);
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        execution
+            .events()
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Gate(_)))
+            .count(),
+        2
+    );
+}
+
+async fn ranked(ordering: &owlagent_harness::tools::ThreadOrdering, position: u64) {
+    for _ in 0..1000 {
+        if ordering.snapshot().high_water >= position {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("position {position} did not reach the Thread order");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_cross_run_barrier_keeps_old_and_new_successors_behind_retained_work() {
+    let (agent, host, execution) = fixture(true);
+    let first = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("first", 1)),
+        vec![
+            invocation(
+                tool(call("first", 0), &["root"], "first"),
+                OrderingPolicy::Independent,
+                &first,
+                TargetMode::Hold,
+            )
+            .retain(now()),
+        ],
+    );
+    let first_result = agent
+        .run((), input("first"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    let scope = &first_result.history.scope;
+    let control = control(&first_result);
+    let ordering = execution.ordering(&scope.thread_id);
+    let head = host.checkpoints().head(scope).unwrap();
+    let mut request = RestoreRequest::new(head.clone());
+    request.input = Some(input("switch"));
+    let (bindings, cancel_barrier) = host.successor_bindings(&head).unwrap();
+    let barrier = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        bindings,
+        Some(response("barrier", 1)),
+        vec![invocation(
+            tool(call("barrier", 0), &["root"], "barrier"),
+            OrderingPolicy::Barrier,
+            &barrier,
+            TargetMode::Immediate,
+        )],
+    );
+    let barrier_run = tokio::spawn(agent.run_from((), request, bindings, RunOverrides::default()));
+    ranked(&ordering, 2).await;
+    let next = Arc::new(Target::default());
+    let build = |id, policy, target: &Arc<Target>| {
+        let bindings = prepared_execution(
+            host.thread_bindings(scope).0,
+            Some(response(id, 1)),
+            vec![invocation(
+                tool(call(id, 0), &["root"], id),
+                policy,
+                target,
+                TargetMode::Immediate,
+            )],
+        );
+        tokio::spawn(agent.run((), input(id), bindings, RunOverrides::default()))
+    };
+    let old = build("older-successor", OrderingPolicy::Independent, &next);
+    ranked(&ordering, 3).await;
+    cancel_barrier.cancel();
+    assert!(matches!(
+        barrier_run.await.unwrap().unwrap().outcome.disposition(),
+        RunDisposition::Cancelled
+    ));
+    let new = build("newer-successor", OrderingPolicy::Independent, &next);
+    ranked(&ordering, 4).await;
+    let bypass = Arc::new(Target::default());
+    build("control", OrderingPolicy::Control, &bypass)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bypass.dispatches.load(Ordering::Relaxed), 1);
+    assert_eq!(next.dispatches.load(Ordering::Relaxed), 0);
+    assert_eq!(barrier.dispatches.load(Ordering::Relaxed), 0);
+    first.release.notify_one();
+    assert_eq!(
+        execution
+            .wait(&control, now() + Duration::from_secs(1))
+            .await
+            .unwrap(),
+        ExecutionStatus::Succeeded
+    );
+    old.await.unwrap().unwrap();
+    new.await.unwrap().unwrap();
+    assert_eq!(next.dispatches.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn authoritative_resolution_and_dependency_release_are_not_replay_permissions() {
+    for resolve in [false, true] {
+        let (agent, host, execution) = fixture(false);
+        execution.fault_gate(GateFault::LoseAcknowledgement);
+        let target = Arc::new(Target::default());
+        let original = tool(call("call", 0), &["root"], "original");
+        let bindings = prepared_execution(
+            host.checkpoint_bindings().0,
+            Some(response("call", 1)),
+            vec![invocation(
+                original.clone(),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            )],
+        );
+        let result = agent
+            .run((), input("input"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        let scope = &result.history.scope;
+        let ordering = execution.ordering(&scope.thread_id);
+        let entry = ordering.snapshot().entries.remove(0);
+        let bindings = prepared_execution(
+            host.thread_bindings(scope).0,
+            Some(response("barrier", 1)),
+            vec![invocation(
+                tool(call("barrier", 0), &["root"], "barrier"),
+                OrderingPolicy::Barrier,
+                &target,
+                TargetMode::Immediate,
+            )],
+        );
+        let waiting =
+            tokio::spawn(agent.run((), input("barrier"), bindings, RunOverrides::default()));
+        ranked(&ordering, 2).await;
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
+        let proof = EffectDisposition::NotDispatched;
+        let decision = if resolve {
+            DependencyDecision::Resolve(proof)
+        } else {
+            DependencyDecision::ReleaseDependency {
+                decision: "operator-unblocked".into(),
+            }
+        };
+        ordering
+            .decide(
+                &successor(scope),
+                &entry.admission,
+                &original.operation,
+                decision,
+            )
+            .unwrap();
+        waiting.await.unwrap().unwrap();
+        let state = ordering.snapshot();
+        assert_eq!(
+            state.entries[0].operations[0].disposition,
+            Some(if resolve {
+                proof
+            } else {
+                EffectDisposition::UnknownEffect
+            })
+        );
+        let bindings = prepared_execution(
+            host.thread_bindings(scope).0,
+            Some(response("call", 1)),
+            vec![invocation(
+                original,
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            )],
+        );
+        agent
+            .run((), input("duplicate"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_effect_inherits_the_original_execution_without_a_second_receipt() {
+    let (agent, host, execution) = fixture(true);
+    let parent = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 1)),
+        vec![
+            invocation(
+                tool(call("call", 0), &["outer"], "outer"),
+                OrderingPolicy::Independent,
+                &parent,
+                TargetMode::Hold,
+            )
+            .retain(now()),
+        ],
+    );
+    let original = agent
+        .run((), input("outer"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    parent.sent.notified().await;
+    let control = control(&original);
+    let lease = execution.original_lease(&control).unwrap();
+    let inner = Arc::new(Target::default());
+    // This separately driven fixture publishes only local diagnostic cuts. The selected history
+    // remains the originating call's single receipt while its owner calls a nested target.
+    let bindings = prepared_execution(
+        host.thread_bindings(&original.history.scope).0,
+        Some(response("call", 1)),
+        vec![
+            invocation(
+                tool(call("call", 0), &["outer", "inner"], "inner"),
+                OrderingPolicy::Independent,
+                &inner,
+                TargetMode::Immediate,
+            )
+            .nested(lease)
+            .retain(now()),
+        ],
+    );
+    let nested = agent
+        .run((), input("nested"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(inner.dispatches.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        execution
+            .events()
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Admit))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        latest_replies(&nested).as_slice(),
+        [ToolReturnPart {
+            disposition: CallDisposition::Returned,
+            ..
+        }]
+    ));
+    let state = execution
+        .ordering(&original.history.scope.thread_id)
+        .snapshot();
+    assert_eq!(state.entries[1].parent, Some(state.entries[0].position));
+    assert_eq!(
+        state.entries[1].execution.as_ref(),
+        Some(&control.execution)
+    );
+    assert!(state.entries[1].receipt.is_none());
+    parent.release.notify_one();
+    assert_eq!(
+        execution
+            .wait(&control, now() + Duration::from_secs(1))
+            .await
+            .unwrap(),
+        ExecutionStatus::Succeeded
+    );
+    assert_eq!(latest_replies(&original).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runtime_cleans_up_an_accepted_scope_when_the_cut_is_unknown() {
+    let (agent, host, execution) = fixture(true);
+    host.checkpoints()
+        .fault_next(BoundaryKind::BeforeEffect, CutFault::Unknown);
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings()
+            .0
+            .with_host_configuration(required()),
+        Some(response("call", 1)),
+        vec![
+            invocation(
+                tool(call("call", 0), &["target"], "operation"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            )
+            .retain(now()),
+        ],
+    );
+    let result = agent
+        .run((), input("input"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.outcome.disposition(),
+        RunDisposition::Failed(_)
+    ));
+    assert_eq!(
+        execution.close(now() + Duration::from_secs(1)).await,
+        CloseStatus::Closed
+    );
+    assert!(
+        !execution
+            .events()
+            .iter()
+            .any(|event| matches!(event, ExecutionEvent::Gate(_)))
+    );
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
+    assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+    assert_eq!(host.checkpoints().offers().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_uncooperative_foreground_send_preserves_unknown_even_after_local_cleanup() {
+    let (agent, host, _) = fixture(false);
+    let sent = Arc::new(Notify::new());
+    let notified = sent.clone();
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let cleanups = cleaned.clone();
+    let (bindings, cancel) = host.checkpoint_bindings();
+    let target = TestInvocation::new(
+        tool(call("call", 0), &["target"], "operation"),
+        OrderingPolicy::Independent,
+        move |_, _| {
+            notified.notify_one();
+            Box::pin(std::future::pending())
+        },
+        move || {
+            Box::pin(async move {
+                cleanups.fetch_add(1, Ordering::Relaxed);
+            })
+        },
+    );
+    let bindings = prepared_execution(bindings, Some(response("call", 1)), vec![target]);
+    let task = tokio::spawn(agent.run((), input("input"), bindings, RunOverrides::default()));
+    sent.notified().await;
+    cancel.cancel();
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(cleaned.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        result.execution_obligations.as_slice(),
+        [ExecutionObligation::UnownedUnknown(_)]
+    ));
+    assert!(matches!(
+        latest_replies(&result)[0].disposition,
+        CallDisposition::Interrupted {
+            effect: EffectDisposition::UnknownEffect,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn checkpoint_parser_accepts_empty_legacy_obligations_and_rejects_orphan_operations() {
+    let (agent, host, _) = fixture(false);
+    let result = agent
+        .run(
+            (),
+            input("input"),
+            host.checkpoint_bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    let cut = result.checkpoint.latest_candidate().unwrap();
+    let mut value = serde_json::to_value(cut.state()).unwrap();
+    let wire = value.as_object_mut().unwrap();
+    wire.remove("execution");
+    wire.insert("obligations".into(), json!([]));
+    let restored: owlagent_harness::checkpoint::HarnessState =
+        serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(restored.execution.entries, []);
+    value["obligations"] = json!(["orphan"]);
+    assert!(serde_json::from_value::<owlagent_harness::checkpoint::HarnessState>(value).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_loss_before_release_keeps_only_an_unowned_obligation() {
+    let (agent, host, execution) = fixture(true);
+    execution.fault_gate(GateFault::Pause);
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 1)),
+        vec![
+            invocation(
+                tool(call("call", 0), &["target"], "operation"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            )
+            .retain(now() + Duration::from_secs(30)),
+        ],
+    );
+    let task = tokio::spawn(agent.run((), input("input"), bindings, RunOverrides::default()));
+    execution.wait_for_gate().await;
+    execution.lose_supervision();
+    let result = task.await.unwrap().unwrap();
+    assert!(matches!(
+        result.execution_obligations.as_slice(),
+        [ExecutionObligation::UnownedUnknown(_)]
+    ));
+    assert!(matches!(
+        latest_replies(&result)[0].disposition,
+        CallDisposition::Interrupted {
+            effect: EffectDisposition::UnknownEffect,
+            ..
+        }
+    ));
+    execution.resume_gate();
+    for _ in 0..1000 {
+        if target.cleanups.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
+}
