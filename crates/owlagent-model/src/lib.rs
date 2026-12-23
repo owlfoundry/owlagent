@@ -1,9 +1,57 @@
 //! Model and provider boundaries for OwlAgent.
 //!
-//! This scaffold reserves the model surface without choosing a provider or a transport stack.
+//! A Model prepares and streams one route-bound generation under Host admission.
 
-/// Boundary for `Model`, `Provider`, profiles, and request, response, and stream contracts.
-pub mod interface {}
+mod admission;
+pub mod interface;
+mod profile;
+mod projection;
+mod stream;
+
+/// In-memory Models and deterministic stream and schema fixtures.
+pub mod testing;
+
+pub use admission::{
+    AdmissionGuard, AdmittedGeneration, BudgetDisposition, ContinuationRebindProof,
+    DispatchEvidence, GenerationAdmission, GenerationAdmissionRequest, GenerationBinding,
+    GenerationEvidence, GenerationLimits, GenerationPath, NewGenerationReason, PendingGeneration,
+    PreDispatchReuseProof, RequestBudget, UsageWriterFence,
+};
+pub use interface::{
+    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
+    EstablishError, Model, ModelFuture, ModelStream, ModelStreamOutcome, ModelStreamRequest,
+    ProviderEventStream, ResponseCandidate, ReuseAuthorization, StreamDisposition, StreamMetadata,
+    Transport, establish,
+};
+pub use profile::{
+    ModelCapabilities, ModelProfile, ModelProfileOverride, ModelRoute, ModelSelector, Provider,
+    ProviderCatalog, RouteAuthorization, RunModelResolver, Support,
+};
+pub use projection::{
+    Deferral, HeaderPolicy, OutputRequirement, PreparedModelRequest, ProjectionOptions,
+    ReplayRequirements, RequestSettings, ToolAddition, ToolChoice, ToolKind, ToolSchemaSpec,
+    ToolSearch, TransientInstruction, prepare,
+};
+pub use stream::{
+    DetachedAssemblerState, FinishReason, ModelStreamEvent, NativeEffectEvidence, PartDelta,
+    PartId, PartKind, PartValue, ProviderEvent, ProviderSuspension, ReplayBytes, StreamAssembler,
+    SuspensionRequirements, normalize_usage,
+};
+
+fn failure(
+    kind: owlagent_core::ErrorKind,
+    code: &str,
+    message: &str,
+) -> owlagent_core::SafeFailure {
+    owlagent_core::SafeFailure {
+        kind,
+        code: code.into(),
+        message: message.into(),
+        correlation: None,
+        retry_hint: None,
+        effect: None,
+    }
+}
 
 /// Boundary for provider-specific HTTP and SSE adapters.
 pub mod adapters {}
