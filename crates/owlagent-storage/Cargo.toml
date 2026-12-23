@@ -11,7 +11,20 @@ keywords = ["agent", "storage", "memory"]
 categories = ["filesystem"]
 
 [dependencies]
+bytes.workspace = true
+hex.workspace = true
 owlagent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

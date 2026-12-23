@@ -2,14 +2,22 @@
 //!
 //! Hosts choose persistence. State, immutable objects, and memory have separate owners.
 
-/// Boundary for `StateStore`, externalized binary content, and inline subagent snapshots.
-pub mod state {}
+use std::{future::Future, pin::Pin};
+
+mod error;
+pub use error::StoreError;
+
+/// One asynchronous store operation, usable through a trait object on the Host's executor.
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
+
+/// Boundary for `StateBlobStore`, externalized binary content, and inline subagent snapshots.
+pub mod state;
 
 /// Boundary for `ObjectStore`, `owlagent-object://obj_*`, and object reference transport.
-pub mod object {}
+pub mod object;
 
 /// Boundaries for `FileMemoryStore` and `RecordMemoryStore`.
 pub mod memory {}
 
-/// Boundary for portable in-memory and local reference stores.
-pub mod reference {}
+/// Portable in-memory and local-directory reference stores.
+pub mod reference;
