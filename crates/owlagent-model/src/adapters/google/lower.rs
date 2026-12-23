@@ -498,10 +498,11 @@ pub(super) fn answer_binding(
     slot: usize,
     count: usize,
     content: &Content,
+    raw: &[u8],
 ) -> Result<Value, SafeFailure> {
     let digest = projection_digest(
-        b"owlagent:google-signed-answer:v1\0",
-        &(wire, slot, count, content),
+        b"owlagent:google-signed-answer:v2\0",
+        &(wire, slot, count, content, raw),
     )?;
     Ok(json!({"digest":digest, "wire_start":wire, "part_count":count}))
 }
@@ -550,11 +551,14 @@ fn signed_answer(
     else {
         return Ok(None);
     };
-    if *binding != answer_binding(wire, slot, count, content)? {
+    let Some(raw) = private(&signature.signature) else {
+        return Ok(None);
+    };
+    if *binding != answer_binding(wire, slot, count, content, raw.as_bytes())? {
         return Ok(None);
     }
-    let Some(fragments) = private(&signature.signature)
-        .and_then(|raw| serde_json::from_str::<Vec<AnswerFragment>>(raw).ok())
+    let Some(fragments) = serde_json::from_str::<Vec<AnswerFragment>>(raw)
+        .ok()
         .filter(|fragments| fragments.len() == count)
     else {
         return Ok(None);

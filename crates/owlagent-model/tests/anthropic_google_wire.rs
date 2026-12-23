@@ -2266,3 +2266,89 @@ async fn google_total_excludes_individually_impossible_counts_without_dropping_a
         }
     }
 }
+
+#[tokio::test]
+async fn google_rejects_private_signature_group_edits_without_displacing_later_calls() {
+    let call = json!({"functionCall":{"name":"lookup","id":"lookup-1","args":{}},"thoughtSignature":"independent-call"});
+    let wire = Wire::new([
+        Action::sse(vec![
+            sse(&g_frame(
+                json!([{"text":"A","thoughtSignature":"first"}]),
+                Value::Null,
+                Value::Null,
+            )),
+            sse(&g_frame(
+                json!([{"text":"B","thoughtSignature":"second"},call]),
+                json!("STOP"),
+                Value::Null,
+            )),
+        ]),
+        g_ok(),
+        g_ok(),
+    ])
+    .await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let mut plan = options();
+    plan.output = OutputRequirement::Prompted {
+        schema: json!({"type":"object"}),
+    };
+    plan.tools = vec![tool("lookup")];
+    let mut h = dialog();
+    let c = completed(run(&model, &h, plan.clone()).await.unwrap());
+    let [
+        ResponsePart::Content(Content::Text(text)),
+        ResponsePart::ThoughtSignature(group),
+        ResponsePart::ToolCall(tool),
+        ResponsePart::ThoughtSignature(_),
+    ] = &c.parts[..]
+    else {
+        panic!("{c:?}");
+    };
+    assert_eq!(text, "AB");
+    let BytesValue::Inline(raw) = &group.signature else {
+        panic!("missing raw replay bytes")
+    };
+    let raw: Vec<Value> = serde_json::from_slice(raw).unwrap();
+    plan.replay = retain(&mut h, &c);
+    h.messages
+        .push(message(vec![RequestPart::ToolReturn(ToolReturnPart {
+            call: tool.key.clone(),
+            disposition: CallDisposition::Returned,
+            content: vec![Content::Text("result".into())],
+            annotations: Annotations::new(),
+        })]));
+    for swap in [false, true] {
+        let mut altered = raw.clone();
+        for (index, fragment) in altered.iter_mut().enumerate() {
+            if swap {
+                fragment["thoughtSignature"] = raw[1 - index]["thoughtSignature"].clone();
+            } else {
+                fragment.as_object_mut().unwrap().remove("thoughtSignature");
+            }
+        }
+        let ResponsePart::ThoughtSignature(group) = &mut response_mut(&mut h).parts[1] else {
+            unreachable!()
+        };
+        group.signature = BytesValue::Inline(serde_json::to_vec(&altered).unwrap().into());
+        run(&model, &h, plan.clone()).await.unwrap();
+        let attempts = wire.accepts();
+        assert_eq!(
+            http(&wire, attempts - 1).json()["contents"][1]["parts"],
+            json!([{"text":"AB"},call])
+        );
+        let mut required = plan.clone();
+        required
+            .replay
+            .required_parts
+            .insert(c.id.clone(), BTreeSet::from([1]));
+        assert_eq!(
+            run(&model, &h, required).await.unwrap_err().failure.code,
+            "required_replay_unavailable"
+        );
+        assert_eq!(wire.accepts(), attempts);
+    }
+}

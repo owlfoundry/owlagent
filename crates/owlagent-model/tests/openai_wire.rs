@@ -2790,3 +2790,55 @@ async fn only_unconsumed_http_429_and_503_qualify_as_availability_rejections() {
         }
     }
 }
+
+#[tokio::test]
+async fn mislabeled_sse_and_bom_json_never_allow_availability_fallback() {
+    let sse = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":3}}}\n\n";
+    let bom = "\u{feff} {\"usage\":{\"input_tokens\":3}}";
+    let cases = [
+        (429, sse),
+        (503, sse),
+        (429, bom),
+        (503, bom),
+        (503, "\u{feff}[{"),
+        (503, "unavailable\n  event: response.created"),
+        (503, "unavailable\n  id: r"),
+        (503, "unavailable\nretry: 1"),
+        (503, "unavailable\n  : heartbeat"),
+    ];
+    let primary = Wire::new(cases.map(|(status, body)| Action::Http {
+        status,
+        headers: vec![("content-type".into(), "text/plain".into())],
+        chunks: vec![body.into()],
+    }))
+    .await;
+    let alternate = Wire::new([simple()]).await;
+    let fallback = ModelFallback::new(
+        Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
+        [Arc::new(responses(
+            &alternate,
+            "alternate",
+            ResponsesOptions::default(),
+        )) as Arc<dyn Model>],
+        &projector(history(), options()),
+    )
+    .unwrap();
+    for attempt in 1..=cases.len() {
+        let admission = Admission::default();
+        let error = fallback
+            .stream(
+                request(fallback.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_ne!(
+            error.evidence.unwrap().dispatch,
+            DispatchEvidence::NotDispatched
+        );
+        assert_eq!(admission.calls(), 1);
+        assert_eq!(http_requests(&primary).len(), attempt);
+        assert_eq!(alternate.accepts(), 0);
+    }
+}

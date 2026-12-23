@@ -101,7 +101,15 @@ pub(super) fn http_availability(status: StatusCode, body: Option<&Value>, bytes:
     if body.is_some() {
         return non_consumption_envelope(bytes);
     }
-    std::str::from_utf8(bytes).is_ok_and(|text| !text.trim_start().starts_with(['{', '[']))
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        let text = text.trim_start_matches('\u{feff}').trim_start();
+        !text.starts_with(['{', '['])
+            && !text.lines().any(|line| {
+                ["data:", "event:", "id:", "retry:", ":"]
+                    .iter()
+                    .any(|prefix| line.trim_start().starts_with(prefix))
+            })
+    })
 }
 
 pub(super) fn classify(

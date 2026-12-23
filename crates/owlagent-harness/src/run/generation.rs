@@ -272,7 +272,7 @@ impl RunDriver {
                 .as_deref()
                 .is_some_and(|published| published != id)
         };
-        let mut conflicting_model = None;
+        let mut conflicting_model = opened.served_id.clone().filter(|id| conflicts(id));
         let mut provisional = GenerationEvidence {
             call_id: opened.call_id.clone(),
             binding: binding.clone(),

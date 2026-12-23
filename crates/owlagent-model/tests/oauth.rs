@@ -1657,6 +1657,10 @@ async fn ambiguous_bearer_challenges_and_error_envelopes_never_prove_pre_dispatc
         (CHALLENGE, r#"{"error":["invalid_token"]}"#),
         (
             CHALLENGE,
+            r#"{"error":["invalid_token",null,null,null,null,null]}"#,
+        ),
+        (
+            CHALLENGE,
             r#"{"error":"invalid_token","error":"invalid_token"}"#,
         ),
     ] {

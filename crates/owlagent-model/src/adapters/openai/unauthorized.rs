@@ -37,7 +37,11 @@ impl Unauthorized {
             .await
             .map_err(after_send)?;
         let mut body: Option<Value> = serde_json::from_slice(&bytes).ok();
-        let invalid_token = challenged && (bytes.is_empty() || authentication_envelope(&bytes));
+        let invalid_token = challenged
+            && (bytes.is_empty()
+                || body
+                    .as_ref()
+                    .is_some_and(|value| authentication_envelope(value, &bytes)));
         if invalid_token {
             body = None;
         } else if let Some(body) = &mut body {
@@ -252,8 +256,13 @@ struct AuthenticationDetails {
     _uri: Option<String>,
 }
 
-fn authentication_envelope(bytes: &[u8]) -> bool {
-    if !rejection::non_consumption_envelope(bytes) {
+fn authentication_envelope(value: &Value, bytes: &[u8]) -> bool {
+    // Serde also accepts positional arrays for structs; these are not OAuth error objects.
+    if !matches!(
+        value.get("error"),
+        Some(Value::String(_) | Value::Object(_))
+    ) || !rejection::non_consumption_envelope(bytes)
+    {
         return false;
     }
     let Ok(envelope) = serde_json::from_slice::<AuthenticationEnvelope>(bytes) else {

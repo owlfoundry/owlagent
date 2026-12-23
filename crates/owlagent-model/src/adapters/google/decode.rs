@@ -218,10 +218,15 @@ impl GoogleDecoder {
                     _ => Content::Text(AnswerFragment::text(fragments)),
                 };
                 let count = fragments.len();
-                let binding =
-                    answer_binding(self.wire_part - count, self.replay_slot, count, &content)?;
                 let raw = serde_json::to_vec(fragments)
                     .map_err(|_| protocol("google_invalid_answer_replay"))?;
+                let binding = answer_binding(
+                    self.wire_part - count,
+                    self.replay_slot,
+                    count,
+                    &content,
+                    &raw,
+                )?;
                 attach_signature(
                     &mut self.parts,
                     id,
