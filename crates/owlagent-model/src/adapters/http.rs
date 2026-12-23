@@ -39,7 +39,7 @@ pub(super) async fn authorize_headers(
     io.run(auth.headers(&endpoint.target, request.cancel.clone()))
         .await
         .map_err(before_send)?
-        .map_err(|_| before_send(projection_failure("provider_credentials_unavailable")))
+        .map_err(auth_failure)
         .and_then(|scoped| {
             if scoped.target != endpoint.target
                 || scoped.scope.is_empty()
@@ -52,6 +52,15 @@ pub(super) async fn authorize_headers(
                 Ok(scoped)
             }
         })
+}
+
+fn auth_failure(failure: SafeFailure) -> DispatchError {
+    #[cfg(feature = "oauth")]
+    if let Some(failure) = crate::oauth::OAuthError::normalize(&failure) {
+        return before_send(failure);
+    }
+    drop(failure);
+    before_send(projection_failure("provider_credentials_unavailable"))
 }
 
 pub(super) fn headers(

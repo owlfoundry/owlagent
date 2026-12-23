@@ -20,6 +20,15 @@ mod tests {
         assert_eq!(thread.as_str(), "thread-local");
     }
 
+    #[cfg(feature = "oauth")]
+    #[test]
+    fn oauth_feature_exposes_the_same_model_types() {
+        assert_eq!(
+            std::any::TypeId::of::<super::model::oauth::OAuthAuthSource>(),
+            std::any::TypeId::of::<owlagent_model::oauth::OAuthAuthSource>(),
+        );
+    }
+
     #[cfg(feature = "envd-client")]
     #[test]
     fn envd_feature_exposes_the_same_protocol_at_both_boundaries() {
