@@ -1,7 +1,7 @@
 use std::{any::Any, marker::PhantomData, sync::Arc};
 
 use owlagent_core::{ErrorKind, SafeFailure};
-use owlagent_model::ModelFuture;
+use owlagent_model::{ModelFuture, ToolSchemaSpec};
 use serde_json::Value;
 
 use crate::failure;
@@ -12,6 +12,10 @@ use crate::failure;
 pub enum OutputSchema {
     Text,
     Json(Value),
+    Tools {
+        declarations: Vec<ToolSchemaSpec>,
+        forced_choice: Option<String>,
+    },
 }
 
 /// A complete candidate in the selected representation. `Json(Value::Null)` is present.
@@ -19,6 +23,7 @@ pub enum OutputSchema {
 pub enum OutputCandidate {
     Text(String),
     Json(Value),
+    Tool { name: String, arguments: Value },
 }
 
 /// An accepted owned business value, optionally accompanied by a public representation.
@@ -68,6 +73,7 @@ pub enum JsonProjection {
 
 pub(crate) struct ErasedOutputContract {
     pub(crate) projection: JsonProjection,
+    pub(crate) allow_auto_output_tool: bool,
     pub(crate) schema: OutputSchema,
     accept: Box<Accept>,
 }
@@ -84,11 +90,16 @@ impl ErasedOutputContract {
                 "No output candidate was supplied.",
             )
         })?;
-        if !matches!(
-            (&self.schema, &candidate),
-            (OutputSchema::Text, OutputCandidate::Text(_))
-                | (OutputSchema::Json(_), OutputCandidate::Json(_))
-        ) {
+        let declared_tool = matches!((&self.schema, &candidate),
+            (OutputSchema::Tools { declarations, .. }, OutputCandidate::Tool { name, arguments })
+                if arguments.is_object() && declarations.iter().any(|tool| &tool.name == name));
+        if !declared_tool
+            && !matches!(
+                (&self.schema, &candidate),
+                (OutputSchema::Text, OutputCandidate::Text(_))
+                    | (OutputSchema::Json(_), OutputCandidate::Json(_))
+            )
+        {
             return Err(failure(
                 ErrorKind::OutputOrLimit,
                 "output_representation_mismatch",
@@ -138,6 +149,13 @@ impl<O: Any + Send + Sync> OutputContract<O> {
         self
     }
 
+    /// Permit auto-choice when the otherwise compatible provider cannot force an output tool.
+    #[must_use]
+    pub fn allow_auto_output_tool(mut self) -> Self {
+        self.erased.allow_auto_output_tool = true;
+        self
+    }
+
     pub fn with_async_validator(
         schema: OutputSchema,
         decode: impl Fn(OutputCandidate) -> Result<O, SafeFailure> + Send + Sync + 'static,
@@ -152,6 +170,7 @@ impl<O: Any + Send + Sync> OutputContract<O> {
             erased: ErasedOutputContract {
                 schema,
                 projection: JsonProjection::default(),
+                allow_auto_output_tool: false,
                 accept: Box::new(move |candidate| {
                     let validators = Arc::clone(&validators);
                     Box::pin(async move {
@@ -177,7 +196,7 @@ impl OutputContract<String> {
             OutputSchema::Text,
             |candidate| match candidate {
                 OutputCandidate::Text(text) => Ok(text),
-                OutputCandidate::Json(_) => unreachable!("representation checked by the contract"),
+                _ => unreachable!("representation checked by the contract"),
             },
             |_| Ok(()),
             |text| Some(Value::String(text.clone())),

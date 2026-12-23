@@ -104,6 +104,8 @@ pub struct HarnessState {
     pub compatibility: Option<CheckpointCompatibility>,
     pub model_profile: ModelProfile,
     pub retries: u32,
+    pub step_ordinal: Option<u32>,
+    pub tool_corrections: BTreeMap<String, u32>,
     pub frontier: Frontier,
     pub history_evidence: Option<FrontierEvidence>,
     pub pending_inputs: Vec<PendingInput>,
@@ -126,6 +128,10 @@ struct HarnessStateRef<'a> {
     compatibility: &'a Option<CheckpointCompatibility>,
     model_profile: &'a ModelProfile,
     retries: &'a u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_ordinal: &'a Option<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tool_corrections: &'a BTreeMap<String, u32>,
     frontier: &'a Frontier,
     history_evidence: &'a Option<FrontierEvidence>,
     pending_inputs: &'a [PendingInput],
@@ -149,6 +155,8 @@ impl Serialize for HarnessState {
             compatibility: &self.compatibility,
             model_profile: &self.model_profile,
             retries: &self.retries,
+            step_ordinal: &self.step_ordinal,
+            tool_corrections: &self.tool_corrections,
             frontier: &self.frontier,
             history_evidence: &self.history_evidence,
             pending_inputs: &self.pending_inputs,
@@ -176,6 +184,10 @@ struct HarnessStateFields {
     compatibility: Option<CheckpointCompatibility>,
     model_profile: ModelProfile,
     retries: u32,
+    #[serde(default)]
+    step_ordinal: Option<u32>,
+    #[serde(default)]
+    tool_corrections: BTreeMap<String, u32>,
     frontier: Frontier,
     #[serde(deserialize_with = "required_option")]
     history_evidence: Option<FrontierEvidence>,
@@ -213,6 +225,8 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             compatibility: fields.compatibility,
             model_profile: fields.model_profile,
             retries: fields.retries,
+            step_ordinal: fields.step_ordinal,
+            tool_corrections: fields.tool_corrections,
             frontier: fields.frontier,
             history_evidence: fields.history_evidence,
             pending_inputs: fields.pending_inputs,
@@ -251,6 +265,8 @@ impl HarnessState {
             compatibility: None,
             model_profile,
             retries: 0,
+            step_ordinal: None,
+            tool_corrections: BTreeMap::new(),
             frontier,
             history_evidence: None,
             pending_inputs: Vec::new(),
@@ -344,7 +360,7 @@ impl HarnessState {
                 sealed_request
                     && matches!(
                         (self.retries, reason),
-                        (0, NextModel::Primary) | (1.., NextModel::OutputRetry)
+                        (_, NextModel::Primary) | (1.., NextModel::OutputRetry)
                     )
             }
             (Frontier::BeforeEffect { effect }, history) => {

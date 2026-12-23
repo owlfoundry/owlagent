@@ -87,8 +87,14 @@ impl TestInvocation {
             transferable: false,
             release_at: None,
             enclosing: None,
-            dispatch: Box::new(dispatch),
+            materialize: Box::new(move || {
+                Box::pin(
+                    async move { Ok(Box::new(dispatch) as super::super::run::execution::Dispatch) },
+                )
+            }),
             cleanup: Box::new(cleanup),
+            authorize: Box::new(|| true),
+            authorize_objects: None,
         })
     }
 

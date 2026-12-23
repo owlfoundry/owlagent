@@ -849,6 +849,7 @@ dependencies = [
 name = "owlagent-harness"
 version = "0.0.0-dev"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-core",
  "futures-util",

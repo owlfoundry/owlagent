@@ -1,0 +1,397 @@
+use std::{
+    any::{Any, TypeId},
+    marker::PhantomData,
+    sync::Arc,
+    time::Duration,
+};
+
+use owlagent_core::{Content, ErrorKind, SafeFailure};
+use owlagent_model::{CancellationToken, ModelFuture, ToolKind, ToolSchemaSpec};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{composition::DependencyValue, failure};
+
+use super::{OrderingPolicy, PermissionMode};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ToolGroup {
+    pub name: String,
+    pub description: String,
+}
+
+/// Provider presentation does not change policy identity.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ToolPresentation {
+    pub rename: Option<String>,
+    pub prefix: String,
+    pub group: Option<ToolGroup>,
+    pub instructions: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub enum ToolSource {
+    #[default]
+    Native,
+    Named(String),
+    Mcp(String),
+}
+
+/// Only trusted declarations and overrides may provide this metadata.
+#[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent trusted opt-ins are not a state machine"
+)]
+pub struct ToolDeclaration {
+    pub name: String,
+    pub source: ToolSource,
+    pub managed_id: Option<String>,
+    pub superseded_by_tool_ids: Vec<String>,
+    pub version: String,
+    pub schema: Value,
+    pub presentation: ToolPresentation,
+    pub permission: PermissionMode,
+    pub grant: Option<String>,
+    pub defer: bool,
+    pub ordering: OrderingPolicy,
+    pub transferable: bool,
+    pub release_after: Option<Duration>,
+    pub retry_limit: u32,
+    pub required: bool,
+    pub supports_object_refs: bool,
+    pub max_dispatch_bytes: Option<usize>,
+    pub max_result_bytes: usize,
+}
+
+impl ToolDeclaration {
+    #[must_use]
+    pub fn new(name: impl Into<String>, schema: Value) -> Self {
+        Self {
+            name: name.into(),
+            source: ToolSource::Native,
+            managed_id: None,
+            superseded_by_tool_ids: Vec::new(),
+            version: String::new(),
+            schema,
+            presentation: ToolPresentation::default(),
+            permission: PermissionMode::Inherit,
+            grant: None,
+            defer: false,
+            ordering: OrderingPolicy::Independent,
+            transferable: false,
+            release_after: None,
+            retry_limit: 2,
+            required: false,
+            supports_object_refs: false,
+            max_dispatch_bytes: None,
+            max_result_bytes: 64 * 1024,
+        }
+    }
+
+    pub(crate) fn projection(&self, name: String) -> ToolSchemaSpec {
+        ToolSchemaSpec {
+            name,
+            schema: self.schema.clone(),
+            kind: ToolKind::Function,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolOverride {
+    pub defer: Option<bool>,
+    pub presentation: Option<ToolPresentation>,
+}
+
+/// A registered typed visitor enumerates only declared string values, never map keys.
+/// It must expose the same fields in the same order before and after materialization.
+pub type ObjectFields<A> = fn(&mut A, &mut dyn FnMut(&mut String));
+
+type Decode<A> = dyn Fn(Value) -> Result<A, SafeFailure> + Send + Sync;
+type Handler<D, A, R> = dyn Fn(Option<Arc<D>>, A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+    + Send
+    + Sync;
+type Project<R> = dyn Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync;
+type Redact = dyn Fn(&Value) -> Value + Send + Sync;
+type Validate = dyn Fn(Value, Option<DependencyValue>) -> Result<ValidatedInvocation, SafeFailure>
+    + Send
+    + Sync;
+
+/// A typed registration. The local decoder owns schema conformance, defaulting and
+/// custom validation; the provider schema is the advertised description of that contract.
+pub struct Tool<D> {
+    pub(crate) erased: RegisteredTool,
+    marker: PhantomData<fn(D) -> D>,
+}
+
+impl<D: Any + Send + Sync> Tool<D> {
+    pub fn new<A, R>(
+        declaration: ToolDeclaration,
+        decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
+        invoke: impl Fn(Arc<D>, A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+        project: impl Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: Serialize + Send + 'static,
+        R: Send + 'static,
+    {
+        Self::with_objects(declaration, decode, None, invoke, project)
+    }
+
+    pub fn with_objects<A, R>(
+        declaration: ToolDeclaration,
+        decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
+        fields: Option<ObjectFields<A>>,
+        invoke: impl Fn(Arc<D>, A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+        project: impl Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: Serialize + Send + 'static,
+        R: Send + 'static,
+    {
+        Self::register(
+            declaration,
+            Some(TypeId::of::<D>()),
+            Arc::new(decode),
+            fields,
+            Arc::new(move |deps, value, cancel| {
+                if let Some(deps) = deps {
+                    invoke(deps, value, cancel)
+                } else {
+                    Box::pin(std::future::ready(Err(binding(
+                        "tool_dependencies_mismatch",
+                    ))))
+                }
+            }),
+            Arc::new(project),
+        )
+    }
+
+    fn register<A: Serialize + Send + 'static, R: Send + 'static>(
+        declaration: ToolDeclaration,
+        dependencies: Option<TypeId>,
+        decode: Arc<Decode<A>>,
+        fields: Option<ObjectFields<A>>,
+        invoke: Arc<Handler<D, A, R>>,
+        project: Arc<Project<R>>,
+    ) -> Self {
+        let cap = declaration.max_result_bytes;
+        let validate = move |value: Value, deps: Option<DependencyValue>| {
+            let deps = deps
+                .map(|deps| {
+                    Arc::downcast::<D>(deps).map_err(|_| binding("tool_dependencies_mismatch"))
+                })
+                .transpose()?;
+            if dependencies.is_some() != deps.is_some() {
+                return Err(binding("tool_dependencies_mismatch"));
+            }
+            let mut typed = decode(value)?;
+            let effective = serde_json::to_value(&typed).map_err(|_| validation_failure())?;
+            if !effective.is_object() {
+                return Err(validation_failure());
+            }
+            let mut references = Vec::new();
+            if let Some(fields) = fields {
+                fields(&mut typed, &mut |value| {
+                    if value.parse::<owlagent_storage::object::ObjectUri>().is_ok() {
+                        references.push(value.clone());
+                    }
+                });
+            }
+            let invoke = invoke.clone();
+            let project = project.clone();
+            let bind = Box::new(move |encoded: &super::objects::EncodedObjects| {
+                if let Some(fields) = fields {
+                    encoded.replace(&mut typed, fields)?;
+                }
+                Ok(Box::new(move |cancel| {
+                    Box::pin(async move {
+                        match invoke(deps, typed, cancel).await {
+                            Ok(result) => {
+                                ToolResult::Succeeded(project(result).and_then(|content| {
+                                    let size = serde_json::to_vec(&content)
+                                        .map_err(|_| result_failure())?
+                                        .len();
+                                    if size > cap {
+                                        return Err(result_failure());
+                                    }
+                                    Ok(content)
+                                }))
+                            }
+                            Err(error) => ToolResult::Failed(error),
+                        }
+                    }) as ModelFuture<'static, ToolResult>
+                }) as Box<Invoke>)
+            });
+            Ok(ValidatedInvocation {
+                effective,
+                references,
+                bind,
+            })
+        };
+        Self {
+            erased: RegisteredTool {
+                declaration,
+                dependencies,
+                fields: fields.is_some(),
+                validate: Some(Arc::new(validate)),
+                redact: Arc::new(|_| Value::Null),
+            },
+            marker: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub fn review_arguments(
+        mut self,
+        redact: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    ) -> Self {
+        self.erased.redact = Arc::new(redact);
+        self
+    }
+
+    pub fn standalone<A, R>(
+        declaration: ToolDeclaration,
+        decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
+        fields: Option<ObjectFields<A>>,
+        invoke: impl Fn(A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+        project: impl Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: Serialize + Send + 'static,
+        R: Send + 'static,
+    {
+        Self::register(
+            declaration,
+            None,
+            Arc::new(decode),
+            fields,
+            Arc::new(move |_, value, cancel| invoke(value, cancel)),
+            Arc::new(project),
+        )
+    }
+
+    /// Declares a blocking external target; this driver reports unsupported deferral on invocation.
+    #[must_use]
+    pub fn external(declaration: ToolDeclaration) -> Self {
+        Self {
+            erased: RegisteredTool {
+                declaration,
+                fields: false,
+                dependencies: None,
+                validate: None,
+                redact: Arc::new(|_| Value::Null),
+            },
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Owned contributions from one entered Capability, before presentation or supersession.
+#[derive(Default)]
+pub struct Toolset(pub(crate) Vec<RegisteredTool>);
+
+impl Toolset {
+    #[must_use]
+    pub fn tool<D>(mut self, tool: Tool<D>) -> Self {
+        self.0.push(tool.erased);
+        self
+    }
+
+    #[must_use]
+    pub fn standalone<A, R>(
+        self,
+        declaration: ToolDeclaration,
+        decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
+        fields: Option<ObjectFields<A>>,
+        invoke: impl Fn(A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+        project: impl Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: Serialize + Send + 'static,
+        R: Send + 'static,
+    {
+        self.tool(Tool::<()>::standalone(
+            declaration,
+            decode,
+            fields,
+            invoke,
+            project,
+        ))
+    }
+
+    #[must_use]
+    pub fn external(self, declaration: ToolDeclaration) -> Self {
+        self.tool(Tool::<()>::external(declaration))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RegisteredTool {
+    pub(crate) declaration: ToolDeclaration,
+    pub(crate) dependencies: Option<TypeId>,
+    pub(crate) fields: bool,
+    pub(crate) validate: Option<Arc<Validate>>,
+    pub(crate) redact: Arc<Redact>,
+}
+
+impl RegisteredTool {
+    pub(crate) fn check(&self) -> Result<(), SafeFailure> {
+        let d = &self.declaration;
+        if !d.schema.is_object() || d.supports_object_refs && !self.fields {
+            return Err(binding("invalid_tool_registration"));
+        }
+        Ok(())
+    }
+}
+
+type Invoke = dyn FnOnce(CancellationToken) -> ModelFuture<'static, ToolResult> + Send;
+type Bind = dyn FnOnce(&super::objects::EncodedObjects) -> Result<Box<Invoke>, SafeFailure> + Send;
+
+pub(crate) struct ValidatedInvocation {
+    pub(crate) effective: Value,
+    pub(crate) references: Vec<String>,
+    pub(crate) bind: Box<Bind>,
+}
+
+pub(crate) enum ToolResult {
+    Succeeded(Result<Vec<Content>, SafeFailure>),
+    Failed(SafeFailure),
+}
+
+pub(crate) fn binding(code: &str) -> SafeFailure {
+    failure(
+        ErrorKind::InputOrBinding,
+        code,
+        "The tool surface has an invalid or missing binding.",
+    )
+}
+
+pub(crate) fn validation_failure() -> SafeFailure {
+    failure(
+        ErrorKind::ToolOrExecution,
+        "tool_arguments_invalid",
+        "The tool arguments do not match the registered contract.",
+    )
+}
+
+fn result_failure() -> SafeFailure {
+    failure(
+        ErrorKind::ToolOrExecution,
+        "tool_result_projection_failed",
+        "The target completed but its result could not be disclosed.",
+    )
+}

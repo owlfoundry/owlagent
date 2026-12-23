@@ -11,17 +11,28 @@ struct SuspensionEnvelope<T> {
     suspension: T,
     #[serde(default)]
     public_parts: BTreeMap<owlagent_model::PartId, bool>,
+    #[serde(default)]
+    routes: Option<SuspendedRoutes>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SuspendedRoutes {
+    pub(crate) digest: String,
+    pub(crate) reason: super::NextModel,
 }
 
 pub(crate) fn suspension_tail(
     scope: &HistoryScope,
     suspension: &ProviderSuspension,
     public_parts: BTreeMap<owlagent_model::PartId, bool>,
+    routes: SuspendedRoutes,
 ) -> Result<FrontierEvidence, SafeFailure> {
     let bytes = serde_json::to_vec(&SuspensionEnvelope {
         version: Format,
         suspension,
         public_parts,
+        routes: Some(routes),
     })
     .map_err(|_| state_failure("checkpoint_suspension_invalid"))?;
     Ok(FrontierEvidence::ProviderSuspended {
@@ -117,6 +128,7 @@ pub(crate) async fn hydrate_input(run: &LiveRun, input: &mut RunInput) -> Result
 pub(crate) struct DetachedRestore {
     pub(crate) state: HarnessState,
     pub(crate) suspension: Option<Box<ProviderSuspension>>,
+    pub(crate) routes: Option<SuspendedRoutes>,
     pub(crate) public_parts: BTreeMap<owlagent_model::PartId, bool>,
 }
 
@@ -142,6 +154,8 @@ fn ordinary_slots(state: &HarnessState) -> bool {
         return false;
     };
     unanswered.iter().all(|slot| {
+        let output = response.parts.iter().any(|part| matches!(part, owlagent_core::ResponsePart::OutputCall(call) if call.key == slot.key));
+        if output { return slot.effect.is_none() && slot.operations.is_empty(); }
         response.parts.iter().any(|part| matches!(part, owlagent_core::ResponsePart::ToolCall(call) if call.key == slot.key))
             && slot.operations.iter().all(|operation| state.execution.entries.iter().any(|entry| {
                 entry.admission.scope == state.history.scope && entry.admission.owner.call() == Some(&slot.key)
@@ -229,12 +243,17 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     blobs::verify_refs(store, &dependencies)
         .await
         .map_err(|_| invalid())?;
-    let (suspension, public_parts) = suspension.map_or_else(Default::default, |envelope| {
-        (Some(envelope.suspension), envelope.public_parts)
+    let (suspension, public_parts, routes) = suspension.map_or_else(Default::default, |envelope| {
+        (
+            Some(envelope.suspension),
+            envelope.public_parts,
+            envelope.routes,
+        )
     });
     Ok(DetachedRestore {
         state,
         suspension,
+        routes,
         public_parts,
     })
 }

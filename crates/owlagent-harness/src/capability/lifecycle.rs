@@ -146,6 +146,15 @@ pub trait Capability: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Contribute owned registrations for this step. No sibling inventory is visible here.
+    fn prepare_tools<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::StepFacts,
+    ) -> ModelFuture<'a, Result<Vec<crate::tools::Toolset>, SafeFailure>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
     fn on_step_enter<'a>(
         &'a self,
         _context: AgentContext<'a>,

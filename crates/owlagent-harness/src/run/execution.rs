@@ -1,19 +1,24 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use owlagent_core::{
     CallBatch, CallDisposition, CallKey, CallReply, CallSlotKind, EffectDisposition, ErrorKind,
-    FrontierEvidence, Message, ModelRequest, ModelResponse, OperationId, RequestPart, SafeFailure,
-    TerminalEffectOutcome, ToolReturnPart, UnansweredCall,
+    FrontierEvidence, Message, ModelRequest, ModelResponse, OperationId, OutputSettlement,
+    RequestPart, SafeFailure, TerminalEffectOutcome, ToolReturnPart, UnansweredCall,
+    validate_batch_for_request,
 };
 use owlagent_model::{CancellationToken, ModelFuture};
 use tokio::sync::oneshot;
 
 use super::{
     EnteredRun, RunAuthority, RunIdentity, RunUse,
+    batch::{FunctionState, PumpPhase, pump},
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
 };
@@ -36,7 +41,11 @@ pub(crate) type Dispatch = Box<
     dyn FnOnce(Arc<EffectFrontier>, CancellationToken) -> ModelFuture<'static, EffectEvidence>
         + Send,
 >;
+pub(crate) type Materialize =
+    Box<dyn FnOnce() -> ModelFuture<'static, Result<Dispatch, SafeFailure>> + Send>;
+pub(super) type ForegroundWait = ModelFuture<'static, (u64, EffectEvidence)>;
 pub(crate) type Cleanup = Box<dyn FnOnce() -> ModelFuture<'static, ()> + Send>;
+pub(crate) type DispatchCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// The already authorized and validated real target. Construction is confined to tool
 /// preparation (or the conformance fixture), never a new registry or public dispatch surface.
@@ -46,7 +55,9 @@ pub(crate) struct PreparedInvocation {
     pub(crate) transferable: bool,
     pub(crate) release_at: Option<Instant>,
     pub(crate) enclosing: Option<Arc<ExecutionLease>>,
-    pub(crate) dispatch: Dispatch,
+    pub(crate) materialize: Materialize,
+    pub(crate) authorize: DispatchCheck,
+    pub(crate) authorize_objects: Option<DispatchCheck>,
     pub(crate) cleanup: Cleanup,
 }
 
@@ -61,7 +72,10 @@ struct OperationTask {
     position: u64,
     authority: Arc<RunAuthority>,
     enclosing_run: Option<CancellationToken>,
-    dispatch: Dispatch,
+    stop_dispatch: Option<Arc<AtomicBool>>,
+    materialize: Materialize,
+    authorize: DispatchCheck,
+    authorize_objects: Option<DispatchCheck>,
     cleanup: Cleanup,
 }
 
@@ -103,9 +117,11 @@ impl RunDriver {
         let mut pending = batch.invocations.into_iter().peekable();
         while let Some(invocation) = pending.next() {
             let call = invocation.effect.owner.call().cloned();
-            let result = Box::pin(self.execute_prepared(run, invocation)).await;
+            let result =
+                Box::pin(self.admit_prepared(run.live(), run.state(), invocation, None)).await;
             match result {
-                Ok((position, evidence)) => {
+                Ok(wait) => {
+                    let (position, evidence) = wait.await;
                     if let Some(call) = call {
                         positions.push(position);
                         let has_followup = pending
@@ -142,155 +158,189 @@ impl RunDriver {
                 }
             }
         }
-        self.complete_reply_group(run.live());
-        Ok(())
+        self.complete_reply_group(run.live())
     }
 
+    /// The Run remains the single writer while it activates the owner and saves the cut.
+    /// The returned wait owns everything it needs and can be polled alongside other waits.
     #[expect(
         clippy::too_many_lines,
-        reason = "keep admission, ownership and cut activation in one auditable order"
+        reason = "keep reserve, owner admission and cut activation in one ordered scope"
     )]
-    pub(super) fn execute_prepared<'a>(
-        &'a mut self,
-        run: &'a EnteredRun,
+    pub(super) async fn admit_prepared(
+        &mut self,
+        live: &LiveRun,
+        state: &crate::capability::CapabilityState,
         invocation: PreparedInvocation,
-    ) -> impl Future<Output = Result<(u64, EffectEvidence), SafeFailure>> + Send + 'a {
-        let live = run.live();
-        let state = run.state();
-        async move {
-            let PreparedInvocation {
-                effect,
-                ordering: policy,
-                transferable,
-                release_at,
-                enclosing,
-                dispatch,
-                cleanup,
-            } = invocation;
-            if !self.effect_slot_open(&effect)
-                || enclosing.as_ref().and_then(|lease| lease.execution())
-                    != effect.owner.execution()
-            {
+        mut batch: Option<&mut FunctionState>,
+    ) -> Result<ForegroundWait, SafeFailure> {
+        let PreparedInvocation {
+            effect,
+            ordering: policy,
+            transferable,
+            release_at,
+            enclosing,
+            materialize,
+            authorize,
+            authorize_objects,
+            cleanup,
+        } = invocation;
+        if !self.effect_slot_open(&effect)
+            || enclosing.as_ref().and_then(|lease| lease.execution()) != effect.owner.execution()
+        {
+            drain(cleanup).await;
+            return Err(state_failure("prepared_history_invalid"));
+        }
+        let Some(ordering) = live.execution.ordering.clone() else {
+            drain(cleanup).await;
+            return Err(execution_failure("execution_ordering_required"));
+        };
+        let mut admission = admission(&live.identity, policy, Arc::new(effect));
+        let position = match ordering.reserve(&admission) {
+            Err(error) => {
                 drain(cleanup).await;
-                return Err(state_failure("prepared_history_invalid"));
+                return Err(error);
             }
-            let Some(ordering) = live.execution.ordering.clone() else {
+            Ok(Reservation::Existing(position)) => {
                 drain(cleanup).await;
-                return Err(execution_failure("execution_ordering_required"));
-            };
-            let mut admission = admission(&live.identity, policy, Arc::new(effect));
-            let position = match ordering.reserve(&admission) {
-                Err(error) => {
-                    drain(cleanup).await;
+                if !recovery_authorized(live, &ordering.entry(position)) {
+                    return Err(execution_failure("execution_recovery_denied"));
+                }
+                ordering.verify_original(&admission)?;
+                self.note_operation(&admission.effect)?;
+                let evidence = previous_evidence(&ordering, position, &admission.effect);
+                return Ok(Box::pin(async move { (position, evidence) }));
+            }
+            Ok(Reservation::New(position)) => position,
+        };
+        let gate = pump(
+            live,
+            batch.as_deref_mut(),
+            &mut self.tool_corrections,
+            PumpPhase::WaitForBinding,
+            wait_for_gate_binding(live, &ordering, &admission.effect, position),
+        )
+        .await
+        .flatten();
+        if let Some(batch) = batch.as_deref_mut() {
+            self.commit_completions(batch)?;
+        }
+        let gate = match gate {
+            Ok(gate) => gate,
+            Err(error) => {
+                drain(cleanup).await;
+                ordering.record(
+                    position,
+                    &admission.effect.operation,
+                    &EffectEvidence::operation(EffectDisposition::NotDispatched),
+                    false,
+                );
+                self.note_operation(&admission.effect)?;
+                return Err(error);
+            }
+        };
+        let (start, activation) = oneshot::channel();
+        let task = OperationTask {
+            gate,
+            ordering: ordering.clone(),
+            position,
+            authority: live.authority.clone(),
+            enclosing_run: enclosing.as_ref().map(|_| live.cancellation.clone()),
+            stop_dispatch: batch.as_deref().map(|batch| batch.stop_dispatch.clone()),
+            materialize,
+            authorize,
+            authorize_objects,
+            cleanup,
+        };
+        let mut scope = Some(OwnedInvocation::new(move |lease| {
+            Box::pin(task.execute(activation, lease))
+        }));
+        let runtime = live.execution.runtime.as_deref().filter(|_| {
+            transferable
+                && release_at.is_some()
+                && policy != OrderingPolicy::Control
+                && matches!(
+                    admission.effect.owner,
+                    EffectOwner::Tool {
+                        execution: None,
+                        ..
+                    }
+                )
+        });
+        let owner = pump(
+            live,
+            batch.as_deref_mut(),
+            &mut self.tool_corrections,
+            PumpPhase::AdmitOwner,
+            async {
+                select_owner(
+                    live,
+                    &ordering,
+                    position,
+                    &admission,
+                    scope.take().expect("unoffered invocation"),
+                    runtime,
+                )
+                .await
+            },
+        )
+        .await
+        .unwrap_or_else(|_| Owner::Refused(scope.take()));
+        if let Some(batch) = batch.as_deref_mut() {
+            self.commit_completions(batch)?;
+        }
+        let owner = match owner {
+            Owner::Run(_) | Owner::Runtime(_) => {
+                if let Owner::Runtime(control) = &owner
+                    && let EffectOwner::Tool { execution, .. } =
+                        &mut Arc::make_mut(&mut admission.effect).owner
+                {
+                    *execution = Some(control.execution.clone());
+                }
+                if let Err(error) = self
+                    .activate_effect(live, state, &admission.effect, start, batch)
+                    .await
+                {
+                    if let Owner::Run(scope) = owner {
+                        let evidence = poll_foreground(scope, live, enclosing).await;
+                        ordering.record(position, &admission.effect.operation, &evidence, false);
+                    }
                     return Err(error);
                 }
-                Ok(Reservation::Existing(position)) => {
-                    drain(cleanup).await;
-                    if !recovery_authorized(live, &ordering.entry(position)) {
-                        return Err(execution_failure("execution_recovery_denied"));
-                    }
-                    ordering.verify_original(&admission)?;
-                    self.note_operation(&admission.effect)?;
-                    return Ok((
-                        position,
-                        previous_evidence(&ordering, position, &admission.effect),
-                    ));
-                }
-                Ok(Reservation::New(position)) => position,
-            };
-            let gate =
-                match wait_for_gate_binding(live, &ordering, &admission.effect, position).await {
-                    Ok(gate) => gate,
-                    Err(error) => {
-                        drain(cleanup).await;
-                        ordering.record(
-                            position,
-                            &admission.effect.operation,
-                            &EffectEvidence::operation(EffectDisposition::NotDispatched),
-                            false,
-                        );
-                        self.note_operation(&admission.effect)?;
-                        return Err(error);
-                    }
-                };
-            let (start, activation) = oneshot::channel();
-            let task = OperationTask {
-                gate,
-                ordering: ordering.clone(),
-                position,
-                authority: live.authority.clone(),
-                enclosing_run: enclosing.as_ref().map(|_| live.cancellation.clone()),
-                dispatch,
-                cleanup,
-            };
-            let scope =
-                OwnedInvocation::new(move |lease| Box::pin(task.execute(activation, lease)));
-            let runtime = live.execution.runtime.as_deref().filter(|_| {
-                transferable
-                    && release_at.is_some()
-                    && policy != OrderingPolicy::Control
-                    && matches!(
-                        admission.effect.owner,
-                        EffectOwner::Tool {
-                            execution: None,
-                            ..
-                        }
-                    )
-            });
-            let owner = select_owner(live, &ordering, position, &admission, scope, runtime).await;
+                owner
+            }
+            owner => {
+                drop(start);
+                self.note_operation(&admission.effect)?;
+                owner
+            }
+        };
+        let live = live.clone();
+        Ok(Box::pin(async move {
             let evidence = match owner {
-                Owner::Refused(scope) => {
-                    drop(start);
-                    if let Some(scope) = scope {
-                        poll_foreground(scope, live, enclosing).await
-                    } else {
-                        EffectEvidence::operation(EffectDisposition::NotDispatched)
-                    }
-                }
-                Owner::Uncertain => {
-                    drop(start);
-                    EffectEvidence::operation(EffectDisposition::UnknownEffect)
-                }
-                owner => {
-                    if let Owner::Runtime(control) = &owner
-                        && let EffectOwner::Tool { execution, .. } =
-                            &mut Arc::make_mut(&mut admission.effect).owner
-                    {
-                        *execution = Some(control.execution.clone());
-                    }
-                    let protected = self
-                        .activate_effect(live, state, &admission.effect, start)
-                        .await;
-                    let evidence = match owner {
-                        Owner::Run(scope) => poll_foreground(scope, live, enclosing).await,
-                        Owner::Runtime(control) => {
-                            protected?;
-                            let evidence = wait_runtime(
-                                runtime.expect("accepted runtime"),
-                                live,
-                                &ordering,
-                                position,
-                                &admission.effect,
-                                control,
-                                release_at.expect("transfer has a foreground wait policy"),
-                            )
-                            .await;
-                            return Ok((position, evidence));
-                        }
-                        _ => unreachable!("refusals have no dispatch authority"),
-                    };
-                    if let Err(error) = protected {
-                        ordering.record(position, &admission.effect.operation, &evidence, false);
-                        self.note_operation(&admission.effect)?;
-                        return Err(error);
-                    }
-                    evidence
+                Owner::Refused(scope) => match scope {
+                    Some(scope) => poll_foreground(scope, &live, enclosing).await,
+                    None => EffectEvidence::operation(EffectDisposition::NotDispatched),
+                },
+                Owner::Uncertain => EffectEvidence::operation(EffectDisposition::UnknownEffect),
+                Owner::Run(scope) => poll_foreground(scope, &live, enclosing).await,
+                Owner::Runtime(control) => {
+                    let evidence = wait_runtime(
+                        live.execution.runtime.as_deref().expect("accepted runtime"),
+                        &live,
+                        &ordering,
+                        position,
+                        &admission.effect,
+                        control,
+                        release_at.expect("transferred invocation has a wait policy"),
+                    )
+                    .await;
+                    return (position, evidence);
                 }
             };
             ordering.record(position, &admission.effect.operation, &evidence, false);
-            self.note_operation(&admission.effect)?;
-            Ok((position, evidence))
-        }
+            (position, evidence)
+        }))
     }
 
     async fn activate_effect(
@@ -299,12 +349,33 @@ impl RunDriver {
         state: &crate::capability::CapabilityState,
         effect: &Arc<EffectFrontier>,
         start: oneshot::Sender<EffectIntent>,
+        mut batch: Option<&mut FunctionState>,
     ) -> Result<(), SafeFailure> {
         self.note_operation(effect)?;
+        if batch.as_deref().and_then(FunctionState::stopped).is_some() {
+            return Ok(());
+        }
         let cut = Frontier::BeforeEffect {
             effect: Box::new((**effect).clone()),
         };
-        let receipt = self.save(live, state, cut).await?;
+        let cut = self.cut_state(live, state, cut);
+        let mut corrections = std::mem::take(&mut self.tool_corrections);
+        let receipt = pump(
+            live,
+            batch.as_deref_mut(),
+            &mut corrections,
+            PumpPhase::Finish,
+            self.publish_cut(live, cut),
+        )
+        .await;
+        self.tool_corrections = corrections;
+        if let Some(batch) = batch {
+            self.commit_completions(batch)?;
+            if batch.stopped().is_some() {
+                return Ok(());
+            }
+        }
+        let receipt = receipt??;
         if live
             .configuration
             .requires_boundary(BoundaryKind::BeforeEffect)
@@ -347,12 +418,40 @@ impl RunDriver {
         Ok(())
     }
 
-    fn resolve_slot(
+    pub(super) fn resolve_slot(
         &mut self,
         live: &LiveRun,
         call: &CallKey,
         positions: &[u64],
     ) -> Result<(), SafeFailure> {
+        let reply = self.slot_resolution(live, call, positions)?;
+        self.settle_reply(reply)
+    }
+
+    fn slot_resolution(
+        &self,
+        live: &LiveRun,
+        call: &CallKey,
+        positions: &[u64],
+    ) -> Result<CallReply, SafeFailure> {
+        Ok(slot_reply(
+            live,
+            self.unanswered_slot(call)?.clone(),
+            Some(positions),
+        ))
+    }
+
+    pub(super) fn unanswered_slot(&self, call: &CallKey) -> Result<&UnansweredCall, SafeFailure> {
+        let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &self.history_evidence else {
+            return Err(state_failure("prepared_history_invalid"));
+        };
+        unanswered
+            .iter()
+            .find(|slot| &slot.key == call)
+            .ok_or_else(|| state_failure("prepared_history_invalid"))
+    }
+
+    pub(super) fn settle_reply(&mut self, reply: CallReply) -> Result<(), SafeFailure> {
         let Some(FrontierEvidence::Interrupted {
             completed_replies,
             unanswered,
@@ -363,19 +462,19 @@ impl RunDriver {
         };
         let index = unanswered
             .iter()
-            .position(|slot| &slot.key == call)
+            .position(|slot| &slot.key == reply.call())
             .ok_or_else(|| state_failure("prepared_history_invalid"))?;
-        let slot = unanswered.remove(index);
-        completed_replies.push(slot_reply(live, slot, Some(positions)));
+        unanswered.remove(index);
+        completed_replies.push(reply);
         completed_replies.sort_unstable_by_key(|reply| reply.call().ordinal);
         Ok(())
     }
 
     /// Close one original reply group before new input or request preparation. A reply already
     /// sealed in the cut (especially an immutable receipt) takes precedence over later results.
-    fn complete_reply_group(&mut self, live: &LiveRun) {
+    pub(super) fn complete_reply_group(&mut self, live: &LiveRun) -> Result<(), SafeFailure> {
         let Some(FrontierEvidence::Interrupted { .. }) = &self.history_evidence else {
-            return;
+            return Ok(());
         };
         let Some(FrontierEvidence::Interrupted {
             mut completed_replies,
@@ -385,18 +484,34 @@ impl RunDriver {
         else {
             unreachable!()
         };
-        completed_replies.extend(
-            unanswered
-                .into_iter()
-                .map(|slot| slot_reply(live, slot, None)),
-        );
+        let Some(Message::Response(response)) = self.history.messages.last() else {
+            return Err(state_failure("prepared_history_invalid"));
+        };
+        let batch = CallBatch::from_response(self.identity.history.clone(), response)
+            .map_err(|_| state_failure("prepared_history_invalid"))?;
+        completed_replies.extend(unanswered.into_iter().map(|slot| {
+            if batch
+                .slots()
+                .iter()
+                .any(|item| item.key == slot.key && item.kind == CallSlotKind::Output)
+            {
+                returned(
+                    slot.key,
+                    CallDisposition::Output(OutputSettlement::Suppressed),
+                )
+            } else {
+                slot_reply(live, slot, None)
+            }
+        }));
         completed_replies.sort_unstable_by_key(|reply| reply.call().ordinal);
-        if !completed_replies.is_empty() {
-            self.history.messages.push(Message::Request(ModelRequest {
-                parts: completed_replies.into_iter().map(request_part).collect(),
-                annotations: BTreeMap::new(),
-            }));
-        }
+        let request = ModelRequest {
+            parts: completed_replies.into_iter().map(request_part).collect(),
+            annotations: BTreeMap::new(),
+        };
+        validate_batch_for_request(&self.identity.history, &batch, &request)
+            .map_err(|_| state_failure("prepared_history_invalid"))?;
+        self.history.messages.push(Message::Request(request));
+        Ok(())
     }
 
     pub(super) async fn recover_execution(
@@ -457,12 +572,15 @@ impl RunDriver {
                 result = tokio::time::timeout(OWNER_CONTACT, resolve) => { if let Ok(result) = result { result?; } },
             }
         }
-        self.complete_reply_group(live);
-        Ok(())
+        self.complete_reply_group(live)
     }
 }
 
-fn slot_reply(live: &LiveRun, slot: UnansweredCall, positions: Option<&[u64]>) -> CallReply {
+pub(super) fn slot_reply(
+    live: &LiveRun,
+    slot: UnansweredCall,
+    positions: Option<&[u64]>,
+) -> CallReply {
     let mut operations = slot.operations;
     let mut scoped_operations = 0;
     let mut covered = std::collections::BTreeSet::new();
@@ -915,6 +1033,10 @@ fn previous_evidence(
 }
 
 impl OperationTask {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "audit one owner's permit, materialization, dispatch and evidence together"
+    )]
     async fn execute(
         self,
         activation: oneshot::Receiver<EffectIntent>,
@@ -926,7 +1048,10 @@ impl OperationTask {
             position,
             authority,
             enclosing_run,
-            dispatch,
+            stop_dispatch,
+            materialize,
+            authorize,
+            authorize_objects,
             cleanup,
         } = self;
         let activation = tokio::select! {
@@ -948,6 +1073,7 @@ impl OperationTask {
         let current = || {
             lease.execution() == intent.effect.owner.execution()
                 && lease.is_current()
+                && authorize()
                 && check_running(lease.cancellation(), lease.deadline()).is_ok()
                 && authority(
                     &intent.run,
@@ -962,7 +1088,12 @@ impl OperationTask {
                     .as_ref()
                     .is_none_or(|token| !token.is_cancelled())
         };
-        let mut evidence = if current() {
+        let dispatch_open = || {
+            stop_dispatch
+                .as_ref()
+                .is_none_or(|stop| !stop.load(Ordering::SeqCst))
+        };
+        let mut evidence = if current() && dispatch_open() {
             let answer = owner_wait(
                 &lease,
                 tokio::time::timeout(OWNER_CONTACT, gate.before_effect(&intent)),
@@ -970,16 +1101,48 @@ impl OperationTask {
             .await;
             match answer {
                 Some(Ok(Ok(GateDecision::Permit(permit)))) => {
-                    let result = permit.dispatch(&intent, current, || {
-                        dispatch(intent.effect.clone(), lease.cancellation().clone())
-                    });
-                    let evidence = match result {
-                        Ok(effect) => owner_wait(&lease, effect)
-                            .await
-                            .map_or_else(unknown_effect, |evidence| {
-                                evidence.checked(&intent.effect.owner)
-                            }),
+                    let evidence = match permit.check(&intent, || current() && dispatch_open()) {
                         Err(disposition) => EffectEvidence::operation(disposition),
+                        Ok(()) => match owner_wait(&lease, materialize()).await {
+                            Some(Ok(dispatch)) => {
+                                match permit.dispatch(
+                                    &intent,
+                                    || {
+                                        current()
+                                            && authorize_objects
+                                                .as_ref()
+                                                .is_none_or(|check| check())
+                                            && dispatch_open()
+                                    },
+                                    || {
+                                        dispatch(
+                                            intent.effect.clone(),
+                                            lease.cancellation().clone(),
+                                        )
+                                    },
+                                ) {
+                                    Ok(effect) => owner_wait(&lease, effect)
+                                        .await
+                                        .map_or_else(unknown_effect, |evidence| {
+                                            evidence.checked(&intent.effect.owner)
+                                        }),
+                                    Err(disposition) => EffectEvidence::operation(disposition),
+                                }
+                            }
+                            Some(Err(mut error)) => {
+                                error.effect = Some(EffectDisposition::NotDispatched);
+                                EffectEvidence {
+                                    disposition: EffectDisposition::NotDispatched,
+                                    reply: intent.effect.owner.call().map(|call| {
+                                        Arc::new(returned(
+                                            call.clone(),
+                                            CallDisposition::Failed(error),
+                                        ))
+                                    }),
+                                }
+                            }
+                            None => EffectEvidence::operation(EffectDisposition::NotDispatched),
+                        },
                     };
                     if lease.is_current()
                         && tokio::time::timeout(
@@ -1108,7 +1271,7 @@ fn combine(left: EffectDisposition, right: EffectDisposition) -> EffectDispositi
     }
 }
 
-fn returned(call: CallKey, disposition: CallDisposition) -> CallReply {
+pub(super) fn returned(call: CallKey, disposition: CallDisposition) -> CallReply {
     CallReply::Return(ToolReturnPart {
         call,
         disposition,

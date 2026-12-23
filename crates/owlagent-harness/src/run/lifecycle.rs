@@ -151,6 +151,10 @@ pub(crate) struct BindPlan {
 }
 
 impl BindPlan {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "preflight all Run bindings before constructing the live authority"
+    )]
     pub(crate) fn resolve(
         definition: AgentDefinition,
         mut bindings: RunBindings<'_>,
@@ -202,6 +206,19 @@ impl BindPlan {
             &*bindings.authority,
             &core.models.profile_limits,
         )?;
+        for (owner, export) in &bindings.object_exports {
+            if bindings
+                .resources
+                .get(owner)
+                .and_then(|resources| resources.object_store.as_ref())
+                .is_none_or(|store| !std::sync::Arc::ptr_eq(store, &export.store))
+            {
+                return Err(binding_failure(
+                    "tool_object_store_mismatch",
+                    "The object export must use the owning Capability's catalog.",
+                ));
+            }
+        }
         let selected = preflight_owners(
             &core.capabilities,
             &mut bindings.resources,
@@ -241,6 +258,8 @@ impl BindPlan {
             reporters: bindings.reporters,
             checkpoint: bindings.checkpoint,
             execution: bindings.execution,
+            reviewer: bindings.reviewer,
+            object_exports: bindings.object_exports,
         };
         Ok(Self {
             definition,
@@ -450,6 +469,59 @@ impl EnteredRun {
         let mut outcome = self.0.finish(entered, disposition, issues).await;
         outcome.cancelled_entry_failure = self.1;
         outcome
+    }
+
+    pub(super) async fn tool_candidates(
+        &mut self,
+        step: &super::StepFacts,
+    ) -> Result<Vec<crate::tools::surface::Candidate>, SafeFailure> {
+        use crate::tools::surface::{Candidate, NATIVE_OWNER};
+        let core = &self.0.definition.0;
+        let live = &self.0.live;
+        let deadline = live.configuration.limits().deadline;
+        let mut candidates: Vec<_> = core
+            .tools
+            .iter()
+            .cloned()
+            .map(|tool| Candidate {
+                tool,
+                owner: CapabilityId::new(NATIVE_OWNER),
+                allows_dependencies: true,
+                allows_objects: true,
+                grant_declared: true,
+            })
+            .collect();
+        for bound in &mut self.0.owners {
+            let owner = &core.capabilities[bound.index];
+            let context = AgentContext {
+                owner,
+                live,
+                resources: &bound.resources,
+                state: &mut self.0.state,
+                scratch: bound.scratch.as_mut(),
+                cancellation: &live.cancellation,
+                deadline,
+            };
+            let toolsets = tokio::select! {
+                biased;
+                error = interrupted(&live.cancellation, deadline) => return Err(error),
+                result = owner.hooks.prepare_tools(context, step) => result?,
+            };
+            candidates.extend(toolsets.into_iter().flat_map(|set| set.0).map(|tool| {
+                Candidate {
+                    grant_declared: tool
+                        .declaration
+                        .grant
+                        .as_ref()
+                        .is_none_or(|grant| owner.requirements.grants.contains(grant)),
+                    tool,
+                    owner: owner.id.clone(),
+                    allows_dependencies: owner.requirements.dependencies,
+                    allows_objects: owner.requirements.object_store.declared(),
+                }
+            }));
+        }
+        Ok(candidates)
     }
 
     pub(super) async fn hooks(

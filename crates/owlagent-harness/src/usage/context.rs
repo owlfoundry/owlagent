@@ -1,8 +1,8 @@
 use owlagent_core::{
-    Content, ContextBreakdown, ContextGroup, ContextOccurrence, ContextTextKind, Message,
-    RequestPart, ResponsePart, UnmeasuredMedia,
+    CallArguments, Content, ContextBreakdown, ContextGroup, ContextOccurrence, ContextTextKind,
+    Message, RequestPart, ResponsePart, UnmeasuredMedia,
 };
-use owlagent_model::PreparedModelRequest;
+use owlagent_model::{OutputRequirement, PreparedModelRequest};
 
 /// Measures the effective projection; private replay artifacts and media locations are not text.
 pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown> {
@@ -10,6 +10,16 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
     for instruction in request.instructions() {
         projection.add(&instruction.content, ContextGroup::System)?;
     }
+    let outputs = match request.output() {
+        OutputRequirement::OutputTool { declarations, .. } => declarations.as_slice(),
+        _ => &[],
+    };
+    for tool in request.tools().iter().chain(outputs) {
+        projection
+            .structured
+            .push((ContextGroup::Tools, serde_json::to_string(tool).ok()?));
+    }
+    let mut calls: usize = 0;
     for message in &request.history().messages {
         match message {
             Message::Request(request) => {
@@ -34,8 +44,34 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
             }
             Message::Response(response) => {
                 for part in &response.parts {
-                    if let ResponsePart::Content(item) = part {
-                        projection.add(std::slice::from_ref(item), ContextGroup::Conversation)?;
+                    let (name, arguments) = match part {
+                        ResponsePart::Content(item) => {
+                            projection
+                                .add(std::slice::from_ref(item), ContextGroup::Conversation)?;
+                            continue;
+                        }
+                        ResponsePart::ToolCall(call) => (&call.tool_name, call.arguments.as_ref()),
+                        ResponsePart::OutputCall(call) => {
+                            (&call.output_name, call.arguments.as_ref())
+                        }
+                        _ => continue,
+                    };
+                    calls = calls.checked_add(1)?;
+                    projection.borrowed.push(ContextOccurrence {
+                        group: ContextGroup::ToolCalls,
+                        version: None,
+                        text: ContextTextKind::Text(name),
+                    });
+                    if let Some(arguments) = arguments {
+                        let text = match arguments {
+                            CallArguments::Json(value) => ContextTextKind::Arguments(value),
+                            CallArguments::InvalidRaw(raw) => ContextTextKind::Text(raw),
+                        };
+                        projection.borrowed.push(ContextOccurrence {
+                            group: ContextGroup::ToolCalls,
+                            version: None,
+                            text,
+                        });
                     }
                 }
             }
@@ -51,7 +87,7 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
         });
     ContextBreakdown::measure(
         projection.borrowed.into_iter().chain(structured),
-        0,
+        calls,
         projection.media,
     )
     .ok()

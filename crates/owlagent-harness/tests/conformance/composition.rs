@@ -45,7 +45,7 @@ async fn typed_and_erased_share_the_contract_and_dependency_boundary() {
                         .map(Business)
                         .map(Some)
                         .ok_or_else(|| failure("decode_failed")),
-                    OutputCandidate::Text(_) => unreachable!(),
+                    _ => unreachable!(),
                 }
             }
         },

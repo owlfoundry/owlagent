@@ -1,0 +1,540 @@
+use std::{
+    any::TypeId,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use owlagent_core::SafeFailure;
+use owlagent_model::{ToolSchemaSpec, TransientInstruction};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::capability::CapabilityId;
+
+use super::{
+    PermissionMode, ToolOverride, ToolPermissions, ToolSource,
+    registration::{RegisteredTool, binding},
+    search::{Control, Directory, DirectoryEntry, INSTRUCTION},
+};
+
+pub(crate) const NATIVE_OWNER: &str = "owlagent.agent";
+
+#[derive(Clone)]
+pub(crate) struct Candidate {
+    pub(crate) tool: RegisteredTool,
+    pub(crate) owner: CapabilityId,
+    pub(crate) allows_dependencies: bool,
+    pub(crate) allows_objects: bool,
+    pub(crate) grant_declared: bool,
+}
+
+pub(crate) struct Target {
+    pub(crate) candidate: Candidate,
+    pub(crate) identity: String,
+    pub(crate) permission: PermissionMode,
+    name: String,
+    local: String,
+}
+
+/// Frozen resolution and provider projection for one issuing response. The directory and
+/// direct routes point to the same candidate, preserving its owner and policy identity.
+pub(crate) struct PreparedSurface {
+    targets: Vec<Target>,
+    direct: BTreeMap<String, usize>,
+    grouped: BTreeMap<(String, String), usize>,
+    controls: BTreeMap<&'static str, Control>,
+    directory: Directory,
+    tools: Vec<ToolSchemaSpec>,
+    instructions: Vec<TransientInstruction>,
+    outputs: BTreeSet<String>,
+}
+
+impl PreparedSurface {
+    pub(crate) fn freeze(
+        candidates: Vec<Candidate>,
+        overrides: &BTreeMap<String, ToolOverride>,
+        permissions: &ToolPermissions,
+        dependencies: TypeId,
+        outputs: &[ToolSchemaSpec],
+        execution_bound: bool,
+    ) -> Result<Self, SafeFailure> {
+        let outputs: BTreeSet<_> = outputs.iter().map(|tool| tool.name.clone()).collect();
+        let targets = collect(candidates, overrides, permissions, dependencies, &outputs)?;
+        let superseded = superseded(&targets)?;
+        let mut surface = Self {
+            targets: Vec::new(),
+            direct: BTreeMap::new(),
+            grouped: BTreeMap::new(),
+            controls: BTreeMap::new(),
+            directory: Directory::default(),
+            tools: Vec::new(),
+            instructions: Vec::new(),
+            outputs,
+        };
+        let mut entries = Vec::new();
+        let mut surviving_groups = BTreeMap::new();
+        for (index, target) in targets.into_iter().enumerate() {
+            if superseded.contains(&index) {
+                continue;
+            }
+            let candidate = &target.candidate;
+            let d = &candidate.tool.declaration;
+            candidate.tool.check()?;
+            if !candidate.grant_declared {
+                return Err(binding("tool_grant_undeclared"));
+            }
+            if d.supports_object_refs && !candidate.allows_objects {
+                return Err(binding("object_export_owner_denied"));
+            }
+            if candidate.tool.validate.is_none() {
+                if matches!(
+                    target.permission,
+                    PermissionMode::Ask | PermissionMode::Review
+                ) {
+                    return Err(binding("external_tool_permission_unsupported"));
+                }
+            } else if !execution_bound {
+                return Err(binding("tool_execution_binding_required"));
+            }
+            let index = surface.targets.len();
+            if let Some(group) = &d.presentation.group {
+                surface
+                    .grouped
+                    .insert((group.name.clone(), target.local.clone()), index);
+                surviving_groups.insert(group.name.clone(), group.description.clone());
+                entries.push(DirectoryEntry {
+                    identity: target.identity.clone(),
+                    owner: candidate.owner.as_str().into(),
+                    group: group.name.clone(),
+                    local: target.local.clone(),
+                    canonical: target.name.clone(),
+                    version: d.version.clone(),
+                    definition: d.schema.clone(),
+                    guidance: d.presentation.instructions.clone(),
+                });
+            } else {
+                surface.direct.insert(target.name.clone(), index);
+                surface.tools.push(d.projection(target.name.clone()));
+                if let Some(guidance) = &d.presentation.instructions {
+                    surface
+                        .instructions
+                        .push(TransientInstruction::text(guidance));
+                }
+            }
+            surface.targets.push(target);
+        }
+        surface.directory = Directory::new(entries, surviving_groups);
+        if !surface.directory.is_empty() {
+            if Control::ALL.iter().any(|control| {
+                surface.direct.contains_key(control.name())
+                    || surface.outputs.contains(control.name())
+            }) {
+                return Err(binding("tool_control_conflict"));
+            }
+            for control in Control::ALL {
+                surface.controls.insert(control.name(), control);
+                surface.tools.push(control.projection());
+            }
+            surface
+                .instructions
+                .push(TransientInstruction::text(INSTRUCTION));
+        }
+        Ok(surface)
+    }
+
+    pub(crate) fn direct(&self, name: &str) -> Option<&Target> {
+        self.direct.get(name).map(|index| &self.targets[*index])
+    }
+    pub(crate) fn member(&self, group: String, name: String) -> Option<&Target> {
+        self.grouped
+            .get(&(group, name))
+            .map(|index| &self.targets[*index])
+    }
+    pub(crate) fn control(&self, name: &str) -> Option<Control> {
+        self.controls.get(name).copied()
+    }
+    pub(crate) fn has_targets(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
+    /// The provider projection does not identify the actual callable behind a direct or proxy name.
+    /// This separate digest binds accepted routes; compiled behavior changes use the tool version.
+    pub(crate) fn route_digest(&self) -> String {
+        let direct: Vec<_> = self
+            .direct
+            .iter()
+            .map(|(name, index)| (name, self.targets[*index].contract()))
+            .collect();
+        let grouped: Vec<_> = self
+            .grouped
+            .iter()
+            .map(|(pair, index)| (pair, self.targets[*index].contract()))
+            .collect();
+        let routes = serde_json::to_vec(&(direct, grouped)).expect("tool routes are serializable");
+        hex::encode(Sha256::digest(routes))
+    }
+
+    pub(crate) fn output(&self, name: &str) -> bool {
+        self.outputs.contains(name)
+    }
+    pub(crate) fn tools(&self) -> &[ToolSchemaSpec] {
+        &self.tools
+    }
+    pub(crate) fn instructions(&self) -> &[TransientInstruction] {
+        &self.instructions
+    }
+    pub(crate) fn directory(&self) -> &Directory {
+        &self.directory
+    }
+}
+
+impl Target {
+    fn contract(&self) -> Value {
+        let candidate = &self.candidate;
+        let tool = &candidate.tool;
+        let d = &tool.declaration;
+        json!({
+            "owner": candidate.owner.as_str(), "identity": self.identity,
+            "source": d.source, "name": d.name, "version": d.version, "schema": d.schema,
+            "presentation": d.presentation, "permission": self.permission, "grant": d.grant,
+            "local_handler": tool.validate.is_some(), "uses_dependencies": tool.dependencies.is_some(),
+            "ordering": d.ordering, "transferable": d.transferable, "release_after": d.release_after,
+            "retry_limit": d.retry_limit, "required": d.required,
+            "object_fields": tool.fields, "supports_object_refs": d.supports_object_refs,
+            "max_dispatch_bytes": d.max_dispatch_bytes, "max_result_bytes": d.max_result_bytes,
+        })
+    }
+}
+
+fn collect(
+    candidates: Vec<Candidate>,
+    overrides: &BTreeMap<String, ToolOverride>,
+    permissions: &ToolPermissions,
+    dependencies: TypeId,
+    outputs: &BTreeSet<String>,
+) -> Result<Vec<Target>, SafeFailure> {
+    let mut targets = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut names = outputs.clone();
+    let mut pairs = BTreeSet::new();
+    let mut groups = BTreeMap::new();
+    for mut candidate in candidates {
+        let declaration = &mut candidate.tool.declaration;
+        let identity = identity(
+            &declaration.source,
+            &declaration.name,
+            declaration.managed_id.as_deref(),
+        );
+        if let Some(rule) = identity.as_ref().ok().and_then(|id| overrides.get(id)) {
+            if let Some(defer) = rule.defer {
+                declaration.defer = defer;
+            }
+            if let Some(presentation) = &rule.presentation {
+                declaration.presentation = presentation.clone();
+            }
+        }
+        if declaration.defer {
+            continue;
+        }
+        let identity = identity?;
+        let permission = permissions.resolve(&identity, declaration.permission);
+        if !ids.insert(identity.clone()) {
+            return Err(binding("duplicate_tool_identity"));
+        }
+        if candidate.owner.as_str().is_empty() {
+            return Err(binding("tool_owner_required"));
+        }
+        if candidate
+            .tool
+            .dependencies
+            .is_some_and(|ty| !candidate.allows_dependencies || ty != dependencies)
+        {
+            return Err(binding("tool_dependencies_mismatch"));
+        }
+        let presentation = &declaration.presentation;
+        let local = presentation
+            .rename
+            .clone()
+            .unwrap_or_else(|| declaration.name.clone());
+        if local.is_empty() {
+            return Err(binding("invalid_tool_name"));
+        }
+        let name = if let Some(group) = &presentation.group {
+            if !valid_group(&group.name)
+                || group.description.trim().is_empty()
+                || group.description.chars().count() > 512
+                || candidate.tool.validate.is_none()
+            {
+                return Err(binding("invalid_tool_group"));
+            }
+            if groups
+                .insert(group.name.clone(), group.description.clone())
+                .is_some_and(|before| before != group.description)
+                || !pairs.insert((group.name.clone(), local.clone()))
+            {
+                return Err(binding("conflicting_tool_group"));
+            }
+            format!(
+                "{}{}__{local}",
+                presentation.prefix,
+                group.name.replace('_', "_u")
+            )
+        } else {
+            format!("{}{local}", presentation.prefix)
+        };
+        if !names.insert(name.clone()) {
+            return Err(binding("duplicate_tool_name"));
+        }
+        let eligible = declaration.managed_id.is_some()
+            && candidate.tool.validate.is_some()
+            && !matches!(declaration.source, ToolSource::Mcp(_));
+        if !eligible && !declaration.superseded_by_tool_ids.is_empty() {
+            return Err(binding("invalid_tool_supersession"));
+        }
+        targets.push(Target {
+            candidate,
+            identity,
+            permission,
+            name,
+            local,
+        });
+    }
+    Ok(targets)
+}
+
+fn superseded(targets: &[Target]) -> Result<BTreeSet<usize>, SafeFailure> {
+    let eligible: BTreeMap<_, _> = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, target)| {
+            let tool = &target.candidate.tool;
+            (tool.validate.is_some() && !matches!(tool.declaration.source, ToolSource::Mcp(_)))
+                .then_some(tool.declaration.managed_id.as_deref())
+                .flatten()
+                .map(|id| (id, index))
+        })
+        .collect();
+    let mut edges = vec![Vec::new(); targets.len()];
+    let mut incoming = vec![0; targets.len()];
+    let mut removed = BTreeSet::new();
+    for (from, target) in targets.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for id in &target.candidate.tool.declaration.superseded_by_tool_ids {
+            if !seen.insert(id) || id.is_empty() {
+                return Err(binding("invalid_tool_supersession"));
+            }
+            if let Some(&to) = eligible.get(id.as_str()) {
+                removed.insert(from);
+                edges[from].push(to);
+                incoming[to] += 1;
+            }
+        }
+    }
+    let mut ready: Vec<_> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(index, count)| (*count == 0).then_some(index))
+        .collect();
+    let mut visited = 0;
+    while let Some(index) = ready.pop() {
+        visited += 1;
+        for &to in &edges[index] {
+            incoming[to] -= 1;
+            if incoming[to] == 0 {
+                ready.push(to);
+            }
+        }
+    }
+    if visited != targets.len() {
+        return Err(binding("tool_supersession_cycle"));
+    }
+    Ok(removed)
+}
+
+fn valid_group(group: &str) -> bool {
+    let mut bytes = group.bytes();
+    group.len() <= 32
+        && !group.contains("__")
+        && bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn identity(
+    source: &ToolSource,
+    original: &str,
+    managed: Option<&str>,
+) -> Result<String, SafeFailure> {
+    if original.is_empty()
+        || matches!(source, ToolSource::Named(name) | ToolSource::Mcp(name) if name.is_empty())
+    {
+        return Err(binding("invalid_tool_identity"));
+    }
+    let (prefix, source) = match source {
+        ToolSource::Native => ("tool", "native"),
+        ToolSource::Named(name) => ("tool", name.as_str()),
+        ToolSource::Mcp(name) => ("mcp", name.as_str()),
+    };
+    if let Some(managed) = managed {
+        if managed.is_empty() || prefix == "mcp" {
+            return Err(binding("invalid_tool_identity"));
+        }
+        return Ok(managed.into());
+    }
+    Ok(format!("{prefix}/{}/{}", encode(source), encode(original)))
+}
+
+fn encode(segment: &str) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut result = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || b"._~-".contains(&byte) {
+            result.push(char::from(byte));
+        } else {
+            result.push('%');
+            result.push(char::from(HEX[usize::from(byte >> 4)]));
+            result.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use owlagent_model::ToolKind;
+    use serde_json::{Value, json};
+
+    use crate::tools::{Tool, ToolDeclaration, ToolGroup};
+
+    fn candidate(name: &str, replacement: Option<&str>) -> Candidate {
+        let mut declaration = ToolDeclaration::new(name, json!({"type":"object"}));
+        declaration.managed_id = Some(format!("managed/{name}"));
+        declaration.superseded_by_tool_ids = replacement
+            .into_iter()
+            .map(|name| format!("managed/{name}"))
+            .collect();
+        let tool = Tool::<()>::standalone(
+            declaration,
+            Ok::<Value, _>,
+            None,
+            |_, _| Box::pin(async { Ok(()) }),
+            |()| Ok(Vec::new()),
+        );
+        Candidate {
+            tool: tool.erased,
+            owner: CapabilityId::new(NATIVE_OWNER),
+            allows_dependencies: true,
+            allows_objects: true,
+            grant_declared: true,
+        }
+    }
+
+    fn freeze(candidates: Vec<Candidate>) -> Result<PreparedSurface, SafeFailure> {
+        PreparedSurface::freeze(
+            candidates,
+            &BTreeMap::new(),
+            &ToolPermissions::default(),
+            TypeId::of::<()>(),
+            &[],
+            true,
+        )
+    }
+
+    #[test]
+    fn supersession_uses_pruned_snapshot_without_repairing_conflicts() {
+        let a = candidate("a", Some("b"));
+        let b = candidate("b", Some("c"));
+        let c = candidate("c", None);
+        let surface = freeze(vec![a.clone(), b.clone(), c.clone()]).unwrap();
+        assert!(surface.direct("a").is_none());
+        assert!(surface.direct("b").is_none());
+        assert!(surface.direct("c").is_some());
+
+        let mut deferred = b;
+        deferred.tool.declaration.defer = true;
+        deferred.tool.declaration.presentation.instructions =
+            Some("unavailable instruction".into());
+        let surface = freeze(vec![a.clone(), deferred, c.clone()]).unwrap();
+        assert!(surface.direct("a").is_some());
+        assert_eq!(surface.instructions(), []);
+        assert_eq!(
+            freeze(vec![a.clone(), candidate("b", Some("a"))])
+                .err()
+                .unwrap()
+                .code,
+            "tool_supersession_cycle"
+        );
+        assert_eq!(
+            freeze(vec![candidate("a", Some("a"))]).err().unwrap().code,
+            "tool_supersession_cycle"
+        );
+        let mut conflict = candidate("b", None);
+        conflict.tool.declaration.presentation.rename = Some("a".into());
+        assert_eq!(
+            freeze(vec![a.clone(), conflict]).err().unwrap().code,
+            "duplicate_tool_name"
+        );
+        assert_eq!(
+            freeze(vec![a.clone(), a]).err().unwrap().code,
+            "duplicate_tool_identity"
+        );
+    }
+
+    #[test]
+    fn grouped_underscore_names_resolve_only_through_the_frozen_table() {
+        let member = |name, group: &str| {
+            let mut c = candidate(name, None);
+            c.tool.declaration.presentation.group = Some(ToolGroup {
+                name: group.into(),
+                description: "Group details".into(),
+            });
+            c.tool.declaration.presentation.rename = Some("read_one".into());
+            c.tool.declaration.presentation.prefix = "prefix_".into();
+            c
+        };
+        let left = member("a", "sys_io");
+        let right = member("b", "sysio_");
+        let surface = freeze(vec![left.clone(), right.clone(), candidate("direct", None)]).unwrap();
+        let left_target = surface.member("sys_io".into(), "read_one".into()).unwrap();
+        let right_target = surface.member("sysio_".into(), "read_one".into()).unwrap();
+        assert_eq!(left_target.name, "prefix_sys_uio__read_one");
+        assert_eq!(right_target.name, "prefix_sysio_u__read_one");
+        assert!(surface.direct(&left_target.name).is_none());
+        assert!(surface.direct("direct").is_some());
+        assert_eq!(surface.tools().len(), 6);
+        for schema in surface
+            .tools()
+            .iter()
+            .filter(|spec| spec.kind == ToolKind::Proxy)
+        {
+            let encoded = schema.schema.to_string();
+            assert!(!encoded.contains("sys_io"));
+            assert!(!encoded.contains("read_one"));
+        }
+        assert_eq!(
+            freeze(vec![left, right, candidate("list_tools", None)])
+                .err()
+                .unwrap()
+                .code,
+            "tool_control_conflict"
+        );
+        assert_eq!(
+            freeze(vec![member("a", "bad__group")]).err().unwrap().code,
+            "invalid_tool_group"
+        );
+    }
+
+    #[test]
+    fn canonical_identity_preserves_exact_utf8() {
+        let source = ToolSource::Named("a/b".into());
+        assert_eq!(
+            identity(&source, "%*/é", None).unwrap(),
+            "tool/a%2Fb/%25%2A%2F%C3%A9"
+        );
+        assert_eq!(
+            identity(&source, "e\u{301}", None).unwrap(),
+            "tool/a%2Fb/e%CC%81"
+        );
+        assert_eq!(identity(&source, "name", Some("m/a.β")).unwrap(), "m/a.β");
+    }
+}

@@ -1,5 +1,6 @@
 //! Per-Run effective settings, live bindings, and owner-scoped contexts.
 
+mod batch;
 pub(crate) mod bindings;
 mod boundary;
 pub(crate) mod configuration;
@@ -10,6 +11,7 @@ pub(crate) mod execution;
 mod generation;
 mod lifecycle;
 mod output;
+mod pipeline;
 mod step;
 mod stream;
 
