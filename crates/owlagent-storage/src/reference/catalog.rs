@@ -13,19 +13,32 @@ use uuid::Uuid;
 use super::{
     MemoryPayloads, Payload, Payloads,
     directory::{Directory, DirectoryIndex},
-    lower_hex,
+    lower_hex, random_uuid,
     worker::Worker,
 };
 use crate::{
     StoreError, StoreFuture,
     object::{
         MAX_OBJECT_BYTES, ObjectInfo, ObjectLimits, ObjectOperation, ObjectRetention, ObjectStore,
-        ObjectStoreConfig, object_sequence,
+        ObjectStoreConfig,
     },
 };
 
 const DEFAULT_PAGE: usize = 50;
 const MAX_PAGE: usize = 100;
+
+fn object_sequence(id: &str) -> Option<u64> {
+    let id = id.strip_prefix("obj_")?;
+    if !lower_hex(id, 48) {
+        return None;
+    }
+    let (uuid, seq) = id.split_at(32);
+    if !random_uuid(uuid) {
+        return None;
+    }
+    let seq = u64::from_str_radix(seq, 16).ok()?;
+    (seq != 0).then_some(seq)
+}
 
 fn validate_limits(limits: ObjectLimits) -> Result<(), StoreError> {
     if !(1..=MAX_OBJECT_BYTES).contains(&limits.max_object_bytes) {
@@ -172,7 +185,7 @@ impl<P: Payloads> Catalog<P> {
         timestamp((self.config.clock)())
     }
 
-    fn entry(&self, reference: &ObjectRef, now: i128) -> Result<(u64, &Entry), StoreError> {
+    fn available_sequence(&mut self, reference: &ObjectRef, now: i128) -> Result<u64, StoreError> {
         if reference.catalog_id != self.config.catalog_id {
             return Err(StoreError::InvalidRef);
         }
@@ -182,12 +195,28 @@ impl<P: Payloads> Catalog<P> {
             .entries
             .get(&seq)
             .ok_or(StoreError::Unavailable)?;
-        if entry.info.reference != *reference
-            || entry.expired(now, self.config.limits.temporary_idle_ttl)
-        {
+        if entry.info.reference != *reference {
             return Err(StoreError::Unavailable);
         }
-        Ok((seq, entry))
+        if entry.expired(now, self.config.limits.temporary_idle_ttl) {
+            self.retire(&[seq])?;
+            return Err(StoreError::Unavailable);
+        }
+        Ok(seq)
+    }
+
+    fn retire(&mut self, sequences: &[u64]) -> Result<(), StoreError> {
+        if !sequences.is_empty() {
+            let mut next = self.index.clone();
+            let removed: Vec<_> = sequences
+                .iter()
+                .filter_map(|seq| next.entries.remove(seq))
+                .map(|entry| entry.info.reference.object_id)
+                .collect();
+            self.payloads.commit(&next, None, &removed)?;
+            self.index = next;
+        }
+        Ok(())
     }
 
     fn put(
@@ -243,7 +272,8 @@ impl<P: Payloads> Catalog<P> {
     fn read(&mut self, reference: &ObjectRef) -> Result<Bytes, StoreError> {
         self.check(ObjectOperation::Read(reference))?;
         let now = self.now();
-        let (seq, entry) = self.entry(reference, now)?;
+        let seq = self.available_sequence(reference, now)?;
+        let entry = self.index.entries.get(&seq).ok_or(StoreError::Integrity)?;
         let bytes = self.payloads.read(
             &reference.object_id,
             entry.info.byte_size,
@@ -266,19 +296,30 @@ impl<P: Payloads> Catalog<P> {
         Ok(bytes)
     }
 
-    fn info(&self, reference: &ObjectRef) -> Result<ObjectInfo, StoreError> {
+    fn info(&mut self, reference: &ObjectRef) -> Result<ObjectInfo, StoreError> {
         self.check(ObjectOperation::Info(reference))?;
-        Ok(self.entry(reference, self.now())?.1.info.clone())
+        let seq = self.available_sequence(reference, self.now())?;
+        Ok(self
+            .index
+            .entries
+            .get(&seq)
+            .ok_or(StoreError::Integrity)?
+            .info
+            .clone())
     }
 
     fn store(&mut self, reference: &ObjectRef) -> Result<ObjectInfo, StoreError> {
         self.check(ObjectOperation::Store(reference))?;
-        let (seq, entry) = self.entry(reference, self.now())?;
+        let seq = self.available_sequence(reference, self.now())?;
+        let entry = self.index.entries.get(&seq).ok_or(StoreError::Integrity)?;
         if !entry.temporary() {
             return Ok(entry.info.clone());
         }
-        self.payloads
-            .exists(&reference.object_id, entry.info.byte_size)?;
+        self.payloads.verify(
+            &reference.object_id,
+            entry.info.byte_size,
+            &entry.info.sha256,
+        )?;
         let mut next = self.index.clone();
         let entry = next.entries.get_mut(&seq).ok_or(StoreError::Integrity)?;
         entry.info.retention = ObjectRetention::Stored;
@@ -288,7 +329,7 @@ impl<P: Payloads> Catalog<P> {
         Ok(info)
     }
 
-    fn list(&self, offset: usize, limit: Option<usize>) -> Result<Vec<ObjectInfo>, StoreError> {
+    fn list(&mut self, offset: usize, limit: Option<usize>) -> Result<Vec<ObjectInfo>, StoreError> {
         self.check(ObjectOperation::List)?;
         let limit = limit.unwrap_or(DEFAULT_PAGE);
         if !(1..=MAX_PAGE).contains(&limit) {
@@ -296,29 +337,33 @@ impl<P: Payloads> Catalog<P> {
         }
         let now = self.now();
         let ttl = self.config.limits.temporary_idle_ttl;
-        Ok(self
+        let mut expired = Vec::new();
+        let page = self
             .index
             .entries
-            .values()
-            .filter(|entry| {
-                !entry.expired(now, ttl)
-                    && self.allowed(ObjectOperation::ListItem(&entry.info.reference))
+            .iter()
+            .filter_map(|(&seq, entry)| {
+                if !self.allowed(ObjectOperation::ListItem(&entry.info.reference)) {
+                    return None;
+                }
+                if entry.expired(now, ttl) {
+                    expired.push(seq);
+                    return None;
+                }
+                Some(&entry.info)
             })
             .skip(offset)
             .take(limit)
-            .map(|entry| entry.info.clone())
-            .collect())
+            .cloned()
+            .collect();
+        self.retire(&expired)?;
+        Ok(page)
     }
 
     fn delete(&mut self, reference: &ObjectRef) -> Result<(), StoreError> {
         self.check(ObjectOperation::Delete(reference))?;
-        let (seq, _) = self.entry(reference, self.now())?;
-        let mut next = self.index.clone();
-        next.entries.remove(&seq);
-        self.payloads
-            .commit(&next, None, std::slice::from_ref(&reference.object_id))?;
-        self.index = next;
-        Ok(())
+        let seq = self.available_sequence(reference, self.now())?;
+        self.retire(&[seq])
     }
 }
 
@@ -490,7 +535,8 @@ impl ObjectStore for LocalDirObjectStore {
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        env, fs,
+        process::Command,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering::SeqCst},
@@ -498,7 +544,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::reference::{digest, directory::Fault};
+    use crate::reference::{
+        digest,
+        directory::{Fault, INJECTED_EXIT_CODE},
+    };
 
     fn config() -> ObjectStoreConfig {
         ObjectStoreConfig {
@@ -566,10 +615,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_catalog_reaps_orphans_after_unclean_process_exit() {
+        const CHILD_ROOT: &str = "OWLAGENT_STORAGE_TEST_CRASH_CATALOG_ROOT";
+        const TEST_NAME: &str =
+            "reference::catalog::tests::file_catalog_reaps_orphans_after_unclean_process_exit";
+        let config = config();
+        if let Some(path) = env::var_os(CHILD_ROOT) {
+            let store = LocalDirObjectStore::open(path, config).await.unwrap();
+            store
+                .0
+                .call(|catalog| {
+                    catalog.payloads.fault = Some(Fault::ExitBeforeManifestReplace);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let result = store
+                .put(Bytes::from_static(b"never committed"), "binary", None)
+                .await;
+            panic!("expected the owner process to exit before replying, got {result:?}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let namespace = path
+            .join("objects")
+            .join(digest(config.catalog_id.as_bytes()));
+        let payloads = namespace.join("payloads");
+        let store = LocalDirObjectStore::open(&path, config.clone())
+            .await
+            .unwrap();
+        let prior = store
+            .put(Bytes::from_static(b"committed"), "binary", None)
+            .await
+            .unwrap();
+        store.close().await;
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME])
+            .env(CHILD_ROOT, &path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(INJECTED_EXIT_CODE),
+            "unexpected child result: {output:?}"
+        );
+        assert_eq!(fs::read_dir(&payloads).unwrap().count(), 2);
+        assert!(fs::read_dir(&namespace).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tmp-")
+        }));
+
+        let reopened = LocalDirObjectStore::open(&path, config).await.unwrap();
+        assert_eq!(
+            reopened.list(0, None).await.unwrap(),
+            std::slice::from_ref(&prior)
+        );
+        assert_eq!(
+            reopened.read(&prior.reference).await.unwrap(),
+            &b"committed"[..]
+        );
+        assert_eq!(fs::read_dir(&payloads).unwrap().count(), 1);
+        assert!(fs::read_dir(&namespace).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tmp-")
+        }));
+        reopened.close().await;
+    }
+
+    #[tokio::test]
     async fn file_catalog_failure_never_publishes_partial_admission_or_false_eviction() {
         for fault in [
             Fault::BeforePayloadPublish,
             Fault::BeforeManifestReplace,
+            Fault::AfterManifestReplace,
             Fault::Cleanup,
         ] {
             let root = tempfile::tempdir().unwrap();
@@ -596,37 +721,49 @@ mod tests {
                 .await
                 .unwrap();
             let result = store.put(Bytes::from_static(b"b"), "binary", None).await;
-            let expected = if fault == Fault::Cleanup {
-                let new = result.unwrap();
-                assert_eq!(
-                    store.info(&old.reference).await,
-                    Err(StoreError::Unavailable)
-                );
-                new
-            } else {
-                assert_eq!(result, Err(StoreError::Io));
-                assert_eq!(store.read(&old.reference).await.unwrap(), &b"a"[..]);
-                old.clone()
-            };
+            let committed = matches!(fault, Fault::AfterManifestReplace | Fault::Cleanup);
+            match fault {
+                Fault::Cleanup => {
+                    let new = result.unwrap();
+                    assert_eq!(
+                        store.info(&old.reference).await,
+                        Err(StoreError::Unavailable)
+                    );
+                    assert_eq!(store.list(0, None).await.unwrap(), [new]);
+                }
+                Fault::AfterManifestReplace => {
+                    assert_eq!(result, Err(StoreError::OutcomeUnknown));
+                    assert_eq!(store.list(0, None).await, Err(StoreError::OutcomeUnknown));
+                }
+                _ => {
+                    assert_eq!(result, Err(StoreError::Io));
+                    assert_eq!(store.read(&old.reference).await.unwrap(), &b"a"[..]);
+                    assert_eq!(
+                        store.list(0, None).await.unwrap(),
+                        std::slice::from_ref(&old)
+                    );
+                    assert!(fs::read_dir(&namespace).unwrap().all(|entry| {
+                        !entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".tmp-")
+                    }));
+                }
+            }
             assert_eq!(owned, &b"a"[..]);
             assert_eq!(
-                store.list(0, None).await.unwrap(),
-                std::slice::from_ref(&expected)
-            );
-            assert_eq!(
                 fs::read_dir(&payload_dir).unwrap().count(),
-                2,
-                "crash debris is still on disk"
+                if committed { 2 } else { 1 }
             );
             store.close().await;
             let reopened = LocalDirObjectStore::open(&path, config).await.unwrap();
+            let page = reopened.list(0, None).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0] == old, !committed);
             assert_eq!(
-                reopened.list(0, None).await.unwrap(),
-                std::slice::from_ref(&expected)
-            );
-            assert_eq!(
-                reopened.read(&expected.reference).await.unwrap().as_ref(),
-                if fault == Fault::Cleanup { b"b" } else { b"a" }
+                reopened.read(&page[0].reference).await.unwrap().as_ref(),
+                if committed { b"b" } else { b"a" }
             );
             assert_eq!(fs::read_dir(&payload_dir).unwrap().count(), 1);
             assert!(fs::read_dir(&namespace).unwrap().all(|entry| {

@@ -61,6 +61,8 @@ trait Payloads {
 
     fn read(&self, key: &str, len: u64, sha256: &str) -> Result<Bytes, StoreError>;
 
+    fn verify(&self, key: &str, len: u64, sha256: &str) -> Result<(), StoreError>;
+
     fn commit<I: Serialize>(
         &mut self,
         index: &I,
@@ -76,6 +78,18 @@ trait Payloads {
 #[derive(Default)]
 struct MemoryPayloads(HashMap<String, Payload>);
 
+impl MemoryPayloads {
+    fn verified(&self, key: &str, len: u64, sha256: &str) -> Result<&Payload, StoreError> {
+        let payload = self.0.get(key).ok_or(StoreError::Unavailable)?;
+        // The bytes are immutable. Compare against their original computed digest;
+        // the expensive hash runs before the write lock, not on every memory read.
+        if payload.len() != len || payload.sha256 != sha256 {
+            return Err(StoreError::Integrity);
+        }
+        Ok(payload)
+    }
+}
+
 impl Payloads for MemoryPayloads {
     fn exists(&self, key: &str, len: u64) -> Result<(), StoreError> {
         if self.0.get(key).ok_or(StoreError::Unavailable)?.len() != len {
@@ -85,13 +99,11 @@ impl Payloads for MemoryPayloads {
     }
 
     fn read(&self, key: &str, len: u64, sha256: &str) -> Result<Bytes, StoreError> {
-        let payload = self.0.get(key).ok_or(StoreError::Unavailable)?;
-        // The bytes are immutable. Compare against their original computed digest;
-        // the expensive hash runs before the write lock, not on every memory read.
-        if payload.len() != len || payload.sha256 != sha256 {
-            return Err(StoreError::Integrity);
-        }
-        Ok(payload.bytes.clone())
+        Ok(self.verified(key, len, sha256)?.bytes.clone())
+    }
+
+    fn verify(&self, key: &str, len: u64, sha256: &str) -> Result<(), StoreError> {
+        self.verified(key, len, sha256).map(|_| ())
     }
 
     fn commit<I: Serialize>(

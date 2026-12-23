@@ -312,6 +312,42 @@ async fn put(store: &dyn ObjectStore, bytes: &'static [u8]) -> ObjectInfo {
         .unwrap()
 }
 
+#[test]
+fn object_uris_round_trip_third_party_tokens_without_catalog_identity() {
+    let reference = ObjectRef {
+        catalog_id: "third-party-catalog".into(),
+        object_id: "obj_abc123".into(),
+    };
+    let uri = ObjectUri::from_reference(&reference).unwrap();
+    assert_eq!(uri.to_string(), "owlagent-object://obj_abc123");
+    assert_eq!(uri.object_id(), "obj_abc123");
+    assert_eq!(uri.to_string().parse(), Ok(uri));
+    for invalid in [
+        "obj_",
+        "obj_abc/path",
+        "obj_abc\\path",
+        "obj_abc?q=x",
+        "obj_abc#fragment",
+        "obj_a..b",
+        "obj_a b",
+        "obj_a\nb",
+        "obj_a%2Fb",
+    ] {
+        let invalid_ref = ObjectRef {
+            object_id: invalid.into(),
+            ..reference.clone()
+        };
+        assert_eq!(
+            ObjectUri::from_reference(&invalid_ref),
+            Err(StoreError::InvalidRef)
+        );
+        assert_eq!(
+            format!("owlagent-object://{invalid}").parse::<ObjectUri>(),
+            Err(StoreError::InvalidRef)
+        );
+    }
+}
+
 #[tokio::test]
 async fn objects_are_scoped_typed_and_authorized_at_each_use() {
     let clock = Arc::new(AtomicU64::new(0));
@@ -360,7 +396,12 @@ async fn objects_are_scoped_typed_and_authorized_at_each_use() {
             store.info(&wrong_catalog).await,
             Err(StoreError::InvalidRef)
         );
-        for id in ["blob_unknown", "obj_../sentinel", "obj_..\\sentinel"] {
+        for id in [
+            "blob_unknown",
+            "obj_abc123",
+            "obj_../sentinel",
+            "obj_..\\sentinel",
+        ] {
             let invalid = ObjectRef {
                 object_id: id.into(),
                 ..reference.clone()
@@ -422,6 +463,87 @@ async fn object_idle_boundary_refresh_and_promotion() {
         clock.store(15, SeqCst);
         assert_eq!(store.read(&renewed).await, Err(StoreError::Unavailable));
         assert_eq!(store.read(&kept).await.unwrap(), &b"keep"[..]);
+    }
+    stores.local.close().await;
+}
+
+#[tokio::test]
+async fn observed_expiry_never_reappears_after_clock_rollback() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let limits = ObjectLimits {
+        temporary_idle_ttl: Duration::from_secs(10),
+        ..ObjectLimits::default()
+    };
+    let stores = Objects::open(object_config(&clock, limits)).await;
+    for store in &stores.handles {
+        // Give each operation its own object, so a later list cannot mask a missed retirement.
+        clock.store(0, SeqCst);
+        let read = put(store.as_ref(), b"read").await.reference;
+        let info = put(store.as_ref(), b"info").await.reference;
+        let store_ref = put(store.as_ref(), b"store").await.reference;
+        let delete = put(store.as_ref(), b"delete").await.reference;
+        let list = put(store.as_ref(), b"list").await.reference;
+        for operation in [
+            ObjectOperation::Read(&read),
+            ObjectOperation::Info(&info),
+            ObjectOperation::Store(&store_ref),
+            ObjectOperation::Delete(&delete),
+            ObjectOperation::List,
+        ] {
+            clock.store(10, SeqCst);
+            let reference = match operation {
+                ObjectOperation::Read(reference) => {
+                    assert_eq!(store.read(reference).await, Err(StoreError::Unavailable));
+                    reference
+                }
+                ObjectOperation::Info(reference) => {
+                    assert_eq!(store.info(reference).await, Err(StoreError::Unavailable));
+                    reference
+                }
+                ObjectOperation::Store(reference) => {
+                    assert_eq!(store.store(reference).await, Err(StoreError::Unavailable));
+                    reference
+                }
+                ObjectOperation::Delete(reference) => {
+                    assert_eq!(store.delete(reference).await, Err(StoreError::Unavailable));
+                    reference
+                }
+                ObjectOperation::List => {
+                    assert_eq!(store.list(0, None).await, Ok(Vec::new()));
+                    &list
+                }
+                _ => unreachable!(),
+            };
+            clock.store(9, SeqCst);
+            assert_eq!(store.store(reference).await, Err(StoreError::Unavailable));
+        }
+    }
+    stores.local.close().await;
+}
+
+#[tokio::test]
+async fn denied_operations_do_not_retire_unobserved_expiry() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let allowed = Arc::new(AtomicBool::new(true));
+    let limits = ObjectLimits {
+        temporary_idle_ttl: Duration::from_secs(10),
+        ..ObjectLimits::default()
+    };
+    let mut config = object_config(&clock, limits);
+    let allow = allowed.clone();
+    config.authorize =
+        Arc::new(move |_, _, action| matches!(action, ObjectOperation::List) || allow.load(SeqCst));
+    let stores = Objects::open(config).await;
+    for store in &stores.handles {
+        clock.store(0, SeqCst);
+        let entry = put(store.as_ref(), b"private").await;
+        allowed.store(false, SeqCst);
+        clock.store(10, SeqCst);
+        assert_eq!(store.info(&entry.reference).await, Err(StoreError::Denied));
+        assert_eq!(store.list(0, None).await, Ok(Vec::new())); // denied at ListItem
+        clock.store(9, SeqCst);
+        allowed.store(true, SeqCst);
+        assert_eq!(store.info(&entry.reference).await, Ok(entry));
     }
     stores.local.close().await;
 }

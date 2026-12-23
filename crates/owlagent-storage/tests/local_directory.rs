@@ -154,6 +154,43 @@ async fn object_issuance_lru_and_promotion_persist_across_reopen() {
 }
 
 #[tokio::test]
+async fn directory_observed_expiry_remains_retired_when_reopened_with_longer_ttl() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut config = object_config(&clock);
+    let store = LocalDirObjectStore::open(&path, config.clone())
+        .await
+        .unwrap();
+    let entry = store
+        .put(Bytes::from_static(b"abc"), "binary", None)
+        .await
+        .unwrap();
+    let payload = namespace(&path, "objects", &config.catalog_id)
+        .join("payloads")
+        .join(&entry.reference.object_id);
+    assert!(payload.is_file());
+    clock.store(10, SeqCst);
+    assert_eq!(
+        store.store(&entry.reference).await,
+        Err(StoreError::Unavailable)
+    );
+    assert!(!payload.exists());
+    store.close().await;
+    config.limits.temporary_idle_ttl = Duration::from_secs(20);
+    let reopened = LocalDirObjectStore::open(&path, config).await.unwrap();
+    assert_eq!(
+        reopened.info(&entry.reference).await,
+        Err(StoreError::Unavailable)
+    );
+    assert_eq!(
+        reopened.store(&entry.reference).await,
+        Err(StoreError::Unavailable)
+    );
+    reopened.close().await;
+}
+
+#[tokio::test]
 async fn directory_reads_reject_missing_truncated_and_same_length_corrupt_payloads() {
     let root = TempDir::new().unwrap();
     let path = root.path().canonicalize().unwrap();
@@ -203,9 +240,10 @@ async fn directory_reads_reject_missing_truncated_and_same_length_corrupt_payloa
             .unwrap();
         assert_eq!(states.load(&blob).await, Err(outcome));
         assert_eq!(objects.read(&object).await, Err(outcome));
-        assert!(
-            objects.info(&object).await.is_ok(),
-            "metadata lookup is payload-free"
+        assert_eq!(objects.store(&object).await, Err(outcome));
+        assert_eq!(
+            objects.info(&object).await.unwrap().retention,
+            ObjectRetention::Temporary
         );
         states.close().await;
         objects.close().await;
@@ -358,4 +396,36 @@ async fn directory_rejects_links_and_non_regular_managed_paths() {
         .unwrap()
         .close()
         .await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn directory_rejects_windows_junction_in_managed_path() {
+    use std::{os::windows::fs::MetadataExt, process::Command};
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let root = TempDir::new().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let outside = path.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let sentinel = outside.join("sentinel");
+    fs::write(&sentinel, b"untouched").unwrap();
+    let output = Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J", "state", "outside"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "mklink failed: {output:?}");
+    let junction = path.join("state");
+    let attributes = fs::symlink_metadata(&junction).unwrap().file_attributes();
+    assert_ne!(attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+    assert_eq!(
+        LocalDirStateBlobStore::open(&path, state_config())
+            .await
+            .err(),
+        Some(StoreError::Integrity)
+    );
+    fs::remove_dir(junction).unwrap();
+    assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
 }

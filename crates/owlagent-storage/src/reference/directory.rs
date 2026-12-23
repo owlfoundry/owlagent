@@ -47,9 +47,13 @@ pub(super) struct Directory {
 pub(super) enum Fault {
     BeforePayloadPublish,
     BeforeManifestReplace,
+    ExitBeforeManifestReplace,
     AfterManifestReplace,
     Cleanup,
 }
+
+#[cfg(test)]
+pub(super) const INJECTED_EXIT_CODE: i32 = 91;
 
 impl Directory {
     pub(super) fn open<I: DirectoryIndex>(
@@ -186,8 +190,15 @@ impl Directory {
             writer.flush().map_err(io_failure)
         })?;
         #[cfg(test)]
-        if self.take_fault(Fault::BeforeManifestReplace) {
-            return Err(StoreError::Io);
+        {
+            if self.take_fault(Fault::ExitBeforeManifestReplace) {
+                // Exit the test subprocess without unwinding the owner or cleaning staging files.
+                std::process::exit(INJECTED_EXIT_CODE);
+            }
+            if self.take_fault(Fault::BeforeManifestReplace) {
+                let _ = fs::remove_file(&staged);
+                return Err(StoreError::Io);
+            }
         }
         rename_staged(&staged, &destination)?;
         #[cfg(test)]
@@ -209,26 +220,6 @@ impl Directory {
         #[cfg(test)]
         self.payload_reads.set(self.payload_reads.get() + 1);
         Ok(file)
-    }
-
-    fn verify_publication(&self, key: &str, payload: &Payload) -> Result<(), StoreError> {
-        let len = payload.len();
-        let file = self.open_payload(key, len)?;
-        let mut stream = (&file).take(len);
-        let mut hasher = Sha256::new();
-        let mut buffer = [0; 8192];
-        loop {
-            let count = stream.read(&mut buffer).map_err(io_failure)?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-        check_len(&file.metadata().map_err(io_failure)?, len)?;
-        if stream.limit() != 0 || hex::encode(hasher.finalize()) != payload.sha256 {
-            return Err(StoreError::Integrity);
-        }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -274,6 +265,25 @@ impl Payloads for Directory {
         Ok(Bytes::from(bytes))
     }
 
+    fn verify(&self, key: &str, len: u64, sha256: &str) -> Result<(), StoreError> {
+        let file = self.open_payload(key, len)?;
+        let mut stream = (&file).take(len);
+        let mut hasher = Sha256::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let count = stream.read(&mut buffer).map_err(io_failure)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        check_len(&file.metadata().map_err(io_failure)?, len)?;
+        if stream.limit() != 0 || hex::encode(hasher.finalize()) != sha256 {
+            return Err(StoreError::Integrity);
+        }
+        Ok(())
+    }
+
     fn commit<I: Serialize>(
         &mut self,
         index: &I,
@@ -290,13 +300,23 @@ impl Payloads for Directory {
             })?;
             #[cfg(test)]
             if self.take_fault(Fault::BeforePayloadPublish) {
+                let _ = fs::remove_file(&staged);
                 return Err(StoreError::Io);
             }
             rename_staged(&staged, &destination)?;
-            sync_dir(&self.payloads)?;
-            self.verify_publication(key, &payload)?;
+            let commit = sync_dir(&self.payloads)
+                .and_then(|()| self.verify(key, payload.len(), &payload.sha256))
+                .and_then(|()| self.write_index(index));
+            if let Err(error) = commit {
+                // A replaced manifest may already reference the fresh file.
+                if error != StoreError::OutcomeUnknown {
+                    let _ = fs::remove_file(&destination);
+                }
+                return Err(error);
+            }
+        } else {
+            self.write_index(index)?;
         }
-        self.write_index(index)?;
         #[cfg(test)]
         if self.take_fault(Fault::Cleanup) {
             return Ok(());
@@ -425,13 +445,20 @@ fn check_len(metadata: &Metadata, len: u64) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn sync_dir(directory: &Path) -> Result<(), StoreError> {
-    #[cfg(unix)]
     File::open(directory)
         .and_then(|file| file.sync_all())
-        .map_err(io_failure)?;
-    #[cfg(not(unix))]
-    let _ = directory;
+        .map_err(io_failure)
+}
+
+#[cfg(not(unix))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "keep the same commit flow across platforms"
+)]
+fn sync_dir(_: &Path) -> Result<(), StoreError> {
+    // Use the staged file's sync and native replacement on platforms without directory sync here.
     Ok(())
 }
 

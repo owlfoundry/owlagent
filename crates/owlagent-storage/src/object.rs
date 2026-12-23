@@ -8,7 +8,6 @@ use std::{
 use bytes::Bytes;
 use owlagent_core::ObjectRef;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::{StoreError, StoreFuture};
 
@@ -40,6 +39,7 @@ pub struct ObjectInfo {
 
 /// Catalog-free URI for an issued object ID. The Host retains the catalog association
 /// separately; parsing this URI does not resolve or authorize an object reference.
+/// The token after `obj_` uses ASCII URI-unreserved characters, excluding `..`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ObjectUri(String);
 
@@ -49,8 +49,20 @@ impl ObjectUri {
     /// # Errors
     /// Returns [`StoreError::InvalidRef`] for an invalid object ID.
     pub fn from_reference(reference: &ObjectRef) -> Result<Self, StoreError> {
-        object_sequence(&reference.object_id).ok_or(StoreError::InvalidRef)?;
-        Ok(Self(reference.object_id.clone()))
+        Self::from_id(&reference.object_id)
+    }
+
+    fn from_id(id: &str) -> Result<Self, StoreError> {
+        let token = id.strip_prefix("obj_").ok_or(StoreError::InvalidRef)?;
+        if token.is_empty()
+            || token.contains("..")
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        {
+            return Err(StoreError::InvalidRef);
+        }
+        Ok(Self(id.to_owned()))
     }
 
     /// The exact ID in the URI, without a catalog association.
@@ -67,8 +79,7 @@ impl FromStr for ObjectUri {
         let id = value
             .strip_prefix(URI_PREFIX)
             .ok_or(StoreError::InvalidRef)?;
-        object_sequence(id).ok_or(StoreError::InvalidRef)?;
-        Ok(Self(id.to_owned()))
+        Self::from_id(id)
     }
 }
 
@@ -78,28 +89,8 @@ impl fmt::Display for ObjectUri {
     }
 }
 
-pub(crate) fn object_sequence(id: &str) -> Option<u64> {
-    let id = id.strip_prefix("obj_")?;
-    if id.len() != 48
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let (uuid, seq) = id.split_at(32);
-    let uuid = Uuid::parse_str(uuid).ok()?;
-    if uuid.get_version() != Some(uuid::Version::Random)
-        || uuid.get_variant() != uuid::Variant::RFC4122
-    {
-        return None;
-    }
-    let seq = u64::from_str_radix(seq, 16).ok()?;
-    (seq != 0).then_some(seq)
-}
-
-/// Specific catalog use presented to the Host authorizer. A list requires both
-/// catalog-level `List` permission and `ListItem` permission per visible result.
+/// Specific catalog use presented to the Host authorizer. Listing requires catalog-level
+/// `List` permission and checks `ListItem` before exposing or retiring each entry it visits.
 #[derive(Clone, Copy, Debug)]
 pub enum ObjectOperation<'a> {
     Put,
@@ -146,7 +137,8 @@ pub struct ObjectStoreConfig {
     pub limits: ObjectLimits,
 }
 
-/// Immutable, scoped Agent object catalog.
+/// Immutable, scoped Agent object catalog. An authorized observation of expiry
+/// retires the entry permanently; a later clock or TTL change cannot restore it.
 ///
 /// ```compile_fail
 /// use owlagent_core::BlobRef;
@@ -170,7 +162,8 @@ pub trait ObjectStore: Send + Sync {
     /// Reads available metadata without opening the payload or refreshing retention.
     fn info<'a>(&'a self, reference: &'a ObjectRef) -> StoreFuture<'a, ObjectInfo>;
 
-    /// Promotes an available entry to stored retention, idempotently.
+    /// Verifies an available temporary payload before promoting it to stored retention.
+    /// Repeated promotion of a stored entry returns its metadata.
     fn store<'a>(&'a self, reference: &'a ObjectRef) -> StoreFuture<'a, ObjectInfo>;
 
     /// Lists visible, available entries in issuance order. Limits default to 50;
