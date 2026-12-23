@@ -389,8 +389,17 @@ impl Direction {
         for col in selected(self.columns.len(), columns) {
             marginals += u128::from(counts.count(self.columns[col])?);
         }
-        // Row and column checks already bound each intersection by its marginals.
-        Some(marginals - overlaps)
+        // Cells outside both selected axes are disjoint from their union.
+        let outside = (0..self.rows.len())
+            .filter(|&row| rows & (1 << row) == 0)
+            .flat_map(|row| {
+                (0..self.columns.len())
+                    .filter(move |&col| columns & (1 << col) == 0)
+                    .filter_map(move |col| counts.count(self.intersections[row][col]))
+            })
+            .map(u128::from)
+            .sum::<u128>();
+        Some(marginals - overlaps + outside)
     }
 }
 

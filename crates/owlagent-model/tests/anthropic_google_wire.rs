@@ -81,7 +81,7 @@ fn policy(wire: &Wire) -> EndpointPolicy {
     EndpointPolicy {
         allowed_hosts: Some(vec![format!("127.0.0.1:{}", wire.port())]),
         allow_loopback_cleartext: true,
-        proxy: None,
+        ..EndpointPolicy::default()
     }
 }
 
@@ -279,24 +279,40 @@ fn g_ok() -> Action {
     Action::sse(vec![sse(&g_frame(json!([]), json!("STOP"), Value::Null))])
 }
 
-#[tokio::test]
-async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() {
+fn fragmented_anthropic_json() -> Action {
     let mut bytes = format!("\u{feff}: ignored\r\n\r\nevent: message_start\r\ndata: {{\"type\":\"message_start\",\r\ndata: \"message\":{}}}\r\n\r\n", anth_start(json!({"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":16,"ephemeral_1h_input_tokens":4},"output_tokens":1}))["message"]).into_bytes();
     bytes.extend_from_slice(b"data: {\"type\":\"ping\"}\n\n");
-    let text = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"naïve café"}});
+    let text =
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}});
     bytes.extend_from_slice(format!("data: {text}\r\n\r\n").as_bytes());
-    let action = Action::sse(
+    Action::sse(
         bytes
             .into_iter()
             .map(|b| Segment::Data(vec![b]))
-            .chain([anth_stop(0)])
+            .chain([
+                anth_delta(
+                    0,
+                    json!({"type":"text_delta","text":r#"{"answer":"naïve "#}),
+                ),
+                anth_delta(
+                    0,
+                    json!({"type":"citations_delta","citation":{"type":"char_location"}}),
+                ),
+                sse(&json!({"type":"future_notification","detail":"progress"})),
+                anth_delta(0, json!({"type":"text_delta","text":r#"café"}"#})),
+                anth_stop(0),
+            ])
             .chain(anth_end(
                 "end_turn",
                 json!({"output_tokens":9,"output_tokens_details":{"thinking_tokens":4}}),
             ))
             .collect(),
-    );
-    let wire = Wire::new([action, anth_ok(), anth_ok()]).await;
+    )
+}
+
+#[tokio::test]
+async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() {
+    let wire = Wire::new([fragmented_anthropic_json(), anth_ok(), anth_ok()]).await;
     let model = anthropic(
         &wire,
         MessagesOptions {
@@ -333,7 +349,10 @@ async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() 
     let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
     assert_eq!(
         candidate.parts,
-        [ResponsePart::Content(Content::Text("naïve café".into()))]
+        [ResponsePart::Content(Content::Structured {
+            role: "output".into(),
+            value: json!({"answer":"naïve café"})
+        })]
     );
     assert_eq!(
         candidate.metadata.served_id.as_deref(),
@@ -600,13 +619,22 @@ async fn only_explicitly_designated_anthropic_ciphertext_becomes_public() {
 )]
 async fn google_dialects_paths_keys_media_schema_and_served_usage() {
     let first = g_frame(
-        json!([{"text":"complete"}]),
-        json!("STOP"),
+        json!([{"text":"{\"answer\":", "videoMetadata":{"startOffset":"0s"}}]),
+        Value::Null,
         json!({"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":9,"promptTokensDetails":[{"modality":"IMAGE","tokenCount":5}]}),
     );
     let terminal = json!({"responseId":"google-response","usageMetadata":{"toolUsePromptTokenCount":4,"thoughtsTokenCount":6,"totalTokenCount":119,"traffic_type":"ON_DEMAND_PRIORITY","toolUsePromptTokensDetails":[{"modality":"IMAGE","tokenCount":2}]}});
     let wire = Wire::new([
-        Action::sse(vec![sse(&first), sse(&terminal)]),
+        Action::sse(vec![
+            sse(&first),
+            sse(&g_frame(
+                json!([{"text":"42}", "mediaResolution":{"level":"MEDIA_RESOLUTION_HIGH"}}]),
+                json!("STOP"),
+                Value::Null,
+            )),
+            sse(&terminal),
+            ": keepalive".into(),
+        ]),
         g_ok(),
         g_ok(),
     ])
@@ -647,6 +675,13 @@ async fn google_dialects_paths_keys_media_schema_and_served_usage() {
         schema: Some(schema.clone()),
     };
     let candidate = completed(run(&vertex_model, &h, plan.clone()).await.unwrap());
+    assert_eq!(
+        candidate.parts,
+        [ResponsePart::Content(Content::Structured {
+            role: "output".into(),
+            value: json!({"answer":42})
+        })]
+    );
     assert_eq!(candidate.usage.counts.input_tokens, Some(104));
     assert_eq!(candidate.usage.counts.output_tokens, Some(15));
     assert_eq!(candidate.usage.counts.total_tokens(), Some(119));
@@ -1583,6 +1618,8 @@ async fn google_output_tool_choice_and_required_wire_ids_apply_only_to_unsigned_
         let mut call = json!({"functionCall":{"name":"answer","args":{}}});
         if signed {
             call["thoughtSignature"] = json!("shape-is-signed");
+        } else {
+            call["functionCall"]["vendorHint"] = json!("ignored");
         }
         Action::sse(vec![sse(&g_frame(
             json!([call]),
@@ -1690,7 +1727,7 @@ async fn usage_keeps_known_missing_subsets_unavailable_without_inventing_zero() 
             )),
         ]),
         Action::sse(vec![sse(&g_frame(
-            json!([]),
+            json!([{"text":"kept despite conflicting usage"}]),
             json!("STOP"),
             json!({"promptTokenCount":100,"candidatesTokenCount":9,"totalTokenCount":100}),
         ))]),
@@ -1725,13 +1762,22 @@ async fn usage_keeps_known_missing_subsets_unavailable_without_inventing_zero() 
         assert_eq!(candidate.usage.counts.output_tokens, Some(9));
         assert_eq!(candidate.usage.issues, []);
     }
+    let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
     assert_eq!(
-        run(&model, &dialog(), options())
-            .await
-            .unwrap_err()
-            .failure
-            .code,
-        "google_conflicting_token_counts"
+        candidate.parts,
+        [ResponsePart::Content(Content::Text(
+            "kept despite conflicting usage".into()
+        ))]
+    );
+    assert_eq!(candidate.usage.counts.input_tokens, None);
+    assert_eq!(candidate.usage.counts.output_tokens, None);
+    assert_eq!(candidate.usage.issues.len(), 2);
+    assert!(
+        candidate
+            .usage
+            .issues
+            .iter()
+            .all(|issue| issue.kind == owlagent_core::UsageIssueKind::ConflictingCounts)
     );
 }
 
@@ -1819,4 +1865,155 @@ async fn anthropic_cache_tail_skips_a_thinking_only_assistant_message() {
             {"type":"thinking","thinking":"hidden","signature":"fixture-signature"}
         ])
     );
+}
+
+#[tokio::test]
+async fn google_prompted_document_spans_frames_and_retains_signature_association() {
+    let wire = Wire::new([Action::sse(vec![
+        sse(&g_frame(
+            json!([{"thought":true,"text":"private","thoughtSignature":"thought-sig"}]),
+            Value::Null,
+            Value::Null,
+        )),
+        sse(&g_frame(
+            json!([{"text":"{\"answer\":"}]),
+            Value::Null,
+            Value::Null,
+        )),
+        sse(&g_frame(
+            json!([{"text":"42}","thoughtSignature":"answer-sig"}]),
+            json!("STOP"),
+            Value::Null,
+        )),
+    ])])
+    .await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let mut plan = options();
+    plan.output = OutputRequirement::Prompted {
+        schema: json!({"type":"object"}),
+    };
+    let candidate = completed(run(&model, &dialog(), plan).await.unwrap());
+    assert!(
+        matches!(&candidate.parts[..], [ResponsePart::PrivateReasoning(_), ResponsePart::ThoughtSignature(_), ResponsePart::Content(Content::Text(text)), ResponsePart::ThoughtSignature(sig)] if text == r#"{"answer":42}"# && sig.associated_parts.start == 2 && sig.associated_parts.end == 3)
+    );
+}
+
+#[tokio::test]
+async fn native_truncation_preserves_finish_and_final_usage_without_parsing_partial_json() {
+    let wire = Wire::new([
+        Action::sse(
+            vec![
+                sse(&anth_start(json!({"input_tokens":4}))),
+                anth_block(0, json!({"type":"text","text":"{"})),
+                anth_stop(0),
+            ]
+            .into_iter()
+            .chain(anth_end("max_tokens", json!({"output_tokens":7})))
+            .collect(),
+        ),
+        Action::sse(vec![
+            sse(&g_frame(
+                json!([{"text":"{"}]),
+                json!("MAX_TOKENS"),
+                Value::Null,
+            )),
+            sse(&json!({"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":7}})),
+        ]),
+    ])
+    .await;
+    let mut plan = options();
+    plan.output = OutputRequirement::Native {
+        schema: Some(json!({"type":"object"})),
+    };
+    let a = anthropic(&wire, MessagesOptions::default());
+    let g = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    for model in [&a as &dyn Model, &g] {
+        let candidate = completed(run(model, &dialog(), plan.clone()).await.unwrap());
+        assert_eq!(candidate.finish_reason, FinishReason::OutputLimit);
+        assert_eq!(candidate.usage.counts.output_tokens, Some(7));
+        assert_eq!(candidate.parts, []);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_unsigned_thinking_requires_truncation_and_bearer_auth_is_supported() {
+    let action = |reason| {
+        Action::sse(
+            vec![
+                sse(&anth_start(json!({"input_tokens":4}))),
+                anth_block(0, json!({"type":"thinking","thinking":"partial"})),
+                anth_stop(0),
+            ]
+            .into_iter()
+            .chain(anth_end(reason, json!({"output_tokens":7})))
+            .collect(),
+        )
+    };
+    let wire = Wire::new([action("max_tokens"), action("end_turn")]).await;
+    let model = AnthropicMessages::bind(
+        profile(),
+        Some(&wire.http("")),
+        MessagesOptions::default(),
+        &policy(&wire),
+        TransportLimits::default(),
+        auth("authorization", concat!("Bearer", " ", "fixture-token")),
+    )
+    .unwrap();
+    let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
+    assert_eq!(candidate.finish_reason, FinishReason::OutputLimit);
+    assert_eq!(candidate.usage.counts.output_tokens, Some(7));
+    assert_eq!(candidate.parts, []);
+    assert_eq!(
+        http(&wire, 0).headers["authorization"],
+        [concat!("Bearer", " ", "fixture-token")]
+    );
+    let outcome = run(&model, &dialog(), options()).await.unwrap();
+    assert!(
+        matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == "anthropic_thinking_missing_signature")
+    );
+}
+
+#[tokio::test]
+async fn gla_preserves_actual_service_tier_from_a_trailing_usage_frame() {
+    let cases = [
+        ("serviceTier", "STANDARD", Some("standard")),
+        ("service_tier", "service_tier_flex", Some("flex")),
+        ("serviceTier", "Priority", Some("priority")),
+        ("service_tier", "SERVICE_TIER_UNSPECIFIED", None),
+        ("serviceTier", "VendorFuture", Some("VendorFuture")),
+    ];
+    let wire = Wire::new(cases.iter().map(|(field, raw, _)| {
+        let mut usage = json!({"promptTokenCount":3,"candidatesTokenCount":2});
+        usage[*field] = json!(raw);
+        Action::sse(vec![
+            sse(&g_frame(json!([{"text":"ok"}]), json!("STOP"), Value::Null)),
+            sse(&json!({"usageMetadata":usage})),
+        ])
+    }))
+    .await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    for (_, _, expected) in cases {
+        let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
+        assert_eq!(
+            candidate
+                .metadata
+                .service_tier
+                .as_ref()
+                .map(owlagent_core::ServiceTier::as_str),
+            expected
+        );
+        assert_eq!(candidate.usage.counts.output_tokens, Some(2));
+    }
 }

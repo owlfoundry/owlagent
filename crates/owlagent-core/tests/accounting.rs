@@ -1038,3 +1038,51 @@ fn restored_unknown_update_cannot_have_known_baseline_counts() {
         Err(UsageMergeError::InvalidAccumulatorState)
     );
 }
+
+#[test]
+fn known_intersection_outside_the_selected_rectangle_contributes_to_the_union() {
+    use UsageCounter::{
+        CacheRead, CacheReadAudio, CacheWrite, CacheWriteOther, InputAudio, InputOther,
+    };
+    let mut raw = RawUsageReport {
+        counts: Usage {
+            cache_read_tokens: Some(8),
+            cache_write_tokens: Some(1),
+            input_modalities: ModalityUsage {
+                audio_tokens: Some(8),
+                other_tokens: Some(1),
+            },
+            intersections: owlagent_core::UsageIntersections {
+                cache_read_audio: Some(6),
+                cache_write_other: Some(1),
+                ..Default::default()
+            },
+            ..counts(10, 0)
+        },
+        inclusion: [
+            CacheRead,
+            CacheWrite,
+            InputAudio,
+            InputOther,
+            CacheReadAudio,
+            CacheWriteOther,
+        ]
+        .into_iter()
+        .map(|counter| (counter, SubsetInclusion::Inclusive))
+        .collect(),
+    };
+    let rejected = raw.normalize();
+    assert_eq!(rejected.counts.input_tokens, None);
+    assert_eq!(rejected.issues[0].kind, UsageIssueKind::ConflictingCounts);
+    assert_eq!(
+        declined(evaluate_cost(
+            &catalog(band("1", "0")),
+            &cost_input(rejected.counts)
+        )),
+        PricingDecline::UnknownCount
+    );
+    raw.counts.input_tokens = Some(11);
+    let accepted = raw.normalize();
+    assert_eq!(accepted.counts.input_tokens, Some(11));
+    assert_eq!(accepted.issues, []);
+}

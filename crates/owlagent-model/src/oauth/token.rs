@@ -6,7 +6,7 @@ use std::{
 
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Deserializer, de};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{ModelFuture, Transport};
 
@@ -96,7 +96,6 @@ impl BearerTokenExchange {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
-            .http1_only()
             .build()
             .map_err(|_| OAuthError::NotDispatched)?;
         Ok(Self {
@@ -166,8 +165,8 @@ impl RefreshExchange for BearerTokenExchange {
 struct TokenReply {
     access_token: String,
     token_type: String,
-    expires_in: u64,
-    #[serde(default, deserialize_with = "optional_refresh")]
+    #[serde(default, deserialize_with = "present_lifetime")]
+    expires_in: Option<std::num::NonZeroU64>,
     refresh_token: Option<String>,
     error: Option<String>,
     #[serde(rename = "scope")]
@@ -188,14 +187,12 @@ struct TokenReply {
     tenant: Option<Value>,
     #[serde(default, deserialize_with = "present_claim")]
     tenant_id: Option<Value>,
-    #[serde(flatten)]
-    extensions: Map<String, Value>,
 }
 
-fn optional_refresh<'de, D: serde::Deserializer<'de>>(
+fn present_lifetime<'de, D: serde::Deserializer<'de>>(
     input: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(input).map(Some)
+) -> Result<Option<std::num::NonZeroU64>, D::Error> {
+    std::num::NonZeroU64::deserialize(input).map(Some)
 }
 
 fn present_claim<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
@@ -204,25 +201,24 @@ fn present_claim<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Va
 
 impl TokenReply {
     fn matches(&self, expected: &CredentialScope) -> bool {
-        self.extensions.is_empty()
-            && [
-                (&self.issuer, Some(expected.issuer.as_str())),
-                (&self.iss, Some(expected.issuer.as_str())),
-                (&self.account, Some(expected.account.as_str())),
-                (&self.account_id, Some(expected.account.as_str())),
-                (&self.client_id, Some(expected.application.as_str())),
-                (&self.application, Some(expected.application.as_str())),
-                (&self.tenant, expected.tenant.as_deref()),
-                (&self.tenant_id, expected.tenant.as_deref()),
-            ]
-            .into_iter()
-            .all(|(claim, expected)| {
-                claim.as_ref().is_none_or(|claim| {
-                    claim
-                        .as_str()
-                        .is_some_and(|declared| Some(declared) == expected)
-                })
+        [
+            (&self.issuer, Some(expected.issuer.as_str())),
+            (&self.iss, Some(expected.issuer.as_str())),
+            (&self.account, Some(expected.account.as_str())),
+            (&self.account_id, Some(expected.account.as_str())),
+            (&self.client_id, Some(expected.application.as_str())),
+            (&self.application, Some(expected.application.as_str())),
+            (&self.tenant, expected.tenant.as_deref()),
+            (&self.tenant_id, expected.tenant.as_deref()),
+        ]
+        .into_iter()
+        .all(|(claim, expected)| {
+            claim.as_ref().is_none_or(|claim| {
+                claim
+                    .as_str()
+                    .is_some_and(|declared| Some(declared) == expected)
             })
+        })
     }
 }
 
@@ -302,9 +298,13 @@ fn decode(
     {
         return Err(RefreshFailure::Uncertain);
     }
-    let expires_at = SystemTime::now()
-        .checked_add(Duration::from_secs(token.expires_in))
-        .ok_or(RefreshFailure::Uncertain)?;
+    let expires_at = match token.expires_in {
+        Some(lifetime) => SystemTime::now()
+            .checked_add(Duration::from_secs(lifetime.get()))
+            .ok_or(RefreshFailure::Uncertain)?,
+        // The issuer supplies no expiry, so leave rotation to an explicit rejection.
+        None => SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_799),
+    };
     Ok(Replacement {
         access_token: token.access_token,
         refresh_token: token.refresh_token,

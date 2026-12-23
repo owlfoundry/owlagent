@@ -550,8 +550,7 @@ impl UsageCheckpoint {
             return None;
         }
         let mut calls = BTreeSet::new();
-        let mut cursors = BTreeSet::new();
-        let mut revisions = 0u64;
+        let mut cursors = BTreeMap::new();
         let mut ordered = Vec::with_capacity(positions.len());
         for record in &self.snapshot.records {
             let last = positions.remove(&record.key)?;
@@ -562,11 +561,10 @@ impl UsageCheckpoint {
                 || last > scope.sequence
                 || !known_calls.contains(&record.call_id)
                 || !calls.insert(&record.call_id)
-                || !cursors.insert(last)
+                || cursors.insert(last, record.revision).is_some()
             {
                 return None;
             }
-            revisions = revisions.checked_add(record.revision)?;
             ordered.push(last);
         }
         if self.holds.iter().any(|hold| {
@@ -582,8 +580,14 @@ impl UsageCheckpoint {
         {
             return None;
         }
-        (revisions == scope.sequence && cursors.last().copied().unwrap_or(0) == scope.sequence)
-            .then_some(ordered)
+        let mut revisions = 0u64;
+        for (last, revision) in cursors {
+            revisions = revisions.checked_add(revision)?;
+            if revisions > last {
+                return None;
+            }
+        }
+        (revisions == scope.sequence).then_some(ordered)
     }
 
     pub(crate) fn unresolved(&self) -> bool {

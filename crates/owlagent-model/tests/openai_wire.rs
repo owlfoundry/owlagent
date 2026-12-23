@@ -849,6 +849,7 @@ async fn reused_websocket_rejects_late_frames_from_the_previous_generation() {
 async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
     let delta = |message| json!({"id":"chat_1","model":"served-chat","choices":[{"index":0,"delta":message,"finish_reason":null}]});
     let fragments = [
+        json!({"choices":[],"prompt_filter_results":[{"prompt_index":0}]}),
         delta(
             json!({"tool_calls":[{"index":9,"id":"call_","function":{"name":"fir","arguments":"{\"a\":"}}],"reasoning_content":"private"}),
         ),
@@ -858,7 +859,9 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
         delta(
             json!({"tool_calls":[{"index":9,"id":"first","function":{"name":"st","arguments":"1}"}}]}),
         ),
-        json!({"id":"chat_1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        delta(json!({"tool_calls":[{"index":9,"id":"call_first","function":{"name":"first"}}]})),
+        json!({"choices":[]}),
+        json!({"id":"chat_1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
         json!({"id":"chat_1","choices":[],"service_tier":"priority","usage":{"prompt_tokens":30,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}}),
     ];
     let wire = Wire::new([
@@ -874,12 +877,15 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
     .await;
     let model = OpenAiChatCompletions::bind(
         profile("requested"),
-        &wire.http("/v1/chat/completions"),
+        &wire.http("/openai/deployments/work/chat/completions"),
         ChatCompletionsOptions {
             private_reasoning_field: Some("reasoning_content".into()),
             ..ChatCompletionsOptions::default()
         },
-        &policy(),
+        &EndpointPolicy {
+            fixed_query: [("api-version".into(), "2024-10-21".into())].into(),
+            ..policy()
+        },
         TransportLimits::default(),
         auth(),
     )
@@ -910,6 +916,11 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
         "priority"
     );
     assert_eq!(candidate.usage.counts.cache_read_tokens, Some(3));
+    assert_eq!(candidate.finish_reason, FinishReason::ToolRequest);
+    assert_eq!(
+        http_requests(&wire)[0].line,
+        "POST /openai/deployments/work/chat/completions?api-version=2024-10-21 HTTP/1.1"
+    );
     assert!(matches!(
         &candidate.parts[0],
         ResponsePart::PrivateReasoning(_)
@@ -2643,4 +2654,97 @@ async fn gateway_error_keeps_structured_native_usage_without_exposing_a_stream()
     assert!(
         matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(observed) if observed == evidence.as_ref()))
     );
+}
+
+#[tokio::test]
+async fn responses_ignores_progress_and_accepts_terminal_snapshot_extensions() {
+    let item = json!({"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"kept"}]});
+    let mut final_item = item.clone();
+    final_item["content"][0]["annotations"] = json!([]);
+    final_item["content"][0]["logprobs"] = json!([]);
+    let mut end = completed();
+    end["response"]["output"] = json!([final_item]);
+    let wire = Wire::new([Action::sse(vec![
+        sse(&json!({"type":"response.queued"})),
+        sse(&created()),
+        sse(&json!({"type":"response.code_interpreter_call.interpreting"})),
+        sse(&json!({"type":"response.image_generation_call.generating"})),
+        sse(&json!({"type":"response.output_item.done","output_index":0,"item":item})),
+        sse(&end),
+    ])])
+    .await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    let result = model
+        .stream(
+            request(model.profile(), 1),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(candidate) = result.disposition else {
+        panic!("{result:?}");
+    };
+    assert_eq!(
+        candidate.parts,
+        [ResponsePart::Content(Content::Text("kept".into()))]
+    );
+    assert_eq!(result.evidence.native_effects, []);
+}
+
+#[tokio::test]
+async fn only_unconsumed_http_429_and_503_qualify_as_availability_rejections() {
+    let html = |status| Action::Http {
+        status,
+        headers: vec![("content-type".into(), "text/html".into())],
+        chunks: vec!["<!DOCTYPE html><html>Unavailable</html>".into()],
+    };
+    let wire = Wire::new([
+        Action::json_error(429, &json!({"error":{"code":null,"type":"rate_limit_error"}})),
+        html(503),
+        html(502),
+        html(504),
+        Action::json_error(503, &json!({"error":{"code":null},"usage":{"input_tokens":3}})),
+        Action::json_error(429, &json!({"error":{"code":null},"output":[{"type":"web_search_call","id":"search","status":"completed"}]})),
+    ]).await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    for index in 0..6 {
+        let admission = Admission::default();
+        let result = model
+            .stream(
+                request(model.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await;
+        if index < 2 {
+            let error = result.unwrap_err();
+            assert_eq!(error.failure.code, "openai_unavailable");
+            assert_eq!(
+                error.evidence.unwrap().dispatch,
+                DispatchEvidence::NotDispatched
+            );
+        } else {
+            let evidence = match result {
+                Err(error) => *error.evidence.unwrap(),
+                Ok(stream) => {
+                    let outcome = stream.collect().await;
+                    assert!(matches!(
+                        outcome.disposition,
+                        StreamDisposition::Interrupted { .. }
+                    ));
+                    outcome.evidence
+                }
+            };
+            assert_ne!(evidence.dispatch, DispatchEvidence::NotDispatched);
+            if index == 4 {
+                assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+            }
+            if index == 5 {
+                assert_eq!(evidence.native_effects.len(), 1);
+            }
+        }
+    }
 }

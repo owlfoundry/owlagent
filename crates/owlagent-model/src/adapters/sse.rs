@@ -137,8 +137,11 @@ impl SseParser {
         Ok(None)
     }
 
-    fn eof(&self) -> Result<Option<SseFrame>, SafeFailure> {
-        if self.has_data || !self.line.is_empty() {
+    fn eof(&mut self) -> Result<Option<SseFrame>, SafeFailure> {
+        if !self.line.is_empty() {
+            self.line()?;
+        }
+        if self.has_data {
             Err(protocol("provider_incomplete_sse_frame"))
         } else {
             Ok(None)

@@ -239,6 +239,9 @@ impl ResponsesDecoder {
             | "response.code_interpreter_call.completed"
             | "response.code_interpreter_call_code.delta"
             | "response.code_interpreter_call_code.done" => {
+                if wire["output_index"].is_null() || wire["item_id"].is_null() {
+                    return Ok(());
+                }
                 let index = index(wire, "output_index")?;
                 let id = nonempty(wire, "item_id")?;
                 let expected = if kind.contains("web_search") {
@@ -250,9 +253,12 @@ impl ResponsesDecoder {
                 };
                 self.ensure_item(index, id, expected, events)?;
             }
-            "response.output_text.annotation.added" => {
-                find_item(&mut self.items, wire)?;
-            }
+            "response.queued"
+            | "response.output_text.annotation.added"
+            | "response.image_generation_call.in_progress"
+            | "response.image_generation_call.generating"
+            | "response.mcp_list_tools.in_progress"
+            | "response.mcp_call.in_progress" => (),
             _ => return Err(protocol("openai_unknown_stream_event")),
         }
         Ok(())
@@ -439,7 +445,7 @@ impl ResponsesDecoder {
             && self.items[&index]
                 .closed_snapshot
                 .as_ref()
-                .is_some_and(|snapshot| snapshot != raw)
+                .is_some_and(|snapshot| !same_snapshot(snapshot, raw))
         {
             return Err(protocol("openai_conflicting_item_snapshot"));
         }
@@ -529,7 +535,7 @@ impl ResponsesDecoder {
             }
             let item = self.items.get_mut(&index).ok_or_else(invalid)?;
             if let Some(previous) = &item.reasoning {
-                if previous != raw {
+                if !same_snapshot(previous, raw) {
                     return Err(protocol("openai_conflicting_reasoning_snapshot"));
                 }
                 return Ok(());
@@ -626,7 +632,7 @@ impl ResponsesDecoder {
             return Ok(());
         }
         if let Some(previous) = &native.completed {
-            if previous != raw {
+            if !same_snapshot(previous, raw) {
                 return Err(protocol("openai_conflicting_native_snapshot"));
             }
             return Ok(());
@@ -662,6 +668,48 @@ enum Closure {
     Explicit,
     Complete,
     Incomplete,
+}
+
+fn same_snapshot(left: &Value, right: &Value) -> bool {
+    // The final envelope can add transport metadata such as annotations or logprobs.
+    // Compare facts used for output, replay and native effects, including their order.
+    let same_fields = |fields: &[&str]| fields.iter().all(|&key| left[key] == right[key]);
+    let same_status = match (left.get("status"), right.get("status")) {
+        (None, Some(status)) | (Some(status), None) => status == "completed",
+        (left, right) => left == right,
+    };
+    if !same_fields(&[
+        "id",
+        "type",
+        "call_id",
+        "name",
+        "arguments",
+        "encrypted_content",
+        "text",
+        "refusal",
+        "action",
+        "queries",
+        "results",
+        "outputs",
+        "code",
+        "container_id",
+    ]) || !same_status
+    {
+        return false;
+    }
+    ["content", "summary"].into_iter().all(|key| {
+        match (left[key].as_array(), right[key].as_array()) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(a, b)| {
+                        ["type", "text", "refusal"]
+                            .into_iter()
+                            .all(|field| a[field] == b[field])
+                    })
+            }
+            _ => left[key] == right[key],
+        }
+    })
 }
 
 fn is_native(kind: &str) -> bool {

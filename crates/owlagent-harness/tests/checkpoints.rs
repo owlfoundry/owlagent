@@ -445,6 +445,105 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
 }
 
 #[tokio::test]
+async fn usage_cursor_rejects_an_impossible_revision_prefix() {
+    use serde_json::json;
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    let cut = suspended_cut(&host).await;
+    let mut wire = serde_json::to_value(&*cut).unwrap();
+    let usage = &mut wire["state"]["owlagent.usage"];
+    let original = usage["snapshot"]["records"][0].clone();
+    let mut records = Vec::new();
+    let mut cursors = Vec::new();
+    let mut calls = Vec::new();
+    for (index, revision, last) in [(0, 2, 2), (1, 2, 3), (2, 1, 5)] {
+        let mut record = original.clone();
+        if index != 0 {
+            record["key"]["record_id"] = json!(format!("record-{index}"));
+            record["call_id"] = json!(format!("call-{index}"));
+        }
+        record["revision"] = json!(revision);
+        cursors.push(json!([record["key"], last]));
+        calls.push(record["call_id"].clone());
+        records.push(record);
+    }
+    usage["snapshot"]["scope"]["sequence"] = json!(5);
+    usage["snapshot"]["records"] = json!(records);
+    usage["last_changed"] = json!(cursors);
+    usage["calls"] = json!(calls);
+    let error = serde_json::from_value::<CheckpointCandidate>(wire.clone())
+        .err()
+        .expect("impossible prefix accepted");
+    assert!(
+        error
+            .to_string()
+            .contains("invalid checkpoint usage evidence")
+    );
+    wire["state"]["owlagent.usage"]["last_changed"][1][1] = json!(4);
+    assert!(serde_json::from_value::<CheckpointCandidate>(wire).is_ok());
+}
+
+#[tokio::test]
+async fn late_served_identity_cannot_change_a_published_usage_attribution() {
+    use owlagent_model::Metadata;
+    let served = |name: &str| {
+        Step::Emit(ModelStreamEvent::Metadata {
+            update: Metadata {
+                served_id: Some(name.into()),
+                ..Metadata::default()
+            },
+            usage: None,
+            native_effects: Vec::new(),
+        })
+    };
+    let mut first = left_open();
+    first.insert(0, served("served-a"));
+    let mut second = close(2, 110);
+    second.insert(3, served("served-b"));
+    let model = Arc::new(ScriptedModel::from_steps([first, second]));
+    let host = TestHost::new(model);
+    let agent = HarnessBuilder::new("fixture")
+        .instructions("system")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::VersionedCustom {
+            revision: "fixture".into(),
+            evaluate: Arc::new(|_| panic!("conflicting attribution must not be priced")),
+        })
+        .build()
+        .unwrap();
+    let first = agent
+        .run(
+            (),
+            input("first"),
+            host.checkpoint_bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.usage_snapshot.records[0].model, "served-a");
+    let cut = first.checkpoint.latest_candidate().unwrap();
+    let mut request = RestoreRequest::new(cut.clone());
+    request.resume_usage = true;
+    let result = agent
+        .run_from(
+            (),
+            request,
+            host.successor_bindings(&cut).unwrap().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "model_attribution_conflict")
+    );
+    assert_eq!(result.usage_snapshot.records, first.usage_snapshot.records);
+    let cut = result.checkpoint.latest_candidate().unwrap();
+    let state = serde_json::to_value(&*cut).unwrap();
+    let gap = &state["state"]["owlagent.usage"]["accounting_gap"];
+    assert_eq!(gap["served_id"], "served-b");
+    assert_eq!(gap["usage"]["usage"]["counts"]["input_tokens"], 110);
+}
+
+#[tokio::test]
 async fn detached_usage_cursor_and_hold_must_match_before_reattachment() {
     use owlagent_harness::checkpoint::BoundarySink;
     use serde_json::json;

@@ -226,7 +226,8 @@ delivery cannot trigger a second accounting write or charge.
 ### Continuation and attribution
 
 `HarnessState` carries a detached snapshot in `owlagent.usage`. Restore validates scope identity,
-revision and sequence continuity. Live reporters, budget handles and pricing catalogs are fresh
+revision and sequence continuity, including whether the revisions observed by each cursor can
+fit in the sequence prefix it claims. Live reporters, budget handles and pricing catalogs are fresh
 bindings. The Host owns the current writer fence and durable acknowledgement evidence.
 
 - Ordinary continuation, including HITL answers, defaults to `resume_usage = false` and a fresh
@@ -238,7 +239,9 @@ bindings. The Host owns the current writer fence and durable acknowledgement evi
 - `HarnessRunResult.usage` and `usage_records` cover local work. For a generation continued
   across Runs, keep its full cumulative record in the ledger. Display only this Run's increment
   over the verified entry baseline. Omit an indeterminate difference rather than recounting an
-  earlier Run or publishing a negative count.
+  earlier Run or publishing a negative count. If a resumed provider reports a served model that
+  conflicts with the published attribution, retain the new evidence as an accounting gap and
+  fail the generation without repricing the original record.
 - Hosts join stable identities across lineage for tree-wide billing. The
   [AG-UI terminal rollup](15-ag-ui-stream-protocol-and-display.md) includes this Run's inline
   children and recovered attempts, excluding independent async Runs and prior contributions.

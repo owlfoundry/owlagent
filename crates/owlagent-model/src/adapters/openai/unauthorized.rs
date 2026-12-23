@@ -114,12 +114,10 @@ fn preserve_observation_fields(body: &mut Map<String, Value>, chat: bool) {
     }
 }
 
-/// RFC 6750 §3: accept one unambiguous Bearer challenge naming `invalid_token`.
-/// Unsupported or ambiguous challenge syntax leaves dispatch unresolved.
+/// Accept one unambiguous Bearer challenge naming `invalid_token`.
 fn invalid_token_challenge(headers: &HeaderMap) -> bool {
-    const ERROR: u8 = 1;
     let mut values = headers.get_all(WWW_AUTHENTICATE).iter();
-    let Some((scheme, params)) = values
+    let Some((scheme, mut params)) = values
         .next()
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split_once(' '))
@@ -129,40 +127,65 @@ fn invalid_token_challenge(headers: &HeaderMap) -> bool {
     if !scheme.eq_ignore_ascii_case("Bearer") || values.next().is_some() {
         return false;
     }
-    let mut seen = 0_u8;
-    for param in params.split(',') {
-        let Some((key, value)) = param.trim().split_once('=') else {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut invalid_token = false;
+    loop {
+        let Some((key, value)) = params.split_once('=') else {
             return false;
         };
-        let Some(value) = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-        else {
-            return false;
-        };
-        if value.contains(['"', '\\']) {
+        let key = key.trim().to_ascii_lowercase();
+        if !http_token(&key) || !seen.insert(key.clone()) {
             return false;
         }
-        let flag = match key.to_ascii_lowercase().as_str() {
-            "error" if value == "invalid_token" => ERROR,
-            "realm" => 1 << 1,
-            "error_description" => 1 << 2,
-            "error_uri" => 1 << 3,
-            "scope" => 1 << 4,
-            _ => return false,
-        };
-        if seen & flag != 0 {
+        let Some((value, rest)) = auth_param(value.trim_start()) else {
             return false;
+        };
+        if key == "error" {
+            invalid_token = value == "invalid_token";
         }
-        seen |= flag;
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return invalid_token;
+        }
+        let Some(next) = rest.strip_prefix(',') else {
+            return false;
+        };
+        params = next;
     }
-    seen & ERROR != 0
 }
 
-// Typed decoding rejects duplicate and unrecognized fields. In particular, even
-// explicit zero usage prevents an authentication-only proof.
+fn http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn auth_param(input: &str) -> Option<(String, &str)> {
+    if let Some(quoted) = input.strip_prefix('"') {
+        let mut escaped = false;
+        let mut value = String::new();
+        for (i, ch) in quoted.char_indices() {
+            match ch {
+                '\\' if !escaped => {
+                    escaped = true;
+                    continue;
+                }
+                '"' if !escaped => return Some((value, &quoted[i + 1..])),
+                ch if ch.is_ascii_control() && ch != '\t' => return None,
+                ch => value.push(ch),
+            }
+            escaped = false;
+        }
+        None
+    } else {
+        let (value, rest) = input.split_at(input.find(',').unwrap_or(input.len()));
+        let value = value.trim_end();
+        http_token(value).then(|| (value.to_owned(), rest))
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AuthenticationEnvelope {
     error: AuthenticationRejection,
 }
@@ -175,7 +198,6 @@ enum AuthenticationRejection {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AuthenticationDetails {
     code: Option<String>,
     #[serde(rename = "type")]
@@ -191,9 +213,10 @@ struct AuthenticationDetails {
 }
 
 fn authentication_envelope(value: &Value, bytes: &[u8]) -> bool {
-    if !value
-        .get("error")
-        .is_some_and(|error| error.is_string() || error.is_object())
+    // Explicit zero usage is still evidence, not an authentication-only rejection.
+    if rejection::consumption_fields(value)
+        || rejection::consumption_fields(&value["error"])
+        || !rejection::unique_object(bytes)
     {
         return false;
     }

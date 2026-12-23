@@ -442,6 +442,133 @@ async fn failed_entry_only_unwinds_successfully_entered_owners() {
     }
 }
 
+async fn google_json_wire(expected: Value) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut request = vec![0; length.unwrap()];
+        socket.read_exact(&mut request).await.unwrap();
+        let request: Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(
+            request["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(request["generationConfig"]["responseSchema"], expected);
+        let body = concat!(
+            "data: ",
+            r#"{"responseId":"fixture","candidates":[{"content":{"parts":[{"text":"{\"answer\":"}]}}]}"#,
+            "\n\n",
+            "data: ",
+            r#"{"candidates":[{"content":{"parts":[{"text":"42}"}]},"finishReason":"STOP"}]}"#,
+            "\n\n",
+            "data: ",
+            r#"{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":7}}"#,
+            "\n\n",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    });
+    (format!("http://{address}"), server)
+}
+
+#[tokio::test]
+async fn native_json_contract_accepts_fragmented_google_wire_output() {
+    use owlagent_model::{
+        Model, Support,
+        adapters::{
+            CallbackAuth, EndpointPolicy, ScopedHeaders, TransportLimits,
+            google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent},
+        },
+    };
+
+    let schema =
+        json!({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]});
+    let (url, server) = google_json_wire(schema.clone()).await;
+    let mut profile = TestModel::default().profile().clone();
+    profile.route.origin.account = Some("fixture-account".into());
+    profile.capabilities.http = Support::Yes;
+    profile.capabilities.native_json_schema = Support::Yes;
+    let auth = Arc::new(CallbackAuth::new(|target, _| {
+        Box::pin(async move {
+            Ok(ScopedHeaders::for_target(
+                target,
+                [(
+                    "x-goog-api-key".parse().unwrap(),
+                    "fixture-key".parse().unwrap(),
+                )]
+                .into_iter()
+                .collect(),
+                "fixture-account".into(),
+                "1".into(),
+            ))
+        })
+    }));
+    let model = GoogleGenerateContent::bind(
+        profile,
+        GoogleDeployment::GenerativeLanguage,
+        Some(&url),
+        GenerateContentOptions::default(),
+        &EndpointPolicy {
+            allow_loopback_cleartext: true,
+            ..Default::default()
+        },
+        TransportLimits::default(),
+        auth,
+    )
+    .unwrap();
+    let host = TestHost::new(Arc::new(model));
+    let agent = HarnessBuilder::new("wire")
+        .output(OutputContract::new(
+            OutputSchema::Json(schema),
+            |candidate| {
+                let OutputCandidate::Json(value) = candidate else {
+                    panic!("expected JSON");
+                };
+                Ok(value)
+            },
+            |_| Ok(()),
+            |value| Some(value.clone()),
+        ))
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let result = agent
+        .run((), input(), host.bindings().0, RunOverrides::default())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(result.output, Some(json!({"answer":42})));
+    assert_eq!(result.usage.tokens.output_tokens, Some(7));
+}
+
 #[tokio::test]
 async fn typed_and_erased_results_keep_present_null_and_validate_once_per_run() {
     for projection in [JsonProjection::NativeSchema, JsonProjection::Prompted] {

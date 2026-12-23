@@ -1,10 +1,80 @@
 use owlagent_core::{ErrorKind, SafeFailure};
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde::de;
+use serde_json::{Value, value::RawValue};
 
 use crate::{DispatchError, DispatchFailure, LocatorTarget, Rejection, stream::protocol};
 
 use super::lower::{InputSource, ResponsesRequest};
+
+pub(super) fn consumption_fields(value: &Value) -> bool {
+    [
+        "id",
+        "response_id",
+        "response",
+        "usage",
+        "output",
+        "item",
+        "choices",
+        "native_effects",
+        "tool_calls",
+    ]
+    .into_iter()
+    .any(|key| value.get(key).is_some())
+}
+
+/// Error envelopes used to prove non-consumption must be unambiguous objects.
+pub(super) fn unique_object(bytes: &[u8]) -> bool {
+    struct UniqueObject;
+    impl<'de> de::Visitor<'de> for UniqueObject {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with unique keys and no arrays")
+        }
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut keys = std::collections::BTreeSet::new();
+            while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
+                if !keys.insert(key) || !unique_value(value.get()) {
+                    return Err(de::Error::custom("ambiguous error envelope"));
+                }
+            }
+            Ok(())
+        }
+    }
+    fn unique_value(raw: &str) -> bool {
+        match raw.trim_start().as_bytes().first() {
+            Some(b'{') => unique_object(raw.as_bytes()),
+            Some(b'[') => false,
+            _ => true,
+        }
+    }
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    de::Deserializer::deserialize_map(&mut decoder, UniqueObject).is_ok() && decoder.end().is_ok()
+}
+
+pub(super) fn http_availability(status: StatusCode, body: Option<&Value>, bytes: &[u8]) -> bool {
+    if !matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return false;
+    }
+    if let Some(body) = body {
+        return unique_object(bytes)
+            && !consumption_fields(body)
+            && !consumption_fields(&body["error"]);
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = text.trim_start();
+    text.is_empty()
+        || (status == StatusCode::SERVICE_UNAVAILABLE
+            && ["<!doctype html", "<html"].into_iter().any(|prefix| {
+                text.get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            }))
+}
 
 pub(super) fn classify(
     status: Option<StatusCode>,
@@ -37,13 +107,12 @@ pub(super) fn classify(
             .and_then(|value| usize::try_from(value).ok());
         return Some(Rejection::InputCount { max });
     }
-    if matches!(
-        status,
-        Some(StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) | None
-    ) && matches!(
-        code,
-        "rate_limit_exceeded" | "server_overloaded" | "service_unavailable"
-    ) {
+    if status.is_none()
+        && matches!(
+            code,
+            "rate_limit_exceeded" | "server_overloaded" | "service_unavailable"
+        )
+    {
         return Some(Rejection::Availability);
     }
     if !matches!(
