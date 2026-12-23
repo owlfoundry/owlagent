@@ -674,6 +674,15 @@ fn preflight_owners(
         active.insert(capability.id.clone());
         selected.push((index, resources));
     }
+    if resources
+        .get(&crate::tools::ClientTools::owner())
+        .is_some_and(|owner| owner.input.is_some())
+    {
+        return Err(binding_failure(
+            "client_tools_unbound",
+            "A ClientTools attachment requires the ClientTools capability.",
+        ));
+    }
     Ok(selected)
 }
 

@@ -76,4 +76,5 @@ pub struct HarnessRunResult<O> {
     pub execution_obligations: Vec<crate::tools::ExecutionObligation>,
     pub checkpoint: crate::checkpoint::CheckpointHandle,
     pub post_run: Option<PostRunSession>,
+    pub deferred: Option<crate::tools::DeferredToolRequests>,
 }

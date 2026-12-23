@@ -14,7 +14,10 @@ use crate::{
     capability::CapabilityState,
     failure,
     run::{CleanupIssue, RunDisposition},
-    tools::{EffectOwner, ExecutionState},
+    tools::{
+        ApprovalDecision, DeferredBatch, DeferredFeedback, DeferredRequestKind, EffectOwner,
+        ExecutionState,
+    },
 };
 
 /// The semantic transition protected by a cut, independent of observation delivery.
@@ -108,6 +111,7 @@ pub struct HarnessState {
     pub tool_corrections: BTreeMap<String, u32>,
     pub frontier: Frontier,
     pub history_evidence: Option<FrontierEvidence>,
+    pub deferred: Option<DeferredBatch>,
     pub pending_inputs: Vec<PendingInput>,
     pub withdrawn_inputs: Vec<InputKey>,
     pub execution: ExecutionState,
@@ -134,6 +138,8 @@ struct HarnessStateRef<'a> {
     tool_corrections: &'a BTreeMap<String, u32>,
     frontier: &'a Frontier,
     history_evidence: &'a Option<FrontierEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deferred: &'a Option<DeferredBatch>,
     pending_inputs: &'a [PendingInput],
     withdrawn_inputs: &'a [InputKey],
     execution: &'a ExecutionState,
@@ -159,6 +165,7 @@ impl Serialize for HarnessState {
             tool_corrections: &self.tool_corrections,
             frontier: &self.frontier,
             history_evidence: &self.history_evidence,
+            deferred: &self.deferred,
             pending_inputs: &self.pending_inputs,
             withdrawn_inputs: &self.withdrawn_inputs,
             execution: &self.execution,
@@ -191,6 +198,8 @@ struct HarnessStateFields {
     frontier: Frontier,
     #[serde(deserialize_with = "required_option")]
     history_evidence: Option<FrontierEvidence>,
+    #[serde(default)]
+    deferred: Option<DeferredBatch>,
     pending_inputs: Vec<PendingInput>,
     withdrawn_inputs: Vec<InputKey>,
     #[serde(default, deserialize_with = "present_execution")]
@@ -229,6 +238,7 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             tool_corrections: fields.tool_corrections,
             frontier: fields.frontier,
             history_evidence: fields.history_evidence,
+            deferred: fields.deferred,
             pending_inputs: fields.pending_inputs,
             withdrawn_inputs: fields.withdrawn_inputs,
             environments: fields.environments,
@@ -269,6 +279,7 @@ impl HarnessState {
             tool_corrections: BTreeMap::new(),
             frontier,
             history_evidence: None,
+            deferred: None,
             pending_inputs: Vec::new(),
             withdrawn_inputs: Vec::new(),
             execution: ExecutionState::default(),
@@ -344,11 +355,131 @@ impl HarnessState {
             self.history_evidence.as_ref(),
         )
         .map_err(|_| invalid())?;
-        if self.matches_frontier(history) {
+        if self.matches_deferred() && self.matches_frontier(history) {
             Ok(())
         } else {
             Err(invalid())
         }
+    }
+
+    fn matches_deferred(&self) -> bool {
+        let Some(deferred) = &self.deferred else {
+            return !matches!(
+                self.history_evidence,
+                Some(FrontierEvidence::PendingBatch { .. })
+            );
+        };
+        if deferred.scope != self.history.scope
+            || deferred.targets.is_empty()
+            || self.step_ordinal != Some(deferred.ordinal)
+        {
+            return false;
+        }
+        if !self.valid_deferred_targets(deferred) {
+            return false;
+        }
+        match &self.history_evidence {
+            Some(FrontierEvidence::PendingBatch {
+                scope,
+                response_id,
+                batch_id,
+                pending_slots,
+                ..
+            }) => {
+                scope == &deferred.scope
+                    && response_id == &deferred.response_id
+                    && batch_id == &deferred.batch_id
+                    && pending_slots
+                        .iter()
+                        .filter(|slot| slot.kind != owlagent_core::PendingSlotKind::AwaitingOutput)
+                        .map(|slot| (&slot.key, slot.kind.clone()))
+                        .eq(deferred
+                            .targets
+                            .iter()
+                            .map(|target| (&target.request.occurrence.call, target.request.slot())))
+            }
+            Some(FrontierEvidence::Interrupted {
+                scope,
+                response_id,
+                unanswered,
+                completed_replies,
+            }) => {
+                scope == &deferred.scope
+                    && response_id == &deferred.response_id
+                    && deferred.targets.iter().all(|target| {
+                        let call = &target.request.occurrence.call;
+                        unanswered.iter().any(|slot| &slot.key == call)
+                            || (deferred.accepted.is_some()
+                                && completed_replies.iter().any(|reply| reply.call() == call))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn valid_deferred_targets(&self, deferred: &DeferredBatch) -> bool {
+        let Some(Message::Response(response)) = self.history.messages.last() else {
+            return false;
+        };
+        let mut ids = BTreeSet::new();
+        let mut slots = BTreeSet::new();
+        for target in &deferred.targets {
+            let request = &target.request;
+            if request.request_id.is_empty()
+                || !ids.insert(&request.request_id)
+                || !slots.insert(&request.occurrence.call)
+                || !response.parts.iter().any(|part| matches!(part, owlagent_core::ResponsePart::ToolCall(call) if call.key == request.occurrence.call))
+                || request.occurrence.call.response_id != deferred.response_id
+                || request.occurrence.path.is_empty()
+                || request.target.is_empty()
+                || target.owner.is_empty()
+                || target.contract.is_empty()
+                || target.incarnation.is_empty()
+                || matches!(request.kind, DeferredRequestKind::Approval(_))
+                    != target.operation.is_some()
+            {
+                return false;
+            }
+        }
+        if !deferred.targets.windows(2).all(|pair| {
+            pair[0].request.occurrence.call.ordinal < pair[1].request.occurrence.call.ordinal
+        }) {
+            return false;
+        }
+        if let Some(accepted) = &deferred.accepted
+            && (accepted.len() != deferred.targets.len()
+                || !accepted
+                    .iter()
+                    .zip(&deferred.targets)
+                    .all(|(entry, target)| {
+                        entry.feedback.request_id == target.request.request_id
+                            && entry.feedback.occurrence == target.request.occurrence
+                            && match (&entry.feedback.feedback, &target.request.kind) {
+                                (
+                                    DeferredFeedback::Approval(ApprovalDecision::Approve {
+                                        decision_ref,
+                                        ..
+                                    }),
+                                    DeferredRequestKind::Approval(_),
+                                ) => {
+                                    !decision_ref.is_empty() && entry.operation == target.operation
+                                }
+                                (
+                                    DeferredFeedback::Approval(ApprovalDecision::Deny),
+                                    DeferredRequestKind::Approval(_),
+                                )
+                                | (
+                                    DeferredFeedback::External(_),
+                                    DeferredRequestKind::ExternalResult(_),
+                                )
+                                | (DeferredFeedback::Cancelled, _) => entry.operation.is_none(),
+                                _ => false,
+                            }
+                    }))
+        {
+            return false;
+        }
+        true
     }
 
     fn matches_frontier(&self, history: HistoryFrontier) -> bool {
@@ -378,7 +509,8 @@ impl HarnessState {
                     && operations.count() == 1
                     && match (&effect.owner, history) {
                         (
-                            EffectOwner::Tool { occurrence, .. },
+                            EffectOwner::Tool { occurrence, .. }
+                            | EffectOwner::External { occurrence },
                             HistoryFrontier::Interrupted { batch, unanswered },
                         ) => {
                             batch.slots().iter().any(|slot| {
@@ -396,6 +528,10 @@ impl HarnessState {
                     }
             }
             (Frontier::Waiting, HistoryFrontier::ProviderSuspended(_)) => sealed_request,
+            (Frontier::Waiting, HistoryFrontier::Interrupted { .. }) => self
+                .deferred
+                .as_ref()
+                .is_some_and(|batch| batch.accepted.is_some()),
             (Frontier::Waiting, HistoryFrontier::PendingBatch { .. })
             | (
                 Frontier::Interrupted,

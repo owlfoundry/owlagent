@@ -54,8 +54,8 @@ Provider suspension requires `RestoreRequest::resume_usage` and authoritative re
 of the original hold. Any queued input waits until the next legal request; the continued
 generation does not admit a new call. Ordinary interrupted calls close in original reply order
 after reconciliation. Previously stored replies and retained receipts take priority, and an
-unrecoverable result becomes an interrupted reply without replaying the operation. Deferred
-batches, child continuations, and Environment restoration remain outside this driver.
+unrecoverable result becomes an interrupted reply without replaying the operation. Child continuations
+and Environment restoration remain outside this driver.
 
 ## Execution ownership
 
@@ -91,9 +91,7 @@ owns permission, retry accounting, and effect evidence.
 `ToolPermissions` chooses the target's permission before decoding. A Host can bind a
 `ToolReviewer` for inline `Review` decisions using the authorized model route. Review runs on
 isolated input with its own generation and normal usage limits and reporting. If decoding changes
-the approved semantics, the driver checks effective coverage again before dispatch. Deferred
-execution is not yet supported: a Run override that enables it is rejected, declarative deferrals
-are pruned, and unresolved approval or external waits settle as safe results.
+the approved semantics, the driver checks effective coverage again before dispatch.
 
 Object export is opt-in per target and restricted to declared string slots and the owner's
 `ObjectExport` binding. The driver checks catalog identity, export authorization, and the compact
@@ -106,3 +104,49 @@ Use `OutputSchema::Tools` for a structured answer. The driver settles function c
 in the same response before judging the first emitted output call, then closes each slot in
 emission order. A function correction or blocking failure suppresses the output. A selected
 output gets an acknowledgement in history; the typed value is delivered as the Run result.
+
+## Deferred tools and external execution
+
+Enable deferral with `HostConfiguration::deferred_tools_supported` and
+`RunOverrides::deferred_tools = Some(true)`, and bind a checkpoint sink, compatible selection,
+and restore authority. Inline children cannot suspend for deferred work. Runs without deferral
+prune declaratively deferred targets; a dynamic approval or external request settles safely
+without dispatch. `Tool::defer_when` classifies a local proposal before admission without I/O.
+
+After the Host confirms the `Waiting` cut, a suspended `HarnessRunResult` exposes a
+`DeferredToolRequests` batch. Approval arguments use the tool's trusted redactor; external
+arguments are private unless the trusted `ExternalContract` supplies an explicit public
+projection. The Host can read the exact private proposal in the checkpoint. Output candidates
+wait with the batch, along with any completed siblings and their original receipts.
+
+Resume with the exact selected cut and `RestoreRequest::deferred`. Send one typed answer,
+approval decision, denial, or cancellation for every open request. An expired request accepts
+only cancellation. The Harness checks the complete batch and affected routes before attempting
+the Host claim. The sink's claim must atomically compare head, revision, writer epoch, and open
+batch, verify current authority and replay evidence, and persist the exact normalized accepted
+feedback. An observed duplicate receipt conveys no execution authority. On lost acknowledgement,
+reconcile the original candidate. A fenced successor can take over an accepted cut without
+resubmitting feedback. Usage starts fresh by default, or transfers under the claim when the Host
+explicitly resumes it.
+
+Use a trusted semantic version for deferred local implementations and for external validation
+and projection. Implement `BoundarySink::deferred_incarnation` with evidence of the current
+actual binding, not the display name. Approval is scoped permission, independent of replay
+eligibility and any external result. Only an eligible approval may enter the normal effect
+gate again. The permit rechecks current authority and expiry before any object payload read
+and at dispatch. An external result fills the original slot through output policy; it never
+invokes the local target. An approval cannot authorize local dispatch if the tool classifies
+the approved arguments as an external request. When the group closes, an eligible output can complete the Run
+without a new model generation.
+
+Add `UserInteraction` for structured questions and `ClientTools` for data-only client tools.
+`UserInteraction::new()` registers `ask_user_question` and `ask_user_question_async`;
+use `.with_async(false)` to expose only the blocking tool without an execution runtime.
+Return choices or multiline free text as `ExternalResult::Answer`.
+`ClientToolsInput` replaces the full default list when overrides are enabled; an empty list
+clears it. The Host's versioned `ExternalContract` validates arguments and return values
+against the declaration. Blocking external targets occupy original call slots. Asynchronous
+external targets require `ToolExecutionRuntime::supports_external` and return an immutable
+receipt after Host admission. There is no transferred local task or completion barrier.
+The runtime owns one terminal answer-or-cancel transition; a late answer cannot overwrite
+the receipt in history, and closing the runtime leaves accepted external records intact.

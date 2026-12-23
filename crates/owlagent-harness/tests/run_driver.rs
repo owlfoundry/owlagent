@@ -242,7 +242,7 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
 }
 
 #[tokio::test]
-async fn deferred_is_closed_at_driver_preflight_even_when_configuration_allows_it() {
+async fn deferred_requires_a_checkpoint_sink_even_with_host_support() {
     let host = TestHost::new(Arc::new(TestModel::new()));
     let (bindings, _) = host.bindings();
     let bindings = bindings.with_host_configuration(HostConfiguration {
@@ -260,7 +260,7 @@ async fn deferred_is_closed_at_driver_preflight_even_when_configuration_allows_i
     ))
     .await;
     assert_eq!(events.len(), 0);
-    assert_eq!(failed(&result).code, "unsupported_tool_surface");
+    assert_eq!(failed(&result).code, "checkpoint_sink_required");
     assert_eq!(host.evidence().admissions.len(), 0);
 }
 

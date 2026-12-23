@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::capability::CapabilityId;
 
 use super::{
-    PermissionMode, ToolOverride, ToolPermissions, ToolSource,
+    DeferredRoute, ExternalDelivery, PermissionMode, ToolOverride, ToolPermissions, ToolSource,
     registration::{RegisteredTool, binding},
     search::{Control, Directory, DirectoryEntry, INSTRUCTION},
 };
@@ -45,7 +45,14 @@ pub(crate) struct PreparedSurface {
     directory: Directory,
     tools: Vec<ToolSchemaSpec>,
     instructions: Vec<TransientInstruction>,
-    outputs: BTreeSet<String>,
+    outputs: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SurfaceExecution {
+    pub(crate) local: bool,
+    pub(crate) deferred: bool,
+    pub(crate) external: bool,
 }
 
 impl PreparedSurface {
@@ -55,10 +62,20 @@ impl PreparedSurface {
         permissions: &ToolPermissions,
         dependencies: TypeId,
         outputs: &[ToolSchemaSpec],
-        execution_bound: bool,
+        execution: SurfaceExecution,
     ) -> Result<Self, SafeFailure> {
-        let outputs: BTreeSet<_> = outputs.iter().map(|tool| tool.name.clone()).collect();
-        let targets = collect(candidates, overrides, permissions, dependencies, &outputs)?;
+        let outputs: BTreeMap<_, _> = outputs
+            .iter()
+            .map(|tool| (tool.name.clone(), tool.schema.clone()))
+            .collect();
+        let targets = collect(
+            candidates,
+            overrides,
+            permissions,
+            dependencies,
+            outputs.keys().cloned().collect(),
+            execution.deferred,
+        )?;
         let superseded = superseded(&targets)?;
         let mut surface = Self {
             targets: Vec::new(),
@@ -85,14 +102,17 @@ impl PreparedSurface {
             if d.supports_object_refs && !candidate.allows_objects {
                 return Err(binding("object_export_owner_denied"));
             }
-            if candidate.tool.validate.is_none() {
+            if let Some((_, delivery)) = candidate.tool.external_contract() {
                 if matches!(
                     target.permission,
                     PermissionMode::Ask | PermissionMode::Review
                 ) {
                     return Err(binding("external_tool_permission_unsupported"));
                 }
-            } else if !execution_bound {
+                if delivery == ExternalDelivery::Asynchronous && !execution.external {
+                    return Err(binding("external_execution_binding_required"));
+                }
+            } else if !execution.local {
                 return Err(binding("tool_execution_binding_required"));
             }
             let index = surface.targets.len();
@@ -126,7 +146,7 @@ impl PreparedSurface {
         if !surface.directory.is_empty() {
             if Control::ALL.iter().any(|control| {
                 surface.direct.contains_key(control.name())
-                    || surface.outputs.contains(control.name())
+                    || surface.outputs.contains_key(control.name())
             }) {
                 return Err(binding("tool_control_conflict"));
             }
@@ -174,8 +194,22 @@ impl PreparedSurface {
     }
 
     pub(crate) fn output(&self, name: &str) -> bool {
-        self.outputs.contains(name)
+        self.outputs.contains_key(name)
     }
+    pub(crate) fn output_contract(&self, names: impl Iterator<Item = String>) -> Option<String> {
+        let selected: Vec<_> = names
+            .map(|name| {
+                let schema = self.outputs.get(&name);
+                (name, schema)
+            })
+            .collect();
+        (!selected.is_empty()).then(|| {
+            hex::encode(Sha256::digest(
+                serde_json::to_vec(&selected).expect("output schema serializes"),
+            ))
+        })
+    }
+
     pub(crate) fn tools(&self) -> &[ToolSchemaSpec] {
         &self.tools
     }
@@ -188,7 +222,25 @@ impl PreparedSurface {
 }
 
 impl Target {
-    fn contract(&self) -> Value {
+    pub(crate) fn route(&self) -> DeferredRoute {
+        self.candidate
+            .tool
+            .declaration
+            .presentation
+            .group
+            .as_ref()
+            .map_or_else(
+                || DeferredRoute::Direct {
+                    name: self.name.clone(),
+                },
+                |group| DeferredRoute::Member {
+                    group: group.name.clone(),
+                    name: self.local.clone(),
+                },
+            )
+    }
+
+    pub(crate) fn contract(&self) -> Value {
         let candidate = &self.candidate;
         let tool = &candidate.tool;
         let d = &tool.declaration;
@@ -196,7 +248,10 @@ impl Target {
             "owner": candidate.owner.as_str(), "identity": self.identity,
             "source": d.source, "name": d.name, "version": d.version, "schema": d.schema,
             "presentation": d.presentation, "permission": self.permission, "grant": d.grant,
-            "local_handler": tool.validate.is_some(), "uses_dependencies": tool.dependencies.is_some(),
+            "local_handler": tool.is_local(), "uses_dependencies": tool.dependencies.is_some(),
+            "external": tool.external_contract().map(|(contract, delivery)| json!({
+                "version": contract.version, "delivery": delivery, "result": contract.return_schema,
+            })),
             "ordering": d.ordering, "transferable": d.transferable, "release_after": d.release_after,
             "retry_limit": d.retry_limit, "required": d.required,
             "object_fields": tool.fields, "supports_object_refs": d.supports_object_refs,
@@ -210,14 +265,15 @@ fn collect(
     overrides: &BTreeMap<String, ToolOverride>,
     permissions: &ToolPermissions,
     dependencies: TypeId,
-    outputs: &BTreeSet<String>,
+    mut names: BTreeSet<String>,
+    deferred_supported: bool,
 ) -> Result<Vec<Target>, SafeFailure> {
     let mut targets = Vec::new();
     let mut ids = BTreeSet::new();
-    let mut names = outputs.clone();
     let mut pairs = BTreeSet::new();
     let mut groups = BTreeMap::new();
     for mut candidate in candidates {
+        let is_local = candidate.tool.is_local();
         let declaration = &mut candidate.tool.declaration;
         let identity = identity(
             &declaration.source,
@@ -232,7 +288,7 @@ fn collect(
                 declaration.presentation = presentation.clone();
             }
         }
-        if declaration.defer {
+        if declaration.defer && !deferred_supported {
             continue;
         }
         let identity = identity?;
@@ -262,7 +318,7 @@ fn collect(
             if !valid_group(&group.name)
                 || group.description.trim().is_empty()
                 || group.description.chars().count() > 512
-                || candidate.tool.validate.is_none()
+                || (!is_local && matches!(declaration.source, ToolSource::Mcp(_)))
             {
                 return Err(binding("invalid_tool_group"));
             }
@@ -285,7 +341,7 @@ fn collect(
             return Err(binding("duplicate_tool_name"));
         }
         let eligible = declaration.managed_id.is_some()
-            && candidate.tool.validate.is_some()
+            && is_local
             && !matches!(declaration.source, ToolSource::Mcp(_));
         if !eligible && !declaration.superseded_by_tool_ids.is_empty() {
             return Err(binding("invalid_tool_supersession"));
@@ -307,7 +363,7 @@ fn superseded(targets: &[Target]) -> Result<BTreeSet<usize>, SafeFailure> {
         .enumerate()
         .filter_map(|(index, target)| {
             let tool = &target.candidate.tool;
-            (tool.validate.is_some() && !matches!(tool.declaration.source, ToolSource::Mcp(_)))
+            (tool.is_local() && !matches!(tool.declaration.source, ToolSource::Mcp(_)))
                 .then_some(tool.declaration.managed_id.as_deref())
                 .flatten()
                 .map(|id| (id, index))
@@ -436,7 +492,10 @@ mod tests {
             &ToolPermissions::default(),
             TypeId::of::<()>(),
             &[],
-            true,
+            SurfaceExecution {
+                local: true,
+                ..Default::default()
+            },
         )
     }
 

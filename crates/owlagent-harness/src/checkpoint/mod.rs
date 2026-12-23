@@ -7,8 +7,8 @@ mod state;
 
 pub use restore::{ContinuationBinding, ReattachedGeneration, RestoreAuthority, RestoreRequest};
 pub use sink::{
-    BoundarySink, CheckpointHandle, CheckpointStatus, Publication, PublicationReceipt,
-    PublicationSelection,
+    BoundarySink, CheckpointHandle, CheckpointStatus, DeferredClaim, Publication,
+    PublicationReceipt, PublicationSelection,
 };
 pub use state::{
     BoundaryKind, CheckpointCandidate, CheckpointCompatibility, EffectFrontier, Frontier,

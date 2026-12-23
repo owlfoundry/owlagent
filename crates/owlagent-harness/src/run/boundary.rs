@@ -11,8 +11,8 @@ use crate::{
     capability::CapabilityId,
     checkpoint::{
         BoundarySink, CheckpointCandidate, CheckpointCompatibility, CheckpointHandle,
-        CheckpointStatus, HarnessState, Publication, PublicationReceipt, PublicationSelection,
-        RestoreAuthority,
+        CheckpointStatus, DeferredClaim, HarnessState, Publication, PublicationReceipt,
+        PublicationSelection, RestoreAuthority,
         blobs::{self, SealError},
         state_failure,
     },
@@ -36,7 +36,7 @@ impl BoundaryBindings {
         identity: &RunIdentity,
         config: &RunConfiguration,
     ) -> Result<(), SafeFailure> {
-        if config.has_required_boundaries() && self.sink.is_none() {
+        if (config.has_required_boundaries() || config.deferred_tools()) && self.sink.is_none() {
             return Err(binding_failure(
                 "checkpoint_sink_required",
                 "Required checkpoint publication has no Host sink.",
@@ -97,11 +97,26 @@ impl BoundaryDelivery {
         state: HarnessState,
         incorporated: Vec<InputKey>,
         observation_through: u64,
+        claim: Option<DeferredClaim>,
     ) -> Result<Option<PublicationReceipt>, Box<CleanupIssue>> {
-        let required = run.configuration.requires_boundary(state.frontier.kind());
+        let required = run.configuration.requires_boundary(state.frontier.kind())
+            || claim.is_some()
+            || (state.deferred.is_some()
+                && matches!(
+                    state.frontier,
+                    crate::checkpoint::Frontier::Waiting
+                        | crate::checkpoint::Frontier::BeforeEffect { .. }
+                ));
         self.sequence += 1;
-        let result =
-            Box::pin(self.offer(run, state, incorporated, observation_through, required)).await;
+        let result = Box::pin(self.offer(
+            run,
+            state,
+            incorporated,
+            observation_through,
+            required,
+            claim,
+        ))
+        .await;
         match result {
             Publication::Committed(receipt) => Ok(Some(receipt)),
             Publication::Unknown(failure) => {
@@ -109,6 +124,10 @@ impl BoundaryDelivery {
                 Err(Box::new(issue(required, failure)))
             }
             Publication::Rejected(failure) => Err(Box::new(issue(required, failure))),
+            Publication::Observed(_) => Err(Box::new(issue(
+                true,
+                state_failure("deferred_claim_observed"),
+            ))),
             Publication::Declined if run.checkpoint.sink.is_none() && !required => Ok(None),
             Publication::Declined => Err(Box::new(issue(
                 required,
@@ -124,6 +143,7 @@ impl BoundaryDelivery {
         incorporated: Vec<InputKey>,
         observation_through: u64,
         required: bool,
+        claim: Option<DeferredClaim>,
     ) -> Publication {
         let cut_id = CutId::new(uuid::Uuid::new_v4().to_string());
         let pin = blobs::pin_id(&cut_id);
@@ -220,7 +240,8 @@ impl BoundaryDelivery {
             // Local diagnostics are never represented as a Host receipt.
             return Publication::Declined;
         };
-        self.publish(sink.as_ref(), cut, store, required).await
+        self.publish(sink.as_ref(), cut, store, required, claim)
+            .await
     }
 
     async fn publish(
@@ -229,10 +250,15 @@ impl BoundaryDelivery {
         cut: Arc<CheckpointCandidate>,
         store: Option<&dyn StateBlobStore>,
         required: bool,
+        claim: Option<DeferredClaim>,
     ) -> Publication {
         let cut_id = cut.cut_id().clone();
+        let publish = match claim {
+            Some(claim) => sink.claim_deferred(cut.clone(), claim),
+            None => sink.publish(cut.clone()),
+        };
         let mut result = normalize(
-            timeout_at(Instant::now() + BOUNDARY_BUDGET, sink.publish(cut.clone()))
+            timeout_at(Instant::now() + BOUNDARY_BUDGET, publish)
                 .await
                 .ok(),
             &cut,
@@ -251,7 +277,10 @@ impl BoundaryDelivery {
         if let Publication::Unknown(failure) = result {
             return self.unknown(cut_id, Some(cut), failure);
         }
-        if matches!(result, Publication::Declined | Publication::Rejected(_)) {
+        if matches!(
+            result,
+            Publication::Declined | Publication::Rejected(_) | Publication::Observed(_)
+        ) {
             retire(store, &blobs::pin_id(&cut_id)).await;
         }
         self.handle
@@ -290,6 +319,7 @@ fn normalize(publication: Option<Publication>, cut: &CheckpointCandidate) -> Pub
             Publication::Committed(receipt)
         }
         Some(Publication::Declined) => Publication::Declined,
+        Some(Publication::Observed(receipt)) => Publication::Observed(receipt),
         Some(Publication::Rejected(_)) => {
             Publication::Rejected(state_failure("checkpoint_rejected"))
         }
@@ -447,7 +477,7 @@ mod tests {
         let mut delivery = BoundaryDelivery::new(CheckpointHandle::default());
         assert!(
             delivery
-                .deliver(&plan.live, state, Vec::new(), 8)
+                .deliver(&plan.live, state, Vec::new(), 8, None)
                 .await
                 .unwrap()
                 .is_some()

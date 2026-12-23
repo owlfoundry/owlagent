@@ -261,6 +261,7 @@ async fn continuation_can_resuspend_and_requires_explicit_usage_transfer() {
     assert_eq!(model.received().len(), 1);
     let next = |cut: Arc<CheckpointCandidate>| RestoreRequest {
         cut,
+        deferred: None,
         resume_usage: true,
         input: None,
     };
@@ -546,7 +547,13 @@ async fn late_served_identity_cannot_change_a_published_usage_attribution() {
                 true,
             ),
         ] {
-            assert_served_conflict(terminal, code, cleanup, at_establishment).await;
+            Box::pin(assert_served_conflict(
+                terminal,
+                code,
+                cleanup,
+                at_establishment,
+            ))
+            .await;
         }
     }
 }
@@ -951,6 +958,7 @@ async fn suspended_cut(host: &TestHost) -> Arc<CheckpointCandidate> {
 fn resume(cut: Arc<CheckpointCandidate>) -> RestoreRequest {
     RestoreRequest {
         cut,
+        deferred: None,
         resume_usage: true,
         input: None,
     }

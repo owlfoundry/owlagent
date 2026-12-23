@@ -68,6 +68,7 @@ pub struct RestoreRequest {
     pub cut: Arc<CheckpointCandidate>,
     pub resume_usage: bool,
     pub input: Option<RunInput>,
+    pub deferred: Option<crate::tools::DeferredToolResume>,
 }
 
 impl RestoreRequest {
@@ -77,6 +78,7 @@ impl RestoreRequest {
             cut,
             resume_usage: false,
             input: None,
+            deferred: None,
         }
     }
 }
@@ -164,6 +166,38 @@ fn ordinary_slots(state: &HarnessState) -> bool {
     })
 }
 
+fn check_deferred(
+    run: &LiveRun,
+    state: &HarnessState,
+    request: &RestoreRequest,
+) -> Result<(), SafeFailure> {
+    match (&state.deferred, &request.deferred) {
+        (None, None) => (),
+        (Some(deferred), feedback)
+            if run.configuration.deferred_tools()
+                && run
+                    .checkpoint
+                    .sink
+                    .as_ref()
+                    .is_some_and(|sink| sink.supports_deferred_claim()) =>
+        {
+            match (deferred.accepted.is_some(), feedback) {
+                (true, None) => (),
+                (false, Some(feedback))
+                    if feedback.scope == deferred.scope
+                        && feedback.response_id == deferred.response_id
+                        && feedback.batch_id == deferred.batch_id =>
+                {
+                    deferred.verify_feedback(&feedback.entries)?;
+                }
+                _ => return Err(state_failure("deferred_restore_feedback_invalid")),
+            }
+        }
+        _ => return Err(state_failure("deferred_restore_unsupported")),
+    }
+    Ok(())
+}
+
 async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedRestore, SafeFailure> {
     let run = &plan.live;
     let cut = &request.cut;
@@ -184,6 +218,8 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     {
         return Err(invalid());
     }
+    // Reject mismatched feedback before authority verification can transfer a usage writer.
+    check_deferred(run, cut.state(), request)?;
     authority.verify(&run.identity, selection, request).await?;
     let store = run.checkpoint.store.as_deref();
     let mut state = cut.state().clone();
@@ -194,10 +230,6 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     if !state.children.is_empty()
         || !state.environments.is_empty()
         || !ordinary_slots(&state)
-        || matches!(
-            state.history_evidence,
-            Some(FrontierEvidence::PendingBatch { .. })
-        )
         || (state.execution.high_water != 0 && run.execution.ordering.is_none())
     {
         return Err(binding_failure(

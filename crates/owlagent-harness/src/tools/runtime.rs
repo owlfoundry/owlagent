@@ -1,10 +1,11 @@
 use std::{sync::Arc, time::Instant};
 
-use owlagent_core::{CallReply, ExecutionId, SafeFailure};
+use owlagent_core::{CallReply, Content, ExecutionId, SafeFailure};
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
-use super::{AdmissionKey, EffectEvidence, OrderingPolicy};
+use super::{AdmissionKey, EffectEvidence, ExternalContract, ExternalResult, OrderingPolicy};
 use crate::{checkpoint::EffectFrontier, run::RunIdentity};
 
 /// Immutable invocation identity, known before the runtime is contacted.
@@ -14,6 +15,49 @@ pub struct Admission {
     pub origin: RunIdentity,
     pub policy: OrderingPolicy,
     pub effect: Arc<EffectFrontier>,
+}
+
+/// A durable external request, not an owned invocation or a completion dependency.
+#[derive(Clone)]
+pub struct ExternalAdmission {
+    pub admission: Admission,
+    pub expires_at: OffsetDateTime,
+    pub(crate) contract: ExternalContract,
+    pub(crate) max_result_bytes: usize,
+}
+
+impl ExternalAdmission {
+    /// Apply the same output contract used for blocking external results. The runtime must
+    /// authorize the responder and atomically arbitrate cancellation/expiry before storing it.
+    ///
+    /// # Errors
+    /// Rejects an invalid result, unauthorized attachment, or inconsistent admission.
+    pub fn result(
+        &self,
+        mut result: ExternalResult,
+        authorize_attachment: impl Fn(&Content) -> bool,
+    ) -> Result<CallReply, SafeFailure> {
+        if let ExternalResult::Success { attachments, .. } = &result
+            && !attachments.iter().all(authorize_attachment)
+        {
+            return Err(super::deferred::deferred_failure(
+                "external_attachment_denied",
+            ));
+        }
+        crate::run::execution::validate_external_result(
+            &self.contract,
+            self.max_result_bytes,
+            &self.admission.effect.operands,
+            &mut result,
+        )?;
+        let call = self
+            .admission
+            .effect
+            .owner
+            .call()
+            .ok_or_else(|| super::deferred::deferred_failure("external_admission_invalid"))?;
+        Ok(crate::run::execution::external_reply(call, &result))
+    }
 }
 
 pub enum AdmissionDecision {
@@ -168,6 +212,29 @@ impl OwnedInvocation {
 /// Host-owned execution records. Every control reauthorizes the caller, original Thread and
 /// target for that action. Runtime loss is not target-effect evidence.
 pub trait ToolExecutionRuntime: Send + Sync {
+    /// Opt in to Host-owned external records, without transferring a task or lease.
+    fn supports_external(&self) -> bool {
+        false
+    }
+
+    /// Insert an external record atomically under the exact admitted occurrence. Acceptance
+    /// is immutable; close must leave accepted external records available to controls.
+    fn admit_external<'a>(
+        &'a self,
+        _admission: &'a ExternalAdmission,
+    ) -> ModelFuture<'a, AdmissionStatus> {
+        Box::pin(async { AdmissionStatus::Refused })
+    }
+
+    /// Read the original admission, never create another request on missing acknowledgement.
+    fn reconcile_external<'a>(
+        &'a self,
+        _caller: &'a RunIdentity,
+        _admission: &'a Admission,
+    ) -> ModelFuture<'a, Result<AdmissionStatus, SafeFailure>> {
+        Box::pin(async { Ok(AdmissionStatus::Unknown) })
+    }
+
     /// Take ownership on acceptance. On proven refusal return the unstarted scope by value.
     /// The admission future is cancellation-safe: after ownership becomes uncertain, its
     /// record or original owner can still account for the invocation and settle cleanup.

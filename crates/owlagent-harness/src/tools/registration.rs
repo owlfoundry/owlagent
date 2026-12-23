@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{composition::DependencyValue, failure};
 
-use super::{OrderingPolicy, PermissionMode};
+use super::{DeferWhen, ExternalContract, ExternalDelivery, OrderingPolicy, PermissionMode};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ToolGroup {
@@ -50,6 +50,7 @@ pub struct ToolDeclaration {
     pub superseded_by_tool_ids: Vec<String>,
     pub version: String,
     pub schema: Value,
+    pub description: Option<String>,
     pub presentation: ToolPresentation,
     pub permission: PermissionMode,
     pub grant: Option<String>,
@@ -74,6 +75,7 @@ impl ToolDeclaration {
             superseded_by_tool_ids: Vec::new(),
             version: String::new(),
             schema,
+            description: None,
             presentation: ToolPresentation::default(),
             permission: PermissionMode::Inherit,
             grant: None,
@@ -90,9 +92,13 @@ impl ToolDeclaration {
     }
 
     pub(crate) fn projection(&self, name: String) -> ToolSchemaSpec {
+        let mut schema = self.schema.clone();
+        if let (Some(description), Some(object)) = (&self.description, schema.as_object_mut()) {
+            object.insert("description".into(), Value::String(description.clone()));
+        }
         ToolSchemaSpec {
             name,
-            schema: self.schema.clone(),
+            schema,
             kind: ToolKind::Function,
         }
     }
@@ -241,7 +247,10 @@ impl<D: Any + Send + Sync> Tool<D> {
                 declaration,
                 dependencies,
                 fields: fields.is_some(),
-                validate: Some(Arc::new(validate)),
+                implementation: Implementation::Local {
+                    validate: Arc::new(validate),
+                    defer_when: None,
+                },
                 redact: Arc::new(|_| Value::Null),
             },
             marker: PhantomData,
@@ -281,15 +290,31 @@ impl<D: Any + Send + Sync> Tool<D> {
         )
     }
 
-    /// Declares a blocking external target; this driver reports unsupported deferral on invocation.
+    /// The callback classifies a proposal before admission and must not perform I/O.
     #[must_use]
-    pub fn external(declaration: ToolDeclaration) -> Self {
+    pub fn defer_when(
+        mut self,
+        classify: impl Fn(&Value) -> DeferWhen + Send + Sync + 'static,
+    ) -> Self {
+        if let Implementation::Local { defer_when, .. } = &mut self.erased.implementation {
+            *defer_when = Some(Arc::new(classify));
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn external(
+        mut declaration: ToolDeclaration,
+        contract: ExternalContract,
+        delivery: ExternalDelivery,
+    ) -> Self {
+        declaration.defer |= delivery == ExternalDelivery::Blocking;
         Self {
             erased: RegisteredTool {
                 declaration,
                 fields: false,
                 dependencies: None,
-                validate: None,
+                implementation: Implementation::External { contract, delivery },
                 redact: Arc::new(|_| Value::Null),
             },
             marker: PhantomData,
@@ -334,8 +359,13 @@ impl Toolset {
     }
 
     #[must_use]
-    pub fn external(self, declaration: ToolDeclaration) -> Self {
-        self.tool(Tool::<()>::external(declaration))
+    pub fn external(
+        self,
+        declaration: ToolDeclaration,
+        contract: ExternalContract,
+        delivery: ExternalDelivery,
+    ) -> Self {
+        self.tool(Tool::<()>::external(declaration, contract, delivery))
     }
 }
 
@@ -344,15 +374,62 @@ pub(crate) struct RegisteredTool {
     pub(crate) declaration: ToolDeclaration,
     pub(crate) dependencies: Option<TypeId>,
     pub(crate) fields: bool,
-    pub(crate) validate: Option<Arc<Validate>>,
+    implementation: Implementation,
     pub(crate) redact: Arc<Redact>,
 }
 
+type Classify = dyn Fn(&Value) -> DeferWhen + Send + Sync;
+
+#[derive(Clone)]
+enum Implementation {
+    Local {
+        validate: Arc<Validate>,
+        defer_when: Option<Arc<Classify>>,
+    },
+    External {
+        contract: ExternalContract,
+        delivery: ExternalDelivery,
+    },
+}
+
 impl RegisteredTool {
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.implementation, Implementation::Local { .. })
+    }
+
+    pub(crate) fn validator(&self) -> Option<&Validate> {
+        match &self.implementation {
+            Implementation::Local { validate, .. } => Some(validate.as_ref()),
+            Implementation::External { .. } => None,
+        }
+    }
+
+    pub(crate) fn classify(&self, requested: &Value) -> DeferWhen {
+        match &self.implementation {
+            Implementation::Local {
+                defer_when: Some(classify),
+                ..
+            } => classify(requested),
+            _ => DeferWhen::Continue,
+        }
+    }
+
+    pub(crate) fn external_contract(&self) -> Option<(&ExternalContract, ExternalDelivery)> {
+        match &self.implementation {
+            Implementation::External { contract, delivery } => Some((contract, *delivery)),
+            Implementation::Local { .. } => None,
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<(), SafeFailure> {
         let d = &self.declaration;
         if !d.schema.is_object() || d.supports_object_refs && !self.fields {
             return Err(binding("invalid_tool_registration"));
+        }
+        if let Some((contract, _)) = self.external_contract()
+            && (d.schema.get("type").and_then(Value::as_str) != Some("object") || !contract.valid())
+        {
+            return Err(binding("external_tool_contract_invalid"));
         }
         Ok(())
     }

@@ -20,8 +20,8 @@ use crate::{
     checkpoint::EffectFrontier,
     failure,
     tools::{
-        Assessment, EffectEvidence, EffectOwner, EffectTarget, PermissionMode, ReviewAction,
-        ReviewRequest, Risk,
+        ApprovalReason, Assessment, DeferWhen, DeferredTarget, EffectEvidence, EffectOwner,
+        EffectTarget, ExternalDelivery, PermissionMode, ReviewAction, ReviewRequest, Risk,
         objects::{EncodedObjects, ObjectPlan},
         permissions::covered,
         registration::{ToolResult, ValidatedInvocation},
@@ -34,9 +34,14 @@ pub(super) enum PreparedCall {
     Reply(CallReply),
     Correct,
     Invoke(Box<PreparedInvocation>),
+    Deferred(Box<DeferredTarget>),
 }
 
 impl RunDriver {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep permission, review, normalization and deferral in their dispatch order"
+    )]
     pub(super) async fn prepare_call(
         &mut self,
         live: &LiveRun,
@@ -46,68 +51,69 @@ impl RunDriver {
         forwarded: bool,
     ) -> Result<PreparedCall, SafeFailure> {
         let candidate = &target.candidate;
-        let d = &candidate.tool.declaration;
         let call = &outer.key;
-        let scope = EffectTarget {
-            surface: target.identity.clone(),
-            provider: None,
-            device: None,
-            generation: None,
-            session: None,
-        };
-        let passive = || {
-            d.grant
-                .as_deref()
-                .is_none_or(|grant| live.check_grant(&candidate.owner, grant))
-                && (live.authority)(
-                    &live.identity,
-                    RunUse::Effect {
-                        target: &scope,
-                        method: &d.name,
-                        execution: None,
-                    },
-                )
-        };
+        let scope = target_scope(target);
+        let passive = || passive_authority(live, target, &scope);
         if target.permission == PermissionMode::Deny || !passive() {
             return Ok(denied(call, "tool_permission_denied"));
         }
-        if target.permission == PermissionMode::Ask {
+        if target.permission == PermissionMode::Ask && !live.configuration.deferred_tools() {
             return Ok(denied(call, "approval_unsupported"));
         }
         let Some(requested @ Value::Object(_)) = requested else {
             return Ok(PreparedCall::Correct);
         };
-        let Some(validate) = &candidate.tool.validate else {
-            return Ok(PreparedCall::Reply(failed(
-                call,
-                "deferred_tool_unsupported",
-            )));
-        };
-        let mut occurrence = TargetOccurrence {
-            call: call.clone(),
-            path: vec![OccurrenceId::new(format!("call-{}", call.ordinal))],
-        };
-        if forwarded {
-            occurrence.path.push(OccurrenceId::new("forwarded-target"));
+        let occurrence = occurrence(call, forwarded);
+        if target.permission == PermissionMode::Ask {
+            return self
+                .prepare_approval(
+                    live,
+                    target,
+                    occurrence,
+                    requested,
+                    None,
+                    ApprovalReason::Permission,
+                )
+                .await;
+        }
+        if let Some((contract, delivery)) = candidate.tool.external_contract() {
+            return match delivery {
+                ExternalDelivery::Blocking => {
+                    self.prepare_external(live, target, occurrence, requested, contract)
+                }
+                ExternalDelivery::Asynchronous => super::execution::prepare_external(
+                    live, target, outer, occurrence, &requested, contract,
+                ),
+            };
         }
         let mut risk = None;
+        let mut approval = None;
         if target.permission == PermissionMode::Review {
             match self
                 .review_arguments(live, target, &occurrence, &requested, None)
                 .await?
             {
                 ReviewDecision::Allow(value) => risk = value,
+                ReviewDecision::Stop(ReviewAction::Ask) if live.configuration.deferred_tools() => {
+                    approval = Some(ApprovalReason::Review);
+                }
                 ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
             }
         }
+        if approval.is_none() {
+            match candidate.tool.classify(&requested) {
+                DeferWhen::Continue => (),
+                DeferWhen::Ask if !live.configuration.deferred_tools() => {
+                    return Ok(denied(call, "approval_unsupported"));
+                }
+                DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
+                DeferWhen::External(contract) => {
+                    return self.prepare_external(live, target, occurrence, requested, &contract);
+                }
+            }
+        }
         // The only call to the local schema/typed decoder. `bind` carries that instance of A.
-        let Ok(validated) = validate(
-            requested.clone(),
-            candidate
-                .tool
-                .dependencies
-                .map(|_| live.dependencies.clone()),
-        ) else {
+        let Ok(validated) = validate_local(live, target, requested.clone()) else {
             return Ok(PreparedCall::Correct);
         };
         if !covered(&requested, &validated.effective) {
@@ -120,17 +126,40 @@ impl RunDriver {
                     .await?
                 {
                     ReviewDecision::Allow(value) => risk = value,
+                    ReviewDecision::Stop(ReviewAction::Ask)
+                        if live.configuration.deferred_tools() =>
+                    {
+                        approval = Some(ApprovalReason::Review);
+                    }
                     ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
                 }
             }
         }
-        bind_invocation(
-            live, target, outer, scope, occurrence, requested, validated, risk,
+        if let Some(reason) = approval {
+            return self
+                .prepare_approval(live, target, occurrence, requested, Some(validated), reason)
+                .await;
+        }
+        let operation = new_operation();
+        let plan = match plan_objects(
+            live,
+            target,
+            &operation,
+            &validated.effective,
+            &validated.references,
         )
         .await
+        {
+            Ok(plan) => plan,
+            Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
+        };
+        Ok(bind_invocation(
+            live, target, outer, scope, occurrence, &requested, validated, risk, operation, plan,
+            None,
+        ))
     }
 
-    async fn review_arguments(
+    pub(super) async fn review_arguments(
         &mut self,
         live: &LiveRun,
         target: &Target,
@@ -281,23 +310,72 @@ impl RunDriver {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "freeze the validated operands and their original authorization lineage"
-)]
-async fn bind_invocation(
+pub(super) fn occurrence(call: &CallKey, forwarded: bool) -> TargetOccurrence {
+    let mut path = vec![OccurrenceId::new(format!("call-{}", call.ordinal))];
+    if forwarded {
+        path.push(OccurrenceId::new("forwarded-target"));
+    }
+    TargetOccurrence {
+        call: call.clone(),
+        path,
+    }
+}
+
+pub(super) fn target_scope(target: &Target) -> EffectTarget {
+    EffectTarget {
+        surface: target.identity.clone(),
+        provider: None,
+        device: None,
+        generation: None,
+        session: None,
+    }
+}
+
+pub(super) fn passive_authority(live: &LiveRun, target: &Target, scope: &EffectTarget) -> bool {
+    let candidate = &target.candidate;
+    let declaration = &candidate.tool.declaration;
+    declaration
+        .grant
+        .as_deref()
+        .is_none_or(|grant| live.check_grant(&candidate.owner, grant))
+        && (live.authority)(
+            &live.identity,
+            RunUse::Effect {
+                target: scope,
+                method: &declaration.name,
+                execution: None,
+            },
+        )
+}
+
+pub(super) fn new_operation() -> OperationId {
+    OperationId::new(uuid::Uuid::new_v4().to_string())
+}
+
+pub(super) fn validate_local(
     live: &LiveRun,
     target: &Target,
-    outer: &ToolCallPart,
-    scope: EffectTarget,
-    occurrence: TargetOccurrence,
-    requested: Value,
-    validated: ValidatedInvocation,
-    risk: Option<Risk>,
-) -> Result<PreparedCall, SafeFailure> {
+    arguments: Value,
+) -> Result<ValidatedInvocation, SafeFailure> {
+    let tool = &target.candidate.tool;
+    let validate = tool
+        .validator()
+        .ok_or_else(crate::tools::registration::validation_failure)?;
+    validate(
+        arguments,
+        tool.dependencies.map(|_| live.dependencies.clone()),
+    )
+}
+
+pub(super) async fn plan_objects(
+    live: &LiveRun,
+    target: &Target,
+    operation: &OperationId,
+    effective: &Value,
+    references: &[String],
+) -> Result<ObjectPlan, SafeFailure> {
     let candidate = &target.candidate;
     let d = &candidate.tool.declaration;
-    let call = &outer.key;
     let export = candidate
         .allows_objects
         .then(|| live.object_exports.get(&candidate.owner))
@@ -307,24 +385,42 @@ async fn bind_invocation(
             .rules
             .allows(&d.source, &d.name, &target.identity, d.supports_object_refs)
     });
-    let operation = OperationId::new(uuid::Uuid::new_v4().to_string());
     let plan = ObjectPlan::build(
         export,
         enabled,
         &target.identity,
-        &operation,
+        operation,
         d.max_dispatch_bytes,
-        &validated.effective,
-        &validated.references,
+        effective,
+        references,
     );
-    let plan = tokio::select! {
+    tokio::select! {
         biased;
-        error = interrupted(&live.cancellation, live.configuration.limits().deadline) => return Err(error),
-        plan = plan => match plan {
-            Ok(plan) => plan,
-            Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
-        },
-    };
+        error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(error),
+        plan = plan => plan,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bind the exact validated operation and its authorization evidence"
+)]
+pub(super) fn bind_invocation(
+    live: &LiveRun,
+    target: &Target,
+    outer: &ToolCallPart,
+    scope: EffectTarget,
+    occurrence: TargetOccurrence,
+    requested: &Value,
+    validated: ValidatedInvocation,
+    risk: Option<Risk>,
+    operation: OperationId,
+    plan: ObjectPlan,
+    approval: Option<super::deferred::AcceptedApproval>,
+) -> PreparedCall {
+    let candidate = &target.candidate;
+    let d = &candidate.tool.declaration;
+    let call = &outer.key;
     let effect = EffectFrontier {
         owner: EffectOwner::Tool {
             occurrence,
@@ -335,7 +431,8 @@ async fn bind_invocation(
         operands: Arc::new(validated.effective),
         proposal: Arc::new(json!({ "outer": outer, "requested": requested })),
         decision: Arc::new(
-            json!({ "owner": candidate.owner.as_str(), "grant": d.grant, "permission": match target.permission { PermissionMode::Review => "review", _ => "allow" }, "risk": risk, "objects": plan.evidence() }),
+            json!({ "owner": candidate.owner.as_str(), "grant": d.grant, "permission": target.permission, "risk": risk, "objects": plan.evidence(),
+                "decision_ref": approval.as_ref().map(super::deferred::AcceptedApproval::decision_ref) }),
         ),
         operation,
     };
@@ -358,21 +455,24 @@ async fn bind_invocation(
     let authority = live.authority.clone();
     let identity = live.identity.clone();
     let authorize = Box::new(move || {
-        grant.as_deref().is_none_or(|grant| {
-            authority(
-                &identity,
-                RunUse::Grant {
-                    owner: &owner,
-                    grant,
-                },
-            )
-        })
+        approval
+            .as_ref()
+            .is_none_or(super::deferred::AcceptedApproval::current)
+            && grant.as_deref().is_none_or(|grant| {
+                authority(
+                    &identity,
+                    RunUse::Grant {
+                        owner: &owner,
+                        grant,
+                    },
+                )
+            })
     });
     let release_at = d
         .release_after
         .filter(|_| !d.required)
         .and_then(|wait| tokio::time::Instant::now().into_std().checked_add(wait));
-    Ok(PreparedCall::Invoke(Box::new(PreparedInvocation {
+    PreparedCall::Invoke(Box::new(PreparedInvocation {
         effect,
         ordering: d.ordering,
         transferable: d.transferable,
@@ -382,10 +482,10 @@ async fn bind_invocation(
         authorize_objects,
         materialize,
         cleanup: Box::new(|| Box::pin(async {})),
-    })))
+    }))
 }
 
-enum ReviewDecision {
+pub(super) enum ReviewDecision {
     Allow(Option<Risk>),
     Stop(ReviewAction),
 }
@@ -400,7 +500,7 @@ fn review_denied(call: &CallKey, action: ReviewAction) -> PreparedCall {
     )
 }
 
-fn denied(call: &CallKey, reason: &str) -> PreparedCall {
+pub(super) fn denied(call: &CallKey, reason: &str) -> PreparedCall {
     PreparedCall::Reply(returned(
         call.clone(),
         CallDisposition::Denied {
@@ -409,7 +509,7 @@ fn denied(call: &CallKey, reason: &str) -> PreparedCall {
     ))
 }
 
-fn failed(call: &CallKey, code: &str) -> CallReply {
+pub(super) fn failed(call: &CallKey, code: &str) -> CallReply {
     failed_error(
         call,
         failure(
@@ -420,7 +520,7 @@ fn failed(call: &CallKey, code: &str) -> CallReply {
     )
 }
 
-fn failed_error(call: &CallKey, mut error: SafeFailure) -> CallReply {
+pub(super) fn failed_error(call: &CallKey, mut error: SafeFailure) -> CallReply {
     error.effect = Some(EffectDisposition::NotDispatched);
     returned(call.clone(), CallDisposition::Failed(error))
 }

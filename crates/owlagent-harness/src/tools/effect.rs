@@ -18,6 +18,9 @@ pub enum EffectOwner {
         occurrence: TargetOccurrence,
         execution: Option<ExecutionId>,
     },
+    External {
+        occurrence: TargetOccurrence,
+    },
     Provider {
         generation: ModelCallId,
         provider_correlation: String,
@@ -40,7 +43,7 @@ impl EffectOwner {
 
     pub(crate) fn call(&self) -> Option<&CallKey> {
         match self {
-            Self::Tool { occurrence, .. } => Some(&occurrence.call),
+            Self::Tool { occurrence, .. } | Self::External { occurrence } => Some(&occurrence.call),
             _ => None,
         }
     }
@@ -62,6 +65,11 @@ impl EffectOwner {
                     && !occurrence.path.is_empty()
                     && occurrence.path.iter().all(|id| !id.as_str().is_empty())
                     && execution.as_ref().is_none_or(|id| !id.as_str().is_empty())
+            }
+            Self::External { occurrence } => {
+                !occurrence.call.response_id.as_str().is_empty()
+                    && !occurrence.path.is_empty()
+                    && occurrence.path.iter().all(|id| !id.as_str().is_empty())
             }
             Self::Provider {
                 generation,
@@ -145,6 +153,16 @@ impl EffectEvidence {
                         ),
                         CallDisposition::Denied { .. } | CallDisposition::Skipped { .. } => {
                             self.disposition == EffectDisposition::NotDispatched
+                        }
+                        CallDisposition::Retained { ref execution_id } => {
+                            matches!(owner, EffectOwner::External { .. })
+                                && !execution_id.as_str().is_empty()
+                                && matches!(
+                                    self.disposition,
+                                    EffectDisposition::Terminal {
+                                        outcome: owlagent_core::TerminalEffectOutcome::Succeeded
+                                    }
+                                )
                         }
                         _ => false,
                     },
