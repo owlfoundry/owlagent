@@ -182,3 +182,40 @@ external targets require `ToolExecutionRuntime::supports_external` and return an
 receipt after Host admission. There is no transferred local task or completion barrier.
 The runtime owns one terminal answer-or-cancel transition; a late answer cannot overwrite
 the receipt in history, and closing the runtime leaves accepted external records intact.
+
+## Request context, compaction, and forks
+
+Bind `RequestContext` with `RunBindings::with_request_context` to capture a request-local view.
+Entered Capabilities can contribute through `prepare_context`; the Harness assigns instruction
+ownership from the bound contributor. Trusted blocks declare placement, cache stability, and
+retention. Workspace outlines, file excerpts, working state, handoff, memory, and Skills render
+as data. They do not become instructions or accumulate in the canonical history. A budget can
+use a Host token estimator with an output reservation, or an independent character limit.
+
+A `SkillSource` exposes authorized catalog metadata separately from selected reads. Bind an
+exact `SkillSelection` for each selected source, ID, and revision or digest. Checkpoints retain
+those references so a successor can reread the same resource with current authorization. A
+similarly named resource cannot substitute for a denied, missing, or changed selection.
+
+To compact a detached frontier, capture a `CompactionPatch` from a checkpoint and pass it on
+`RestoreRequest` or in `CompactionBinding`. `RunUse::ApplyCompaction` controls application. The
+Harness compares a versioned verified prefix and its covered obligations, preserves the current
+suffix, and records an idempotent receipt. An exact live catalog dependency reported by the
+Host and matched to the Thread's ordering state defers the proposal. Reconcile a lost cut
+acknowledgement using the original cut and patch receipt.
+
+To enable model summaries, bind `CompactionBinding::summary_timeout`, model admission, and a
+usage delta reporter. `RunUse::CompactionSummary` authorizes the dedicated text-only generation;
+its usage is reported separately from primary generations. A verified primary and summary
+window overflow can consume one lossy reconstruction for the blocked decision. The replacement
+and allowance share a cut; a bound sink must acknowledge the lossy `ReadyForModel` boundary
+before the next primary send. An exact provider input-count repair is a separate single retry
+within the original attempt.
+
+Allocate a `ForkTarget`, select its new writer, and call `CheckpointCandidate::fork` with scoped
+source and target blob stores. The returned candidate is detached; the Host publishes it. Forks
+retain complete history and supported passive children, reauthorize required blobs, and clear
+Environments and live execution, writer, and accounting control throughout the tree. A
+Capability codec whose payload embeds private locators supplies a `ForkNamespaceRebind` for its
+explicit reference mappings. Forking an unsettled continuation fails rather than hiding its
+obligations.

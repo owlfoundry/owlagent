@@ -155,6 +155,17 @@ pub trait Capability: Send + Sync {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
+    /// Contribute request-local data and trusted guidance under this bound owner's identity.
+    fn prepare_context<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::StepFacts,
+    ) -> ModelFuture<'a, Result<crate::run::ContextContribution, SafeFailure>> {
+        Box::pin(std::future::ready(Ok(
+            crate::run::ContextContribution::default(),
+        )))
+    }
+
     fn on_step_enter<'a>(
         &'a self,
         _context: AgentContext<'a>,

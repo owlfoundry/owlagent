@@ -1,0 +1,1376 @@
+#![cfg(feature = "testing")]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::ready,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use owlagent_core::{
+    BytesValue, CanonicalHistory, Content, CutId, ErrorKind, HistoryScope, InputId, InputKey,
+    InputSource, LineageId, MediaSource, Message, ModelRequest, ModelResponse, ModelUsageSource,
+    RequestPart, ResponseId, ResponsePart, ResponseStatus, SafeFailure, ThreadId,
+};
+use owlagent_harness::{
+    Agent, HarnessBuilder, HarnessRunEvent, RunInput,
+    checkpoint::{
+        BoundaryKind, BoundarySink, CheckpointCandidate, CheckpointCompatibility,
+        CompactionReplacement, Frontier, HarnessState, Publication, RestoreRequest,
+    },
+    composition::{ModelCostPolicy, OutputContract},
+    run::{
+        CompactionBinding, ContextContribution, ContextRetention, EgressPolicy, HarnessObservation,
+        HostConfiguration, InstructionAuthority, InstructionBlock, InstructionPlacement,
+        ModelBinding, PatchStatus, RequestContext, RunBindings, RunDisposition, RunOverrides,
+    },
+    testing::{CutFault, TestHost, TestReporting},
+};
+use owlagent_model::{
+    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
+    EstablishError, FinishReason, GenerationAdmission, InstructionStability, Model, ModelFuture,
+    ModelProfile, ModelStream, ModelStreamRequest, NewGenerationReason, PartDelta, PartKind,
+    PreparedModelRequest, ProjectionOptions, ProviderEvent, Rejection, Transport, establish,
+    prepare,
+    testing::{ScriptedModel, Step, fixture_profile},
+};
+use owlagent_storage::state::{PinId, StateBlobStore};
+
+fn agent() -> Agent<(), String> {
+    HarnessBuilder::new("compaction")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap()
+}
+
+fn input(id: &str) -> RunInput {
+    RunInput {
+        key: InputKey {
+            source: InputSource::new("test"),
+            input_id: InputId::new(id),
+        },
+        content: vec![Content::Text(id.into())],
+    }
+}
+
+fn events(text: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::PartStart {
+            id: 1,
+            kind: PartKind::Text,
+        },
+        ProviderEvent::PartDelta {
+            id: 1,
+            delta: PartDelta::Text(text.into()),
+        },
+        ProviderEvent::PartEnd { id: 1, value: None },
+        finish(FinishReason::Stop),
+    ]
+}
+
+fn finish(reason: FinishReason) -> ProviderEvent {
+    ProviderEvent::Finished {
+        reason,
+        safe_detail: None,
+    }
+}
+fn turn(text: &str) -> Vec<Step> {
+    events(text).into_iter().map(Step::Emit).collect()
+}
+fn overflow() -> Vec<Step> {
+    vec![Step::Emit(finish(FinishReason::ContextExhausted))]
+}
+
+fn summary() -> CompactionBinding {
+    CompactionBinding {
+        summary_timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    }
+}
+
+fn fixture_state(id: &str, payload: Option<BytesValue>) -> (HarnessState, Vec<InputKey>) {
+    let mut old = input("first task");
+    old.content = vec![Content::Text(
+        "Earlier discussion and decisions. ".repeat(40),
+    )];
+    if let Some(value) = payload {
+        old.content.push(Content::Document {
+            source: MediaSource::Bytes(value),
+            media_type: "text/plain".into(),
+            display_name: None,
+        });
+    }
+    let manifest = vec![old.key.clone()];
+    let history = CanonicalHistory {
+        scope: HistoryScope {
+            thread_id: ThreadId::new(id),
+            lineage_id: LineageId::new(id),
+        },
+        messages: vec![
+            Message::Request(ModelRequest {
+                parts: vec![RequestPart::UserInput {
+                    input: old.key,
+                    content: old.content,
+                    annotations: BTreeMap::new(),
+                }],
+                annotations: BTreeMap::new(),
+            }),
+            Message::Response(ModelResponse {
+                id: ResponseId::new("old-response"),
+                provider_response_id: None,
+                status: ResponseStatus::Accepted,
+                parts: vec![ResponsePart::Content(Content::Text("old answer".into()))],
+                annotations: BTreeMap::new(),
+            }),
+        ],
+    };
+    let mut state = HarnessState::new(history, fixture_profile(), Frontier::Interrupted);
+    state.compatibility = Some(CheckpointCompatibility {
+        definition: "fixture-definition".into(),
+        output: "fixture-output".into(),
+    });
+    (state, manifest)
+}
+
+async fn publish(
+    host: &TestHost,
+    state: HarnessState,
+    manifest: Vec<InputKey>,
+) -> Arc<CheckpointCandidate> {
+    let selection = host
+        .initial_checkpoint_selection(&state.history.scope)
+        .unwrap();
+    let cut = Arc::new(
+        CheckpointCandidate::new(CutId::new("seed"), &selection, 1, 0, state, manifest).unwrap(),
+    );
+    assert!(matches!(
+        host.publish(cut.clone()).await,
+        Publication::Committed(_)
+    ));
+    cut
+}
+
+fn request(cut: Arc<CheckpointCandidate>, next: &str) -> RestoreRequest {
+    let mut request = RestoreRequest::new(cut);
+    request.input = Some(input(next));
+    request
+}
+
+fn replacement(text: &str) -> CompactionReplacement {
+    CompactionReplacement {
+        summary: text.into(),
+        input_sources: BTreeSet::from([input("first task").key]),
+        response_sources: BTreeSet::from([ResponseId::new("old-response")]),
+        replay: BTreeSet::new(),
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verify stable receipts and suffix identities across a sequence of restored writers"
+)]
+async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_the_new_suffix() {
+    let model = Arc::new(ScriptedModel::from_steps([
+        turn("one"),
+        turn("two"),
+        turn("three"),
+        turn("four"),
+    ]));
+    let host = TestHost::new(model.clone());
+    let store = host.checkpoints().blobs();
+    let bytes = Bytes::from_static(b"same content, different storage");
+    let reference = store
+        .put(&PinId::new("seed-media"), bytes.clone())
+        .await
+        .unwrap();
+    let (mut state, manifest) = fixture_state("external", Some(BytesValue::Ref(reference)));
+    let skill = owlagent_harness::run::SkillSelection {
+        reference: owlagent_harness::run::SkillRef {
+            source: "catalog".into(),
+            id: "skill".into(),
+            revision: owlagent_harness::run::SkillRevision::Revision("chosen".into()),
+        },
+        retention: ContextRetention::Optional { priority: 0 },
+    };
+    state
+        .context
+        .get_or_insert_with(Default::default)
+        .skills
+        .push(skill.clone());
+    let cut = publish(&host, state, manifest.clone()).await;
+    let (inline, _) = fixture_state("external", Some(BytesValue::Inline(bytes)));
+    let source = CheckpointCandidate::new(
+        CutId::new("inline"),
+        &owlagent_harness::checkpoint::PublicationReceipt::for_cut(&cut, 1).selection,
+        1,
+        0,
+        inline,
+        manifest.clone(),
+    )
+    .unwrap();
+    let patch = source
+        .capture_compaction(
+            "patch".into(),
+            2,
+            replacement("Short historical summary"),
+            None,
+        )
+        .await
+        .unwrap();
+    let external = cut
+        .capture_compaction(
+            "external".into(),
+            2,
+            replacement("Short historical summary"),
+            Some(store.as_ref()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(external.basis, patch.basis);
+    let mut cut = cut;
+    for (index, status) in [
+        PatchStatus::Applied,
+        PatchStatus::AlreadyApplied,
+        PatchStatus::Rejected,
+        PatchStatus::Rejected,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut delivered = patch.clone();
+        if index == 2 {
+            delivered.replacement.summary = "Substituted payload".into();
+        }
+        if index == 3 {
+            delivered.basis.version += 1;
+        }
+        let mut request = request(cut.clone(), &format!("new suffix {index}"));
+        request.compaction = Some(Arc::new(delivered));
+        let mut stream = agent().stream_from(
+            (),
+            request,
+            host.successor_bindings(&cut).unwrap().0,
+            RunOverrides::default(),
+        );
+        let mut dispositions = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event {
+                HarnessRunEvent::Observation {
+                    observation: HarnessObservation::PatchDisposition { disposition, .. },
+                    ..
+                } => dispositions.push(disposition),
+                HarnessRunEvent::Result(event) => {
+                    assert_eq!(
+                        event.result.outcome.disposition(),
+                        &RunDisposition::Completed,
+                        "iteration {index}, admissions {:?}",
+                        host.evidence()
+                            .admissions
+                            .iter()
+                            .map(|entry| entry.reason)
+                            .collect::<Vec<_>>(),
+                    );
+                    cut = event.result.checkpoint.latest_candidate().unwrap();
+                }
+                HarnessRunEvent::Observation { .. } => (),
+            }
+        }
+        assert_eq!(dispositions, [status]);
+        assert_eq!(cut.state().retired, [ResponseId::new("old-response")]);
+        assert!(cut.incorporated_inputs().contains(&manifest[0]));
+        let context = cut.state().context.as_ref().unwrap();
+        assert_eq!(context.receipts.len(), 1);
+        assert_eq!(context.skills.as_slice(), std::slice::from_ref(&skill));
+        let semantic: Vec<_> = cut
+            .state()
+            .history
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Request(request) => Some(&request.parts),
+                Message::Response(_) => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                RequestPart::UserInput { input, .. } => Some(input.input_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            semantic,
+            (0..=index)
+                .map(|index| format!("new suffix {index}"))
+                .collect::<Vec<_>>()
+        );
+    }
+    let restored = agent()
+        .run_from(
+            (),
+            request(cut.clone(), "first task"),
+            host.successor_bindings(&cut).unwrap().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        restored.outcome.disposition(),
+        RunDisposition::Failed(_)
+    ));
+    assert_eq!(restored.history.messages, []);
+    assert_eq!(model.received().len(), 4);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compare each typed prefix mutation through the same restore boundary"
+)]
+async fn changed_prefix_is_stale_without_partial_replacement() {
+    use owlagent_core::{
+        CallArguments, CallDisposition, CallKey, PartRange, ThoughtSignaturePart, ToolCallPart,
+        ToolReturnPart,
+    };
+    for case in [
+        "attachment",
+        "signature",
+        "source",
+        "decision",
+        "crossed batch",
+    ] {
+        let mut profile = fixture_profile();
+        profile.capabilities.media_bytes = owlagent_model::Support::Yes;
+        profile.capabilities.document_mime = Some(BTreeSet::from(["text/plain".into()]));
+        let model = Arc::new(ScriptedModel::from_steps([turn("ok")]).with_profile(profile.clone()));
+        let host = TestHost::new(model.clone());
+        let (mut state, mut manifest) = fixture_state(
+            "changed",
+            Some(BytesValue::Inline(Bytes::from_static(b"original"))),
+        );
+        state.model_profile = profile;
+        let Message::Response(old) = &mut state.history.messages[1] else {
+            panic!("response");
+        };
+        let key = CallKey {
+            response_id: old.id.clone(),
+            ordinal: 0,
+        };
+        old.parts
+            .push(ResponsePart::ThoughtSignature(ThoughtSignaturePart {
+                origin: fixture_profile().route.origin.clone(),
+                associated_parts: PartRange { start: 0, end: 1 },
+                signature: BytesValue::Inline(Bytes::from_static(b"original signature")),
+                annotations: BTreeMap::new(),
+            }));
+        old.parts.push(ResponsePart::ToolCall(ToolCallPart {
+            key: key.clone(),
+            provider_call_id: None,
+            tool_name: "saved".into(),
+            arguments: Some(CallArguments::Json(serde_json::json!({}))),
+            annotations: BTreeMap::new(),
+        }));
+        state.history.messages.push(Message::Request(ModelRequest {
+            parts: vec![RequestPart::ToolReturn(ToolReturnPart {
+                call: key,
+                disposition: CallDisposition::Returned,
+                content: vec![Content::Text("done".into())],
+                annotations: BTreeMap::new(),
+            })],
+            annotations: BTreeMap::new(),
+        }));
+        let selected = host
+            .initial_checkpoint_selection(&state.history.scope)
+            .unwrap();
+        let original = CheckpointCandidate::new(
+            CutId::new("before"),
+            &selected,
+            1,
+            0,
+            state.clone(),
+            manifest.clone(),
+        )
+        .unwrap();
+        let mut patch = original
+            .capture_compaction("patch".into(), 3, replacement("summary"), None)
+            .await
+            .unwrap();
+        match case {
+            "attachment" | "source" => {
+                let Message::Request(request) = &mut state.history.messages[0] else {
+                    panic!("request");
+                };
+                let RequestPart::UserInput { input, content, .. } = &mut request.parts[0] else {
+                    panic!("input");
+                };
+                if case == "source" {
+                    input.source = InputSource::new("different-source");
+                    manifest[0] = input.clone();
+                } else {
+                    let Content::Document { source, .. } = &mut content[1] else {
+                        panic!("document");
+                    };
+                    *source =
+                        MediaSource::Bytes(BytesValue::Inline(Bytes::from_static(b"modified")));
+                }
+            }
+            "signature" => {
+                let Message::Response(response) = &mut state.history.messages[1] else {
+                    panic!("response");
+                };
+                let ResponsePart::ThoughtSignature(signature) = &mut response.parts[1] else {
+                    panic!("signature");
+                };
+                signature.signature = BytesValue::Inline(Bytes::from_static(b"modified signature"));
+            }
+            "decision" => {
+                let Message::Request(reply) = &mut state.history.messages[2] else {
+                    panic!("reply group");
+                };
+                let RequestPart::ToolReturn(result) = &mut reply.parts[0] else {
+                    panic!("tool return");
+                };
+                result.disposition = CallDisposition::Denied {
+                    reason: "a different decision".into(),
+                };
+            }
+            "crossed batch" => {
+                assert!(
+                    original
+                        .capture_compaction("crossed".into(), 2, replacement("summary"), None)
+                        .await
+                        .is_err()
+                );
+                patch.prefix_count = 2;
+            }
+            _ => unreachable!("known fixture mutation"),
+        }
+        let changed = Arc::new(
+            CheckpointCandidate::new(CutId::new("changed"), &selected, 1, 0, state, manifest)
+                .unwrap(),
+        );
+        assert!(matches!(
+            host.publish(changed.clone()).await,
+            Publication::Committed(_)
+        ));
+        let mut restore_request = request(changed.clone(), "latest");
+        restore_request.compaction = Some(Arc::new(patch));
+        let mut stream = agent().stream_from(
+            (),
+            restore_request,
+            host.successor_bindings(&changed).unwrap().0,
+            RunOverrides::default(),
+        );
+        let mut rejected_as_stale = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                HarnessRunEvent::Observation {
+                    observation:
+                        HarnessObservation::PatchDisposition {
+                            disposition: PatchStatus::Stale,
+                            ..
+                        },
+                    ..
+                } => rejected_as_stale = true,
+                HarnessRunEvent::Result(event) => {
+                    let cut = event.result.checkpoint.latest_candidate().unwrap();
+                    assert_eq!(
+                        event.result.outcome.disposition(),
+                        &RunDisposition::Completed,
+                        "{case}"
+                    );
+                    let received = model.received();
+                    assert_eq!(
+                        &received[0].0.history().messages[..2],
+                        &changed.state().history.messages[..2],
+                    );
+                    let (Message::Request(current), Message::Request(previous)) = (
+                        &cut.state().history.messages[2],
+                        &changed.state().history.messages[2],
+                    ) else {
+                        panic!("reply group");
+                    };
+                    assert_eq!(current.parts.first(), previous.parts.first(), "{case}");
+                    assert_eq!(cut.state().retired, []);
+                    assert!(cut.state().context.is_none());
+                }
+                HarnessRunEvent::Observation { .. } => (),
+            }
+        }
+        assert!(rejected_as_stale, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn summary_uses_separate_admission_usage_and_observation_without_reply_text() {
+    let (mut pause, waiter) = owlagent_model::testing::StepBarrier::pair();
+    let mut summarize = vec![Step::Pause(waiter)];
+    summarize.extend(turn("Short summary"));
+    let model = Arc::new(ScriptedModel::from_steps([
+        overflow(),
+        summarize,
+        turn("completed"),
+    ]));
+    let host = TestHost::new(model.clone());
+    let (state, manifest) = fixture_state("summary", None);
+    let cut = publish(&host, state, manifest).await;
+    let stream = agent().stream_from(
+        (),
+        request(cut.clone(), "latest"),
+        host.successor_bindings(&cut)
+            .unwrap()
+            .0
+            .with_compaction(summary()),
+        RunOverrides::default(),
+    );
+    let consumer = tokio::spawn(StreamExt::collect::<Vec<_>>(stream));
+    pause.arrived().await.unwrap();
+    // The initial Ready cut is acknowledged; lose the acknowledgement on the cut with the patch.
+    host.checkpoints()
+        .fault_next(BoundaryKind::ReadyForModel, CutFault::LoseAck);
+    assert!(pause.release());
+    let mut observations = Vec::new();
+    for event in consumer.await.unwrap() {
+        match event {
+            HarnessRunEvent::Observation { observation, .. } => observations.push(observation),
+            HarnessRunEvent::Result(event) => {
+                assert_eq!(
+                    event.result.outcome.disposition(),
+                    &RunDisposition::Completed
+                );
+                let records = &event.result.usage_snapshot.records;
+                assert_eq!(
+                    records
+                        .iter()
+                        .map(|record| record.source)
+                        .collect::<Vec<_>>(),
+                    [
+                        ModelUsageSource::Primary,
+                        ModelUsageSource::Compaction,
+                        ModelUsageSource::Primary
+                    ]
+                );
+                assert!(records.iter().all(|record| record.tool.is_none()));
+                let current = event.result.checkpoint.latest_candidate().unwrap();
+                let context = current.state().context.as_ref().unwrap();
+                assert_eq!(context.receipts.len(), 1);
+                assert!(context.recovery.is_none());
+                assert!(host.checkpoints().retained().iter().any(|cut| {
+                    cut.kind() == BoundaryKind::ReadyForModel
+                        && cut
+                            .state()
+                            .context
+                            .as_ref()
+                            .is_some_and(|saved| saved.receipts == context.receipts)
+                }));
+            }
+        }
+    }
+    assert!(
+        observations
+            .iter()
+            .any(|event| matches!(event, HarnessObservation::SummaryCompleted))
+    );
+    assert!(observations.iter().any(|event| matches!(
+        event,
+        HarnessObservation::PatchDisposition {
+            disposition: PatchStatus::Applied,
+            ..
+        }
+    )));
+    assert!(!observations.iter().any(|event| matches!(event, HarnessObservation::ModelTextDelta { text, .. } if text.contains("Short summary"))));
+    let evidence = host.evidence();
+    assert_eq!(
+        evidence
+            .admissions
+            .iter()
+            .map(|item| item.reason)
+            .collect::<Vec<_>>(),
+        [
+            NewGenerationReason::Primary,
+            NewGenerationReason::Compaction,
+            NewGenerationReason::Recovery
+        ]
+    );
+    assert_eq!(evidence.settlements.len(), 3);
+    let received = model.received();
+    assert_eq!(received[1].0.tools(), []);
+    assert!(!format!("{:?}", received[1].0.history()).contains("latest"));
+}
+
+#[tokio::test]
+async fn double_native_overflow_consumes_one_durable_loss_allowance_across_takeover() {
+    let model = Arc::new(ScriptedModel::from_steps([
+        overflow(),
+        overflow(),
+        overflow(),
+        overflow(),
+    ]));
+    let host = TestHost::new(model.clone());
+    let (state, manifest) = fixture_state("loss", None);
+    let cut = publish(&host, state, manifest).await;
+    let result = agent()
+        .run_from(
+            (),
+            request(cut.clone(), "latest"),
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .with_compaction(summary()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "context_recovery_exhausted"),
+        "{:?}",
+        result.outcome.disposition()
+    );
+    let taken = result.checkpoint.latest_candidate().unwrap();
+    let recovery = taken
+        .state()
+        .context
+        .as_ref()
+        .unwrap()
+        .recovery
+        .as_ref()
+        .unwrap();
+    assert!(recovery.lossy_consumed);
+    assert!(host.checkpoints().retained().iter().any(|cut| {
+        cut.kind() == BoundaryKind::ReadyForModel
+            && cut
+                .state()
+                .context
+                .as_ref()
+                .and_then(|context| context.recovery.as_ref())
+                == Some(recovery)
+    }));
+    let result = agent()
+        .run_from(
+            (),
+            request(taken.clone(), "takeover"),
+            host.successor_bindings(&taken)
+                .unwrap()
+                .0
+                .with_compaction(summary()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "context_recovery_exhausted"),
+        "{:?}",
+        result.outcome.disposition()
+    );
+    assert_eq!(
+        result
+            .checkpoint
+            .latest_candidate()
+            .unwrap()
+            .state()
+            .context
+            .as_ref()
+            .unwrap()
+            .recovery
+            .as_ref(),
+        Some(recovery)
+    );
+    assert_eq!(
+        host.evidence()
+            .admissions
+            .iter()
+            .filter(|event| event.reason == NewGenerationReason::Compaction)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn summary_configuration_requires_both_distinct_admission_and_delta_reporting() {
+    let model = Arc::new(ScriptedModel::from_steps([]));
+    let host = TestHost::new(model.clone()).with_reporting(TestReporting::Full);
+    let (plain, _) = host.bindings();
+    let no_check = RunBindings::new(
+        plain.identity().clone(),
+        ModelBinding::new(model.clone(), EgressPolicy::LocalOnly),
+        Arc::new(|_, _| true),
+        CancellationToken::new(),
+    );
+    for binding in [plain, no_check] {
+        let failed = agent()
+            .run(
+                (),
+                input("required"),
+                binding.with_compaction(summary()),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(failed.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "compaction_admission_reporting_required")
+        );
+    }
+    assert_eq!(host.evidence().admissions, []);
+}
+
+struct DirectModel {
+    profile: ModelProfile,
+    sends: AtomicUsize,
+    repairs: AtomicUsize,
+    exact: bool,
+    reject_again: bool,
+    rejection: Rejection,
+}
+
+impl Model for DirectModel {
+    fn profile(&self) -> &ModelProfile {
+        &self.profile
+    }
+    fn stream<'a>(
+        &'a self,
+        request: ModelStreamRequest,
+        admission: &'a dyn GenerationAdmission,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+        Box::pin(establish(
+            &self.profile,
+            request,
+            admission,
+            cancel,
+            Transport::InMemory,
+            |_request: DispatchRequest| {
+                let sent = self.sends.fetch_add(1, Ordering::SeqCst);
+                let result = if sent == 0 || self.reject_again {
+                    Err(DispatchError::new(
+                        SafeFailure {
+                            kind: ErrorKind::ModelOrTransport,
+                            code: "test_bad_request".into(),
+                            message: "Rejected".into(),
+                            correlation: None,
+                            retry_hint: None,
+                            effect: None,
+                        },
+                        DispatchFailure::Rejected(self.rejection),
+                    ))
+                } else {
+                    let mut wire =
+                        DispatchStream::new(stream::iter(events("ok")), Transport::InMemory);
+                    wire.served_id = Some("test-model".into());
+                    Ok(wire)
+                };
+                ready(result)
+            },
+        ))
+    }
+    fn repair_projection(
+        &self,
+        original: &PreparedModelRequest,
+        rejection: Rejection,
+    ) -> Option<PreparedModelRequest> {
+        assert!(matches!(rejection, Rejection::InputCount { .. }));
+        self.repairs.fetch_add(1, Ordering::SeqCst);
+        if !self.exact {
+            return Some(original.clone());
+        }
+        prepare(
+            original.history(),
+            &self.profile,
+            ProjectionOptions {
+                requested_id: original.requested_id().into(),
+                instructions: original
+                    .instructions()
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !original.overlays().contains_key(index))
+                    .map(|(_, instruction)| instruction.clone())
+                    .collect(),
+                settings: original.settings().clone(),
+                ..ProjectionOptions::default()
+            },
+        )
+        .ok()
+    }
+}
+
+#[tokio::test]
+async fn input_count_repairs_once_in_the_same_attempt_without_summary_or_reprojection() {
+    for (exact, reject_again, rejection, expected_calls, expected_repairs) in [
+        (true, false, Rejection::InputCount { max: Some(1) }, 2, 1),
+        (false, false, Rejection::InputCount { max: Some(1) }, 1, 1),
+        (true, true, Rejection::InputCount { max: Some(1) }, 2, 1),
+        (true, true, Rejection::Availability, 1, 0),
+    ] {
+        let model = Arc::new(DirectModel {
+            profile: fixture_profile(),
+            sends: AtomicUsize::new(0),
+            repairs: AtomicUsize::new(0),
+            exact,
+            reject_again,
+            rejection,
+        });
+        let host = TestHost::new(model.clone());
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let captured = snapshots.clone();
+        let context = RequestContext {
+            capture: Some(Arc::new(move |_, _| {
+                captured.fetch_add(1, Ordering::SeqCst);
+                Ok(ContextContribution {
+                    instructions: vec![InstructionBlock {
+                        source: InstructionAuthority::Host,
+                        stable_id: "obsolete".into(),
+                        placement: InstructionPlacement {
+                            position: 0,
+                            exclusive: false,
+                        },
+                        role: None,
+                        stability: InstructionStability::Dynamic,
+                        text: "stale".into(),
+                        retention: ContextRetention::Obsolete { priority: 0 },
+                    }],
+                    data: Vec::new(),
+                })
+            })),
+            ..Default::default()
+        };
+        let result = agent()
+            .run(
+                (),
+                input("latest"),
+                host.bindings()
+                    .0
+                    .with_request_context(context)
+                    .with_compaction(summary())
+                    .with_host_configuration(HostConfiguration::default()),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(model.sends.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(model.repairs.load(Ordering::SeqCst), expected_repairs);
+        assert_eq!(snapshots.load(Ordering::SeqCst), 1);
+        let evidence = host.evidence();
+        assert_eq!(evidence.admissions[0].reason, NewGenerationReason::Primary);
+        if expected_calls == 2 {
+            let primary = &evidence.admissions[0].binding;
+            let trimmed = &evidence.admissions[1];
+            assert_eq!(trimmed.reason, NewGenerationReason::Trim);
+            assert_eq!(primary.attempt, trimmed.binding.attempt);
+            assert_eq!(primary.response, trimmed.binding.response);
+            assert_ne!(primary.contribution, trimmed.binding.contribution);
+        }
+        assert_eq!(evidence.admissions.len(), expected_calls);
+        if !reject_again && exact {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+            assert_eq!(
+                result.usage_snapshot.records[0]
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .system
+                    .occurrences,
+                0
+            );
+        }
+    }
+}
+
+fn retained_entry(scope: HistoryScope, settled: bool) -> owlagent_harness::tools::ExecutionEntry {
+    use owlagent_core::{
+        CallKey, EffectDisposition, ExecutionId, OccurrenceId, OperationId, RunId, TargetOccurrence,
+    };
+    use owlagent_harness::tools::{
+        AdmissionKey, EffectOwner, EffectTarget, ExecutionEntry, ExecutionOwner, OperationEvidence,
+        OrderingPolicy,
+    };
+    ExecutionEntry {
+        admission: AdmissionKey {
+            scope,
+            owner: EffectOwner::Tool {
+                occurrence: TargetOccurrence {
+                    call: CallKey {
+                        response_id: ResponseId::new("unrelated-response"),
+                        ordinal: 0,
+                    },
+                    path: vec![OccurrenceId::new("runner")],
+                },
+                execution: None,
+            },
+        },
+        position: 1,
+        producing_run: RunId::new("fixture-original-owner"),
+        principal: "fixture".into(),
+        policy: OrderingPolicy::Independent,
+        predecessors: Vec::new(),
+        parent: None,
+        execution: Some(ExecutionId::new("retained")),
+        owner: if settled {
+            ExecutionOwner::Settled
+        } else {
+            ExecutionOwner::Runtime
+        },
+        foreground_done: settled,
+        receipt: None,
+        operations: vec![OperationEvidence {
+            target: EffectTarget {
+                surface: "fixture".into(),
+                provider: None,
+                device: None,
+                generation: None,
+                session: None,
+            },
+            operation: OperationId::new("op"),
+            disposition: Some(if settled {
+                EffectDisposition::NotDispatched
+            } else {
+                EffectDisposition::Dispatched
+            }),
+        }],
+        resolution: None,
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "follow one proposal through a live runner race and the successor writer"
+)]
+async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_same_proposal() {
+    use owlagent_harness::tools::{CatalogDependency, EffectOwner, ExecutionState, ThreadOrdering};
+    use owlagent_model::testing::StepBarrier;
+    for case in ["settled", "stale", "unrelated"] {
+        let (mut pause, waiter) = StepBarrier::pair();
+        let mut summarization = vec![Step::Pause(waiter)];
+        summarization.extend(turn("short result"));
+        let model = Arc::new(ScriptedModel::from_steps([
+            overflow(),
+            summarization,
+            turn("recovered latest"),
+            turn("new input after settlement"),
+        ]));
+        let host = TestHost::new(model);
+        let (state, manifest) = fixture_state("defer", None);
+        let source = publish(&host, state, manifest).await;
+        let scope = &source.state().history.scope;
+        let ordering = Arc::new(ThreadOrdering::new(
+            scope.thread_id.clone(),
+            Arc::new(|_, _| true),
+        ));
+        let active = retained_entry(scope.clone(), false);
+        let dependency = CatalogDependency {
+            admission: active.admission.clone(),
+            execution: active.execution.clone().unwrap(),
+            response: ResponseId::new(if case == "unrelated" {
+                "unrelated"
+            } else {
+                "old-response"
+            }),
+        };
+        let config = CompactionBinding {
+            active_catalog: Some(Arc::new(move |_| vec![dependency.clone()])),
+            ..summary()
+        };
+        let run = tokio::spawn(
+            agent().run_from(
+                (),
+                request(source.clone(), "latest"),
+                host.successor_bindings(&source)
+                    .unwrap()
+                    .0
+                    .with_thread_ordering(ordering.clone())
+                    .with_compaction(config.clone()),
+                RunOverrides::default(),
+            ),
+        );
+        pause.arrived().await.unwrap();
+        ordering
+            .merge(ExecutionState {
+                high_water: 1,
+                entries: vec![active],
+            })
+            .unwrap();
+        assert!(pause.release());
+        let first = run.await.unwrap().unwrap();
+        if case == "unrelated" {
+            assert_eq!(first.outcome.disposition(), &RunDisposition::Completed);
+            let current = first.checkpoint.latest_candidate().unwrap();
+            assert_eq!(current.state().context.as_ref().unwrap().receipts.len(), 1);
+            assert_eq!(host.evidence().admissions.len(), 3);
+            continue;
+        }
+        assert!(
+            matches!(first.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "context_compaction_runner_busy")
+        );
+        let mut deferred = first.checkpoint.latest_candidate().unwrap();
+        let context = deferred.state().context.as_ref().unwrap();
+        assert!(context.receipts.is_empty());
+        let patch_id = context.deferred.as_ref().unwrap().patch_id.clone();
+        if case == "settled" {
+            let blocked = agent()
+                .run_from(
+                    (),
+                    RestoreRequest::new(deferred.clone()),
+                    host.successor_bindings(&deferred)
+                        .unwrap()
+                        .0
+                        .with_compaction(config.clone())
+                        .with_thread_ordering(ordering),
+                    RunOverrides::default(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(blocked.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "context_compaction_runner_busy"),
+                "{:?}",
+                blocked.outcome.disposition()
+            );
+            assert_eq!(host.evidence().admissions.len(), 2);
+            deferred = blocked.checkpoint.latest_candidate().unwrap();
+            assert_eq!(
+                deferred
+                    .state()
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .deferred
+                    .as_ref()
+                    .unwrap()
+                    .patch_id,
+                patch_id
+            );
+        }
+        let settled = Arc::new(ThreadOrdering::new(
+            scope.thread_id.clone(),
+            Arc::new(|_, _| true),
+        ));
+        let mut entries = vec![retained_entry(scope.clone(), true)];
+        if case == "stale" {
+            let mut revised = retained_entry(scope.clone(), true);
+            revised.position = 2;
+            if let EffectOwner::Tool { occurrence, .. } = &mut revised.admission.owner {
+                occurrence.call.response_id = ResponseId::new("old-response");
+            }
+            revised.operations[0].operation = owlagent_core::OperationId::new("covered-decision");
+            revised.execution = Some(owlagent_core::ExecutionId::new("covered-execution"));
+            entries.push(revised);
+        }
+        settled
+            .merge(ExecutionState {
+                high_water: entries.len() as u64,
+                entries,
+            })
+            .unwrap();
+        let resumed = agent()
+            .run_from(
+                (),
+                request(deferred.clone(), "later"),
+                host.successor_bindings(&deferred)
+                    .unwrap()
+                    .0
+                    .with_compaction(config)
+                    .with_thread_ordering(settled),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.outcome.disposition(), &RunDisposition::Completed);
+        let cut = resumed.checkpoint.latest_candidate().unwrap();
+        let state = cut.state().context.as_ref().unwrap();
+        assert!(state.deferred.is_none());
+        if case == "stale" {
+            assert!(!state.receipts.contains_key(&patch_id));
+            assert_eq!(
+                &cut.state().history.messages[..2],
+                &deferred.state().history.messages[..2]
+            );
+            assert_eq!(host.evidence().admissions.len(), 3);
+            continue;
+        }
+        assert!(state.receipts.contains_key(&patch_id));
+        assert_eq!(
+            host.evidence()
+                .admissions
+                .iter()
+                .map(|item| item.reason)
+                .collect::<Vec<_>>(),
+            [
+                NewGenerationReason::Primary,
+                NewGenerationReason::Compaction,
+                NewGenerationReason::Recovery,
+                NewGenerationReason::Primary
+            ],
+        );
+        for expected in ["latest", "later"] {
+            assert_eq!(
+                cut.incorporated_inputs()
+                    .iter()
+                    .filter(|key| key.input_id.as_str() == expected)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+struct RejectSummaryReport;
+
+impl owlagent_harness::usage::UsageDeltaReporter for RejectSummaryReport {
+    fn report_delta(
+        &self,
+        writer: owlagent_core::RunId,
+        after_sequence: u64,
+        scope: owlagent_core::UsageScope,
+        records: Vec<owlagent_core::ModelUsageRecord>,
+    ) -> ModelFuture<'_, Result<owlagent_harness::usage::UsageAck, SafeFailure>> {
+        Box::pin(ready(
+            if records
+                .iter()
+                .any(|record| record.source == ModelUsageSource::Compaction)
+            {
+                Err(SafeFailure {
+                    kind: ErrorKind::StateOrIntegrity,
+                    code: "summary_report_rejected".into(),
+                    message: "Rejected".into(),
+                    correlation: None,
+                    retry_hint: None,
+                    effect: None,
+                })
+            } else {
+                Ok(owlagent_harness::usage::UsageAck {
+                    writer,
+                    after_sequence,
+                    scope,
+                })
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+async fn summary_reporting_failure_cannot_publish_or_spend_loss_allowance() {
+    let model = Arc::new(ScriptedModel::from_steps([overflow(), overflow()]));
+    let host = TestHost::new(model);
+    let (state, manifest) = fixture_state("report-failed", None);
+    let cut = publish(&host, state, manifest).await;
+    let failed = agent()
+        .run_from(
+            (),
+            request(cut.clone(), "latest"),
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .with_compaction(summary())
+                .with_usage_delta_reporter(Arc::new(RejectSummaryReport)),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(failed.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "usage_report_failed")
+    );
+    let current = failed.checkpoint.latest_candidate().unwrap();
+    let context = current.state().context.as_ref().unwrap();
+    assert!(context.receipts.is_empty());
+    assert!(!context.recovery.as_ref().unwrap().lossy_consumed);
+    assert_eq!(host.evidence().admissions.len(), 2);
+}
+
+#[tokio::test]
+async fn cancelled_or_timed_out_summary_cannot_open_the_loss_allowance() {
+    use owlagent_model::testing::StepBarrier;
+
+    for cancel_summary in [false, true] {
+        let (mut pause, waiting) = StepBarrier::pair();
+        let model = Arc::new(ScriptedModel::from_steps([
+            overflow(),
+            vec![Step::Pause(waiting)],
+        ]));
+        let host = TestHost::new(model.clone());
+        let (state, manifest) = fixture_state("stop-summary", None);
+        let source = publish(&host, state, manifest).await;
+        let (bindings, cancel) = host.successor_bindings(&source).unwrap();
+        let config = CompactionBinding {
+            summary_timeout: Some(if cancel_summary {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(100)
+            }),
+            ..Default::default()
+        };
+        let run = tokio::spawn(agent().run_from(
+            (),
+            request(source, "latest"),
+            bindings.with_compaction(config),
+            RunOverrides::default(),
+        ));
+        pause.arrived().await.unwrap();
+        if cancel_summary {
+            cancel.cancel();
+        }
+        let result = run.await.unwrap().unwrap();
+        if cancel_summary {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+        } else {
+            assert!(matches!(
+                result.outcome.disposition(),
+                RunDisposition::Failed(_)
+            ));
+        }
+        assert_eq!(model.received().len(), 2);
+        assert!(host.checkpoints().retained().iter().all(|cut| {
+            cut.state().retired.is_empty()
+                && cut.state().context.as_ref().is_none_or(|state| {
+                    state.receipts.is_empty()
+                        && state
+                            .recovery
+                            .as_ref()
+                            .is_none_or(|scope| !scope.lossy_consumed)
+                })
+        }));
+    }
+}
+
+#[derive(Clone)]
+struct RejectSummaryAdmission(TestHost, &'static str);
+
+impl GenerationAdmission for RejectSummaryAdmission {
+    fn admit(
+        &self,
+        request: owlagent_model::GenerationAdmissionRequest,
+    ) -> ModelFuture<'_, Result<owlagent_model::AdmittedGeneration, SafeFailure>> {
+        if request.reason == NewGenerationReason::Compaction {
+            return Box::pin(ready(Err(SafeFailure {
+                kind: ErrorKind::InputOrBinding,
+                code: self.1.into(),
+                message: "Fixture denied the summary generation.".into(),
+                correlation: None,
+                retry_hint: None,
+                effect: None,
+            })));
+        }
+        self.0.admit(request)
+    }
+}
+
+#[tokio::test]
+async fn summary_admission_refusal_does_not_dispatch_or_apply_a_patch() {
+    for (reason, expected) in [
+        ("summary_check_denied", "model_call_check_failed"),
+        ("usage_limit_exceeded", "usage_limit_exceeded"),
+    ] {
+        let model = Arc::new(ScriptedModel::from_steps([overflow(), overflow()]));
+        let host = TestHost::new(model.clone());
+        let (state, manifest) = fixture_state("summary-denied", None);
+        let source = publish(&host, state, manifest).await;
+        let (bindings, _) = host.successor_bindings(&source).unwrap();
+        let result = agent()
+            .run_from(
+                (),
+                request(source, "latest"),
+                bindings
+                    .with_model_call_check(Arc::new(RejectSummaryAdmission(host.clone(), reason)))
+                    .with_compaction(summary()),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == expected)
+        );
+        assert_eq!(model.received().len(), 1);
+        let cut = result.checkpoint.latest_candidate().unwrap();
+        let context = cut.state().context.as_ref().unwrap();
+        assert_eq!(cut.state().retired, []);
+        assert!(context.receipts.is_empty());
+        assert!(!context.recovery.as_ref().unwrap().lossy_consumed);
+    }
+}
+
+#[tokio::test]
+async fn accepted_primary_closes_one_recovery_decision_and_allows_a_new_one() {
+    let model = Arc::new(ScriptedModel::from_steps([
+        overflow(),
+        overflow(),
+        turn("accepted first"),
+        overflow(),
+        overflow(),
+        turn("accepted second"),
+    ]));
+    let host = TestHost::new(model);
+    let (state, manifest) = fixture_state("loss-renewal", None);
+    let mut cut = publish(&host, state, manifest).await;
+    for latest in ["first overflow", "second overflow"] {
+        let result = agent()
+            .run_from(
+                (),
+                request(cut.clone(), latest),
+                host.successor_bindings(&cut)
+                    .unwrap()
+                    .0
+                    .with_compaction(summary()),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+        cut = result.checkpoint.latest_candidate().unwrap();
+        assert!(cut.state().context.as_ref().unwrap().recovery.is_none());
+    }
+    let decisions: BTreeSet<_> = host
+        .checkpoints()
+        .retained()
+        .iter()
+        .filter_map(|cut| {
+            let recovery = cut.state().context.as_ref()?.recovery.as_ref()?;
+            recovery
+                .lossy_consumed
+                .then(|| recovery.decision_id.clone())
+        })
+        .collect();
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(cut.state().context.as_ref().unwrap().receipts.len(), 2);
+}
+
+#[tokio::test]
+async fn a_local_budget_estimate_cannot_unlock_lossy_compaction() {
+    let model = Arc::new(ScriptedModel::from_steps([overflow()]));
+    let host = TestHost::new(model.clone());
+    let (state, manifest) = fixture_state("local-estimate", None);
+    let cut = publish(&host, state, manifest).await;
+    let bindings = host
+        .successor_bindings(&cut)
+        .unwrap()
+        .0
+        .with_compaction(summary())
+        .with_request_context(RequestContext {
+            budget: Some(owlagent_harness::run::ContextBudget::Characters { input_limit: 500 }),
+            ..Default::default()
+        });
+    let result = agent()
+        .run_from(
+            (),
+            request(cut, "required latest"),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "context_summary_exhausted")
+    );
+    let current = result.checkpoint.latest_candidate().unwrap();
+    assert_eq!(current.state().retired, []);
+    assert!(current.state().context.is_none());
+    assert_eq!(
+        host.evidence()
+            .admissions
+            .iter()
+            .map(|admission| admission.reason)
+            .collect::<Vec<_>>(),
+        [NewGenerationReason::Compaction]
+    );
+}

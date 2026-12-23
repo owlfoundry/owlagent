@@ -57,6 +57,12 @@ impl RunIdentity {
 #[derive(Clone, Copy, Debug)]
 pub enum RunUse<'a> {
     EnterRun,
+    RequestContext,
+    CompactionSummary(&'a crate::checkpoint::CompactionPatch),
+    ApplyCompaction(&'a crate::checkpoint::CompactionPatch),
+    AbandonRecovery(&'a crate::checkpoint::RecoveryScope),
+    SkillCatalog(&'a str),
+    SkillRead(&'a super::SkillRef),
     Model(&'a ModelRoute),
     Restore(&'a owlagent_core::CutId),
     Effect {
@@ -196,6 +202,8 @@ pub struct RunBindings<'a> {
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) model: ModelBinding<'a>,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
+    pub(crate) request_context: Option<Arc<super::RequestContext>>,
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
@@ -227,6 +235,8 @@ impl<'a> RunBindings<'a> {
             authority,
             model,
             model_call_check: None,
+            compaction: None,
+            request_context: None,
             model_recovery: None,
             reporters: Reporters::default(),
             checkpoint: BoundaryBindings::default(),
@@ -239,6 +249,18 @@ impl<'a> RunBindings<'a> {
             parent: None,
             resources: BTreeMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_compaction(mut self, compaction: super::CompactionBinding) -> Self {
+        self.compaction = Some(Arc::new(compaction));
+        self
+    }
+
+    #[must_use]
+    pub fn with_request_context(mut self, context: super::RequestContext) -> Self {
+        self.request_context = Some(Arc::new(context));
+        self
     }
 
     #[must_use]
@@ -394,6 +416,8 @@ pub(crate) struct LiveRun {
     pub(crate) dependencies: DependencyValue,
     pub(crate) model: BoundModel,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
+    pub(crate) request_context: Option<Arc<super::RequestContext>>,
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,

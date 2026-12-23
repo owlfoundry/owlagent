@@ -87,6 +87,9 @@ pub(super) struct PrimaryWork {
     pub(super) plain: bool,
     pub(super) has_native_tools: bool,
     pub(super) output_limit: bool,
+    pub(super) context_exhausted: bool,
+    pub(super) continued: bool,
+    pub(super) input_count_repair: bool,
 }
 
 pub(super) struct ModelFailure {
@@ -97,6 +100,9 @@ pub(super) struct ModelFailure {
 pub(super) fn classify(primary: &ModelFailure) -> Option<ModelRecoveryReason> {
     use PrimaryFailureKind as Kind;
     let work = &primary.work;
+    if work.input_count_repair || matches!(work.rejection, Some(Rejection::InputCount { .. })) {
+        return None;
+    }
     if let Some(cause) = work.cause {
         if matches!(
             cause.kind,
@@ -148,6 +154,26 @@ pub(super) enum Replacement {
 }
 
 impl PrimaryWork {
+    pub(super) fn native_context_limit(&self) -> bool {
+        !self.continued
+            && !self.input_count_repair
+            && !matches!(self.rejection, Some(Rejection::InputCount { .. }))
+            && (self.context_exhausted
+                || self
+                    .cause
+                    .is_some_and(|cause| cause.kind == PrimaryFailureKind::ContextLength))
+    }
+
+    pub(super) fn settled_context_limit(&self) -> bool {
+        self.native_context_limit()
+            && self.producer_settled
+            && !self.has_native_tools
+            && self.evidence.as_ref().is_some_and(|evidence| {
+                evidence.dispatch != DispatchEvidence::Possible
+                    && evidence.native_effects.is_empty()
+            })
+    }
+
     pub(super) fn proved_undispatched(&self) -> bool {
         self.producer_settled
             && self.evidence.as_ref().is_some_and(|evidence| {

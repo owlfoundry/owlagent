@@ -217,7 +217,7 @@ impl RunDriver {
             .map_or(review_deadline, |deadline| deadline.min(review_deadline));
         let reason = NewGenerationReason::Review;
         let binding = self.generation_binding(live);
-        let context = measure(&prepared);
+        let context = measure(&prepared, &super::projection::Sidecar::new());
         let issue_base = self.issues.len();
         self.reporting.resume();
         let generation = Box::pin(self.generate(

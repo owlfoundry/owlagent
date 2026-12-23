@@ -177,8 +177,7 @@ fn model(turns: impl IntoIterator<Item = Vec<Step>>) -> Arc<ScriptedModel> {
 }
 
 async fn run(agent: &Agent<(), String>, host: &TestHost) -> HarnessRunResult<String> {
-    agent
-        .run((), input(), host.bindings().0, RunOverrides::default())
+    Box::pin(agent.run((), input(), host.bindings().0, RunOverrides::default()))
         .await
         .unwrap()
 }

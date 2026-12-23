@@ -6,7 +6,7 @@ use std::{
 
 use owlagent_core::{
     CallKey, CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope, OperationId,
-    RunId, SafeFailure, ThreadId,
+    ResponseId, RunId, SafeFailure, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -26,6 +26,14 @@ pub struct AdmissionKey {
     pub scope: HistoryScope,
     /// Carries the original occurrence or native correlation, without a runtime-issued ID.
     pub owner: EffectOwner,
+}
+
+/// A live runner's explicit dependency on a historical tool catalog occurrence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogDependency {
+    pub admission: AdmissionKey,
+    pub execution: ExecutionId,
+    pub response: ResponseId,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -812,6 +820,35 @@ impl ThreadOrdering {
 }
 
 impl ExecutionState {
+    pub(crate) fn protects_catalog(
+        &self,
+        scope: &HistoryScope,
+        responses: &BTreeSet<ResponseId>,
+        dependencies: &[CatalogDependency],
+    ) -> bool {
+        self.entries.iter().any(|entry| {
+            &entry.admission.scope == scope
+                && entry.owner != ExecutionOwner::Settled
+                && (entry
+                    .admission
+                    .owner
+                    .call()
+                    .is_some_and(|call| responses.contains(&call.response_id))
+                    || dependencies.iter().any(|dependency| {
+                        dependency.admission == entry.admission
+                            && entry.execution.as_ref() == Some(&dependency.execution)
+                            && responses.contains(&dependency.response)
+                    }))
+        })
+    }
+
+    pub(crate) fn complete_for_fork(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|entry| entry.owner == ExecutionOwner::Settled)
+            && self.dependencies().values().all(|complete| *complete)
+    }
+
     pub(crate) fn entry(&self, position: u64) -> Option<&ExecutionEntry> {
         self.entries
             .binary_search_by_key(&position, |entry| entry.position)

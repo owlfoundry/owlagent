@@ -5,10 +5,13 @@ use owlagent_core::{
 use owlagent_model::{OutputRequirement, PreparedModelRequest};
 
 /// Measures the effective projection; private replay artifacts and media locations are not text.
-pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown> {
+pub(crate) fn measure(
+    request: &PreparedModelRequest,
+    sidecar: &crate::run::projection::Sidecar,
+) -> Option<ContextBreakdown> {
     let mut projection = Occurrences::default();
     for instruction in request.instructions() {
-        projection.add(&instruction.content, ContextGroup::System)?;
+        projection.add(&instruction.content, ContextGroup::System, None)?;
     }
     let outputs = match request.output() {
         OutputRequirement::OutputTool { declarations, .. } => declarations.as_slice(),
@@ -17,13 +20,13 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
     for tool in request.tools().iter().chain(outputs) {
         projection
             .structured
-            .push((ContextGroup::Tools, serde_json::to_string(tool).ok()?));
+            .push((ContextGroup::Tools, serde_json::to_string(tool).ok()?, None));
     }
     let mut calls: usize = 0;
-    for message in &request.history().messages {
+    for (message_index, message) in request.history().messages.iter().enumerate() {
         match message {
             Message::Request(request) => {
-                for part in &request.parts {
+                for (part_index, part) in request.parts.iter().enumerate() {
                     let (items, group) = match part {
                         RequestPart::Instructions { content, .. } => {
                             (content, ContextGroup::System)
@@ -39,15 +42,23 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
                             (&result.content, ContextGroup::ToolCalls)
                         }
                     };
-                    projection.add(items, group)?;
+                    let (group, version) = sidecar
+                        .get(&(message_index, part_index))
+                        .map_or((group, None), |(group, version)| {
+                            (*group, Some(version.as_str()))
+                        });
+                    projection.add(items, group, version)?;
                 }
             }
             Message::Response(response) => {
                 for part in &response.parts {
                     let (name, arguments) = match part {
                         ResponsePart::Content(item) => {
-                            projection
-                                .add(std::slice::from_ref(item), ContextGroup::Conversation)?;
+                            projection.add(
+                                std::slice::from_ref(item),
+                                ContextGroup::Conversation,
+                                None,
+                            )?;
                             continue;
                         }
                         ResponsePart::ToolCall(call) => (&call.tool_name, call.arguments.as_ref()),
@@ -80,9 +91,9 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
     let structured = projection
         .structured
         .iter()
-        .map(|(group, text)| ContextOccurrence {
+        .map(|(group, text, version)| ContextOccurrence {
             group: *group,
-            version: None,
+            version: *version,
             text: ContextTextKind::Text(text),
         });
     ContextBreakdown::measure(
@@ -96,12 +107,17 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
 #[derive(Default)]
 struct Occurrences<'a> {
     borrowed: Vec<ContextOccurrence<'a>>,
-    structured: Vec<(ContextGroup, String)>,
+    structured: Vec<(ContextGroup, String, Option<&'a str>)>,
     media: Vec<UnmeasuredMedia>,
 }
 
 impl<'a> Occurrences<'a> {
-    fn add(&mut self, items: &'a [Content], group: ContextGroup) -> Option<()> {
+    fn add(
+        &mut self,
+        items: &'a [Content],
+        group: ContextGroup,
+        version: Option<&'a str>,
+    ) -> Option<()> {
         for item in items {
             let text = match item {
                 Content::Text(text)
@@ -113,7 +129,7 @@ impl<'a> Occurrences<'a> {
                 }
                 Content::Structured { value, .. } => {
                     self.structured
-                        .push((group, serde_json::to_string(value).ok()?));
+                        .push((group, serde_json::to_string(value).ok()?, version));
                     continue;
                 }
                 Content::Audio { .. } => {
@@ -127,7 +143,7 @@ impl<'a> Occurrences<'a> {
             };
             self.borrowed.push(ContextOccurrence {
                 group,
-                version: None,
+                version,
                 text,
             });
         }

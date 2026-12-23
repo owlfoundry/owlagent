@@ -101,6 +101,13 @@ impl BoundaryDelivery {
     ) -> Result<Option<PublicationReceipt>, Box<CleanupIssue>> {
         let required = run.configuration.requires_boundary(state.frontier.kind())
             || claim.is_some()
+            || (run.checkpoint.sink.is_some()
+                && state.frontier.kind() == crate::checkpoint::BoundaryKind::ReadyForModel
+                && state
+                    .context
+                    .as_ref()
+                    .and_then(|context| context.recovery.as_ref())
+                    .is_some_and(|scope| scope.lossy_consumed))
             || (state.deferred.is_some()
                 && matches!(
                     state.frontier,

@@ -19,30 +19,7 @@ use crate::{capability::CapabilityId, run::RunInput};
 macro_rules! visit {
     ($state:expr, $bytes:expr, $values:ident, $($m:tt)*) => {{
         let mut bytes = $bytes;
-        for message in &$($m)* ($state).history.messages {
-            match message {
-                Message::Request(request) => {
-                    for part in &$($m)* request.parts {
-                        let content = match part {
-                            RequestPart::Instructions { content, .. } | RequestPart::UserInput { content, .. }
-                            | RequestPart::RetryPrompt { content, .. } => content,
-                            RequestPart::ToolReturn(part) => &$($m)* part.content,
-                            RequestPart::Continuation { context, .. } => context,
-                        };
-                        for part in content { visit!(@media, bytes, part); }
-                    }
-                }
-                Message::Response(response) => for part in &$($m)* response.parts {
-                    match part {
-                        ResponsePart::Content(content) => visit!(@media, bytes, content),
-                        ResponsePart::PrivateReasoning(part) => bytes(&$($m)* part.payload),
-                        ResponsePart::ThoughtSignature(part) => bytes(&$($m)* part.signature),
-                        ResponsePart::OpaqueReplayArtifact(part) => bytes(&$($m)* part.payload),
-                        _ => {},
-                    }
-                },
-            }
-        }
+        visit!(@history ($state).history, bytes, $($m)*);
         for input in &$($m)* ($state).pending_inputs {
             for part in &$($m)* input.content { visit!(@media, bytes, part); }
         }
@@ -77,6 +54,32 @@ macro_rules! visit {
         }
         for state in &$($m)* ($state).children {
             bytes(&$($m)* state.payload);
+        }
+    }};
+    (@history $history:expr, $bytes:ident, $($m:tt)*) => {{
+        for message in &$($m)* ($history).messages {
+            match message {
+                Message::Request(request) => {
+                    for part in &$($m)* request.parts {
+                        let content = match part {
+                            RequestPart::Instructions { content, .. } | RequestPart::UserInput { content, .. }
+                            | RequestPart::RetryPrompt { content, .. } => content,
+                            RequestPart::ToolReturn(part) => &$($m)* part.content,
+                            RequestPart::Continuation { context, .. } => context,
+                        };
+                        for part in content { visit!(@media, $bytes, part); }
+                    }
+                }
+                Message::Response(response) => for part in &$($m)* response.parts {
+                    match part {
+                        ResponsePart::Content(content) => visit!(@media, $bytes, content),
+                        ResponsePart::PrivateReasoning(part) => $bytes(&$($m)* part.payload),
+                        ResponsePart::ThoughtSignature(part) => $bytes(&$($m)* part.signature),
+                        ResponsePart::OpaqueReplayArtifact(part) => $bytes(&$($m)* part.payload),
+                        _ => {},
+                    }
+                },
+            }
         }
     }};
     (@media, $bytes:ident, $part:ident) => {
@@ -211,7 +214,7 @@ pub(crate) async fn seal(
     Ok(refs)
 }
 
-fn verify(reference: &BlobRef, bytes: &Bytes) -> Result<(), StoreError> {
+pub(super) fn verify(reference: &BlobRef, bytes: &Bytes) -> Result<(), StoreError> {
     let BlobIntegrity::Sha256(digest) = &reference.integrity;
     if reference.expected_len != bytes.len() as u64 || *digest != hex::encode(Sha256::digest(bytes))
     {
@@ -220,7 +223,7 @@ fn verify(reference: &BlobRef, bytes: &Bytes) -> Result<(), StoreError> {
     Ok(())
 }
 
-async fn load_verified(
+pub(super) async fn load_verified(
     store: Option<&dyn StateBlobStore>,
     reference: &BlobRef,
 ) -> Result<Bytes, StoreError> {
@@ -242,7 +245,7 @@ pub(crate) async fn verify_refs(
     Ok(())
 }
 
-fn mutable_values(
+pub(super) fn mutable_values(
     state: &mut HarnessState,
     active: impl Fn(&CapabilityId) -> bool,
 ) -> Vec<&mut BytesValue> {
@@ -286,4 +289,14 @@ pub(crate) async fn hydrate(
     } else {
         Err(StoreError::Integrity)
     }
+}
+
+/// Walk typed private byte values, never opaque JSON or object handles.
+pub(super) fn history_values(
+    history: &mut owlagent_core::CanonicalHistory,
+) -> Vec<&mut BytesValue> {
+    let mut values = Vec::new();
+    let mut add = |value| values.push(value);
+    visit!(@history *history, add, mut);
+    values
 }

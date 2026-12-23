@@ -46,6 +46,9 @@ pub(super) enum GenerationEnd {
 #[derive(Clone, Copy)]
 pub(super) enum GenerationPurpose<'a> {
     Primary(&'a CancellationToken),
+    Compaction {
+        deadline: Instant,
+    },
     Review {
         occurrence: &'a TargetOccurrence,
         deadline: Instant,
@@ -143,9 +146,11 @@ impl RunDriver {
             authorize_reuse: None,
         };
         let primary = matches!(purpose, GenerationPurpose::Primary(_));
+        let record_failure = primary || matches!(purpose, GenerationPurpose::Compaction { .. });
         let (parent, deadline) = match purpose {
             GenerationPurpose::Primary(attempt) => (attempt, run.configuration.limits().deadline),
-            GenerationPurpose::Review { deadline, .. } => (&run.cancellation, Some(deadline)),
+            GenerationPurpose::Review { deadline, .. }
+            | GenerationPurpose::Compaction { deadline } => (&run.cancellation, Some(deadline)),
         };
         // Drain contacts the producer after cancellation rather than dropping the owning future.
         let cancellation = CancellationToken::new();
@@ -220,7 +225,7 @@ impl RunDriver {
                 return Err(drain.interruption.unwrap_or(*error.failure));
             }
             Ok(Err(error)) => {
-                if primary {
+                if record_failure {
                     self.primary_work.failed =
                         drain.interruption.is_none() || error.cause.is_some();
                     self.primary_work.cause = error.cause;
@@ -432,7 +437,7 @@ impl RunDriver {
             }
         }
         let outcome = model.collect().await;
-        if primary {
+        if record_failure {
             self.primary_work.failed = !continued
                 && matches!(outcome.disposition, StreamDisposition::Interrupted { .. })
                 && (drain.interruption.is_none() || outcome.cause.is_some());
@@ -448,6 +453,9 @@ impl RunDriver {
                 }
                 StreamDisposition::Suspended(_) => false,
             };
+        }
+        if record_failure {
+            self.primary_work.context_exhausted = matches!(&outcome.disposition, StreamDisposition::Completed(candidate) if candidate.finish_reason == FinishReason::ContextExhausted);
         }
         let metadata = &outcome.metadata;
         if continued {
@@ -687,10 +695,11 @@ fn new_record(
         lineage_id: run.identity.history.lineage_id.clone(),
         source: match purpose {
             GenerationPurpose::Primary(_) => ModelUsageSource::Primary,
+            GenerationPurpose::Compaction { .. } => ModelUsageSource::Compaction,
             GenerationPurpose::Review { .. } => ModelUsageSource::Review,
         },
         tool: match purpose {
-            GenerationPurpose::Primary(_) => None,
+            GenerationPurpose::Primary(_) | GenerationPurpose::Compaction { .. } => None,
             GenerationPurpose::Review { occurrence, .. } => Some(occurrence.clone()),
         },
         usage: RequestUsage::default(),
@@ -756,8 +765,10 @@ fn review_admission_timed_out(
     purpose: GenerationPurpose<'_>,
     interruption: Option<&SafeFailure>,
 ) -> bool {
-    matches!(purpose, GenerationPurpose::Review { .. })
-        && interruption.is_some_and(|error| error.code == "run_deadline_elapsed")
+    matches!(
+        purpose,
+        GenerationPurpose::Review { .. } | GenerationPurpose::Compaction { .. }
+    ) && interruption.is_some_and(|error| error.code == "run_deadline_elapsed")
 }
 
 fn unfenced_review() -> SafeFailure {

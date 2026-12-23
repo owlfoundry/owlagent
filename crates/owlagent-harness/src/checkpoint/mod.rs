@@ -1,11 +1,18 @@
 //! Detached Run frontiers and Host-owned checkpoint publication.
 
 pub(crate) mod blobs;
+pub(crate) mod compaction;
+mod fork;
 pub(crate) mod restore;
 mod sink;
 mod state;
 mod withdrawal;
 
+pub use compaction::{
+    CompactionBasis, CompactionDependencies, CompactionPatch, CompactionReplacement, ContextState,
+    PatchDisposition, PatchReceipt, RecoveryScope,
+};
+pub use fork::{ForkNamespaceRebind, ForkStores, ForkTarget, PassiveChild};
 pub use restore::{
     ContinuationBinding, ReattachedGeneration, RestoreAuthority, RestorePendingInput,
     RestoreRequest,

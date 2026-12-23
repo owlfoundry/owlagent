@@ -3,6 +3,7 @@
 mod batch;
 pub(crate) mod bindings;
 mod boundary;
+pub(crate) mod compaction;
 pub(crate) mod configuration;
 mod context;
 mod deferred;
@@ -13,17 +14,28 @@ mod generation;
 mod lifecycle;
 mod output;
 mod pipeline;
+pub(crate) mod projection;
 pub(crate) mod recovery;
+mod skills;
 mod step;
 mod stream;
 
+pub use compaction::{ActiveCatalogDependencies, CompactionBinding};
 pub use event::{
     EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent,
-    RunInput,
+    PatchStatus, RunInput,
+};
+pub use projection::{
+    CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,
+    EstimateRequestTokens, InstructionAuthority, InstructionBlock, InstructionPlacement,
+    RequestContext,
 };
 pub use recovery::{
     ModelContinuation, ModelContinuationFactory, ModelRecoveryContext, ModelRecoveryPolicy,
     ModelRecoveryReason, VerifyModelRecovery,
+};
+pub use skills::{
+    SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision, SkillSelection, SkillSource,
 };
 pub use step::{AttemptFacts, ModelRequestFacts, ModelResponseFacts, StepFacts};
 pub use stream::{HarnessRunStream, StreamTruncated};

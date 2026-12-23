@@ -247,6 +247,17 @@ impl BindPlan {
                 "The ordering authority belongs to a different Thread.",
             ));
         }
+        if bindings
+            .compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.summary_timeout.is_some())
+            && (bindings.model_call_check.is_none() || bindings.reporters.delta.is_none())
+        {
+            return Err(binding_failure(
+                "compaction_admission_reporting_required",
+                "Model compaction requires model admission and a usage delta reporter.",
+            ));
+        }
         let live = LiveRun {
             identity: bindings.identity,
             cancellation: bindings.cancellation,
@@ -255,6 +266,8 @@ impl BindPlan {
             dependencies,
             model,
             model_call_check: bindings.model_call_check,
+            request_context: bindings.request_context,
+            compaction: bindings.compaction,
             model_recovery: bindings.model_recovery,
             reporters: bindings.reporters,
             checkpoint: bindings.checkpoint,
@@ -470,6 +483,39 @@ impl EnteredRun {
         let mut outcome = self.0.finish(entered, disposition, issues).await;
         outcome.cancelled_entry_failure = self.1;
         outcome
+    }
+
+    pub(super) async fn context_contribution(
+        &mut self,
+        step: &super::StepFacts,
+    ) -> Result<super::ContextContribution, SafeFailure> {
+        let core = &self.0.definition.0;
+        let live = &self.0.live;
+        let deadline = live.configuration.limits().deadline;
+        let mut contribution = super::ContextContribution::default();
+        for bound in &mut self.0.owners {
+            let owner = &core.capabilities[bound.index];
+            let context = AgentContext {
+                owner,
+                live,
+                resources: &bound.resources,
+                state: &mut self.0.state,
+                scratch: bound.scratch.as_mut(),
+                cancellation: &live.cancellation,
+                deadline,
+            };
+            let mut values = tokio::select! {
+                biased;
+                error = interrupted(&live.cancellation, deadline) => return Err(error),
+                result = owner.hooks.prepare_context(context, step) => result?,
+            };
+            for block in &mut values.instructions {
+                block.source = super::InstructionAuthority::Capability(owner.id.clone());
+            }
+            contribution.instructions.extend(values.instructions);
+            contribution.data.extend(values.data);
+        }
+        Ok(contribution)
     }
 
     pub(super) async fn tool_candidates(
