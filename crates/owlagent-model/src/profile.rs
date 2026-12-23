@@ -105,8 +105,8 @@ capabilities! {
         search_native, search_client, add_by_reference, add_with_definitions,
         native_json_object, native_json_schema, output_tool, forced_output_choice,
         reasoning_control, thinking_control, reasoning_replay, predecessor, conversation,
-        http, websocket, duplex, in_memory;
-    sets: instruction_roles, image_mime, audio_mime, video_mime, document_mime,
+        http, websocket, duplex, in_memory, request_local_instructions;
+    sets: instruction_roles, prompt_cache_retentions, image_mime, audio_mime, video_mime, document_mime,
         native_tool_kinds, schema_dialects;
     bounds: context_limit, output_limit, max_cache_breakpoints;
 }

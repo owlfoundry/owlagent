@@ -44,10 +44,91 @@ pub enum OutputRequirement {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum InstructionStability {
+    Static,
+    AppendOnChange,
+    Dynamic,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TransientInstruction {
-    pub role: String,
+    pub role: Option<String>,
     pub content: Vec<Content>,
+    pub stability: InstructionStability,
+}
+
+impl TransientInstruction {
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            role: None,
+            content: vec![Content::Text(text.into())],
+            stability: InstructionStability::Static,
+        }
+    }
+
+    #[must_use]
+    pub fn dynamic(text: impl Into<String>) -> Self {
+        Self::text(text).with_stability(InstructionStability::Dynamic)
+    }
+
+    #[must_use]
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = Some(role.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_stability(mut self, stability: InstructionStability) -> Self {
+        self.stability = stability;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum CacheTtl {
+    FiveMinutes,
+    OneHour,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PromptCacheConfig {
+    pub tools: Option<CacheTtl>,
+    pub system: Option<CacheTtl>,
+    pub messages: Option<CacheTtl>,
+}
+
+impl PromptCacheConfig {
+    pub const OFF: Self = Self {
+        tools: None,
+        system: None,
+        messages: None,
+    };
+
+    #[must_use]
+    pub const fn all(ttl: CacheTtl) -> Self {
+        Self {
+            tools: Some(ttl),
+            system: Some(ttl),
+            messages: Some(ttl),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum PromptCacheRetention {
+    InMemory,
+    Hours24,
+}
+
+impl PromptCacheRetention {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InMemory => "in_memory",
+            Self::Hours24 => "24h",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -79,7 +160,7 @@ pub struct RequestSettings {
     pub transport: Option<Transport>,
     pub input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
-    pub cache_breakpoints: Option<u64>,
+    pub anthropic_cache: Option<PromptCacheConfig>,
     pub parallel_tools: Option<bool>,
     pub tool_choice: Option<ToolChoice>,
     pub deferral: Option<Deferral>,
@@ -90,6 +171,7 @@ pub struct RequestSettings {
     pub thinking: Option<String>,
     pub predecessor: Option<String>,
     pub prompt_cache_key: Option<String>,
+    pub prompt_cache_retention: Option<PromptCacheRetention>,
     pub conversation: Option<String>,
     pub duplex: bool,
 }
@@ -144,6 +226,7 @@ struct Prepared {
     requested_id: String,
     history: CanonicalHistory,
     instructions: Vec<TransientInstruction>,
+    history_instruction_role: Option<&'static str>,
     tools: Vec<ToolSchemaSpec>,
     output: OutputRequirement,
     settings: RequestSettings,
@@ -161,7 +244,8 @@ struct Prepared {
 /// Versioned identity of the projection authorized for one suspended generation.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
 pub(crate) enum ContinuationProjection {
-    V1([u8; 32]),
+    #[serde(rename = "V1")]
+    Digest([u8; 32]),
 }
 
 impl fmt::Debug for PreparedModelRequest {
@@ -195,6 +279,10 @@ impl PreparedModelRequest {
         self.0.requires_predecessor
     }
 
+    pub(crate) fn history_instruction_role(&self) -> Option<&'static str> {
+        self.0.history_instruction_role
+    }
+
     pub(crate) fn canonical_digests(&self) -> &[[u8; 32]] {
         &self.0.canonical_digests
     }
@@ -207,19 +295,21 @@ impl PreparedModelRequest {
         self.0.overlay_trim_origin.as_ref()
     }
 
-    pub(crate) fn without_overlays(&self, removed: &BTreeSet<usize>) -> Self {
+    pub(crate) fn without_overlays(
+        &self,
+        order: impl Iterator<Item = usize>,
+        removed: &BTreeSet<usize>,
+    ) -> Self {
         let mut next = (*self.0).clone();
         next.instructions.clear();
         next.overlays.clear();
         next.suppress_retained_prefix = true;
         next.overlay_trim_origin = Some(self.clone());
-        for (index, instruction) in self.instructions().iter().enumerate() {
-            if !removed.contains(&index) {
-                if let Some(overlay) = self.overlays().get(&index) {
-                    next.overlays.insert(next.instructions.len(), *overlay);
-                }
-                next.instructions.push(instruction.clone());
+        for index in order.filter(|index| !removed.contains(index)) {
+            if let Some(overlay) = self.overlays().get(&index) {
+                next.overlays.insert(next.instructions.len(), *overlay);
             }
+            next.instructions.push(self.instructions()[index].clone());
         }
         Self(Arc::new(next))
     }
@@ -312,7 +402,7 @@ impl PreparedModelRequest {
         digest.update(b"owlagent:model-continuation:v1\0");
         serde_json::to_writer(ProjectionDigest(&mut digest), &projection)
             .map_err(|_| projection_failure("invalid_continuation_projection"))?;
-        Ok(ContinuationProjection::V1(digest.finalize().into()))
+        Ok(ContinuationProjection::Digest(digest.finalize().into()))
     }
 }
 
@@ -375,23 +465,15 @@ pub fn prepare(
     }
     validate_settings(profile, &settings)?;
     validate_tools(profile, &tools, &output, &settings)?;
-    for instruction in &instructions {
-        require_set(
-            profile.capabilities.instruction_roles.as_ref(),
-            &instruction.role,
-            "unsupported_instruction_role",
-        )?;
-        validate_content(profile, &instruction.content)?;
-    }
+    let (instructions, overlays) = prepare_instructions(profile, &output, instructions, overlays)?;
     let canonical_digests = canonical_digests(history)?;
     let mut history = history.clone();
-    if overlays.keys().any(|&index| index >= instructions.len())
-        || lossy_media.iter().any(|&target| {
-            !media_content(&mut history, target).is_some_and(|value| inline_media(value))
-        })
-    {
+    if lossy_media.iter().any(|&target| {
+        !media_content(&mut history, target).is_some_and(|value| inline_media(value))
+    }) {
         return Err(projection_failure("invalid_projection_provenance"));
     }
+    let mut history_instruction_role = None;
     let mut required = replay.required_parts;
     let mut projected_required = BTreeSet::new();
     for (index, message) in history.messages.iter_mut().enumerate() {
@@ -400,11 +482,9 @@ pub fn prepare(
                 for part in &request.parts {
                     let content = match part {
                         RequestPart::Instructions { content, .. } => {
-                            require_set(
-                                profile.capabilities.instruction_roles.as_ref(),
-                                "system",
-                                "unsupported_instruction_role",
-                            )?;
+                            if history_instruction_role.is_none() {
+                                history_instruction_role = Some(instruction_role(profile, None)?);
+                            }
                             content
                         }
                         RequestPart::UserInput { content, .. }
@@ -444,6 +524,7 @@ pub fn prepare(
         requested_id,
         history,
         instructions,
+        history_instruction_role,
         tools,
         output,
         settings,
@@ -457,6 +538,79 @@ pub fn prepare(
         overlay_trim_origin: None,
         canonical_digests,
     })))
+}
+
+pub(crate) fn instruction_role<'a>(
+    profile: &ModelProfile,
+    explicit: Option<&'a str>,
+) -> Result<&'a str, SafeFailure> {
+    let roles = profile.capabilities.instruction_roles.as_ref();
+    let role = explicit.unwrap_or_else(|| {
+        if profile.route.origin.adapter == "openai"
+            && roles.is_some_and(|roles| roles.contains("developer"))
+        {
+            "developer"
+        } else {
+            "system"
+        }
+    });
+    require_set(roles, role, "unsupported_instruction_role")?;
+    Ok(role)
+}
+
+fn prepare_instructions(
+    profile: &ModelProfile,
+    output: &OutputRequirement,
+    instructions: Vec<TransientInstruction>,
+    mut overlays: BTreeMap<usize, InstructionOverlay>,
+) -> Result<
+    (
+        Vec<TransientInstruction>,
+        BTreeMap<usize, InstructionOverlay>,
+    ),
+    SafeFailure,
+> {
+    if overlays.keys().any(|&index| index >= instructions.len()) {
+        return Err(projection_failure("invalid_projection_provenance"));
+    }
+    let mut entries = Vec::with_capacity(instructions.len());
+    for (index, mut instruction) in instructions.into_iter().enumerate() {
+        let role = instruction_role(profile, instruction.role.as_deref())?;
+        if instruction.role.is_none() {
+            instruction.role = Some(role.into());
+        }
+        validate_content(profile, &instruction.content)?;
+        entries.push((instruction, overlays.remove(&index)));
+    }
+    if let OutputRequirement::Prompted { schema } = output {
+        let role = instruction_role(profile, None)?;
+        let index = entries
+            .iter()
+            .take_while(|(item, _)| item.role.as_deref() == Some(role))
+            .count();
+        entries.insert(
+            index,
+            (
+                TransientInstruction::text(format!("Return JSON matching this schema: {schema}"))
+                    .with_role(role),
+                None,
+            ),
+        );
+    }
+    for peers in entries.chunk_by_mut(|(left, _), (right, _)| left.role == right.role) {
+        peers.sort_by_key(|(instruction, _)| instruction.stability);
+    }
+    let instructions = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (instruction, overlay))| {
+            if let Some(overlay) = overlay {
+                overlays.insert(index, overlay);
+            }
+            instruction
+        })
+        .collect();
+    Ok((instructions, overlays))
 }
 
 fn require(support: Support, code: &str) -> Result<(), SafeFailure> {
@@ -480,6 +634,23 @@ fn validate_settings(
     settings: &RequestSettings,
 ) -> Result<(), SafeFailure> {
     let cap = &profile.capabilities;
+    let adapter = profile.route.origin.adapter.as_str();
+    if let Some(cache) = settings.anthropic_cache
+        && (adapter != "anthropic"
+            || (cache != PromptCacheConfig::OFF && cap.cache_breakpoints != Support::Yes))
+    {
+        return Err(projection_failure("unsupported_anthropic_cache"));
+    }
+    if let Some(retention) = settings.prompt_cache_retention {
+        if adapter != "openai" {
+            return Err(projection_failure("unsupported_prompt_cache_retention"));
+        }
+        require_set(
+            cap.prompt_cache_retentions.as_ref(),
+            retention.as_str(),
+            "unsupported_prompt_cache_retention",
+        )?;
+    }
     if let Some(transport) = settings.transport {
         require(transport.support(cap), "unsupported_transport")?;
     }
@@ -509,11 +680,6 @@ fn validate_settings(
             settings.parallel_tools.is_some(),
             cap.parallel_tools,
             "unsupported_parallel_tools",
-        ),
-        (
-            settings.cache_breakpoints.is_some_and(|count| count != 0),
-            cap.cache_breakpoints,
-            "unsupported_cache_breakpoints",
         ),
     ] {
         if required {
@@ -577,13 +743,6 @@ fn validate_limits(
             .is_some_and(|(limit, context)| context > limit)
     {
         return Err(projection_failure("model_context_limit_exceeded"));
-    }
-    if cap
-        .max_cache_breakpoints
-        .zip(settings.cache_breakpoints)
-        .is_some_and(|(limit, count)| count > limit)
-    {
-        return Err(projection_failure("cache_breakpoint_limit_exceeded"));
     }
     Ok(())
 }

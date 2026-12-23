@@ -1072,10 +1072,7 @@ fn user_input(id: &str, text: &str) -> RequestPart {
 }
 
 fn overlay_options() -> ProjectionOptions {
-    let instruction = |text: &str| TransientInstruction {
-        role: "developer".into(),
-        content: vec![Content::Text(text.into())],
-    };
+    let instruction = |text: &str| TransientInstruction::text(text).with_role("developer");
     ProjectionOptions {
         instructions: vec![
             instruction("keep-required"),
@@ -1084,8 +1081,8 @@ fn overlay_options() -> ProjectionOptions {
             instruction("high"),
             instruction("not-stale"),
             TransientInstruction {
-                role: "developer".into(),
                 content: vec![],
+                ..TransientInstruction::text("").with_role("developer")
             },
         ],
         overlays: [
@@ -1430,10 +1427,9 @@ async fn retained_prefix_requires_exact_accepted_history_destination_and_current
         }),
     ]);
     let opts = ProjectionOptions {
-        instructions: vec![TransientInstruction {
-            role: "developer".into(),
-            content: vec![Content::Text("effective instructions".into())],
-        }],
+        instructions: vec![
+            TransientInstruction::text("effective instructions").with_role("developer"),
+        ],
         replay: ReplayRequirements {
             response_origins: BTreeMap::from([(prior, base.profile().route.origin.clone())]),
             ..ReplayRequirements::default()
@@ -1944,10 +1940,9 @@ async fn explicit_locators_send_only_the_attested_suffix_including_tool_returns(
                 conversation: (!predecessor).then(|| value.into()),
                 ..RequestSettings::default()
             },
-            instructions: vec![TransientInstruction {
-                role: "developer".into(),
-                content: vec![Content::Text("stored developer".into())],
-            }],
+            instructions: vec![
+                TransientInstruction::text("stored developer").with_role("developer"),
+            ],
             replay: ReplayRequirements {
                 response_origins: ["stored", "next"]
                     .into_iter()
@@ -1986,7 +1981,7 @@ async fn explicit_locators_send_only_the_attested_suffix_including_tool_returns(
         assert_eq!(items.last(), Some(&expected_last));
         if cut == 0 {
             assert_eq!(items[0]["role"], "developer");
-            assert_eq!(items[1]["role"], "system");
+            assert_eq!(items[1]["role"], "developer");
             assert_eq!(items[3]["call_id"], "call_repeated");
             assert_eq!(items[4]["call_id"], "call_repeated");
         } else if predecessor {

@@ -465,18 +465,7 @@ impl OpenAiResponses {
         #[cfg(not(feature = "oauth"))]
         let auth = authorize_headers(endpoint, dispatch, self.common.auth.as_ref(), io).await?;
         let headers = headers(&dispatch.prepared, &auth, owned)?;
-        let session = projection_digest(
-            b"owlagent:openai-websocket-lane:v1\0",
-            &(
-                dispatch.prepared.history().scope.clone(),
-                dispatch.prepared.settings(),
-                dispatch.prepared.instructions(),
-                dispatch.prepared.tools(),
-                dispatch.prepared.output(),
-                dispatch.prepared.headers(),
-            ),
-        )
-        .map_err(before_send)?;
+        let session = lower::websocket_session(&dispatch.prepared).map_err(before_send)?;
         #[cfg(feature = "oauth")]
         attempt.note_authorization(&auth);
         let key = SocketKey {
@@ -591,24 +580,37 @@ impl OpenAiResponses {
         max: Option<usize>,
         transport: Transport,
     ) -> Option<PreparedModelRequest> {
-        let mut eligible: Vec<_> = before
+        let emitted: Vec<_> = before
             .sources
             .iter()
             .filter_map(|source| match source {
-                InputSource::Overlay(index) => original
-                    .overlays()
-                    .get(index)
-                    .filter(|overlay| overlay.stale && overlay.replaceable)
-                    .map(|overlay| (*index, overlay.priority)),
+                InputSource::Overlay(index) => Some(*index),
                 _ => None,
             })
             .collect();
-        eligible.sort_unstable_by_key(|&(index, priority)| (priority, std::cmp::Reverse(index)));
+        let mut eligible: Vec<_> = emitted
+            .iter()
+            .copied()
+            .rev()
+            .filter_map(|index| {
+                original
+                    .overlays()
+                    .get(&index)
+                    .filter(|overlay| overlay.stale && overlay.replaceable)
+                    .map(|overlay| (index, overlay.priority))
+            })
+            .collect();
+        eligible.sort_by_key(|&(_, priority)| priority);
+        let emitted_set: BTreeSet<_> = emitted.iter().copied().collect();
+        let order = emitted
+            .iter()
+            .copied()
+            .chain((0..original.instructions().len()).filter(|index| !emitted_set.contains(index)));
         let mut removed = BTreeSet::new();
         for (index, _) in eligible {
             removed.insert(index);
             if let Some(max) = max {
-                let projection = original.without_overlays(&removed);
+                let projection = original.without_overlays(order.clone(), &removed);
                 let after = self.lower(&projection, transport).ok()?;
                 if after.sources.len() <= max && after.sources.len() < before.sources.len() {
                     return Some(projection);
@@ -618,7 +620,7 @@ impl OpenAiResponses {
         if max.is_some() || removed.is_empty() {
             return None;
         }
-        let projection = original.without_overlays(&removed);
+        let projection = original.without_overlays(order.clone(), &removed);
         let after = self.lower(&projection, transport).ok()?;
         (after.sources.len() < before.sources.len()).then_some(projection)
     }

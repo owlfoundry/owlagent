@@ -870,10 +870,7 @@ impl RunDriver {
         let instructions = if self.definition.instructions().is_empty() {
             Vec::new()
         } else {
-            vec![TransientInstruction {
-                role: "system".into(),
-                content: vec![Content::Text(self.definition.instructions().into())],
-            }]
+            vec![TransientInstruction::text(self.definition.instructions())]
         };
         let project = |output: OutputRequirement| {
             prepare(

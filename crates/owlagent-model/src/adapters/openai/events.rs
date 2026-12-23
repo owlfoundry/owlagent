@@ -146,6 +146,7 @@ fn usage_report(value: &Value, chat: bool) -> DecodeResult<RawUsageReport> {
         input_tokens: count(value, input_total)?,
         output_tokens: count(value, output_total)?,
         cache_read_tokens: count(input, "cached_tokens")?,
+        cache_write_tokens: count(input, "cache_write_tokens")?,
         reasoning_tokens: count(output, "reasoning_tokens")?,
         input_modalities: ModalityUsage {
             audio_tokens: count(input, "audio_tokens")?,
@@ -159,6 +160,7 @@ fn usage_report(value: &Value, chat: bool) -> DecodeResult<RawUsageReport> {
     };
     let inclusion = [
         UsageCounter::CacheRead,
+        UsageCounter::CacheWrite,
         UsageCounter::Reasoning,
         UsageCounter::InputAudio,
         UsageCounter::OutputAudio,

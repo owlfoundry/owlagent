@@ -26,6 +26,7 @@ pub struct MessagesOptions {
     pub version: String,
     pub beta: Option<String>,
     pub strict_tools: bool,
+    pub prompt_cache: crate::PromptCacheConfig,
     /// The exact encrypted block and Host's audience designation. Other blocks stay private.
     pub public_encrypted_reasoning: Option<PublicEncryptedBlock>,
 }
@@ -43,6 +44,7 @@ impl Default for MessagesOptions {
             version: "2023-06-01".into(),
             beta: None,
             strict_tools: false,
+            prompt_cache: crate::PromptCacheConfig::OFF,
             public_encrypted_reasoning: None,
         }
     }

@@ -87,6 +87,13 @@ prepared tools, output requirements, effective settings, and request correlation
 The projection can adapt provider roles, wire IDs, schema syntax, and compatible replay groups.
 It preserves causal order, required content, call pairing, and the meaning of validation.
 
+Preparation verifies explicit instruction roles against the effective profile. Unspecified roles,
+including canonical instruction parts and `Prompted` guidance, use a declared `developer` role on
+OpenAI when available and a declared `system` role otherwise. `Prompted` adds one required static
+schema instruction. Within peers of the same authority and placement, transient instructions keep
+composition order within `Static`, `AppendOnChange`, then `Dynamic`. Overlay provenance follows the
+emitted order; canonical history and tool groups retain causal order.
+
 An adapter can remove schema annotations that carry no validation semantics.
 If the provider enforces only a subset of constraints, local validation still enforces the full contract.
 A representation that cannot express a required distinction fails before disclosure or dispatch.
@@ -95,6 +102,14 @@ Unsupported tool choice cannot silently disable ordinary tools or broaden output
 Request settings override permitted Model defaults. Explicit values remain distinct from absent values.
 Protected account, authorization, endpoint, and routing fields stay under their owning binding.
 Request-specific headers merge case-insensitively within the permitted set and never mutate shared defaults.
+
+Anthropic Messages cache writes are opt-in, with independent tool, static-system and message TTLs.
+An explicitly disabled request overrides route defaults. The configured profile caps explicit
+breakpoints at four, selected from the last loaded tool, the static system tail, the latest message
+tail and the previous user-side tail when at least 18 top-level blocks separate them. Selected TTLs
+are nonincreasing in provider evaluation order. OpenAI cache retention is independent of the cache
+key and requires support for the exact requested value. Provider-specific cache fields do not cross
+provider boundaries.
 
 The Harness supplies content authorized for the selected route.
 The model crate consumes resolved content; it has no authority to dereference private locators.
@@ -228,9 +243,12 @@ The adapter rejects redirect-based endpoint changes and applies the Host's proxy
 A shared connection cannot mix response lanes or route one request's metadata to another caller.
 
 Explicit conversation and predecessor settings are mutually exclusive. Either setting needs Host
-confirmation of the exact retained prefix or of an empty remote seed. With a retained prefix, the
-adapter sends only the new input suffix. Instruction messages already retained as input are not
-resent; request-local top-level instructions are separate from persisted input.
+confirmation of the exact retained prefix or of an empty remote seed. A full input starts with static
+instructions and append-on-change baselines, followed by canonical history. A nonempty retained
+prefix receives only the canonical suffix. A route that declares request-local instruction support
+receives dynamic text in top-level `instructions` on every HTTP or WebSocket create. This field is
+separate from persisted input and its item-count limit. A route without that capability rejects a
+dynamic instruction. Chat Completions sends all three stability classes as instruction messages.
 A conversation confirmation authorizes one create because the provider appends to that conversation.
 Claim the confirmation when sending the create, after preflight and handshake. A new turn requires
 an updated confirmation. A confirmed input-count rejection on an empty seed permits one exact trim
@@ -239,7 +257,9 @@ of the rejected request under fresh admission; it does not reopen ordinary use o
 Automatic previous-response selection applies only when neither setting overrides it. A changed
 prefix, compaction, route change, or incompatible account invalidates automatic selection for the
 request. The adapter sends a full projection only when it is independently valid; an unverified
-explicit locator or a required unavailable predecessor fails clearly.
+explicit locator or a required unavailable predecessor fails clearly. Request-local instructions and
+local input-token estimates do not change retained-prefix proof or WebSocket lane identity. A
+suspended generation still binds its complete projection, including request-local instructions.
 
 A failed handshake before dispatch can use an allowed fallback. An explicit WebSocket request
 remains on WebSocket. A binding may prefer WebSocket with HTTP fallback when the request leaves
@@ -482,3 +502,12 @@ Every replacement remains subject to generation admission and Run limits.
     No validation budget is charged for an output that never reached validation.
 12. **Live admission.** Interrupt an active response, drain late usage and create a new response.
     The two responses have independent checks and accounting even on one connection.
+13. **Instruction projection.** Interleave stability classes and overlay priorities. Compare ordered
+    provider arrays, preserve canonical/tool order and trim only emitted stale overlays. Keep required
+    schema guidance on every provider and reject roles without profile support.
+14. **Responses reuse.** Change only dynamic text or the token estimate across HTTP and WebSocket
+    turns; keep the retained prefix valid. Change a baseline or retained history; use an eligible full
+    request or reject the explicit locator. Changing dynamic text still invalidates a suspended resume.
+15. **Cache wire and usage.** Exercise Anthropic slot budgets, the 17/18/20-block lookback and mixed
+    TTLs, OpenAI retention and cache keys, and both Google deployments. Replay provider frames so
+    missing cache counters remain distinguishable from explicit zero.
