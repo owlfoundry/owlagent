@@ -249,7 +249,11 @@ impl RunDriver {
                     self.model_cleanup(*cleanup);
                 }
                 if !had_evidence {
-                    self.retain_unfenced(&expected);
+                    let unfenced = self.retain_unfenced(&expected);
+                    if unfenced && review_admission_timed_out(purpose, drain.interruption.as_ref())
+                    {
+                        return Err(unfenced_review());
+                    }
                     // The model boundary normalizes admission errors. Recover a Host Run
                     // cancellation without overriding a Host check's explicit denial.
                     if error.failure.code == "model_call_check_failed"
@@ -269,9 +273,15 @@ impl RunDriver {
                 return Err(drain.interruption.unwrap_or(*error.failure));
             }
             Err(error) => {
-                self.retain_unfenced(&expected);
+                let unfenced = self.retain_unfenced(&expected);
                 self.model_cleanup(drain_failure());
-                return Err(error);
+                return Err(
+                    if unfenced && review_admission_timed_out(purpose, Some(&error)) {
+                        unfenced_review()
+                    } else {
+                        error
+                    },
+                );
             }
         };
         // Model owns continuation projection and transport verification. Until it opens
@@ -540,7 +550,7 @@ impl RunDriver {
         result
     }
 
-    fn retain_unfenced(&self, expected: &GateExpectation<'_>) {
+    fn retain_unfenced(&self, expected: &GateExpectation<'_>) -> bool {
         let admission = expected
             .admission
             .lock()
@@ -549,13 +559,14 @@ impl RunDriver {
         let call = match admission {
             AdmissionState::Checking => None,
             AdmissionState::Permitted(call) => Some(call),
-            AdmissionState::Unchecked | AdmissionState::Denied => return,
+            AdmissionState::Unchecked | AdmissionState::Denied => return false,
         };
         self.recovery
             .lock()
             .pending
             .unfenced
             .push((expected.binding.clone(), call));
+        true
     }
 
     fn retain_evidence(&self, evidence: &GenerationEvidence, hold: bool) {
@@ -699,6 +710,22 @@ fn drain_failure() -> SafeFailure {
     model_failure(
         "model_cleanup_timeout",
         "The producer did not acknowledge cancellation within the drain budget.",
+    )
+}
+
+fn review_admission_timed_out(
+    purpose: GenerationPurpose<'_>,
+    interruption: Option<&SafeFailure>,
+) -> bool {
+    matches!(purpose, GenerationPurpose::Review { .. })
+        && interruption.is_some_and(|error| error.code == "run_deadline_elapsed")
+}
+
+fn unfenced_review() -> SafeFailure {
+    failure(
+        ErrorKind::InputOrBinding,
+        "model_call_check_failed",
+        "Review timed out before model admission was fenced.",
     )
 }
 

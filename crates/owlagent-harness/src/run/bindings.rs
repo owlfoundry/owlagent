@@ -254,7 +254,8 @@ impl<'a> RunBindings<'a> {
         self.resources
             .entry(owner.clone())
             .or_default()
-            .object_store = Some(export.store.clone());
+            .object_store
+            .get_or_insert_with(|| export.store.clone());
         self.object_exports.insert(owner, Arc::new(export));
         self
     }

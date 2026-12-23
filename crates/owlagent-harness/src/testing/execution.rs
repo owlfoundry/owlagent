@@ -94,6 +94,7 @@ impl TestInvocation {
             }),
             cleanup: Box::new(cleanup),
             authorize: Box::new(|| true),
+            authorize_objects: None,
         })
     }
 

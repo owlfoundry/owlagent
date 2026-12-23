@@ -201,10 +201,12 @@ impl SearchError {
 pub(crate) fn decode<T: DeserializeOwned>(
     arguments: Option<&CallArguments>,
 ) -> Result<T, SearchError> {
-    let Some(CallArguments::Json(value @ Value::Object(_))) = arguments else {
-        return Err(SearchError::Invalid);
-    };
-    T::deserialize(value).map_err(|_| SearchError::Invalid)
+    match arguments {
+        None => T::deserialize(Value::Object(serde_json::Map::new())),
+        Some(CallArguments::Json(value @ Value::Object(_))) => T::deserialize(value),
+        _ => return Err(SearchError::Invalid),
+    }
+    .map_err(|_| SearchError::Invalid)
 }
 
 impl Directory {
@@ -249,13 +251,17 @@ impl Directory {
             Control::Groups => {
                 let args: Groups = decode(arguments)?;
                 let scope = digest(&(&self.fingerprint, control.name()));
+                let mut groups = self.groups.iter().enumerate();
                 page(
                     &scope,
                     args.cursor.as_deref(),
                     args.limit,
                     self.groups.len(),
                     |offset| {
-                        self.groups.iter().nth(offset).map(|(name, data)| json!({"group":name,"description":data.description,"count":data.count})).expect("page item")
+                        let (_, (name, data)) = groups
+                            .find(|(index, _)| *index == offset)
+                            .expect("page item");
+                        json!({"group":name,"description":data.description,"count":data.count})
                     },
                 )
             }
@@ -330,7 +336,7 @@ impl Directory {
         if exact.is_empty() {
             result["message"] = miss()["message"].clone();
         }
-        fit(result)
+        Ok(result)
     }
 }
 
@@ -366,14 +372,27 @@ fn digest(value: &impl Serialize) -> String {
 }
 
 fn fit(value: Value) -> Result<Value, SearchError> {
-    if serde_json::to_vec(&value)
-        .expect("JSON is serializable")
-        .len()
-        > PAGE_BYTES
-    {
+    if compact_len(&value) > PAGE_BYTES {
         return Err(SearchError::TooLarge);
     }
     Ok(value)
+}
+
+fn compact_len(value: &impl Serialize) -> usize {
+    #[derive(Default)]
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count::default();
+    serde_json::to_writer(&mut count, value).expect("JSON is serializable");
+    count.0
 }
 
 fn page(
@@ -381,7 +400,7 @@ fn page(
     cursor: Option<&str>,
     limit: Option<usize>,
     total: usize,
-    item: impl Fn(usize) -> Value,
+    mut item: impl FnMut(usize) -> Value,
 ) -> Result<Value, SearchError> {
     let limit = limit.unwrap_or(20);
     if !(1..=PAGE_LIMIT).contains(&limit) {
@@ -413,27 +432,32 @@ fn page(
             )
         })
     };
-    let mut page = json!({"total":total,"items":[],"next":next(offset)});
+    let mut page = json!({"total":total,"items":[],"next":null});
+    let mut size = compact_len(&page) - "null".len();
+    let mut cursor = next(offset);
+    let items = page["items"].as_array_mut().expect("items array");
     for index in offset..total.min(offset.saturating_add(limit)) {
-        page["items"]
-            .as_array_mut()
-            .expect("items array")
-            .push(item(index));
-        page["next"] = json!(next(index + 1));
-        if serde_json::to_vec(&page)
-            .expect("JSON is serializable")
-            .len()
-            > PAGE_BYTES
-        {
-            if index == offset {
+        let item = item(index);
+        let following = next(index + 1);
+        // Base64url needs no JSON escaping. A subsequent item adds one comma.
+        let next_size = following
+            .as_ref()
+            .map_or("null".len(), |value| value.len() + 2);
+        let candidate_size = size
+            .saturating_add(compact_len(&item))
+            .saturating_add(usize::from(!items.is_empty()));
+        if candidate_size.saturating_add(next_size) > PAGE_BYTES {
+            if items.is_empty() {
                 return Err(SearchError::TooLarge);
             }
-            page["items"].as_array_mut().expect("items array").pop();
-            page["next"] = json!(next(index));
-            return fit(page);
+            break;
         }
+        size = candidate_size;
+        cursor = following;
+        items.push(item);
     }
-    fit(page)
+    page["next"] = json!(cursor);
+    Ok(page)
 }
 
 #[cfg(test)]

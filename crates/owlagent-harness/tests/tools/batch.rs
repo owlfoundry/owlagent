@@ -47,7 +47,7 @@ async fn started(latch: &Latch) {
         .expect("the next eligible target starts");
 }
 
-fn mixed(names: &[&str]) -> Vec<Step> {
+pub(super) fn mixed(names: &[&str]) -> Vec<Step> {
     let mut turn = output_turn("original output");
     turn.pop();
     for (id, name) in (20..).zip(names) {
@@ -296,4 +296,109 @@ async fn lost_execution_owner_blocks_mixed_output_and_following_segment() {
         disposition(&replies[2]),
         CallDisposition::Skipped { .. }
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ownership_is_rechecked_after_foreground_release_and_after_async_output_validation() {
+    use owlagent_core::{HistoryScope, LineageId, ThreadId};
+    use owlagent_harness::tools::ExecutionOwner;
+
+    for while_validating in [false, true] {
+        let original = Arc::new(Latch::default());
+        let sibling = Arc::new(Latch::default());
+        let validator = Arc::new(Latch::default());
+        let output = OutputContract::with_async_validator(
+            output_schema(),
+            |_| Ok("candidate".to_owned()),
+            {
+                let validator = validator.clone();
+                move |_| {
+                    let validator = validator.clone();
+                    Box::pin(async move {
+                        validator.calls.fetch_add(1, Ordering::SeqCst);
+                        validator.started.notify_one();
+                        validator.release.notified().await;
+                        Ok(())
+                    })
+                }
+            },
+            |_| None,
+        );
+        let agent = builder()
+            .output(output)
+            .tool(latched(
+                "original",
+                OrderingPolicy::Independent,
+                &original,
+                true,
+            ))
+            .tool(latched(
+                "sibling",
+                OrderingPolicy::BatchSequential,
+                &sibling,
+                false,
+            ))
+            .build()
+            .unwrap();
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([mixed(&["original", "sibling"])]))
+            .with_execution(execution.clone(), true);
+        let scope = HistoryScope {
+            thread_id: ThreadId::new("receipt-loss"),
+            lineage_id: LineageId::new("receipt-loss"),
+        };
+        let ordering = execution.ordering(&scope.thread_id);
+        let bindings = host.thread_bindings(&scope).0;
+        let coordinate = async {
+            started(&original).await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            started(&sibling).await;
+            let receipt = ordering.snapshot().entries[0]
+                .receipt
+                .clone()
+                .expect("the sequential wait follows the frozen receipt");
+            if while_validating {
+                sibling.release.notify_one();
+                started(&validator).await;
+            }
+            execution.lose_leases();
+            original.release.notify_one();
+            for _ in 0..100 {
+                if ordering.snapshot().entries[0].owner == ExecutionOwner::Unowned {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let after = &ordering.snapshot().entries[0];
+            assert_eq!(after.owner, ExecutionOwner::Unowned);
+            assert_eq!(after.receipt.as_ref(), Some(&receipt));
+            if while_validating {
+                validator.release.notify_one();
+            } else {
+                sibling.release.notify_one();
+            }
+            receipt
+        };
+        let (result, receipt) = tokio::join!(
+            agent.run((), input(), bindings, RunOverrides::default()),
+            coordinate
+        );
+        let result = result.unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_effect_unresolved")
+        );
+        assert_eq!(
+            validator.calls.load(Ordering::SeqCst),
+            usize::from(while_validating)
+        );
+        let replies = reply_group(&result, 0);
+        assert_eq!(
+            disposition(&replies[0]),
+            &CallDisposition::Output(OutputSettlement::Suppressed)
+        );
+        assert!(
+            matches!(disposition(&replies[1]), CallDisposition::Retained { execution_id } if execution_id == &receipt.execution)
+        );
+        assert_eq!(disposition(&replies[2]), &CallDisposition::Returned);
+    }
 }

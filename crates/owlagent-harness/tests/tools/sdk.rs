@@ -1,0 +1,461 @@
+use std::{collections::BTreeSet, sync::atomic::AtomicBool};
+
+use owlagent_core::{CallArguments, HistoryScope, LineageId, ResponsePart, RunId, ThreadId};
+use owlagent_harness::{
+    capability::{Capability, CapabilityId, CapabilityRequirements},
+    checkpoint::RestoreRequest,
+    run::{AgentContext, EgressPolicy, ModelBinding, RunBindings, RunIdentity, RunUse, StepFacts},
+    tools::{ToolSource, Toolset},
+};
+use owlagent_model::{CancellationToken, ModelFuture, SuspensionRequirements};
+
+use super::*;
+
+fn end_without_value(id: u32) -> Step {
+    Step::Emit(ModelStreamEvent::PartEnd { id, value: None })
+}
+
+fn no_args(name: &str) -> Vec<Step> {
+    vec![
+        call(0, name, false),
+        end_without_value(0),
+        finish(FinishReason::ToolRequest),
+    ]
+}
+
+#[tokio::test]
+async fn omitted_argument_frames_are_empty_objects_only_at_the_decoding_boundary() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let calls = seen.clone();
+    let mut hidden = ToolDeclaration::new("hidden", json!({"type":"object"}));
+    group(&mut hidden);
+    let contract = OutputContract::new(
+        OutputSchema::Tools {
+            declarations: vec![ToolSchemaSpec {
+                name: "answer".into(),
+                schema: json!({"type":"object"}),
+                kind: ToolKind::Function,
+            }],
+            forced_choice: None,
+        },
+        |candidate| match candidate {
+            OutputCandidate::Tool { arguments, .. } if arguments == json!({}) => {
+                Ok("accepted".to_owned())
+            }
+            _ => Err(failure("expected_empty_output")),
+        },
+        |_| Ok(()),
+        |_| None,
+    );
+    let agent = builder()
+        .output(contract)
+        .tool(counting_tool(hidden, &seen, true))
+        .tool(Tool::standalone(
+            ToolDeclaration::new("read", json!({"type":"object"})),
+            |value| {
+                if value == json!({}) {
+                    Ok(value)
+                } else {
+                    Err(failure("not_empty"))
+                }
+            },
+            None,
+            move |_: Value, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            },
+            |()| Ok(Vec::new()),
+        ))
+        .tool(Tool::standalone(
+            ToolDeclaration::new("required", json!({"type":"object","required":["field"]})),
+            |value: Value| {
+                value
+                    .get("field")
+                    .map(|_| value.clone())
+                    .ok_or_else(|| failure("missing_field"))
+            },
+            None,
+            |_, _| Box::pin(async { Ok(()) }),
+            |()| Ok(Vec::new()),
+        ))
+        .build()
+        .unwrap();
+    let invalid = vec![
+        call(0, "read", false),
+        Step::Emit(ModelStreamEvent::PartEnd {
+            id: 0,
+            value: Some(PartValue::Arguments("{".into())),
+        }),
+        finish(FinishReason::ToolRequest),
+    ];
+    let model = model([
+        no_args("list_tool_groups"),
+        no_args("read"),
+        no_args("discover_tools"),
+        no_args("required"),
+        invalid,
+        vec![
+            call(0, "answer", true),
+            end_without_value(0),
+            finish(FinishReason::ToolRequest),
+        ],
+    ]);
+    let host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), false);
+    let result = run(&agent, &host).await;
+    assert_eq!(result.output.as_deref(), Some("accepted"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Returned
+    );
+    for index in 2..=4 {
+        assert!(matches!(
+            &reply_group(&result, index)[0],
+            RequestPart::RetryPrompt { call: Some(_), .. }
+        ));
+    }
+    assert_omitted_arguments_preserved(&result);
+    assert_valid_cut_and_public_history(&result);
+}
+
+fn assert_omitted_arguments_preserved(result: &HarnessRunResult<String>) {
+    let cut = result.checkpoint.latest_candidate().unwrap();
+    let actual: Vec<_> = cut
+        .state()
+        .history
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Response(response) => response.parts.first(),
+            Message::Request(_) => None,
+        })
+        .collect();
+    assert!(
+        actual[..4]
+            .iter()
+            .all(|part| matches!(part, ResponsePart::ToolCall(call) if call.arguments.is_none()))
+    );
+    assert!(
+        matches!(actual[4], ResponsePart::ToolCall(call) if matches!(call.arguments, Some(CallArguments::InvalidRaw(_))))
+    );
+    assert!(matches!(actual[5], ResponsePart::OutputCall(call) if call.arguments.is_none()));
+}
+
+pub(super) fn assert_valid_cut_and_public_history(result: &HarnessRunResult<String>) {
+    let cut = result.checkpoint.latest_candidate().unwrap();
+    let state = cut.state();
+    owlagent_core::validate_history(
+        &state.history.scope,
+        &state.history,
+        &BTreeSet::new(),
+        state.history_evidence.as_ref(),
+    )
+    .unwrap();
+    owlagent_core::validate_history(
+        &result.history.scope,
+        &result.history,
+        &BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn standalone_and_external_construct_for_a_nonunit_agent() {
+    let agent = HarnessBuilder::<String, String>::new("nonunit")
+        .cost_policy(ModelCostPolicy::Disabled)
+        .tool(Tool::standalone(
+            ToolDeclaration::new("read", json!({"type":"object"})),
+            Ok::<Value, _>,
+            None,
+            |_, _| Box::pin(async { Ok(()) }),
+            |()| Ok(Vec::new()),
+        ))
+        .tool(Tool::external(ToolDeclaration::new(
+            "external",
+            json!({"type":"object"}),
+        )))
+        .build()
+        .unwrap();
+    let host = TestHost::new(model([no_args("read"), no_args("external"), text("done")]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let result = agent
+        .run(
+            "dependencies".to_owned(),
+            input(),
+            host.bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Returned
+    );
+    assert!(
+        matches!(disposition(&reply_group(&result, 1)[0]), CallDisposition::Failed(error) if error.code == "deferred_tool_unsupported")
+    );
+}
+
+#[test]
+fn builder_rejects_invalid_static_tool_registrations() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    for declaration in [
+        ToolDeclaration::new("", json!({})),
+        ToolDeclaration::new("invalid", json!(false)),
+    ] {
+        assert!(matches!(
+            builder()
+                .tool(counting_tool(declaration, &calls, true))
+                .build(),
+            Err(owlagent_harness::composition::BuildError::InvalidToolRegistration)
+        ));
+    }
+}
+
+struct ScopedTool {
+    owner: CapabilityId,
+    declared: bool,
+    proxy: bool,
+    revoke: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Capability for ScopedTool {
+    fn id(&self) -> &CapabilityId {
+        &self.owner
+    }
+
+    fn requirements(&self) -> CapabilityRequirements {
+        CapabilityRequirements {
+            grants: self.declared.then(|| "read".into()).into_iter().collect(),
+            ..CapabilityRequirements::default()
+        }
+    }
+
+    fn bind(
+        &self,
+        _: owlagent_harness::run::BindContext<'_>,
+    ) -> Result<owlagent_harness::capability::CapabilityBinding, SafeFailure> {
+        Ok(owlagent_harness::capability::CapabilityBinding::new(false))
+    }
+
+    fn on_run_enter<'a>(
+        &'a self,
+        mut context: AgentContext<'a>,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        *context.scratch::<bool>().unwrap() = true;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn prepare_tools<'a>(
+        &'a self,
+        mut context: AgentContext<'a>,
+        _: &'a StepFacts,
+    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        assert!(*context.scratch::<bool>().unwrap());
+        let mut tool = ToolDeclaration::new("get", json!({"type":"object"}));
+        tool.grant = Some("read".into());
+        if self.proxy {
+            group(&mut tool);
+        }
+        let revoke = self.revoke.clone();
+        let calls = self.calls.clone();
+        Box::pin(async move {
+            Ok(vec![Toolset::default().standalone(
+                tool,
+                move |value| {
+                    revoke.store(true, Ordering::SeqCst);
+                    Ok(value)
+                },
+                None,
+                move |_: Value, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                },
+                |()| Ok(Vec::new()),
+            )])
+        })
+    }
+}
+
+#[tokio::test]
+async fn owner_tools_use_live_scratch_and_require_a_declared_current_grant() {
+    for proxy in [false, true] {
+        for declared in [false, true] {
+            let revoke = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let cap = ScopedTool {
+                owner: CapabilityId::new("scoped"),
+                declared,
+                proxy,
+                revoke: revoke.clone(),
+                calls: calls.clone(),
+            };
+            let turn = if proxy {
+                argument_turn(
+                    "call_tool",
+                    &json!({"group":"files_","name":"get","arguments":{}}),
+                )
+            } else {
+                no_args("get")
+            };
+            let model = model([turn, text("finished")]);
+            let agent = builder().capability(Arc::new(cap)).build().unwrap();
+            let thread = ThreadId::new("scoped");
+            let execution = Arc::new(TestExecution::default());
+            let bindings = RunBindings::new(
+                RunIdentity {
+                    history: HistoryScope {
+                        thread_id: thread.clone(),
+                        lineage_id: LineageId::new("tools"),
+                    },
+                    run_id: RunId::new("scoped"),
+                    principal: "host".into(),
+                },
+                ModelBinding::new(model.clone(), EgressPolicy::LocalOnly),
+                Arc::new({
+                    let revoke = revoke.clone();
+                    move |_, operation| {
+                        !matches!(operation, RunUse::Grant { .. }) || !revoke.load(Ordering::SeqCst)
+                    }
+                }),
+                CancellationToken::new(),
+            )
+            .with_thread_ordering(execution.ordering(&thread))
+            .with_effect_gate(execution);
+            let result = agent
+                .run((), input(), bindings, RunOverrides::default())
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(revoke.load(Ordering::SeqCst), declared);
+            if declared {
+                assert_eq!(result.output.as_deref(), Some("finished"));
+            } else {
+                assert!(
+                    matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_grant_undeclared")
+                );
+                assert_eq!(model.received().len(), 0);
+            }
+        }
+    }
+}
+
+struct ResumeTool {
+    owner: CapabilityId,
+    source_changed: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+    proxy: bool,
+}
+
+impl Capability for ResumeTool {
+    fn id(&self) -> &CapabilityId {
+        &self.owner
+    }
+
+    fn prepare_tools<'a>(
+        &'a self,
+        _: AgentContext<'a>,
+        _: &'a StepFacts,
+    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        let mut tool = ToolDeclaration::new("get", json!({"type":"object"}));
+        let changed = self.source_changed.load(Ordering::SeqCst);
+        tool.source = ToolSource::Named(if changed { "replacement" } else { "original" }.into());
+        tool.permission = if changed {
+            PermissionMode::Allow
+        } else {
+            PermissionMode::Deny
+        };
+        if self.proxy {
+            group(&mut tool);
+        }
+        Box::pin(async move {
+            Ok(vec![Toolset::default().tool(counting_tool(
+                tool,
+                &self.calls,
+                true,
+            ))])
+        })
+    }
+}
+
+#[tokio::test]
+async fn continuation_compares_the_actual_routes_even_when_the_provider_projection_matches() {
+    for proxy in [false, true] {
+        for changed in [false, true] {
+            let source_changed = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let agent = builder()
+                .capability(Arc::new(ResumeTool {
+                    owner: CapabilityId::new("portable"),
+                    source_changed: source_changed.clone(),
+                    calls: calls.clone(),
+                    proxy,
+                }))
+                .build()
+                .unwrap();
+            let (name, arguments) = if proxy {
+                (
+                    "call_tool",
+                    json!({"group":"files_","name":"get","arguments":{}}),
+                )
+            } else {
+                ("get", json!({}))
+            };
+            let model = model([
+                vec![
+                    call(0, name, false),
+                    Step::Emit(ModelStreamEvent::Suspended(SuspensionRequirements {
+                        predecessor: "prior".into(),
+                        continuation: "token".into(),
+                    })),
+                ],
+                vec![close(0, &arguments), finish(FinishReason::ToolRequest)],
+                text("after continuation"),
+            ]);
+            let host = TestHost::new(model.clone())
+                .with_execution(Arc::new(TestExecution::default()), false);
+            let first = agent
+                .run(
+                    (),
+                    input(),
+                    host.checkpoint_bindings().0,
+                    RunOverrides::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
+            let cut = first.checkpoint.latest_candidate().unwrap();
+            let mut request = RestoreRequest::new(cut.clone());
+            request.resume_usage = true;
+            source_changed.store(changed, Ordering::SeqCst);
+            let result = agent
+                .run_from(
+                    (),
+                    request,
+                    host.successor_bindings(&cut).unwrap().0,
+                    RunOverrides::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            if changed {
+                assert!(
+                    matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "checkpoint_tool_routes_changed")
+                );
+                assert_eq!(model.received().len(), 1);
+                assert_eq!(host.evidence().admissions.len(), 1);
+            } else {
+                assert_eq!(result.output.as_deref(), Some("after continuation"));
+                assert!(matches!(
+                    disposition(&reply_group(&result, 0)[0]),
+                    CallDisposition::Denied { .. }
+                ));
+                assert_eq!(model.received().len(), 3);
+                assert_eq!(host.evidence().admissions.len(), 2);
+            }
+        }
+    }
+}

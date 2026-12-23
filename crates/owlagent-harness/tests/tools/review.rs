@@ -305,3 +305,56 @@ async fn required_review_ack_failure_stops_before_validation_and_dispatch() {
     assert_eq!(decode.load(Ordering::SeqCst), 0);
     assert_eq!(dispatch.load(Ordering::SeqCst), 0);
 }
+
+struct PendingReview(TestHost);
+
+impl GenerationAdmission for PendingReview {
+    fn admit(
+        &self,
+        request: GenerationAdmissionRequest,
+    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+        if request.reason == NewGenerationReason::Review {
+            Box::pin(std::future::pending())
+        } else {
+            self.0.admit(request)
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfenced_review_timeout_is_fatal_and_preserves_pending_admission() {
+    let dispatch = Arc::new(AtomicUsize::new(0));
+    let mut tool = ToolDeclaration::new("work", json!({"type":"object"}));
+    tool.permission = PermissionMode::Review;
+    let agent = builder()
+        .output(output_contract())
+        .tool(counting_tool(tool, &dispatch, true))
+        .build()
+        .unwrap();
+    let model = model([super::batch::mixed(&["work"])]);
+    let host =
+        TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let bindings = host
+        .bindings()
+        .0
+        .with_model_call_check(Arc::new(PendingReview(host)))
+        .with_tool_reviewer(ToolReviewer {
+            timeout: Duration::from_secs(1),
+            ..ToolReviewer::default()
+        });
+    let result = agent
+        .run((), input(), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "model_call_check_failed")
+    );
+    assert_eq!(result.pending.unfenced.len(), 1);
+    assert!(result.pending.unfenced[0].1.is_none());
+    assert_eq!(model.received().len(), 1);
+    assert_eq!(dispatch.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Output(OutputSettlement::Suppressed)
+    );
+}

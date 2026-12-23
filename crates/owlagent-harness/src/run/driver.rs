@@ -73,7 +73,7 @@ pub(super) struct RunDriver {
     withdrawn_inputs: Vec<InputKey>,
     companions: Vec<BlobRef>,
     extensions: BTreeMap<String, serde_json::Value>,
-    continuation: Option<(GenerationBinding, GenerationPath)>,
+    continuation: Option<RestoringGeneration>,
     usage_start: u64,
     continuation_usage: Option<(ContributionKey, Usage)>,
     pub(super) continuation_accounting: bool,
@@ -305,6 +305,7 @@ impl RunDriver {
         let restore::DetachedRestore {
             mut state,
             suspension,
+            routes,
             public_parts,
         } = restore::prepare(&plan, &request).await?;
         let capabilities = std::mem::take(&mut state.capabilities);
@@ -331,7 +332,10 @@ impl RunDriver {
             Frontier::ReadyForModel {
                 reason: NextModel::OutputRetry
             }
-        ) {
+        ) || routes
+            .as_ref()
+            .is_some_and(|routes| routes.reason == NextModel::OutputRetry)
+        {
             NewGenerationReason::OutputRetry
         } else {
             NewGenerationReason::Primary
@@ -391,9 +395,6 @@ impl RunDriver {
         }
         self.preflight(&plan.live)?;
         if let Some(suspension) = suspension {
-            let mut binding = self.generation_binding(&plan.live);
-            binding.response = suspension.assembler().response_id().clone();
-            binding.contribution = suspension.contribution().clone();
             if plan
                 .live
                 .configuration
@@ -403,8 +404,11 @@ impl RunDriver {
             {
                 return Err(usage_limit());
             }
-            let proof = restore::rebind(&plan.live, &request.cut, suspension, &binding).await?;
-            self.continuation = Some((binding, GenerationPath::ProviderContinuation(proof)));
+            self.continuation = Some(RestoringGeneration {
+                cut: request.cut,
+                suspension,
+                routes,
+            });
         }
         plan.bind(capabilities)
     }
@@ -629,12 +633,22 @@ impl RunDriver {
         } = self.prepare(run, step).await?;
         self.protect_request(run.live(), run.state(), step).await?;
         let continued = self.continuation.is_some();
-        let (binding, path) = self.continuation.take().unwrap_or_else(|| {
-            (
-                self.generation_binding(run.live()),
-                GenerationPath::NewGeneration(step.reason),
-            )
-        });
+        let mut binding = self.generation_binding(run.live());
+        let path = if let Some(restore) = self.continuation.take() {
+            if restore.routes.as_ref().map_or_else(
+                || surface.has_targets(),
+                |routes| routes.digest != surface.route_digest(),
+            ) {
+                return Err(state_failure("checkpoint_tool_routes_changed").into());
+            }
+            binding.response = restore.suspension.assembler().response_id().clone();
+            binding.contribution = restore.suspension.contribution().clone();
+            let proof =
+                restore::rebind(run.live(), &restore.cut, restore.suspension, &binding).await?;
+            GenerationPath::ProviderContinuation(proof)
+        } else {
+            GenerationPath::NewGeneration(step.reason)
+        };
         let mut attempt = AttemptFacts {
             step: step.ordinal,
             attempt: binding.attempt.clone(),
@@ -711,6 +725,10 @@ impl RunDriver {
                     &self.identity.history,
                     &suspension,
                     std::mem::take(&mut self.public_parts),
+                    restore::SuspendedRoutes {
+                        digest: surface.route_digest(),
+                        reason: checkpoint_reason(self.next_reason),
+                    },
                 )?);
                 self.recovery.lock().pending.suspension = Some(suspension);
                 self.save(run.live(), run.state(), Frontier::Waiting)
@@ -789,11 +807,7 @@ impl RunDriver {
                 live,
                 state,
                 Frontier::ReadyForModel {
-                    reason: if step.reason == NewGenerationReason::OutputRetry {
-                        NextModel::OutputRetry
-                    } else {
-                        NextModel::Primary
-                    },
+                    reason: checkpoint_reason(step.reason),
                 },
             )
             .await?;
@@ -852,13 +866,8 @@ impl RunDriver {
         };
         let observed = run.hooks(Entry::Response(&facts), None).await;
         let decision = self.acceptance(&candidate, surface, observed, native_observed);
-        if let Ok(batch) = &decision {
-            self.append_response(
-                candidate.id.clone(),
-                candidate.parts.clone(),
-                candidate.metadata.provider_response_id.clone(),
-                ResponseStatus::Accepted,
-            );
+        let decision = decision.map(|(response, batch)| {
+            self.history.messages.push(Message::Response(response));
             if !batch.slots().is_empty() {
                 self.history_evidence = Some(FrontierEvidence::Interrupted {
                     scope: self.identity.history.clone(),
@@ -875,7 +884,7 @@ impl RunDriver {
                         .collect(),
                 });
             }
-        }
+        });
         self.emit(
             HarnessObservation::ModelResponse {
                 response: candidate.id.clone(),
@@ -894,7 +903,7 @@ impl RunDriver {
         surface: &PreparedSurface,
         observed: Result<(), SafeFailure>,
         native_observed: bool,
-    ) -> Result<CallBatch, SafeFailure> {
+    ) -> Result<(ModelResponse, CallBatch), SafeFailure> {
         let has_slots = candidate.parts.iter().any(|part| {
             matches!(
                 part,
@@ -946,17 +955,18 @@ impl RunDriver {
         }
         observed?;
         match candidate.finish_reason {
-            FinishReason::Stop | FinishReason::ToolRequest => CallBatch::from_response(
-                self.identity.history.clone(),
-                &ModelResponse {
+            FinishReason::Stop | FinishReason::ToolRequest => {
+                let response = ModelResponse {
                     id: candidate.id.clone(),
                     parts: candidate.parts.clone(),
                     status: ResponseStatus::Accepted,
                     provider_response_id: candidate.metadata.provider_response_id.clone(),
                     annotations: BTreeMap::new(),
-                },
-            )
-            .map_err(|_| state_failure("model_call_batch_invalid")),
+                };
+                let batch = CallBatch::from_response(self.identity.history.clone(), &response)
+                    .map_err(|_| state_failure("model_call_batch_invalid"))?;
+                Ok((response, batch))
+            }
             FinishReason::OutputLimit => Err(failure(
                 ErrorKind::OutputOrLimit,
                 "model_output_limit",
@@ -1187,6 +1197,20 @@ fn header(identity: &RunIdentity, sequence: &mut u64, occurred_at: OffsetDateTim
     }
 }
 
+fn checkpoint_reason(reason: NewGenerationReason) -> NextModel {
+    if reason == NewGenerationReason::OutputRetry {
+        NextModel::OutputRetry
+    } else {
+        NextModel::Primary
+    }
+}
+
+struct RestoringGeneration {
+    cut: std::sync::Arc<crate::checkpoint::CheckpointCandidate>,
+    suspension: Box<owlagent_model::ProviderSuspension>,
+    routes: Option<restore::SuspendedRoutes>,
+}
+
 struct PreparedStep<S = PreparedSurface> {
     surface: S,
     request: PreparedModelRequest,
@@ -1270,12 +1294,12 @@ fn public_request_part(part: &RequestPart) -> Option<RequestPart> {
             annotations: BTreeMap::new(),
         }),
         RequestPart::RetryPrompt {
-            call,
+            call: None,
             source,
             content,
             ..
         } => Some(RequestPart::RetryPrompt {
-            call: call.clone(),
+            call: None,
             source: *source,
             content: copy_content(content),
             annotations: BTreeMap::new(),

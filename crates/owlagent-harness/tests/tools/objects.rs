@@ -1,4 +1,6 @@
-use std::{collections::HashMap, time::SystemTime};
+use std::{collections::HashMap, sync::atomic::AtomicBool, time::SystemTime};
+
+use tokio::sync::Notify;
 
 use bytes::Bytes;
 use owlagent_core::{EffectDisposition, ObjectRef, TerminalEffectOutcome};
@@ -6,7 +8,7 @@ use owlagent_harness::{
     checkpoint::{BoundaryKind, Frontier},
     run::HostConfiguration,
     testing::GateFault,
-    tools::{ObjectExport, ObjectRefTools},
+    tools::{ObjectExport, ToolSource},
 };
 use owlagent_storage::{
     StoreError, StoreFuture,
@@ -20,11 +22,17 @@ use super::*;
 const PAYLOAD: &str = "abcdefghijklmno";
 const ENCODED: &str = "YWJjZGVmZ2hpamtsbW5v";
 
-#[derive(Clone, Copy)]
 enum Fault {
     None,
     Corrupt,
     ReadFailure,
+    Pause(Arc<ReadPause>),
+}
+
+#[derive(Default)]
+struct ReadPause {
+    started: Notify,
+    release: Notify,
 }
 
 struct Counted {
@@ -46,10 +54,15 @@ impl ObjectStore for Counted {
     fn read<'a>(&'a self, reference: &'a ObjectRef) -> StoreFuture<'a, Bytes> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            match self.fault {
+            match &self.fault {
                 Fault::Corrupt => Ok(Bytes::from_static(b"abcdefghijklmnp")),
                 Fault::ReadFailure => Err(StoreError::Unavailable),
                 Fault::None => self.inner.read(reference).await,
+                Fault::Pause(pause) => {
+                    pause.started.notify_one();
+                    pause.release.notified().await;
+                    self.inner.read(reference).await
+                }
             }
         })
     }
@@ -99,13 +112,12 @@ async fn export(
     if wrong_catalog {
         reference.catalog_id = "wrong-catalog".into();
     }
-    let export = ObjectExport {
-        store: store.clone(),
-        references: HashMap::from([(uri.clone(), reference)]),
-        max_dispatch_bytes: cap,
-        rules: ObjectRefTools::default(),
-        authorize: Arc::new(|_, target, _| target == "tool/native/store"),
-    };
+    let export = ObjectExport::from_references(
+        store.clone(),
+        HashMap::from([(uri.clone(), reference)]),
+        cap,
+        Arc::new(|_, target, _| target == "tool/native/store"),
+    );
     (store, export, uri.to_string())
 }
 
@@ -129,7 +141,26 @@ fn tool(
     export_on: bool,
     projection_failure: bool,
 ) -> Tool<()> {
+    tool_for_source(
+        counts,
+        ToolSource::Native,
+        mode,
+        forwarded,
+        export_on,
+        projection_failure,
+    )
+}
+
+fn tool_for_source(
+    counts: &Arc<Counts>,
+    source: ToolSource,
+    mode: PermissionMode,
+    forwarded: bool,
+    export_on: bool,
+    projection_failure: bool,
+) -> Tool<()> {
     let mut declaration = ToolDeclaration::new("store", json!({"type":"object"}));
+    declaration.source = source;
     declaration.permission = mode;
     declaration.supports_object_refs = export_on;
     if forwarded {
@@ -514,4 +545,187 @@ async fn direct_reference_cap_and_disclosure_preserve_the_real_completion() {
             assert_effect_succeeded(&result, &execution);
         }
     }
+}
+
+#[tokio::test]
+async fn equally_specific_allow_globs_deny_until_a_stronger_match() {
+    for mcp in [false, true] {
+        for narrower in [None, Some("st*"), Some("store")] {
+            let (store, mut export, uri) = export(Fault::None, 4096, false).await;
+            let (source, identity) = if mcp {
+                (ToolSource::Mcp("x".into()), "mcp/x/store")
+            } else {
+                (ToolSource::Native, "tool/native/store")
+            };
+            export.authorize = Arc::new(move |_, target, _| target == identity);
+            for rule in [Some("s*"), Some("*e"), narrower].into_iter().flatten() {
+                if mcp {
+                    export.rules.mcp.insert(format!("mcp/x/{rule}"), true);
+                } else {
+                    export
+                        .rules
+                        .native
+                        .insert(("native".into(), rule.into()), true);
+                }
+            }
+            let counts = Arc::new(Counts::default());
+            let agent = builder()
+                .tool(tool_for_source(
+                    &counts,
+                    source,
+                    PermissionMode::Allow,
+                    false,
+                    true,
+                    false,
+                ))
+                .build()
+                .unwrap();
+            let host = TestHost::new(model([
+                argument_turn("store", &arguments(&uri)),
+                text("done"),
+            ]))
+            .with_execution(Arc::new(TestExecution::default()), false);
+            let result = agent
+                .run(
+                    (),
+                    input(),
+                    host.bindings().0.with_tool_object_export(export),
+                    RunOverrides::default(),
+                )
+                .await
+                .unwrap();
+            let expected = usize::from(narrower.is_some());
+            assert_eq!(store.reads.load(Ordering::SeqCst), expected);
+            assert_eq!(counts.dispatch.load(Ordering::SeqCst), expected);
+            if narrower.is_none() {
+                assert!(
+                    matches!(disposition(&reply_group(&result, 0)[0]), CallDisposition::Failed(error) if error.code == "object_refs_disabled")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn revocation_during_payload_read_prevents_dispatch_without_a_second_read() {
+    let pause = Arc::new(ReadPause::default());
+    let (store, mut export, uri) = export(Fault::Pause(pause.clone()), 4096, false).await;
+    let allowed = Arc::new(AtomicBool::new(true));
+    export.authorize = Arc::new({
+        let allowed = allowed.clone();
+        move |_, _, _| allowed.load(Ordering::SeqCst)
+    });
+    let counts = Arc::new(Counts::default());
+    let agent = builder()
+        .tool(tool(&counts, PermissionMode::Allow, false, true, false))
+        .build()
+        .unwrap();
+    let execution = Arc::new(TestExecution::default());
+    let host = TestHost::new(model([
+        argument_turn("store", &arguments(&uri)),
+        text("done"),
+    ]))
+    .with_execution(execution.clone(), false);
+    let (result, ()) = tokio::join!(
+        agent.run(
+            (),
+            input(),
+            host.bindings().0.with_tool_object_export(export),
+            RunOverrides::default()
+        ),
+        async {
+            pause.started.notified().await;
+            allowed.store(false, Ordering::SeqCst);
+            pause.release.notify_one();
+        }
+    );
+    let result = result.unwrap();
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.decode.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.dispatch.load(Ordering::SeqCst), 0);
+    let entry = &execution
+        .ordering(&result.history.scope.thread_id)
+        .snapshot()
+        .entries[0];
+    assert_eq!(
+        entry.operations[0].disposition,
+        Some(EffectDisposition::NotDispatched)
+    );
+}
+
+#[tokio::test]
+async fn owner_store_and_export_conflict_in_either_binding_order() {
+    let (_, export, _) = export(Fault::None, 4096, false).await;
+    let (other, _, _) = self::export(Fault::None, 4096, false).await;
+    let owner = owlagent_harness::capability::CapabilityId::new("test-owner");
+    for export_first in [false, true] {
+        let host = TestHost::new(model([text("done")]));
+        let bindings = host.bindings().0;
+        let bindings = if export_first {
+            bindings
+                .with_owner_object_export(owner.clone(), export.clone())
+                .with_object_store(owner.clone(), other.clone())
+        } else {
+            bindings
+                .with_object_store(owner.clone(), other.clone())
+                .with_owner_object_export(owner.clone(), export.clone())
+        };
+        let agent = builder().build().unwrap();
+        let result = agent
+            .run((), input(), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_object_store_mismatch")
+        );
+    }
+}
+
+#[tokio::test]
+async fn export_resolver_observes_a_catalog_mapping_added_after_binding() {
+    let (store, mut export, uri) = export(Fault::None, 4096, false).await;
+    let locator = uri.parse().unwrap();
+    let reference = (export.resolve)(&locator).unwrap();
+    let catalog = Arc::new(std::sync::Mutex::new(HashMap::<ObjectUri, ObjectRef>::new()));
+    export.resolve = Arc::new({
+        let catalog = catalog.clone();
+        move |locator| catalog.lock().unwrap().get(locator).cloned()
+    });
+    let publish = Tool::standalone(
+        ToolDeclaration::new("publish", json!({"type":"object"})),
+        Ok::<Value, _>,
+        None,
+        move |_, _| {
+            catalog
+                .lock()
+                .unwrap()
+                .insert(locator.clone(), reference.clone());
+            Box::pin(async { Ok(()) })
+        },
+        |()| Ok(Vec::new()),
+    );
+    let counts = Arc::new(Counts::default());
+    let agent = builder()
+        .tool(publish)
+        .tool(tool(&counts, PermissionMode::Allow, false, true, false))
+        .build()
+        .unwrap();
+    let host = TestHost::new(model([
+        argument_turn("publish", &json!({})),
+        argument_turn("store", &arguments(&uri)),
+        text("done"),
+    ]))
+    .with_execution(Arc::new(TestExecution::default()), false);
+    let result = agent
+        .run(
+            (),
+            input(),
+            host.bindings().0.with_tool_object_export(export),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    assert_eq!(counts.dispatch.load(Ordering::SeqCst), 1);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
 }

@@ -149,7 +149,7 @@ pub trait Capability: Send + Sync {
     /// Contribute owned registrations for this step. No sibling inventory is visible here.
     fn prepare_tools<'a>(
         &'a self,
-        _context: crate::run::BindContext<'a>,
+        _context: AgentContext<'a>,
         _facts: &'a crate::run::StepFacts,
     ) -> ModelFuture<'a, Result<Vec<crate::tools::Toolset>, SafeFailure>> {
         Box::pin(std::future::ready(Ok(Vec::new())))

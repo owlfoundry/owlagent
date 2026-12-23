@@ -41,6 +41,7 @@ pub(crate) type Materialize =
     Box<dyn FnOnce() -> ModelFuture<'static, Result<Dispatch, SafeFailure>> + Send>;
 pub(super) type ForegroundWait = ModelFuture<'static, (u64, EffectEvidence)>;
 pub(crate) type Cleanup = Box<dyn FnOnce() -> ModelFuture<'static, ()> + Send>;
+pub(crate) type DispatchCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// The already authorized and validated real target. Construction is confined to tool
 /// preparation (or the conformance fixture), never a new registry or public dispatch surface.
@@ -51,7 +52,8 @@ pub(crate) struct PreparedInvocation {
     pub(crate) release_at: Option<Instant>,
     pub(crate) enclosing: Option<Arc<ExecutionLease>>,
     pub(crate) materialize: Materialize,
-    pub(crate) authorize: Box<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) authorize: DispatchCheck,
+    pub(crate) authorize_objects: Option<DispatchCheck>,
     pub(crate) cleanup: Cleanup,
 }
 
@@ -67,7 +69,8 @@ struct OperationTask {
     authority: Arc<RunAuthority>,
     enclosing_run: Option<CancellationToken>,
     materialize: Materialize,
-    authorize: Box<dyn Fn() -> bool + Send + Sync>,
+    authorize: DispatchCheck,
+    authorize_objects: Option<DispatchCheck>,
     cleanup: Cleanup,
 }
 
@@ -172,6 +175,7 @@ impl RunDriver {
             enclosing,
             materialize,
             authorize,
+            authorize_objects,
             cleanup,
         } = invocation;
         if !self.effect_slot_open(&effect)
@@ -225,6 +229,7 @@ impl RunDriver {
             enclosing_run: enclosing.as_ref().map(|_| live.cancellation.clone()),
             materialize,
             authorize,
+            authorize_objects,
             cleanup,
         };
         let scope = OwnedInvocation::new(move |lease| Box::pin(task.execute(activation, lease)));
@@ -354,6 +359,16 @@ impl RunDriver {
         live: &LiveRun,
         call: &CallKey,
         positions: &[u64],
+    ) -> Result<(), SafeFailure> {
+        let reply = self.slot_resolution(live, call, positions)?;
+        self.settle_reply(reply)
+    }
+
+    pub(super) fn slot_resolution(
+        &self,
+        live: &LiveRun,
+        call: &CallKey,
+        positions: &[u64],
     ) -> Result<CallReply, SafeFailure> {
         let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &self.history_evidence else {
             return Err(state_failure("prepared_history_invalid"));
@@ -362,9 +377,7 @@ impl RunDriver {
             .iter()
             .find(|slot| &slot.key == call)
             .ok_or_else(|| state_failure("prepared_history_invalid"))?;
-        let reply = slot_reply(live, slot.clone(), Some(positions));
-        self.settle_reply(reply.clone())?;
-        Ok(reply)
+        Ok(slot_reply(live, slot.clone(), Some(positions)))
     }
 
     pub(super) fn settle_reply(&mut self, reply: CallReply) -> Result<(), SafeFailure> {
@@ -962,6 +975,7 @@ impl OperationTask {
             enclosing_run,
             materialize,
             authorize,
+            authorize_objects,
             cleanup,
         } = self;
         let activation = tokio::select! {
@@ -1010,9 +1024,21 @@ impl OperationTask {
                         Err(disposition) => EffectEvidence::operation(disposition),
                         Ok(()) => match owner_wait(&lease, materialize()).await {
                             Some(Ok(dispatch)) => {
-                                match permit.dispatch(&intent, current, || {
-                                    dispatch(intent.effect.clone(), lease.cancellation().clone())
-                                }) {
+                                match permit.dispatch(
+                                    &intent,
+                                    || {
+                                        current()
+                                            && authorize_objects
+                                                .as_ref()
+                                                .is_none_or(|check| check())
+                                    },
+                                    || {
+                                        dispatch(
+                                            intent.effect.clone(),
+                                            lease.cancellation().clone(),
+                                        )
+                                    },
+                                ) {
                                     Ok(effect) => owner_wait(&lease, effect)
                                         .await
                                         .map_or_else(unknown_effect, |evidence| {

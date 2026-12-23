@@ -18,12 +18,32 @@ use super::{ObjectFields, ToolSource};
 #[derive(Clone)]
 pub struct ObjectExport {
     pub store: Arc<dyn ObjectStore>,
-    pub references: HashMap<ObjectUri, ObjectRef>,
+    pub resolve: Arc<ObjectExportResolver>,
     pub max_dispatch_bytes: usize,
     pub rules: ObjectRefTools,
     pub authorize: Arc<ObjectExportAuthority>,
 }
 
+impl ObjectExport {
+    /// Bind a fixed catalog mapping. Use `resolve` directly for objects added during a Run.
+    #[must_use]
+    pub fn from_references(
+        store: Arc<dyn ObjectStore>,
+        references: HashMap<ObjectUri, ObjectRef>,
+        max_dispatch_bytes: usize,
+        authorize: Arc<ObjectExportAuthority>,
+    ) -> Self {
+        Self {
+            store,
+            resolve: Arc::new(move |uri| references.get(uri).cloned()),
+            max_dispatch_bytes,
+            rules: ObjectRefTools::default(),
+            authorize,
+        }
+    }
+}
+
+pub type ObjectExportResolver = dyn Fn(&ObjectUri) -> Option<ObjectRef> + Send + Sync;
 pub type ObjectExportAuthority = dyn Fn(&ObjectRef, &str, &OperationId) -> bool + Send + Sync;
 
 #[derive(Clone, Debug, Default)]
@@ -79,7 +99,7 @@ fn choose<'a>(rules: impl Iterator<Item = (&'a str, bool)>, value: &str) -> Opti
         let count = rule.chars().filter(|character| *character != '*').count();
         best = match best {
             Some((n, old)) if n > count => Some((n, old)),
-            Some((n, old)) if n == count => Some((n, old && allow)),
+            Some((n, _)) if n == count => Some((n, false)),
             _ => Some((count, allow)),
         };
     }
@@ -165,27 +185,25 @@ impl ObjectPlan {
                 let locator: ObjectUri = uri
                     .parse()
                     .map_err(|_| object_error("object_ref_invalid"))?;
-                let reference = export
-                    .references
-                    .get(&locator)
+                let reference = (export.resolve)(&locator)
                     .filter(|reference| reference.object_id == locator.object_id())
                     .ok_or_else(|| object_error("object_ref_unavailable"))?;
-                if !plan.objects.contains_key(reference) {
-                    if !(export.authorize)(reference, target, operation) {
+                if !plan.objects.contains_key(&reference) {
+                    if !(export.authorize)(&reference, target, operation) {
                         return Err(object_error("object_export_denied"));
                     }
                     let info = export
                         .store
-                        .info(reference)
+                        .info(&reference)
                         .await
                         .map_err(|_| object_error("object_ref_unavailable"))?;
-                    if info.reference != *reference || !valid_digest(&info.sha256) {
+                    if info.reference != reference || !valid_digest(&info.sha256) {
                         return Err(object_error("object_integrity_failed"));
                     }
                     plan.objects.insert(reference.clone(), info);
                 }
                 plan.uris.insert(uri.clone(), reference.clone());
-                reference.clone()
+                reference
             };
             let length =
                 usize::try_from(plan.objects[&reference].byte_size).map_err(|_| size_error())?;
@@ -207,6 +225,18 @@ impl ObjectPlan {
             .iter()
             .map(|(uri, reference)| (uri.as_str(), &self.objects[reference]))
             .collect()
+    }
+
+    pub(crate) fn dispatch_check(&self) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+        let export = self.export.clone()?;
+        let references: Vec<_> = self.objects.keys().cloned().collect();
+        let target = self.target.clone();
+        let operation = self.operation.clone();
+        Some(move || {
+            references
+                .iter()
+                .all(|reference| (export.authorize)(reference, &target, &operation))
+        })
     }
 
     /// Runs in the operation owner after a permit, before its synchronous dispatch fence.

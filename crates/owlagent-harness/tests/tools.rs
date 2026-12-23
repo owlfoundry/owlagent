@@ -23,10 +23,14 @@ use serde_json::{Value, json};
 
 #[path = "tools/batch.rs"]
 mod batch;
+#[path = "tools/effects.rs"]
+mod effects;
 #[path = "tools/objects.rs"]
 mod objects;
 #[path = "tools/review.rs"]
 mod review;
+#[path = "tools/sdk.rs"]
+mod sdk;
 
 fn input() -> RunInput {
     RunInput {
@@ -108,16 +112,20 @@ fn output_turn(value: &str) -> Vec<Step> {
     ]
 }
 
+fn output_schema() -> OutputSchema {
+    OutputSchema::Tools {
+        declarations: vec![ToolSchemaSpec {
+            name: "answer".into(),
+            schema: json!({"type":"object", "description":"Return the business answer.", "properties":{"answer":{"type":"string"}}, "required":["answer"]}),
+            kind: ToolKind::Function,
+        }],
+        forced_choice: None,
+    }
+}
+
 fn output_contract() -> OutputContract<String> {
     OutputContract::new(
-        OutputSchema::Tools {
-            declarations: vec![ToolSchemaSpec {
-                name: "answer".into(),
-                schema: json!({"type":"object", "description":"Return the business answer.", "properties":{"answer":{"type":"string"}}, "required":["answer"]}),
-                kind: ToolKind::Function,
-            }],
-            forced_choice: None,
-        },
+        output_schema(),
         |candidate| match candidate {
             OutputCandidate::Tool { arguments, .. } => arguments["answer"]
                 .as_str()
@@ -271,6 +279,7 @@ async fn invalid_first_output_retries_without_falling_through_and_function_text_
     let result = run(&agent, &host).await;
     assert_eq!(result.output.as_deref(), Some("final"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    sdk::assert_valid_cut_and_public_history(&result);
     let replies = reply_group(&result, 0);
     assert!(
         matches!(&replies[0], RequestPart::RetryPrompt { call: Some(call), .. } if call.ordinal == 0)
@@ -472,7 +481,7 @@ impl owlagent_harness::capability::Capability for RotatingTools {
 
     fn prepare_tools<'a>(
         &'a self,
-        context: owlagent_harness::run::BindContext<'a>,
+        context: owlagent_harness::run::AgentContext<'a>,
         step: &'a owlagent_harness::run::StepFacts,
     ) -> owlagent_model::ModelFuture<'a, Result<Vec<owlagent_harness::tools::Toolset>, SafeFailure>>
     {

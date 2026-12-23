@@ -5,6 +5,8 @@ use std::{
 
 use owlagent_core::SafeFailure;
 use owlagent_model::{ToolSchemaSpec, TransientInstruction};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::capability::CapabilityId;
 
@@ -22,6 +24,7 @@ pub(crate) struct Candidate {
     pub(crate) owner: CapabilityId,
     pub(crate) allows_dependencies: bool,
     pub(crate) allows_objects: bool,
+    pub(crate) grant_declared: bool,
 }
 
 pub(crate) struct Target {
@@ -76,6 +79,9 @@ impl PreparedSurface {
             let candidate = &target.candidate;
             let d = &candidate.tool.declaration;
             candidate.tool.check()?;
+            if !candidate.grant_declared {
+                return Err(binding("tool_grant_undeclared"));
+            }
             if d.supports_object_refs && !candidate.allows_objects {
                 return Err(binding("object_export_owner_denied"));
             }
@@ -146,6 +152,27 @@ impl PreparedSurface {
     pub(crate) fn control(&self, name: &str) -> Option<Control> {
         self.controls.get(name).copied()
     }
+    pub(crate) fn has_targets(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
+    /// The provider projection does not identify the actual callable behind a direct or proxy name.
+    /// This separate digest binds accepted routes; compiled behavior changes use the tool version.
+    pub(crate) fn route_digest(&self) -> String {
+        let direct: Vec<_> = self
+            .direct
+            .iter()
+            .map(|(name, index)| (name, self.targets[*index].contract()))
+            .collect();
+        let grouped: Vec<_> = self
+            .grouped
+            .iter()
+            .map(|(pair, index)| (pair, self.targets[*index].contract()))
+            .collect();
+        let routes = serde_json::to_vec(&(direct, grouped)).expect("tool routes are serializable");
+        hex::encode(Sha256::digest(routes))
+    }
+
     pub(crate) fn output(&self, name: &str) -> bool {
         self.outputs.contains(name)
     }
@@ -157,6 +184,24 @@ impl PreparedSurface {
     }
     pub(crate) fn directory(&self) -> &Directory {
         &self.directory
+    }
+}
+
+impl Target {
+    fn contract(&self) -> Value {
+        let candidate = &self.candidate;
+        let tool = &candidate.tool;
+        let d = &tool.declaration;
+        json!({
+            "owner": candidate.owner.as_str(), "identity": self.identity,
+            "source": d.source, "name": d.name, "version": d.version, "schema": d.schema,
+            "presentation": d.presentation, "permission": self.permission, "grant": d.grant,
+            "local_handler": tool.validate.is_some(), "uses_dependencies": tool.dependencies.is_some(),
+            "ordering": d.ordering, "transferable": d.transferable, "release_after": d.release_after,
+            "retry_limit": d.retry_limit, "required": d.required,
+            "object_fields": tool.fields, "supports_object_refs": d.supports_object_refs,
+            "max_dispatch_bytes": d.max_dispatch_bytes, "max_result_bytes": d.max_result_bytes,
+        })
     }
 }
 
@@ -368,7 +413,7 @@ mod tests {
             .into_iter()
             .map(|name| format!("managed/{name}"))
             .collect();
-        let tool = Tool::standalone(
+        let tool = Tool::<()>::standalone(
             declaration,
             Ok::<Value, _>,
             None,
@@ -380,6 +425,7 @@ mod tests {
             owner: CapabilityId::new(NATIVE_OWNER),
             allows_dependencies: true,
             allows_objects: true,
+            grant_declared: true,
         }
     }
 

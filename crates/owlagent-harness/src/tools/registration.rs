@@ -14,14 +14,14 @@ use crate::{composition::DependencyValue, failure};
 
 use super::{OrderingPolicy, PermissionMode};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ToolGroup {
     pub name: String,
     pub description: String,
 }
 
 /// Provider presentation does not change policy identity.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ToolPresentation {
     pub rename: Option<String>,
     pub prefix: String,
@@ -29,7 +29,7 @@ pub struct ToolPresentation {
     pub instructions: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub enum ToolSource {
     #[default]
     Native,
@@ -256,9 +256,7 @@ impl<D: Any + Send + Sync> Tool<D> {
         self.erased.redact = Arc::new(redact);
         self
     }
-}
 
-impl Tool<()> {
     pub fn standalone<A, R>(
         declaration: ToolDeclaration,
         decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
@@ -308,6 +306,36 @@ impl Toolset {
     pub fn tool<D>(mut self, tool: Tool<D>) -> Self {
         self.0.push(tool.erased);
         self
+    }
+
+    #[must_use]
+    pub fn standalone<A, R>(
+        self,
+        declaration: ToolDeclaration,
+        decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
+        fields: Option<ObjectFields<A>>,
+        invoke: impl Fn(A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+        project: impl Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: Serialize + Send + 'static,
+        R: Send + 'static,
+    {
+        self.tool(Tool::<()>::standalone(
+            declaration,
+            decode,
+            fields,
+            invoke,
+            project,
+        ))
+    }
+
+    #[must_use]
+    pub fn external(self, declaration: ToolDeclaration) -> Self {
+        self.tool(Tool::<()>::external(declaration))
     }
 }
 

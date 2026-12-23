@@ -206,19 +206,12 @@ impl BindPlan {
             &*bindings.authority,
             &core.models.profile_limits,
         )?;
-        let selected = preflight_owners(
-            &core.capabilities,
-            &mut bindings.resources,
-            configuration.limits().allowed_hosts.as_ref(),
-        )?;
-        for (index, resources) in &selected {
-            let owner = &core.capabilities[*index];
-            if let Some(export) = bindings.object_exports.get(&owner.id)
-                && owner.requirements.object_store.declared()
-                && resources
-                    .object_store
-                    .as_ref()
-                    .is_none_or(|store| !std::sync::Arc::ptr_eq(store, &export.store))
+        for (owner, export) in &bindings.object_exports {
+            if bindings
+                .resources
+                .get(owner)
+                .and_then(|resources| resources.object_store.as_ref())
+                .is_none_or(|store| !std::sync::Arc::ptr_eq(store, &export.store))
             {
                 return Err(binding_failure(
                     "tool_object_store_mismatch",
@@ -226,6 +219,11 @@ impl BindPlan {
                 ));
             }
         }
+        let selected = preflight_owners(
+            &core.capabilities,
+            &mut bindings.resources,
+            configuration.limits().allowed_hosts.as_ref(),
+        )?;
         bindings.checkpoint.active_codecs = selected
             .iter()
             .filter_map(|(index, _)| {
@@ -490,32 +488,38 @@ impl EnteredRun {
                 owner: CapabilityId::new(NATIVE_OWNER),
                 allows_dependencies: true,
                 allows_objects: true,
+                grant_declared: true,
             })
             .collect();
         for bound in &mut self.0.owners {
             let owner = &core.capabilities[bound.index];
-            let context = BindContext {
+            let context = AgentContext {
                 owner,
                 live,
                 resources: &bound.resources,
-                state: &self.0.state,
+                state: &mut self.0.state,
+                scratch: bound.scratch.as_mut(),
+                cancellation: &live.cancellation,
+                deadline,
             };
             let toolsets = tokio::select! {
                 biased;
                 error = interrupted(&live.cancellation, deadline) => return Err(error),
                 result = owner.hooks.prepare_tools(context, step) => result?,
             };
-            candidates.extend(
-                toolsets
-                    .into_iter()
-                    .flat_map(|set| set.0)
-                    .map(|tool| Candidate {
-                        tool,
-                        owner: owner.id.clone(),
-                        allows_dependencies: owner.requirements.dependencies,
-                        allows_objects: owner.requirements.object_store.declared(),
-                    }),
-            );
+            candidates.extend(toolsets.into_iter().flat_map(|set| set.0).map(|tool| {
+                Candidate {
+                    grant_declared: tool
+                        .declaration
+                        .grant
+                        .as_ref()
+                        .is_none_or(|grant| owner.requirements.grants.contains(grant)),
+                    tool,
+                    owner: owner.id.clone(),
+                    allows_dependencies: owner.requirements.dependencies,
+                    allows_objects: owner.requirements.object_store.declared(),
+                }
+            }));
         }
         Ok(candidates)
     }

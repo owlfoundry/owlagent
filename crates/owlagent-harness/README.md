@@ -76,7 +76,7 @@ dependency without granting replay permission.
 ## Model tools and structured output
 
 Register a static `Tool<D>` with `HarnessBuilder::tool`, or contribute a fresh set from a
-Capability's `prepare_tools` callback using its scoped bindings and immutable step facts. Register
+Capability's `prepare_tools` callback using its entered `AgentContext` and immutable step facts. Register
 the provider schema with a typed local decoder and a handler. The decoder returns typed operands
 and their effective JSON, including defaults, for authorization and checkpoint evidence. Tool
 identity comes from the original source and name (or the managed ID); presentation can rename or
@@ -99,9 +99,10 @@ Object export is opt-in per target and restricted to declared string slots and t
 `ObjectExport` binding. The driver checks catalog identity, export authorization, and the compact
 argument byte budget before requesting a permit. It reads and verifies each referenced object at
 most once per call, after a valid permit and before dispatch. Base64 is substituted only at the
-handler boundary; history and checkpoints retain references and effect evidence.
+handler boundary, after a final export authorization check; history and checkpoints retain
+references and effect evidence.
 
-Use `OutputRequirement::OutputTool` for a structured answer. The driver settles function calls
+Use `OutputSchema::Tools` for a structured answer. The driver settles function calls
 in the same response before judging the first emitted output call, then closes each slot in
 emission order. A function correction or blocking failure suppresses the output. A selected
 output gets an acknowledgement in history; the typed value is delivered as the Run result.

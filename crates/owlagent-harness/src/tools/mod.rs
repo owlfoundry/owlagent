@@ -13,7 +13,7 @@ pub(crate) mod surface;
 pub use effect::{
     EffectEvidence, EffectGate, EffectIntent, EffectOwner, EffectPermit, EffectTarget, GateDecision,
 };
-pub use objects::{ObjectExport, ObjectExportAuthority, ObjectRefTools};
+pub use objects::{ObjectExport, ObjectExportAuthority, ObjectExportResolver, ObjectRefTools};
 pub use ordering::{
     AdmissionKey, DependencyDecision, ExecutionEntry, ExecutionObligation, ExecutionOwner,
     ExecutionState, OperationEvidence, OrderingPolicy, ThreadOrdering,

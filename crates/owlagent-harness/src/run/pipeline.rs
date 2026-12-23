@@ -12,7 +12,7 @@ use super::{
     RunUse,
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
-    execution::{Dispatch, PreparedInvocation, returned},
+    execution::{Dispatch, DispatchCheck, PreparedInvocation, returned},
     generation::{GenerationEnd, GenerationPurpose, usage_limit},
     output,
 };
@@ -339,6 +339,9 @@ async fn bind_invocation(
         ),
         operation,
     };
+    let authorize_objects = plan
+        .dispatch_check()
+        .map(|check| Box::new(check) as DispatchCheck);
     let call = call.clone();
     let materialize = Box::new(move || {
         Box::pin(async move {
@@ -376,6 +379,7 @@ async fn bind_invocation(
         release_at,
         enclosing: None,
         authorize,
+        authorize_objects,
         materialize,
         cleanup: Box::new(|| Box::pin(async {})),
     })))
@@ -422,34 +426,34 @@ fn failed_error(call: &CallKey, mut error: SafeFailure) -> CallReply {
 }
 
 fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> EffectEvidence {
-    let (outcome, mut disposition, content) = match result {
-        ToolResult::Succeeded(Ok(content)) if encoded.permits_disclosure(&content) => (
-            TerminalEffectOutcome::Succeeded,
-            CallDisposition::Returned,
-            content,
-        ),
+    let succeeded = EffectDisposition::Terminal {
+        outcome: TerminalEffectOutcome::Succeeded,
+    };
+    let (effect, mut disposition, content) = match result {
+        ToolResult::Succeeded(Ok(content)) if encoded.permits_disclosure(&content) => {
+            (succeeded, CallDisposition::Returned, content)
+        }
         ToolResult::Succeeded(Ok(_)) => (
-            TerminalEffectOutcome::Succeeded,
+            succeeded,
             CallDisposition::Failed(disclosure_failed()),
             Vec::new(),
         ),
-        ToolResult::Succeeded(Err(error)) => (
-            TerminalEffectOutcome::Succeeded,
-            CallDisposition::Failed(error),
-            Vec::new(),
-        ),
+        ToolResult::Succeeded(Err(error)) => {
+            (succeeded, CallDisposition::Failed(error), Vec::new())
+        }
         ToolResult::Failed(error) => match error.effect {
             Some(EffectDisposition::Dispatched | EffectDisposition::UnknownEffect) => {
                 return EffectEvidence::operation(EffectDisposition::UnknownEffect);
             }
             _ => (
-                TerminalEffectOutcome::Failed,
+                error.effect.unwrap_or(EffectDisposition::Terminal {
+                    outcome: TerminalEffectOutcome::Failed,
+                }),
                 CallDisposition::Failed(error),
                 Vec::new(),
             ),
         },
     };
-    let effect = EffectDisposition::Terminal { outcome };
     if let CallDisposition::Failed(error) = &mut disposition {
         if !encoded.permits_disclosure(error) {
             *error = disclosure_failed();
@@ -477,6 +481,7 @@ fn disclosure_failed() -> SafeFailure {
 
 pub(super) fn json_arguments(arguments: Option<&CallArguments>) -> Option<Value> {
     match arguments {
+        None => Some(Value::Object(serde_json::Map::new())),
         Some(CallArguments::Json(value @ Value::Object(_))) => Some(value.clone()),
         _ => None,
     }

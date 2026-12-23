@@ -26,13 +26,21 @@ use crate::{
     },
 };
 
-type Completion = (CallKey, bool, u64, EffectEvidence);
+struct Completion {
+    call: CallKey,
+    correction_key: String,
+    retry_limit: u32,
+    required: bool,
+    position: u64,
+    evidence: EffectEvidence,
+}
 type Pending = FuturesUnordered<ModelFuture<'static, Completion>>;
 
 #[derive(Default)]
 struct FunctionState {
     pending: Pending,
     ready: Vec<Completion>,
+    receipts: Vec<u64>,
     correction: bool,
     stopped: Option<SafeFailure>,
 }
@@ -126,12 +134,12 @@ impl RunDriver {
         steered: bool,
     ) -> Result<StepEnd, SafeFailure> {
         let mut end = StepEnd::Continue(NewGenerationReason::Primary);
+        state.recheck_receipts(live);
         if state.stopped.is_some() || state.correction || steered {
             for call in outputs {
                 self.settle_reply(ack(&call.key, OutputSettlement::Suppressed))?;
             }
         } else if let Some((selected, unused)) = outputs.split_first() {
-            let mut interrupted_output = false;
             let candidate = json_arguments(selected.arguments.as_ref()).map(|arguments| {
                 OutputCandidate::Tool {
                     name: selected.output_name.clone(),
@@ -141,19 +149,18 @@ impl RunDriver {
             let result = tokio::select! {
                 biased;
                 error = interrupted(&live.cancellation, live.configuration.limits().deadline) => {
-                    interrupted_output = true;
                     state.stopped = Some(error.clone());
                     Err(error)
                 },
                 result = self.definition.validate_output(candidate) => result,
             };
+            state.recheck_receipts(live);
+            let suppressed = state.stopped.is_some();
             let reply = match result {
+                _ if suppressed => ack(&selected.key, OutputSettlement::Suppressed),
                 Ok(accepted) => {
                     end = StepEnd::Completed(Some(accepted));
                     ack(&selected.key, OutputSettlement::Selected)
-                }
-                Err(_) if state.stopped.is_some() => {
-                    ack(&selected.key, OutputSettlement::Suppressed)
                 }
                 Err(error)
                     if output::correctable(&error)
@@ -176,7 +183,7 @@ impl RunDriver {
             for call in unused {
                 self.settle_reply(ack(
                     &call.key,
-                    if interrupted_output {
+                    if suppressed {
                         OutputSettlement::Suppressed
                     } else {
                         OutputSettlement::Unused
@@ -259,11 +266,20 @@ impl RunDriver {
                     self.admit_prepared(live, run.state(), *invocation),
                 )
                 .await?;
-                let key = call.key.clone();
+                let call = call.key.clone();
+                let correction_key = format!("target:{}", target.identity);
                 let required = declaration.required;
+                let retry_limit = declaration.retry_limit;
                 state.pending.push(Box::pin(async move {
                     let (position, evidence) = wait.await;
-                    (key, required, position, evidence)
+                    Completion {
+                        call,
+                        correction_key,
+                        retry_limit,
+                        required,
+                        position,
+                        evidence,
+                    }
                 }));
                 self.fold_completions(live, state)
             }
@@ -277,25 +293,36 @@ impl RunDriver {
         limit: u32,
         state: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
+        let reply = retry(
+            call,
+            RetryPromptSource::Validator,
+            "Correct the arguments for this tool call and try again.",
+        );
+        let reply = self.charge_correction(reply, target, limit, state);
+        self.settle_reply(reply)
+    }
+
+    fn charge_correction(
+        &mut self,
+        reply: CallReply,
+        target: &str,
+        limit: u32,
+        state: &mut FunctionState,
+    ) -> CallReply {
         let count = self.tool_corrections.entry(target.to_owned()).or_default();
-        let reply = if *count < limit {
+        if *count < limit {
             *count += 1;
             state.correction = true;
-            retry(
-                call,
-                RetryPromptSource::Validator,
-                "Correct the arguments for this tool call and try again.",
-            )
+            reply
         } else {
             let error = failure(
                 ErrorKind::ToolOrExecution,
                 "tool_retry_limit",
                 "The tool correction budget is exhausted.",
             );
-            state.stopped = Some(error.clone());
-            returned(call.clone(), CallDisposition::Failed(error))
-        };
-        self.settle_reply(reply)
+            state.stopped.get_or_insert_with(|| error.clone());
+            returned(reply.call().clone(), CallDisposition::Failed(error))
+        }
     }
 
     async fn drain_batch(
@@ -315,8 +342,16 @@ impl RunDriver {
         live: &LiveRun,
         state: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
-        for (call, required, position, evidence) in state.ready.drain(..) {
-            let reply = self.resolve_slot(live, &call, &[position])?;
+        for Completion {
+            call,
+            correction_key,
+            retry_limit,
+            required,
+            position,
+            evidence,
+        } in std::mem::take(&mut state.ready)
+        {
+            let mut reply = self.slot_resolution(live, &call, &[position])?;
             let owner = live
                 .execution
                 .ordering
@@ -324,15 +359,20 @@ impl RunDriver {
                 .expect("admitted with Thread ordering")
                 .entry(position)
                 .owner;
-            let known_receipt =
-                matches!(
-                    &reply,
-                    CallReply::Return(ToolReturnPart {
-                        disposition: CallDisposition::Retained { .. },
-                        ..
-                    })
-                ) && matches!(owner, ExecutionOwner::Runtime | ExecutionOwner::Settled);
-            let stop = if known_receipt && !required {
+            let receipt = matches!(
+                &reply,
+                CallReply::Return(ToolReturnPart {
+                    disposition: CallDisposition::Retained { .. },
+                    ..
+                })
+            );
+            if receipt {
+                state.receipts.push(position);
+            }
+            let stop = if receipt
+                && !required
+                && matches!(owner, ExecutionOwner::Runtime | ExecutionOwner::Settled)
+            {
                 None
             } else if matches!(
                 owner,
@@ -341,11 +381,10 @@ impl RunDriver {
                 evidence.disposition,
                 EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
             ) {
-                Some(failure(
-                    ErrorKind::ToolOrExecution,
-                    "tool_effect_unresolved",
-                    "A tool has no authorized completion or foreground receipt.",
-                ))
+                Some(unresolved_effect())
+            } else if matches!(reply, CallReply::Retry { .. }) {
+                reply = self.charge_correction(reply, &correction_key, retry_limit, state);
+                None
             } else if required {
                 blocking_failure(&reply)
             } else {
@@ -354,12 +393,31 @@ impl RunDriver {
             if state.stopped.is_none() {
                 state.stopped = stop;
             }
+            self.settle_reply(reply)?;
         }
         Ok(())
     }
 }
 
 impl FunctionState {
+    fn recheck_receipts(&mut self, live: &LiveRun) {
+        if self.stopped.is_none() && !self.receipts.is_empty() {
+            let ordering = live
+                .execution
+                .ordering
+                .as_ref()
+                .expect("admitted with Thread ordering");
+            if self.receipts.iter().any(|position| {
+                matches!(
+                    ordering.entry(*position).owner,
+                    ExecutionOwner::Unowned | ExecutionOwner::AdmissionUnknown
+                )
+            }) {
+                self.stopped = Some(unresolved_effect());
+            }
+        }
+    }
+
     fn poll_ready(&mut self) {
         while let Some(Some(result)) = self.pending.next().now_or_never() {
             self.ready.push(result);
@@ -383,6 +441,14 @@ async fn pump<T>(
             result = &mut future => return result,
         }
     }
+}
+
+fn unresolved_effect() -> SafeFailure {
+    failure(
+        ErrorKind::ToolOrExecution,
+        "tool_effect_unresolved",
+        "A tool has no authorized completion or foreground receipt.",
+    )
 }
 
 fn blocking_failure(reply: &CallReply) -> Option<SafeFailure> {

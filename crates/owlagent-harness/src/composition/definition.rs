@@ -469,7 +469,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         if self
             .tools
             .iter()
-            .any(|tool| tool.declaration.supports_object_refs && !tool.fields)
+            .any(|tool| tool.check().is_err() || tool.declaration.name.is_empty())
         {
             return Err(BuildError::InvalidToolRegistration);
         }
