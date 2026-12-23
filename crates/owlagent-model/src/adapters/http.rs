@@ -6,7 +6,7 @@ use reqwest::{
 };
 
 use crate::{
-    DispatchError, DispatchFailure, DispatchRequest, PreparedModelRequest,
+    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PreparedModelRequest,
     projection::{is_protected_header, projection_failure},
     stream::protocol,
 };
@@ -36,7 +36,16 @@ pub(super) async fn authorize_headers(
     auth: &dyn AuthSource,
     io: &IoScope,
 ) -> Result<ScopedHeaders, DispatchError> {
-    io.run(auth.headers(&endpoint.target, request.cancel.clone()))
+    authorize_target(endpoint, &request.cancel, auth, io).await
+}
+
+pub(super) async fn authorize_target(
+    endpoint: &BoundEndpoint,
+    cancel: &CancellationToken,
+    auth: &dyn AuthSource,
+    io: &IoScope,
+) -> Result<ScopedHeaders, DispatchError> {
+    io.run(auth.headers(&endpoint.target, cancel.clone()))
         .await
         .map_err(before_send)?
         .map_err(auth_failure)
@@ -69,7 +78,22 @@ pub(super) fn headers(
     owned: &HeaderMap,
 ) -> Result<HeaderMap, DispatchError> {
     let denied = || before_send(projection_failure("protected_model_header"));
-    let mut headers = owned.clone();
+    let mut headers = scoped_headers(auth, owned.clone())?;
+    for (name, value) in prepared.headers() {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| denied())?;
+        if is_protected_header(name.as_str()) || headers.contains_key(&name) {
+            return Err(denied());
+        }
+        headers.insert(name, HeaderValue::from_str(value).map_err(|_| denied())?);
+    }
+    Ok(headers)
+}
+
+pub(super) fn scoped_headers(
+    auth: &ScopedHeaders,
+    mut headers: HeaderMap,
+) -> Result<HeaderMap, DispatchError> {
+    let denied = || before_send(projection_failure("protected_model_header"));
     for name in auth.headers.keys() {
         if headers.contains_key(name)
             || is_framing(name.as_str())
@@ -80,13 +104,6 @@ pub(super) fn headers(
         for value in auth.headers.get_all(name) {
             headers.append(name.clone(), value.clone());
         }
-    }
-    for (name, value) in prepared.headers() {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| denied())?;
-        if is_protected_header(name.as_str()) || headers.contains_key(&name) {
-            return Err(denied());
-        }
-        headers.insert(name, HeaderValue::from_str(value).map_err(|_| denied())?);
     }
     Ok(headers)
 }

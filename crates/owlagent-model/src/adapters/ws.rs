@@ -28,7 +28,7 @@ use crate::{
     projection::projection_failure, stream::protocol,
 };
 
-type Socket = WebSocketStream<Upgraded>;
+pub(super) type Socket = WebSocketStream<Upgraded>;
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct SocketKey {
@@ -116,65 +116,17 @@ impl WsLease {
         if self.socket.is_some() {
             return Ok(());
         }
-        let key = generate_key();
-        let request = client
-            .get(endpoint.target.url.clone())
-            .headers(headers)
-            .header(CONNECTION, "Upgrade")
-            .header(UPGRADE, "websocket")
-            .header("sec-websocket-version", "13")
-            .header("sec-websocket-key", &key)
-            .build()
-            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
-        let response = io
-            .run(client.execute(request))
-            .await
-            .map_err(before_send)?
-            .map_err(|err| {
-                if !endpoint.via_proxy() && connection_refused(&err) {
-                    handshake_unavailable()
-                } else {
-                    before_send(protocol("provider_websocket_handshake_io"))
-                }
-            })?;
-        if matches!(
-            response.status(),
-            StatusCode::BAD_GATEWAY
-                | StatusCode::SERVICE_UNAVAILABLE
-                | StatusCode::GATEWAY_TIMEOUT
-                | StatusCode::UPGRADE_REQUIRED
-                | StatusCode::NOT_IMPLEMENTED
-        ) {
-            return Err(handshake_unavailable());
-        }
-        #[cfg(feature = "oauth")]
-        if response.status() == StatusCode::UNAUTHORIZED
-            && let Some(replayable) = oauth_replay
-        {
-            return Err(DispatchError {
-                failure: Box::new(crate::oauth::OAuthError::Reauthenticate.into()),
-                disposition: if replayable {
-                    DispatchFailure::ReplayableNeverStarted
-                } else {
-                    DispatchFailure::NeverStarted
-                },
-            });
-        }
-        if !valid_handshake(&response, &key) {
-            return Err(before_send(protocol(
-                "provider_websocket_handshake_rejected",
-            )));
-        }
-        let upgraded = io
-            .run(response.upgrade())
-            .await
-            .map_err(before_send)?
-            .map_err(|_| before_send(protocol("provider_websocket_upgrade_io")))?;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(endpoint.limits.event_bytes))
-            .max_frame_size(Some(endpoint.limits.event_bytes));
-        self.socket =
-            Some(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await);
+        self.socket = Some(
+            upgrade_socket(
+                client,
+                endpoint,
+                headers,
+                io,
+                #[cfg(feature = "oauth")]
+                oauth_replay,
+            )
+            .await?,
+        );
         Ok(())
     }
 
@@ -228,6 +180,73 @@ impl WsLease {
     pub(super) fn completed(&mut self, id: &str) {
         self.completed_response = Some(id.into());
     }
+}
+
+pub(super) async fn upgrade_socket(
+    client: &Client,
+    endpoint: &BoundEndpoint,
+    headers: HeaderMap,
+    io: &IoScope,
+    #[cfg(feature = "oauth")] oauth_replay: Option<bool>,
+) -> Result<Socket, DispatchError> {
+    let key = generate_key();
+    let request = client
+        .get(endpoint.target.url.clone())
+        .headers(headers)
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", &key)
+        .build()
+        .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
+    let response = io
+        .run(client.execute(request))
+        .await
+        .map_err(before_send)?
+        .map_err(|err| {
+            if !endpoint.via_proxy() && connection_refused(&err) {
+                handshake_unavailable()
+            } else {
+                before_send(protocol("provider_websocket_handshake_io"))
+            }
+        })?;
+    if matches!(
+        response.status(),
+        StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+            | StatusCode::UPGRADE_REQUIRED
+            | StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Err(handshake_unavailable());
+    }
+    #[cfg(feature = "oauth")]
+    if response.status() == StatusCode::UNAUTHORIZED
+        && let Some(replayable) = oauth_replay
+    {
+        return Err(DispatchError {
+            failure: Box::new(crate::oauth::OAuthError::Reauthenticate.into()),
+            disposition: if replayable {
+                DispatchFailure::ReplayableNeverStarted
+            } else {
+                DispatchFailure::NeverStarted
+            },
+        });
+    }
+    if !valid_handshake(&response, &key) {
+        return Err(before_send(protocol(
+            "provider_websocket_handshake_rejected",
+        )));
+    }
+    let upgraded = io
+        .run(response.upgrade())
+        .await
+        .map_err(before_send)?
+        .map_err(|_| before_send(protocol("provider_websocket_upgrade_io")))?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(endpoint.limits.event_bytes))
+        .max_frame_size(Some(endpoint.limits.event_bytes));
+    Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await)
 }
 
 fn handshake_unavailable() -> DispatchError {

@@ -405,7 +405,10 @@ impl AdmissionGuard {
         self.obligation.evidence.usage = usage;
     }
 
-    pub(crate) fn observe_native(&mut self, effects: Vec<NativeEffectEvidence>) {
+    pub(crate) fn observe_native(
+        &mut self,
+        effects: impl IntoIterator<Item = NativeEffectEvidence>,
+    ) {
         let known = &mut self.obligation.evidence.native_effects;
         for effect in effects {
             match known.binary_search_by(|prior| prior.key.cmp(&effect.key)) {
