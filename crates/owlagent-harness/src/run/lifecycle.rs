@@ -435,6 +435,7 @@ impl EnteredRun {
         &self.0.state
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) async fn exit(self, disposition: RunDisposition) -> RunOutcome {
         let entered = self.0.owners.len();
         self.0.finish(entered, disposition, Vec::new()).await

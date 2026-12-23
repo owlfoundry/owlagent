@@ -1,9 +1,14 @@
+use std::{collections::BTreeSet, sync::Arc};
+
 use bytes::{Bytes, BytesMut};
 use owlagent_core::SafeFailure;
 use reqwest::{
-    Client, Request, Response,
+    Client, Request, Response, StatusCode,
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
+
+use serde::de;
+use serde_json::Value;
 
 use crate::{
     CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PreparedModelRequest,
@@ -13,8 +18,98 @@ use crate::{
 
 use super::{
     auth::{AuthSource, ScopedHeaders},
-    endpoint::{BoundEndpoint, IoScope},
+    endpoint::{BoundEndpoint, EndpointPolicy, IoScope, scoped_client},
+    replay::ReplayAttempt,
+    sse::SseReader,
 };
+
+#[cfg(feature = "oauth")]
+use super::unauthorized::Unauthorized;
+
+pub(super) struct SseConnection {
+    pub endpoint: BoundEndpoint,
+    pub auth: Arc<dyn AuthSource>,
+    client: Client,
+}
+
+pub(super) enum SseResponse {
+    Stream(Box<SseReader>),
+    Rejected(Response),
+    #[cfg(feature = "oauth")]
+    Unauthorized(Box<Unauthorized>),
+}
+
+impl SseConnection {
+    pub(super) fn new(
+        endpoint: BoundEndpoint,
+        auth: Arc<dyn AuthSource>,
+        policy: &EndpointPolicy,
+    ) -> Result<Self, SafeFailure> {
+        Ok(Self {
+            endpoint,
+            auth,
+            client: scoped_client(policy, crate::Transport::Http)?,
+        })
+    }
+
+    pub(super) async fn send(
+        &self,
+        dispatch: &DispatchRequest,
+        body: &Value,
+        owned: &HeaderMap,
+        attempt: &mut ReplayAttempt,
+        validate: impl FnOnce(&ScopedHeaders) -> Result<(), DispatchError>,
+        before_create: Option<impl FnOnce() -> Result<(), SafeFailure>>,
+    ) -> Result<SseResponse, DispatchError> {
+        let auth = attempt
+            .authorize(&self.endpoint, dispatch, self.auth.as_ref())
+            .await?;
+        validate(&auth)?;
+        let headers = headers(&dispatch.prepared, &auth, owned)?;
+        let body = serde_json::to_vec(body)
+            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
+        let request = sse_request(&self.client, &self.endpoint, headers, body)?;
+        #[cfg(feature = "oauth")]
+        let replayable_body = before_create.is_none();
+        let response = execute_create(&self.client, dispatch, request, &attempt.io, || {
+            before_create.map_or(Ok(()), |claim| claim())
+        })
+        .await?;
+        attempt.note_authorization(&auth);
+
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(after_send(protocol("provider_redirect_denied")));
+        }
+        #[cfg(feature = "oauth")]
+        if status == StatusCode::UNAUTHORIZED
+            && let Some(ticket) = auth.recovery
+        {
+            return Unauthorized::read(
+                response,
+                self.endpoint.limits.error_bytes,
+                attempt,
+                replayable_body,
+                ticket,
+                &auth.headers,
+                &self.endpoint.target.origin.api_family,
+            )
+            .await
+            .map(SseResponse::Unauthorized);
+        }
+        if status != StatusCode::OK {
+            return Ok(SseResponse::Rejected(response));
+        }
+        if !is_sse(&response) {
+            return Err(after_send(protocol("provider_sse_content_type")));
+        }
+        Ok(SseResponse::Stream(Box::new(SseReader::new(
+            response,
+            attempt.io.clone(),
+            self.endpoint.limits,
+        ))))
+    }
+}
 
 pub(super) fn before_send(failure: SafeFailure) -> DispatchError {
     DispatchError {
@@ -133,7 +228,7 @@ fn is_framing(name: &str) -> bool {
         || name.starts_with("x-forwarded-")
 }
 
-pub(super) fn sse_request(
+fn sse_request(
     client: &Client,
     endpoint: &BoundEndpoint,
     headers: HeaderMap,
@@ -149,7 +244,7 @@ pub(super) fn sse_request(
         .map_err(|_| before_send(projection_failure("provider_request_invalid")))
 }
 
-pub(super) async fn execute_create(
+async fn execute_create(
     client: &Client,
     dispatch: &DispatchRequest,
     request: Request,
@@ -205,4 +300,96 @@ pub(super) async fn read_error(
         body.extend_from_slice(&chunk);
     }
     Ok(body.freeze())
+}
+
+/// A non-consumption proof must be a complete object without ambiguous keys or evidence.
+pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
+    struct EnvelopeValue {
+        event_type: bool,
+    }
+
+    impl<'de> de::DeserializeSeed<'de> for EnvelopeValue {
+        type Value = ();
+
+        fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+            decoder.deserialize_any(self)
+        }
+    }
+
+    impl<'de> de::Visitor<'de> for EnvelopeValue {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an unambiguous error envelope without consumption evidence")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut keys = BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if matches!(
+                    key.as_str(),
+                    "id" | "response_id"
+                        | "response"
+                        | "usage"
+                        | "output"
+                        | "output_index"
+                        | "item"
+                        | "item_id"
+                        | "choices"
+                        | "native_effects"
+                        | "tool_calls"
+                        | "responseId"
+                        | "usageMetadata"
+                        | "modelVersion"
+                        | "candidates"
+                        | "promptFeedback"
+                        | "content_block"
+                ) {
+                    return Err(de::Error::custom("consumption evidence in error envelope"));
+                }
+                let event_type = key == "type";
+                if !keys.insert(key) {
+                    return Err(de::Error::custom("duplicate key in error envelope"));
+                }
+                map.next_value_seed(Self { event_type })?;
+            }
+            Ok(())
+        }
+
+        fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            while seq.next_element_seed(Self { event_type: false })?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+            if self.event_type
+                && ["response.", "message_", "content_block_"]
+                    .iter()
+                    .any(|prefix| value.starts_with(prefix))
+            {
+                return Err(E::custom("provider event in error envelope"));
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    de::Deserializer::deserialize_map(&mut decoder, EnvelopeValue { event_type: false }).is_ok()
+        && decoder.end().is_ok()
 }

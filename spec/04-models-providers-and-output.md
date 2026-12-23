@@ -360,9 +360,12 @@ adopt the matching committed replacement or a verified newer one; otherwise reta
 An SDK-managed save failure reports a persistence error even when the SDK still holds usable
 credentials in memory. An atomic source keeps the old token fenced until recovery resolves it.
 
-An eligible pre-generation authentication rejection permits one refresh-or-adopt and one replay,
-including a rejected WebSocket handshake. Propagate a second rejection. Once generation may have
-started, transparent authentication replay is forbidden.
+An eligible pre-generation authentication rejection permits one refresh-or-adopt and one replay
+of the admitted generation. This applies to OpenAI, Anthropic, and Vertex Bearer HTTP requests
+and to an eligible rejected OpenAI WebSocket handshake. The Host must authorize reuse. An HTTP
+rejection needs a valid Bearer `invalid_token` challenge and no response, usage, or native effect
+evidence. Propagate a second rejection. Once generation may have started, transparent
+authentication replay is forbidden.
 
 ### Request isolation
 

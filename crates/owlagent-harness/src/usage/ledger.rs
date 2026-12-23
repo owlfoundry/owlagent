@@ -6,9 +6,8 @@ use std::{
 
 use owlagent_core::{
     CallKey, ContributionKey, EffectDisposition, ErrorKind, LineageId, MAX_USAGE_RECORDS,
-    MAX_USAGE_SNAPSHOT_BYTES, ModalityUsage, ModelCallId, ModelUsageRecord, SafeFailure,
-    ServiceTier, Usage, UsageAccumulator, UsageAccumulatorState, UsageId, UsageIntersections,
-    UsageScope, UsageSnapshot,
+    MAX_USAGE_SNAPSHOT_BYTES, ModalityUsage, ModelCallId, ModelUsageRecord, SafeFailure, Usage,
+    UsageAccumulator, UsageId, UsageIntersections, UsageScope, UsageSnapshot,
 };
 use owlagent_model::{
     DispatchEvidence, GenerationBinding, GenerationEvidence, NativeEffectEvidence,
@@ -495,11 +494,11 @@ pub(crate) struct UsageCheckpoint {
     pub(crate) uncertain: Option<UsageAck>,
     last_changed: Vec<(ContributionKey, u64)>,
     calls: Vec<ModelCallId>,
-    holds: Vec<DetachedEvidence>,
+    holds: Vec<GenerationEvidence>,
     native_effects: Vec<NativeEffectEvidence>,
     rejected_calls: Vec<(CallKey, EffectDisposition)>,
-    provisional: Option<DetachedEvidence>,
-    accounting_gap: Option<DetachedEvidence>,
+    provisional: Option<GenerationEvidence>,
+    accounting_gap: Option<GenerationEvidence>,
     unfenced: Vec<(GenerationBinding, Option<ModelCallId>)>,
     generation: Option<GenerationAccounting>,
 }
@@ -598,65 +597,6 @@ impl UsageCheckpoint {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DetachedEvidence {
-    call_id: ModelCallId,
-    binding: GenerationBinding,
-    dispatch: Dispatch,
-    usage: UsageAccumulatorState,
-    provider_response_id: Option<String>,
-    served_id: Option<String>,
-    service_tier: Option<ServiceTier>,
-    native_effects: Vec<NativeEffectEvidence>,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Dispatch {
-    NotDispatched,
-    Possible,
-    Dispatched,
-}
-
-impl From<&GenerationEvidence> for DetachedEvidence {
-    fn from(value: &GenerationEvidence) -> Self {
-        Self {
-            call_id: value.call_id.clone(),
-            binding: value.binding.clone(),
-            dispatch: match value.dispatch {
-                DispatchEvidence::NotDispatched => Dispatch::NotDispatched,
-                DispatchEvidence::Possible => Dispatch::Possible,
-                DispatchEvidence::Dispatched => Dispatch::Dispatched,
-            },
-            usage: value.usage.clone(),
-            provider_response_id: value.provider_response_id.clone(),
-            served_id: value.served_id.clone(),
-            service_tier: value.service_tier.clone(),
-            native_effects: value.native_effects.clone(),
-        }
-    }
-}
-
-impl From<DetachedEvidence> for GenerationEvidence {
-    fn from(value: DetachedEvidence) -> Self {
-        Self {
-            call_id: value.call_id,
-            binding: value.binding,
-            dispatch: match value.dispatch {
-                Dispatch::NotDispatched => DispatchEvidence::NotDispatched,
-                Dispatch::Possible => DispatchEvidence::Possible,
-                Dispatch::Dispatched => DispatchEvidence::Dispatched,
-            },
-            usage: value.usage,
-            provider_response_id: value.provider_response_id,
-            served_id: value.served_id,
-            service_tier: value.service_tier,
-            native_effects: value.native_effects,
-        }
-    }
-}
-
 impl Ledger {
     pub(crate) fn checkpoint(&self, uncertain: Option<&UsageAck>) -> UsageCheckpoint {
         UsageCheckpoint {
@@ -669,11 +609,11 @@ impl Ledger {
                 .map(|(key, (sequence, ..))| (key.clone(), *sequence))
                 .collect(),
             calls: self.call_ids.iter().cloned().collect(),
-            holds: self.pending.holds.iter().map(Into::into).collect(),
+            holds: self.pending.holds.clone(),
             native_effects: self.pending.native_effects.clone(),
             rejected_calls: self.pending.rejected_calls.clone(),
-            provisional: self.pending.provisional.as_ref().map(Into::into),
-            accounting_gap: self.pending.accounting_gap.as_ref().map(Into::into),
+            provisional: self.pending.provisional.clone(),
+            accounting_gap: self.pending.accounting_gap.clone(),
             unfenced: self.pending.unfenced.clone(),
             generation: self.generation.clone(),
         }
@@ -709,7 +649,7 @@ impl Ledger {
         ledger.snapshot = saved.snapshot;
         ledger.acknowledged = saved.acknowledged;
         ledger.generation = saved.generation;
-        ledger.pending.holds = saved.holds.into_iter().map(Into::into).collect();
+        ledger.pending.holds = saved.holds;
         ledger.pending.native_effects = saved.native_effects;
         ledger.pending.rejected_calls = saved.rejected_calls;
         Ok(ledger)
@@ -732,7 +672,7 @@ impl Ledger {
                 if hold.call_id != *suspension.call_id()
                     || record.call_id != hold.call_id
                     || hold.binding.contribution != *key
-                    || hold.dispatch != Dispatch::Dispatched
+                    || hold.dispatch != DispatchEvidence::Dispatched
                     || hold.binding.run != *suspension.run()
                     || hold.binding.attempt != *suspension.attempt()
                     || hold.binding.response != *suspension.assembler().response_id()

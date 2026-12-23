@@ -230,8 +230,8 @@ fn version_activation_is_atomic_on_migration_failure_and_cancellation() {
         codec.migration_fails = !cancel;
         codec.cancellation = cancel.then(|| token.clone());
         two.codec = Some(Arc::new(codec));
-        let one_v1 = namespace("one", 1, "before-one");
-        let two_v1 = namespace("two", 1, "before-two");
+        let one_before = namespace("one", 1, "before-one");
+        let two_before = namespace("two", 1, "before-two");
         let mut inactive = namespace("inactive", 9, "opaque");
         inactive.refs.push(BlobRef {
             locator: "private/opaque".into(),
@@ -239,7 +239,8 @@ fn version_activation_is_atomic_on_migration_failure_and_cancellation() {
             integrity: BlobIntegrity::Sha256("b".repeat(64)),
         });
         let previous =
-            CapabilityState::new([one_v1.clone(), two_v1.clone(), inactive.clone()]).unwrap();
+            CapabilityState::new([one_before.clone(), two_before.clone(), inactive.clone()])
+                .unwrap();
         let run = RunBindings::new(
             identity("atomic"),
             ModelBinding::new(Arc::new(TestModel::new()), EgressPolicy::LocalOnly),
@@ -268,8 +269,8 @@ fn version_activation_is_atomic_on_migration_failure_and_cancellation() {
             expected.push("validate:two");
         }
         assert_eq!(events.get(), expected); // No binding observes either replacement.
-        assert_eq!(previous.get(&one_v1.id), Some(&one_v1));
-        assert_eq!(previous.get(&two_v1.id), Some(&two_v1));
+        assert_eq!(previous.get(&one_before.id), Some(&one_before));
+        assert_eq!(previous.get(&two_before.id), Some(&two_before));
         assert_eq!(previous.get(&inactive.id), Some(&inactive));
     }
 }

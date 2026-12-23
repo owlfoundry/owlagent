@@ -4,15 +4,16 @@ The embeddable, process-local agent execution and coordination layer.
 
 See the [OwlAgent architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for crate ownership and implementation scope.
 
-Build a reusable `Agent<D, O>` with `HarnessBuilder`. The builder freezes instructions,
-model selection rules, one output contract, one cost policy, and an ordered capability graph.
+Build a reusable `Agent<D, O>` with `Agent::builder` or `HarnessBuilder::new`. The builder freezes
+instructions, model selection, output, cost policy, and the capability graph. `String` output defaults
+to text. Other output types require one explicit contract.
 Use `Agent::definition` for the type-erased view of the same contracts.
 
 `RunBindings` supplies a Run's identity, dependencies, and live Host authority.
 `RunConfiguration` records effective limits after intersecting definition, Host, parent,
 and Run restrictions. Capability callbacks receive only their owner's state, scratch,
-and declared resources. Use `testing::TestRunContext` to exercise binding, entry, exit,
-and delivery without starting a model or dispatching a tool.
+and declared resources. Enable the `testing` feature for `testing::TestRunContext`, which exercises
+binding, entry, exit, and delivery without starting a model or dispatching a tool.
 
 Start a fresh Run with `Agent::stream` or `Agent::run`. Both use the same driver and output
 contract. The erased `AgentDefinition` exposes `stream_erased` and `run_erased` for Hosts

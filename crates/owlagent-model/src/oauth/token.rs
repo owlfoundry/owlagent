@@ -31,7 +31,8 @@ impl TokenEndpoint {
         }
         Ok(Self {
             scope,
-            url: exact_url(url, Transport::Http, allow_loopback_cleartext)?,
+            url: exact_url(url, Transport::Http, allow_loopback_cleartext)
+                .map_err(|_| OAuthError::TargetDenied)?,
         })
     }
 

@@ -29,7 +29,6 @@ pub enum BoundaryKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CheckpointCompatibility {
     pub definition: String,
     pub output: String,
@@ -42,7 +41,6 @@ impl CheckpointCompatibility {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PendingInput {
     pub key: InputKey,
     pub content: Vec<Content>,
@@ -50,7 +48,6 @@ pub struct PendingInput {
 
 /// Versioned, owner-interpreted data. Explicit dependencies are never inferred from JSON.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PortableState {
     pub version: u32,
     pub payload: BytesValue,
@@ -67,7 +64,7 @@ pub enum NextModel {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Frontier {
     ReadyForModel {
         reason: NextModel,
@@ -97,15 +94,12 @@ impl Frontier {
 }
 
 /// Portable state at a producer frontier. Only detached data belongs here.
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Deserialize)]
 #[serde(try_from = "HarnessStateFields")]
 pub struct HarnessState {
-    #[serde(rename = "version")]
-    format: Format,
     pub history: CanonicalHistory,
     pub retired: Vec<ResponseId>,
     pub capabilities: CapabilityState,
-    #[serde(rename = "owlagent.usage")]
     pub(crate) usage: Box<crate::usage::UsageCheckpoint>,
     pub compatibility: Option<CheckpointCompatibility>,
     pub model_profile: ModelProfile,
@@ -118,14 +112,61 @@ pub struct HarnessState {
     pub environments: BTreeMap<String, PortableState>,
     pub children: Vec<PortableState>,
     pub companions: Vec<BlobRef>,
-    #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Serialize)]
+struct HarnessStateRef<'a> {
+    version: Format,
+    history: &'a CanonicalHistory,
+    retired: &'a [ResponseId],
+    capabilities: &'a CapabilityState,
+    #[serde(rename = "owlagent.usage")]
+    usage: &'a crate::usage::UsageCheckpoint,
+    compatibility: &'a Option<CheckpointCompatibility>,
+    model_profile: &'a ModelProfile,
+    retries: &'a u32,
+    frontier: &'a Frontier,
+    history_evidence: &'a Option<FrontierEvidence>,
+    pending_inputs: &'a [PendingInput],
+    withdrawn_inputs: &'a [InputKey],
+    execution: &'a ExecutionState,
+    environments: &'a BTreeMap<String, PortableState>,
+    children: &'a [PortableState],
+    companions: &'a [BlobRef],
+    #[serde(flatten)]
+    extensions: &'a BTreeMap<String, Value>,
+}
+
+impl Serialize for HarnessState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        HarnessStateRef {
+            version: Format,
+            history: &self.history,
+            retired: &self.retired,
+            capabilities: &self.capabilities,
+            usage: &self.usage,
+            compatibility: &self.compatibility,
+            model_profile: &self.model_profile,
+            retries: &self.retries,
+            frontier: &self.frontier,
+            history_evidence: &self.history_evidence,
+            pending_inputs: &self.pending_inputs,
+            withdrawn_inputs: &self.withdrawn_inputs,
+            execution: &self.execution,
+            environments: &self.environments,
+            children: &self.children,
+            companions: &self.companions,
+            extensions: &self.extensions,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Deserialize)]
 struct HarnessStateFields {
     #[serde(rename = "version")]
-    format: Format,
+    _version: Format,
     history: CanonicalHistory,
     retired: Vec<ResponseId>,
     capabilities: CapabilityState,
@@ -165,7 +206,6 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             (None, None) => return Err("missing checkpoint execution state"),
         };
         Ok(Self {
-            format: fields.format,
             history: fields.history,
             retired: fields.retired,
             capabilities: fields.capabilities,
@@ -204,7 +244,6 @@ impl HarnessState {
         usage: crate::usage::UsageCheckpoint,
     ) -> Self {
         Self {
-            format: Format,
             history,
             retired: Vec::new(),
             capabilities: CapabilityState::default(),

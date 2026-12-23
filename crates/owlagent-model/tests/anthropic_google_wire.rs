@@ -18,7 +18,7 @@ use owlagent_model::{
     OutputRequirement, PromptCacheConfig, ReplayRequirements, ResponseCandidate, StreamDisposition,
     Support, ToolKind, ToolSchemaSpec, TransientInstruction,
     adapters::{
-        AuthSource, CallbackAuth, EndpointPolicy, ScopedHeaders, TransportLimits,
+        AuthSource, CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions, PublicEncryptedBlock},
         google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent, GoogleSchema},
     },
@@ -85,21 +85,12 @@ fn policy(wire: &Wire) -> EndpointPolicy {
     }
 }
 
-fn auth(name: &'static str, value: &'static str) -> Arc<dyn AuthSource> {
-    Arc::new(CallbackAuth::new(move |target, _| {
-        Box::pin(async move {
-            let headers = HeaderMap::from_iter([(
-                HeaderName::from_static(name),
-                HeaderValue::from_static(value),
-            )]);
-            Ok(ScopedHeaders::for_target(
-                target,
-                headers,
-                "test-account".into(),
-                "1".into(),
-            ))
-        })
-    }))
+fn auth(name: &str, value: &str) -> Arc<dyn AuthSource> {
+    Arc::new(
+        StaticApiKey::header(name, value)
+            .unwrap()
+            .with_account("test-account"),
+    )
 }
 
 fn anthropic(wire: &Wire, options: MessagesOptions) -> AnthropicMessages {

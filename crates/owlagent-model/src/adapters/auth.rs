@@ -1,7 +1,7 @@
 use std::{fmt, sync::Arc};
 
 use owlagent_core::SafeFailure;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
 use crate::{CancellationToken, ModelFuture, projection::projection_failure};
 
@@ -33,6 +33,14 @@ impl fmt::Debug for ScopedHeaders {
 }
 
 impl ScopedHeaders {
+    pub(super) fn account(&self) -> &str {
+        #[cfg(feature = "oauth")]
+        if let Some(ticket) = &self.recovery {
+            return ticket.account();
+        }
+        &self.scope
+    }
+
     #[must_use]
     pub fn for_target(
         target: &AuthorizedTarget,
@@ -54,8 +62,12 @@ impl ScopedHeaders {
     }
 }
 
-/// A static `OpenAI` bearer key, with no ambient lookup or refresh.
-pub struct StaticApiKey(HeaderValue);
+/// An explicit credential header with no ambient lookup or refresh.
+pub struct StaticApiKey {
+    name: HeaderName,
+    value: HeaderValue,
+    account: String,
+}
 
 impl fmt::Debug for StaticApiKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -70,10 +82,30 @@ impl StaticApiKey {
         if key.is_empty() || key.bytes().any(|value| !value.is_ascii_graphic()) {
             return Err(projection_failure("invalid_provider_credentials"));
         }
-        let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| projection_failure("invalid_provider_credentials"))?;
+        Self::header(AUTHORIZATION.as_str(), &format!("Bearer {key}"))
+    }
+
+    /// Set the credential header and its full value, using the default `static` account.
+    ///
+    /// # Errors
+    /// Rejects an invalid header name or value without including either in the error.
+    pub fn header(name: &str, value: &str) -> Result<Self, SafeFailure> {
+        let invalid = || projection_failure("invalid_provider_credentials");
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
+        let mut value = HeaderValue::from_str(value).map_err(|_| invalid())?;
         value.set_sensitive(true);
-        Ok(Self(value))
+        Ok(Self {
+            name,
+            value,
+            account: "static".into(),
+        })
+    }
+
+    /// Associate the header with the route's non-secret account identifier.
+    #[must_use]
+    pub fn with_account(mut self, account: impl Into<String>) -> Self {
+        self.account = account.into();
+        self
     }
 }
 
@@ -85,11 +117,11 @@ impl AuthSource for StaticApiKey {
     ) -> ModelFuture<'a, Result<ScopedHeaders, SafeFailure>> {
         Box::pin(async move {
             let mut headers = HeaderMap::new();
-            headers.insert(AUTHORIZATION, self.0.clone());
+            headers.insert(self.name.clone(), self.value.clone());
             Ok(ScopedHeaders::for_target(
                 target,
                 headers,
-                "static".into(),
+                self.account.clone(),
                 "bound".into(),
             ))
         })
@@ -126,5 +158,61 @@ impl AuthSource for CallbackAuth {
         cancel: CancellationToken,
     ) -> ModelFuture<'a, Result<ScopedHeaders, SafeFailure>> {
         (self.0)(target, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Transport, testing::fixture_profile};
+
+    #[tokio::test]
+    async fn static_headers_are_sensitive_and_scoped_to_the_bound_target() {
+        let target = AuthorizedTarget {
+            url: "https://example.test/model".parse().unwrap(),
+            origin: fixture_profile().route.origin,
+            transport: Transport::Http,
+        };
+        for (key, name, value, account) in [
+            (
+                StaticApiKey::new("fixture-key").unwrap(),
+                "authorization",
+                "Bearer fixture-key",
+                "static",
+            ),
+            (
+                StaticApiKey::header("x-api-key", "fixture-key")
+                    .unwrap()
+                    .with_account("provider-account"),
+                "x-api-key",
+                "fixture-key",
+                "provider-account",
+            ),
+        ] {
+            let scoped = key
+                .headers(&target, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(scoped.target, target);
+            assert_eq!(scoped.scope, account);
+            assert_eq!(scoped.revision, "bound");
+            assert_eq!(scoped.headers.len(), 1);
+            assert_eq!(scoped.headers[name], value);
+            assert!(scoped.headers[name].is_sensitive());
+            assert!(!format!("{key:?} {scoped:?}").contains("fixture-key"));
+        }
+    }
+
+    #[test]
+    fn malformed_credentials_are_reported_without_echoing_inputs() {
+        for key in [
+            StaticApiKey::new("fixture-key bad"),
+            StaticApiKey::header("fixture-key bad", "fixture-key"),
+            StaticApiKey::header("x-goog-api-key", "fixture-key\r\n"),
+        ] {
+            let error = key.unwrap_err();
+            assert_eq!(error.code, "invalid_provider_credentials");
+            assert!(!format!("{error:?}").contains("fixture-key"));
+        }
     }
 }

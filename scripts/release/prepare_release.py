@@ -40,7 +40,7 @@ def internal_dependencies(manifest):
                 dependency = entry if isinstance(entry, dict) else {}
                 package = dependency.get("package", name)
                 if package in PUBLISH_ORDER:
-                    yield package, dependency
+                    yield table, package, dependency
 
 
 def verify_workspace(root: Path, workspace_text: str, version: str) -> None:
@@ -62,7 +62,10 @@ def verify_workspace(root: Path, workspace_text: str, version: str) -> None:
         package = manifest["package"]
         if package["name"] != name or package["version"] != {"workspace": True}:
             raise ValueError(f"{name} must retain its crate name and inherit the workspace version")
-        for dependency, entry in internal_dependencies(manifest):
+        for table, dependency, entry in internal_dependencies(manifest):
+            # Cargo drops path-only dev dependencies when publishing the crate.
+            if table == "dev-dependencies" and dependency == name and entry == {"path": ".", "features": ["testing"]}:
+                continue
             if dependency not in PUBLISH_ORDER[:index]:
                 raise ValueError(f"{name} must be published after its dependency {dependency}")
             if entry.get("workspace") is not True:

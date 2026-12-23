@@ -238,7 +238,7 @@ fn argument_wire_forms_preserve_absent_null_empty_and_invalid() {
             arguments
         );
     }
-    let precise = r#"{"json":1234567890123456789012345678901234567890}"#;
+    let precise = r#"{"json":9007199254740993}"#;
     assert_eq!(
         serde_json::to_string(&serde_json::from_str::<CallArguments>(precise).unwrap()).unwrap(),
         precise

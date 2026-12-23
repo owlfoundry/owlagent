@@ -392,7 +392,10 @@ impl<'a> Fixture<'a> {
             Value::Number(value) => {
                 for (key, test) in NUMERIC {
                     if let Some(demand) = map.get(key).and_then(Value::as_number)
-                        && !test(decimal_cmp(value.as_str(), demand.as_str()).ok_or(Error::Bound)?)
+                        && !test(
+                            decimal_cmp(&value.to_string(), &demand.to_string())
+                                .ok_or(Error::Bound)?,
+                        )
                     {
                         return Ok(false);
                     }
@@ -464,7 +467,7 @@ fn matches_type(map: &Schema, value: &Value) -> bool {
         "string" => value.is_string(),
         "integer" => value
             .as_number()
-            .and_then(|n| decimal_parts(n.as_str()))
+            .and_then(|n| decimal_parts(&n.to_string()))
             .is_some_and(|(_, exponent, digits)| {
                 digits.is_empty() || i64::try_from(digits.len()).is_ok_and(|len| exponent >= len)
             }),
@@ -540,7 +543,7 @@ fn bounded(value: &Value) -> Result<()> {
                 stack.extend(values.iter().map(|value| (value, depth + 1)));
             }
             Value::String(value) => text = text.saturating_add(value.len()),
-            Value::Number(value) => text = text.saturating_add(value.as_str().len()),
+            Value::Number(value) => text = text.saturating_add(value.to_string().len()),
             _ => (),
         }
         if text > TEXT_BYTES {
@@ -553,7 +556,7 @@ fn bounded(value: &Value) -> Result<()> {
 fn json_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => {
-            a == b || decimal_cmp(a.as_str(), b.as_str()) == Some(Ordering::Equal)
+            a == b || decimal_cmp(&a.to_string(), &b.to_string()) == Some(Ordering::Equal)
         }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| json_equal(a, b))
@@ -567,7 +570,7 @@ fn json_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-// Check decimal constraints exactly even when candidate generation uses an approximate bound.
+// Compare the represented JSON numbers without rounding large integers to f64.
 // The exponent is the position of the decimal point relative to the first significant digit.
 fn decimal_parts(source: &str) -> Option<(i8, i64, String)> {
     let (sign, source) = source

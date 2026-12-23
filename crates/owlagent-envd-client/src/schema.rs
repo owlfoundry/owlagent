@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../tests/fixtures/eip-v1/schema.json"))
+    serde_json::from_str(include_str!("../assets/eip-v1/schema.json"))
         .expect("checked-in EIP schema is JSON")
 });
 

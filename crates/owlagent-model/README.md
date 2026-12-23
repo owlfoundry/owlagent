@@ -18,11 +18,13 @@ Host credential source. `EndpointPolicy` applies the Host's destination and prox
 Host reuse authorization. The stream reports its actual transport and observed service tier.
 
 `adapters::anthropic::AnthropicMessages` binds the Messages endpoint and a scoped `x-api-key`
-source. `adapters::google::GoogleGenerateContent` binds either Generative Language with
+or an account-bound Bearer credential. `adapters::google::GoogleGenerateContent` binds either Generative Language with
 `x-goog-api-key`, or a named Vertex deployment with Host-supplied Bearer authorization. Prepare
 with the adapter's bound profile: it records the exact API family, endpoint, account, and model.
-The credential scope returned by the Host must match that account. Each adapter uses the same
-admission, endpoint policy, and streaming evidence boundary as the OpenAI adapters.
+The credential scope returned by the Host must match that account. Use `StaticApiKey::header`
+with `.with_account(...)` for a named header and account. With the `oauth` feature, an eligible
+Bearer rejection from Anthropic or Vertex can refresh and replay once under the same Host
+admission, just like OpenAI.
 
 For private reasoning replay, retain the accepted response's `StreamMetadata.origin` in
 `ReplayRequirements.response_origins`. The adapter preserves eligible provider blocks and rejects
@@ -50,7 +52,7 @@ this evidence when dropping the event consumer.
 
 ## Model fixtures and retained evidence
 
-The default build includes `testing::TestModel` for deterministic multi-turn responses,
+Enable the `testing` feature to use `testing::TestModel` for deterministic multi-turn responses,
 `testing::FunctionModel` and `testing::ScriptedModel` for controlled event sources, and
 `testing::StepBarrier` for pull and cancellation races. These Models use the same admission and
 assembly path as provider adapters.

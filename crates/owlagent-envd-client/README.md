@@ -25,5 +25,6 @@ when the Host authorizes publication. The client checks the transfer at handoff 
 compares the reported bytes and digest after commit. A mismatched commit reply
 retains its receipt without claiming that publication did not occur.
 
-The reviewed upstream revision, unchanged schema, inventory and conformance fixtures
-are recorded in [the EIP v1 fixture manifest](tests/fixtures/eip-v1/README.md).
+The client embeds the [EIP v1 schema](assets/eip-v1/schema.json). The reviewed upstream revision,
+artifact checksums, and conformance fixtures are recorded in the
+[EIP v1 fixture manifest](tests/fixtures/eip-v1/README.md).

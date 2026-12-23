@@ -13,8 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, OutputRequirement, PartId,
-    PartKind, PartValue, ProviderEvent, ReplayBytes, stream::protocol,
+    DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, PartId, PartKind, PartValue,
+    ProviderEvent, ReplayBytes, stream::protocol,
 };
 
 use super::super::{
@@ -22,7 +22,7 @@ use super::super::{
         Decoder, Events, JsonAnswer, Parts, count, identity, metadata, optional_text, terminal,
         text,
     },
-    history::call_kind,
+    output::OutputKinds,
 };
 use super::lower::{AnswerFragment, answer_binding, media_class, signature_binding};
 
@@ -30,7 +30,7 @@ pub(super) struct GoogleDecoder {
     parts: Parts,
     wire_part: usize,
     replay_slot: usize,
-    output: OutputRequirement,
+    output: OutputKinds,
     answer: Option<JsonAnswer>,
     answer_fragments: Vec<AnswerFragment>,
     vertex: bool,
@@ -55,7 +55,7 @@ impl GoogleDecoder {
             parts: Parts::default(),
             wire_part: 0,
             replay_slot: 0,
-            output: dispatch.prepared.output().clone(),
+            output: OutputKinds::new(dispatch.prepared.output()),
             answer: JsonAnswer::new(dispatch.prepared.output()),
             answer_fragments: Vec::new(),
             vertex,
@@ -258,7 +258,7 @@ impl GoogleDecoder {
         }
         self.local_call = true;
         Ok((
-            call_kind(&self.output, name.into(), id.map(str::to_owned)),
+            self.output.call(name, id),
             args.map(|args| PartValue::Arguments(args.to_string())),
         ))
     }

@@ -1,11 +1,15 @@
 //! First-party provider adapters and Host-scoped connection configuration.
 
 mod auth;
-mod endpoint;
+pub(crate) mod endpoint;
 mod generate;
 mod history;
 mod http;
+mod output;
+mod replay;
 mod sse;
+#[cfg(feature = "oauth")]
+mod unauthorized;
 mod ws;
 
 pub mod anthropic;

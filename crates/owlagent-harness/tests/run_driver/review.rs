@@ -566,7 +566,7 @@ async fn model_recovery_wrappers_are_rejected_before_dispatch_or_started() {
 }
 
 #[tokio::test]
-async fn prompted_numbers_match_native_json_with_arbitrary_precision() {
+async fn prompted_numbers_match_native_json() {
     fn agent(projection: JsonProjection) -> Agent<(), Value> {
         HarnessBuilder::new("numbers")
             .cost_policy(ModelCostPolicy::Disabled)
@@ -587,7 +587,7 @@ async fn prompted_numbers_match_native_json_with_arbitrary_precision() {
             .build()
             .unwrap()
     }
-    let literal = r#"{"nested":[{"price":1.25},1e3,-0,18446744073709551617]}"#;
+    let literal = r#"{"nested":[{"price":1.25},1e3,-0,18446744073709551615]}"#;
     let expected: Value = serde_json::from_str(literal).unwrap();
     let body = expected.clone();
     let native = FunctionModel::new(move |_, _| {

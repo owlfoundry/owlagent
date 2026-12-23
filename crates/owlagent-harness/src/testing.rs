@@ -19,8 +19,8 @@ use crate::{
     capability::{CapabilityState, PostRunSession},
     composition::{Agent, AgentDefinition},
     run::{
-        BoundRun, BudgetUsage, EnteredRun, GenerationGate, RunBindings, RunConfiguration,
-        RunDisposition, RunOutcome, RunOverrides,
+        BoundRun, BudgetUsage, EnteredRun, RunBindings, RunConfiguration, RunDisposition,
+        RunOutcome, RunOverrides, bindings::GenerationGate,
     },
 };
 

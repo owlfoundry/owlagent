@@ -1,21 +1,18 @@
 use crate::{
-    CancellationToken, EstablishError, GenerationPath, ModelStream, ModelStreamRequest, Rejection,
-    Transport,
+    CancellationToken, DispatchError, DispatchRequest, EstablishError, GenerationPath, ModelStream,
+    ModelStreamRequest, Rejection, Transport,
 };
 
-use super::super::endpoint::IoScope;
+use super::{
+    AuthSource, ScopedHeaders,
+    endpoint::{BoundEndpoint, IoScope},
+    http::authorize_headers,
+};
 
 #[cfg(feature = "oauth")]
 use {
-    super::super::{
-        endpoint::BoundEndpoint,
-        http::{authorize_headers, before_send},
-    },
-    crate::{
-        DispatchError, DispatchRequest,
-        adapters::{AuthSource, ScopedHeaders},
-        oauth::RecoveryTicket,
-    },
+    super::http::before_send,
+    crate::oauth::RecoveryTicket,
     reqwest::header::{AUTHORIZATION, HeaderValue},
     std::sync::{Arc, Mutex},
 };
@@ -38,13 +35,13 @@ pub(super) struct ReplayAttempt {
 }
 
 impl ReplayAttempt {
-    #[cfg(feature = "oauth")]
     pub(super) async fn authorize(
         &mut self,
         endpoint: &BoundEndpoint,
         dispatch: &DispatchRequest,
         auth: &dyn AuthSource,
     ) -> Result<ScopedHeaders, DispatchError> {
+        #[cfg(feature = "oauth")]
         if let Some(ticket) = self.inbound.take() {
             return self
                 .io
@@ -70,8 +67,10 @@ impl ReplayAttempt {
         }
     }
 
-    #[cfg(feature = "oauth")]
     pub(super) fn note_authorization(&self, auth: &ScopedHeaders) {
+        #[cfg(not(feature = "oauth"))]
+        let _ = auth;
+        #[cfg(feature = "oauth")]
         if let Some(slot) = &self.outbound
             && auth.recovery.is_some()
         {

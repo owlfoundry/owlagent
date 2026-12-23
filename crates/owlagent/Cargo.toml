@@ -12,6 +12,7 @@ categories = ["asynchronous"]
 
 [features]
 default = []
+testing = ["owlagent-model/testing", "owlagent-harness/testing"]
 stream-protocol = ["dep:owlagent-stream-protocol"]
 envd-client = ["dep:owlagent-envd-client", "owlagent-harness/envd"]
 oauth = ["owlagent-model/oauth"]

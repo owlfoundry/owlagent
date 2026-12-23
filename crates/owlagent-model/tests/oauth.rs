@@ -15,13 +15,17 @@ use common::{
     Admission, BudgetLog, history, options, request, request_with,
     wire::{Action, HttpRequest, Observed, Segment, Wire, sse, ws},
 };
-use owlagent_core::{ProviderOrigin, RetryHint};
+use owlagent_core::{
+    Annotations, Content, InputId, InputKey, InputSource, Message, ModelRequest, ProviderOrigin,
+    RequestPart, RetryHint,
+};
 use owlagent_model::{
     BudgetDisposition, CancellationToken, DispatchEvidence, EstablishError, Model,
     ModelCapabilities, ModelFuture, ModelProfile, ModelRoute, ModelStreamOutcome,
     ModelStreamRequest, ProjectionOptions, RequestSettings, StreamDisposition, Support, Transport,
     adapters::{
         AuthSource, EndpointPolicy, StaticApiKey, TransportLimits,
+        google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent},
         openai::{
             ChatCompletionsOptions, OpenAiChatCompletions, OpenAiResponses, ResponsesOptions,
             ResponsesTransport,
@@ -569,6 +573,130 @@ async fn http_and_chat_replay_exact_body_and_one_budget_per_admission() {
         assert_eq!(traffic[0].body, traffic[1].body);
         sent(&traffic[0], ACCESS_OLD);
         sent(&traffic[1], ACCESS_NEW);
+    }
+}
+
+fn vertex_oauth_model(wire: &Wire, token: &Wire, route: &str) -> GoogleGenerateContent {
+    let bind = |auth| {
+        GoogleGenerateContent::bind(
+            profile(),
+            GoogleDeployment::Vertex {
+                project: "project".into(),
+                location: "global".into(),
+            },
+            Some(&wire.http("")),
+            GenerateContentOptions::default(),
+            &policy(),
+            TransportLimits::default(),
+            auth,
+        )
+        .unwrap()
+    };
+    let bound = bind(Arc::new(StaticApiKey::new(ACCESS_OLD).unwrap()));
+    let origin = bound.profile().route.origin.clone();
+    let scope = CredentialScope {
+        provider_family: origin.api_family.clone(),
+        ..scope()
+    };
+    let credentials = CredentialSet::new(
+        scope.clone(),
+        0,
+        fresh(),
+        ACCESS_OLD.into(),
+        Some(REFRESH_OLD.into()),
+    )
+    .unwrap();
+    let endpoint = TokenEndpoint::new(scope.clone(), &token.http(TOKEN), true).unwrap();
+    let owner = RotationOwner::sdk_managed(
+        scope,
+        Sdk::new(credentials),
+        endpoint,
+        Arc::new(BearerTokenExchange::new(None, 1024).unwrap()),
+        LIMIT,
+    )
+    .unwrap();
+    let target = OAuthTarget::new(origin, &wire.http(route), Transport::Http, true).unwrap();
+    let auth = OAuthAuthSource::bind(owner, vec![target]).unwrap();
+    bind(Arc::new(auth))
+}
+
+#[tokio::test]
+async fn vertex_refreshes_once_before_streaming_and_never_replays_observed_usage() {
+    const ROUTE: &str = "/v1/projects/project/locations/global/publishers/google/models/test-model:streamGenerateContent";
+    for observed in [false, true] {
+        let mut response =
+            json!({"error":{"code":401,"status":"UNAUTHENTICATED","message":ACCESS_OLD}});
+        if observed {
+            response["responseId"] = json!("vertex-started");
+            response["usageMetadata"] = json!({"promptTokenCount":3});
+        }
+        let deny = Action::Http {
+            status: 401,
+            headers: vec![(
+                "www-authenticate".into(),
+                ["Bearer", r#"error="invalid_token""#].join(" "),
+            )],
+            chunks: vec![Segment::Data(response.to_string().into_bytes())],
+        };
+        let success = Action::sse(vec![sse(&json!({
+            "responseId":"vertex-ok", "modelVersion":"model-served",
+            "candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]
+        }))]);
+        let wire = Wire::new([deny, success]).await;
+        let token = Wire::new([Action::json_error(200, &json!({
+            "access_token":ACCESS_NEW, "refresh_token":REFRESH_NEW, "token_type":"Bearer", "expires_in":3600
+        }))]).await;
+        let model = vertex_oauth_model(&wire, &token, ROUTE);
+        let admission = Admission::default();
+        let mut history = history();
+        history.messages.push(Message::Request(ModelRequest {
+            parts: vec![RequestPart::UserInput {
+                input: InputKey {
+                    source: InputSource::new("host"),
+                    input_id: InputId::new("prompt"),
+                },
+                content: vec![Content::Text("hello".into())],
+                annotations: Annotations::new(),
+            }],
+            annotations: Annotations::new(),
+        }));
+        let mut request = request_with(model.profile(), 1, &history, options());
+        request.authorize_reuse = Some(Box::new(|_| true));
+        let result = match model
+            .stream(request, &admission, CancellationToken::new())
+            .await
+        {
+            Ok(stream) => Ok(stream.collect().await),
+            Err(error) => Err(error),
+        };
+        let traffic = http(&wire);
+        if observed {
+            let error = result.unwrap_err();
+            assert_safe(&error);
+            let evidence = error.evidence.unwrap();
+            assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+            assert_eq!(
+                evidence.provider_response_id.as_deref(),
+                Some("vertex-started")
+            );
+            assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+            assert_eq!(traffic.len(), 1);
+            assert_eq!(token.accepts(), 0);
+        } else {
+            let outcome = result.unwrap();
+            assert_complete(&outcome, &admission, Transport::Http);
+            assert_eq!(
+                outcome.evidence.provider_response_id.as_deref(),
+                Some("vertex-ok")
+            );
+            assert_eq!(token.accepts(), 1);
+            assert_eq!(traffic.len(), 2);
+            assert_eq!(traffic[0].body, traffic[1].body);
+            sent(&traffic[1], ACCESS_NEW);
+        }
+        assert_eq!(admission.calls(), 1);
+        assert_eq!(traffic[0].line, format!("POST {ROUTE}?alt=sse HTTP/1.1"));
+        sent(&traffic[0], ACCESS_OLD);
     }
 }
 

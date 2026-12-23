@@ -8,9 +8,9 @@ use crate::{
     stream::protocol,
 };
 
+use super::super::output::OutputKinds;
 use super::events::{
-    DecodeResult, EventState, Events, Fragment, FragmentKind, OutputKinds, field, finish, index,
-    invalid, list,
+    DecodeResult, EventState, Events, Fragment, FragmentKind, field, finish, index, invalid, list,
 };
 
 pub(super) struct ChatDecoder {
@@ -150,7 +150,7 @@ impl ChatDecoder {
                     self.refusal = true;
                     FragmentKind::Refusal
                 } else {
-                    self.kinds.text()
+                    FragmentKind::answer(&self.kinds)
                 };
                 let fragment = match &mut self.text {
                     Some(part) if part.kind() == kind => part,
@@ -224,7 +224,7 @@ impl ChatDecoder {
             }
             let part = self
                 .state
-                .start(self.kinds.call(&tool.name, &tool.id), events)?;
+                .start(self.kinds.call(&tool.name, Some(&tool.id)), events)?;
             let mut fragment = Fragment::new(part, FragmentKind::Arguments);
             fragment.close(
                 tool.has_arguments

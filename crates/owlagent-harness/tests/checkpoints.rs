@@ -445,6 +445,50 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
 }
 
 #[tokio::test]
+async fn checkpoint_accepts_compatible_nested_extensions_and_keeps_required_fields() {
+    use owlagent_harness::checkpoint::{HarnessState, PendingInput, PortableState};
+    use serde_json::{json, to_value};
+
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    let cut = suspended_cut(&host).await;
+    let mut state = cut.state().clone();
+    let pending = input("pending");
+    state.pending_inputs.push(PendingInput {
+        key: pending.key,
+        content: pending.content,
+    });
+    state.environments.insert(
+        "workspace".into(),
+        PortableState {
+            version: 3,
+            payload: BytesValue::Inline(Bytes::from_static(b"state")),
+            refs: vec![],
+        },
+    );
+    state.children.push(state.environments["workspace"].clone());
+    let mut wire = to_value(&state).unwrap();
+    assert_eq!(wire["version"], 1);
+    wire["pending_inputs"][0]["optional"] = json!(true);
+    wire["environments"]["workspace"]["optional"] = json!(true);
+    wire["children"][0]["optional"] = json!(true);
+    wire["frontier"]["optional"] = json!(true);
+    wire["compatibility"]["optional"] = json!(true);
+    wire["unclaimed"] = json!({"opaque": true});
+    state
+        .extensions
+        .insert("unclaimed".into(), wire["unclaimed"].clone());
+    let restored: HarnessState = serde_json::from_value(wire.clone()).unwrap();
+    assert!(restored == state);
+    assert_eq!(to_value(restored).unwrap()["unclaimed"], wire["unclaimed"]);
+
+    wire["version"] = json!(2);
+    assert!(serde_json::from_value::<HarnessState>(wire.clone()).is_err());
+    wire["version"] = json!(1);
+    wire.as_object_mut().unwrap().remove("compatibility");
+    assert!(serde_json::from_value::<HarnessState>(wire).is_err());
+}
+
+#[tokio::test]
 async fn usage_cursor_rejects_an_impossible_revision_prefix() {
     use serde_json::json;
     let host = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));

@@ -8,9 +8,7 @@ use owlagent_core::{
 use reqwest::Url;
 use serde_json::{Value, json};
 
-use crate::{
-    OutputRequirement, PartKind, PartTarget, PreparedModelRequest, projection::projection_failure,
-};
+use crate::{PartTarget, PreparedModelRequest, projection::projection_failure};
 
 pub(super) fn unsupported() -> SafeFailure {
     projection_failure("unsupported_provider_projection")
@@ -62,25 +60,6 @@ impl<'a> Call<'a> {
         let key = format!("{}:{}", self.key.response_id.as_str(), self.key.ordinal);
         let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
         format!("call_{}", id.simple())
-    }
-}
-
-pub(super) fn call_kind(
-    output: &OutputRequirement,
-    name: String,
-    provider_call_id: Option<String>,
-) -> PartKind {
-    if matches!(output, OutputRequirement::OutputTool { declarations, .. } if declarations.iter().any(|tool| tool.name == name))
-    {
-        PartKind::OutputCall {
-            name,
-            provider_call_id,
-        }
-    } else {
-        PartKind::FunctionCall {
-            name,
-            provider_call_id,
-        }
     }
 }
 

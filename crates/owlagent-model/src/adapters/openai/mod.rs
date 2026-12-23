@@ -6,10 +6,7 @@ mod lower;
 #[cfg(feature = "realtime")]
 pub mod realtime;
 mod rejection;
-mod replay;
 mod responses;
-#[cfg(feature = "oauth")]
-mod unauthorized;
 
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -34,19 +31,16 @@ use crate::{
 use super::{
     AuthSource, EndpointPolicy, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, scoped_client},
-    http::{after_send, before_send, execute_create, headers, is_sse, read_error, sse_request},
+    http::{SseConnection, SseResponse, after_send, before_send, headers, is_sse, read_error},
+    replay::{ReplayAttempt, establish_once},
     sse::SseReader,
     ws::{SocketKey, WsLane, WsLease},
 };
 
-#[cfg(not(feature = "oauth"))]
-use super::http::authorize_headers;
-
+#[cfg(feature = "oauth")]
+use super::unauthorized::Unauthorized;
 pub use lower::RetainedPrefix;
 use lower::{InputSource, ResponsesRequest};
-use replay::{ReplayAttempt, establish_once};
-#[cfg(feature = "oauth")]
-use unauthorized::Unauthorized;
 
 const REASONING_REPLAY_ARTIFACT: &str = "openai_responses_reasoning_item";
 
@@ -97,9 +91,7 @@ pub struct OpenAiResponses {
 
 struct Connection {
     profile: ModelProfile,
-    client: Client,
-    http: BoundEndpoint,
-    auth: Arc<dyn AuthSource>,
+    http: SseConnection,
 }
 
 impl Connection {
@@ -122,9 +114,7 @@ impl Connection {
         )?;
         Ok(Self {
             profile,
-            client: scoped_client(policy, Transport::Http)?,
-            http,
-            auth,
+            http: SseConnection::new(http, auth, policy)?,
         })
     }
 
@@ -136,94 +126,68 @@ impl Connection {
         owned: &HeaderMap,
         attempt: &mut ReplayAttempt,
     ) -> Result<Wire, DispatchError> {
-        #[cfg(feature = "oauth")]
-        let auth = attempt
-            .authorize(&self.http, dispatch, self.auth.as_ref())
-            .await?;
-        let io = &attempt.io;
-        #[cfg(not(feature = "oauth"))]
-        let auth = authorize_headers(&self.http, dispatch, self.auth.as_ref(), io).await?;
-        let headers = headers(&dispatch.prepared, &auth, owned)?;
-        let body = serde_json::to_vec(body)
-            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
-        let request = sse_request(&self.client, &self.http, headers, body)?;
         let conversation = lowered.and_then(|lowered| lowered.conversation.as_ref());
-        let response = execute_create(&self.client, dispatch, request, io, || {
-            conversation.map_or(Ok(()), lower::ConversationDispatch::claim)
-        })
-        .await?;
-        #[cfg(feature = "oauth")]
-        attempt.note_authorization(&auth);
-        let status = response.status();
-        if status.is_redirection() {
-            return Err(after_send(protocol("provider_redirect_denied")));
-        }
-        if status == StatusCode::UNAUTHORIZED {
+        let response = match self
+            .http
+            .send(
+                dispatch,
+                body,
+                owned,
+                attempt,
+                |_| Ok(()),
+                conversation.map(|conversation| || conversation.claim()),
+            )
+            .await?
+        {
+            SseResponse::Stream(reader) => return Ok(Wire::Sse(reader)),
+            SseResponse::Rejected(response) => response,
             #[cfg(feature = "oauth")]
-            if let Some(ticket) = auth.recovery {
-                return Unauthorized::read(
-                    response,
-                    self.http.limits.error_bytes,
-                    attempt,
-                    conversation.is_none(),
-                    ticket,
-                    &auth.headers,
-                )
-                .await
-                .map(Wire::Unauthorized);
-            }
+            SseResponse::Unauthorized(error) => return Ok(Wire::Unauthorized(error)),
+        };
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
             return Err(rejection::error(Some(status), None, None));
         }
-        if status != StatusCode::OK {
-            let gateway = matches!(
-                status,
-                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
-            );
-            let streaming = is_sse(&response);
-            let data = read_error(response, self.http.limits.error_bytes, io)
-                .await
-                .map_err(after_send)?;
-            let mut body = serde_json::from_slice::<Value>(&data).ok();
-            let rejection =
-                if !streaming && rejection::http_availability(status, body.as_ref(), &data) {
-                    Some(Rejection::Availability)
-                } else {
-                    body.as_ref()
-                        .and_then(|body| rejection::classify(Some(status), body, lowered))
-                };
-            if matches!(rejection, Some(Rejection::InputCount { .. }))
-                && let Some(conversation) = conversation
-            {
-                conversation.allow_exact_trim();
-            }
-            if rejection.is_none()
-                && let Some(body) = body.as_mut().and_then(Value::as_object_mut)
-                && ["usage", "response", "output"]
-                    .into_iter()
-                    .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
-            {
-                body.insert("type".into(), Value::String("error".into()));
-                return Ok(Wire::Single {
-                    frame: Some(Frame::Json(Value::Object(std::mem::take(body)))),
-                    gateway,
-                });
-            }
-            if gateway {
-                return Err(after_send(protocol("openai_gateway_uncertain")));
-            }
-            let code = body
-                .as_ref()
-                .and_then(|body| body["error"]["code"].as_str());
-            return Err(rejection::error(Some(status), code, rejection));
+        let gateway = matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+        );
+        let streaming = is_sse(&response);
+        let data = read_error(response, self.http.endpoint.limits.error_bytes, &attempt.io)
+            .await
+            .map_err(after_send)?;
+        let mut body = serde_json::from_slice::<Value>(&data).ok();
+        let rejection = if !streaming && rejection::http_availability(status, body.as_ref(), &data)
+        {
+            Some(Rejection::Availability)
+        } else {
+            body.as_ref()
+                .and_then(|body| rejection::classify(Some(status), body, lowered))
+        };
+        if matches!(rejection, Some(Rejection::InputCount { .. }))
+            && let Some(conversation) = conversation
+        {
+            conversation.allow_exact_trim();
         }
-        if !is_sse(&response) {
-            return Err(after_send(protocol("provider_sse_content_type")));
+        if rejection.is_none()
+            && let Some(body) = body.as_mut().and_then(Value::as_object_mut)
+            && ["usage", "response", "output"]
+                .into_iter()
+                .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
+        {
+            body.insert("type".into(), Value::String("error".into()));
+            return Ok(Wire::Single {
+                frame: Some(Frame::Json(Value::Object(std::mem::take(body)))),
+                gateway,
+            });
         }
-        Ok(Wire::Sse(Box::new(SseReader::new(
-            response,
-            io.clone(),
-            self.http.limits,
-        ))))
+        if gateway {
+            return Err(after_send(protocol("openai_gateway_uncertain")));
+        }
+        let code = body
+            .as_ref()
+            .and_then(|body| body["error"]["code"].as_str());
+        Err(rejection::error(Some(status), code, rejection))
     }
 }
 
@@ -274,7 +238,7 @@ impl OpenAiResponses {
                 || common.profile.capabilities.websocket != Support::Yes
                 || websocket
                     .as_ref()
-                    .is_none_or(|(ws, _)| ws.target.url != common.http.target.url))
+                    .is_none_or(|(ws, _)| ws.target.url != common.http.endpoint.target.url))
         {
             return Err(projection_failure("invalid_transport_fallback_binding"));
         }
@@ -336,7 +300,7 @@ impl OpenAiResponses {
 
     fn destination(&self, transport: Transport) -> Result<[u8; 32], SafeFailure> {
         let target = match transport {
-            Transport::Http => &self.common.http.target,
+            Transport::Http => &self.common.http.endpoint.target,
             Transport::WebSocket => {
                 &self
                     .websocket
@@ -466,16 +430,12 @@ impl OpenAiResponses {
             .websocket
             .as_ref()
             .ok_or_else(|| before_send(projection_failure("unsupported_transport")))?;
-        #[cfg(feature = "oauth")]
         let auth = attempt
-            .authorize(endpoint, dispatch, self.common.auth.as_ref())
+            .authorize(endpoint, dispatch, self.common.http.auth.as_ref())
             .await?;
         let io = &attempt.io;
-        #[cfg(not(feature = "oauth"))]
-        let auth = authorize_headers(endpoint, dispatch, self.common.auth.as_ref(), io).await?;
         let headers = headers(&dispatch.prepared, &auth, owned)?;
         let session = lower::websocket_session(&dispatch.prepared).map_err(before_send)?;
-        #[cfg(feature = "oauth")]
         attempt.note_authorization(&auth);
         let key = SocketKey {
             credential_scope: auth.scope,
@@ -535,7 +495,7 @@ impl Model for OpenAiResponses {
     ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
         Box::pin(async move {
             let transport = self.transport(&request.prepared);
-            let io = IoScope::new(self.common.http.limits, cancel.clone());
+            let io = IoScope::new(self.common.http.endpoint.limits, cancel.clone());
             let can_switch = self.options.transport == ResponsesTransport::PreferWsAllowHttp
                 && request.prepared.settings().transport.is_none()
                 && request.prepared.profile().capabilities.http == Support::Yes;
@@ -699,7 +659,7 @@ impl Model for OpenAiChatCompletions {
         cancel: CancellationToken,
     ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
         Box::pin(async move {
-            let io = IoScope::new(self.common.http.limits, cancel.clone());
+            let io = IoScope::new(self.common.http.endpoint.limits, cancel.clone());
             establish_once(
                 request,
                 cancel.clone(),
@@ -870,7 +830,7 @@ async fn open(
 ) -> Result<DispatchStream, DispatchError> {
     #[cfg(feature = "oauth")]
     if let Wire::Unauthorized(rejection) = wire {
-        return Err(rejection.into_error(&mut decoder, attempt));
+        return Err(rejection.into_error(attempt, |body| unauthorized_error(body, &mut decoder)));
     }
     let first = wire
         .next()
@@ -905,7 +865,7 @@ async fn open(
     }
     let mut events = events::Events::new();
     decoder.decode(first, &mut events);
-    let initial = observation(&events);
+    let initial = events.front().and_then(DispatchObservation::from_event);
     if gateway {
         let mut error = after_send(protocol("openai_gateway_uncertain"));
         if let Some(observed) = initial {
@@ -962,18 +922,47 @@ async fn open(
     Ok(opened)
 }
 
-fn observation(events: &events::Events) -> Option<DispatchObservation> {
-    match events.front() {
-        Some(ProviderEvent::Metadata {
-            update,
-            usage,
-            native_effects,
-        }) => Some(DispatchObservation {
-            metadata: update.clone(),
-            usage: usage.as_deref().cloned(),
-            native_effects: native_effects.clone(),
-        }),
-        _ => None,
+#[cfg(feature = "oauth")]
+fn unauthorized_error(body: Option<Value>, decoder: &mut Decoder) -> DispatchError {
+    let mut error = rejection::error(Some(StatusCode::UNAUTHORIZED), None, None);
+    if let Some(Value::Object(mut body)) = body {
+        preserve_observation_fields(&mut body, matches!(decoder, Decoder::Chat(_)));
+        body.insert("type".into(), Value::String("error".into()));
+        let mut events = events::Events::new();
+        decoder.decode(Frame::Json(Value::Object(body)), &mut events);
+        if let Some(observed) = events.front().and_then(DispatchObservation::from_event) {
+            error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
+        }
+    }
+    error
+}
+
+#[cfg(feature = "oauth")]
+fn preserve_observation_fields(body: &mut serde_json::Map<String, Value>, chat: bool) {
+    if body.get("id").is_none_or(Value::is_null)
+        && let Some(id) = body.remove("response_id")
+    {
+        body.insert("id".into(), id);
+    }
+    let Some(Value::Object(mut nested)) = body.remove("response") else {
+        return;
+    };
+    // Responses decodes a nested response; Chat decodes the outer envelope.
+    // A gateway can report usage beside a nested ID, or vice versa.
+    let (target, source) = if chat {
+        (&mut *body, &mut nested)
+    } else {
+        (&mut nested, &mut *body)
+    };
+    for field in ["id", "usage", "model", "service_tier", "output"] {
+        if target.get(field).is_none_or(Value::is_null)
+            && let Some(value) = source.remove(field)
+        {
+            target.insert(field.into(), value);
+        }
+    }
+    if !chat {
+        body.insert("response".into(), Value::Object(nested));
     }
 }
 

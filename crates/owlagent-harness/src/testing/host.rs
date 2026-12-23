@@ -532,7 +532,7 @@ impl HostState {
                     .records
                     .iter()
                     .find(|prior| prior.key == record.key)
-                    .is_some_and(|prior| !same_attribution(prior, &record))
+                    .is_some_and(|prior| !prior.same_attribution(&record))
                 {
                     return Err(host_failure("test_usage_record_conflict"));
                 }
@@ -577,16 +577,6 @@ impl HostState {
             Err(host_failure("test_usage_frontier_conflict"))
         }
     }
-}
-
-fn same_attribution(first: &ModelUsageRecord, next: &ModelUsageRecord) -> bool {
-    first.call_id == next.call_id
-        && first.provider == next.provider
-        && first.model == next.model
-        && first.selected_model_id == next.selected_model_id
-        && first.lineage_id == next.lineage_id
-        && first.source == next.source
-        && first.tool == next.tool
 }
 
 fn host_failure(code: &str) -> SafeFailure {

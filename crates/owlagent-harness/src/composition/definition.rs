@@ -108,6 +108,11 @@ impl<D, O: Any + Send + Sync> Agent<D, O> {
 }
 
 impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
+    /// Start a typed definition. `String` output defaults to the text contract.
+    pub fn builder(id: impl Into<String>) -> HarnessBuilder<D, O> {
+        HarnessBuilder::new(id)
+    }
+
     #[must_use]
     pub fn stream(
         &self,
@@ -400,10 +405,15 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             return Err(BuildError::InvalidModelSelector);
         }
         let output_count = self.outputs.len();
-        let [output]: [_; 1] = self
-            .outputs
-            .try_into()
-            .map_err(|_| BuildError::OutputContracts(output_count))?;
+        let output = if output_count == 0 && TypeId::of::<O>() == TypeId::of::<String>() {
+            OutputContract::text().erased
+        } else {
+            let [output]: [_; 1] = self
+                .outputs
+                .try_into()
+                .map_err(|_| BuildError::OutputContracts(output_count))?;
+            output
+        };
         if matches!(&output.schema, OutputSchema::Json(schema) if !(schema.is_object() || schema.is_boolean()))
         {
             return Err(BuildError::InvalidOutputSchema);
