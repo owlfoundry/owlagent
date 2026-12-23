@@ -13,9 +13,7 @@ use owlagent_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{
-    ModelStreamEvent, PartDelta, PartId, PartKind, PartValue, REPLAY_BINDING, ReplayBytes,
-};
+use super::{PartDelta, PartId, PartKind, PartValue, ProviderEvent, REPLAY_BINDING, ReplayBytes};
 use crate::{
     failure,
     projection::{Groups, remap_range, restricted_origin, restricted_range, retained_offsets},
@@ -206,28 +204,28 @@ impl StreamAssembler {
     ///
     /// # Errors
     /// Returns a safe protocol failure when a part or terminal transition is inconsistent.
-    pub fn push<S>(&mut self, event: &ModelStreamEvent<S>) -> Result<(), SafeFailure> {
+    pub fn push(&mut self, event: &ProviderEvent) -> Result<(), SafeFailure> {
         if self.terminal {
             return Err(protocol("event_after_terminal"));
         }
         match event {
-            ModelStreamEvent::PartStart { id, kind } => self.start(*id, kind.clone()),
-            ModelStreamEvent::PartDelta { id, delta } => self.delta(*id, delta),
-            ModelStreamEvent::PartEnd { id, value } => self.end(*id, value.as_ref()),
-            ModelStreamEvent::Finished { reason, .. } => {
+            ProviderEvent::PartStart { id, kind } => self.start(*id, kind.clone()),
+            ProviderEvent::PartDelta { id, delta } => self.delta(*id, delta),
+            ProviderEvent::PartEnd { id, value } => self.end(*id, value.as_ref()),
+            ProviderEvent::Finished { reason, .. } => {
                 if !reason.truncated() {
                     self.validate_complete()?;
                 }
                 self.terminal = true;
                 Ok(())
             }
-            ModelStreamEvent::Suspended(_)
-            | ModelStreamEvent::Interrupted(_)
-            | ModelStreamEvent::InterruptedWithCause { .. } => {
+            ProviderEvent::Suspended(_)
+            | ProviderEvent::Interrupted(_)
+            | ProviderEvent::InterruptedWithCause { .. } => {
                 self.terminal = true;
                 Ok(())
             }
-            ModelStreamEvent::Usage(_) | ModelStreamEvent::Metadata { .. } => Ok(()),
+            ProviderEvent::Usage(_) | ProviderEvent::Metadata { .. } => Ok(()),
         }
     }
 

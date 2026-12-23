@@ -50,7 +50,9 @@ impl ChatDecoder {
 
     pub(super) fn step(&mut self, value: &Value, events: &mut Events) -> DecodeResult {
         self.state.observe(value, true, events)?;
-        if value.get("error").is_some_and(Value::is_object) {
+        if value["type"].as_str() == Some("error")
+            || value.get("error").is_some_and(Value::is_object)
+        {
             return Err(protocol("openai_provider_error"));
         }
         let choices = list(value, "choices")?;

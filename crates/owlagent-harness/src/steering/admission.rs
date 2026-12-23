@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -50,7 +53,13 @@ pub(crate) enum Phase {
 struct Offer {
     input: InputKey,
     mode: HandoffMode,
-    disposition: Option<Recorded>,
+    progress: OfferProgress,
+}
+
+enum OfferProgress {
+    InFlight,
+    GuardStarted(String),
+    Resolved(Recorded),
 }
 
 struct Recorded {
@@ -69,6 +78,8 @@ enum InputEvidence {
     Pending,
     Incorporated,
     Withdrawn,
+    WithdrawnIncorporated,
+    GuardUnknown,
     Rejected,
 }
 
@@ -79,6 +90,7 @@ struct State {
     pending: VecDeque<Arc<PendingInput>>,
     incorporated: Vec<InputKey>,
     withdrawn: Vec<InputKey>,
+    incorporated_withdrawals: Vec<InputKey>,
     records: Vec<AdmissionRecord>,
     position: u64,
     observations: Vec<SteeringReceipt>,
@@ -88,27 +100,10 @@ struct State {
     waits: [usize; 3],
 }
 
-// Spare containers hold no live state; growth happens before taking the admission fence.
-#[derive(Default)]
-struct SpareCapacity {
-    offers: HashMap<Submission, Offer>,
-    inputs: HashMap<InputKey, InputEntry>,
-    pending: VecDeque<Arc<PendingInput>>,
-    incorporated: Vec<InputKey>,
-    records: Vec<AdmissionRecord>,
-    observations: Vec<SteeringReceipt>,
-}
-
-#[derive(Clone, Copy)]
-enum Room {
-    Offers(usize),
-    Input,
-    Admission,
-}
-
 pub(crate) struct Shared {
     state: Mutex<State>,
     changed: watch::Sender<()>,
+    has_observations: AtomicBool,
     runtime: bool,
     cancellation: CancellationToken,
     deadline: Option<Instant>,
@@ -121,6 +116,7 @@ pub(crate) struct Snapshot {
     pub(crate) pending: Vec<PendingInput>,
     pub(crate) incorporated: Vec<InputKey>,
     pub(crate) withdrawn: Vec<InputKey>,
+    pub(crate) incorporated_withdrawals: Vec<InputKey>,
     pub(crate) records: Vec<AdmissionRecord>,
 }
 
@@ -139,6 +135,7 @@ impl AdmissionOwner {
                 pending: VecDeque::new(),
                 incorporated: Vec::new(),
                 withdrawn: Vec::new(),
+                incorporated_withdrawals: Vec::new(),
                 records: Vec::new(),
                 position: 0,
                 observations: Vec::new(),
@@ -148,6 +145,7 @@ impl AdmissionOwner {
                 waits: [0; 3],
             }),
             changed: watch::channel(()).0,
+            has_observations: AtomicBool::new(false),
             runtime,
             cancellation,
             deadline: deadline.map(Instant::from_std),
@@ -293,7 +291,7 @@ impl AdmissionOwner {
     fn take(&self, only_between: bool) -> VecDeque<Arc<PendingInput>> {
         let mut state = self.shared().lock();
         if only_between && !matches!(state.phase, Phase::BetweenSteps) {
-            if !matches!(state.phase, Phase::Closing) {
+            if !matches!(state.phase, Phase::Closing | Phase::ClosedTemporarily) {
                 state.phase = Phase::Preparing;
             }
             drop(state);
@@ -323,8 +321,8 @@ impl AdmissionOwner {
             return Err(invalid());
         }
         let fingerprint = fingerprint(&input.content)?;
-        let mut spare = SpareCapacity::default();
-        let mut state = self.shared().lock_with_room(&mut spare, Room::Input)?;
+        let mut state = self.shared().lock();
+        state.reserve_input()?;
         if state.inputs.contains_key(&input.key) {
             return Err(invalid());
         }
@@ -352,6 +350,7 @@ impl AdmissionOwner {
             pending,
             mut incorporated,
             withdrawn,
+            incorporated_withdrawals,
             records,
         } = snapshot;
         incorporated
@@ -362,6 +361,10 @@ impl AdmissionOwner {
         for (keys, evidence) in [
             (&incorporated, InputEvidence::Incorporated),
             (&withdrawn, InputEvidence::Withdrawn),
+            (
+                &incorporated_withdrawals,
+                InputEvidence::WithdrawnIncorporated,
+            ),
         ] {
             for key in keys {
                 inputs.insert(
@@ -417,21 +420,23 @@ impl AdmissionOwner {
                 Offer {
                     input: receipt.input.clone(),
                     mode: receipt.mode,
-                    disposition: Some(Recorded {
+                    progress: OfferProgress::Resolved(Recorded {
                         fingerprint: fingerprint.clone(),
                         result: Ok(receipt.clone()),
                     }),
                 },
             );
         }
-        let mut spare = SpareCapacity::default();
-        let mut state = self
-            .shared()
-            .lock_with_room(&mut spare, Room::Offers(offers.len()))?;
+        let mut state = self.shared().lock();
+        state
+            .offers
+            .try_reserve(offers.len())
+            .map_err(|_| capacity())?;
         state.position = records.last().map_or(0, |record| record.receipt.position);
         state.pending = pending;
         state.incorporated = incorporated;
         state.withdrawn = withdrawn;
+        state.incorporated_withdrawals = incorporated_withdrawals;
         state.records = records;
         state.inputs = inputs;
         state.offers.extend(offers);
@@ -441,12 +446,13 @@ impl AdmissionOwner {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        let (pending, incorporated, withdrawn, records) = {
+        let (pending, incorporated, withdrawn, incorporated_withdrawals, records) = {
             let state = self.shared().lock();
             (
                 state.pending.clone(),
                 state.incorporated.clone(),
                 state.withdrawn.clone(),
+                state.incorporated_withdrawals.clone(),
                 state.records.clone(),
             )
         };
@@ -454,12 +460,19 @@ impl AdmissionOwner {
             pending: pending.iter().map(|input| (**input).clone()).collect(),
             incorporated,
             withdrawn,
+            incorporated_withdrawals,
             records,
         }
     }
 
     pub(crate) fn drain_observations(&self) -> Vec<SteeringReceipt> {
-        std::mem::take(&mut self.shared().lock().observations)
+        let shared = self.shared();
+        if !shared.has_observations.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut state = shared.lock();
+        shared.has_observations.store(false, Ordering::Release);
+        std::mem::take(&mut state.observations)
     }
 }
 
@@ -506,7 +519,7 @@ impl Drop for Claim<'_> {
             if state
                 .offers
                 .get(&self.submission)
-                .is_some_and(|offer| offer.disposition.is_none())
+                .is_some_and(|offer| matches!(offer.progress, OfferProgress::InFlight))
             {
                 state.offers.remove(&self.submission);
             }
@@ -518,48 +531,11 @@ impl Drop for Claim<'_> {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        // The only caller-controlled code is the non-reentrant guard. If it panics,
-        // the offer's Drop still releases its in-flight claim for other waiters.
+        // GuardStarted and GuardUnknown remain fenced if the synchronous guard panics.
+        // Claim::drop wakes the other waiters without releasing either identity.
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn lock_with_room(
-        &self,
-        spare: &mut SpareCapacity,
-        room: Room,
-    ) -> Result<MutexGuard<'_, State>, SafeFailure> {
-        'prepare: loop {
-            let mut state = self.lock();
-            macro_rules! ensure_room {
-                ($field:ident, $count:expr, $($range:tt)*) => {
-                    let necessary = state.$field.len().checked_add($count).ok_or_else(capacity)?;
-                    if state.$field.capacity() < necessary {
-                        if spare.$field.capacity() < necessary {
-                            drop(state);
-                            spare.$field.try_reserve(necessary.saturating_mul(2)).map_err(|_| capacity())?;
-                            continue 'prepare;
-                        }
-                        spare.$field.extend(state.$field.drain($($range)*));
-                        std::mem::swap(&mut state.$field, &mut spare.$field);
-                    }
-                };
-            }
-            if let Room::Offers(count) = room {
-                ensure_room!(offers, count,);
-            } else {
-                ensure_room!(inputs, 1,);
-                ensure_room!(pending, 1, ..);
-                // The driver can move the whole queue into the manifest without allocating.
-                ensure_room!(incorporated, state.pending.len() + 1, ..);
-                if matches!(room, Room::Admission) {
-                    ensure_room!(records, 1, ..);
-                    ensure_room!(observations, 1, ..);
-                }
-            }
-            return Ok(state);
-        }
     }
 
     fn notify(&self) {
@@ -580,7 +556,10 @@ impl Shared {
         let Some(disposition) = state
             .offers
             .get(&(source.clone(), submission.clone()))
-            .and_then(|offer| offer.disposition.as_ref())
+            .and_then(|offer| match &offer.progress {
+                OfferProgress::Resolved(recorded) => Some(recorded),
+                _ => None,
+            })
         else {
             return DeliveryEvidence::Unknown;
         };
@@ -589,10 +568,13 @@ impl Shared {
         };
         match state.inputs.get(&receipt.input).map(|input| input.evidence) {
             Some(InputEvidence::Pending) => DeliveryEvidence::Pending(receipt.clone()),
-            Some(InputEvidence::Incorporated) => DeliveryEvidence::Incorporated(receipt.clone()),
+            Some(InputEvidence::Incorporated | InputEvidence::WithdrawnIncorporated) => {
+                DeliveryEvidence::Incorporated(receipt.clone())
+            }
             Some(InputEvidence::Withdrawn) => {
                 DeliveryEvidence::ConfirmedNotDelivered(Some(receipt.clone()))
             }
+            Some(InputEvidence::GuardUnknown) => DeliveryEvidence::Unknown,
             Some(InputEvidence::Rejected) => DeliveryEvidence::ConfirmedNotDelivered(None),
             None => DeliveryEvidence::Accepted(receipt.clone()),
         }
@@ -608,7 +590,7 @@ impl Shared {
         let caller_deadline = now
             .checked_add(options.readiness_budget.unwrap_or(Duration::from_secs(5)))
             .into_iter()
-            .chain(options.deadline)
+            .chain(options.deadline.map(Instant::from_std))
             .min()
             .ok_or_else(timeout)?;
         let deadline = self
@@ -629,15 +611,14 @@ impl Shared {
             owned: false,
         };
         let mut changes = self.changed.subscribe();
-        let mut spare = SpareCapacity::default();
         loop {
             {
-                let mut state = self.lock_with_room(&mut spare, Room::Offers(1))?;
+                let mut state = self.lock();
                 if let Some(prior) = state.offers.get(&claim.submission) {
                     if prior.input != input.key || prior.mode != mode {
                         return Err(conflict());
                     }
-                    if prior.disposition.is_some() {
+                    if !matches!(prior.progress, OfferProgress::InFlight) {
                         break;
                     }
                 } else {
@@ -648,12 +629,13 @@ impl Shared {
                     if !self.runtime && mode == HandoffMode::StrictPreempt {
                         return Err(unsupported());
                     }
+                    state.offers.try_reserve(1).map_err(|_| capacity())?;
                     state.offers.insert(
                         claim.submission.clone(),
                         Offer {
                             input: input.key.clone(),
                             mode,
-                            disposition: None,
+                            progress: OfferProgress::InFlight,
                         },
                     );
                     claim.owned = true;
@@ -694,7 +676,6 @@ impl Shared {
                 &options,
                 deadline,
                 &mut guard,
-                &mut spare,
             )? {
                 return result;
             }
@@ -718,23 +699,19 @@ impl Shared {
         options: &SteeringOptions,
         deadline: Instant,
         guard: &mut Option<impl FnOnce(&AdmissionRecord) -> Result<(), SafeFailure>>,
-        spare: &mut SpareCapacity,
     ) -> Result<Option<Result<SteeringReceipt, SafeFailure>>, SafeFailure> {
-        let mut state = self.lock_with_room(spare, Room::Admission)?;
-        let prior = state
-            .offers
-            .get(&claim.submission)
-            .and_then(|offer| offer.disposition.as_ref());
-        if let Some(prior) = prior {
-            let same_offer = state
-                .offers
-                .get(&claim.submission)
-                .is_some_and(|offer| offer.input == input.key && offer.mode == mode);
-            return if same_offer && prior.fingerprint == digest {
-                Ok(Some(prior.result.clone()))
-            } else {
-                Err(conflict())
-            };
+        let mut state = self.lock();
+        let prior = state.offers.get(&claim.submission).expect("claimed offer");
+        if prior.input != input.key || prior.mode != mode {
+            return Err(conflict());
+        }
+        match &prior.progress {
+            OfferProgress::Resolved(recorded) if recorded.fingerprint == digest => {
+                return Ok(Some(recorded.result.clone()));
+            }
+            OfferProgress::GuardStarted(prior) if prior == digest => return Err(guard_unknown()),
+            OfferProgress::InFlight => (),
+            OfferProgress::GuardStarted(_) | OfferProgress::Resolved(_) => return Err(conflict()),
         }
         if let Some(entry) = state.inputs.get(&input.key) {
             if entry
@@ -744,6 +721,9 @@ impl Shared {
             {
                 return Err(conflict());
             }
+            if entry.evidence == InputEvidence::GuardUnknown {
+                return Err(guard_unknown());
+            }
             if entry.evidence != InputEvidence::Rejected {
                 // Another submission cannot acquire the semantic identity. Retain this
                 // submission's negative disposition so its ID cannot later be repurposed.
@@ -752,7 +732,7 @@ impl Shared {
                     .offers
                     .get_mut(&claim.submission)
                     .expect("claimed offer")
-                    .disposition = Some(Recorded {
+                    .progress = OfferProgress::Resolved(Recorded {
                     fingerprint: digest.into(),
                     result: Err(error.clone()),
                 });
@@ -767,6 +747,9 @@ impl Shared {
             return Ok(None);
         };
         let position = state.position.checked_add(1).ok_or_else(capacity)?;
+        state.reserve_input()?;
+        state.records.try_reserve(1).map_err(|_| capacity())?;
+        state.observations.try_reserve(1).map_err(|_| capacity())?;
         let receipt = SteeringReceipt {
             input: input.key.clone(),
             submission_id: submission_id.clone(),
@@ -780,12 +763,14 @@ impl Shared {
         };
         let observation = receipt.clone();
         let result = receipt.clone();
+        let submission = claim.submission.clone();
         let key = input.key.clone();
         let entry = InputEntry {
             fingerprint: Some(digest.into()),
-            submission: Some(claim.submission.clone()),
-            evidence: InputEvidence::Pending,
+            submission: Some(submission.clone()),
+            evidence: InputEvidence::GuardUnknown,
         };
+        let guard_digest = digest.to_owned();
         let prepared = Recorded {
             fingerprint: digest.into(),
             result: Ok(receipt.clone()),
@@ -796,33 +781,47 @@ impl Shared {
             (HandoffAction::YieldObservation, _) => Some(state.yielded.clone()),
             _ => None,
         };
+        state
+            .offers
+            .get_mut(&submission)
+            .expect("claimed offer")
+            .progress = OfferProgress::GuardStarted(guard_digest);
+        state.inputs.insert(key, entry);
         let decision = guard.take().expect("one guard per offer")(&record);
         claim.owned = false;
-        let offer = state
-            .offers
-            .get_mut(&claim.submission)
-            .expect("claimed offer");
-        if let Err(error) = decision {
-            offer.disposition = Some(Recorded {
-                result: Err(error.clone()),
-                ..prepared
-            });
-            state.inputs.insert(
-                key,
-                InputEntry {
-                    evidence: InputEvidence::Rejected,
-                    ..entry
+        let (recorded, accepted) = match decision {
+            Ok(()) => (prepared, Ok(result)),
+            Err(error) => (
+                Recorded {
+                    result: Err(error.clone()),
+                    ..prepared
                 },
-            );
+                Err(error),
+            ),
+        };
+        state
+            .offers
+            .get_mut(&submission)
+            .expect("claimed offer")
+            .progress = OfferProgress::Resolved(recorded);
+        state
+            .inputs
+            .get_mut(&input.key)
+            .expect("claimed input")
+            .evidence = if accepted.is_ok() {
+            InputEvidence::Pending
+        } else {
+            InputEvidence::Rejected
+        };
+        if accepted.is_err() {
             drop(state);
             self.notify();
-            return Ok(Some(Err(error)));
+            return Ok(Some(accepted));
         }
-        offer.disposition = Some(prepared);
         state.pending.push_back(Arc::clone(input));
         state.records.push(record);
         state.observations.push(observation);
-        state.inputs.insert(key, entry);
+        self.has_observations.store(true, Ordering::Release);
         state.position = position;
         if signal.is_some() {
             state.handoff = Some(action);
@@ -832,7 +831,7 @@ impl Shared {
             signal.cancel();
         }
         self.notify();
-        Ok(Some(Ok(result)))
+        Ok(Some(accepted))
     }
 
     fn check(&self, options: &SteeringOptions, deadline: Instant) -> Result<(), SafeFailure> {
@@ -872,6 +871,15 @@ impl Shared {
 }
 
 impl State {
+    fn reserve_input(&mut self) -> Result<(), SafeFailure> {
+        self.inputs.try_reserve(1).map_err(|_| capacity())?;
+        self.pending.try_reserve(1).map_err(|_| capacity())?;
+        // Incorporation can move the whole queue into the manifest without growing it.
+        self.incorporated
+            .try_reserve(self.pending.len() + 1)
+            .map_err(|_| capacity())
+    }
+
     fn action(
         &self,
         mode: HandoffMode,
@@ -948,6 +956,13 @@ fn timeout() -> SafeFailure {
         ErrorKind::InputOrBinding,
         "steering_timeout",
         "Steering readiness budget expired.",
+    )
+}
+fn guard_unknown() -> SafeFailure {
+    failure(
+        ErrorKind::StateOrIntegrity,
+        "steering_guard_unknown",
+        "The original steering admission could not be confirmed.",
     )
 }
 fn cancelled() -> SafeFailure {
@@ -1077,7 +1092,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(follower.await.unwrap_err().code, "steering_timeout");
         let early = SteeringOptions {
-            deadline: Some(Instant::now() + Duration::from_millis(5)),
+            deadline: Some((Instant::now() + Duration::from_millis(5)).into_std()),
             ..SteeringOptions::default()
         };
         assert_eq!(
@@ -1211,6 +1226,79 @@ mod tests {
             handle.delivery(&new.input.key.source, &new.submission_id),
             DeliveryEvidence::Pending(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn panicking_guard_fences_both_identities_and_wakes_a_follower() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        let owner = AdmissionOwner::new(true, CancellationToken::new(), None, None);
+        let original = offer("panic", HandoffMode::Queued);
+        let handle = owner.0.clone();
+        let claimed = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let original_task = tokio::spawn({
+            let claimed = claimed.clone();
+            let calls = calls.clone();
+            let original = original.clone();
+            let handle = handle.clone();
+            async move {
+                let mut admission =
+                    Box::pin(handle.submit(original, SteeringOptions::default(), |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("ambiguous Host outcome");
+                    }));
+                assert!(poll!(admission.as_mut()).is_pending());
+                claimed.notify_one();
+                admission.await
+            }
+        });
+        claimed.notified().await;
+        let mut follower = Box::pin(handle.submit(
+            original.clone(),
+            SteeringOptions::default(),
+            |_| panic!("guard repeated"),
+        ));
+        assert!(poll!(follower.as_mut()).is_pending());
+        owner.phase(Phase::BetweenSteps);
+        assert!(original_task.await.unwrap_err().is_panic());
+        assert_eq!(follower.await.unwrap_err().code, "steering_guard_unknown");
+        for submission in [
+            original.submission_id.clone(),
+            SubmissionId::new("different"),
+        ] {
+            let mut retry = original.clone();
+            retry.submission_id = submission.clone();
+            assert_eq!(
+                handle
+                    .submit(retry, SteeringOptions::default(), |_| panic!(
+                        "guard repeated"
+                    ))
+                    .await
+                    .unwrap_err()
+                    .code,
+                "steering_guard_unknown"
+            );
+            assert_eq!(
+                handle.delivery(&original.input.key.source, &submission),
+                DeliveryEvidence::Unknown
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.pending_inputs(), []);
+        assert_eq!(
+            handle
+                .submit(
+                    offer("other", HandoffMode::Queued),
+                    SteeringOptions::default(),
+                    |_| Ok(())
+                )
+                .await
+                .unwrap()
+                .position,
+            1
+        );
     }
 
     #[tokio::test]

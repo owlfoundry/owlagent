@@ -681,10 +681,19 @@ async fn preempt_and_response_commit_order_tool_dispatch() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same cut exercises both failed claims and a committed cold restore"
+)]
 async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_media() {
-    use owlagent_core::{BytesValue, CutId, MediaSource};
-    use owlagent_harness::steering::{HandoffMode, SteeringOptions};
+    use owlagent_core::{BytesValue, CutId, MediaSource, SubmissionId};
+    use owlagent_harness::{
+        checkpoint::Publication,
+        steering::{DeliveryEvidence, HandoffMode, SteeringOptions},
+        testing::BlobFault,
+    };
     use owlagent_model::{DispatchError, DispatchFailure, Support, testing::Turn};
+    use owlagent_storage::StoreError;
 
     let (mut barrier, waiter) = StepBarrier::pair();
     let mut first = argument_turn("work", &json!({}));
@@ -701,7 +710,7 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
                 disposition: DispatchFailure::NeverStarted,
             }),
         ])
-        .with_profile(profile),
+        .with_profile(profile.clone()),
     );
     let calls = Arc::new(AtomicUsize::new(0));
     let agent = builder()
@@ -728,9 +737,14 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
         source: MediaSource::Bytes(BytesValue::Inline("private bytes".into())),
         detail: None,
     });
-    let neighbor = steering_offer("neighbor", HandoffMode::Queued);
+    let mut neighbor = steering_offer("neighbor", HandoffMode::Queued);
+    neighbor.input.content.push(Content::Image {
+        media_type: "image/png".into(),
+        source: MediaSource::Bytes(BytesValue::Inline("different retained bytes".into())),
+        detail: None,
+    });
     let target = handle
-        .submit(removal, SteeringOptions::default(), |record| {
+        .submit(removal.clone(), SteeringOptions::default(), |record| {
             checkpoints.accept_steering(&writer, record)
         })
         .await
@@ -750,7 +764,7 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let cut = checkpoints.head(&writer.history).unwrap();
     assert_eq!(cut.kind(), BoundaryKind::ReadyForModel);
-    assert_ne!(cut.refs(), []);
+    assert_eq!(cut.refs().len(), 2);
     let successor = host.thread_bindings(&writer.history).0.identity().clone();
     let (proof, selection) = checkpoints
         .prove_withdrawal(&cut, &target.input, &successor)
@@ -764,7 +778,7 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
             1,
         )
         .unwrap();
-    assert_eq!(withdrawal.cut().refs(), []);
+    assert_eq!(withdrawal.cut().refs().len(), 1);
     assert!(cut.incorporated_inputs().contains(&target.input));
     assert!(
         !withdrawal
@@ -782,6 +796,86 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
         checkpoints.head(&writer.history).unwrap().cut_id(),
         cut.cut_id()
     );
+    let store = checkpoints.blobs();
+    let offer_count = checkpoints.offers().len();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    for (id, fault) in [
+        ("neighbor-corrupt", BlobFault::Corrupt),
+        ("neighbor-denied", BlobFault::Load(StoreError::Denied)),
+    ] {
+        let (proof, selection) = checkpoints
+            .prove_withdrawal(&cut, &target.input, &successor)
+            .unwrap();
+        let candidate = cut
+            .without_input(&target.input, proof, &selection, CutId::new(id), 1)
+            .unwrap();
+        store.fault_next(fault);
+        let publication = candidate
+            .claim(checkpoints.as_ref(), Some(store.as_ref()), deadline)
+            .await;
+        assert!(
+            matches!(&publication, Publication::Rejected(failure) if failure.code == "checkpoint_blob_failed"),
+            "{fault:?}: {publication:?}"
+        );
+        assert_eq!(checkpoints.offers().len(), offer_count);
+        assert_eq!(
+            checkpoints.head(&writer.history).unwrap().cut_id(),
+            cut.cut_id()
+        );
+        assert!(
+            checkpoints
+                .prove_withdrawal(&cut, &target.input, &successor)
+                .is_ok()
+        );
+        assert!(store.retired().iter().any(|pin| pin.ends_with(id)));
+    }
+    let cold: CheckpointCandidate =
+        serde_json::from_slice(&serde_json::to_vec(withdrawal.cut()).unwrap()).unwrap();
+    assert!(matches!(
+        withdrawal
+            .claim(checkpoints.as_ref(), Some(store.as_ref()), deadline)
+            .await,
+        Publication::Committed(_)
+    ));
+    let (mut opened, waiter) = StepBarrier::pair();
+    let next = std::iter::once(Step::Pause(waiter))
+        .chain(text("restored"))
+        .collect();
+    let host = host.with_model(Arc::new(
+        ScriptedModel::from_steps([next]).with_profile(profile),
+    ));
+    let bindings = host.successor_bindings(&cold).unwrap().0;
+    let stream = agent.stream_from(
+        (),
+        RestoreRequest::new(Arc::new(cold)),
+        bindings,
+        RunOverrides::default(),
+    );
+    let steering = stream.steering();
+    let run = tokio::spawn(stream.collect());
+    timeout(Duration::from_secs(2), opened.arrived())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        steering.delivery(&target.input.source, &target.submission_id),
+        DeliveryEvidence::Incorporated(target.clone())
+    );
+    removal.submission_id = SubmissionId::new("new-submission-for-removed-input");
+    assert!(
+        steering
+            .submit(removal, SteeringOptions::default(), |_| panic!(
+                "withdrawal must fence another submission"
+            ))
+            .await
+            .is_err()
+    );
+    opened.release();
+    assert_eq!(
+        run.await.unwrap().unwrap().output.as_deref(),
+        Some("restored")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]

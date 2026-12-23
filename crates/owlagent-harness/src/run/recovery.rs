@@ -143,6 +143,7 @@ pub(super) fn classify(primary: &ModelFailure) -> Option<ModelRecoveryReason> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Replacement {
     Undispatched,
+    Continue,
     Fresh,
 }
 
@@ -174,7 +175,7 @@ impl PrimaryWork {
             && evidence.dispatch == DispatchEvidence::Dispatched
             && evidence.native_effects.is_empty()
         {
-            return Ok(Replacement::Fresh);
+            return Ok(Replacement::Continue);
         }
         verify(run, evidence).await?;
         Ok(Replacement::Fresh)
@@ -239,20 +240,26 @@ fn jitter(initial: Duration, maximum: Duration, index: u32, sample: u64) -> Dura
     )
 }
 
+pub(super) fn sample_delay(policy: &ModelRecoveryPolicy, retry: ModelRecoveryContext) -> Duration {
+    if retry.cause != ModelRecoveryReason::Transient {
+        return Duration::ZERO;
+    }
+    let random = *uuid::Uuid::new_v4().as_bytes();
+    let sample = u64::from_le_bytes([
+        random[0], random[1], random[2], random[3], random[4], random[5], random[14], random[15],
+    ]);
+    jitter(policy.initial_delay, policy.max_delay, retry.retry, sample)
+}
+
 pub(super) async fn continuation(
     run: &LiveRun,
     policy: &ModelRecoveryPolicy,
     retry: ModelRecoveryContext,
+    delay: Duration,
 ) -> Result<Vec<Content>, SafeFailure> {
     let token = &run.cancellation;
     let deadline = run.configuration.limits().deadline;
-    if retry.cause == ModelRecoveryReason::Transient {
-        let random = *uuid::Uuid::new_v4().as_bytes();
-        let sample = u64::from_le_bytes([
-            random[0], random[1], random[2], random[3], random[4], random[5], random[14],
-            random[15],
-        ]);
-        let delay = jitter(policy.initial_delay, policy.max_delay, retry.retry, sample);
+    if !delay.is_zero() {
         tokio::select! {
             biased;
             error = interrupted(token, deadline) => return Err(error),
@@ -279,6 +286,7 @@ pub(super) fn prompt(replacement: Replacement, context: Vec<Content>) -> Request
         source: ContinuationSource::Driver,
         reason: match replacement {
             Replacement::Undispatched => "primary_recovery",
+            Replacement::Continue => "primary_continuation",
             Replacement::Fresh => FRESH,
         }
         .into(),
@@ -315,7 +323,9 @@ pub(crate) fn projected(history: &CanonicalHistory) -> Option<CanonicalHistory> 
             request.parts.push(RequestPart::Continuation {
                 source: ContinuationSource::Driver,
                 reason: "input_already_observed".into(),
-                context: Vec::new(),
+                context: vec![Content::Text(
+                    "The previous user input was already delivered.".into(),
+                )],
                 annotations: BTreeMap::new(),
             });
         }

@@ -557,6 +557,13 @@ pub(crate) struct UsageCheckpoint {
     generation: Option<GenerationAccounting>,
 }
 
+pub(crate) fn resolve_native_effects(
+    pending: &mut Vec<NativeEffectEvidence>,
+    evidence: &GenerationEvidence,
+) {
+    pending.retain(|effect| !evidence.native_effects.contains(effect));
+}
+
 impl UsageCheckpoint {
     pub(crate) fn pricing_basis(&self) -> Option<&PricingBasis> {
         self.generation.as_ref()?.pricing.as_ref()
@@ -641,6 +648,10 @@ impl UsageCheckpoint {
             }
         }
         (revisions == scope.sequence).then_some(ordered)
+    }
+
+    pub(crate) fn verified_generation(&mut self, evidence: &GenerationEvidence) {
+        resolve_native_effects(&mut self.native_effects, evidence);
     }
 
     pub(crate) fn unresolved(&self) -> bool {

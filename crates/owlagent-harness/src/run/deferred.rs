@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use time::Duration;
 
 use super::{
-    EnteredRun, HarnessObservation, RunIdentity, StepFacts,
+    EnteredRun, RunIdentity, StepFacts,
     batch::{FunctionState, reply_policy, resolved_tool, skipped},
     bindings::{LiveRun, check_running, interrupted},
     driver::{RunDriver, StepEnd, checkpoint_reason},
@@ -387,7 +387,7 @@ impl RunDriver {
             plan.iter().map(|entry| entry.accepted.clone()).collect(),
         )
         .await?;
-        self.emit(HarnessObservation::RunStarted, true).await;
+        self.emit_started().await;
         self.open_deferred_frontier()?;
         self.steering.phase(crate::steering::Phase::Batch);
         self.reconcile_execution(&live, &restore.frontier, restore.execution)

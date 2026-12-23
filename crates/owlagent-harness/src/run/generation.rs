@@ -300,8 +300,12 @@ impl RunDriver {
         };
         // Model owns continuation projection and transport verification. Until it opens
         // the stream, this successor has not crossed the observable startup boundary.
-        if continued {
-            self.emit(HarnessObservation::RunStarted, true).await;
+        if continued && let GenerationPurpose::Primary(cancel) = purpose {
+            self.emit_started().await;
+            self.steering.phase(crate::steering::Phase::Attempt {
+                id: binding.attempt.clone(),
+                cancel: cancel.clone(),
+            });
         }
         let opened = model.metadata();
         let published_model = continued

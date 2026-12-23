@@ -32,7 +32,7 @@ async fn streaming_preempt_retains_usage_and_incorporates_the_input_once() {
     let first = text("prefix")
         .into_iter()
         .chain([
-            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(7), Some(2)))),
+            Step::Emit(ProviderEvent::Usage(usage(1, Some(7), Some(2)))),
             Step::Pause(waiter),
             finish(FinishReason::Stop),
         ])
@@ -40,7 +40,7 @@ async fn streaming_preempt_retains_usage_and_incorporates_the_input_once() {
     let second = text("replacement")
         .into_iter()
         .chain([
-            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(3), Some(1)))),
+            Step::Emit(ProviderEvent::Usage(usage(1, Some(3), Some(1)))),
             finish(FinishReason::Stop),
         ])
         .collect();
@@ -210,6 +210,15 @@ async fn recovery_defaults_closed_and_shares_streak_with_output_limit() {
                 .count(),
             expected - 1
         );
+        if expected >= 3 {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, HarnessObservation::Recovery {
+                retry: 2, delay, ..
+            } if delay.is_zero()))
+            );
+        }
         if expected == 4 {
             assert_eq!(result.output.as_deref(), Some("accepted"));
         } else {
@@ -327,8 +336,13 @@ async fn uncertainty_does_not_authorize_a_second_dispatch() {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "pairs live verification with both cold successors using the same evidence"
+)]
 async fn exact_verification_allows_a_new_projection_without_reoffering_user_input() {
     use owlagent_core::{CallKey, ResponseId};
+    use owlagent_harness::checkpoint::{CheckpointCandidate, RestoreRequest};
     use owlagent_model::{DispatchEvidence, DispatchObservation, NativeEffectEvidence};
 
     let native = NativeEffectEvidence {
@@ -349,9 +363,18 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
                 },
             ))),
             turn("verified", FinishReason::Stop).into(),
+            turn("successor", FinishReason::Stop).into(),
         ]));
         let host = TestHost::new(model.clone());
-        let bindings = host.bindings().0;
+        let bindings = host
+            .checkpoint_bindings()
+            .0
+            .with_host_configuration(HostConfiguration {
+                required_boundaries: [BoundaryKind::ReadyForModel, BoundaryKind::Terminal]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            });
         let id = bindings.identity().run_id.clone();
         let checks = Arc::new(AtomicUsize::new(0));
         let count = checks.clone();
@@ -380,6 +403,26 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
         let turns = model.received();
         if verified {
             assert_eq!(result.output.as_deref(), Some("verified"));
+            assert_eq!(result.pending.native_effects, []);
+            let ready = host
+                .checkpoints()
+                .retained()
+                .into_iter()
+                .find(|cut| {
+                    matches!(
+                        cut.state().frontier,
+                        Frontier::ReadyForModel {
+                            reason: owlagent_harness::checkpoint::NextModel::Recovery
+                        }
+                    )
+                })
+                .unwrap();
+            let ready_wire = serde_json::to_value(&*ready).unwrap();
+            assert_eq!(
+                ready_wire["state"]["owlagent.usage"]["native_effects"],
+                json!([])
+            );
+            let _: CheckpointCandidate = serde_json::from_value(ready_wire).unwrap();
             assert_eq!(turns.len(), 2);
             assert_ne!(turns[0].1.call_id, turns[1].1.call_id);
             assert!(!turns[1].0.requires_predecessor());
@@ -389,11 +432,64 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
             }));
         } else {
             assert_eq!(turns.len(), 1);
+            assert_eq!(result.pending.native_effects, std::slice::from_ref(&native));
             assert_eq!(
-                result.unresolved_primary.unwrap().native_effects.as_slice(),
+                result
+                    .unresolved_primary
+                    .as_ref()
+                    .unwrap()
+                    .native_effects
+                    .as_slice(),
                 std::slice::from_ref(&native)
             );
         }
+        let terminal = host.checkpoints().head(&result.history.scope).unwrap();
+        assert_eq!(terminal.kind(), BoundaryKind::Terminal);
+        let wire = serde_json::to_value(&*terminal).unwrap();
+        assert_eq!(
+            wire["state"]["owlagent.usage"]["native_effects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            usize::from(!verified)
+        );
+        let cold = Arc::new(serde_json::from_value::<CheckpointCandidate>(wire).unwrap());
+        let mut request = RestoreRequest::new(cold.clone());
+        request.input = Some(offer("after-native-cut", HandoffMode::Queued).input);
+        if !verified {
+            let unverified = text_agent()
+                .run_from(
+                    (),
+                    request.clone(),
+                    host.successor_bindings(&cold).unwrap().0,
+                    RunOverrides::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(failed(&unverified).code, "model_recovery_unresolved");
+            assert_eq!(model.received().len(), 1);
+        }
+        request.resume_usage = true;
+        let mut bindings = host.successor_bindings(&cold).unwrap().0;
+        if let Some(evidence) = result.unresolved_primary {
+            bindings = bindings.with_model_recovery(ModelRecoveryPolicy {
+                verify_effects: Some(Arc::new(move |_, observed| {
+                    assert_eq!(observed, &*evidence);
+                    Box::pin(std::future::ready(Ok(())))
+                })),
+                ..Default::default()
+            });
+        }
+        let resumed = text_agent()
+            .run_from((), request, bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed.output.as_deref(),
+            Some(if verified { "successor" } else { "verified" })
+        );
+        assert_eq!(resumed.pending.native_effects, []);
+        assert_eq!(model.received().len(), turns.len() + 1);
     }
 }
 
@@ -716,39 +812,523 @@ async fn recovery_factory_error_and_cancellation_never_dispatch_a_replacement() 
 }
 
 #[tokio::test]
-async fn required_unknown_terminal_keeps_pending_input_and_original_submission() {
-    let (mut barrier, waiter) = StepBarrier::pair();
-    let model = Arc::new(ScriptedModel::from_steps([vec![Step::Pause(waiter)]]));
-    let host = TestHost::new(model);
-    let checkpoints = host.checkpoints();
-    checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Unknown);
-    let (bindings, token) = host.checkpoint_bindings();
-    let identity = bindings.identity().clone();
-    let bindings = bindings.with_host_configuration(HostConfiguration {
-        required_boundaries: [BoundaryKind::Terminal].into_iter().collect(),
-        ..Default::default()
-    });
-    let stream = text_agent().stream((), input(), bindings, RunOverrides::default());
-    let handle = stream.steering();
-    let task = tokio::spawn(drain(stream));
-    barrier.arrived().await.unwrap();
-    let offer = offer("unknown-terminal", HandoffMode::Queued);
-    let receipt = handle
-        .submit(offer.clone(), SteeringOptions::default(), |record| {
-            checkpoints.accept_steering(&identity, record)
+#[expect(
+    clippy::too_many_lines,
+    reason = "both durable cuts share the exact dispatch assertions"
+)]
+async fn cancelled_open_generation_requires_cold_verification_before_new_input_dispatch() {
+    use owlagent_harness::checkpoint::{CheckpointCandidate, RestoreRequest};
+    use owlagent_model::DispatchEvidence;
+
+    for (unknown_terminal, kind) in [
+        (true, BoundaryKind::Interrupted),
+        (false, BoundaryKind::Terminal),
+    ] {
+        let (mut barrier, waiter) = StepBarrier::pair();
+        let model = Arc::new(ScriptedModel::from_steps([
+            vec![Step::Pause(waiter)],
+            turn("restored", FinishReason::Stop),
+        ]));
+        let host = TestHost::new(model.clone());
+        let checkpoints = host.checkpoints();
+        if unknown_terminal {
+            checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Unknown);
+        }
+        let (bindings, token) = host.checkpoint_bindings();
+        let identity = bindings.identity().clone();
+        let bindings = bindings.with_host_configuration(HostConfiguration {
+            required_boundaries: [BoundaryKind::Terminal].into_iter().collect(),
+            ..Default::default()
+        });
+        let agent = text_agent();
+        let stream = agent.stream((), input(), bindings, RunOverrides::default());
+        let handle = stream.steering();
+        let task = tokio::spawn(drain(stream));
+        barrier.arrived().await.unwrap();
+        let offer = offer("after-cancel", HandoffMode::Queued);
+        let receipt = handle
+            .submit(offer.clone(), SteeringOptions::default(), |record| {
+                checkpoints.accept_steering(&identity, record)
+            })
+            .await
+            .unwrap();
+        token.cancel();
+        let (_, result) = task.await.unwrap();
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+        assert_eq!(result.steering.pending_inputs()[0].key, offer.input.key);
+        assert_eq!(
+            handle.delivery(&receipt.input.source, &receipt.submission_id),
+            DeliveryEvidence::Pending(receipt.clone())
+        );
+        let head = checkpoints.head(&identity.history).unwrap();
+        assert_eq!(head.kind(), kind);
+        let evidence = *head.state().unresolved_primary.clone().unwrap();
+        assert_eq!(evidence.dispatch, DispatchEvidence::Dispatched);
+        assert_eq!(result.unresolved_primary.as_deref(), Some(&evidence));
+        let cold = Arc::new(
+            serde_json::from_slice::<CheckpointCandidate>(&serde_json::to_vec(&*head).unwrap())
+                .unwrap(),
+        );
+        let restore = RestoreRequest::new(cold.clone());
+        let refused = agent
+            .run_from(
+                (),
+                restore.clone(),
+                host.successor_bindings(&cold).unwrap().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed(&refused).code, "model_recovery_unresolved");
+        assert_eq!(model.received().len(), 1);
+        let policy = ModelRecoveryPolicy {
+            verify_effects: Some(Arc::new(move |_, observed| {
+                assert_eq!(observed, &evidence);
+                Box::pin(std::future::ready(Ok(())))
+            })),
+            ..Default::default()
+        };
+        let stream = agent.stream_from(
+            (),
+            restore,
+            host.successor_bindings(&cold)
+                .unwrap()
+                .0
+                .with_model_recovery(policy),
+            RunOverrides::default(),
+        );
+        let restored_handle = stream.steering();
+        let (_, restored) = drain(stream).await;
+        assert_eq!(restored.output.as_deref(), Some("restored"));
+        assert_eq!(
+            restored_handle.delivery(&receipt.input.source, &receipt.submission_id),
+            DeliveryEvidence::Incorporated(receipt)
+        );
+        let requests = model.received();
+        assert_eq!(requests.len(), 2);
+        let inputs: Vec<_> = requests[1]
+            .0
+            .history()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Request(request) => Some(request.parts.iter()),
+                Message::Response(_) => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                RequestPart::UserInput { input, .. } => Some(input),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inputs, [&offer.input.key]);
+    }
+}
+
+#[tokio::test]
+async fn strict_preempt_settles_full_queue_before_the_consumer_resumes() {
+    let (model, blocked, pulls) = backpressured_model(true);
+    let host =
+        TestHost::new(Arc::new(model)).with_execution(Arc::new(TestExecution::default()), true);
+    let (bindings, cancellation) = host.bindings();
+    let mut stream = text_agent().stream((), input(), bindings, RunOverrides::default());
+    assert!(matches!(
+        stream.next().await,
+        Some(HarnessRunEvent::Observation {
+            observation: HarnessObservation::RunStarted,
+            ..
         })
+    ));
+    tokio::time::timeout(Duration::from_secs(1), blocked.notified())
         .await
         .unwrap();
-    token.cancel();
-    let (_, result) = task.await.unwrap();
-    assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
-    assert_eq!(result.steering.pending_inputs()[0].key, offer.input.key);
+    assert_eq!(pulls.load(Ordering::SeqCst), 16);
+    let handle = stream.steering();
+    let receipt = handle
+        .submit(
+            offer("while-blocked", HandoffMode::StrictPreempt),
+            SteeringOptions::default(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.action, HandoffAction::CancelAttempt);
+    tokio::time::timeout(Duration::from_secs(1), host.wait_for_reports(1))
+        .await
+        .unwrap();
+    assert!(!cancellation.is_cancelled());
+    let mut sequence = 1;
+    loop {
+        sequence += 1;
+        match tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessRunEvent::Observation { header, .. } => assert_eq!(header.sequence, sequence),
+            HarnessRunEvent::Result(event) => {
+                assert_eq!(event.header.sequence, sequence);
+                assert_eq!(event.result.output.as_deref(), Some("replacement"));
+                break;
+            }
+        }
+    }
+    assert_eq!(host.evidence().admissions.len(), 2);
     assert_eq!(
         handle.delivery(&receipt.input.source, &receipt.submission_id),
-        DeliveryEvidence::Pending(receipt)
+        DeliveryEvidence::Incorporated(receipt.clone())
     );
-    assert_eq!(
-        checkpoints.head(&identity.history).unwrap().kind(),
-        BoundaryKind::Interrupted
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_waits_for_the_delay_reported_in_its_observation() {
+    let model = Arc::new(ScriptedModel::new([
+        timeout_turn(DispatchFailure::NeverStarted),
+        turn("replacement", FinishReason::Stop).into(),
+    ]));
+    let host = TestHost::new(model.clone());
+    let bindings = host.bindings().0.with_model_recovery(ModelRecoveryPolicy {
+        initial_delay: Duration::from_secs(60),
+        max_delay: Duration::from_secs(60),
+        ..Default::default()
+    });
+    let mut stream = text_agent().stream((), input(), bindings, RunOverrides::default());
+    let delay = loop {
+        if let HarnessRunEvent::Observation {
+            observation:
+                HarnessObservation::Recovery {
+                    retry: 1, delay, ..
+                },
+            ..
+        } = stream.next().await.unwrap()
+        {
+            break delay;
+        }
+    };
+    assert!((Duration::from_secs(30)..=Duration::from_secs(60)).contains(&delay));
+    let tick = Duration::from_millis(5);
+    tokio::time::advance(delay.checked_sub(tick).unwrap()).await;
+    tokio::task::yield_now().await;
+    assert_eq!(host.evidence().admissions.len(), 1);
+    assert_eq!(model.received().len(), 1);
+    tokio::time::advance(tick * 2).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(host.evidence().admissions.len(), 2);
+    let result = stream.collect().await.unwrap();
+    assert_eq!(result.output.as_deref(), Some("replacement"));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AnthropicReplacement {
+    Preempt,
+    OutputLimit,
+    Verified,
+}
+
+fn anthropic_text(value: &str) -> String {
+    [
+        json!({"type":"message_start","message":{"id":"message","role":"assistant","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":value}}),
+    ]
+    .iter()
+    .map(anthropic_frame)
+    .collect()
+}
+
+fn anthropic_frame(frame: &Value) -> String {
+    format!(
+        "event: {}\ndata: {frame}\n\n",
+        frame["type"].as_str().unwrap()
+    )
+}
+
+async fn anthropic_replacement_reply(
+    socket: &mut tokio::net::TcpStream,
+    text: &str,
+    stop: &str,
+    release: Option<oneshot::Receiver<()>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let frames = anthropic_text(text);
+    let terminal: String = [
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop}}),
+        json!({"type":"message_stop"}),
+    ]
+    .iter()
+    .map(anthropic_frame)
+    .collect();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        frames.len() + terminal.len()
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    socket.write_all(frames.as_bytes()).await.unwrap();
+    if let Some(release) = release {
+        release.await.unwrap();
+        // The client owns the choice to stop reading a preempted body.
+        let _ = socket.write_all(terminal.as_bytes()).await;
+    } else {
+        socket.write_all(terminal.as_bytes()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one loopback fixture drives the three distinct replacement paths"
+)]
+async fn anthropic_wire_retains_the_prompt_for_ordinary_continuation_only() {
+    use owlagent_model::{
+        DispatchEvidence, Support,
+        adapters::{
+            EndpointPolicy, StaticApiKey, TransportLimits,
+            anthropic::{AnthropicMessages, MessagesOptions},
+        },
+    };
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    for mode in [
+        AnthropicReplacement::Preempt,
+        AnthropicReplacement::OutputLimit,
+        AnthropicReplacement::Verified,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (release, wait) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let initial = read_wire_request(&mut socket).await;
+            match mode {
+                AnthropicReplacement::Verified => {
+                    let error = r#"{"error":{"type":"overloaded_error"}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{error}",
+                        error.len()
+                    );
+                    socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                }
+                AnthropicReplacement::Preempt | AnthropicReplacement::OutputLimit => {
+                    anthropic_replacement_reply(
+                        socket.get_mut(),
+                        "incomplete provider prefix",
+                        "max_tokens",
+                        (mode == AnthropicReplacement::Preempt).then_some(wait),
+                    )
+                    .await;
+                }
+            }
+            drop(socket);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let replacement = read_wire_request(&mut socket).await;
+            anthropic_replacement_reply(socket.get_mut(), "finished", "end_turn", None).await;
+            (initial, replacement)
+        });
+        let mut profile = owlagent_model::testing::fixture_profile();
+        profile.route.origin.account = Some("wire-account".into());
+        profile.capabilities.http = Support::Yes;
+        profile.capabilities.output_limit = Some(256);
+        let model = AnthropicMessages::bind(
+            profile,
+            Some(&base),
+            MessagesOptions::default(),
+            &EndpointPolicy {
+                allow_loopback_cleartext: true,
+                ..Default::default()
+            },
+            TransportLimits::default(),
+            Arc::new(
+                StaticApiKey::header("x-api-key", "fixture-key")
+                    .unwrap()
+                    .with_account("wire-account"),
+            ),
+        )
+        .unwrap();
+        let host =
+            TestHost::new(Arc::new(model)).with_execution(Arc::new(TestExecution::default()), true);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let checked = checks.clone();
+        let policy = ModelRecoveryPolicy {
+            initial_delay: Duration::ZERO,
+            retry_output_limit: true,
+            verify_effects: Some(Arc::new(move |_, evidence| {
+                assert_eq!(mode, AnthropicReplacement::Verified);
+                assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+                checked.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::ready(Ok(())))
+            })),
+            ..Default::default()
+        };
+        let mut initial = input();
+        let prompt = "original question to retain";
+        initial.content = vec![Content::Text(prompt.into())];
+        let mut stream = text_agent().stream(
+            (),
+            initial,
+            host.bindings().0.with_model_recovery(policy),
+            RunOverrides::default(),
+        );
+        if mode == AnthropicReplacement::Preempt {
+            let handle = stream.steering();
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    match stream.next().await.unwrap() {
+                        HarnessRunEvent::Observation {
+                            observation: HarnessObservation::ModelTextDelta { .. },
+                            ..
+                        } => break,
+                        HarnessRunEvent::Result(event) => panic!(
+                            "unexpected terminal: {:?}",
+                            event.result.outcome.disposition()
+                        ),
+                        HarnessRunEvent::Observation { .. } => (),
+                    }
+                }
+                let receipt = handle
+                    .submit(
+                        offer("wire-steering", HandoffMode::StrictPreempt),
+                        SteeringOptions::default(),
+                        |_| Ok(()),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(receipt.action, HandoffAction::CancelAttempt);
+            })
+            .await
+            .unwrap();
+            release.send(()).unwrap();
+        }
+        let result = timeout(Duration::from_secs(3), stream.collect())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.output.as_deref(),
+            Some("finished"),
+            "{mode:?}: {:?}",
+            result.outcome.disposition()
+        );
+        let (first, second) = timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let first_user = &first["messages"][0];
+        let replacement_user = &second["messages"][0];
+        assert_eq!(first_user["role"], "user");
+        assert!(first_user["content"].to_string().contains(prompt));
+        assert_eq!(replacement_user["role"], "user");
+        let replacement_json = second["messages"].to_string();
+        if mode == AnthropicReplacement::Verified {
+            assert!(!replacement_json.contains(prompt));
+            assert!(
+                replacement_user["content"]
+                    .to_string()
+                    .contains("The previous user input was already delivered.")
+            );
+        } else {
+            assert!(replacement_user["content"].to_string().contains(prompt));
+            assert!(replacement_json.contains("incomplete provider prefix"));
+        }
+        if mode == AnthropicReplacement::Preempt {
+            assert!(replacement_json.contains("wire-steering"));
+        }
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            usize::from(mode == AnthropicReplacement::Verified)
+        );
+        assert_eq!(host.evidence().admissions.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn google_array_billing_failure_is_not_retried_under_recovery_policy() {
+    use owlagent_model::{
+        Support,
+        adapters::{
+            EndpointPolicy, StaticApiKey, TransportLimits,
+            google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent},
+        },
+    };
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let body = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"BILLING_DISABLED"}]}}]"#;
+        let reply = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        assert!(read_wire_request(&mut socket).await["contents"].is_array());
+        socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        listener
+    });
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.route.origin.account = Some("wire-account".into());
+    profile.capabilities.http = Support::Yes;
+    let model = GoogleGenerateContent::bind(
+        profile,
+        GoogleDeployment::GenerativeLanguage,
+        Some(&base),
+        GenerateContentOptions::default(),
+        &EndpointPolicy {
+            allow_loopback_cleartext: true,
+            ..Default::default()
+        },
+        TransportLimits::default(),
+        Arc::new(
+            StaticApiKey::header("x-goog-api-key", "fixture-key")
+                .unwrap()
+                .with_account("wire-account"),
+        ),
+    )
+    .unwrap();
+    let host = TestHost::new(Arc::new(model));
+    let policy = ModelRecoveryPolicy {
+        initial_delay: Duration::ZERO,
+        verify_effects: Some(Arc::new(|_, _| {
+            panic!("permanent billing errors must not reach verification")
+        })),
+        ..Default::default()
+    };
+    let (events, result) = timeout(
+        Duration::from_secs(2),
+        drain(text_agent().stream(
+            (),
+            input(),
+            host.bindings().0.with_model_recovery(policy),
+            RunOverrides::default(),
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed(&result).code, "provider_http_rejected");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HarnessObservation::Recovery { .. }))
+    );
+    assert_eq!(host.evidence().admissions.len(), 1);
+    let listener = server.await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(10), listener.accept())
+            .await
+            .is_err()
     );
 }

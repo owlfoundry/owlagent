@@ -12,7 +12,7 @@ use owlagent_model::{CancellationToken, ModelFuture, SuspensionRequirements};
 use super::*;
 
 fn end_without_value(id: u32) -> Step {
-    Step::Emit(ModelStreamEvent::PartEnd { id, value: None })
+    Step::Emit(ProviderEvent::PartEnd { id, value: None })
 }
 
 fn no_args(name: &str) -> Vec<Step> {
@@ -82,7 +82,7 @@ async fn omitted_argument_frames_are_empty_objects_only_at_the_decoding_boundary
         .unwrap();
     let invalid = vec![
         call(0, "read", false),
-        Step::Emit(ModelStreamEvent::PartEnd {
+        Step::Emit(ProviderEvent::PartEnd {
             id: 0,
             value: Some(PartValue::Arguments("{".into())),
         }),
@@ -417,7 +417,7 @@ async fn continuation_compares_the_actual_routes_even_when_the_provider_projecti
             let model = model([
                 vec![
                     call(0, name, false),
-                    Step::Emit(ModelStreamEvent::Suspended(SuspensionRequirements {
+                    Step::Emit(ProviderEvent::Suspended(SuspensionRequirements {
                         predecessor: "prior".into(),
                         continuation: "token".into(),
                     })),

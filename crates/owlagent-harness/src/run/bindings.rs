@@ -309,8 +309,11 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
-    pub fn with_model_recovery(mut self, policy: Option<super::ModelRecoveryPolicy>) -> Self {
-        self.model_recovery = policy;
+    pub fn with_model_recovery(
+        mut self,
+        policy: impl Into<Option<super::ModelRecoveryPolicy>>,
+    ) -> Self {
+        self.model_recovery = policy.into();
         self
     }
 

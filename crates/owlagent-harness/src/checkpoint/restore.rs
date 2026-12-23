@@ -253,6 +253,7 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     }
     if let Some(evidence) = &state.unresolved_primary {
         crate::run::recovery::verify(run, evidence).await?;
+        state.usage.verified_generation(evidence);
     }
     let suspension = decode_suspension(&state)?;
     if let Some(envelope) = suspension.as_ref() {

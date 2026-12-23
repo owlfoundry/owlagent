@@ -1,10 +1,13 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use owlagent_core::{
     CutId, FrontierEvidence, HistoryScope, InputKey, Message, RequestPart, RunId, SafeFailure,
 };
 use owlagent_storage::state::StateBlobStore;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use super::{
     BoundarySink, CheckpointCandidate, Publication, PublicationSelection, blobs, state_failure,
@@ -109,6 +112,7 @@ impl CheckpointCandidate {
                 unreachable!("matched request")
             };
             request.parts.remove(part);
+            state.incorporated_withdrawals.push(key.clone());
             if request.parts.is_empty() {
                 state.history.messages.remove(message);
             }
@@ -155,7 +159,7 @@ impl WithdrawalCandidate {
         deadline: Instant,
     ) -> Publication {
         const BUDGET: Duration = Duration::from_secs(5);
-        let deadline = deadline.min(Instant::now() + BUDGET);
+        let deadline = TokioInstant::from_std(deadline).min(TokioInstant::now() + BUDGET);
         let pin = blobs::pin_id(self.cut.cut_id());
         if !self.cut.refs().is_empty() {
             let Some(store) = store else {
@@ -167,6 +171,13 @@ impl WithdrawalCandidate {
             ) {
                 // No CAS is issued, even if the store did not report the pin's outcome.
                 return Publication::Rejected(invalid());
+            }
+            if !matches!(
+                timeout_at(deadline, blobs::verify_refs(Some(store), self.cut.refs())).await,
+                Ok(Ok(()))
+            ) {
+                let _ = timeout_at(TokioInstant::now() + BUDGET, store.release_pin(&pin)).await;
+                return Publication::Rejected(state_failure("checkpoint_blob_failed"));
             }
         }
         let result = checked(

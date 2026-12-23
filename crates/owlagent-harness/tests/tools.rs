@@ -15,7 +15,7 @@ use owlagent_harness::{
     tools::{PermissionMode, Tool, ToolDeclaration, ToolGroup},
 };
 use owlagent_model::{
-    FinishReason, ModelStreamEvent, NewGenerationReason, PartKind, PartValue, ToolKind,
+    FinishReason, NewGenerationReason, PartKind, PartValue, ProviderEvent, ToolKind,
     ToolSchemaSpec,
     testing::{ScriptedModel, Step},
 };
@@ -56,7 +56,7 @@ fn failure(code: &str) -> SafeFailure {
 }
 
 fn finish(reason: FinishReason) -> Step {
-    Step::Emit(ModelStreamEvent::Finished {
+    Step::Emit(ProviderEvent::Finished {
         reason,
         safe_detail: None,
     })
@@ -74,11 +74,11 @@ fn call(id: u32, name: &str, output: bool) -> Step {
             provider_call_id: None,
         }
     };
-    Step::Emit(ModelStreamEvent::PartStart { id, kind })
+    Step::Emit(ProviderEvent::PartStart { id, kind })
 }
 
 fn close(id: u32, value: &Value) -> Step {
-    Step::Emit(ModelStreamEvent::PartEnd {
+    Step::Emit(ProviderEvent::PartEnd {
         id,
         value: Some(PartValue::Arguments(value.to_string())),
     })
@@ -94,11 +94,11 @@ fn argument_turn(name: &str, args: &Value) -> Vec<Step> {
 
 fn text(value: &str) -> Vec<Step> {
     vec![
-        Step::Emit(ModelStreamEvent::PartStart {
+        Step::Emit(ProviderEvent::PartStart {
             id: 88,
             kind: PartKind::Text,
         }),
-        Step::Emit(ModelStreamEvent::PartEnd {
+        Step::Emit(ProviderEvent::PartEnd {
             id: 88,
             value: Some(PartValue::Text(value.into())),
         }),

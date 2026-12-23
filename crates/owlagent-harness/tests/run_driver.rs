@@ -28,8 +28,8 @@ use owlagent_harness::{
     testing::{CutFault, TestHost, TestReporting},
 };
 use owlagent_model::{
-    DispatchError, DispatchFailure, FinishReason, ModelFuture, ModelStreamEvent,
-    NewGenerationReason, PartKind, PartValue, SuspensionRequirements, Transport,
+    DispatchError, DispatchFailure, FinishReason, ModelFuture, NewGenerationReason, PartKind,
+    PartValue, ProviderEvent, SuspensionRequirements, Transport,
     testing::{FunctionModel, ScriptedModel, Step, StepBarrier, TestModel, Turn},
 };
 use serde_json::{Value, json};
@@ -106,7 +106,7 @@ async fn drain<O>(
 }
 
 fn finish(reason: FinishReason) -> Step {
-    Step::Emit(ModelStreamEvent::Finished {
+    Step::Emit(ProviderEvent::Finished {
         reason,
         safe_detail: None,
     })
@@ -127,11 +127,11 @@ fn usage(position: u64, input: Option<u64>, output: Option<u64>) -> UsageUpdate 
 }
 fn text(value: &str) -> [Step; 2] {
     [
-        Step::Emit(ModelStreamEvent::PartStart {
+        Step::Emit(ProviderEvent::PartStart {
             id: 1,
             kind: PartKind::Text,
         }),
-        Step::Emit(ModelStreamEvent::PartEnd {
+        Step::Emit(ProviderEvent::PartEnd {
             id: 1,
             value: Some(PartValue::Text(value.into())),
         }),
@@ -442,9 +442,30 @@ async fn failed_entry_only_unwinds_successfully_entered_owners() {
     }
 }
 
+async fn read_wire_request(socket: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut request = vec![0; length.unwrap()];
+    socket.read_exact(&mut request).await.unwrap();
+    serde_json::from_slice(&request).unwrap()
+}
+
 async fn google_json_wire(expected: Value) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncWriteExt, BufReader},
         net::TcpListener,
     };
 
@@ -453,22 +474,7 @@ async fn google_json_wire(expected: Value) -> (String, tokio::task::JoinHandle<(
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
-        let mut length = None;
-        loop {
-            let mut line = String::new();
-            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((key, value)) = line.split_once(':')
-                && key.eq_ignore_ascii_case("content-length")
-            {
-                length = Some(value.trim().parse::<usize>().unwrap());
-            }
-        }
-        let mut request = vec![0; length.unwrap()];
-        socket.read_exact(&mut request).await.unwrap();
-        let request: Value = serde_json::from_slice(&request).unwrap();
+        let request = read_wire_request(&mut socket).await;
         assert_eq!(
             request["generationConfig"]["responseMimeType"],
             "application/json"
@@ -621,14 +627,14 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
     let bad = text("null trailing")
         .into_iter()
         .chain([
-            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(1), Some(2)))),
+            Step::Emit(ProviderEvent::Usage(usage(1, Some(1), Some(2)))),
             finish(FinishReason::Stop),
         ])
         .collect();
     let good = text("null")
         .into_iter()
         .chain([
-            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(3), Some(4)))),
+            Step::Emit(ProviderEvent::Usage(usage(1, Some(3), Some(4)))),
             finish(FinishReason::Stop),
         ])
         .collect();
@@ -661,7 +667,8 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
     assert!(events.contains(&HarnessObservation::Recovery {
         retry: 1,
         limit: 1,
-        reason: NewGenerationReason::OutputRetry
+        reason: NewGenerationReason::OutputRetry,
+        delay: Duration::ZERO,
     }));
     let evidence = host.evidence();
     assert_eq!(
@@ -745,8 +752,8 @@ async fn unsupported_calls_do_not_accept_mixed_responses_or_create_returns() {
         let steps = text("correct answer")
             .into_iter()
             .chain([
-                Step::Emit(ModelStreamEvent::PartStart { id: 0, kind }),
-                Step::Emit(ModelStreamEvent::PartEnd {
+                Step::Emit(ProviderEvent::PartStart { id: 0, kind }),
+                Step::Emit(ProviderEvent::PartEnd {
                     id: 0,
                     value: Some(PartValue::Arguments("{}".into())),
                 }),
@@ -819,7 +826,7 @@ async fn truncation_is_a_model_failure_and_possible_dispatch_counts() {
 #[tokio::test]
 async fn cancellation_in_the_provider_poll_keeps_the_final_usage_update() {
     let model = FunctionModel::new(|_, info| {
-        stream::iter([ModelStreamEvent::Usage(usage(1, Some(17), Some(9)))])
+        stream::iter([ProviderEvent::Usage(usage(1, Some(17), Some(9)))])
             .inspect(move |_| info.cancel.cancel())
     });
     // Cancelling only the provider classifies a model failure, not a Host cancellation.
@@ -843,16 +850,32 @@ async fn cancellation_in_the_provider_poll_keeps_the_final_usage_update() {
 
 // After consuming RunStarted, ModelRequest occupies one of the 16 queue slots.
 // The 16th text delta is pulled but cannot be enqueued without another consumer poll.
-fn backpressured_model() -> (FunctionModel, Arc<tokio::sync::Notify>, Arc<AtomicUsize>) {
+fn backpressured_model(
+    complete_replacement: bool,
+) -> (FunctionModel, Arc<tokio::sync::Notify>, Arc<AtomicUsize>) {
     let blocked = Arc::new(tokio::sync::Notify::new());
     let pulls = Arc::new(AtomicUsize::new(0));
     let notify = blocked.clone();
     let count = pulls.clone();
     let model = FunctionModel::new(move |_, _| {
+        if complete_replacement && count.load(Ordering::SeqCst) != 0 {
+            return stream::iter(
+                text("replacement")
+                    .into_iter()
+                    .chain([finish(FinishReason::Stop)])
+                    .map(|step| {
+                        let Step::Emit(event) = step else {
+                            unreachable!()
+                        };
+                        event
+                    }),
+            )
+            .boxed();
+        }
         let notify = notify.clone();
         let count = count.clone();
         stream::iter(
-            std::iter::once(ModelStreamEvent::PartStart {
+            std::iter::once(ProviderEvent::PartStart {
                 id: 1,
                 kind: PartKind::Text,
             })
@@ -860,19 +883,20 @@ fn backpressured_model() -> (FunctionModel, Arc<tokio::sync::Notify>, Arc<Atomic
                 if count.fetch_add(1, Ordering::SeqCst) == 15 {
                     notify.notify_one();
                 }
-                ModelStreamEvent::PartDelta {
+                ProviderEvent::PartDelta {
                     id: 1,
                     delta: owlagent_model::PartDelta::Text("a".into()),
                 }
             })),
         )
+        .boxed()
     });
     (model, blocked, pulls)
 }
 
 #[tokio::test]
 async fn dropping_a_blocked_stream_detaches_usage_and_cleans_up_without_its_consumer() {
-    let (model, blocked, pulls) = backpressured_model();
+    let (model, blocked, pulls) = backpressured_model(false);
     let host = TestHost::new(Arc::new(model));
     let (bindings, parent) = host.bindings();
     let (builder, observer) = owners(None, true);
@@ -962,25 +986,25 @@ async fn lost_ack_is_reconciled_before_a_later_delta_without_repeating_model_wor
 #[tokio::test]
 async fn stop_with_native_activity_retains_provider_evidence_but_never_accepts() {
     let native = [
-        Step::Emit(ModelStreamEvent::PartStart {
+        Step::Emit(ProviderEvent::PartStart {
             id: 2,
             kind: PartKind::NativeCall {
                 kind: "search".into(),
                 provider_call_id: "native-call".into(),
             },
         }),
-        Step::Emit(ModelStreamEvent::PartEnd {
+        Step::Emit(ProviderEvent::PartEnd {
             id: 2,
             value: Some(PartValue::Json(json!({"hidden": "argument"}))),
         }),
-        Step::Emit(ModelStreamEvent::PartStart {
+        Step::Emit(ProviderEvent::PartStart {
             id: 3,
             kind: PartKind::NativeResult {
                 call: 2,
                 provider_call_id: "native-call".into(),
             },
         }),
-        Step::Emit(ModelStreamEvent::PartEnd {
+        Step::Emit(ProviderEvent::PartEnd {
             id: 3,
             value: Some(PartValue::Json(json!({"hidden": "result"}))),
         }),
@@ -1041,8 +1065,8 @@ async fn tool_stop_and_nonbusiness_terminal_reasons_never_validate_or_retry() {
 #[tokio::test]
 async fn provider_suspension_keeps_its_hold_and_private_recovery_evidence() {
     let steps = vec![
-        Step::Emit(ModelStreamEvent::Usage(usage(1, Some(9), Some(2)))),
-        Step::Emit(ModelStreamEvent::Suspended(SuspensionRequirements {
+        Step::Emit(ProviderEvent::Usage(usage(1, Some(9), Some(2)))),
+        Step::Emit(ProviderEvent::Suspended(SuspensionRequirements {
             predecessor: "provider-response".into(),
             continuation: "private".into(),
         })),
@@ -1067,7 +1091,7 @@ async fn host_cancel_and_drain_returns_one_cancelled_terminal_and_no_post_run() 
     let steps = text("visible prefix")
         .into_iter()
         .chain([
-            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(5), Some(1)))),
+            Step::Emit(ProviderEvent::Usage(usage(1, Some(5), Some(1)))),
             Step::Pause(waiter),
             finish(FinishReason::Stop),
         ])
@@ -1098,8 +1122,8 @@ async fn required_terminal_rejection_classifies_all_outcomes_after_cleanup() {
         let (mut barrier, waiter) = StepBarrier::pair();
         let steps = match case {
             "suspended" => vec![
-                Step::Emit(ModelStreamEvent::Usage(usage(1, Some(9), Some(2)))),
-                Step::Emit(ModelStreamEvent::Suspended(SuspensionRequirements {
+                Step::Emit(ProviderEvent::Usage(usage(1, Some(9), Some(2)))),
+                Step::Emit(ProviderEvent::Suspended(SuspensionRequirements {
                     predecessor: "prior".into(),
                     continuation: "private".into(),
                 })),
@@ -1509,7 +1533,7 @@ async fn real_host_cancel_during_admission_preserves_unknown_hold_without_counti
 async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
     use owlagent_harness::steering::{DeliveryEvidence, HandoffMode, SteeringOptions};
 
-    let (model, blocked, pulls) = backpressured_model();
+    let (model, blocked, pulls) = backpressured_model(false);
     let host = TestHost::new(Arc::new(model));
     let (bindings, token) = host.bindings();
     let (builder, _) = owners(None, true);

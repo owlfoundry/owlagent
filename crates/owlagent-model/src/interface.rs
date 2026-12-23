@@ -273,7 +273,11 @@ impl PrimaryFailureCause {
 
     pub(crate) fn from_safe_code(failure: &SafeFailure) -> Option<Self> {
         let kind = match failure.code.as_str() {
-            "missing_terminal_frame" | "empty_model_stream" => {
+            "missing_terminal_frame"
+            | "empty_model_stream"
+            | "anthropic_missing_message_stop"
+            | "google_missing_finish_reason"
+            | "openai_chat_missing_finish_reason" => {
                 PrimaryFailureKind::EmptyOrMissingTerminalFrame
             }
             "provider_deadline_exceeded" => PrimaryFailureKind::Timeout,
@@ -302,9 +306,34 @@ pub enum PrimaryFailureKind {
     Availability,
 }
 
+impl PrimaryFailureKind {
+    pub(crate) const fn is_permanent(self) -> bool {
+        matches!(
+            self,
+            Self::Auth
+                | Self::Quota
+                | Self::Billing
+                | Self::ContentFilter
+                | Self::InvalidRequest
+                | Self::ContextLength
+                | Self::Tls
+        )
+    }
+}
+
 impl DispatchError {
-    pub(crate) fn with_cause(mut self, cause: Option<PrimaryFailureCause>) -> Self {
-        self.cause = cause.or(self.cause);
+    #[must_use]
+    pub fn new(failure: SafeFailure, disposition: DispatchFailure) -> Self {
+        Self {
+            cause: PrimaryFailureCause::from_safe_code(&failure),
+            failure: Box::new(failure),
+            disposition,
+        }
+    }
+
+    #[must_use]
+    pub fn with_cause(mut self, cause: impl Into<Option<PrimaryFailureCause>>) -> Self {
+        self.cause = cause.into().or(self.cause);
         self
     }
 }

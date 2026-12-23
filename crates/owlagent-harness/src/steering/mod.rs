@@ -3,12 +3,11 @@
 mod admission;
 mod delivery;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owlagent_core::{InputKey, InputSource, SafeFailure, SubmissionId};
 use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
 
 use crate::{checkpoint::PendingInput, run::RunInput};
 

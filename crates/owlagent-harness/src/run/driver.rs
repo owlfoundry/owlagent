@@ -64,7 +64,8 @@ pub(super) struct RunDriver {
     finish: oneshot::Sender<Finished>,
     pub(super) sequence: u64,
     tail: VecDeque<Observed>,
-    delivery_interrupted: bool,
+    started: bool,
+    attempt_delivery: Option<CancellationToken>,
     pub(super) reporting: Reporting,
     pub(super) displayed: u64,
     pub(super) boundary: BoundaryDelivery,
@@ -128,7 +129,8 @@ impl RunDriver {
             finish,
             sequence: 0,
             tail: VecDeque::new(),
-            delivery_interrupted: false,
+            started: false,
+            attempt_delivery: None,
             reporting: Reporting::default(),
             displayed: 0,
             boundary: BoundaryDelivery::new(checkpoint),
@@ -253,7 +255,8 @@ impl RunDriver {
             );
         }
         if self.continuation.is_none() && self.deferred_restore.is_none() {
-            self.emit(HarnessObservation::RunStarted, true).await;
+            self.emit_started().await;
+            self.steering.phase(Phase::Preparing);
         }
         let result = if let Some(fixture) = fixture {
             Box::pin(self.prepared_fixture(&mut entered, fixture))
@@ -264,7 +267,7 @@ impl RunDriver {
         };
         self.steering.close();
         self.emit_steering().await;
-        let started = self.sequence != 0;
+        let started = self.started;
         // A required unknown cut fences subsequent publication by this Run.
         if started && result.is_err() && !self.suspended() && !self.boundary.blocked {
             let _ = self
@@ -352,6 +355,7 @@ impl RunDriver {
                 incorporated: request.cut.incorporated_inputs().to_vec(),
                 pending: std::mem::take(&mut state.pending_inputs),
                 withdrawn: std::mem::take(&mut state.withdrawn_inputs),
+                incorporated_withdrawals: std::mem::take(&mut state.incorporated_withdrawals),
                 records: state.admissions.take().unwrap_or_default(),
             },
             &state.history,
@@ -415,8 +419,12 @@ impl RunDriver {
             self.public_parts = public_parts;
         }
         if suspension.is_none() && !matches!(state.frontier, Frontier::ReadyForModel { .. }) {
-            if state.unresolved_primary.is_some() {
-                self.history.messages.push(Message::Request(ModelRequest { parts: vec![recovery::prompt(recovery::Replacement::Fresh, vec![Content::Text("Resume after verifying the previous model work. Do not repeat completed operations.".into())])], annotations: BTreeMap::new() }));
+            let verified = state.unresolved_primary.is_some();
+            if verified {
+                self.history.messages.push(Message::Request(ModelRequest {
+                    parts: vec![recovery::prompt(recovery::Replacement::Fresh, vec![Content::Text("Resume after verifying the previous model work. Do not repeat completed operations.".into())])],
+                    annotations: BTreeMap::new(),
+                }));
             }
             if matches!(state.frontier, Frontier::Terminal { .. }) {
                 self.retries = 0;
@@ -437,15 +445,17 @@ impl RunDriver {
                 ) {
                     return Err(state_failure("checkpoint_new_input_required"));
                 }
-                self.history.messages.push(Message::Request(ModelRequest {
-                    parts: vec![RequestPart::Continuation {
-                        source: owlagent_core::ContinuationSource::Driver,
-                        reason: "interrupted".into(),
-                        context: Vec::new(),
+                if !verified {
+                    self.history.messages.push(Message::Request(ModelRequest {
+                        parts: vec![RequestPart::Continuation {
+                            source: owlagent_core::ContinuationSource::Driver,
+                            reason: "interrupted".into(),
+                            context: Vec::new(),
+                            annotations: BTreeMap::new(),
+                        }],
                         annotations: BTreeMap::new(),
-                    }],
-                    annotations: BTreeMap::new(),
-                }));
+                    }));
+                }
             }
         }
         self.preflight(&plan.live)?;
@@ -544,6 +554,7 @@ impl RunDriver {
         state.retired = self.retired.iter().cloned().collect();
         state.pending_inputs = inputs.pending;
         state.withdrawn_inputs = inputs.withdrawn;
+        state.incorporated_withdrawals = inputs.incorporated_withdrawals;
         state.admissions = (!inputs.records.is_empty()).then_some(inputs.records);
         state
             .unresolved_primary
@@ -682,6 +693,7 @@ impl RunDriver {
                         retry: self.retries,
                         limit,
                         reason,
+                        delay: std::time::Duration::ZERO,
                     },
                     true,
                 )
@@ -736,10 +748,14 @@ impl RunDriver {
         let mut entered = 0;
         let issue_base = self.issues.len();
         let attempt_cancel = self.cancellation.child_token();
-        self.steering.phase(Phase::Attempt {
-            id: binding.attempt.clone(),
-            cancel: attempt_cancel.clone(),
-        });
+        self.attempt_delivery = Some(attempt_cancel.clone());
+        // A continuation is not active until the provider opens it with the rebound proof.
+        if !matches!(path, GenerationPath::ProviderContinuation(_)) {
+            self.steering.phase(Phase::Attempt {
+                id: binding.attempt.clone(),
+                cancel: attempt_cancel.clone(),
+            });
+        }
         let accepted = match run
             .hooks_with(
                 Entry::Attempt(&attempt),
@@ -767,6 +783,21 @@ impl RunDriver {
         let preempted = accepted.is_err()
             && !self.steering.commit_attempt(&attempt.attempt, false)
             && self.steering.attempt_preempted();
+        if accepted.is_err() {
+            self.unresolved_primary = self
+                .primary_work
+                .evidence
+                .as_ref()
+                .filter(|evidence| {
+                    matches!(
+                        evidence.dispatch,
+                        owlagent_model::DispatchEvidence::Possible
+                            | owlagent_model::DispatchEvidence::Dispatched
+                    )
+                })
+                .cloned()
+                .map(Box::new);
+        }
         attempt.disposition = Some(
             if matches!(&accepted, Ok(GenerationEnd::Suspended(_)))
                 && !self.cancellation.is_cancelled()
@@ -779,7 +810,7 @@ impl RunDriver {
         run.unwind(Exit::Attempt(&attempt), entered, &mut self.issues)
             .await;
         let shield = accepted.is_err() || self.issues.len() > issue_base;
-        if self.sequence != 0 {
+        if self.started {
             self.report_usage(
                 &run.live().reporters,
                 run.live().configuration.requires_usage_reporting(),
@@ -787,6 +818,7 @@ impl RunDriver {
             )
             .await;
         }
+        self.attempt_delivery = None;
         let accepted = match accepted {
             Err(_)
                 if preempted && !self.cancellation.is_cancelled() && !self.primary_work.failed =>
@@ -820,10 +852,6 @@ impl RunDriver {
         preempted: bool,
     ) -> Result<NewGenerationReason, SafeFailure> {
         let ModelFailure { failure, work } = &failed;
-        // Preserve the original settled evidence until a replacement is proven safe.
-        if !work.proved_undispatched() {
-            self.unresolved_primary = work.evidence.clone().map(Box::new);
-        }
         check_running(&self.cancellation, self.deadline)?;
         if !preempted && live.model_recovery.is_none() {
             return Err(failure.clone());
@@ -873,29 +901,34 @@ impl RunDriver {
         let replacement = work
             .replacement(live, preempted || work.output_limit)
             .await?;
+        if replacement == recovery::Replacement::Fresh {
+            let evidence = work.evidence.as_ref().expect("verified generation");
+            crate::usage::resolve_native_effects(
+                &mut self.recovery.lock().pending.native_effects,
+                evidence,
+            );
+        }
         if !live.model_authorized() {
             return Err(failure.clone());
         }
         let context = match policy {
             Some((policy, cause)) => {
+                let retry = super::ModelRecoveryContext {
+                    retry: self.recovery_streak,
+                    cause,
+                };
+                let delay = recovery::sample_delay(policy, retry);
                 self.emit(
                     HarnessObservation::Recovery {
                         retry: self.recovery_streak,
                         limit: policy.max_attempts,
                         reason: NewGenerationReason::Recovery,
+                        delay,
                     },
                     true,
                 )
                 .await;
-                recovery::continuation(
-                    live,
-                    policy,
-                    super::ModelRecoveryContext {
-                        retry: self.recovery_streak,
-                        cause,
-                    },
-                )
-                .await?
+                recovery::continuation(live, policy, retry, delay).await?
             }
             None => vec![Content::Text(
                 "Continue from the adjusted conversation and attend to the new input.".into(),
@@ -905,13 +938,16 @@ impl RunDriver {
             return Err(failure.clone());
         }
         let part = recovery::prompt(replacement, context);
-        if replacement == recovery::Replacement::Fresh {
-            self.history.messages.push(Message::Request(ModelRequest {
-                parts: vec![part],
-                annotations: BTreeMap::new(),
-            }));
-        } else if !preempted {
-            self.append_inputs(vec![part]);
+        match replacement {
+            recovery::Replacement::Fresh => {
+                self.history.messages.push(Message::Request(ModelRequest {
+                    parts: vec![part],
+                    annotations: BTreeMap::new(),
+                }));
+            }
+            recovery::Replacement::Continue => self.append_inputs(vec![part]),
+            recovery::Replacement::Undispatched if !preempted => self.append_inputs(vec![part]),
+            recovery::Replacement::Undispatched => (),
         }
         self.unresolved_primary = None;
         self.steering.phase(Phase::BetweenSteps);
@@ -1133,8 +1169,6 @@ impl RunDriver {
                 && self.steering.attempt_preempted();
             if preempted && !self.primary_work.output_limit {
                 self.append_interrupted_candidate(&candidate);
-            } else if native_observed {
-                self.unresolved_primary = self.primary_work.evidence.clone().map(Box::new);
             }
         }
         self.emit(
@@ -1476,25 +1510,39 @@ impl RunDriver {
         self.emit_raw(observation, required).await;
     }
 
+    pub(super) async fn emit_started(&mut self) {
+        self.emit_raw(HarnessObservation::RunStarted, true).await;
+        self.started = true;
+    }
+
     async fn emit_raw(&mut self, observation: HarnessObservation, required: bool) {
         let occurred_at = OffsetDateTime::now_utc();
-        // Reserve first: lossy deltas interrupted by shutdown consume no sequence position.
-        if !self.delivery_interrupted {
+        loop {
+            // A full observer queue must not prevent an already committed attempt handoff.
+            // The old attempt retains required observations until its producer has drained.
             let reserved = tokio::select! {
                 biased;
-                permit = self.tx.reserve() => permit.ok(),
                 _ = interrupted(&self.cancellation, self.deadline) => None,
+                () = async {
+                    if let Some(attempt) = &self.attempt_delivery {
+                        attempt.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => None,
+                permit = self.tx.reserve() => permit.ok(),
             };
-            if let Some(permit) = reserved {
-                permit.send((
-                    header(&self.identity, &mut self.sequence, occurred_at),
-                    observation,
-                ));
-                return;
+            let Some(permit) = reserved else { break };
+            if let Some(buffered) = self.tail.pop_front() {
+                permit.send(buffered);
+                continue;
             }
-            self.delivery_interrupted = true;
+            permit.send((
+                header(&self.identity, &mut self.sequence, occurred_at),
+                observation,
+            ));
+            return;
         }
-        // This tail contains only required observations of the current bounded shutdown.
         if required {
             self.tail.push_back((
                 header(&self.identity, &mut self.sequence, occurred_at),

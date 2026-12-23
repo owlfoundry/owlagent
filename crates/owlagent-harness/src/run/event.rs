@@ -49,6 +49,7 @@ pub enum HarnessObservation {
         retry: u32,
         limit: u32,
         reason: NewGenerationReason,
+        delay: std::time::Duration,
     },
     UsageReport(UsageDisplay),
 }
