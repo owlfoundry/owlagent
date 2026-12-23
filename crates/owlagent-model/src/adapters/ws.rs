@@ -111,6 +111,7 @@ impl WsLease {
         endpoint: &BoundEndpoint,
         headers: HeaderMap,
         io: &IoScope,
+        #[cfg(feature = "oauth")] oauth_replay: Option<bool>,
     ) -> Result<(), DispatchError> {
         if self.socket.is_some() {
             return Ok(());
@@ -145,6 +146,19 @@ impl WsLease {
                 | StatusCode::NOT_IMPLEMENTED
         ) {
             return Err(handshake_unavailable());
+        }
+        #[cfg(feature = "oauth")]
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(replayable) = oauth_replay
+        {
+            return Err(DispatchError {
+                failure: Box::new(crate::oauth::OAuthError::Reauthenticate.into()),
+                disposition: if replayable {
+                    DispatchFailure::ReplayableNeverStarted
+                } else {
+                    DispatchFailure::NeverStarted
+                },
+            });
         }
         if !valid_handshake(&response, &key) {
             return Err(before_send(protocol(

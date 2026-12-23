@@ -22,6 +22,8 @@ pub struct ScopedHeaders {
     pub(super) headers: HeaderMap,
     pub(super) scope: String,
     pub(super) revision: String,
+    #[cfg(feature = "oauth")]
+    pub(crate) recovery: Option<crate::oauth::RecoveryTicket>,
 }
 
 impl fmt::Debug for ScopedHeaders {
@@ -46,6 +48,8 @@ impl ScopedHeaders {
             headers,
             scope,
             revision,
+            #[cfg(feature = "oauth")]
+            recovery: None,
         }
     }
 }

@@ -62,4 +62,4 @@ pub mod recovery;
 
 /// Boundary for optional provider OAuth integration.
 #[cfg(feature = "oauth")]
-pub mod oauth {}
+pub mod oauth;
