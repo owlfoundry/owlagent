@@ -207,6 +207,7 @@ async fn fork_reauthorizes_nested_state_and_round_trips_passive_children_after_p
                     source: Some(&source.0),
                     target: Some(target_store.as_ref()),
                     rebind_namespace: Some(&rebind),
+                    verify_external_settlement: None,
                 },
                 Instant::now() + Duration::from_secs(5),
             )
@@ -387,6 +388,7 @@ async fn fork_rejects_pending_or_opaque_children_and_reclaims_only_definite_targ
                     }),
                     target: Some(target_store.as_ref()),
                     rebind_namespace: None,
+                    verify_external_settlement: None,
                 },
                 Instant::now() + Duration::from_secs(5),
             )
@@ -516,8 +518,8 @@ async fn fork_preserves_a_settled_release_as_history_without_transferring_execut
                 resolution: None,
             }],
         };
-        let source = cut(original.clone(), inputs.clone());
-        let result = source
+        let original_cut = cut(original.clone(), inputs.clone());
+        let result = original_cut
             .fork(
                 &target,
                 &selection,
@@ -525,6 +527,7 @@ async fn fork_preserves_a_settled_release_as_history_without_transferring_execut
                     source: None,
                     target: None,
                     rebind_namespace: None,
+                    verify_external_settlement: None,
                 },
                 Instant::now() + Duration::from_secs(5),
             )
@@ -541,11 +544,133 @@ async fn fork_preserves_a_settled_release_as_history_without_transferring_execut
                 panic!("retained response");
             };
             assert_eq!(response.provider_response_id, None);
+            let target = ForkTarget::allocate();
+            let selection = host.initial_checkpoint_selection(&target.scope).unwrap();
+            let forked_again = derived
+                .fork(
+                    &target,
+                    &selection,
+                    ForkStores {
+                        source: None,
+                        target: None,
+                        rebind_namespace: None,
+                        verify_external_settlement: None,
+                    },
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                derived.state().history.messages,
+                forked_again.state().history.messages
+            );
+            assert_eq!(forked_again.state().execution, ExecutionState::default());
+            let (mut parent, parent_inputs) = state("historical-parent");
+            parent.children.push(
+                PassiveChild {
+                    state: forked_again.state().clone(),
+                    incorporated_inputs: forked_again.incorporated_inputs().to_vec(),
+                }
+                .encode()
+                .unwrap(),
+            );
+            let target = ForkTarget::allocate();
+            let selection = host.initial_checkpoint_selection(&target.scope).unwrap();
+            let copied_parent = cut(parent, parent_inputs)
+                .fork(
+                    &target,
+                    &selection,
+                    ForkStores {
+                        source: None,
+                        target: None,
+                        rebind_namespace: None,
+                        verify_external_settlement: None,
+                    },
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            let child = decode(&source(), &copied_parent.state().children[0]).await;
+            assert_eq!(
+                child.state.history.messages,
+                forked_again.state().history.messages
+            );
+            assert_eq!(child.state.execution, ExecutionState::default());
         } else {
             assert_eq!(
                 result.err().unwrap().code,
                 "checkpoint_fork_invalid",
                 "{owner:?}"
+            );
+        }
+    }
+    for fault in [
+        "missing entry",
+        "wrong call",
+        "wrong execution",
+        "wrong operation",
+        "settled unknown",
+    ] {
+        let mut attempted = original.clone();
+        if fault == "missing entry" {
+            attempted.execution = ExecutionState::default();
+        } else {
+            let entry = &mut attempted.execution.entries[0];
+            match fault {
+                "wrong call" => {
+                    let EffectOwner::Tool { occurrence, .. } = &mut entry.admission.owner else {
+                        unreachable!()
+                    };
+                    occurrence.call.ordinal += 1;
+                }
+                "wrong execution" => {
+                    let unrelated = ExecutionId::new("unrelated-handle");
+                    entry.execution = Some(unrelated.clone());
+                    entry.receipt.as_mut().unwrap().execution = unrelated;
+                }
+                _ => {
+                    let Message::Request(request) = &mut attempted.history.messages[2] else {
+                        unreachable!()
+                    };
+                    let RequestPart::ToolReturn(reply) = &mut request.parts[0] else {
+                        unreachable!()
+                    };
+                    reply.disposition = CallDisposition::Interrupted {
+                        effect: EffectDisposition::UnknownEffect,
+                        operations: vec![OperationId::new(if fault == "settled unknown" {
+                            "original-operation"
+                        } else {
+                            "wrong-operation"
+                        })],
+                    };
+                }
+            }
+        }
+        let target = ForkTarget::allocate();
+        let selection = host.initial_checkpoint_selection(&target.scope).unwrap();
+        let derived = cut(attempted, inputs.clone())
+            .fork(
+                &target,
+                &selection,
+                ForkStores {
+                    source: None,
+                    target: None,
+                    rebind_namespace: None,
+                    verify_external_settlement: None,
+                },
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        if fault == "settled unknown" {
+            assert_eq!(
+                derived.unwrap().state().execution,
+                ExecutionState::default()
+            );
+        } else {
+            assert_eq!(
+                derived.err().unwrap().code,
+                "checkpoint_fork_invalid",
+                "{fault}"
             );
         }
     }
@@ -592,6 +717,7 @@ async fn fork_rejects_a_held_provider_generation_before_copying_blobs() {
                 source: Some(store.as_ref()),
                 target: Some(store.as_ref()),
                 rebind_namespace: None,
+                verify_external_settlement: None,
             },
             Instant::now() + Duration::from_secs(5),
         )

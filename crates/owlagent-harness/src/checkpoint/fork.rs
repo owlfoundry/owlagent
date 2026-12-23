@@ -1,8 +1,12 @@
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use owlagent_core::{
-    BlobRef, BytesValue, CutId, HistoryFrontier, HistoryScope, InputKey, LineageId, SafeFailure,
-    ThreadId, validate_history,
+    BlobRef, BytesValue, CallDisposition, CallKey, CutId, EffectDisposition, ExecutionId,
+    HistoryFrontier, HistoryScope, InputKey, LineageId, OperationId, RequestPart, SafeFailure,
+    TerminalEffectOutcome, ThreadId, validate_history,
 };
 use owlagent_model::ModelFuture;
 use owlagent_storage::{
@@ -15,7 +19,11 @@ use super::{
     CheckpointCandidate, Frontier, HarnessState, PortableState, PublicationSelection, blobs,
     state_failure,
 };
-use crate::{capability::Namespace, usage::UsageCheckpoint};
+use crate::{
+    capability::Namespace,
+    tools::{AdmissionKey, EffectOwner, ExecutionEntry},
+    usage::UsageCheckpoint,
+};
 
 const CHILD_VERSION: u32 = 1;
 
@@ -46,10 +54,39 @@ impl ForkTarget {
 pub type ForkNamespaceRebind =
     dyn Fn(&Namespace, &[(BlobRef, BlobRef)]) -> Result<BytesValue, SafeFailure> + Send + Sync;
 
+/// Terminal evidence from the Host record for an accepted asynchronous external request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExternalSettlement {
+    Answered,
+    Cancelled,
+}
+
+/// Verify the original admission, operation and execution against the Host's terminal record.
+pub type VerifyExternalSettlement<'a> = dyn Fn(&AdmissionKey, &OperationId, &ExecutionId) -> Option<ExternalSettlement>
+    + Send
+    + Sync
+    + 'a;
+
 pub struct ForkStores<'a> {
     pub source: Option<&'a dyn StateBlobStore>,
     pub target: Option<&'a dyn StateBlobStore>,
     pub rebind_namespace: Option<&'a ForkNamespaceRebind>,
+    pub verify_external_settlement: Option<&'a VerifyExternalSettlement<'a>>,
+}
+
+/// Closed receipts copied as history, with no execution or ordering authority in the new scope.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HistoricalSettlement {
+    pub(super) call: CallKey,
+    proof: HistoricalProof,
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum HistoricalProof {
+    Retained(ExecutionId),
+    Interrupted(BTreeSet<OperationId>),
 }
 
 /// Supported codec for passive, detached child continuation state.
@@ -182,7 +219,8 @@ impl Transfer<'_> {
         scope: HistoryScope,
     ) -> ModelFuture<'a, Result<HarnessState, ForkError>> {
         Box::pin(async move {
-            complete(&state, inputs).map_err(ForkError::State)?;
+            let historical = complete(&state, inputs, self.stores.verify_external_settlement)
+                .map_err(ForkError::State)?;
             state.history.scope = scope;
             for message in &mut state.history.messages {
                 if let owlagent_core::Message::Response(response) = message {
@@ -198,10 +236,15 @@ impl Transfer<'_> {
             state.withdrawn_inputs.clear();
             state.incorporated_withdrawals.clear();
             state.environments.clear();
+            if !historical.is_empty() {
+                state
+                    .context
+                    .get_or_insert_with(Default::default)
+                    .historical_settlements = historical;
+            }
             if let Some(context) = &mut state.context {
                 context.receipts.clear();
-                context.deferred = None;
-                context.deferred_recovery = None;
+                context.clear_deferred();
             }
             state.frontier = Frontier::Interrupted;
             let children = std::mem::take(&mut state.children);
@@ -326,13 +369,17 @@ pub(crate) async fn validate_children(
         {
             return Err(invalid());
         }
-        complete(&child.state, &child.incorporated_inputs)?;
+        complete(&child.state, &child.incorporated_inputs, None)?;
         stack.extend(child.state.children);
     }
     Ok(())
 }
 
-fn complete(state: &HarnessState, inputs: &[InputKey]) -> Result<(), SafeFailure> {
+fn complete(
+    state: &HarnessState,
+    inputs: &[InputKey],
+    verify_external: Option<&VerifyExternalSettlement<'_>>,
+) -> Result<BTreeSet<HistoricalSettlement>, SafeFailure> {
     state.validate(inputs)?;
     if matches!(
         state.frontier,
@@ -361,6 +408,130 @@ fn complete(state: &HarnessState, inputs: &[InputKey]) -> Result<(), SafeFailure
             != HistoryFrontier::Complete
     {
         return Err(invalid());
+    }
+    closed_receipts(state, verify_external)
+}
+
+fn closed_receipts(
+    state: &HarnessState,
+    verify_external: Option<&VerifyExternalSettlement<'_>>,
+) -> Result<BTreeSet<HistoricalSettlement>, SafeFailure> {
+    let entries: Vec<_> = state
+        .execution
+        .entries
+        .iter()
+        .filter(|entry| entry.admission.scope == state.history.scope)
+        .collect();
+    verify_external_requests(&entries, verify_external)?;
+    let mut historical = BTreeSet::new();
+    for reply in super::compaction::request_parts(&state.history.messages).filter_map(|part| {
+        if let RequestPart::ToolReturn(reply) = part {
+            Some(reply)
+        } else {
+            None
+        }
+    }) {
+        let proof = match &reply.disposition {
+            CallDisposition::Retained { execution_id } => {
+                HistoricalProof::Retained(execution_id.clone())
+            }
+            CallDisposition::Interrupted {
+                effect: EffectDisposition::Dispatched | EffectDisposition::UnknownEffect,
+                operations,
+            } => {
+                if operations.is_empty() {
+                    return Err(invalid());
+                }
+                HistoricalProof::Interrupted(operations.iter().cloned().collect())
+            }
+            _ => continue,
+        };
+        let settlement = HistoricalSettlement {
+            call: reply.call.clone(),
+            proof,
+        };
+        let already_historical = state
+            .context
+            .as_ref()
+            .is_some_and(|context| context.historical_settlements.contains(&settlement));
+        if !already_historical {
+            let matching = || {
+                entries
+                    .iter()
+                    .copied()
+                    .filter(|entry| entry.admission.owner.call() == Some(&reply.call))
+            };
+            let closed = match &settlement.proof {
+                HistoricalProof::Retained(execution) => {
+                    matching()
+                        .filter(|entry| {
+                            entry.parent.is_none()
+                                && entry.execution.as_ref() == Some(execution)
+                                && match &entry.admission.owner {
+                                    EffectOwner::Tool { .. } => entry
+                                        .receipt
+                                        .as_ref()
+                                        .is_some_and(|receipt| &receipt.execution == execution),
+                                    EffectOwner::External { .. } => {
+                                        entry.operations.iter().any(|operation| {
+                                            operation.disposition == Some(EXTERNAL_ACCEPTED)
+                                        })
+                                    }
+                                    _ => false,
+                                }
+                        })
+                        .take(2)
+                        .count()
+                        == 1
+                }
+                HistoricalProof::Interrupted(operations) => operations.iter().all(|operation| {
+                    matching()
+                        .filter(|entry| {
+                            entry
+                                .operations
+                                .iter()
+                                .any(|record| &record.operation == operation)
+                        })
+                        .count()
+                        == 1
+                }),
+            };
+            if !closed {
+                return Err(invalid());
+            }
+        }
+        historical.insert(settlement);
+    }
+    Ok(historical)
+}
+
+const EXTERNAL_ACCEPTED: EffectDisposition = EffectDisposition::Terminal {
+    outcome: TerminalEffectOutcome::Succeeded,
+};
+
+fn verify_external_requests(
+    entries: &[&ExecutionEntry],
+    verify_external: Option<&VerifyExternalSettlement<'_>>,
+) -> Result<(), SafeFailure> {
+    // Admission success only proves the external request was created. Check even those
+    // whose original reply has been compacted out of the history.
+    for entry in entries
+        .iter()
+        .filter(|entry| matches!(entry.admission.owner, EffectOwner::External { .. }))
+    {
+        for operation in entry
+            .operations
+            .iter()
+            .filter(|operation| operation.disposition == Some(EXTERNAL_ACCEPTED))
+        {
+            let execution = entry.execution.as_ref().ok_or_else(invalid)?;
+            if verify_external
+                .and_then(|verify| verify(&entry.admission, &operation.operation, execution))
+                .is_none()
+            {
+                return Err(invalid());
+            }
+        }
     }
     Ok(())
 }

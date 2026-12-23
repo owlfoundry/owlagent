@@ -488,11 +488,12 @@ impl EnteredRun {
     pub(super) async fn context_contribution(
         &mut self,
         step: &super::StepFacts,
-    ) -> Result<super::ContextContribution, SafeFailure> {
+    ) -> Result<super::projection::Snapshot, SafeFailure> {
+        use super::projection::{InstructionAuthority, Snapshot};
         let core = &self.0.definition.0;
         let live = &self.0.live;
         let deadline = live.configuration.limits().deadline;
-        let mut contribution = super::ContextContribution::default();
+        let mut contribution = Snapshot::default();
         for bound in &mut self.0.owners {
             let owner = &core.capabilities[bound.index];
             let context = AgentContext {
@@ -504,15 +505,17 @@ impl EnteredRun {
                 cancellation: &live.cancellation,
                 deadline,
             };
-            let mut values = tokio::select! {
+            let values = tokio::select! {
                 biased;
                 error = interrupted(&live.cancellation, deadline) => return Err(error),
                 result = owner.hooks.prepare_context(context, step) => result?,
             };
-            for block in &mut values.instructions {
-                block.source = super::InstructionAuthority::Capability(owner.id.clone());
-            }
-            contribution.instructions.extend(values.instructions);
+            contribution.instructions.extend(
+                values
+                    .instructions
+                    .into_iter()
+                    .map(|block| (InstructionAuthority::Capability(owner.id.clone()), block)),
+            );
             contribution.data.extend(values.data);
         }
         Ok(contribution)

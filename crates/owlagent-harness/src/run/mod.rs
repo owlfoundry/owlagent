@@ -27,8 +27,7 @@ pub use event::{
 };
 pub use projection::{
     CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,
-    EstimateRequestTokens, InstructionAuthority, InstructionBlock, InstructionPlacement,
-    RequestContext,
+    EstimateRequestTokens, InstructionBlock, InstructionPlacement, RequestContext,
 };
 pub use recovery::{
     ModelContinuation, ModelContinuationFactory, ModelRecoveryContext, ModelRecoveryPolicy,

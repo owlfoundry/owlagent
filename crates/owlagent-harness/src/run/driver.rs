@@ -1232,8 +1232,8 @@ impl RunDriver {
             self.recovery_streak = 0;
             if let Some(context) = &mut self.context {
                 context.recovery = None;
-                if context.deferred_recovery.take().is_some() {
-                    context.deferred = None;
+                if context.deferred_recovery.is_some() {
+                    context.clear_deferred();
                 }
             }
             self.history.messages.push(Message::Response(response));
@@ -1503,26 +1503,34 @@ impl RunDriver {
         step: &StepFacts,
     ) -> Result<PreparedStep, SafeFailure> {
         use super::{
-            ContextRetention, InstructionAuthority, InstructionBlock, InstructionPlacement, RunUse,
-            projection::{ProjectionMode, Snapshot},
+            ContextRetention, InstructionBlock, InstructionPlacement, RunUse,
+            projection::{InstructionAuthority, ProjectionMode, Snapshot},
         };
         let (surface, output, fallback) = self.prepare_surface(run, step).await?;
+        let live = run.live();
+        if live.request_context.is_some()
+            && !(live.authority)(&live.identity, RunUse::RequestContext)
+        {
+            return Err(super::projection::invalid("request_context_denied"));
+        }
         let mut contribution = run.context_contribution(step).await?;
         let live = run.live();
         let mut instructions = Vec::new();
         let mut required = |source, stable_id, text, position| {
-            instructions.push(InstructionBlock {
+            instructions.push((
                 source,
-                stable_id,
-                text,
-                placement: InstructionPlacement {
-                    position,
-                    exclusive: false,
+                InstructionBlock {
+                    stable_id,
+                    text,
+                    placement: InstructionPlacement {
+                        position,
+                        exclusive: false,
+                    },
+                    role: None,
+                    stability: InstructionStability::Static,
+                    retention: ContextRetention::Required,
                 },
-                role: None,
-                stability: InstructionStability::Static,
-                retention: ContextRetention::Required,
-            });
+            ));
         };
         if !self.definition.instructions().is_empty() {
             required(
@@ -1547,15 +1555,14 @@ impl RunDriver {
             .context
             .as_ref()
             .map_or(&[][..], |context| context.skills.as_slice());
-        if let Some(binding) = &live.request_context
-            && (live.authority)(&live.identity, RunUse::RequestContext)
-        {
+        if let Some(binding) = &live.request_context {
             if let Some(capture) = &binding.capture {
-                let mut host = capture(&live.identity, step)?;
-                for block in &mut host.instructions {
-                    block.source = InstructionAuthority::Host;
-                }
-                contribution.instructions.extend(host.instructions);
+                let host = capture(&live.identity, step)?;
+                contribution.instructions.extend(
+                    host.instructions
+                        .into_iter()
+                        .map(|block| (InstructionAuthority::Host, block)),
+                );
                 contribution.data.extend(host.data);
             }
             let selected = binding.selected_skills.as_deref().unwrap_or(old);
@@ -1570,11 +1577,6 @@ impl RunDriver {
             }
         } else if old
             .iter()
-            .chain(
-                live.request_context
-                    .iter()
-                    .flat_map(|binding| binding.selected_skills.iter().flatten()),
-            )
             .any(|skill| skill.retention == ContextRetention::Required)
         {
             return Err(super::projection::invalid("required_skill_unavailable"));

@@ -10,9 +10,12 @@ mod withdrawal;
 
 pub use compaction::{
     CompactionBasis, CompactionDependencies, CompactionPatch, CompactionReplacement, ContextState,
-    PatchDisposition, PatchReceipt, RecoveryScope,
+    PatchReceipt, RecoveryScope,
 };
-pub use fork::{ForkNamespaceRebind, ForkStores, ForkTarget, PassiveChild};
+pub use fork::{
+    ExternalSettlement, ForkNamespaceRebind, ForkStores, ForkTarget, PassiveChild,
+    VerifyExternalSettlement,
+};
 pub use restore::{
     ContinuationBinding, ReattachedGeneration, RestoreAuthority, RestorePendingInput,
     RestoreRequest,
@@ -27,4 +30,5 @@ pub use state::{
 };
 pub use withdrawal::{WithdrawalCandidate, WithdrawalProof};
 
+pub(crate) use compaction::PatchDisposition;
 pub(crate) use state::{Format, state_failure};

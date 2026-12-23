@@ -472,27 +472,11 @@ fn apply_compaction(
 ) -> Result<Vec<crate::run::HarnessObservation>, SafeFailure> {
     use super::PatchDisposition;
     use crate::run::{HarnessObservation, PatchStatus, compaction};
-    let bound = run
-        .compaction
-        .as_ref()
-        .and_then(|binding| binding.proposal.as_ref());
-    if bound
-        .zip(request.compaction.as_deref())
-        .is_some_and(|(left, right)| left != right)
-    {
-        return Err(compaction::denied());
-    }
     let retained = state
         .context
         .as_ref()
         .and_then(|context| context.deferred.as_ref());
-    let Some(patch) = request
-        .compaction
-        .as_deref()
-        .or(bound)
-        .or(retained)
-        .cloned()
-    else {
+    let Some(patch) = request.compaction.as_deref().or(retained).cloned() else {
         return Ok(Vec::new());
     };
     if !(run.authority)(&run.identity, RunUse::ApplyCompaction(&patch)) {
@@ -506,31 +490,27 @@ fn apply_compaction(
     } else {
         None
     };
-    let catalog = compaction::catalog(run);
-    let execution = compaction::execution(run, &state.execution);
     let disposition = if matches!(
         state.history_evidence,
         Some(FrontierEvidence::ProviderSuspended { .. })
     ) {
         PatchDisposition::Rejected
     } else {
-        super::compaction::apply(
+        compaction::install(
+            run,
             state,
             request.cut.incorporated_inputs(),
             &patch,
-            &execution,
-            &catalog,
-            recovery.clone(),
-        )
+            recovery.as_ref(),
+            |current, staged, _| std::mem::swap(current, staged),
+        )?
     };
     let mut observations = vec![HarnessObservation::PatchDisposition {
         patch_id: patch.patch_id.clone(),
         disposition: PatchStatus::from(&disposition),
     }];
-    if matches!(
-        disposition,
-        PatchDisposition::Applied(_) | PatchDisposition::Deferred
-    ) && recovery.is_some()
+    if disposition == PatchDisposition::Deferred
+        && recovery.is_some()
         && state.history_evidence.is_none()
         && state.deferred.is_none()
         && state.unresolved_primary.is_none()
@@ -539,20 +519,9 @@ fn apply_compaction(
         state.frontier = compaction::ready();
     }
     if let PatchDisposition::Applied(receipt) = &disposition
-        && let Some(recovery) = &recovery
+        && recovery.as_ref().is_some_and(|scope| scope.lossy_consumed)
     {
-        if recovery.lossy_consumed {
-            observations.push(compaction::loss_observation(receipt));
-        }
-    } else if disposition == PatchDisposition::Deferred {
-        let context = state.context.get_or_insert_with(Default::default);
-        context.deferred = Some(patch.clone());
-        context.deferred_recovery = recovery;
-    } else if let Some(context) = &mut state.context
-        && context.deferred.as_ref() == Some(&patch)
-    {
-        context.deferred = None;
-        context.deferred_recovery = None;
+        observations.push(compaction::loss_observation(receipt));
     }
     Ok(observations)
 }

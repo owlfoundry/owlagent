@@ -9,8 +9,14 @@ use owlagent_storage::state::StateBlobStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{CheckpointCandidate, HarnessState, blobs, state_failure};
-use crate::tools::{CatalogDependency, ExecutionState};
+use super::{CheckpointCandidate, HarnessState, blobs, fork::HistoricalSettlement, state_failure};
+use crate::{
+    run::{
+        compaction::{ensure_recovery_request, ready},
+        recovery::fresh_links,
+    },
+    tools::{CatalogBlocker, CatalogDependency, ExecutionState},
+};
 
 const BASIS_VERSION: u32 = 1;
 pub(crate) const MAX_SUMMARY_BYTES: usize = 32 * 1024;
@@ -56,13 +62,16 @@ pub struct CompactionPatch {
 #[serde(deny_unknown_fields)]
 pub struct PatchReceipt {
     pub fingerprint: String,
+    pub basis: CompactionBasis,
+    pub result_message_count: usize,
+    pub result_frontier_digest: String,
     pub retired_responses: usize,
     pub removed_messages: usize,
     pub inputs: BTreeSet<InputKey>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PatchDisposition {
+pub(crate) enum PatchDisposition {
     Applied(PatchReceipt),
     AlreadyApplied(PatchReceipt),
     Deferred,
@@ -89,33 +98,56 @@ pub struct ContextState {
     pub deferred: Option<CompactionPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deferred_recovery: Option<RecoveryScope>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    deferred_blockers: BTreeSet<CatalogBlocker>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) historical_settlements: BTreeSet<HistoricalSettlement>,
 }
 
 impl ContextState {
+    pub(crate) fn clear_deferred(&mut self) {
+        self.deferred = None;
+        self.deferred_recovery = None;
+        self.deferred_blockers.clear();
+    }
+
     pub(super) fn valid(&self, scope: &HistoryScope, incorporated: &[InputKey]) -> bool {
         let inputs: BTreeSet<_> = incorporated.iter().collect();
         self.receipts.iter().all(|(id, receipt)| {
             !id.is_empty()
                 && is_digest(&receipt.fingerprint)
+                && receipt.basis.version == BASIS_VERSION
+                && is_digest(&receipt.basis.digest)
+                && receipt.result_message_count > 0
+                && is_digest(&receipt.result_frontier_digest)
                 && receipt.removed_messages > 0
                 && receipt.inputs.iter().all(|key| inputs.contains(key))
         }) && self.recovery.as_ref().is_none_or(|recovery| {
             recovery.lineage_id == scope.lineage_id && !recovery.decision_id.is_empty()
-        }) && self
-            .deferred
-            .as_ref()
-            .is_none_or(|patch| patch.valid(scope))
-            && self.deferred_recovery.as_ref().is_none_or(|pending| {
-                self.deferred.is_some()
-                    && self.recovery.as_ref().is_some_and(|current| {
-                        current.lineage_id == pending.lineage_id
-                            && current.decision_id == pending.decision_id
+        }) && self.deferred.as_ref().map_or_else(
+            || self.deferred_blockers.is_empty(),
+            |patch| {
+                patch.valid(scope)
+                    && !self.deferred_blockers.is_empty()
+                    && self.deferred_blockers.iter().all(|blocker| {
+                        &blocker.admission.scope == scope
+                            && patch.dependencies.responses.contains(&blocker.response)
+                            && blocker
+                                .execution
+                                .as_ref()
+                                .is_none_or(|id| !id.as_str().is_empty())
                     })
-            })
-            && self
-                .skills
-                .iter()
-                .all(|selection| selection.reference.valid())
+            },
+        ) && self.deferred_recovery.as_ref().is_none_or(|pending| {
+            self.deferred.is_some()
+                && self.recovery.as_ref().is_some_and(|current| {
+                    current.lineage_id == pending.lineage_id
+                        && current.decision_id == pending.decision_id
+                })
+        }) && self
+            .skills
+            .iter()
+            .all(|selection| selection.reference.valid())
     }
 }
 
@@ -135,7 +167,7 @@ impl CheckpointCandidate {
             return Err(invalid());
         }
         let mut state = self.state().clone();
-        state.history.messages.truncate(prefix_count);
+        let suffix = state.history.messages.split_off(prefix_count);
         for value in blobs::history_values(&mut state.history) {
             if let BytesValue::Ref(reference) = value {
                 *value = BytesValue::Inline(
@@ -145,6 +177,7 @@ impl CheckpointCandidate {
                 );
             }
         }
+        state.history.messages.extend(suffix);
         capture(
             &state,
             self.incorporated_inputs(),
@@ -194,14 +227,14 @@ pub(crate) fn capture(
         dependencies,
         replacement,
     };
-    if patch.valid(&state.history.scope) {
+    if patch.valid(&state.history.scope) && preserves_fresh(&state.history, &patch) {
         Ok(patch)
     } else {
         Err(invalid())
     }
 }
 
-pub(crate) fn check_basis(
+fn check_basis(
     state: &HarnessState,
     incorporated: &[InputKey],
     patch: &CompactionPatch,
@@ -237,12 +270,50 @@ pub(crate) fn apply(
             PatchDisposition::Rejected
         };
     }
+    if !preserves_fresh(&state.history, patch) {
+        return PatchDisposition::Rejected;
+    }
+    let mut blockers =
+        execution.catalog_blockers(&patch.scope, &patch.dependencies.responses, catalog);
+    if let Some(context) = &state.context
+        && let Some(deferred) = &context.deferred
+    {
+        if deferred != patch {
+            return PatchDisposition::Rejected;
+        }
+        blockers.extend(
+            context
+                .deferred_blockers
+                .iter()
+                .filter(|blocker| !execution.settled_catalog_blocker(blocker))
+                .cloned(),
+        );
+    }
+    if !blockers.is_empty() {
+        let context = state.context.get_or_insert_with(ContextState::default);
+        context.deferred = Some(patch.clone());
+        context.deferred_recovery = recovery;
+        context.deferred_blockers = blockers;
+        return PatchDisposition::Deferred;
+    }
     if !check_basis(state, incorporated, patch, execution) {
         return PatchDisposition::Stale;
     }
-    if execution.protects_catalog(&patch.scope, &patch.dependencies.responses, catalog) {
-        return PatchDisposition::Deferred;
-    }
+    let Some((detached, receipt)) = replaced(state, incorporated, patch, fingerprint, recovery)
+    else {
+        return PatchDisposition::Rejected;
+    };
+    *state = detached;
+    PatchDisposition::Applied(receipt)
+}
+
+fn replaced(
+    state: &HarnessState,
+    incorporated: &[InputKey],
+    patch: &CompactionPatch,
+    fingerprint: String,
+    recovery: Option<RecoveryScope>,
+) -> Option<(HarnessState, PatchReceipt)> {
     let prefix = &state.history.messages[..patch.prefix_count];
     let kept = protected_instructions(prefix);
     let mut parts = vec![RequestPart::Continuation {
@@ -270,7 +341,7 @@ pub(crate) fn apply(
         }
     }
     if replayed != patch.replacement.replay {
-        return PatchDisposition::Rejected;
+        return None;
     }
     let mut detached = state.clone();
     detached.history.messages = kept;
@@ -289,28 +360,63 @@ pub(crate) fn apply(
     detached
         .retired
         .extend(patch.dependencies.responses.iter().cloned());
+    if recovery.is_some()
+        && detached.history_evidence.is_none()
+        && detached.deferred.is_none()
+        && detached.unresolved_primary.is_none()
+    {
+        ensure_recovery_request(&mut detached.history);
+        detached.frontier = ready();
+    }
+    let mut result = detached.history.clone();
+    normalize_bytes(&mut result)?;
+    let retired: BTreeSet<_> = detached.retired.iter().collect();
+    let result_frontier_digest = digest(
+        "result_frontier",
+        &(
+            &result,
+            retired,
+            &detached.frontier,
+            &detached.history_evidence,
+        ),
+    )?;
     let receipt = PatchReceipt {
         fingerprint,
+        basis: patch.basis.clone(),
+        result_message_count: result.messages.len(),
+        result_frontier_digest,
         retired_responses: patch.dependencies.responses.len(),
         removed_messages,
         inputs: patch.dependencies.inputs.clone(),
     };
     let context = detached.context.get_or_insert_with(ContextState::default);
+    context.historical_settlements.retain(|settlement| {
+        !patch
+            .dependencies
+            .responses
+            .contains(&settlement.call.response_id)
+    });
     context
         .receipts
         .insert(patch.patch_id.clone(), receipt.clone());
     if context.deferred.as_ref() == Some(patch) {
-        context.deferred = None;
-        context.deferred_recovery = None;
+        context.clear_deferred();
     }
     if recovery.is_some() {
         context.recovery = recovery;
     }
-    if detached.validate(incorporated).is_err() || blobs::closure(&detached).is_err() {
-        return PatchDisposition::Rejected;
-    }
-    *state = detached;
-    PatchDisposition::Applied(receipt)
+    detached.validate(incorporated).ok()?;
+    blobs::closure(&detached).ok()?;
+    Some((detached, receipt))
+}
+
+fn preserves_fresh(history: &CanonicalHistory, patch: &CompactionPatch) -> bool {
+    fresh_links(history).take_while(|(source, _)| *source < patch.prefix_count).all(|(source, continuation)| {
+        continuation < patch.prefix_count
+            && !request_parts(&history.messages[source..=source]).any(|part| {
+                matches!(part, RequestPart::UserInput { input, .. } if patch.replacement.replay.contains(input))
+            })
+    })
 }
 
 fn basis(
@@ -378,16 +484,7 @@ fn basis(
             &state.compatibility,
         ),
     )?;
-    for value in blobs::history_values(&mut history) {
-        let BytesValue::Inline(bytes) = value else {
-            return None;
-        }; // callers hydrate and verify first
-        *value = BytesValue::Ref(BlobRef {
-            locator: String::new(),
-            expected_len: bytes.len() as u64,
-            integrity: BlobIntegrity::Sha256(hex::encode(Sha256::digest(bytes))),
-        });
-    }
+    normalize_bytes(&mut history)?;
     Some((
         CompactionBasis {
             version: BASIS_VERSION,
@@ -399,6 +496,20 @@ fn basis(
             digest: digest_deps,
         },
     ))
+}
+
+fn normalize_bytes(history: &mut CanonicalHistory) -> Option<()> {
+    for value in blobs::history_values(history) {
+        let BytesValue::Inline(bytes) = value else {
+            return None;
+        }; // callers hydrate and verify first
+        *value = BytesValue::Ref(BlobRef {
+            locator: String::new(),
+            expected_len: bytes.len() as u64,
+            integrity: BlobIntegrity::Sha256(hex::encode(Sha256::digest(bytes))),
+        });
+    }
+    Some(())
 }
 
 pub(crate) fn request_parts(messages: &[Message]) -> impl Iterator<Item = &RequestPart> {

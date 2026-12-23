@@ -198,11 +198,11 @@ those references so a successor can reread the same resource with current author
 similarly named resource cannot substitute for a denied, missing, or changed selection.
 
 To compact a detached frontier, capture a `CompactionPatch` from a checkpoint and pass it on
-`RestoreRequest` or in `CompactionBinding`. `RunUse::ApplyCompaction` controls application. The
+`RestoreRequest::compaction`. `RunUse::ApplyCompaction` controls application. The
 Harness compares a versioned verified prefix and its covered obligations, preserves the current
-suffix, and records an idempotent receipt. An exact live catalog dependency reported by the
-Host and matched to the Thread's ordering state defers the proposal. Reconcile a lost cut
-acknowledgement using the original cut and patch receipt.
+suffix, and records the installed frontier and patch basis in an idempotent receipt. A live
+catalog dependency matched to the Thread's ordering state defers the proposal until the exact
+runner has settled. Reconcile a lost cut acknowledgement using the original cut and patch receipt.
 
 To enable model summaries, bind `CompactionBinding::summary_timeout`, model admission, and a
 usage delta reporter. `RunUse::CompactionSummary` authorizes the dedicated text-only generation;
@@ -217,5 +217,7 @@ source and target blob stores. The returned candidate is detached; the Host publ
 retain complete history and supported passive children, reauthorize required blobs, and clear
 Environments and live execution, writer, and accounting control throughout the tree. A
 Capability codec whose payload embeds private locators supplies a `ForkNamespaceRebind` for its
-explicit reference mappings. Forking an unsettled continuation fails rather than hiding its
-obligations.
+explicit reference mappings. Finished release and effect receipts remain historical data only.
+For an accepted asynchronous external request, supply `ForkStores::verify_external_settlement`
+to verify that the original request was answered or cancelled. Acceptance alone leaves the fork
+blocked.

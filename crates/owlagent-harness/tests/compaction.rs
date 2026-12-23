@@ -26,8 +26,8 @@ use owlagent_harness::{
     composition::{ModelCostPolicy, OutputContract},
     run::{
         CompactionBinding, ContextContribution, ContextRetention, EgressPolicy, HarnessObservation,
-        HostConfiguration, InstructionAuthority, InstructionBlock, InstructionPlacement,
-        ModelBinding, PatchStatus, RequestContext, RunBindings, RunDisposition, RunOverrides,
+        HostConfiguration, InstructionBlock, InstructionPlacement, ModelBinding, PatchStatus,
+        RequestContext, RunBindings, RunDisposition, RunOverrides,
     },
     testing::{CutFault, TestHost, TestReporting},
 };
@@ -35,8 +35,12 @@ use owlagent_model::{
     CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
     EstablishError, FinishReason, GenerationAdmission, InstructionStability, Model, ModelFuture,
     ModelProfile, ModelStream, ModelStreamRequest, NewGenerationReason, PartDelta, PartKind,
-    PreparedModelRequest, ProjectionOptions, ProviderEvent, Rejection, Transport, establish,
-    prepare,
+    PreparedModelRequest, ProjectionOptions, ProviderEvent, Rejection, Transport,
+    adapters::{
+        EndpointPolicy, StaticApiKey, TransportLimits,
+        openai::{OpenAiResponses, ResponsesOptions},
+    },
+    establish, prepare,
     testing::{ScriptedModel, Step, fixture_profile},
 };
 use owlagent_storage::state::{PinId, StateBlobStore};
@@ -235,6 +239,7 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
         .unwrap();
     assert_eq!(external.basis, patch.basis);
     let mut cut = cut;
+    let mut installed = None;
     for (index, status) in [
         PatchStatus::Applied,
         PatchStatus::AlreadyApplied,
@@ -251,6 +256,7 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
         if index == 3 {
             delivered.basis.version += 1;
         }
+        let previously_installed = (index > 0).then(|| cut.state().history.messages.clone());
         let mut request = request(cut.clone(), &format!("new suffix {index}"));
         request.compaction = Some(Arc::new(delivered));
         let mut stream = agent().stream_from(
@@ -283,10 +289,17 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
             }
         }
         assert_eq!(dispositions, [status]);
+        if let Some(prior) = previously_installed {
+            assert_eq!(&cut.state().history.messages[..prior.len()], prior);
+        }
         assert_eq!(cut.state().retired, [ResponseId::new("old-response")]);
         assert!(cut.incorporated_inputs().contains(&manifest[0]));
         let context = cut.state().context.as_ref().unwrap();
         assert_eq!(context.receipts.len(), 1);
+        let receipt = &context.receipts[&patch.patch_id];
+        assert_eq!(receipt.basis, patch.basis);
+        assert_eq!(receipt.result_message_count, 1);
+        assert_eq!(receipt, installed.get_or_insert_with(|| receipt.clone()));
         assert_eq!(context.skills.as_slice(), std::slice::from_ref(&skill));
         let semantic: Vec<_> = cut
             .state()
@@ -725,6 +738,7 @@ struct DirectModel {
     exact: bool,
     reject_again: bool,
     rejection: Rejection,
+    openai: Option<OpenAiResponses>,
 }
 
 impl Model for DirectModel {
@@ -743,8 +757,32 @@ impl Model for DirectModel {
             admission,
             cancel,
             Transport::InMemory,
-            |_request: DispatchRequest| {
+            |request: DispatchRequest| {
                 let sent = self.sends.fetch_add(1, Ordering::SeqCst);
+                if self.openai.is_some() {
+                    let roles: Vec<_> = request
+                        .prepared
+                        .instructions()
+                        .iter()
+                        .map(|instruction| {
+                            (instruction.role.as_deref().unwrap(), instruction.stability)
+                        })
+                        .collect();
+                    let dynamic = ("developer", InstructionStability::Dynamic);
+                    let system = ("system", InstructionStability::Static);
+                    if sent == 0 {
+                        assert_eq!(
+                            roles,
+                            [("developer", InstructionStability::Static), dynamic, system]
+                        );
+                    } else {
+                        assert_eq!(roles, [system, dynamic]);
+                        assert_eq!(
+                            request.prepared.instructions()[1].content,
+                            [Content::Text("request local".into())]
+                        );
+                    }
+                }
                 let result = if sent == 0 || self.reject_again {
                     Err(DispatchError::new(
                         SafeFailure {
@@ -774,6 +812,9 @@ impl Model for DirectModel {
     ) -> Option<PreparedModelRequest> {
         assert!(matches!(rejection, Rejection::InputCount { .. }));
         self.repairs.fetch_add(1, Ordering::SeqCst);
+        if let Some(openai) = &self.openai {
+            return openai.repair_projection(original, rejection);
+        }
         if !self.exact {
             return Some(original.clone());
         }
@@ -812,6 +853,7 @@ async fn input_count_repairs_once_in_the_same_attempt_without_summary_or_reproje
             exact,
             reject_again,
             rejection,
+            openai: None,
         });
         let host = TestHost::new(model.clone());
         let snapshots = Arc::new(AtomicUsize::new(0));
@@ -821,7 +863,6 @@ async fn input_count_repairs_once_in_the_same_attempt_without_summary_or_reproje
                 captured.fetch_add(1, Ordering::SeqCst);
                 Ok(ContextContribution {
                     instructions: vec![InstructionBlock {
-                        source: InstructionAuthority::Host,
                         stable_id: "obsolete".into(),
                         placement: InstructionPlacement {
                             position: 0,
@@ -942,7 +983,7 @@ fn retained_entry(scope: HistoryScope, settled: bool) -> owlagent_harness::tools
 async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_same_proposal() {
     use owlagent_harness::tools::{CatalogDependency, EffectOwner, ExecutionState, ThreadOrdering};
     use owlagent_model::testing::StepBarrier;
-    for case in ["settled", "stale", "unrelated"] {
+    for case in ["settled", "stale", "unrelated", "authority"] {
         let (mut pause, waiter) = StepBarrier::pair();
         let mut summarization = vec![Step::Pause(waiter)];
         summarization.extend(turn("short result"));
@@ -974,25 +1015,45 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
             active_catalog: Some(Arc::new(move |_| vec![dependency.clone()])),
             ..summary()
         };
-        let run = tokio::spawn(
-            agent().run_from(
-                (),
-                request(source.clone(), "latest"),
-                host.successor_bindings(&source)
-                    .unwrap()
-                    .0
-                    .with_thread_ordering(ordering.clone())
-                    .with_compaction(config.clone()),
-                RunOverrides::default(),
-            ),
+        let bindings = TestHost::authorize_bindings(
+            host.successor_bindings(&source)
+                .unwrap()
+                .0
+                .with_thread_ordering(ordering.clone())
+                .with_compaction(config.clone()),
+            Arc::new({
+                let ordering = ordering.clone();
+                let active = active.clone();
+                move |_, action| {
+                    if case == "authority"
+                        && matches!(action, owlagent_harness::run::RunUse::ApplyCompaction(_))
+                    {
+                        ordering
+                            .merge(ExecutionState {
+                                high_water: 1,
+                                entries: vec![active.clone()],
+                            })
+                            .unwrap();
+                    }
+                    true
+                }
+            }),
         );
+        let run = tokio::spawn(agent().run_from(
+            (),
+            request(source.clone(), "latest"),
+            bindings,
+            RunOverrides::default(),
+        ));
         pause.arrived().await.unwrap();
-        ordering
-            .merge(ExecutionState {
-                high_water: 1,
-                entries: vec![active],
-            })
-            .unwrap();
+        if case != "authority" {
+            ordering
+                .merge(ExecutionState {
+                    high_water: 1,
+                    entries: vec![active],
+                })
+                .unwrap();
+        }
         assert!(pause.release());
         let first = run.await.unwrap().unwrap();
         if case == "unrelated" {
@@ -1017,7 +1078,6 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
                     host.successor_bindings(&deferred)
                         .unwrap()
                         .0
-                        .with_compaction(config.clone())
                         .with_thread_ordering(ordering),
                     RunOverrides::default(),
                 )
@@ -1030,6 +1090,15 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
             );
             assert_eq!(host.evidence().admissions.len(), 2);
             deferred = blocked.checkpoint.latest_candidate().unwrap();
+            assert!(
+                deferred
+                    .state()
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .receipts
+                    .is_empty()
+            );
             assert_eq!(
                 deferred
                     .state()
@@ -1373,4 +1442,354 @@ async fn a_local_budget_estimate_cannot_unlock_lossy_compaction() {
             .collect::<Vec<_>>(),
         [NewGenerationReason::Compaction]
     );
+}
+
+#[tokio::test]
+async fn openai_trim_keeps_dynamic_instructions_after_emitted_overlays() {
+    use owlagent_model::Support;
+    let mut profile = fixture_profile();
+    profile.route.dialect = "openai".into();
+    profile.route.origin.adapter = "openai".into();
+    profile.route.origin.api_family = "responses".into();
+    profile.capabilities.http = Support::Yes;
+    profile.capabilities.request_local_instructions = Support::Yes;
+    let openai = OpenAiResponses::bind(
+        profile.clone(),
+        "https://api.example.com/responses",
+        ResponsesOptions::default(),
+        &EndpointPolicy::default(),
+        TransportLimits::default(),
+        Arc::new(StaticApiKey::new("test-only").unwrap()),
+    )
+    .unwrap();
+    let model = Arc::new(DirectModel {
+        profile,
+        sends: AtomicUsize::new(0),
+        repairs: AtomicUsize::new(0),
+        exact: true,
+        reject_again: false,
+        rejection: Rejection::InputCount { max: Some(2) },
+        openai: Some(openai),
+    });
+    let host = TestHost::new(model.clone());
+    let binding = RequestContext {
+        capture: Some(Arc::new(|_, _| {
+            Ok(ContextContribution {
+                instructions: [
+                    (
+                        "obsolete",
+                        "developer",
+                        InstructionStability::Static,
+                        ContextRetention::Obsolete { priority: 0 },
+                    ),
+                    (
+                        "request local",
+                        "developer",
+                        InstructionStability::Dynamic,
+                        ContextRetention::Required,
+                    ),
+                    (
+                        "retained",
+                        "system",
+                        InstructionStability::Static,
+                        ContextRetention::Required,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(
+                    |(position, (text, role, stability, retention))| InstructionBlock {
+                        stable_id: text.into(),
+                        text: text.into(),
+                        role: Some(role.into()),
+                        stability,
+                        retention,
+                        placement: InstructionPlacement {
+                            position: i32::try_from(position).unwrap(),
+                            exclusive: false,
+                        },
+                    },
+                )
+                .collect(),
+                data: Vec::new(),
+            })
+        })),
+        ..Default::default()
+    };
+    let result = agent()
+        .run(
+            (),
+            input("trim"),
+            host.bindings().0.with_request_context(binding),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(model.sends.load(Ordering::SeqCst), 2);
+    let evidence = host.evidence();
+    let [first, trim] = evidence.admissions.as_slice() else {
+        panic!("initial and trim admissions")
+    };
+    assert_eq!(trim.reason, NewGenerationReason::Trim);
+    assert_eq!(first.binding.attempt, trim.binding.attempt);
+    assert_ne!(first.binding.contribution, trim.binding.contribution);
+}
+
+#[tokio::test]
+async fn patch_receipts_record_the_installation_frontier_for_each_suffix() {
+    let initial_host = TestHost::new(Arc::new(ScriptedModel::from_steps([])));
+    let (state, manifest) = fixture_state("receipt-result", None);
+    let source = publish(&initial_host, state, manifest).await;
+    let patch = Arc::new(
+        source
+            .capture_compaction("same-proposal".into(), 2, replacement("summary"), None)
+            .await
+            .unwrap(),
+    );
+    let mut receipts = Vec::new();
+    for suffix in ["alpha suffix", "beta suffix"] {
+        let host = TestHost::new(Arc::new(ScriptedModel::from_steps([turn("new answer")])));
+        let (mut state, mut incorporated) = fixture_state("receipt-result", None);
+        let accepted = input("already incorporated");
+        incorporated.push(accepted.key.clone());
+        state.history.messages.extend([
+            Message::Request(ModelRequest {
+                parts: vec![RequestPart::UserInput {
+                    input: accepted.key,
+                    content: accepted.content,
+                    annotations: BTreeMap::new(),
+                }],
+                annotations: BTreeMap::new(),
+            }),
+            Message::Response(ModelResponse {
+                id: ResponseId::new("suffix-response"),
+                provider_response_id: None,
+                status: ResponseStatus::Accepted,
+                parts: vec![ResponsePart::Content(Content::Text(suffix.into()))],
+                annotations: BTreeMap::new(),
+            }),
+        ]);
+        let cut = publish(&host, state, incorporated).await;
+        let mut restore = request(cut.clone(), "new input");
+        restore.compaction = Some(patch.clone());
+        let result = agent()
+            .run_from(
+                (),
+                restore,
+                host.successor_bindings(&cut).unwrap().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+        let latest = result.checkpoint.latest_candidate().unwrap();
+        let receipt = &latest.state().context.as_ref().unwrap().receipts[&patch.patch_id];
+        assert_eq!(receipt.basis, patch.basis);
+        assert_eq!(receipt.result_message_count, 3);
+        receipts.push(receipt.clone());
+    }
+    assert_eq!(receipts[0].fingerprint, receipts[1].fingerprint);
+    assert_ne!(
+        receipts[0].result_frontier_digest,
+        receipts[1].result_frontier_digest
+    );
+}
+
+fn grouped_tool_turn(ids: &[u32]) -> Vec<Step> {
+    use owlagent_model::PartValue;
+    let mut turn = Vec::new();
+    for &id in ids {
+        turn.push(Step::Emit(ProviderEvent::PartStart {
+            id,
+            kind: PartKind::FunctionCall {
+                name: "known".into(),
+                provider_call_id: None,
+            },
+        }));
+        turn.push(Step::Emit(ProviderEvent::PartEnd {
+            id,
+            value: Some(PartValue::Arguments("{}".into())),
+        }));
+    }
+    turn.push(Step::Emit(finish(FinishReason::ToolRequest)));
+    turn
+}
+
+#[tokio::test]
+async fn one_semantic_input_survives_compaction_between_complete_tool_batches() {
+    use owlagent_harness::{
+        testing::TestExecution,
+        tools::{Tool, ToolDeclaration},
+    };
+    let model = Arc::new(ScriptedModel::from_steps([
+        grouped_tool_turn(&[10]),
+        grouped_tool_turn(&[20, 21]),
+        overflow(),
+        turn("older batch summarized"),
+        turn("completed"),
+    ]));
+    let host =
+        TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let agent = HarnessBuilder::new("compact-tool-rounds")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .tool(Tool::standalone(
+            ToolDeclaration::new("known", serde_json::json!({"type":"object"})),
+            Ok::<_, SafeFailure>,
+            None,
+            |_: serde_json::Value, _| Box::pin(async { Ok(()) }),
+            |()| Ok(vec![Content::Text("tool result".repeat(20))]),
+        ))
+        .build()
+        .unwrap();
+    let semantic = input("semantic-once");
+    let result = agent
+        .run(
+            (),
+            semantic.clone(),
+            host.bindings().0.with_compaction(summary()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    let calls = host
+        .evidence()
+        .admissions
+        .into_iter()
+        .map(|entry| entry.reason)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            NewGenerationReason::Primary,
+            NewGenerationReason::Primary,
+            NewGenerationReason::Primary,
+            NewGenerationReason::Compaction,
+            NewGenerationReason::Recovery
+        ]
+    );
+    let received = model.received();
+    let before = &received[2].0.history().messages;
+    let summary = &received[3].0.history().messages;
+    let recovered = &received[4].0.history().messages;
+    assert_eq!(
+        &recovered[recovered.len() - 2..],
+        &before[before.len() - 2..]
+    );
+    let Message::Request(request) = recovered.last().unwrap() else {
+        panic!("recent reply batch")
+    };
+    assert!(matches!(
+        request.parts.as_slice(),
+        [RequestPart::ToolReturn(_), RequestPart::ToolReturn(_)]
+    ));
+    let matching_input = |part: &&RequestPart| matches!(part, RequestPart::UserInput { input, content, .. } if input == &semantic.key && content == &semantic.content);
+    let count = recovered
+        .iter()
+        .filter_map(|message| match message {
+            Message::Request(request) => Some(&request.parts),
+            Message::Response(_) => None,
+        })
+        .flatten()
+        .filter(matching_input)
+        .count();
+    assert_eq!(count, 1);
+    assert!(
+        !serde_json::to_string(summary)
+            .unwrap()
+            .contains("semantic-once")
+    );
+}
+
+#[tokio::test]
+async fn fresh_suppression_covers_primary_summary_and_recovery_without_erasing_audit_identity() {
+    use owlagent_core::ContinuationSource;
+    use owlagent_harness::run::RunUse;
+    let model = Arc::new(ScriptedModel::from_steps([
+        overflow(),
+        turn("safe summary"),
+        turn("ok"),
+    ]));
+    let host = TestHost::new(model.clone());
+    let (mut state, manifest) = fixture_state("fresh-audit", None);
+    let Message::Request(first) = &mut state.history.messages[0] else {
+        unreachable!()
+    };
+    let RequestPart::UserInput { content, .. } = &mut first.parts[0] else {
+        unreachable!()
+    };
+    *content = vec![Content::Text("unrepeatable-secret".into())];
+    state.history.messages.insert(
+        1,
+        Message::Request(ModelRequest {
+            parts: vec![RequestPart::Continuation {
+                source: ContinuationSource::Driver,
+                reason: "primary_recovery_after_disclosure".into(),
+                context: vec![Content::Text("safe continuation".into())],
+                annotations: BTreeMap::new(),
+            }],
+            annotations: BTreeMap::new(),
+        }),
+    );
+    let cut = publish(&host, state, manifest.clone()).await;
+    let crossing = CompactionReplacement {
+        input_sources: BTreeSet::new(),
+        response_sources: BTreeSet::new(),
+        ..replacement("crossing")
+    };
+    assert!(
+        cut.capture_compaction("crossing".into(), 1, crossing, None)
+            .await
+            .is_err()
+    );
+    let mut replays = replacement("replay");
+    replays.replay.insert(manifest[0].clone());
+    assert!(
+        cut.capture_compaction("replay".into(), 3, replays, None)
+            .await
+            .is_err()
+    );
+    let checked = Arc::new(AtomicUsize::new(0));
+    let verified = checked.clone();
+    let original_key = manifest[0].clone();
+    let bindings = TestHost::authorize_bindings(
+        host.successor_bindings(&cut)
+            .unwrap()
+            .0
+            .with_compaction(summary()),
+        Arc::new(move |_, action| {
+            if let RunUse::CompactionSummary(patch) = action {
+                assert_eq!(patch.prefix_count, 3);
+                assert!(patch.dependencies.inputs.contains(&original_key));
+                assert!(!patch.replacement.replay.contains(&original_key));
+                verified.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        }),
+    );
+    let result = agent()
+        .run_from(
+            (),
+            request(cut.clone(), "next"),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(checked.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(&cut.state().history.messages[0], Message::Request(request) if matches!(&request.parts[0], RequestPart::UserInput { input, content, .. } if input == &manifest[0] && content == &vec![Content::Text("unrepeatable-secret".into())]))
+    );
+    let received = model.received();
+    assert_eq!(received.len(), 3);
+    for (prepared, _) in received {
+        assert!(
+            !serde_json::to_string(&prepared.history().messages)
+                .unwrap()
+                .contains("unrepeatable-secret")
+        );
+    }
 }

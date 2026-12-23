@@ -85,6 +85,9 @@ pub(super) async fn collect(
     binding: &super::RequestContext,
     selected: &[SkillSelection],
 ) -> Result<Vec<ContextData>, SafeFailure> {
+    if !selected.iter().all(|selection| selection.reference.valid()) {
+        return Err(super::projection::invalid("invalid_skill_reference"));
+    }
     let end = tokio::time::Instant::now().into_std() + std::time::Duration::from_secs(5);
     let deadline = run
         .configuration
@@ -131,7 +134,6 @@ pub(super) async fn collect(
             .iter()
             .find(|source| source.source() == reference.source);
         let content = if let Some(source) = source
-            && reference.valid()
             && (run.authority)(&run.identity, RunUse::SkillRead(reference))
         {
             tokio::select! {

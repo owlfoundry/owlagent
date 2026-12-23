@@ -1,12 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use owlagent_core::{
-    CallKey, CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope, OperationId,
-    ResponseId, RunId, SafeFailure, ThreadId,
+    CallDisposition, CallKey, CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope,
+    OperationId, ResponseId, RunId, SafeFailure, TerminalEffectOutcome, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -26,6 +26,15 @@ pub struct AdmissionKey {
     pub scope: HistoryScope,
     /// Carries the original occurrence or native correlation, without a runtime-issued ID.
     pub owner: EffectOwner,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogBlocker {
+    pub(crate) admission: AdmissionKey,
+    // A direct call can be reserved before the runtime assigns an execution ID.
+    pub(crate) execution: Option<ExecutionId>,
+    pub(crate) response: ResponseId,
 }
 
 /// A live runner's explicit dependency on a historical tool catalog occurrence.
@@ -120,6 +129,7 @@ pub(crate) enum ObservedOwner {
 
 #[derive(Default)]
 struct Ledger {
+    revision: u64,
     state: ExecutionState,
     admissions: BTreeMap<AdmissionKey, Admission>,
     replies: BTreeMap<u64, Arc<CallReply>>,
@@ -158,6 +168,25 @@ impl ThreadOrdering {
         self.ledger.lock().expect("ordering lock").state.clone()
     }
 
+    pub(crate) fn versioned_snapshot(&self) -> (u64, ExecutionState) {
+        let ledger = self.ledger.lock().expect("ordering lock");
+        (ledger.revision, ledger.state.clone())
+    }
+
+    pub(crate) fn if_revision<T>(&self, revision: u64, commit: impl FnOnce() -> T) -> Option<T> {
+        let ledger = self.ledger.lock().expect("ordering lock");
+        (ledger.revision == revision).then(commit)
+    }
+
+    fn write_ledger(&self) -> MutexGuard<'_, Ledger> {
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        ledger.revision = ledger
+            .revision
+            .checked_add(1)
+            .expect("ordering revision exhausted");
+        ledger
+    }
+
     /// Merge a validated checkpoint into Host state. Never replace newer observations or
     /// reconstruct a live owner from a serialized receipt.
     ///
@@ -170,7 +199,7 @@ impl ThreadOrdering {
         if !saved.valid(&self.thread) {
             return Err(conflict());
         }
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         for entry in &saved.entries {
             let by_position = ledger
                 .state
@@ -278,7 +307,7 @@ impl ThreadOrdering {
         {
             return Err(conflict());
         }
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         let entry = ledger
             .state
             .entries
@@ -334,7 +363,7 @@ impl ThreadOrdering {
         if key.scope.thread_id != self.thread || !admission.effect.valid() {
             return Err(conflict());
         }
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         if let Some(entry) = ledger
             .state
             .entries
@@ -506,7 +535,7 @@ impl ThreadOrdering {
     /// # Panics
     /// If a prior panic poisoned the Thread ordering state.
     pub fn restore_admission(&self, admission: Admission) -> Result<(), SafeFailure> {
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         let entry = ledger
             .state
             .entries
@@ -572,7 +601,7 @@ impl ThreadOrdering {
         execution: &ExecutionId,
         decision: Foreground,
     ) {
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         let Ledger { state, replies, .. } = &mut *ledger;
         let entry = state
             .entries
@@ -607,7 +636,7 @@ impl ThreadOrdering {
         evidence: &EffectEvidence,
         live_owner: bool,
     ) {
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         let entry = ledger
             .state
             .entries
@@ -626,6 +655,7 @@ impl ThreadOrdering {
             return;
         }
         record.disposition = Some(evidence.disposition);
+        entry.remember_external_acceptance(evidence);
         if !live_owner {
             entry.foreground_done = true;
         }
@@ -651,7 +681,7 @@ impl ThreadOrdering {
 
     /// Remember a positively reconciled admission without inferring liveness or completion.
     pub(crate) fn rebind(&self, position: u64, execution: ExecutionId) -> Option<ExecutionEntry> {
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         let entry = ledger
             .state
             .entries
@@ -682,7 +712,7 @@ impl ThreadOrdering {
         owner: ObservedOwner,
         evidence: Option<(EffectTarget, OperationId, EffectEvidence)>,
     ) -> Option<ExecutionEntry> {
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         let Ledger {
             state,
             replies,
@@ -715,6 +745,7 @@ impl ThreadOrdering {
         {
             changed |= record.disposition != Some(evidence.disposition);
             record.disposition = Some(evidence.disposition);
+            changed |= entry.remember_external_acceptance(&evidence);
             if !entry.runtime_root()
                 && let Some(reply) = evidence.reply
                 && let std::collections::btree_map::Entry::Vacant(slot) =
@@ -805,7 +836,7 @@ impl ThreadOrdering {
     }
 
     fn update(&self, position: u64, update: impl FnOnce(&mut ExecutionEntry)) {
-        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let mut ledger = self.write_ledger();
         update(
             ledger
                 .state
@@ -820,25 +851,44 @@ impl ThreadOrdering {
 }
 
 impl ExecutionState {
-    pub(crate) fn protects_catalog(
+    pub(crate) fn catalog_blockers(
         &self,
         scope: &HistoryScope,
         responses: &BTreeSet<ResponseId>,
         dependencies: &[CatalogDependency],
-    ) -> bool {
+    ) -> BTreeSet<CatalogBlocker> {
+        let mut blockers = BTreeSet::new();
+        for entry in self.entries.iter().filter(|entry| {
+            entry.admission.scope == *scope && entry.owner != ExecutionOwner::Settled
+        }) {
+            let own = entry.admission.owner.call().map(|call| &call.response_id);
+            let reported = dependencies.iter().filter_map(|dependency| {
+                (dependency.admission == entry.admission
+                    && entry.execution.as_ref() == Some(&dependency.execution))
+                .then_some(&dependency.response)
+            });
+            blockers.extend(
+                own.into_iter()
+                    .chain(reported)
+                    .filter(|response| responses.contains(*response))
+                    .map(|response| CatalogBlocker {
+                        admission: entry.admission.clone(),
+                        execution: entry.execution.clone(),
+                        response: response.clone(),
+                    }),
+            );
+        }
+        blockers
+    }
+
+    pub(crate) fn settled_catalog_blocker(&self, blocker: &CatalogBlocker) -> bool {
         self.entries.iter().any(|entry| {
-            &entry.admission.scope == scope
-                && entry.owner != ExecutionOwner::Settled
-                && (entry
-                    .admission
-                    .owner
-                    .call()
-                    .is_some_and(|call| responses.contains(&call.response_id))
-                    || dependencies.iter().any(|dependency| {
-                        dependency.admission == entry.admission
-                            && entry.execution.as_ref() == Some(&dependency.execution)
-                            && responses.contains(&dependency.response)
-                    }))
+            entry.admission == blocker.admission
+                && blocker
+                    .execution
+                    .as_ref()
+                    .is_none_or(|execution| entry.execution.as_ref() == Some(execution))
+                && entry.owner == ExecutionOwner::Settled
         })
     }
 
@@ -1029,7 +1079,27 @@ impl ExecutionState {
 
 impl ExecutionEntry {
     fn runtime_root(&self) -> bool {
-        self.parent.is_none() && self.execution.is_some()
+        self.parent.is_none()
+            && self.execution.is_some()
+            && matches!(self.admission.owner, EffectOwner::Tool { .. })
+    }
+
+    fn remember_external_acceptance(&mut self, evidence: &EffectEvidence) -> bool {
+        if self.execution.is_none()
+            && matches!(self.admission.owner, EffectOwner::External { .. })
+            && evidence.disposition
+                == (EffectDisposition::Terminal {
+                    outcome: TerminalEffectOutcome::Succeeded,
+                })
+            && let Some(CallReply::Return(reply)) = evidence.reply.as_deref()
+            && Some(&reply.call) == self.admission.owner.call()
+            && let CallDisposition::Retained { execution_id } = &reply.disposition
+            && !execution_id.as_str().is_empty()
+        {
+            self.execution = Some(execution_id.clone());
+            return true;
+        }
+        false
     }
 
     fn operation_done(&self) -> bool {

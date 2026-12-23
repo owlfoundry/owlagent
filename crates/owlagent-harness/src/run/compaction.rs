@@ -5,8 +5,8 @@ use std::{
 };
 
 use owlagent_core::{
-    CanonicalHistory, Content, ContinuationSource, ErrorKind, HistoryScope, Message, ModelRequest,
-    RequestPart, ResponsePart, SafeFailure,
+    CanonicalHistory, Content, ContinuationSource, ErrorKind, HistoryScope, InputKey, Message,
+    ModelRequest, RequestPart, ResponsePart, SafeFailure,
 };
 use owlagent_model::{
     FinishReason, GenerationPath, NewGenerationReason, OutputRequirement, ProjectionOptions,
@@ -18,12 +18,12 @@ use super::{
     bindings::{LiveRun, check_running},
     driver::RunDriver,
     generation::{GenerationEnd, GenerationPurpose, usage_limit},
-    recovery::PrimaryWork,
+    recovery::{self, PrimaryWork},
 };
 use crate::{
     checkpoint::{
-        CompactionPatch, CompactionReplacement, Frontier, NextModel, PatchDisposition,
-        RecoveryScope, compaction, state_failure,
+        CompactionPatch, CompactionReplacement, Frontier, HarnessState, NextModel,
+        PatchDisposition, RecoveryScope, compaction, state_failure,
     },
     failure,
     tools::{CatalogDependency, ExecutionState},
@@ -36,7 +36,6 @@ pub type ActiveCatalogDependencies = dyn Fn(&HistoryScope) -> Vec<CatalogDepende
 pub struct CompactionBinding {
     /// Opt into independently authorized model summaries. Without it only supplied patches apply.
     pub summary_timeout: Option<Duration>,
-    pub proposal: Option<CompactionPatch>,
     pub active_catalog: Option<Arc<ActiveCatalogDependencies>>,
     /// A Host can explicitly abandon exactly one saved decision, under current authority.
     pub abandon_decision: Option<String>,
@@ -49,11 +48,7 @@ pub(crate) fn catalog(run: &LiveRun) -> Vec<CatalogDependency> {
         .map_or_else(Vec::new, |read| read(&run.identity.history))
 }
 
-pub(crate) fn execution(run: &LiveRun, saved: &ExecutionState) -> ExecutionState {
-    let Some(ordering) = &run.execution.ordering else {
-        return saved.clone();
-    };
-    let mut live = ordering.snapshot();
+fn merge_execution(mut live: ExecutionState, saved: &ExecutionState) -> ExecutionState {
     for entry in &saved.entries {
         if !live
             .entries
@@ -66,6 +61,55 @@ pub(crate) fn execution(run: &LiveRun, saved: &ExecutionState) -> ExecutionState
     live.high_water = live.high_water.max(saved.high_water);
     live.entries.sort_by_key(|entry| entry.position);
     live
+}
+
+/// Stage hashing and validation outside the ledger lock. The commit only swaps state
+/// after confirming that the basis and catalog read saw the same ordering revision.
+pub(crate) fn install(
+    run: &LiveRun,
+    state: &mut HarnessState,
+    incorporated: &[InputKey],
+    patch: &CompactionPatch,
+    recovery: Option<&RecoveryScope>,
+    mut commit: impl FnMut(&mut HarnessState, &mut HarnessState, &PatchDisposition),
+) -> Result<PatchDisposition, SafeFailure> {
+    for _ in 0..3 {
+        check_running(&run.cancellation, run.configuration.limits().deadline)?;
+        let ordering = run.execution.ordering.as_deref();
+        let snapshot = ordering.map(crate::tools::ThreadOrdering::versioned_snapshot);
+        let dependencies = catalog(run);
+        let mut staged = state.clone();
+        let (revision, execution) = snapshot.map_or((None, None), |(revision, entries)| {
+            (
+                Some(revision),
+                Some(merge_execution(entries, &state.execution)),
+            )
+        });
+        let disposition = compaction::apply(
+            &mut staged,
+            incorporated,
+            patch,
+            execution.as_ref().unwrap_or(&state.execution),
+            &dependencies,
+            recovery.cloned(),
+        );
+        if disposition != PatchDisposition::Deferred
+            && let Some(context) = &mut staged.context
+            && context.deferred.as_ref() == Some(patch)
+        {
+            context.clear_deferred();
+        }
+        let mut commit = || commit(state, &mut staged, &disposition);
+        if let (Some(ordering), Some(revision)) = (ordering, revision) {
+            if ordering.if_revision(revision, commit).is_some() {
+                return Ok(disposition);
+            }
+        } else {
+            commit();
+            return Ok(disposition);
+        }
+    }
+    Err(state_failure("context_compaction_ordering_changed"))
 }
 
 pub(super) fn error(code: &str) -> SafeFailure {
@@ -92,8 +136,8 @@ pub(crate) fn abandon(live: &LiveRun, context: Option<&mut crate::checkpoint::Co
         && (live.authority)(&live.identity, RunUse::AbandonRecovery(recovery))
     {
         context.recovery = None;
-        if context.deferred_recovery.take().is_some() {
-            context.deferred = None;
+        if context.deferred_recovery.is_some() {
+            context.clear_deferred();
         }
     }
 }
@@ -202,38 +246,30 @@ impl RunDriver {
             return Err(error("context_compaction_unsettled"));
         }
         let (state, incorporated) = self.cut_state(live, run.state(), Frontier::Interrupted);
-        let end = protected_suffix(&state.history);
-        let mut proposal = (1..=end)
-            .rev()
-            .find_map(|count| {
-                compaction::capture(
-                    &state,
-                    &incorporated,
-                    uuid::Uuid::new_v4().to_string(),
-                    count,
-                    CompactionReplacement {
-                        summary: "Pending summary".into(),
-                        input_sources: BTreeSet::new(),
-                        response_sources: BTreeSet::new(),
-                        replay: BTreeSet::new(),
-                    },
-                )
-                .ok()
-            })
+        let projected = recovery::projected(&state.history);
+        let messages = &projected.as_ref().unwrap_or(&state.history).messages;
+        let mut proposal = capture_prefix(&state, &incorporated, messages)
             .ok_or_else(|| error("context_compaction_no_prefix"))?;
-        if state.execution.protects_catalog(
-            &proposal.scope,
-            &proposal.dependencies.responses,
-            &catalog(live),
-        ) {
+        if !state
+            .execution
+            .catalog_blockers(
+                &proposal.scope,
+                &proposal.dependencies.responses,
+                &catalog(live),
+            )
+            .is_empty()
+        {
             return Err(error("context_compaction_runner_busy"));
         }
         if !(live.authority)(&live.identity, RunUse::CompactionSummary(&proposal)) {
             return Err(error("context_summary_denied"));
         }
-        let prefix = &state.history.messages[..proposal.prefix_count];
-        let text = summary_text(prefix);
+        let prefix = &messages[..proposal.prefix_count];
+        let text = summary_text(prefix, &proposal.replacement.replay);
         let text_size = text.len();
+        if text_size == 0 {
+            return Err(error("context_compaction_no_prefix"));
+        }
         let summary = self.summarize(live, text, timeout).await;
         let lossy = match summary {
             Ok(text) if text.len() < text_size => {
@@ -279,40 +315,29 @@ impl RunDriver {
     ) -> Result<PatchDisposition, SafeFailure> {
         let live = run.live();
         check_running(&live.cancellation, live.configuration.limits().deadline)?;
-        let (mut state, incorporated) = self.cut_state(live, run.state(), Frontier::Interrupted);
-        let deps = catalog(live);
-        let snapshot = execution(live, &state.execution);
         let loss = recovery.as_ref().is_some_and(|scope| scope.lossy_consumed);
-        let window = recovery.is_some();
         let disposition = if (live.authority)(&live.identity, RunUse::ApplyCompaction(patch)) {
-            compaction::apply(
+            let (mut state, incorporated) =
+                self.cut_state(live, run.state(), Frontier::Interrupted);
+            let mut retired = self.retired.clone();
+            retired.extend(patch.dependencies.responses.iter().cloned());
+            install(
+                live,
                 &mut state,
                 &incorporated,
                 patch,
-                &snapshot,
-                &deps,
-                recovery.clone(),
-            )
+                recovery.as_ref(),
+                |_, staged, disposition| {
+                    if matches!(disposition, PatchDisposition::Applied(_)) {
+                        std::mem::swap(&mut self.history, &mut staged.history);
+                        std::mem::swap(&mut self.retired, &mut retired);
+                    }
+                    std::mem::swap(&mut self.context, &mut staged.context);
+                },
+            )?
         } else {
             PatchDisposition::Rejected
         };
-        if matches!(disposition, PatchDisposition::Applied(_)) {
-            self.history = state.history;
-            if window {
-                ensure_recovery_request(&mut self.history);
-            }
-            self.retired = state.retired.into_iter().collect();
-            self.context = state.context;
-        } else if disposition == PatchDisposition::Deferred {
-            let context = self.context.get_or_insert_with(Default::default);
-            context.deferred = Some(patch.clone());
-            context.deferred_recovery = recovery;
-        } else if let Some(context) = &mut self.context
-            && context.deferred.as_ref() == Some(patch)
-        {
-            context.deferred = None;
-            context.deferred_recovery = None;
-        }
         self.emit(
             HarnessObservation::PatchDisposition {
                 patch_id: patch.patch_id.clone(),
@@ -456,32 +481,79 @@ pub(crate) fn ensure_recovery_request(history: &mut CanonicalHistory) {
     }
 }
 
-fn protected_suffix(history: &CanonicalHistory) -> usize {
-    let mut semantic = None;
+fn capture_prefix(
+    state: &HarnessState,
+    incorporated: &[InputKey],
+    projected: &[Message],
+) -> Option<CompactionPatch> {
+    let (end, semantic) = protected_suffix(projected);
+    let replay: BTreeSet<_> = semantic
+        .into_iter()
+        .flat_map(|index| compaction::request_parts(&projected[index..=index]))
+        .filter_map(|part| match part {
+            RequestPart::UserInput { input, .. } => Some(input.clone()),
+            _ => None,
+        })
+        .collect();
+    let patch_id = uuid::Uuid::new_v4().to_string();
+    (1..=end).rev().find_map(|count| {
+        compaction::capture(
+            state,
+            incorporated,
+            patch_id.clone(),
+            count,
+            CompactionReplacement {
+                summary: "Pending summary".into(),
+                input_sources: BTreeSet::new(),
+                response_sources: BTreeSet::new(),
+                replay: if semantic.is_some_and(|index| index < count) {
+                    replay.clone()
+                } else {
+                    BTreeSet::new()
+                },
+            },
+        )
+        .ok()
+    })
+}
+
+fn protected_suffix(messages: &[Message]) -> (usize, Option<usize>) {
+    let semantic = messages.iter().rposition(|message| {
+        matches!(message, Message::Request(request) if request.parts.iter().any(|part| matches!(part, RequestPart::UserInput { .. })))
+    });
+    let first = semantic.unwrap_or(0);
+    let mut batch = None;
     let mut correction = None;
-    for (index, message) in history.messages.iter().enumerate() {
+    for (index, message) in messages.iter().enumerate().skip(first) {
         if let Message::Request(request) = message {
-            for part in &request.parts {
-                match part {
-                    RequestPart::UserInput { .. } => {
-                        semantic = Some(index);
-                        correction = None;
-                    }
-                    RequestPart::RetryPrompt { .. } => correction = Some(index),
-                    _ => (),
-                }
+            if request.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    RequestPart::ToolReturn(_) | RequestPart::RetryPrompt { call: Some(_), .. }
+                )
+            }) {
+                // Canonical validation attaches all replies to the immediately preceding response.
+                batch = Some(index.saturating_sub(1));
+            }
+            if request
+                .parts
+                .iter()
+                .any(|part| matches!(part, RequestPart::RetryPrompt { call: None, .. }))
+            {
+                correction = Some(index);
             }
         }
     }
-    semantic
+    let end = batch
         .into_iter()
         .chain(correction)
+        .chain([messages.len().saturating_sub(1)])
         .min()
-        .unwrap_or(history.messages.len().saturating_sub(1))
-        .min(history.messages.len().saturating_sub(1))
+        .unwrap_or(0);
+    (end, semantic)
 }
 
-fn summary_text(prefix: &[Message]) -> String {
+fn summary_text(prefix: &[Message], replay: &BTreeSet<InputKey>) -> String {
     use std::fmt::Write as _;
     let mut text = String::new();
     for (index, message) in prefix.iter().enumerate() {
@@ -490,6 +562,9 @@ fn summary_text(prefix: &[Message]) -> String {
                 for part in &request.parts {
                     let items = match part {
                         RequestPart::UserInput { input, content, .. } => {
+                            if replay.contains(input) {
+                                continue;
+                            }
                             let _ =
                                 writeln!(text, "Historical input {input:?} at message {index}:");
                             content

@@ -14,15 +14,16 @@ use owlagent_harness::{
     checkpoint::RestoreRequest,
     composition::{ModelCostPolicy, OutputContract},
     run::{
-        ContextBudget, ContextContribution, ContextData, ContextRetention, InstructionAuthority,
-        InstructionBlock, InstructionPlacement, RequestContext, RunDisposition, RunIdentity,
-        RunOverrides, RunUse, SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision,
-        SkillSelection, SkillSource,
+        ContextBudget, ContextContribution, ContextData, ContextRetention, InstructionBlock,
+        InstructionPlacement, RequestContext, RunDisposition, RunIdentity, RunOverrides, RunUse,
+        SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision, SkillSelection,
+        SkillSource,
     },
     testing::TestHost,
 };
 use owlagent_model::{
-    FinishReason, InstructionStability, ModelFuture, PartDelta, PartKind, ProviderEvent,
+    FinishReason, InstructionStability, ModelFuture, PartDelta, PartKind, PromptCacheConfig,
+    PromptCacheRetention, ProviderEvent,
     testing::{ScriptedModel, Step},
 };
 
@@ -70,7 +71,6 @@ fn block(
     retention: ContextRetention,
 ) -> InstructionBlock {
     InstructionBlock {
-        source: InstructionAuthority::Definition,
         stable_id: id.into(),
         text: id.into(),
         placement: InstructionPlacement {
@@ -782,4 +782,147 @@ async fn projected_data_stays_after_the_entire_tool_reply_group() {
     assert_eq!(context.tool_calls.occurrences, 5);
     assert_eq!(context.tools.occurrences, 1);
     assert_eq!(context.runtime_state.occurrences, 1);
+}
+
+#[tokio::test]
+async fn invalid_optional_skill_is_rejected_before_catalog_or_dispatch() {
+    let model = Arc::new(ScriptedModel::from_steps([]));
+    let host = TestHost::new(model.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let source = Arc::new(Skills {
+        source: "one",
+        revision: "r1",
+        calls: calls.clone(),
+    });
+    for reference in [
+        SkillRef {
+            id: String::new(),
+            ..source.reference()
+        },
+        SkillRef {
+            revision: SkillRevision::Sha256("A".repeat(64)),
+            ..source.reference()
+        },
+    ] {
+        let context = RequestContext {
+            skill_sources: vec![source.clone()],
+            selected_skills: Some(vec![SkillSelection {
+                reference,
+                retention: ContextRetention::Optional { priority: 0 },
+            }]),
+            ..Default::default()
+        };
+        let result = agent()
+            .run(
+                (),
+                input("invalid skill"),
+                host.bindings().0.with_request_context(context),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "invalid_skill_reference")
+        );
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(host.evidence().admissions, []);
+    assert!(model.received().is_empty());
+}
+
+#[tokio::test]
+async fn denied_request_context_never_captures_estimates_or_dispatches() {
+    let model = Arc::new(ScriptedModel::from_steps([]));
+    let host = TestHost::new(model.clone());
+    let captures = Arc::new(AtomicUsize::new(0));
+    let estimates = Arc::new(AtomicUsize::new(0));
+    for bind_capture in [false, true] {
+        let capture_calls = captures.clone();
+        let estimate_calls = estimates.clone();
+        let context = RequestContext {
+            capture: bind_capture.then(|| {
+                Arc::new(
+                    move |_: &RunIdentity, _: &owlagent_harness::run::StepFacts| {
+                        capture_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(ContextContribution::default())
+                    },
+                ) as Arc<owlagent_harness::run::CaptureRequestContext>
+            }),
+            budget: Some(ContextBudget::Tokens {
+                estimate: Arc::new(move |_| {
+                    estimate_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(0)
+                }),
+                limit: Some(100),
+                reserve_output: 1,
+            }),
+            anthropic_cache: Some(PromptCacheConfig::OFF),
+            prompt_cache_key: Some("private-cache-key".into()),
+            prompt_cache_retention: Some(PromptCacheRetention::Hours24),
+            ..Default::default()
+        };
+        let bindings = TestHost::authorize_bindings(
+            host.bindings().0.with_request_context(context),
+            Arc::new(|_, action| !matches!(action, RunUse::RequestContext)),
+        );
+        let result = agent()
+            .run(
+                (),
+                input("denied context"),
+                bindings,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "request_context_denied")
+        );
+    }
+    assert_eq!(captures.load(Ordering::SeqCst), 0);
+    assert_eq!(estimates.load(Ordering::SeqCst), 0);
+    assert_eq!(host.evidence().admissions, []);
+    assert!(model.received().is_empty());
+}
+
+#[tokio::test]
+async fn authorized_cache_settings_preserve_inheritance_and_explicit_off() {
+    for (adapter, cache, retention) in [
+        ("anthropic", None, None),
+        ("anthropic", Some(PromptCacheConfig::OFF), None),
+        ("openai", None, Some(PromptCacheRetention::Hours24)),
+    ] {
+        let mut profile = owlagent_model::testing::fixture_profile();
+        profile.route.origin.adapter = adapter.into();
+        profile.capabilities.prompt_cache_retentions =
+            Some(std::collections::BTreeSet::from(["24h".into()]));
+        let model = Arc::new(ScriptedModel::from_steps([turn()]).with_profile(profile));
+        let host = TestHost::new(model.clone());
+        let context = RequestContext {
+            anthropic_cache: cache,
+            prompt_cache_key: retention.map(|_| "thread-cache".into()),
+            prompt_cache_retention: retention,
+            ..Default::default()
+        };
+        let result = agent()
+            .run(
+                (),
+                input("cache"),
+                host.bindings().0.with_request_context(context),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+        let received = model.received();
+        let [(request, _)] = received.as_slice() else {
+            panic!("one cache projection")
+        };
+        let settings = request.settings();
+        assert_eq!(settings.anthropic_cache, cache);
+        assert_eq!(
+            settings.prompt_cache_key.as_deref(),
+            retention.map(|_| "thread-cache")
+        );
+        assert_eq!(settings.prompt_cache_retention, retention);
+    }
 }

@@ -19,7 +19,7 @@ use super::{RunIdentity, SkillLimits, SkillSelection, SkillSource};
 use crate::{capability::CapabilityId, failure};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub enum InstructionAuthority {
+pub(crate) enum InstructionAuthority {
     Definition,
     Surface,
     Capability(CapabilityId),
@@ -63,8 +63,6 @@ impl ContextRetention {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstructionBlock {
-    /// Harness assigns this from the binding invoking the contributor, never from retrieval data.
-    pub source: InstructionAuthority,
     pub stable_id: String,
     pub placement: InstructionPlacement,
     pub role: Option<String>,
@@ -257,8 +255,9 @@ pub(super) enum ProjectionMode<'a> {
     Resume(Option<&'a ProjectionSelection>),
 }
 
+#[derive(Default)]
 pub(super) struct Snapshot {
-    pub(super) instructions: Vec<InstructionBlock>,
+    pub(super) instructions: Vec<(InstructionAuthority, InstructionBlock)>,
     pub(super) data: Vec<ContextData>,
 }
 
@@ -277,19 +276,17 @@ impl Snapshot {
         mode: ProjectionMode<'_>,
     ) -> Result<RenderedProjection, SafeFailure> {
         let mut entries = self.instructions.clone();
-        entries.sort_by(|left, right| {
-            (left.placement.position, left.source.rank(), left.stability).cmp(&(
-                right.placement.position,
-                right.source.rank(),
-                right.stability,
-            ))
+        entries.sort_by_key(|(source, entry)| {
+            (entry.placement.position, source.rank(), entry.stability)
         });
         let mut seen = BTreeSet::new();
-        if entries.iter().any(|entry| {
-            entry.stable_id.is_empty() || !seen.insert((&entry.source, &entry.stable_id))
+        if entries.iter().any(|(source, entry)| {
+            entry.stable_id.is_empty() || !seen.insert((source, &entry.stable_id))
         }) || entries
-            .chunk_by(|a, b| a.placement.position == b.placement.position)
-            .any(|peers| peers.len() > 1 && peers.iter().any(|entry| entry.placement.exclusive))
+            .chunk_by(|(_, a), (_, b)| a.placement.position == b.placement.position)
+            .any(|peers| {
+                peers.len() > 1 && peers.iter().any(|(_, entry)| entry.placement.exclusive)
+            })
         {
             return Err(invalid("instruction_placement_conflict"));
         }
@@ -314,7 +311,7 @@ impl Snapshot {
         }
         let eviction = entries
             .iter()
-            .map(|entry| entry.retention)
+            .map(|(_, entry)| entry.retention)
             .chain(rendered.iter().map(|(_, _, _, retention)| *retention));
         let mut eviction: Vec<_> = eviction
             .enumerate()
@@ -341,7 +338,7 @@ impl Snapshot {
             let active: Vec<_> = entries
                 .iter()
                 .zip(&keep_instructions)
-                .filter_map(|(entry, keep)| keep.then_some(entry))
+                .filter_map(|((_, entry), keep)| keep.then_some(entry))
                 .collect();
             validate_roles(&active, profile)?;
             options.instructions = active
@@ -368,10 +365,17 @@ impl Snapshot {
                     })
                 })
                 .collect();
-            let mut history = original.clone();
             let mut sidecar = Sidecar::new();
-            insert_data(&mut history, &rendered, &keep_data, &mut sidecar);
-            let prepared = match prepare(&history, profile, options.clone()) {
+            let enriched;
+            let history = if keep_data.contains(&true) {
+                let mut history = original.clone();
+                insert_data(&mut history, &rendered, &keep_data, &mut sidecar);
+                enriched = history;
+                &enriched
+            } else {
+                original
+            };
+            let prepared = match prepare(history, profile, options.clone()) {
                 Err(error)
                     if matches!(
                         error.code.as_str(),
@@ -384,7 +388,7 @@ impl Snapshot {
                         return Err(error);
                     };
                     prepare(
-                        &history,
+                        history,
                         profile,
                         ProjectionOptions {
                             output: output.clone(),
@@ -434,19 +438,12 @@ fn omissions(keep: &[bool]) -> BTreeSet<usize> {
 }
 
 fn source_digest(
-    entries: &[InstructionBlock],
+    entries: &[(InstructionAuthority, InstructionBlock)],
     data: &[(ContextGroup, String, String, ContextRetention)],
 ) -> Result<String, SafeFailure> {
     let instructions: Vec<_> = entries
         .iter()
-        .map(|entry| {
-            (
-                &entry.source,
-                &entry.stable_id,
-                entry.placement,
-                entry.retention,
-            )
-        })
+        .map(|(source, entry)| (source, &entry.stable_id, entry.placement, entry.retention))
         .collect();
     let data: Vec<_> = data
         .iter()
@@ -509,17 +506,14 @@ fn instruction_indices(
 
 fn validate_roles(active: &[&InstructionBlock], profile: &ModelProfile) -> Result<(), SafeFailure> {
     let default_role = default_role(profile);
-    let role = |entry: &InstructionBlock| entry.role.as_deref().unwrap_or(default_role).to_owned();
-    for peers in active.chunk_by(|left, right| role(left) == role(right)) {
-        for (index, left) in peers.iter().enumerate() {
-            if peers[index + 1..].iter().any(|right| {
-                (left.placement.position != right.placement.position
-                    || left.source.rank() != right.source.rank())
-                    && left.stability > right.stability
-            }) {
-                return Err(invalid("instruction_role_reorders_placement"));
-            }
-        }
+    // Model sorts each contiguous same-role run by stability. Within a placement and
+    // authority rank we already sorted by stability, so any inversion crosses that boundary.
+    if active.windows(2).any(|pair| {
+        pair[0].role.as_deref().unwrap_or(default_role)
+            == pair[1].role.as_deref().unwrap_or(default_role)
+            && pair[0].stability > pair[1].stability
+    }) {
+        return Err(invalid("instruction_role_reorders_placement"));
     }
     Ok(())
 }
@@ -530,9 +524,6 @@ fn insert_data(
     keep: &[bool],
     sidecar: &mut Sidecar,
 ) {
-    if !keep.contains(&true) {
-        return;
-    }
     if !matches!(history.messages.last(), Some(Message::Request(_))) {
         history.messages.push(Message::Request(ModelRequest {
             parts: Vec::new(),
@@ -643,22 +634,41 @@ pub(super) fn effective_trim(
         return None;
     }
     let mut removed = Vec::new();
-    let mut surviving = repaired.instructions().iter().enumerate().peekable();
-    for (index, instruction) in original.instructions().iter().enumerate() {
-        if surviving.peek().is_some_and(|(next, value)| {
-            *value == instruction
-                && original.overlays().get(&index) == repaired.overlays().get(next)
-        }) {
-            surviving.next();
-        } else if original
-            .overlays()
-            .get(&index)
-            .is_some_and(|overlay| overlay.stale && overlay.replaceable)
+    // The provider can place emitted instructions ahead of its request-local dynamic lane.
+    for local in [false, true] {
+        let in_lane = |instruction: &TransientInstruction| {
+            (instruction.stability == InstructionStability::Dynamic) == local
+        };
+        let mut surviving = repaired
+            .instructions()
+            .iter()
+            .enumerate()
+            .filter(|(_, instruction)| in_lane(instruction))
+            .peekable();
+        for (index, instruction) in original
+            .instructions()
+            .iter()
+            .enumerate()
+            .filter(|(_, instruction)| in_lane(instruction))
         {
-            removed.push(index);
-        } else {
+            if surviving.peek().is_some_and(|(next, value)| {
+                *value == instruction
+                    && original.overlays().get(&index) == repaired.overlays().get(next)
+            }) {
+                surviving.next();
+            } else if original
+                .overlays()
+                .get(&index)
+                .is_some_and(|overlay| overlay.stale && overlay.replaceable)
+            {
+                removed.push(index);
+            } else {
+                return None;
+            }
+        }
+        if surviving.next().is_some() {
             return None;
         }
     }
-    (surviving.next().is_none() && !removed.is_empty()).then_some(removed)
+    (!removed.is_empty()).then_some(removed)
 }
