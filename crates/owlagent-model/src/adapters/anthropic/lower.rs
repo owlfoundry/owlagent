@@ -346,12 +346,14 @@ fn assistant<'a>(
             ResponsePart::ReasoningSummary { text, .. } => json!({"type":"text", "text":text}),
             ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_) => {
                 let call = Call::from_part(part)?;
+                let input = call
+                    .arguments
+                    .ok_or_else(|| projection_failure("unrepresentable_historical_call"))?;
                 let id = call_id(&call);
                 if id.is_empty() || !ids.insert(id.clone()) {
                     return Err(projection_failure("ambiguous_tool_call_id"));
                 }
-                let value =
-                    json!({"type":"tool_use", "id":id, "name":call.name, "input":call.arguments});
+                let value = json!({"type":"tool_use", "id":id, "name":call.name, "input":input});
                 calls.push(call);
                 value
             }
@@ -362,7 +364,8 @@ fn assistant<'a>(
                 call.payload.clone()
             }
             ResponsePart::NativeToolResult(result)
-                if result.payload["tool_use_id"] == result.provider_call_id =>
+                if result.payload["type"] != "web_search_tool_result"
+                    && result.payload["tool_use_id"] == result.provider_call_id =>
             {
                 result.payload.clone()
             }

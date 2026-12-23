@@ -20,7 +20,7 @@ pub(super) struct Call<'a> {
     pub key: &'a CallKey,
     pub name: &'a str,
     pub id: Option<&'a str>,
-    pub arguments: Value,
+    pub arguments: Option<&'a Value>,
     pub output: bool,
 }
 
@@ -44,7 +44,8 @@ impl<'a> Call<'a> {
             _ => return Err(unsupported()),
         };
         let arguments = match arguments {
-            Some(CallArguments::Json(value)) if value.is_object() => value.clone(),
+            None => None,
+            Some(CallArguments::Json(value)) if value.is_object() => Some(value),
             // An invalid historical call cannot be represented truthfully as a function call with object arguments.
             _ => return Err(projection_failure("unrepresentable_historical_call")),
         };

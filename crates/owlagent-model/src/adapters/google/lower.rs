@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use owlagent_core::{Content, MediaSource, Message, ModelResponse, ResponsePart, SafeFailure};
+use owlagent_core::{
+    Content, MediaSource, Message, ModelResponse, ResponsePart, SafeFailure, ThoughtSignaturePart,
+};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -275,6 +277,9 @@ fn settle(
     let mut media = Vec::new();
     for content in reply.content {
         match content {
+            Content::Text(_) | Content::Structured { .. } if !media.is_empty() => {
+                return Err(projection_failure("google_interleaved_tool_return"));
+            }
             Content::Text(value) => output.push(json!(value)),
             Content::Structured { value, .. } => output.push(value.clone()),
             _ => media.push(wire_part(content, deployment)?),
@@ -308,8 +313,9 @@ fn assistant<'a>(
     let signatures = signatures(prepared, response, message)?;
     let mut ids = BTreeSet::new();
     let mut result = Vec::new();
-    let mut wire_index = 0;
+    let mut historical_wire_index = 0;
     for (index, part) in response.parts.iter().enumerate() {
+        let signature = signatures.get(&index);
         let mut call = None;
         let mut value = match part {
             ResponsePart::Content(value) => {
@@ -317,13 +323,24 @@ fn assistant<'a>(
                 wire_part(value, deployment)?
             }
             ResponsePart::ReasoningSummary { text, .. } => json!({"text":text}),
-            ResponsePart::PrivateReasoning(reasoning) => match private(&reasoning.payload) {
-                Some(thinking) => json!({"thought":true, "text":thinking}),
-                None => continue,
-            },
+            ResponsePart::PrivateReasoning(reasoning) => {
+                let Some(thinking) = private(&reasoning.payload) else {
+                    if required(prepared, message, index)
+                        || signature.is_some_and(|(part, _)| required(prepared, message, *part))
+                    {
+                        return Err(projection_failure("required_replay_unavailable"));
+                    }
+                    historical_wire_index += 1;
+                    continue;
+                };
+                json!({"thought":true, "text":thinking})
+            }
             ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_) => {
                 let candidate = Call::from_part(part)?;
-                let mut function = json!({"name":candidate.name,"args":candidate.arguments});
+                let mut function = json!({"name":candidate.name});
+                if let Some(arguments) = candidate.arguments {
+                    function["args"] = json!(arguments);
+                }
                 if let Some(id) = candidate.id {
                     function["id"] = json!(id);
                 }
@@ -348,32 +365,17 @@ fn assistant<'a>(
                 continue;
             }
         };
-        if let Some(&(signature_index, signature)) = signatures.get(&index) {
-            let binding = signature.annotations.get(REPLAY_BINDING);
-            let mut signed = value.clone();
-            if binding.is_some_and(|binding| binding["omit_text"] == true) && signed["text"] == "" {
-                signed
-                    .as_object_mut()
-                    .expect("constructed object")
-                    .remove("text");
-            }
-            if binding.is_some_and(|binding| binding["explicit_false"] == true)
-                && signed["thought"].is_null()
-            {
-                signed["thought"] = json!(false);
-            }
-            if let Some(signature) = private(&signature.signature) {
-                signed["thoughtSignature"] = json!(signature);
-            }
-            let actual = signature_binding(wire_index, &signed)?;
-            if binding == Some(&actual) && signed["thoughtSignature"].is_string() {
+        // Check the signature against its historical slot, independently of omissions in replay.
+        let original_index = historical_wire_index;
+        historical_wire_index += 1;
+        if let Some(&(signature_index, signature)) = signature {
+            if let Some(signed) = signed_part(original_index, &value, signature)? {
                 value = signed;
             } else if required(prepared, message, signature_index)
                 || required(prepared, message, index)
             {
                 return Err(projection_failure("required_replay_unavailable"));
             } else if matches!(part, ResponsePart::PrivateReasoning(_)) {
-                wire_index += 1;
                 continue;
             }
         }
@@ -395,17 +397,41 @@ fn assistant<'a>(
             }
             pending.push((call, id));
         }
-        wire_index += 1;
         result.push(value);
     }
     Ok(result)
+}
+
+fn signed_part(
+    original_index: usize,
+    value: &Value,
+    signature: &ThoughtSignaturePart,
+) -> Result<Option<Value>, SafeFailure> {
+    let (Some(binding), Some(signature)) = (
+        signature.annotations.get(REPLAY_BINDING),
+        private(&signature.signature),
+    ) else {
+        return Ok(None);
+    };
+    let mut signed = value.clone();
+    if binding["omit_text"] == true && signed["text"] == "" {
+        signed
+            .as_object_mut()
+            .expect("constructed object")
+            .remove("text");
+    }
+    if binding["explicit_false"] == true && signed["thought"].is_null() {
+        signed["thought"] = json!(false);
+    }
+    signed["thoughtSignature"] = json!(signature);
+    Ok((*binding == signature_binding(original_index, &signed)?).then_some(signed))
 }
 
 fn signatures<'a>(
     prepared: &PreparedModelRequest,
     response: &'a ModelResponse,
     message: usize,
-) -> Result<BTreeMap<usize, (usize, &'a owlagent_core::ThoughtSignaturePart)>, SafeFailure> {
+) -> Result<BTreeMap<usize, (usize, &'a ThoughtSignaturePart)>, SafeFailure> {
     let mut signatures = BTreeMap::new();
     for (index, part) in response.parts.iter().enumerate() {
         if let ResponsePart::ThoughtSignature(signature) = part {

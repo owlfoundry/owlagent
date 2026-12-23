@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, OutputRequirement, PartId,
-    PartKind, PartValue, ReplayBytes, stream::protocol,
+    PartKind, PartValue, ProviderEvent, ReplayBytes, stream::protocol,
 };
 
 use super::super::{
@@ -103,7 +103,7 @@ impl GoogleDecoder {
             }
             (
                 PartKind::Media,
-                PartValue::Content(media(&part["inlineData"])?),
+                Some(PartValue::Content(media(&part["inlineData"])?)),
             )
         } else if part["executableCode"].is_object() {
             if thought {
@@ -118,7 +118,7 @@ impl GoogleDecoder {
                     kind: "code_execution".into(),
                     provider_call_id: id,
                 },
-                PartValue::Json(native_value(part)?),
+                Some(PartValue::Json(native_value(part)?)),
             )
         } else if part["codeExecutionResult"].is_object() {
             if thought {
@@ -133,24 +133,25 @@ impl GoogleDecoder {
                     call,
                     provider_call_id: id,
                 },
-                PartValue::Json(native_value(part)?),
+                Some(PartValue::Json(native_value(part)?)),
             )
         } else if part["text"].is_string() || (data_fields == 0 && signature.is_some()) {
             let content = optional_text(part, "text")?.unwrap_or_default();
             if thought {
                 (
                     PartKind::PrivateReasoning,
-                    PartValue::Private(ReplayBytes::new(Bytes::copy_from_slice(
-                        content.as_bytes(),
+                    Some(PartValue::Private(ReplayBytes::new(
+                        Bytes::copy_from_slice(content.as_bytes()),
                     ))),
                 )
             } else {
-                (PartKind::Text, PartValue::Text(content.to_owned()))
+                (PartKind::Text, Some(PartValue::Text(content.to_owned())))
             }
         } else {
             return Err(protocol("google_unsupported_part"));
         };
-        let id = self.parts.complete(kind, value, events);
+        let id = self.parts.start(kind, events);
+        events.push_back(ProviderEvent::PartEnd { id, value });
         if let Some(native) = native_call_id {
             self.code.push_back((id, native));
         }
@@ -159,11 +160,15 @@ impl GoogleDecoder {
         Ok(())
     }
 
-    fn function_call(&mut self, call: &Value) -> Result<(PartKind, PartValue), SafeFailure> {
+    fn function_call(
+        &mut self,
+        call: &Value,
+    ) -> Result<(PartKind, Option<PartValue>), SafeFailure> {
         let name = identity(call, "name")?;
         let id = optional_text(call, "id")?;
+        let args = call.get("args");
         if id.is_some_and(|id| id.is_empty() || !self.function_ids.insert(id.to_owned()))
-            || !call["args"].is_object()
+            || args.is_some_and(|args| !args.is_object())
             || call.as_object().is_none_or(|call| {
                 call.keys()
                     .any(|key| !matches!(key.as_str(), "name" | "id" | "args"))
@@ -174,7 +179,7 @@ impl GoogleDecoder {
         self.local_call = true;
         Ok((
             call_kind(&self.output, name.into(), id.map(str::to_owned)),
-            PartValue::Arguments(call["args"].to_string()),
+            args.map(|args| PartValue::Arguments(args.to_string())),
         ))
     }
 
@@ -244,8 +249,7 @@ impl GoogleDecoder {
         Ok(())
     }
 
-    fn observe_parts(&mut self, parts: &[Value]) -> Vec<NativeEffectEvidence> {
-        let mut native = Vec::new();
+    fn observe_parts(&mut self, parts: &[Value], native: &mut Vec<NativeEffectEvidence>) {
         for part in parts {
             self.thought |= part["thought"] == true;
             if part["functionCall"].is_object() {
@@ -272,7 +276,6 @@ impl GoogleDecoder {
                 native.push(call);
             }
         }
-        native
     }
 }
 
@@ -285,12 +288,19 @@ impl Decoder for GoogleDecoder {
             }
             self.response_id = Some(id.into());
         }
-        let parts = value["candidates"]
-            .as_array()
-            .filter(|candidates| candidates.len() == 1)
-            .and_then(|candidates| candidates[0]["content"]["parts"].as_array());
         let had_thought = self.thought;
-        let native = parts.map_or_else(Vec::new, |parts| self.observe_parts(parts));
+        let mut native = Vec::new();
+        if let Some(candidates) = value["candidates"].as_array() {
+            for candidate in candidates {
+                if candidates.len() > 1 {
+                    // This frame will be rejected. Do not pair calls across candidate boundaries.
+                    self.observed_code.clear();
+                }
+                if let Some(parts) = candidate["content"]["parts"].as_array() {
+                    self.observe_parts(parts, &mut native);
+                }
+            }
+        }
         let raw = &value["usageMetadata"];
         let usage = if !raw.is_null() {
             self.usage.update(raw, self.thought).map(Some)
@@ -299,7 +309,7 @@ impl Decoder for GoogleDecoder {
             && self.usage.candidates.is_some()
             && self.usage.thoughts.is_none()
         {
-            Ok(Some(self.usage.report(true)))
+            self.usage.report(true).map(Some)
         } else {
             Ok(None)
         };
@@ -491,7 +501,7 @@ impl GoogleUsage {
             (self.thoughts, next.thoughts),
         ]
         .into_iter()
-        .any(|(prior, next)| prior.is_some() && prior != next);
+        .any(|(prior, next)| prior != next);
         next.total = count(value, "totalTokenCount")?.or(if changed { None } else { self.total });
         for (map, key) in [
             (&mut next.prompt_modalities, "promptTokensDetails"),
@@ -514,11 +524,12 @@ impl GoogleUsage {
                 return Err(protocol("provider_invalid_usage"));
             }
         }
+        let report = next.report(thought)?;
         *self = next;
-        Ok(self.report(thought))
+        Ok(report)
     }
 
-    fn report(&self, thought: bool) -> RawUsageReport {
+    fn report(&self, thought: bool) -> Result<RawUsageReport, SafeFailure> {
         let mut input = add_observed(self.prompt, self.tool);
         let mut candidates = self.candidates;
         if self.tool.is_none() && self.tool_modalities.values().any(|&n| n > 0) {
@@ -532,13 +543,17 @@ impl GoogleUsage {
             && input_count.checked_add(output_count) != Some(total)
         {
             // The provider's aggregate is a consistency check, not a way to infer a missing count.
-            let irreconcilable = input_count
+            if input_count
                 .checked_add(output_count)
-                .is_none_or(|sum| sum > total);
-            if irreconcilable || self.tool.is_none() || self.thoughts.is_some() {
+                .is_none_or(|sum| sum > total)
+                || (self.tool.is_some() && self.thoughts.is_some())
+            {
+                return Err(protocol("google_conflicting_token_counts"));
+            }
+            if self.tool.is_none() {
                 input = None;
             }
-            if irreconcilable || self.thoughts.is_none() || self.tool.is_some() {
+            if self.thoughts.is_none() {
                 candidates = None;
             }
         }
@@ -601,7 +616,7 @@ impl GoogleUsage {
                 report.inclusion.insert(counter, inclusion);
             }
         }
-        report
+        Ok(report)
     }
 }
 

@@ -8,8 +8,9 @@ use std::{
 use futures_util::StreamExt;
 use owlagent_core::{
     Annotations, BytesValue, CallArguments, CallDisposition, CanonicalHistory, Content, InputId,
-    InputKey, InputSource, MediaSource, Message, ModelRequest, ModelResponse, OutputSettlement,
-    ProviderOrigin, RequestPart, ResponsePart, ResponseStatus, ToolReturnPart,
+    InputKey, InputSource, MediaSource, Message, ModelRequest, ModelResponse, NativeToolCallPart,
+    NativeToolResultPart, OutputSettlement, ProviderOrigin, RequestPart, ResponsePart,
+    ResponseStatus, ServiceTier, ToolReturnPart,
 };
 use owlagent_model::{
     BudgetDisposition, CancellationToken, EstablishError, FinishReason, HeaderPolicy, Model,
@@ -880,6 +881,134 @@ async fn google_parallel_calls_keep_signature_on_original_part_and_pair_by_key()
     }
 }
 
+#[tokio::test]
+async fn google_signed_call_round_trips_omitted_arguments_and_preserves_tool_return_order() {
+    let signed_call = json!({"functionCall":{"name":"clock"},"thoughtSignature":"clock-signature"});
+    let actions = [
+        Action::sse(vec![sse(&g_frame(
+            json!([signed_call]),
+            json!("STOP"),
+            Value::Null,
+        ))]),
+        g_ok(),
+    ];
+    let bad_calls = [Value::Null, json!([1]), json!("partial")].map(|args| {
+        Action::sse(vec![sse(&g_frame(
+            json!([{"functionCall":{"name":"clock","args":args}}]),
+            json!("STOP"),
+            Value::Null,
+        ))])
+    });
+    let wire = Wire::new(actions.into_iter().chain(bad_calls)).await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let mut h = dialog();
+    let mut plan = options();
+    plan.tools.push(tool("clock"));
+    let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
+    assert_eq!(candidate.finish_reason, FinishReason::ToolRequest);
+    let ResponsePart::ToolCall(call) = &candidate.parts[0] else {
+        panic!("{candidate:?}");
+    };
+    assert!(call.arguments.is_none());
+    plan.replay = retain(&mut h, &candidate);
+    plan.replay
+        .required_parts
+        .insert(candidate.id.clone(), BTreeSet::from([1]));
+    let image = Content::Image {
+        media_type: "image/png".into(),
+        source: MediaSource::Bytes(BytesValue::Inline(vec![1, 2, 3].into())),
+        detail: None,
+    };
+    let a = Content::Text("A".into());
+    let b = Content::Text("B".into());
+    let reply = |content| {
+        message(vec![RequestPart::ToolReturn(ToolReturnPart {
+            call: call.key.clone(),
+            disposition: CallDisposition::Returned,
+            content,
+            annotations: Annotations::new(),
+        })])
+    };
+    let mut interleaved = h.clone();
+    interleaved
+        .messages
+        .push(reply(vec![a.clone(), image.clone(), b.clone()]));
+    assert_eq!(
+        run(&model, &interleaved, plan.clone())
+            .await
+            .unwrap_err()
+            .failure
+            .code,
+        "google_interleaved_tool_return"
+    );
+    assert_eq!(wire.accepts(), 1);
+    h.messages.push(reply(vec![a, b, image]));
+    run(&model, &h, plan).await.unwrap();
+    let body = http(&wire, 1).json();
+    assert_eq!(body["contents"][1]["parts"], json!([signed_call]));
+    assert_eq!(
+        body["contents"][2]["parts"],
+        json!([{"functionResponse":{
+            "name":"clock","response":{"status":"returned","output":["A","B"]},
+            "parts":[{"inlineData":{"mimeType":"image/png","data":"AQID"}}]
+        }}])
+    );
+    for _ in 0..3 {
+        let error = run(&model, &dialog(), options()).await.unwrap_err();
+        assert_eq!(error.failure.code, "google_invalid_function_call");
+    }
+}
+
+#[tokio::test]
+async fn google_corrupt_private_thought_respects_required_group_and_keeps_later_signatures() {
+    let text = json!({"text":"kept","thoughtSignature":"kept-signature"});
+    let wire = Wire::new([Action::sse(vec![sse(&g_frame(
+        json!([{"thought":true,"text":"private thought","thoughtSignature":"omitted-signature"}, text]),
+        json!("STOP"),
+        Value::Null,
+    ))]), g_ok()]).await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let mut h = dialog();
+    let candidate = completed(run(&model, &h, options()).await.unwrap());
+    let mut plan = options();
+    plan.replay = retain(&mut h, &candidate);
+    let ResponsePart::PrivateReasoning(thought) = &mut response_mut(&mut h).parts[0] else {
+        panic!("{candidate:?}");
+    };
+    thought.payload = BytesValue::Inline(vec![0xff].into());
+    h.messages.push(message(vec![user(
+        2,
+        vec![Content::Text("continue".into())],
+    )]));
+    for required in [0, 1] {
+        plan.replay
+            .required_parts
+            .insert(candidate.id.clone(), BTreeSet::from([required]));
+        assert_eq!(
+            run(&model, &h, plan.clone())
+                .await
+                .unwrap_err()
+                .failure
+                .code,
+            "required_replay_unavailable"
+        );
+        assert_eq!(wire.accepts(), 1);
+    }
+    plan.replay
+        .required_parts
+        .insert(candidate.id.clone(), BTreeSet::from([3]));
+    run(&model, &h, plan).await.unwrap();
+    assert_eq!(http(&wire, 1).json()["contents"][1]["parts"], json!([text]));
+}
+
 fn g_replies_for_parallel(candidate: &ResponseCandidate) -> Vec<RequestPart> {
     [6, 4]
         .into_iter()
@@ -992,7 +1121,7 @@ async fn vertex_service_tiers_and_google_filtered_or_malformed_streams() {
 
 #[tokio::test]
 async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
-    let mut first = anth_start(json!({"input_tokens":10}));
+    let mut first = anth_start(json!({"input_tokens":10,"service_tier":"priority"}));
     first["message"]["content"] = json!([{"type":"server_tool_use","id":"server-one","name":"web_search","input":{"query":"test"}}]);
     let late_error = json!({"type":"error","usage":{"output_tokens":7},"error":{"message":"sensitive raw error body"}});
     let first_error = json!({"type":"error","message":first["message"],"error":{"message":"sensitive raw error body"}});
@@ -1047,6 +1176,10 @@ async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
     ));
     assert_eq!(pending.evidence.usage.usage.counts.input_tokens, Some(10));
     assert_eq!(
+        pending.evidence.service_tier,
+        Some(ServiceTier::new("priority"))
+    );
+    assert_eq!(
         pending.evidence.native_effects[0].provider_call_id,
         "server-one"
     );
@@ -1059,6 +1192,176 @@ async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
         let outcome = run(&model, &dialog(), options()).await.unwrap();
         assert!(
             matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == code)
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_unprojected_web_search_result_keeps_evidence_without_ciphertext() {
+    let sentinel = "web-search-ciphertext-sentinel";
+    let native_call = json!({"type":"server_tool_use","id":"search-one","name":"web_search","input":{"query":"example"}});
+    let native_result = json!({"type":"web_search_tool_result","tool_use_id":"search-one","content":[
+        {"type":"web_search_result","url":"https://example.com/","title":"Example","encrypted_content":sentinel}
+    ]});
+    let wire = Wire::new([Action::sse(vec![
+        sse(&anth_start(json!({"input_tokens":3}))),
+        anth_block(0, native_call.clone()),
+        anth_stop(0),
+        anth_block(1, native_result.clone()),
+        anth_stop(1),
+    ])])
+    .await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    let mut h = dialog();
+    let admission = Admission::default();
+    let mut stream = model
+        .stream(
+            request_with(model.profile(), 1, &h, options()),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        assert!(!format!("{event:?}").contains(sentinel));
+        assert!(!serde_json::to_string(&event).unwrap().contains(sentinel));
+    }
+    let outcome = stream.collect().await;
+    assert!(!format!("{outcome:?}").contains(sentinel));
+    let StreamDisposition::Interrupted {
+        failure, prefix, ..
+    } = &outcome.disposition
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(failure.code, "anthropic_web_search_result_unsupported");
+    assert_eq!(prefix.as_slice(), []);
+    let [effect] = outcome.evidence.native_effects.as_slice() else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(effect.provider_call_id, "search-one");
+    assert!(effect.result_observed);
+    assert!(
+        matches!(&admission.log()[..], [BudgetLog::Finished(_, disposition)] if matches!(**disposition, BudgetDisposition::Reconcile(_)))
+    );
+
+    // Imported same-origin history must not replay a result that this adapter cannot project.
+    let id = effect.key.response_id.clone();
+    let origin = outcome.metadata.origin;
+    h.messages.push(Message::Response(ModelResponse {
+        id: id.clone(),
+        provider_response_id: outcome.metadata.provider_response_id,
+        parts: vec![
+            ResponsePart::NativeToolCall(NativeToolCallPart {
+                key: effect.key.clone(),
+                origin: origin.clone(),
+                provider_call_id: effect.provider_call_id.clone(),
+                kind: effect.kind.clone(),
+                payload: native_call,
+                annotations: Annotations::new(),
+            }),
+            ResponsePart::NativeToolResult(NativeToolResultPart {
+                call_key: effect.key.clone(),
+                origin: origin.clone(),
+                provider_call_id: effect.provider_call_id.clone(),
+                payload: native_result,
+                annotations: Annotations::new(),
+            }),
+        ],
+        status: ResponseStatus::Accepted,
+        annotations: Annotations::new(),
+    }));
+    h.messages.push(message(vec![user(
+        2,
+        vec![Content::Text("continue".into())],
+    )]));
+    let mut plan = options();
+    plan.replay.response_origins.insert(id, origin);
+    assert_eq!(
+        run(&model, &h, plan).await.unwrap_err().failure.code,
+        "unsupported_provider_projection"
+    );
+    assert_eq!(wire.accepts(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_served_tier_comes_from_either_usage_frame() {
+    let cases = [
+        (
+            json!({"input_tokens":3,"service_tier":"priority"}),
+            json!({"output_tokens":2}),
+            "priority",
+        ),
+        (
+            json!({"input_tokens":3}),
+            json!({"output_tokens":2,"service_tier":"standard"}),
+            "standard",
+        ),
+    ];
+    let wire = Wire::new(cases.iter().map(|(first, last, _)| {
+        Action::sse(
+            std::iter::once(sse(&anth_start(first.clone())))
+                .chain(anth_end("end_turn", last.clone()))
+                .collect(),
+        )
+    }))
+    .await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    for (_, _, expected) in cases {
+        let outcome = run(&model, &dialog(), options()).await.unwrap();
+        let tier = Some(ServiceTier::new(expected));
+        assert_eq!(outcome.evidence.service_tier, tier);
+        assert_eq!(completed(outcome).metadata.service_tier, tier);
+    }
+}
+
+#[tokio::test]
+async fn google_rejected_candidates_reconcile_native_evidence_without_cross_pairing() {
+    let code = json!({"executableCode":{"language":"PYTHON","code":"print(1)"}});
+    let result = json!({"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}});
+    let action = |same_candidate| {
+        let mut candidates = json!([
+            {"index":0,"content":{"parts":[code]}},
+            {"index":1}
+        ]);
+        if same_candidate {
+            candidates[0]["content"]["parts"] = json!([code, result]);
+        } else {
+            candidates[1]["content"]["parts"] = json!([result]);
+        }
+        Action::sse(vec![sse(
+            &json!({"candidates":candidates,"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":6}}),
+        )])
+    };
+    let wire = Wire::new([action(true), action(false)]).await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    for same_candidate in [true, false] {
+        let admission = Admission::default();
+        let Err(error) = model
+            .stream(
+                request_with(model.profile(), 1, &dialog(), options()),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("multiple candidates must be rejected");
+        };
+        assert_eq!(error.failure.code, "google_multiple_candidates_unsupported");
+        let evidence = error.evidence.unwrap();
+        assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+        assert_eq!(evidence.usage.usage.counts.output_tokens, Some(6));
+        let [effect] = evidence.native_effects.as_slice() else {
+            panic!("{evidence:?}");
+        };
+        assert_eq!(effect.kind, "code_execution");
+        assert_eq!(effect.result_observed, same_candidate);
+        assert!(
+            matches!(&admission.log()[..], [BudgetLog::Finished(_, disposition)] if **disposition == BudgetDisposition::Reconcile(*evidence))
         );
     }
 }
@@ -1321,6 +1624,18 @@ async fn usage_keeps_known_missing_subsets_unavailable_without_inventing_zero() 
             sse(&g_frame(
                 json!([{"text":"ok"}]),
                 Value::Null,
+                json!({"promptTokenCount":100,"totalTokenCount":100}),
+            )),
+            sse(&g_frame(
+                json!([]),
+                json!("STOP"),
+                json!({"candidatesTokenCount":9}),
+            )),
+        ]),
+        Action::sse(vec![
+            sse(&g_frame(
+                json!([{"text":"ok"}]),
+                Value::Null,
                 json!({"promptTokenCount":100,"candidatesTokenCount":1,"totalTokenCount":101}),
             )),
             sse(&g_frame(
@@ -1329,6 +1644,11 @@ async fn usage_keeps_known_missing_subsets_unavailable_without_inventing_zero() 
                 json!({"candidatesTokenCount":9}),
             )),
         ]),
+        Action::sse(vec![sse(&g_frame(
+            json!([]),
+            json!("STOP"),
+            json!({"promptTokenCount":100,"candidatesTokenCount":9,"totalTokenCount":100}),
+        ))]),
     ])
     .await;
     let candidate = completed(
@@ -1354,8 +1674,20 @@ async fn usage_keeps_known_missing_subsets_unavailable_without_inventing_zero() 
     assert_eq!(candidate.usage.counts.output_tokens, None);
     assert_eq!(candidate.usage.counts.reasoning_tokens, None);
     assert_eq!(candidate.usage.issues, []);
-    let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
-    assert_eq!(candidate.usage.counts.total_tokens(), Some(109));
+    for _ in 0..2 {
+        let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
+        assert_eq!(candidate.usage.counts.input_tokens, Some(100));
+        assert_eq!(candidate.usage.counts.output_tokens, Some(9));
+        assert_eq!(candidate.usage.issues, []);
+    }
+    assert_eq!(
+        run(&model, &dialog(), options())
+            .await
+            .unwrap_err()
+            .failure
+            .code,
+        "google_conflicting_token_counts"
+    );
 }
 
 #[tokio::test]

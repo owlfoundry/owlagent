@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use owlagent_core::{
-    CallKey, PartRange, RawUsageReport, ResponseId, SafeFailure, SubsetInclusion, Usage,
-    UsageCounter,
+    CallKey, PartRange, RawUsageReport, ResponseId, SafeFailure, ServiceTier, SubsetInclusion,
+    Usage, UsageCounter,
 };
 use serde_json::{Value, json};
 
@@ -237,6 +237,11 @@ impl MessagesDecoder {
                     value: value.clone(),
                     arguments: String::new(),
                 }
+            }
+            "web_search_tool_result" => {
+                // Search results carry private encrypted content. Keep only the evidence
+                // recorded before decoding content until private replay is supported.
+                return Err(protocol("anthropic_web_search_result_unsupported"));
             }
             kind if kind.ends_with("_tool_result") => {
                 let id = identity(value, "tool_use_id")?;
@@ -479,7 +484,10 @@ impl Decoder for MessagesDecoder {
         let update = Metadata {
             served_id: value["message"]["model"].as_str().map(str::to_owned),
             provider_response_id: value["message"]["id"].as_str().map(str::to_owned),
-            service_tier: None,
+            service_tier: value["usage"]["service_tier"]
+                .as_str()
+                .or_else(|| value["message"]["usage"]["service_tier"].as_str())
+                .map(ServiceTier::new),
         };
         metadata(events, update, usage, &mut self.usage_position, native);
         invalid.map_or(Ok(()), Err)
