@@ -17,10 +17,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
-    EstablishError, FinishReason, GenerationAdmission, GenerationPath, LocatorTarget, Model,
-    ModelFuture, ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest,
-    ProviderEvent, Rejection, Support, Transport,
+    CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
+    DispatchStream, EstablishError, FinishReason, GenerationAdmission, GenerationPath,
+    LocatorTarget, Model, ModelFuture, ModelProfile, ModelStream, ModelStreamRequest,
+    PreparedModelRequest, ProviderEvent, Rejection, Support, Transport,
     interface::establish_trusted,
     projection::{is_protected_header, projection_digest, projection_failure},
     stream::protocol,
@@ -133,21 +133,23 @@ impl Connection {
         let body = serde_json::to_vec(body)
             .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
         let request = sse_request(&self.client, &self.http, headers, body)?;
-        let response = execute_create(&self.client, dispatch, request, &io).await?;
+        let conversation = lowered.and_then(|lowered| lowered.conversation.as_ref());
+        let response = execute_create(&self.client, dispatch, request, &io, || {
+            conversation.map_or(Ok(()), lower::ConversationDispatch::claim)
+        })
+        .await?;
         let status = response.status();
         if status.is_redirection() {
             return Err(after_send(protocol("provider_redirect_denied")));
-        }
-        if matches!(
-            status,
-            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
-        ) {
-            return Err(after_send(protocol("openai_gateway_uncertain")));
         }
         if status == StatusCode::UNAUTHORIZED {
             return Err(rejection::error(Some(status), None, None));
         }
         if status != StatusCode::OK {
+            let gateway = matches!(
+                status,
+                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+            );
             let data = read_error(response, self.http.limits.error_bytes, &io)
                 .await
                 .map_err(after_send)?;
@@ -155,6 +157,11 @@ impl Connection {
             let rejection = body
                 .as_ref()
                 .and_then(|body| rejection::classify(Some(status), body, lowered));
+            if matches!(rejection, Some(Rejection::InputCount { .. }))
+                && let Some(conversation) = conversation
+            {
+                conversation.allow_exact_trim();
+            }
             if rejection.is_none()
                 && let Some(body) = body.as_mut().and_then(Value::as_object_mut)
                 && ["usage", "response", "output"]
@@ -162,9 +169,13 @@ impl Connection {
                     .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
             {
                 body.insert("type".into(), Value::String("error".into()));
-                return Ok(Wire::Single(Some(Frame::Json(Value::Object(
-                    std::mem::take(body),
-                )))));
+                return Ok(Wire::Single {
+                    frame: Some(Frame::Json(Value::Object(std::mem::take(body)))),
+                    gateway,
+                });
+            }
+            if gateway {
+                return Err(after_send(protocol("openai_gateway_uncertain")));
             }
             let code = body
                 .as_ref()
@@ -261,6 +272,7 @@ impl OpenAiResponses {
     }
 
     /// Bind a Host-confirmed prefix for the exact explicit locator in `prepared`.
+    /// Conversation confirmations are shared by clones and claimed at the first create.
     /// A cut of zero attests that the remote seed contains no input or output items.
     /// A nonempty conversation cut attests the canonical items and instruction input items
     /// already stored remotely. A nonempty predecessor cut must end in that accepted response.
@@ -370,7 +382,7 @@ impl OpenAiResponses {
                             .await?
                     }
                     Transport::WebSocket => self
-                        .ws(&dispatch, &lowered.body, &owned, io)
+                        .ws(&dispatch, &lowered, &owned, io)
                         .await
                         .map_err(|mut error| {
                             if !permit_switch
@@ -394,7 +406,7 @@ impl OpenAiResponses {
     async fn ws(
         &self,
         dispatch: &DispatchRequest,
-        body: &Value,
+        lowered: &ResponsesRequest,
         owned: &HeaderMap,
         io: IoScope,
     ) -> Result<Wire, DispatchError> {
@@ -422,12 +434,19 @@ impl OpenAiResponses {
             session,
         };
         let mut socket = self.lane.checkout(key, dispatch.cancel.clone())?;
-        let body = serde_json::to_string(body)
+        let body = serde_json::to_string(&lowered.body)
             .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
         socket
             .connect(&self.common.client, endpoint, headers, &io)
             .await?;
-        socket.send(dispatch, body, &io).await?;
+        socket
+            .send(dispatch, body, &io, || {
+                lowered
+                    .conversation
+                    .as_ref()
+                    .map_or(Ok(()), lower::ConversationDispatch::claim)
+            })
+            .await?;
         Ok(Wire::WebSocket {
             socket: Box::new(socket),
             io,
@@ -668,7 +687,10 @@ use chat::ChatDecoder;
 use responses::ResponsesDecoder;
 
 enum Wire {
-    Single(Option<Frame>),
+    Single {
+        frame: Option<Frame>,
+        gateway: bool,
+    },
     Sse(Box<SseReader>),
     WebSocket {
         socket: Box<WsLease>,
@@ -685,7 +707,7 @@ enum Frame {
 impl Wire {
     async fn next(&mut self) -> Result<Option<Frame>, SafeFailure> {
         let (event, text) = match self {
-            Self::Single(frame) => return Ok(frame.take()),
+            Self::Single { frame, .. } => return Ok(frame.take()),
             Self::Sse(reader) => {
                 let Some(frame) = reader.next_frame().await? else {
                     return Ok(None);
@@ -794,7 +816,9 @@ async fn open(
             return Err(after_send(protocol("openai_websocket_stale_lane")));
         }
     }
-    if let Frame::Json(value) = &first
+    let gateway = matches!(wire, Wire::Single { gateway: true, .. });
+    if !gateway
+        && let Frame::Json(value) = &first
         && leading_rejection(value)
         && let Some(rejection) = rejection::classify(None, value, lowered)
     {
@@ -807,18 +831,25 @@ async fn open(
             update,
             usage,
             native_effects,
-        }) => Some((
-            update.clone(),
-            usage.as_deref().cloned(),
-            native_effects.clone(),
-        )),
+        }) => Some(DispatchObservation {
+            metadata: update.clone(),
+            usage: usage.as_deref().cloned(),
+            native_effects: native_effects.clone(),
+        }),
         _ => None,
     };
+    if gateway {
+        let mut error = after_send(protocol("openai_gateway_uncertain"));
+        if let Some(observed) = initial {
+            error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
+        }
+        return Err(error);
+    }
     let on_complete = match &wire {
         Wire::WebSocket { socket, .. } => {
             Some(Box::new(socket.completion_ack()) as Box<dyn FnOnce() + Send>)
         }
-        Wire::Sse(_) | Wire::Single(_) => None,
+        Wire::Sse(_) | Wire::Single { .. } => None,
     };
     let source = futures_util::stream::unfold(
         StreamState {
@@ -852,10 +883,10 @@ async fn open(
         },
     );
     let mut opened = DispatchStream::new(source, transport);
-    if let Some((metadata, usage, native_effects)) = initial {
-        opened.initial_metadata = metadata;
-        opened.initial_usage = usage;
-        opened.initial_native_effects = native_effects;
+    if let Some(observed) = initial {
+        opened.initial_metadata = observed.metadata;
+        opened.initial_usage = observed.usage;
+        opened.initial_native_effects = observed.native_effects;
     }
     opened.on_complete = on_complete;
     Ok(opened)

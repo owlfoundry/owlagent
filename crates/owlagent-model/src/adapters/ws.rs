@@ -169,11 +169,16 @@ impl WsLease {
         dispatch: &DispatchRequest,
         body: String,
         io: &IoScope,
+        before_create: impl FnOnce() -> Result<(), SafeFailure>,
     ) -> Result<(), DispatchError> {
         let socket = self.socket.as_mut().expect("connected before create");
         io.run(async {
+            before_create().map_err(before_send)?;
             dispatch.mark_dispatch_possible();
-            socket.send(Message::Text(body.into())).await
+            socket
+                .send(Message::Text(body.into()))
+                .await
+                .map_err(|_| after_send(protocol("provider_websocket_send_io")))
         })
         .await
         .map_err(|failure| {
@@ -183,7 +188,6 @@ impl WsLease {
                 before_send(failure)
             }
         })?
-        .map_err(|_| after_send(protocol("provider_websocket_send_io")))
     }
 
     pub(super) async fn next_text(&mut self, io: &IoScope) -> Result<Option<String>, SafeFailure> {

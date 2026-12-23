@@ -128,10 +128,15 @@ pub(super) async fn execute_create(
     dispatch: &DispatchRequest,
     request: Request,
     io: &IoScope,
+    before_create: impl FnOnce() -> Result<(), SafeFailure>,
 ) -> Result<Response, DispatchError> {
     io.run(async {
+        before_create().map_err(before_send)?;
         dispatch.mark_dispatch_possible();
-        client.execute(request).await
+        client
+            .execute(request)
+            .await
+            .map_err(|_| after_send(protocol("provider_http_io")))
     })
     .await
     .map_err(|failure| {
@@ -141,7 +146,6 @@ pub(super) async fn execute_create(
             before_send(failure)
         }
     })?
-    .map_err(|_| after_send(protocol("provider_http_io")))
 }
 
 pub(super) fn is_sse(response: &Response) -> bool {

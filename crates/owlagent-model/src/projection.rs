@@ -154,6 +154,7 @@ struct Prepared {
     lossy_media: BTreeSet<MediaTarget>,
     requires_predecessor: bool,
     suppress_retained_prefix: bool,
+    overlay_trim_origin: Option<PreparedModelRequest>,
     canonical_digests: Vec<[u8; 32]>,
 }
 
@@ -202,11 +203,16 @@ impl PreparedModelRequest {
         self.0.suppress_retained_prefix
     }
 
+    pub(crate) fn overlay_trim_origin(&self) -> Option<&Self> {
+        self.0.overlay_trim_origin.as_ref()
+    }
+
     pub(crate) fn without_overlays(&self, removed: &BTreeSet<usize>) -> Self {
         let mut next = (*self.0).clone();
         next.instructions.clear();
         next.overlays.clear();
         next.suppress_retained_prefix = true;
+        next.overlay_trim_origin = Some(self.clone());
         for (index, instruction) in self.instructions().iter().enumerate() {
             if !removed.contains(&index) {
                 if let Some(overlay) = self.overlays().get(&index) {
@@ -262,6 +268,7 @@ impl PreparedModelRequest {
             Rejection::Availability | Rejection::InputCount { .. } => return None,
         }
         next.suppress_retained_prefix = true;
+        next.overlay_trim_origin = None;
         Some(Self(Arc::new(next)))
     }
 
@@ -447,6 +454,7 @@ pub fn prepare(
         lossy_media,
         requires_predecessor,
         suppress_retained_prefix: false,
+        overlay_trim_origin: None,
         canonical_digests,
     })))
 }

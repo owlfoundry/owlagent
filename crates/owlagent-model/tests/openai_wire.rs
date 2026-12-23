@@ -1746,9 +1746,14 @@ async fn fallback_preserves_uncertain_post_and_keeps_auth_reuse_same_generation(
         assert_eq!(err.failure.kind, kind);
         assert_eq!(err.failure.code, code);
         assert!(!format!("{err:?}").contains("private diagnostic"));
-        assert_eq!(err.evidence.unwrap().dispatch, DispatchEvidence::Possible);
+        let evidence = err.evidence.unwrap();
+        assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+        assert_eq!(
+            evidence.usage.usage.counts.input_tokens,
+            (status == 504).then_some(9)
+        );
         assert!(
-            matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(**disposition, BudgetDisposition::Reconcile(_)))
+            matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(observed) if observed == evidence.as_ref()))
         );
         assert_eq!(primary.accepts(), 1);
     }
@@ -2314,4 +2319,333 @@ async fn truncated_native_json_waits_for_terminal_reason_and_usage() {
             other => panic!("unexpected {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn conversation_proof_is_consumed_once_and_renewal_sends_only_the_new_turn() {
+    let wire = Wire::new([simple(), simple()]).await;
+    let base = responses(&wire, "requested", ResponsesOptions::default());
+    let opts = ProjectionOptions {
+        settings: RequestSettings {
+            conversation: Some("conv_mutable".into()),
+            ..RequestSettings::default()
+        },
+        ..options()
+    };
+    let mut history = history();
+    history
+        .messages
+        .push(request_message(vec![user_input("one", "U1")]));
+    let req = request_with(base.profile(), 1, &history, opts.clone());
+    let proof = base.confirm_explicit_prefix(&req.prepared, 0).unwrap();
+    let bound = |proof| {
+        responses(
+            &wire,
+            "requested",
+            ResponsesOptions {
+                retained_prefix: Some(proof),
+                ..ResponsesOptions::default()
+            },
+        )
+    };
+    let model = bound(proof.clone());
+    let admission = Admission::default();
+    let first = model
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(first.disposition, StreamDisposition::Completed(_)));
+    history.messages.extend([
+        accepted_response(
+            "first",
+            Some("resp_1"),
+            vec![ResponsePart::Content(Content::Text("R1".into()))],
+        ),
+        request_message(vec![user_input("two", "U2")]),
+    ]);
+    for model in [model, bound(proof)] {
+        let err = model
+            .stream(
+                request_with(model.profile(), 2, &history, opts.clone()),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.failure.code, "provider_conversation_proof_consumed");
+        assert_eq!(
+            err.evidence.unwrap().dispatch,
+            DispatchEvidence::NotDispatched
+        );
+    }
+    assert_eq!(wire.accepts(), 1);
+    let req = request_with(base.profile(), 2, &history, opts);
+    let updated = base.confirm_explicit_prefix(&req.prepared, 2).unwrap();
+    let second = bound(updated)
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        second.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    let sent = http_requests(&wire);
+    for (request, text) in sent.iter().zip(["U1", "U2"]) {
+        let body = request.json();
+        assert_eq!(body["conversation"], "conv_mutable");
+        assert_eq!(
+            body["input"],
+            json!([{"role":"user", "content":[{"type":"input_text", "text":text}]}])
+        );
+    }
+    assert_eq!(sent.len(), 2);
+}
+
+#[tokio::test]
+async fn conversation_claim_does_not_consume_the_proof_before_a_ws_handshake() {
+    let wire = Wire::new([establish_unavailable(), simple()]).await;
+    let base = responses(&wire, "requested", both(&wire));
+    let opts = ProjectionOptions {
+        settings: RequestSettings {
+            conversation: Some("conv_empty".into()),
+            ..RequestSettings::default()
+        },
+        ..options()
+    };
+    let mut req = request_with(base.profile(), 1, &history(), opts);
+    let proof = base.confirm_explicit_prefix(&req.prepared, 0).unwrap();
+    let model = responses(
+        &wire,
+        "requested",
+        ResponsesOptions {
+            retained_prefix: Some(proof),
+            ..both(&wire)
+        },
+    );
+    req.authorize_reuse = Some(Box::new(|_| true));
+    let admission = Admission::default();
+    let outcome = model
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        outcome.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    assert_eq!(outcome.metadata.transport, Transport::Http);
+    assert_eq!(admission.calls(), 1);
+    let sent = http_requests(&wire);
+    assert!(sent[0].line.starts_with("GET "));
+    assert_eq!(sent[1].json()["conversation"], "conv_empty");
+}
+
+#[tokio::test]
+async fn exact_item_trim_can_reuse_only_an_attested_empty_seed() {
+    for predecessor in [false, true] {
+        let wire = Wire::new([
+            Action::json_error(400, &item_limit("input", Some(5))),
+            simple(),
+        ])
+        .await;
+        let base = responses(&wire, "requested", ResponsesOptions::default());
+        let mut opts = overlay_options();
+        let locator = if predecessor {
+            opts.settings.predecessor = Some("empty".into());
+            "previous_response_id"
+        } else {
+            opts.settings.conversation = Some("empty".into());
+            "conversation"
+        };
+        let mut history = history();
+        history
+            .messages
+            .push(request_message(vec![user_input("one", "keep user")]));
+        let req = request_with(base.profile(), 1, &history, opts.clone());
+        let prefix = base.confirm_explicit_prefix(&req.prepared, 0).unwrap();
+        let model = SelfHealingModel::new(
+            Arc::new(responses(
+                &wire,
+                "requested",
+                ResponsesOptions {
+                    retained_prefix: Some(prefix),
+                    ..ResponsesOptions::default()
+                },
+            )),
+            &projector(history.clone(), opts),
+        );
+        let admission = Admission::default();
+        let outcome = model
+            .stream(req, &admission, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            outcome.disposition,
+            StreamDisposition::Completed(_)
+        ));
+        assert_eq!(outcome.metadata.call_id.as_str(), "call-1");
+        assert_eq!(
+            *admission.reasons.lock().unwrap(),
+            [NewGenerationReason::Primary, NewGenerationReason::Trim]
+        );
+        let sent = http_requests(&wire);
+        let before = sent[0].json();
+        let after = sent[1].json();
+        assert_eq!(before[locator], "empty");
+        assert_eq!(after[locator], "empty");
+        let mut expected = before["input"].as_array().unwrap().clone();
+        assert_eq!(expected.remove(2)["content"][0]["text"], "old-last");
+        assert_eq!(after["input"], json!(expected));
+    }
+}
+
+#[tokio::test]
+async fn edited_reasoning_cannot_replay_an_old_companion_or_drop_a_required_value() {
+    let mut terminal = completed();
+    terminal["response"]["output"] = json!([{
+        "id":"rs_original", "type":"reasoning", "encrypted_content":"old-encrypted",
+        "summary":[{"type":"summary_text", "text":"original summary"}]
+    }]);
+    let wire = Wire::new([Action::sse(vec![sse(&terminal)]), simple(), simple()]).await;
+    let model = responses(
+        &wire,
+        "requested",
+        ResponsesOptions {
+            public_encrypted_reasoning: Some("visible".into()),
+            ..ResponsesOptions::default()
+        },
+    );
+    let first = model
+        .stream(
+            request(model.profile(), 1),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(candidate) = first.disposition else {
+        panic!("{first:?}")
+    };
+    let opts = ProjectionOptions {
+        replay: ReplayRequirements {
+            response_origins: BTreeMap::from([(
+                candidate.id.clone(),
+                model.profile().route.origin.clone(),
+            )]),
+            ..ReplayRequirements::default()
+        },
+        ..options()
+    };
+    let prior = candidate.id.clone();
+    for replace_summary in [true, false] {
+        let mut parts = candidate.parts.clone();
+        if replace_summary {
+            let ResponsePart::ReasoningSummary { text, .. } = &mut parts[0] else {
+                unreachable!()
+            };
+            *text = "edited summary".into();
+        } else {
+            let ResponsePart::PublicEncryptedReasoning(part) = &mut parts[1] else {
+                unreachable!()
+            };
+            part.encrypted_value = "replaced-encrypted".into();
+        }
+        let mut history = history();
+        history
+            .messages
+            .push(accepted_response(prior.as_str(), None, parts));
+        let outcome = model
+            .stream(
+                request_with(model.profile(), 2, &history, opts.clone()),
+                &Admission::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let StreamDisposition::Completed(_) = outcome.disposition else {
+            panic!("{outcome:?}");
+        };
+    }
+    let sent = http_requests(&wire);
+    for (request, expected) in sent[1..].iter().zip(["edited summary", "original summary"]) {
+        assert_eq!(
+            request.json()["input"],
+            json!([{"role":"assistant", "content":[{"type":"output_text", "text":expected, "annotations":[]}]}])
+        );
+    }
+    let mut history = history();
+    history.messages.push(accepted_response(
+        prior.as_str(),
+        None,
+        candidate.parts[..2].to_vec(),
+    ));
+    let mut opts = opts;
+    opts.replay
+        .required_parts
+        .insert(prior, BTreeSet::from([1]));
+    let err = model
+        .stream(
+            request_with(model.profile(), 3, &history, opts),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.failure.code, "required_replay_unavailable");
+    assert_eq!(
+        err.evidence.unwrap().dispatch,
+        DispatchEvidence::NotDispatched
+    );
+    assert_eq!(wire.accepts(), 3);
+}
+
+#[tokio::test]
+async fn gateway_error_keeps_structured_native_usage_without_exposing_a_stream() {
+    let gateway = json!({"error":{"code":"service_unavailable"},"response":{
+        "id":"resp_gateway", "usage":{"input_tokens":9},
+        "output":[{"type":"web_search_call", "id":"ws_gateway", "status":"completed"}]
+    }});
+    let wire = Wire::new([Action::json_error(504, &gateway)]).await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    let admission = Admission::default();
+    let req = request(model.profile(), 1);
+    let response_id = req.binding.response.clone();
+    let err = model
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.failure.code, "openai_gateway_uncertain");
+    assert_eq!(err.rejection, None);
+    let evidence = err.evidence.unwrap();
+    assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+    assert_eq!(evidence.usage.usage.counts.input_tokens, Some(9));
+    assert_eq!(
+        evidence.provider_response_id.as_deref(),
+        Some("resp_gateway")
+    );
+    let [native] = evidence.native_effects.as_slice() else {
+        panic!("{evidence:?}")
+    };
+    assert_eq!(
+        native.key,
+        CallKey {
+            response_id,
+            ordinal: 0
+        }
+    );
+    assert!(native.result_observed);
+    assert!(
+        matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(observed) if observed == evidence.as_ref()))
+    );
 }

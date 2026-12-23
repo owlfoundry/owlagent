@@ -243,8 +243,16 @@ pub struct DispatchError {
     pub disposition: DispatchFailure,
 }
 
+/// Valid provider observations from an unsuccessful dispatch, independent of retry eligibility.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DispatchObservation {
+    pub metadata: Metadata,
+    pub usage: Option<UsageUpdate>,
+    pub native_effects: Vec<NativeEffectEvidence>,
+}
+
 /// Positive evidence for establishment failure. A generic timeout or lost ACK is `Uncertain`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DispatchFailure {
     NeverStarted,
     /// The adapter proved never-started, request replayability and retry eligibility.
@@ -253,6 +261,7 @@ pub enum DispatchFailure {
     ReplayableUnavailable,
     Rejected(Rejection),
     Uncertain,
+    UncertainObserved(Box<DispatchObservation>),
 }
 
 /// Exact structured rejection evidence. Targets refer to the detached projection, never raw JSON.
@@ -507,8 +516,11 @@ where
     let opened = match result {
         Ok(stream) => stream,
         Err(error) => {
-            if error.disposition != DispatchFailure::Uncertain {
-                guard.proved_not_dispatched();
+            match &error.disposition {
+                DispatchFailure::Uncertain | DispatchFailure::UncertainObserved(_) => {
+                    guard.dispatch_possible();
+                }
+                _ => guard.proved_not_dispatched(),
             }
             let rejection = match error.disposition {
                 DispatchFailure::Rejected(rejection) => Some(rejection),
@@ -532,8 +544,19 @@ where
                     rejection,
                 });
             }
-            if error.disposition == DispatchFailure::Uncertain {
-                guard.dispatch_possible();
+            if let DispatchFailure::UncertainObserved(observed) = error.disposition {
+                let metadata = sanitized_metadata(observed.metadata);
+                guard.observe_metadata(
+                    metadata.served_id,
+                    metadata.provider_response_id,
+                    metadata.service_tier,
+                );
+                guard.observe_native(observed.native_effects);
+                if let Some(update) = observed.usage
+                    && usage.apply(update).is_ok()
+                {
+                    guard.observe_usage(usage.export_state());
+                }
             }
             let mut result = finalize_error(guard, *error.failure, &cancel).await;
             result.rejection = rejection;

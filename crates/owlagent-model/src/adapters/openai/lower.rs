@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use owlagent_core::{
@@ -25,12 +28,57 @@ pub struct RetainedPrefix {
     locator: PrefixLocator,
     through: usize,
     digest: [u8; 32],
+    conversation_use: Option<Arc<Mutex<ConversationUse>>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) enum PrefixLocator {
     Predecessor(String),
     Conversation(String),
+}
+
+#[derive(Default)]
+enum ConversationUse {
+    #[default]
+    Fresh,
+    Consumed,
+    TrimAvailable(PreparedModelRequest),
+}
+
+pub(super) struct ConversationDispatch {
+    state: Arc<Mutex<ConversationUse>>,
+    prepared: PreparedModelRequest,
+    is_trim: bool,
+    empty: bool,
+}
+
+impl ConversationDispatch {
+    pub(super) fn claim(&self) -> Result<(), SafeFailure> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("no callbacks in conversation claim");
+        match &*state {
+            ConversationUse::Fresh if !self.is_trim => (),
+            ConversationUse::TrimAvailable(original)
+                if self.is_trim && original == &self.prepared => {}
+            _ => return Err(projection_failure("provider_conversation_proof_consumed")),
+        }
+        *state = ConversationUse::Consumed;
+        Ok(())
+    }
+
+    pub(super) fn allow_exact_trim(&self) {
+        if self.empty && !self.is_trim {
+            // A confirmed no-generation item-count rejection leaves the empty seed unchanged.
+            // Admit only a trim of this exact rejected request, not another ordinary create.
+            let mut state = self
+                .state
+                .lock()
+                .expect("no callbacks in conversation claim");
+            *state = ConversationUse::TrimAvailable(self.prepared.clone());
+        }
+    }
 }
 
 impl PrefixLocator {
@@ -86,7 +134,10 @@ impl RetainedPrefix {
                 }
             }
         }
+        let conversation_use = matches!(locator, PrefixLocator::Conversation(_))
+            .then(|| Arc::new(Mutex::new(ConversationUse::Fresh)));
         Ok(Self {
+            conversation_use,
             origin: prepared.profile().route.origin.clone(),
             destination,
             scope: prepared.history().scope.clone(),
@@ -145,6 +196,7 @@ pub(super) struct ResponsesRequest {
     pub(super) body: Value,
     pub(super) sources: Vec<InputSource>,
     pub(super) automatic_prefix: bool,
+    pub(super) conversation: Option<ConversationDispatch>,
 }
 
 impl ResponsesRequest {
@@ -186,12 +238,21 @@ pub(super) fn responses(
     }
     let explicit = PrefixLocator::explicit(prepared);
     let prefix = options.retained_prefix.as_ref().filter(|prefix| {
-        !prepared.suppress_retained_prefix()
-            && explicit.as_ref().map_or_else(
-                || prefix.through != 0 && matches!(prefix.locator, PrefixLocator::Predecessor(_)),
-                |locator| *locator == prefix.locator,
-            )
-            && prefix.matches(prepared, destination)
+        let relevant = explicit.as_ref().map_or_else(
+            || prefix.through != 0 && matches!(prefix.locator, PrefixLocator::Predecessor(_)),
+            |locator| *locator == prefix.locator,
+        );
+        if !relevant {
+            return false;
+        }
+        if prepared.suppress_retained_prefix() {
+            return prefix.through == 0
+                && !prepared.requires_predecessor()
+                && prepared
+                    .overlay_trim_origin()
+                    .is_some_and(|original| prefix.matches(original, destination));
+        }
+        prefix.matches(prepared, destination)
     });
     if prefix.is_none() && (explicit.is_some() || prepared.requires_predecessor()) {
         return Err(projection_failure("provider_prefix_unavailable"));
@@ -236,10 +297,21 @@ pub(super) fn responses(
         body["max_output_tokens"] = value.into();
     }
     lower_tools_output(prepared, &mut body, Dialect::Responses)?;
+    let conversation = prefix.and_then(|prefix| {
+        let state = prefix.conversation_use.as_ref()?.clone();
+        let origin = prepared.overlay_trim_origin();
+        Some(ConversationDispatch {
+            state,
+            prepared: origin.unwrap_or(prepared).clone(),
+            is_trim: origin.is_some(),
+            empty: prefix.through == 0,
+        })
+    });
     Ok(ResponsesRequest {
         body,
         sources: input.sources,
         automatic_prefix: explicit.is_none() && prefix.is_some(),
+        conversation,
     })
 }
 
@@ -387,8 +459,52 @@ fn lower_tool(tool: &ToolSchemaSpec, dialect: Dialect) -> Result<Value, SafeFail
 
 #[derive(Default)]
 struct ReasoningReplay<'a> {
-    summaries: BTreeMap<u64, &'a str>,
-    encrypted: Option<(usize, &'a BytesValue)>,
+    summaries: Vec<(Option<u64>, &'a str)>,
+    encrypted: Option<EncryptedReplay<'a>>,
+    public: Option<(usize, &'a str)>,
+    required: bool,
+    invalid: bool,
+}
+
+struct EncryptedReplay<'a> {
+    index: usize,
+    payload: &'a BytesValue,
+    attached_to: Option<usize>,
+}
+
+impl ReasoningReplay<'_> {
+    fn wire_item(&mut self) -> Result<Option<(usize, Value)>, SafeFailure> {
+        self.summaries.sort_by_key(|(index, _)| *index);
+        let item = self.encrypted.as_ref().and_then(|encrypted| {
+            if self.invalid || encrypted.attached_to != self.public.map(|(index, _)| index) {
+                return None;
+            }
+            let item = replay_reasoning(encrypted.payload).ok()?;
+            let summary = item["summary"].as_array()?;
+            if summary.len() != self.summaries.len()
+                || summary.iter().zip(&self.summaries).enumerate().any(
+                    |(index, (raw, (order, text)))| {
+                        *order != Some(index as u64)
+                            || raw["type"] != "summary_text"
+                            || raw["text"].as_str() != Some(text)
+                    },
+                )
+                || self
+                    .public
+                    .is_some_and(|(_, value)| item["encrypted_content"].as_str() != Some(value))
+            {
+                return None;
+            }
+            Some((encrypted.index, item))
+        });
+        if item.is_none()
+            && self.required
+            && (self.invalid || self.encrypted.is_some() || self.public.is_some())
+        {
+            return Err(projection_failure("required_replay_unavailable"));
+        }
+        Ok(item)
+    }
 }
 
 fn reasoning_index(part: &ResponsePart) -> Option<u64> {
@@ -420,49 +536,78 @@ fn replay_reasoning(payload: &BytesValue) -> Result<Value, SafeFailure> {
     Ok(item)
 }
 
-fn collect_reasoning(
-    parts: &[ResponsePart],
-) -> Result<BTreeMap<u64, ReasoningReplay<'_>>, SafeFailure> {
+fn collect_reasoning<'a>(
+    parts: &'a [ResponsePart],
+    message: usize,
+    required: &BTreeSet<PartTarget>,
+) -> Result<BTreeMap<u64, ReasoningReplay<'a>>, SafeFailure> {
     let mut groups = BTreeMap::<_, ReasoningReplay<'_>>::new();
     for (index, part) in parts.iter().enumerate() {
+        let required = required.contains(&PartTarget {
+            message,
+            part: index,
+        });
         if let ResponsePart::OpaqueReplayArtifact(artifact) = part
             && artifact.kind == REASONING_REPLAY_ARTIFACT
         {
-            let public = artifact.associated_parts.start as usize;
-            let Some(public @ ResponsePart::PublicEncryptedReasoning(_)) = parts.get(public) else {
-                return Err(unsupported());
-            };
-            let item = reasoning_index(public).ok_or_else(unsupported)?;
-            if groups
-                .entry(item)
-                .or_default()
-                .encrypted
-                .replace((index, &artifact.payload))
-                .is_some()
-            {
-                return Err(unsupported());
+            let target = artifact.associated_parts.start as usize;
+            let linked = parts.get(target).and_then(|part| {
+                let ResponsePart::PublicEncryptedReasoning(public) = part else {
+                    return None;
+                };
+                let item = reasoning_index(part)?;
+                let exact = artifact.associated_parts.end as usize == target + 1
+                    && artifact.origin == public.origin;
+                Some((item, exact))
+            });
+            if let Some((item, exact)) = linked {
+                let group = groups.entry(item).or_default();
+                group.required |= required;
+                if !exact
+                    || group
+                        .encrypted
+                        .replace(EncryptedReplay {
+                            index,
+                            payload: &artifact.payload,
+                            attached_to: Some(target),
+                        })
+                        .is_some()
+                {
+                    group.invalid = true;
+                }
+            } else if required {
+                return Err(projection_failure("required_replay_unavailable"));
             }
         }
         let Some(item) = reasoning_index(part) else {
             continue;
         };
         let group = groups.entry(item).or_default();
+        group.required |= required;
         match part {
             ResponsePart::ReasoningSummary {
                 annotations, text, ..
             } => {
                 let order = annotations
                     .get(REASONING_SUMMARY_INDEX)
-                    .and_then(Value::as_u64)
-                    .ok_or_else(unsupported)?;
-                if group.summaries.insert(order, text).is_some() {
-                    return Err(unsupported());
-                }
+                    .and_then(Value::as_u64);
+                group.summaries.push((order, text));
             }
-            ResponsePart::PrivateReasoning(part)
-                if group.encrypted.replace((index, &part.payload)).is_some() =>
-            {
-                return Err(unsupported());
+            ResponsePart::PrivateReasoning(part) => {
+                group.invalid |= group
+                    .encrypted
+                    .replace(EncryptedReplay {
+                        index,
+                        payload: &part.payload,
+                        attached_to: None,
+                    })
+                    .is_some();
+            }
+            ResponsePart::PublicEncryptedReasoning(part) => {
+                group.invalid |= group
+                    .public
+                    .replace((index, &part.encrypted_value))
+                    .is_some();
             }
             _ => (),
         }
@@ -553,7 +698,9 @@ impl HistoryLower {
                         }
                     }
                 }
-                Message::Response(response) => self.response(message, &response.parts, emit)?,
+                Message::Response(response) => {
+                    self.response(message, &response.parts, emit, prepared.required_parts())?;
+                }
             }
         }
         Ok(())
@@ -677,10 +824,11 @@ impl HistoryLower {
         message: usize,
         parts: &[ResponsePart],
         emit: bool,
+        required: &BTreeSet<PartTarget>,
     ) -> Result<(), SafeFailure> {
         let mut response_ids = BTreeSet::new();
         let mut reasoning = if emit && self.dialect == Dialect::Responses {
-            collect_reasoning(parts)?
+            collect_reasoning(parts, message, required)?
         } else {
             BTreeMap::new()
         };
@@ -695,10 +843,10 @@ impl HistoryLower {
                 && self.dialect == Dialect::Responses
                 && let Some(item) = reasoning_index(part)
             {
-                if let Some(group) = reasoning.remove(&item) {
-                    if let Some((index, payload)) = group.encrypted {
+                if let Some(mut group) = reasoning.remove(&item) {
+                    if let Some((index, wire_item)) = group.wire_item()? {
                         self.push(
-                            replay_reasoning(payload)?,
+                            wire_item,
                             InputSource::Response(PartTarget {
                                 message,
                                 part: index,
@@ -707,8 +855,8 @@ impl HistoryLower {
                     } else {
                         let summary: Vec<_> = group
                             .summaries
-                            .into_values()
-                            .map(|text| Content::Text(text.into()))
+                            .into_iter()
+                            .map(|(_, text)| Content::Text(text.into()))
                             .collect();
                         self.message("assistant", &summary, source)?;
                     }

@@ -231,6 +231,10 @@ Explicit conversation and predecessor settings are mutually exclusive. Either se
 confirmation of the exact retained prefix or of an empty remote seed. With a retained prefix, the
 adapter sends only the new input suffix. Instruction messages already retained as input are not
 resent; request-local top-level instructions are separate from persisted input.
+A conversation confirmation authorizes one create because the provider appends to that conversation.
+Claim the confirmation when sending the create, after preflight and handshake. A new turn requires
+an updated confirmation. A confirmed input-count rejection on an empty seed permits one exact trim
+of the rejected request under fresh admission; it does not reopen ordinary use of the confirmation.
 
 Automatic previous-response selection applies only when neither setting overrides it. A changed
 prefix, compaction, route change, or incompatible account invalidates automatic selection for the

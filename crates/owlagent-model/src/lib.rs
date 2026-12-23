@@ -18,8 +18,8 @@ pub use admission::{
     PreDispatchReuseProof, RequestBudget, UsageWriterFence,
 };
 pub use interface::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
-    EstablishError, LocatorTarget, MediaTarget, Model, ModelFuture, ModelStream,
+    CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
+    DispatchStream, EstablishError, LocatorTarget, MediaTarget, Model, ModelFuture, ModelStream,
     ModelStreamOutcome, ModelStreamRequest, PartTarget, ProviderEventStream, Rejection,
     ResponseCandidate, ReuseAuthorization, StreamDisposition, StreamMetadata, Transport, establish,
 };
