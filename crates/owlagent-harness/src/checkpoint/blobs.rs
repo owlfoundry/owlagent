@@ -173,28 +173,30 @@ pub(crate) async fn seal(
     pin: &PinId,
     store: Option<&dyn StateBlobStore>,
     active: &[CapabilityId],
-    force_external: bool,
+    externalize: bool,
+    require_store: bool,
 ) -> Result<Vec<BlobRef>, SealError> {
-    let Some(store) = store else {
+    let Some(external) = store.filter(|_| externalize) else {
         let refs = closure(state).map_err(SealError::Definite)?;
-        if force_external || !refs.is_empty() {
+        if store.is_none() && (require_store || !refs.is_empty()) {
             return Err(SealError::Definite(state_failure(
                 "checkpoint_blob_store_required",
             )));
         }
+        load_refs(store, &refs).await?;
         return Ok(refs);
     };
     for value in mutable_values(state, |id| active.contains(id)) {
         if let BytesValue::Inline(bytes) = value {
-            let reference = store.put(pin, bytes.clone()).await?;
+            let reference = external.put(pin, bytes.clone()).await?;
             verify(&reference, bytes)?;
             *value = BytesValue::Ref(reference);
         }
     }
     let refs = closure(state).map_err(SealError::Definite)?;
     if !refs.is_empty() {
-        store.pin(pin, &refs).await?;
-        load_refs(Some(store), &refs).await?;
+        external.pin(pin, &refs).await?;
+        load_refs(Some(external), &refs).await?;
     }
     Ok(refs)
 }

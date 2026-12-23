@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     future::Future,
     sync::Mutex,
     time::{Duration, Instant},
@@ -89,9 +88,6 @@ impl RunDriver {
             if !unresolved {
                 ledger.settle(&binding.contribution);
                 ledger.generation = None;
-                if continued {
-                    self.history_evidence = None;
-                }
             }
         }
         result
@@ -175,8 +171,28 @@ impl RunDriver {
         let mut model = match established {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) if continued => {
-                // Establishment never yielded a continued stream. The original usage and
-                // suspension remain the recovery evidence until the Host reconciles the hold.
+                // Model may return the original hold unchanged for a projection rejection.
+                // Only new provider observations advance the cumulative accounting frontier.
+                if let Some(evidence) = error.evidence.as_deref() {
+                    let changed = self.recovery.lock().pending.holds.iter().any(|prior| {
+                        prior.binding.contribution == binding.contribution
+                            && (evidence.usage != prior.usage
+                                || evidence.native_effects != prior.native_effects)
+                    });
+                    if changed {
+                        self.continuation_accounting = true;
+                        if let Err(accounting) = self.record_evidence(
+                            run,
+                            evidence,
+                            None,
+                            context,
+                            ModelCostQuote::NotReached,
+                        ) {
+                            self.model_cleanup(accounting);
+                        }
+                        self.retain_evidence(evidence, true);
+                    }
+                }
                 if let Some(cleanup) = error.cleanup_failure {
                     self.model_cleanup(*cleanup);
                 }
@@ -268,7 +284,7 @@ impl RunDriver {
         .await;
         let mut accumulator = UsageAccumulator::from_state(initial_usage)
             .map_err(|_| crate::usage::usage_resume_required())?;
-        let mut public_parts = BTreeMap::new();
+        let mut public_parts = std::mem::take(&mut self.public_parts);
         loop {
             let event = match drain.drive(next_model(&mut model)).await {
                 Ok(Some(event)) => event,
@@ -351,11 +367,8 @@ impl RunDriver {
         let outcome = model.collect().await;
         let metadata = &outcome.metadata;
         if continued {
-            recovery
-                .lock()
-                .pending
-                .holds
-                .retain(|hold| hold.binding.contribution != binding.contribution);
+            self.history_evidence = None;
+            recovery.lock().pending.suspension = None;
         }
         let suspended = matches!(outcome.disposition, StreamDisposition::Suspended(_));
         let native_observed = !outcome.evidence.native_effects.is_empty();
@@ -399,6 +412,7 @@ impl RunDriver {
                 Err(drain.interruption.unwrap_or(failure))
             }
             StreamDisposition::Suspended(suspension) => {
+                self.public_parts = public_parts;
                 if let Err(error) = final_record {
                     self.model_cleanup(error);
                 }
@@ -472,10 +486,22 @@ impl RunDriver {
 
     fn retain_evidence(&self, evidence: &GenerationEvidence, hold: bool) {
         let mut ledger = self.recovery.lock();
+        for effect in &evidence.native_effects {
+            if let Some(prior) = ledger
+                .pending
+                .native_effects
+                .iter_mut()
+                .find(|prior| prior.key == effect.key)
+            {
+                prior.result_observed |= effect.result_observed;
+            } else {
+                ledger.pending.native_effects.push(effect.clone());
+            }
+        }
         ledger
             .pending
-            .native_effects
-            .extend(evidence.native_effects.iter().cloned());
+            .holds
+            .retain(|prior| prior.binding.contribution != evidence.binding.contribution);
         if hold {
             ledger.pending.holds.push(evidence.clone());
         }

@@ -102,9 +102,36 @@ fn close(position: u64, tokens: u64) -> Vec<Step> {
     ]
 }
 
+fn continued_text_and_reasoning() -> ScriptedModel {
+    let mut first = left_open();
+    first.insert(
+        0,
+        Step::Emit(ModelStreamEvent::PartStart {
+            id: 2,
+            kind: PartKind::ReasoningSummary {
+                provenance: "fixture".into(),
+                item: None,
+                summary_index: None,
+            },
+        }),
+    );
+    let mut second = close(2, 110);
+    second.splice(
+        0..0,
+        [
+            Step::Emit(ModelStreamEvent::PartDelta {
+                id: 2,
+                delta: PartDelta::Text("not a public text part".into()),
+            }),
+            Step::Emit(ModelStreamEvent::PartEnd { id: 2, value: None }),
+        ],
+    );
+    ScriptedModel::from_steps([first, second])
+}
+
 #[tokio::test]
 async fn one_held_generation_continues_across_runs_with_only_the_local_usage_delta() {
-    let model = Arc::new(ScriptedModel::from_steps([left_open(), close(2, 110)]));
+    let model = Arc::new(continued_text_and_reasoning());
     let host = TestHost::new(model.clone());
     let config = HostConfiguration {
         limits: RunLimits {
@@ -134,8 +161,9 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
         .unwrap();
     assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
     let cut = first.checkpoint.latest_candidate().unwrap();
-    let wire = serde_json::to_vec(&*cut).unwrap();
-    let cut = Arc::new(serde_json::from_slice::<CheckpointCandidate>(&wire).unwrap());
+    let cut = Arc::new(
+        serde_json::from_slice::<CheckpointCandidate>(&serde_json::to_vec(&*cut).unwrap()).unwrap(),
+    );
     assert_ne!(cut.refs(), []);
     assert_eq!(cut.kind(), BoundaryKind::Terminal);
     let mut request = RestoreRequest::new(cut.clone());
@@ -151,6 +179,7 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
         RunOverrides::default(),
     );
     let mut display = None;
+    let mut text = Vec::new();
     while let Some(event) = stream.next().await {
         match event {
             HarnessRunEvent::Observation {
@@ -172,9 +201,14 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
                 assert_eq!(successor.state().pending_inputs[0].key, input("queued").key);
                 assert_eq!(successor.predecessor_cut_id(), Some(cut.cut_id()));
             }
+            HarnessRunEvent::Observation {
+                observation: HarnessObservation::ModelTextDelta { text: delta, .. },
+                ..
+            } => text.push(delta),
             HarnessRunEvent::Observation { .. } => {}
         }
     }
+    assert_eq!(text, ["part"]);
     assert_eq!(display, Some(30));
     let received = model.received();
     assert_eq!(received.len(), 2);
@@ -701,4 +735,553 @@ async fn blob_failures_keep_the_previous_closure_and_independent_candidate() {
             assert_ne!(store.retired().as_slice(), [] as [String; 0]);
         }
     }
+}
+
+async fn suspended_cut(host: &TestHost) -> Arc<CheckpointCandidate> {
+    let first = agent()
+        .run(
+            (),
+            input("first"),
+            host.checkpoint_bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
+    first.checkpoint.latest_candidate().unwrap()
+}
+
+fn resume(cut: Arc<CheckpointCandidate>) -> RestoreRequest {
+    RestoreRequest {
+        cut,
+        resume_usage: true,
+        input: None,
+    }
+}
+
+fn continued_failure() -> owlagent_core::SafeFailure {
+    owlagent_core::SafeFailure {
+        kind: owlagent_core::ErrorKind::ModelOrTransport,
+        code: "fixture_continuation_failed".into(),
+        message: "The continued provider request failed.".into(),
+        retry_hint: None,
+        effect: None,
+        correlation: None,
+    }
+}
+
+#[tokio::test]
+async fn failed_continuation_establishment_reports_new_usage_and_native_evidence() {
+    use owlagent_model::{
+        DispatchError, DispatchFailure, DispatchObservation, NativeEffectEvidence, testing::Turn,
+    };
+
+    let host = TestHost::new(Arc::new(ScriptedModel::new([
+        left_open().into(),
+        Turn::Reject(DispatchError {
+            failure: Box::new(continued_failure()),
+            disposition: DispatchFailure::UncertainObserved(Box::new(DispatchObservation {
+                usage: match usage(2, 110) {
+                    Step::Emit(ModelStreamEvent::Usage(update)) => Some(update),
+                    _ => unreachable!(),
+                },
+                native_effects: vec![NativeEffectEvidence {
+                    key: owlagent_core::CallKey {
+                        response_id: owlagent_core::ResponseId::new("native-response"),
+                        ordinal: 0,
+                    },
+                    kind: "fixture".into(),
+                    provider_call_id: "native-call".into(),
+                    result_observed: true,
+                }],
+                ..DispatchObservation::default()
+            })),
+        }),
+    ])));
+    let cut = suspended_cut(&host).await;
+    let mut stream = agent().stream_from(
+        (),
+        resume(cut.clone()),
+        host.successor_bindings(&cut).unwrap().0,
+        RunOverrides::default(),
+    );
+    let recovery = stream.usage_recovery();
+    let mut display = None;
+    let result = loop {
+        match stream.next().await.unwrap() {
+            HarnessRunEvent::Observation {
+                observation: HarnessObservation::RunStarted,
+                ..
+            } => panic!("failed establishment began a Run"),
+            HarnessRunEvent::Observation {
+                observation: HarnessObservation::UsageReport(value),
+                ..
+            } => display = value.records[0].record.usage.counts.input_tokens,
+            HarnessRunEvent::Result(event) => break event.result,
+            HarnessRunEvent::Observation { .. } => {}
+        }
+    };
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "fixture_continuation_failed")
+    );
+    assert!(result.checkpoint.latest_candidate().is_none());
+    assert_eq!(result.usage.tokens.input_tokens, Some(30));
+    assert_eq!(display, Some(30));
+    let evidence = host.evidence();
+    assert_eq!(evidence.admissions.len(), 1);
+    assert_eq!(
+        host.checkpoints()
+            .head(&cut.state().history.scope)
+            .unwrap()
+            .cut_id(),
+        cut.cut_id()
+    );
+    let (recovered, pending) = recovery.read();
+    for snapshot in [
+        &recovered,
+        &result.usage_snapshot,
+        &evidence.snapshots[&cut.usage_snapshot().scope.usage_id],
+    ] {
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(snapshot.records[0].usage.counts.input_tokens, Some(110));
+    }
+    assert_eq!(
+        pending.native_effects.as_slice(),
+        result.pending.native_effects.as_slice()
+    );
+    assert_eq!(pending.native_effects[0].provider_call_id, "native-call");
+    assert_eq!(pending.holds.len(), 1);
+    assert_eq!(pending.holds[0].usage.last_position, Some(2));
+    assert!(
+        matches!(evidence.settlements.last(), Some((_, BudgetDisposition::Reconcile(evidence))) if evidence.native_effects == pending.native_effects)
+    );
+}
+
+#[tokio::test]
+async fn finished_continuation_retires_the_old_suspension_even_when_settlement_fails() {
+    for interrupted in [false, true] {
+        let mut continuation = close(2, 110);
+        if interrupted {
+            continuation.pop();
+            continuation.push(Step::Fail(continued_failure()));
+        }
+        let host = TestHost::new(Arc::new(ScriptedModel::from_steps([
+            left_open(),
+            continuation,
+        ])));
+        let cut = suspended_cut(&host).await;
+        host.fail_next_budget_finish();
+        let mut config = required([BoundaryKind::Terminal]);
+        if interrupted {
+            config.required_boundaries.insert(BoundaryKind::Interrupted);
+        }
+        let result = agent()
+            .run_from(
+                (),
+                resume(cut.clone()),
+                host.successor_bindings(&cut)
+                    .unwrap()
+                    .0
+                    .with_host_configuration(config),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.outcome.disposition(),
+            RunDisposition::Failed(_)
+        ));
+        assert!(result.pending.suspension().is_none());
+        assert_eq!(result.pending.holds.len(), 1);
+        assert_eq!(result.pending.holds[0].usage.last_position, Some(2));
+        let terminal = result.checkpoint.latest_candidate().unwrap();
+        assert_eq!(terminal.kind(), BoundaryKind::Terminal);
+        assert!(terminal.state().history_evidence.is_none());
+        let receipts = host.checkpoints().retained();
+        assert_eq!(
+            receipts
+                .iter()
+                .any(|c| c.run_id() == terminal.run_id() && c.kind() == BoundaryKind::Interrupted),
+            interrupted
+        );
+        assert!(
+            owlagent_core::validate_history(
+                &terminal.state().history.scope,
+                &terminal.state().history,
+                &BTreeSet::new(),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            matches!(terminal.state().history.messages.last(), Some(owlagent_core::Message::Response(response)) if response.status == if interrupted { owlagent_core::ResponseStatus::InterruptedPrefix } else { owlagent_core::ResponseStatus::Accepted })
+        );
+    }
+}
+
+#[tokio::test]
+async fn over_budget_suspension_retains_the_waiting_cut_but_fails_the_run() {
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    let config = HostConfiguration {
+        limits: RunLimits {
+            budget: BudgetLimits {
+                input_tokens: Some(50),
+                ..BudgetLimits::default()
+            },
+            ..RunLimits::default()
+        },
+        ..required([BoundaryKind::Waiting, BoundaryKind::Terminal])
+    };
+    let result = agent()
+        .run(
+            (),
+            input("first"),
+            host.checkpoint_bindings().0.with_host_configuration(config),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "usage_limit_exceeded")
+    );
+    assert_eq!(result.usage.tokens.input_tokens, Some(80));
+    assert_eq!(result.pending.holds.len(), 1);
+    let cuts = host.checkpoints().retained();
+    assert_eq!(
+        cuts.iter().map(|cut| cut.kind()).collect::<Vec<_>>(),
+        [
+            BoundaryKind::ReadyForModel,
+            BoundaryKind::Waiting,
+            BoundaryKind::Terminal
+        ]
+    );
+    assert!(cuts[2].state().history_evidence.is_some());
+}
+
+#[tokio::test]
+async fn durable_sink_requires_a_compatibility_key_and_a_resumable_pricing_basis() {
+    use owlagent_harness::{
+        checkpoint::PublicationSelection,
+        run::{EgressPolicy, ModelBinding, RunBindings, RunIdentity},
+    };
+    let identity = RunIdentity {
+        history: owlagent_core::HistoryScope {
+            thread_id: owlagent_core::ThreadId::new("thread"),
+            lineage_id: owlagent_core::LineageId::new("lineage"),
+        },
+        run_id: owlagent_core::RunId::new("run"),
+        principal: "fixture".into(),
+    };
+    let selection = PublicationSelection {
+        scope: identity.history.clone(),
+        writer_run: identity.run_id.clone(),
+        predecessor_cut_id: None,
+        base_revision: 0,
+        writer_epoch: 1,
+    };
+    let model = Arc::new(ScriptedModel::from_steps([left_open()]));
+    let host = TestHost::new(model.clone());
+    let bindings = RunBindings::new(
+        identity,
+        ModelBinding::new(model.clone(), EgressPolicy::LocalOnly),
+        Arc::new(|_, _| true),
+        owlagent_model::CancellationToken::new(),
+    )
+    .with_boundary_sink(host.checkpoints())
+    .with_publication_selection(selection);
+    let missing = agent()
+        .run((), input("first"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(missing.outcome.disposition(), RunDisposition::Failed(f) if f.code == "checkpoint_compatibility_invalid")
+    );
+    assert!(model.received().is_empty());
+
+    let custom = HarnessBuilder::new("fixture")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Custom(Arc::new(|_| {
+            owlagent_core::ModelCostQuote::NotReached
+        })))
+        .build()
+        .unwrap();
+    let result = custom
+        .run(
+            (),
+            input("first"),
+            host.checkpoint_bindings()
+                .0
+                .with_host_configuration(required([BoundaryKind::Waiting])),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(f) if f.code == "checkpoint_pricing_revision_required")
+    );
+    assert!(result.pending.suspension().is_some());
+    assert_eq!(
+        host.checkpoints()
+            .retained()
+            .iter()
+            .map(|cut| cut.kind())
+            .collect::<Vec<_>>(),
+        [BoundaryKind::ReadyForModel]
+    );
+    let local = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    let result = custom
+        .run(
+            (),
+            input("first"),
+            local.bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
+    let terminal = result.checkpoint.latest_candidate().unwrap();
+    assert!(matches!(
+        result.checkpoint.status(terminal.cut_id()),
+        Some(CheckpointStatus::Local)
+    ));
+}
+
+#[tokio::test]
+async fn local_diagnostics_with_a_store_keep_new_bytes_inline() {
+    use owlagent_storage::state::PinId;
+
+    let local = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    let store = local.checkpoints().blobs();
+    store.fault_next(BlobFault::Put(StoreError::Io));
+    let inline = agent()
+        .run(
+            (),
+            input("inline"),
+            local.bindings().0.with_checkpoint_store(store.clone()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inline.outcome.disposition(), &RunDisposition::Suspended);
+    assert_eq!(inline.checkpoint.latest_candidate().unwrap().refs(), []);
+    // The fault remains: local inline diagnostics never attempted a put.
+    assert_eq!(
+        store.put(&PinId::new("probe"), "probe".into()).await,
+        Err(StoreError::Io)
+    );
+}
+
+#[tokio::test]
+async fn sweeping_local_checkpoint_pins_does_not_touch_host_publication() {
+    use owlagent_harness::run::CheckpointBlobs;
+
+    let durable = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    let committed = suspended_cut(&durable).await;
+    let store = durable.checkpoints().blobs();
+    let unknown = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    unknown
+        .checkpoints()
+        .fault_next(BoundaryKind::Waiting, CutFault::Unknown);
+    let result = agent()
+        .run(
+            (),
+            input("unknown"),
+            unknown
+                .checkpoint_bindings()
+                .0
+                .with_checkpoint_store(store.clone())
+                .with_host_configuration(required([BoundaryKind::Waiting])),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    let uncertain_id = result.checkpoint.uncertain_cuts().pop().unwrap();
+    let Some(CheckpointStatus::Uncertain {
+        cut: Some(uncertain),
+        ..
+    }) = result.checkpoint.status(&uncertain_id)
+    else {
+        panic!("missing retained uncertain cut")
+    };
+    assert!(!result.checkpoint.retire_local(&uncertain_id).await.unwrap());
+
+    let local = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
+    let config = HostConfiguration {
+        checkpoint_blobs: CheckpointBlobs::RequireStore,
+        ..HostConfiguration::default()
+    };
+    let result = agent()
+        .run(
+            (),
+            input("local"),
+            local
+                .bindings()
+                .0
+                .with_checkpoint_store(store.clone())
+                .with_host_configuration(config),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    let terminal = result.checkpoint.latest_candidate().unwrap();
+    let local_ref = &terminal.refs()[0];
+    assert_eq!(
+        store.retired().len(),
+        1,
+        "the Waiting pin was superseded by Terminal"
+    );
+    assert_eq!(
+        result.checkpoint.local_pin_cuts(),
+        [terminal.cut_id().clone()]
+    );
+    assert_eq!(store.sweep_unreferenced().await.unwrap(), 1);
+    assert!(store.load(local_ref).await.is_ok());
+    assert!(
+        result
+            .checkpoint
+            .retire_local(terminal.cut_id())
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.sweep_unreferenced().await.unwrap(), 1);
+    assert!(store.load(local_ref).await.is_err());
+    assert!(
+        !result
+            .checkpoint
+            .retire_local(committed.cut_id())
+            .await
+            .unwrap()
+    );
+    for cut in [committed, uncertain] {
+        assert!(store.load(&cut.refs()[0]).await.is_ok());
+    }
+}
+
+fn answer_with_usage(output_tokens: Option<u64>) -> Vec<Step> {
+    let mut steps = close(1, 80);
+    steps.insert(
+        0,
+        Step::Emit(ModelStreamEvent::PartStart {
+            id: 1,
+            kind: PartKind::Text,
+        }),
+    );
+    let Step::Emit(ModelStreamEvent::Usage(update)) = &mut steps[3] else {
+        unreachable!()
+    };
+    update.usage.counts.output_tokens = output_tokens;
+    steps
+}
+
+#[tokio::test]
+async fn restored_historical_unknowns_do_not_pollute_fresh_local_usage() {
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([
+        answer_with_usage(None),
+        answer_with_usage(Some(20)),
+    ])));
+    let first = agent()
+        .run(
+            (),
+            input("first"),
+            host.checkpoint_bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.outcome.disposition(), &RunDisposition::Completed);
+    let cut = first.checkpoint.latest_candidate().unwrap();
+    let request = RestoreRequest {
+        input: Some(input("second")),
+        ..resume(cut.clone())
+    };
+    let mut stream = agent().stream_from(
+        (),
+        request,
+        host.successor_bindings(&cut).unwrap().0,
+        RunOverrides::default(),
+    );
+    let mut displayed = None;
+    loop {
+        match stream.next().await.unwrap() {
+            HarnessRunEvent::Observation {
+                observation: HarnessObservation::UsageReport(report),
+                ..
+            } => {
+                assert_eq!(report.records.len(), 1);
+                displayed = report.records[0].record.usage.counts.output_tokens;
+            }
+            HarnessRunEvent::Result(event) => {
+                assert_eq!(
+                    event.result.outcome.disposition(),
+                    &RunDisposition::Completed
+                );
+                assert_eq!(event.result.usage.tokens.output_tokens, Some(20));
+                assert_eq!(event.result.usage.requests, 1);
+                assert_eq!(displayed, event.result.usage.tokens.output_tokens);
+                assert_eq!(
+                    event.result.usage_snapshot.records[0]
+                        .usage
+                        .counts
+                        .output_tokens,
+                    None
+                );
+                break;
+            }
+            HarnessRunEvent::Observation { .. } => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_empty_usage_scope_fails_restore_without_truncating_the_stream() {
+    use owlagent_harness::checkpoint::{BoundarySink, HarnessState};
+    use serde_json::{json, to_value};
+
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    let first = agent()
+        .run(
+            (),
+            input("first"),
+            host.checkpoint_bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    let cut = first.checkpoint.latest_candidate().unwrap();
+    let mut wire = to_value(&*cut).unwrap();
+    let mut empty = to_value(HarnessState::new(
+        cut.state().history.clone(),
+        cut.state().model_profile.clone(),
+        cut.state().frontier.clone(),
+    ))
+    .unwrap();
+    wire["state"]["owlagent.usage"] = empty["owlagent.usage"].take();
+    wire["state"]["owlagent.usage"]["snapshot"]["scope"]["usage_id"] =
+        json!("x".repeat(owlagent_core::MAX_USAGE_SNAPSHOT_BYTES + 1));
+    wire["cut_id"] = json!("large-fixture");
+    wire["boundary_seq"] = json!(cut.boundary_seq() + 1);
+    let malformed = Arc::new(serde_json::from_value::<CheckpointCandidate>(wire).unwrap());
+    assert!(matches!(
+        host.checkpoints().publish(malformed.clone()).await,
+        Publication::Committed(_)
+    ));
+    let request = RestoreRequest {
+        input: Some(input("second")),
+        ..resume(malformed.clone())
+    };
+    let mut stream = agent().stream_from(
+        (),
+        request,
+        host.successor_bindings(&malformed).unwrap().0,
+        RunOverrides::default(),
+    );
+    let Some(HarnessRunEvent::Result(event)) = stream.next().await else {
+        panic!("expected safe prestart rejection, not a truncated stream")
+    };
+    assert!(
+        matches!(event.result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "usage_resume_required")
+    );
+    assert_eq!(event.result.history.messages.as_slice(), []);
+    assert!(stream.next().await.is_none());
+    assert_eq!(host.evidence().admissions.len(), 1);
 }

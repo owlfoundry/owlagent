@@ -18,9 +18,9 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    AttemptFacts, BindPlan, BoundRun, BudgetUsage, CleanupIssue, EnteredRun, EventHeader,
-    HarnessObservation, HarnessRunResult, HarnessRunResultEvent, ModelRequestFacts,
-    ModelResponseFacts, RunDisposition, RunIdentity, RunInput, RunOutcome, StepFacts,
+    AttemptFacts, BindPlan, BoundRun, CleanupIssue, EnteredRun, EventHeader, HarnessObservation,
+    HarnessRunResult, HarnessRunResultEvent, ModelRequestFacts, ModelResponseFacts, RunDisposition,
+    RunIdentity, RunInput, RunOutcome, StepFacts,
     bindings::{LiveRun, check_running, interrupted},
     boundary::BoundaryDelivery,
     generation::{GenerationEnd, usage_limit, validate_attribution},
@@ -68,8 +68,10 @@ pub(super) struct RunDriver {
     extensions: BTreeMap<String, serde_json::Value>,
     continuation: Option<(GenerationBinding, GenerationPath)>,
     prepared_restore: Option<Box<PreparedModelRequest>>,
-    baseline: Option<BudgetUsage>,
-    display_baseline: Option<(ContributionKey, Usage)>,
+    usage_start: u64,
+    continuation_usage: Option<(ContributionKey, Usage)>,
+    pub(super) continuation_accounting: bool,
+    pub(super) public_parts: BTreeMap<owlagent_model::PartId, bool>,
 }
 
 impl RunDriver {
@@ -119,8 +121,10 @@ impl RunDriver {
             extensions: BTreeMap::new(),
             continuation: None,
             prepared_restore: None,
-            baseline: None,
-            display_baseline: None,
+            usage_start: 0,
+            continuation_usage: None,
+            continuation_accounting: false,
+            public_parts: BTreeMap::new(),
         }
     }
 
@@ -135,11 +139,7 @@ impl RunDriver {
         self.recovery.lock().pending.cleanup = outcome.cleanup_issues().to_vec();
         let (usage, usage_snapshot, pending) = {
             let ledger = self.recovery.lock();
-            let usage = ledger.totals();
-            let usage = self.baseline.map_or(usage, |baseline| BudgetUsage {
-                requests: usage.requests.saturating_sub(baseline.requests),
-                tokens: usage.tokens.since(&baseline.tokens),
-            });
+            let usage = ledger.totals_since(self.usage_start, self.continuation_usage.as_ref());
             (usage, ledger.snapshot.clone(), ledger.pending())
         };
         let event = HarnessRunResultEvent {
@@ -221,6 +221,10 @@ impl RunDriver {
             .exit_with(disposition, std::mem::take(&mut self.issues))
             .await;
         if !started {
+            if self.continuation_accounting {
+                self.report_usage(&live.reporters, required, true).await;
+                outcome.add_cleanup(std::mem::take(&mut self.issues));
+            }
             self.history.messages.clear();
             outcome.discard_delivery();
             return (outcome, None);
@@ -271,6 +275,7 @@ impl RunDriver {
         let restore::DetachedRestore {
             mut state,
             suspension,
+            public_parts,
         } = restore::prepare(&plan, &request).await?;
         let capabilities = std::mem::take(&mut state.capabilities);
         let uncertain = state.usage.uncertain.clone();
@@ -299,14 +304,16 @@ impl RunDriver {
         self.extensions = state.extensions;
         self.companions = state.companions;
         if request.resume_usage {
-            self.baseline = Some(self.recovery.restore(
+            self.recovery.restore(
                 *state.usage,
                 &self.identity.history.lineage_id,
                 suspension.as_deref(),
-            )?);
-            self.displayed = self.recovery.lock().snapshot.scope.sequence;
+            )?;
+            self.usage_start = self.recovery.lock().snapshot.scope.sequence;
+            self.displayed = self.usage_start;
             self.reporting.uncertain = uncertain;
-            self.display_baseline = original;
+            self.continuation_usage = original;
+            self.public_parts = public_parts;
         }
         if suspension.is_none() && !matches!(state.frontier, Frontier::ReadyForModel { .. }) {
             self.retries = 0;
@@ -600,10 +607,20 @@ impl RunDriver {
                 self.history_evidence = Some(restore::suspension_tail(
                     &self.identity.history,
                     &suspension,
+                    std::mem::take(&mut self.public_parts),
                 )?);
                 self.recovery.lock().pending.suspension = Some(suspension);
                 self.save(run.live(), run.state(), Frontier::Waiting)
                     .await?;
+                if run
+                    .live()
+                    .configuration
+                    .limits()
+                    .budget
+                    .exceeded(self.recovery.lock().totals())
+                {
+                    return Err(usage_limit().into());
+                }
                 return Ok(None);
             }
         };
@@ -819,10 +836,12 @@ impl RunDriver {
             )
         };
         self.displayed = scope.sequence;
-        if let Some((key, baseline)) = &self.display_baseline
-            && let Some(record) = changes.iter_mut().find(|record| &record.key == key)
-        {
-            record.usage.counts = record.usage.counts.since(baseline);
+        for record in &mut changes {
+            record.usage.counts = crate::usage::run_counts(
+                &record.key,
+                record.usage.counts,
+                self.continuation_usage.as_ref(),
+            );
         }
         for chunk in display_chunks(&scope, changes) {
             self.emit(HarnessObservation::UsageReport(chunk), true)

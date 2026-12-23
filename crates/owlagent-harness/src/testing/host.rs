@@ -54,6 +54,7 @@ pub struct TestHostEvidence {
 struct HostState {
     evidence: Mutex<TestHostEvidence>,
     reject: AtomicBool,
+    fail_finish: AtomicBool,
     lose_ack: AtomicBool,
     pause_report: AtomicBool,
     pause_admit: AtomicBool,
@@ -200,6 +201,10 @@ impl TestHost {
                     .push(pending);
             },
         )
+    }
+
+    pub fn fail_next_budget_finish(&self) {
+        self.state.fail_finish.store(true, Ordering::SeqCst);
     }
 
     pub fn reject_admission(&self, reject: bool) {
@@ -378,6 +383,9 @@ impl RequestBudget for Hold {
         disposition: BudgetDisposition,
     ) -> ModelFuture<'_, Result<(), SafeFailure>> {
         Box::pin(async move {
+            if self.host.fail_finish.swap(false, Ordering::SeqCst) {
+                return Err(host_failure("test_budget_finish_failed"));
+            }
             let mut evidence = self.host.evidence.lock().expect("test Host state");
             evidence
                 .holds

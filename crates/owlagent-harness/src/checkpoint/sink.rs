@@ -5,6 +5,7 @@ use std::{
 
 use owlagent_core::{CutId, HistoryScope, RunId, SafeFailure};
 use owlagent_model::ModelFuture;
+use owlagent_storage::{StoreError, state::StateBlobStore};
 use serde::{Deserialize, Serialize};
 
 use super::CheckpointCandidate;
@@ -87,6 +88,7 @@ pub enum CheckpointStatus {
 struct Diagnostic {
     latest: Option<Arc<CheckpointCandidate>>,
     statuses: BTreeMap<CutId, CheckpointStatus>,
+    local_pins: BTreeMap<CutId, Arc<dyn StateBlobStore>>,
 }
 
 #[derive(Clone, Default)]
@@ -126,9 +128,41 @@ impl CheckpointHandle {
             .collect()
     }
 
-    pub(crate) fn offered(&self, cut: &Arc<CheckpointCandidate>, has_sink: bool) {
+    /// Cut IDs with local-only pins, including superseded cuts whose retirement failed.
+    #[must_use]
+    pub fn local_pin_cuts(&self) -> Vec<CutId> {
+        self.diagnostic().local_pins.keys().cloned().collect()
+    }
+
+    /// Release a pin owned by a local-only diagnostic. Returns false for unpinned,
+    /// already retired, committed, or uncertain cuts. A retired diagnostic may no longer
+    /// have readable blob references. Replaced local diagnostics are retired automatically.
+    ///
+    /// # Errors
+    /// Returns the storage failure and retains the pin for a subsequent retirement attempt.
+    pub async fn retire_local(&self, cut: &CutId) -> Result<bool, StoreError> {
+        let store = self.diagnostic().local_pins.get(cut).cloned();
+        let Some(store) = store else { return Ok(false) };
+        store.release_pin(&super::blobs::pin_id(cut)).await?;
+        self.diagnostic().local_pins.remove(cut);
+        Ok(true)
+    }
+
+    pub(crate) fn offered(
+        &self,
+        cut: &Arc<CheckpointCandidate>,
+        has_sink: bool,
+        local_store: Option<Arc<dyn StateBlobStore>>,
+    ) -> Option<CutId> {
         let mut diagnostic = self.diagnostic();
-        diagnostic.latest = Some(cut.clone());
+        let previous = diagnostic
+            .latest
+            .replace(cut.clone())
+            .map(|prior| prior.cut_id().clone())
+            .filter(|id| diagnostic.local_pins.contains_key(id));
+        if let Some(store) = local_store {
+            diagnostic.local_pins.insert(cut.cut_id().clone(), store);
+        }
         diagnostic.statuses.insert(
             cut.cut_id().clone(),
             if has_sink {
@@ -137,6 +171,7 @@ impl CheckpointHandle {
                 CheckpointStatus::Local
             },
         );
+        previous
     }
 
     pub(crate) fn update(&self, cut: CutId, status: CheckpointStatus) {

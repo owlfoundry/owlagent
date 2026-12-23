@@ -64,11 +64,9 @@ impl UsageRecoveryHandle {
         saved: UsageCheckpoint,
         lineage: &LineageId,
         suspension: Option<&ProviderSuspension>,
-    ) -> Result<BudgetUsage, SafeFailure> {
-        let ledger = Ledger::restore(saved, lineage, suspension)?;
-        let baseline = ledger.totals();
-        *self.lock() = ledger;
-        Ok(baseline)
+    ) -> Result<(), SafeFailure> {
+        *self.lock() = Ledger::restore(saved, lineage, suspension)?;
+        Ok(())
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
@@ -105,6 +103,10 @@ pub(crate) const RECORD_RESERVATION: usize = 256 * 1024;
 
 impl Ledger {
     fn new(usage_id: UsageId) -> Self {
+        Self::try_new(usage_id).expect("bounded fresh usage scope")
+    }
+
+    fn try_new(usage_id: UsageId) -> Option<Self> {
         let snapshot = UsageSnapshot {
             scope: UsageScope {
                 usage_id,
@@ -112,9 +114,8 @@ impl Ledger {
             },
             records: Vec::new(),
         };
-        let settled_bytes =
-            compact_bytes(&snapshot, MAX_USAGE_SNAPSHOT_BYTES).expect("bounded fresh scope") + 19;
-        Self {
+        let settled_bytes = compact_bytes(&snapshot, MAX_USAGE_SNAPSHOT_BYTES - 19)? + 19;
+        Some(Self {
             snapshot,
             acknowledged: 0,
             pending: PendingUsage::default(),
@@ -125,7 +126,7 @@ impl Ledger {
             settled_bytes,
             reserved_bytes: 0,
             open_with_records: 0,
-        }
+        })
     }
 
     pub(crate) fn reserve(
@@ -247,27 +248,49 @@ impl Ledger {
     }
 
     pub(crate) fn totals(&self) -> BudgetUsage {
+        self.totals_since(0, None)
+    }
+
+    pub(crate) fn totals_since(
+        &self,
+        after: u64,
+        resumed: Option<&(ContributionKey, Usage)>,
+    ) -> BudgetUsage {
         let gap = self.pending.accounting_gap.as_ref();
-        let mut records = self
-            .snapshot
-            .records
-            .iter()
-            .filter(|record| gap.is_none_or(|evidence| record.key != evidence.binding.contribution))
-            .map(|record| record.usage.counts)
-            .chain(gap.into_iter().map(|evidence| evidence.usage.usage.counts));
-        let requests = self.snapshot.records.len() as u64
-            + u64::from(gap.is_some_and(|evidence| {
-                !self
-                    .last_changed
-                    .contains_key(&evidence.binding.contribution)
-            }));
-        let Some(first) = records.next() else {
-            return BudgetUsage::default();
-        };
-        BudgetUsage {
-            requests,
-            tokens: records.fold(first, sum),
+        let records = self
+            .last_changed
+            .values()
+            .filter_map(|&(position, index, _)| {
+                let record = &self.snapshot.records[index];
+                (position > after && gap.is_none_or(|gap| record.key != gap.binding.contribution))
+                    .then_some((&record.key, record.usage.counts))
+            });
+        let mut usage = BudgetUsage::default();
+        let mut counted = false;
+        for (key, counts) in
+            records.chain(gap.map(|gap| (&gap.binding.contribution, gap.usage.usage.counts)))
+        {
+            let delta = run_counts(key, counts, resumed);
+            usage.requests += u64::from(resumed.is_none_or(|(resumed, _)| resumed != key));
+            usage.tokens = if counted {
+                sum(usage.tokens, delta)
+            } else {
+                delta
+            };
+            counted = true;
         }
+        usage
+    }
+}
+
+pub(crate) fn run_counts(
+    key: &ContributionKey,
+    counts: Usage,
+    resumed: Option<&(ContributionKey, Usage)>,
+) -> Usage {
+    match resumed {
+        Some((original, baseline)) if original == key => counts.since(baseline),
+        _ => counts,
     }
 }
 
@@ -478,10 +501,14 @@ pub(crate) struct UsageCheckpoint {
     provisional: Option<DetachedEvidence>,
     accounting_gap: Option<DetachedEvidence>,
     unfenced: Vec<(GenerationBinding, Option<ModelCallId>)>,
-    pub(crate) generation: Option<GenerationAccounting>,
+    generation: Option<GenerationAccounting>,
 }
 
 impl UsageCheckpoint {
+    pub(crate) fn pricing_basis(&self) -> Option<&PricingBasis> {
+        self.generation.as_ref()?.pricing.as_ref()
+    }
+
     pub(crate) fn snapshot(&self) -> &UsageSnapshot {
         &self.snapshot
     }
@@ -661,7 +688,8 @@ impl Ledger {
         {
             return Err(invalid());
         }
-        let mut ledger = Self::new(saved.snapshot.scope.usage_id.clone());
+        let mut ledger =
+            Self::try_new(saved.snapshot.scope.usage_id.clone()).ok_or_else(invalid)?;
         ledger.call_ids = std::mem::take(&mut saved.calls).into_iter().collect();
         for (index, (record, last)) in saved.snapshot.records.iter().zip(positions).enumerate() {
             let bytes = compact_bytes(record, RECORD_RESERVATION - 1).ok_or_else(invalid)? + 1;

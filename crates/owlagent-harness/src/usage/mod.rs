@@ -12,6 +12,6 @@ pub use reporting::{
 pub(crate) use context::measure;
 pub(crate) use ledger::{
     GenerationAccounting, PricingBasis, RECORD_RESERVATION, UsageCheckpoint, compact_bytes,
-    usage_resume_required,
+    run_counts, usage_resume_required,
 };
 pub(crate) use reporting::{Reporters, Reporting, display_chunks};

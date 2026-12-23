@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use owlagent_core::{CutId, InputKey, SafeFailure};
+use owlagent_core::{CutId, FrontierEvidence, InputKey, SafeFailure};
 use owlagent_storage::state::StateBlobStore;
 use tokio::time::{Instant, timeout_at};
 
@@ -60,7 +60,11 @@ impl BoundaryBindings {
                 "Checkpoint publication requires a valid Host writer selection.",
             ));
         }
-        if self.compatibility.as_ref().is_some_and(|key| !key.valid()) {
+        if self
+            .compatibility
+            .as_ref()
+            .map_or(self.sink.is_some(), |key| !key.valid())
+        {
             return Err(binding_failure(
                 "checkpoint_compatibility_invalid",
                 "Checkpoint revisions must identify the definition and output contract.",
@@ -120,6 +124,19 @@ impl BoundaryDelivery {
         let cut_id = CutId::new(uuid::Uuid::new_v4().to_string());
         let pin = blobs::pin_id(&cut_id);
         let bindings = &run.checkpoint;
+        if bindings.sink.is_some()
+            && matches!(
+                state.history_evidence,
+                Some(FrontierEvidence::ProviderSuspended { .. })
+            )
+            && state.usage.pricing_basis().is_none()
+        {
+            let result =
+                Publication::Rejected(state_failure("checkpoint_pricing_revision_required"));
+            self.handle
+                .update(cut_id, CheckpointStatus::Settled(result.clone()));
+            return result;
+        }
         let store = bindings.store.as_deref();
         let local;
         let selection = if let Some(selection) = &bindings.selection {
@@ -134,6 +151,9 @@ impl BoundaryDelivery {
             };
             &local
         };
+        let local_external =
+            run.configuration.checkpoint_blobs == super::CheckpointBlobs::RequireStore;
+        let externalize = bindings.sink.is_some() || local_external;
         let deadline = Instant::now() + BOUNDARY_BUDGET;
         let seal = async {
             let refs = blobs::seal(
@@ -141,7 +161,8 @@ impl BoundaryDelivery {
                 &pin,
                 store,
                 &bindings.active_codecs,
-                run.configuration.checkpoint_blobs == super::CheckpointBlobs::RequireStore,
+                externalize,
+                local_external,
             )
             .await?;
             CheckpointCandidate::sealed(
@@ -162,7 +183,9 @@ impl BoundaryDelivery {
                 let publication = Publication::Rejected(failure);
                 self.handle
                     .update(cut_id, CheckpointStatus::Settled(publication.clone()));
-                retire(store, &pin).await;
+                if externalize {
+                    retire(store, &pin).await;
+                }
                 return publication;
             }
             Ok(Err(SealError::Unknown(failure))) => return self.unknown(cut_id, None, failure),
@@ -174,11 +197,36 @@ impl BoundaryDelivery {
                 );
             }
         };
-        self.handle.offered(&cut, bindings.sink.is_some());
+        let local_store = if bindings.sink.is_none() && local_external && !cut.refs().is_empty() {
+            bindings.store.clone()
+        } else {
+            None
+        };
+        if let Some(previous) = self
+            .handle
+            .offered(&cut, bindings.sink.is_some(), local_store)
+        {
+            let _ = timeout_at(
+                Instant::now() + BOUNDARY_BUDGET,
+                self.handle.retire_local(&previous),
+            )
+            .await;
+        }
         let Some(sink) = &bindings.sink else {
             // Local diagnostics are never represented as a Host receipt.
             return Publication::Declined;
         };
+        self.publish(sink.as_ref(), cut, store, required).await
+    }
+
+    async fn publish(
+        &self,
+        sink: &dyn BoundarySink,
+        cut: Arc<CheckpointCandidate>,
+        store: Option<&dyn StateBlobStore>,
+        required: bool,
+    ) -> Publication {
+        let cut_id = cut.cut_id().clone();
         let mut result = normalize(
             timeout_at(Instant::now() + BOUNDARY_BUDGET, sink.publish(cut.clone()))
                 .await
@@ -200,7 +248,7 @@ impl BoundaryDelivery {
             return self.unknown(cut_id, Some(cut), failure);
         }
         if matches!(result, Publication::Declined | Publication::Rejected(_)) {
-            retire(store, &pin).await;
+            retire(store, &blobs::pin_id(&cut_id)).await;
         }
         self.handle
             .update(cut_id, CheckpointStatus::Settled(result.clone()));

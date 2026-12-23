@@ -36,11 +36,16 @@ publish immutable candidates with a Host writer. Configure required acknowledgem
 `BoundaryKind` in `HostConfiguration`. The sink owns compare-and-swap and must distinguish
 proof that a cut was not committed from an uncertain result. Retain `stream.checkpoint()`
 (or use `result.checkpoint`) for sealed candidates and their individual publication status.
-A candidate without a Host receipt is not proof of a durable commit.
+A candidate without a Host receipt is not proof of a durable commit. A sink requires stable
+compatibility keys; a custom pricing policy also needs a revision to publish a resumable
+provider suspension.
 
 Bind a Run-level `StateBlobStore` for private byte dependencies. Without it, new private
 values can be inline unless the Host requires external storage. Existing references must be
-loaded and verified; an externalization failure never falls back to inline data.
+loaded and verified; an externalization failure never falls back to inline data. Diagnostics
+without a sink leave new bytes inline unless external storage is required. Forced external
+local diagnostics retire replaced pins. A Host can inspect `local_pin_cuts()` and release
+remaining local pins with `retire_local()` without affecting durable or uncertain offers.
 
 Use `Agent::stream_from` or `Agent::run_from` (or the erased equivalents) with a Host-selected
 cut, a successor writer, and a live `RestoreAuthority`. Completed cuts require a new input.

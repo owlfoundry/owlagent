@@ -9,15 +9,19 @@ use super::{Format, state_failure};
 struct SuspensionEnvelope<T> {
     version: Format,
     suspension: T,
+    #[serde(default)]
+    public_parts: BTreeMap<owlagent_model::PartId, bool>,
 }
 
 pub(crate) fn suspension_tail(
     scope: &HistoryScope,
     suspension: &ProviderSuspension,
+    public_parts: BTreeMap<owlagent_model::PartId, bool>,
 ) -> Result<FrontierEvidence, SafeFailure> {
     let bytes = serde_json::to_vec(&SuspensionEnvelope {
         version: Format,
         suspension,
+        public_parts,
     })
     .map_err(|_| state_failure("checkpoint_suspension_invalid"))?;
     Ok(FrontierEvidence::ProviderSuspended {
@@ -113,6 +117,7 @@ pub(crate) async fn hydrate_input(run: &LiveRun, input: &mut RunInput) -> Result
 pub(crate) struct DetachedRestore {
     pub(crate) state: HarnessState,
     pub(crate) suspension: Option<Box<ProviderSuspension>>,
+    pub(crate) public_parts: BTreeMap<owlagent_model::PartId, bool>,
 }
 
 pub(crate) async fn prepare(
@@ -172,11 +177,12 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
         ));
     }
     let suspension = decode_suspension(&state)?;
-    if let Some(suspension) = suspension.as_ref() {
+    if let Some(envelope) = suspension.as_ref() {
+        let suspension = &envelope.suspension;
+        let pricing = state.usage.pricing_basis();
         if !request.resume_usage
-            || state.usage.generation.as_ref().is_none_or(|saved| {
-                saved.pricing.is_none() || saved.pricing != run.configuration.checkpoint_pricing()
-            })
+            || pricing.is_none()
+            || pricing != run.configuration.checkpoint_pricing().as_ref()
             || !run
                 .model
                 .profile
@@ -208,10 +214,19 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     blobs::load_refs(store, &dependencies)
         .await
         .map_err(|_| invalid())?;
-    Ok(DetachedRestore { state, suspension })
+    let (suspension, public_parts) = suspension.map_or_else(Default::default, |envelope| {
+        (Some(envelope.suspension), envelope.public_parts)
+    });
+    Ok(DetachedRestore {
+        state,
+        suspension,
+        public_parts,
+    })
 }
 
-fn decode_suspension(state: &HarnessState) -> Result<Option<Box<ProviderSuspension>>, SafeFailure> {
+fn decode_suspension(
+    state: &HarnessState,
+) -> Result<Option<SuspensionEnvelope<Box<ProviderSuspension>>>, SafeFailure> {
     let Some(FrontierEvidence::ProviderSuspended {
         call_id,
         origin,
@@ -223,9 +238,9 @@ fn decode_suspension(state: &HarnessState) -> Result<Option<Box<ProviderSuspensi
         return Ok(None);
     };
     let invalid = || state_failure("checkpoint_suspension_invalid");
-    let SuspensionEnvelope { suspension, .. } =
-        serde_json::from_slice::<SuspensionEnvelope<Box<ProviderSuspension>>>(bytes)
-            .map_err(|_| invalid())?;
+    let envelope = serde_json::from_slice::<SuspensionEnvelope<Box<ProviderSuspension>>>(bytes)
+        .map_err(|_| invalid())?;
+    let suspension = &envelope.suspension;
     if suspension.call_id() != call_id
         || suspension.origin() != origin
         || &suspension.contribution().usage_id != usage_id
@@ -238,7 +253,7 @@ fn decode_suspension(state: &HarnessState) -> Result<Option<Box<ProviderSuspensi
     }
     // The Model's decoder rejects noncanonical open parts, including embedded blob references.
     StreamAssembler::from_state(suspension.assembler().clone()).map_err(|_| invalid())?;
-    Ok(Some(suspension))
+    Ok(Some(envelope))
 }
 
 pub(crate) async fn rebind(
