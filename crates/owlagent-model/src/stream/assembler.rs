@@ -13,7 +13,9 @@ use owlagent_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ModelStreamEvent, PartDelta, PartId, PartKind, PartValue, ReplayBytes};
+use super::{
+    ModelStreamEvent, PartDelta, PartId, PartKind, PartValue, REPLAY_BINDING, ReplayBytes,
+};
 use crate::{
     failure,
     projection::{Groups, remap_range, restricted_origin, restricted_range, retained_offsets},
@@ -295,7 +297,7 @@ impl StreamAssembler {
                 }
                 Ok(())
             }
-            PartDelta::Private(ReplayBytes(Some(bytes))) if private_kind(&slot.kind) => {
+            PartDelta::Private(ReplayBytes(Some(bytes), None)) if private_kind(&slot.kind) => {
                 match buffer {
                     Buffer::Empty => *buffer = Buffer::Private(bytes.to_vec()),
                     Buffer::Private(prior) => prior.extend_from_slice(bytes),
@@ -369,12 +371,15 @@ impl StreamAssembler {
                 ResponsePart::PrivateReasoning(PrivateReasoningPart {
                     origin: origin(),
                     payload: read_private(buffer, value)?,
-                    annotations: reasoning_annotations(
-                        match slot.kind {
-                            PartKind::PrivateReasoningItem { item } => Some(item),
-                            _ => None,
-                        },
-                        None,
+                    annotations: replay_annotations(
+                        value,
+                        reasoning_annotations(
+                            match slot.kind {
+                                PartKind::PrivateReasoningItem { item } => Some(item),
+                                _ => None,
+                            },
+                            None,
+                        ),
                     ),
                 })
             }
@@ -383,7 +388,7 @@ impl StreamAssembler {
                     origin: origin(),
                     associated_parts: *associated_parts,
                     signature: read_private(buffer, value)?,
-                    annotations: annotations(),
+                    annotations: replay_annotations(value, annotations()),
                 })
             }
             PartKind::OpaqueReplayArtifact {
@@ -665,8 +670,11 @@ fn checkpoint_value(part: &ResponsePart) -> Result<Option<PartValue>, SafeFailur
             })
         })
     };
-    let private = |value: &BytesValue| match value {
-        BytesValue::Inline(bytes) => Ok(PartValue::Private(ReplayBytes::new(bytes.clone()))),
+    let private = |value: &BytesValue, annotations: &Annotations| match value {
+        BytesValue::Inline(bytes) => Ok(PartValue::Private(ReplayBytes(
+            Some(bytes.clone()),
+            annotations.get(REPLAY_BINDING).cloned(),
+        ))),
         BytesValue::Ref(_) => Err(protocol("invalid_assembler_state")),
     };
     let value = match part {
@@ -679,9 +687,9 @@ fn checkpoint_value(part: &ResponsePart) -> Result<Option<PartValue>, SafeFailur
         | ResponsePart::ReasoningSummary { text, .. } => PartValue::Text(text.clone()),
         ResponsePart::Content(Content::Structured { value, .. }) => PartValue::Json(value.clone()),
         ResponsePart::Content(media) => PartValue::Content(media.clone()),
-        ResponsePart::PrivateReasoning(part) => private(&part.payload)?,
-        ResponsePart::ThoughtSignature(part) => private(&part.signature)?,
-        ResponsePart::OpaqueReplayArtifact(part) => private(&part.payload)?,
+        ResponsePart::PrivateReasoning(part) => private(&part.payload, &part.annotations)?,
+        ResponsePart::ThoughtSignature(part) => private(&part.signature, &part.annotations)?,
+        ResponsePart::OpaqueReplayArtifact(part) => private(&part.payload, &part.annotations)?,
         ResponsePart::PublicEncryptedReasoning(part) => {
             PartValue::Text(part.encrypted_value.clone())
         }
@@ -820,6 +828,13 @@ fn read_arguments(
     }))
 }
 
+fn replay_annotations(value: Option<&PartValue>, mut annotations: Annotations) -> Annotations {
+    if let Some(PartValue::Private(ReplayBytes(_, Some(binding)))) = value {
+        annotations.insert(REPLAY_BINDING.into(), binding.clone());
+    }
+    annotations
+}
+
 fn read_private(buffer: &Buffer, value: Option<&PartValue>) -> Result<BytesValue, SafeFailure> {
     let streamed = if let Buffer::Private(value) = buffer {
         Some(value.as_slice())
@@ -827,7 +842,7 @@ fn read_private(buffer: &Buffer, value: Option<&PartValue>) -> Result<BytesValue
         None
     };
     let final_value = match value {
-        Some(PartValue::Private(ReplayBytes(Some(value)))) => Some(value.as_ref()),
+        Some(PartValue::Private(ReplayBytes(Some(value), _))) => Some(value.as_ref()),
         None => None,
         _ => return Err(protocol("mismatched_part_final")),
     };

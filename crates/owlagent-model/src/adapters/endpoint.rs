@@ -149,6 +149,12 @@ impl BoundEndpoint {
         })
     }
 
+    /// `GenerateContent` requires this fixed protocol query. Endpoint input still cannot supply one.
+    pub(super) fn with_sse_query(mut self) -> Self {
+        self.target.url.set_query(Some("alt=sse"));
+        self
+    }
+
     pub(super) const fn via_proxy(&self) -> bool {
         self.via_proxy
     }

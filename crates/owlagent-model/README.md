@@ -17,6 +17,18 @@ Host credential source. `EndpointPolicy` applies the Host's destination and prox
 `ResponsesTransport::PreferWsAllowHttp` can switch transports before create only with a current
 Host reuse authorization. The stream reports its actual transport and observed service tier.
 
+`adapters::anthropic::AnthropicMessages` binds the Messages endpoint and a scoped `x-api-key`
+source. `adapters::google::GoogleGenerateContent` binds either Generative Language with
+`x-goog-api-key`, or a named Vertex deployment with Host-supplied Bearer authorization. Prepare
+with the adapter's bound profile: it records the exact API family, endpoint, account, and model.
+The credential scope returned by the Host must match that account. Each adapter uses the same
+admission, endpoint policy, and streaming evidence boundary as the OpenAI adapters.
+
+For private reasoning replay, retain the accepted response's `StreamMetadata.origin` in
+`ReplayRequirements.response_origins`. The adapter preserves eligible provider blocks and rejects
+missing or changed required replay material. The Host authorizes media URLs for the selected
+route; the adapters pass locators through without downloading them.
+
 `ModelFallback` retries configured availability rejections on an explicitly selected route.
 `SelfHealingModel` repairs at most one exact, effective wire incompatibility per request. Both
 operate before exposing a stream and obtain fresh admission from a Host-reprojected binding.
