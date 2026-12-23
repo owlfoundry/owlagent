@@ -6,26 +6,30 @@ OwlAgent uses the stable Rust toolchain defined in `rust-toolchain.toml`, GNU Ma
 
 New files must be visible to Git for `make lint`; stage them with `git add -N <paths>` or stage the intended content before linting. If a hook reformats a file, review the change, stage the corrected content as appropriate, and rerun the checks.
 
-| Command               | Checks                                                                |
-| --------------------- | --------------------------------------------------------------------- |
-| `make rust-check`     | Rust formatting and Clippy with all features and targets              |
-| `make rust-test`      | Workspace tests with default features disabled and with all features  |
-| `make test-scripts`   | PR title, CI dispatch and gating, and release tooling                 |
-| `make release-check`  | Development versions and local packaging for all seven crates         |
-| `make deny`           | Advisories, allowed licenses, dependency bans, and sources            |
-| `make lint`           | Repository pre-commit hooks, Markdown, and formatting                 |
-| `make lint-workflows` | GitHub Actions workflow syntax and embedded shell checks in Docker    |
-| `make docs-install`   | Install VitePress and Wrangler from the docs lockfile                 |
-| `make docs-dev`       | Serve the local bilingual VitePress site                              |
-| `make docs-build`     | Build the bilingual static site                                       |
-| `make docs-check`     | Verify built HTML, sitemap, robots, Preview cleanup and Worker bundle |
-| `make check`          | All local checks                                                      |
+| Command               | Checks                                                                          |
+| --------------------- | ------------------------------------------------------------------------------- |
+| `make rust-check`     | Rust formatting and Clippy with all features and targets                        |
+| `make rust-test`      | Workspace tests with default features disabled and with all features            |
+| `make bench`          | Optimized workspace benchmarks with per-operation timing and 1×/4× scale ratios |
+| `make test-scripts`   | PR title, CI dispatch and gating, and release tooling                           |
+| `make release-check`  | Development versions and local packaging for all seven crates                   |
+| `make deny`           | Advisories, allowed licenses, dependency bans, and sources                      |
+| `make lint`           | Repository pre-commit hooks, Markdown, and formatting                           |
+| `make lint-workflows` | GitHub Actions workflow syntax and embedded shell checks in Docker              |
+| `make docs-install`   | Install VitePress and Wrangler from the docs lockfile                           |
+| `make docs-dev`       | Serve the local bilingual VitePress site                                        |
+| `make docs-build`     | Build the bilingual static site                                                 |
+| `make docs-check`     | Verify built HTML, sitemap, robots, Preview cleanup and Worker bundle           |
+| `make check`          | All local checks                                                                |
 
 ## CI coverage
 
 Repository hygiene and workflow lint run on every Repository CI event. Rust inputs run formatting, Clippy, both workspace test builds on Linux, and dependency policy checks. Inputs that can affect crate archives also run local packaging without verification builds or publication.
 
 Pull requests add macOS and Windows tests for workspace build inputs, envd and storage crates, and Harness environment, browser, MCP, ACP, and process modules. Other Rust changes receive native coverage on the next `main` push that touches Rust inputs. CI dispatch changes, weekly runs, and manual Repository CI runs exercise the full matrix.
+
+Scheduled and manual Repository CI runs also publish benchmark measurements in their run summary.
+Benchmark execution does not gate pull requests; the Rust checks compile and lint every bench target.
 
 ## Writing issues and pull requests
 

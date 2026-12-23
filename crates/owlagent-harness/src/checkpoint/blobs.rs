@@ -183,7 +183,7 @@ pub(crate) async fn seal(
                 "checkpoint_blob_store_required",
             )));
         }
-        load_refs(store, &refs).await?;
+        verify_refs(store, &refs).await?;
         return Ok(refs);
     };
     for value in mutable_values(state, |id| active.contains(id)) {
@@ -196,7 +196,7 @@ pub(crate) async fn seal(
     let refs = closure(state).map_err(SealError::Definite)?;
     if !refs.is_empty() {
         external.pin(pin, &refs).await?;
-        load_refs(Some(external), &refs).await?;
+        verify_refs(Some(external), &refs).await?;
     }
     Ok(refs)
 }
@@ -210,20 +210,26 @@ fn verify(reference: &BlobRef, bytes: &Bytes) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(crate) async fn load_refs(
+async fn load_verified(
+    store: Option<&dyn StateBlobStore>,
+    reference: &BlobRef,
+) -> Result<Bytes, StoreError> {
+    let bytes = store
+        .ok_or(StoreError::Unavailable)?
+        .load(reference)
+        .await?;
+    verify(reference, &bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) async fn verify_refs(
     store: Option<&dyn StateBlobStore>,
     refs: &[BlobRef],
-) -> Result<BTreeMap<String, Bytes>, StoreError> {
-    let mut loaded = BTreeMap::new();
+) -> Result<(), StoreError> {
     for reference in refs {
-        let bytes = store
-            .ok_or(StoreError::Unavailable)?
-            .load(reference)
-            .await?;
-        verify(reference, &bytes)?;
-        loaded.insert(reference.locator.clone(), bytes);
+        load_verified(store, reference).await?;
     }
-    Ok(loaded)
+    Ok(())
 }
 
 fn mutable_values(
@@ -242,14 +248,32 @@ fn mutable_values(
     values
 }
 
-pub(crate) fn hydrate(
+pub(crate) async fn hydrate(
     state: &mut HarnessState,
-    loaded: &BTreeMap<String, Bytes>,
+    store: Option<&dyn StateBlobStore>,
+    refs: &[BlobRef],
     active: &[CapabilityId],
-) {
+) -> Result<(), StoreError> {
+    let mut targets = BTreeMap::<_, Vec<_>>::new();
     for value in mutable_values(state, |id| active.contains(id)) {
         if let BytesValue::Ref(reference) = value {
-            *value = BytesValue::Inline(loaded[&reference.locator].clone());
+            targets
+                .entry(reference.locator.clone())
+                .or_default()
+                .push(value);
         }
+    }
+    for reference in refs {
+        let bytes = load_verified(store, reference).await?;
+        if let Some(values) = targets.remove(&reference.locator) {
+            for value in values {
+                *value = BytesValue::Inline(bytes.clone());
+            }
+        }
+    }
+    if targets.is_empty() {
+        Ok(())
+    } else {
+        Err(StoreError::Integrity)
     }
 }

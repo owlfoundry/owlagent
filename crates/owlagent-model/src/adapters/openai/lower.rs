@@ -174,10 +174,7 @@ fn prefix_digest(prepared: &PreparedModelRequest, through: usize) -> Result<[u8;
                 .messages
                 .get(..through)
                 .ok_or_else(invalid)?,
-            prepared
-                .canonical_digests()
-                .get(..through)
-                .ok_or_else(invalid)?,
+            prepared.canonical_digests(through)?,
             ResponsesInstructions(prepared),
             prepared.tools(),
             prepared.output(),

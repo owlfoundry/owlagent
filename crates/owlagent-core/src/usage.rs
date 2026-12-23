@@ -823,6 +823,37 @@ pub fn text_characters(text: &str) -> usize {
     text.chars().count()
 }
 
+#[derive(Default)]
+struct Utf8CharCountWriter(usize);
+
+impl io::Write for Utf8CharCountWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // JSON is valid UTF-8. Each scalar contributes exactly one non-continuation
+        // byte, even when the serializer splits a scalar across writes.
+        self.0 = self
+            .0
+            .checked_add(bytes.iter().filter(|&&byte| byte & 0xc0 != 0x80).count())
+            .ok_or_else(|| io::Error::other("context measurement counter exhausted"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_characters(value: &serde_json::Value) -> Result<usize, ContextMeasurementError> {
+    let mut writer = Utf8CharCountWriter::default();
+    serde_json::to_writer(&mut writer, value).map_err(|error| {
+        if error.is_io() {
+            ContextMeasurementError::LimitExceeded
+        } else {
+            error.into()
+        }
+    })?;
+    Ok(writer.0)
+}
+
 impl ContextBreakdown {
     /// Measures final projected occurrences; the same version is counted once per provenance group.
     /// Text without version evidence still counts as an occurrence.
@@ -844,11 +875,11 @@ impl ContextBreakdown {
                 ContextTextKind::Text(text) => text_characters(text),
                 ContextTextKind::Arguments(value) => {
                     increment(&mut breakdown.arguments)?;
-                    text_characters(&serde_json::to_string(value)?)
+                    json_characters(value)?
                 }
                 ContextTextKind::Result(value) => {
                     increment(&mut breakdown.results)?;
-                    text_characters(&serde_json::to_string(value)?)
+                    json_characters(value)?
                 }
             };
             let counts = breakdown.group_mut(occurrence.group);
@@ -895,4 +926,27 @@ fn increment(counter: &mut u32) -> Result<(), ContextMeasurementError> {
         .checked_add(1)
         .ok_or(ContextMeasurementError::LimitExceeded)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod character_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn streamed_json_counts_escaped_and_multibyte_text() {
+        let value = serde_json::json!({"é🚀": ["中\n\"\\", 7, null]});
+        assert_eq!(
+            json_characters(&value).unwrap(),
+            value.to_string().chars().count()
+        );
+        let mut split = Utf8CharCountWriter::default();
+        for byte in "aé中🚀".as_bytes() {
+            split.write_all(std::slice::from_ref(byte)).unwrap();
+        }
+        assert_eq!(split.0, 4);
+        let mut full = Utf8CharCountWriter(usize::MAX);
+        assert!(full.write_all(b"a").is_err());
+        assert_eq!(full.0, usize::MAX);
+    }
 }

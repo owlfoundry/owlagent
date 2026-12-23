@@ -31,3 +31,7 @@ tokio = { workspace = true, features = ["net", "process", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "eip_codec"
+harness = false

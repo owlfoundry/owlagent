@@ -184,18 +184,11 @@ impl Directory {
     fn write_index<I: Serialize>(&mut self, index: &I) -> Result<(), StoreError> {
         let destination = self.namespace.join(MANIFEST);
         regular_file(&destination)?;
-        let index_sha256 = index_digest(index)?;
         let staged = stage_file(&self.namespace, |file| {
             let mut writer = BufWriter::new(file);
-            serde_json::to_writer(
-                &mut writer,
-                &Manifest {
-                    version: VERSION,
-                    index,
-                    index_sha256,
-                },
-            )
-            .map_err(|_| StoreError::Io)?;
+            write!(&mut writer, "{{\"version\":{VERSION},\"index\":").map_err(io_failure)?;
+            let index_sha256 = write_index_digest(&mut writer, index)?;
+            write!(&mut writer, ",\"index_sha256\":\"{index_sha256}\"}}").map_err(io_failure)?;
             writer.flush().map_err(io_failure)
         })?;
         #[cfg(test)]
@@ -263,6 +256,9 @@ impl Payloads for Directory {
     fn read(&self, key: &str, len: u64, sha256: &str) -> Result<Bytes, StoreError> {
         let file = self.open_payload(key, len)?;
         let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::try_from(len).map_err(|_| StoreError::Io)?)
+            .map_err(|_| StoreError::Io)?;
         (&file)
             .take(len)
             .read_to_end(&mut bytes)
@@ -344,22 +340,39 @@ impl Payloads for Directory {
 // damage to valid JSON as well as parse failures, including changes to pin and
 // issuance counters. Directory ownership still supplies the trust boundary.
 fn index_digest(index: &impl Serialize) -> Result<String, StoreError> {
-    struct DigestWriter(Sha256);
+    write_index_digest(io::sink(), index)
+}
 
-    impl Write for DigestWriter {
+fn write_index_digest(writer: impl Write, index: &impl Serialize) -> Result<String, StoreError> {
+    struct DigestWriter<W> {
+        writer: W,
+        digest: Sha256,
+    }
+
+    impl<W: Write> Write for DigestWriter<W> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
+            let written = self.writer.write(bytes)?;
+            self.digest.update(&bytes[..written]);
+            Ok(written)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            self.writer.flush()
         }
     }
 
-    let mut writer = DigestWriter(Sha256::new());
-    serde_json::to_writer(&mut writer, index).map_err(|_| StoreError::Integrity)?;
-    Ok(hex::encode(writer.0.finalize()))
+    let mut writer = DigestWriter {
+        writer,
+        digest: Sha256::new(),
+    };
+    serde_json::to_writer(&mut writer, index).map_err(|error| {
+        if error.is_io() {
+            StoreError::Io
+        } else {
+            StoreError::Integrity
+        }
+    })?;
+    Ok(hex::encode(writer.digest.finalize()))
 }
 
 fn check_directories(path: &Path, create: bool) -> Result<(), StoreError> {

@@ -23,7 +23,7 @@ use crate::{
     AdmissionGuard, BudgetDisposition, DispatchEvidence, FinishReason, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
     GenerationPath, Metadata, ModelCapabilities, ModelProfile, NativeEffectEvidence, PartDelta,
-    PartKind, PartValue, PreDispatchReuseProof, PreparedModelRequest, ProviderEvent,
+    PartId, PartKind, PartValue, PreDispatchReuseProof, PreparedModelRequest, ProviderEvent,
     ProviderSuspension, StreamAssembler, Support, failure,
     stream::{ModelStreamEvent, ReplayBytes, protocol},
 };
@@ -823,34 +823,34 @@ impl ModelStream {
 
     fn completed(&mut self, reason: FinishReason, safe_detail: Option<String>) {
         let parts = if reason.truncated() {
-            Ok(self.assembler.interrupted_parts())
+            self.assembler.interrupted_parts()
         } else {
-            self.assembler.complete_parts()
+            match self.assembler.take_complete_parts() {
+                Ok(parts) => parts,
+                Err(failure) => return self.interrupt(failure),
+            }
         };
-        match parts {
-            Ok(parts) => self.finish(
-                ModelStreamEvent::Finished {
-                    reason,
-                    safe_detail: safe_detail.clone(),
-                },
-                StreamDisposition::Completed(Box::new(ResponseCandidate {
-                    id: self
-                        .guard
-                        .as_ref()
-                        .expect("live guard")
-                        .evidence()
-                        .binding
-                        .response
-                        .clone(),
-                    metadata: self.metadata.clone(),
-                    parts,
-                    finish_reason: reason,
-                    safe_detail,
-                    usage: self.usage.usage().clone(),
-                })),
-            ),
-            Err(failure) => self.interrupt(failure),
-        }
+        self.finish(
+            ModelStreamEvent::Finished {
+                reason,
+                safe_detail: safe_detail.clone(),
+            },
+            StreamDisposition::Completed(Box::new(ResponseCandidate {
+                id: self
+                    .guard
+                    .as_ref()
+                    .expect("live guard")
+                    .evidence()
+                    .binding
+                    .response
+                    .clone(),
+                metadata: self.metadata.clone(),
+                parts,
+                finish_reason: reason,
+                safe_detail,
+                usage: self.usage.usage().clone(),
+            })),
+        );
     }
 
     fn apply(&mut self, event: ProviderEvent) -> Option<ModelStreamEvent> {
@@ -861,7 +861,7 @@ impl ModelStream {
         match event {
             ProviderEvent::PartStart { id, kind } => {
                 if matches!(kind, PartKind::NativeCall { .. }) {
-                    self.update_native_evidence();
+                    self.update_native_evidence(id);
                 }
                 Some(ModelStreamEvent::PartStart { id, kind })
             }
@@ -873,7 +873,7 @@ impl ModelStream {
             }
             ProviderEvent::PartEnd { id, mut value } => {
                 if self.assembler.is_native_part(id) {
-                    self.update_native_evidence();
+                    self.update_native_evidence(id);
                 }
                 if let Some(PartValue::Private(bytes)) = &mut value {
                     *bytes = ReplayBytes::REDACTED;
@@ -955,7 +955,7 @@ impl ModelStream {
 
     // Cancellation wins the public terminal, but the event already pulled may carry evidence.
     fn observe_cancelled_event(&mut self, event: ProviderEvent) {
-        let native = match event {
+        let id = match event {
             ProviderEvent::Metadata {
                 update,
                 usage,
@@ -968,17 +968,15 @@ impl ModelStream {
                 let _ = self.observe_usage(update);
                 return;
             }
-            ProviderEvent::PartStart { ref kind, .. } => {
-                matches!(
-                    kind,
-                    PartKind::NativeCall { .. } | PartKind::NativeResult { .. }
-                )
-            }
-            ProviderEvent::PartEnd { id, .. } => self.assembler.is_native_part(id),
-            _ => false,
+            ProviderEvent::PartStart {
+                id,
+                kind: PartKind::NativeCall { .. } | PartKind::NativeResult { .. },
+            } => id,
+            ProviderEvent::PartEnd { id, .. } if self.assembler.is_native_part(id) => id,
+            _ => return,
         };
-        if native && self.assembler.push(&event).is_ok() {
-            self.update_native_evidence();
+        if self.assembler.push(&event).is_ok() {
+            self.update_native_evidence(id);
         }
     }
 
@@ -1033,11 +1031,11 @@ impl ModelStream {
         Ok(())
     }
 
-    fn update_native_evidence(&mut self) {
+    fn update_native_evidence(&mut self, id: PartId) {
         self.guard
             .as_mut()
             .expect("live guard")
-            .observe_native(self.assembler.native_effects());
+            .observe_native(self.assembler.native_effect_for(id).cloned());
     }
 }
 

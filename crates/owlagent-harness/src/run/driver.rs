@@ -53,6 +53,7 @@ pub(super) struct RunDriver {
     pub(super) recovery: UsageRecoveryHandle,
     pub(super) issues: Vec<CleanupIssue>,
     pub(super) history: CanonicalHistory,
+    terminal_public_history: Option<CanonicalHistory>,
     tx: mpsc::Sender<Observed>,
     finish: oneshot::Sender<Finished>,
     sequence: u64,
@@ -109,6 +110,7 @@ impl RunDriver {
             recovery,
             issues: Vec::new(),
             history,
+            terminal_public_history: None,
             tx,
             finish,
             sequence: 0,
@@ -158,7 +160,9 @@ impl RunDriver {
                 outcome,
                 output,
                 public_view,
-                history: public_history(self.history),
+                history: self
+                    .terminal_public_history
+                    .unwrap_or_else(|| public_history(&self.history)),
                 usage,
                 usage_snapshot,
                 pending,
@@ -433,12 +437,19 @@ impl RunDriver {
             .recovery
             .lock()
             .checkpoint(self.reporting.uncertain.as_ref());
-        let mut state = HarnessState::with_usage(
-            self.history.clone(),
-            live.model.profile.clone(),
-            frontier,
-            usage,
-        );
+        let history = if matches!(frontier, Frontier::Terminal { .. }) {
+            // The terminal cut keeps the full private history. The only remaining reader
+            // of the live history is the public result, which needs a redacted projection.
+            self.terminal_public_history = Some(public_history(&self.history));
+            CanonicalHistory {
+                scope: self.history.scope.clone(),
+                messages: std::mem::take(&mut self.history.messages),
+            }
+        } else {
+            self.history.clone()
+        };
+        let mut state =
+            HarnessState::with_usage(history, live.model.profile.clone(), frontier, usage);
         state.capabilities = capabilities.clone();
         if let Some(ordering) = &live.execution.ordering {
             state.execution = ordering.snapshot();
@@ -891,7 +902,7 @@ impl RunDriver {
     }
 
     fn prepare(&self, live: &LiveRun) -> Result<PreparedModelRequest, SafeFailure> {
-        self.check_history()?;
+        // Preflight validates the starting frontier; later steps append driver-owned parts.
         let (output, fallback) = output::requirements(&self.definition);
         let instructions = if self.definition.instructions().is_empty() {
             Vec::new()
@@ -1041,43 +1052,61 @@ fn call_key(part: &ResponsePart) -> Option<(&CallKey, Option<EffectDisposition>)
     }
 }
 
-fn public_history(mut history: CanonicalHistory) -> CanonicalHistory {
-    fn public(content: &Content) -> bool {
-        matches!(
-            content,
-            Content::Text(_) | Content::Structured { .. } | Content::Speech { .. }
-        )
-    }
-    history.messages.retain_mut(|message| match message {
+fn public_content(content: &Content) -> bool {
+    matches!(
+        content,
+        Content::Text(_) | Content::Structured { .. } | Content::Speech { .. }
+    )
+}
+
+fn public_history(history: &CanonicalHistory) -> CanonicalHistory {
+    let messages = history.messages.iter().filter_map(|message| match message {
         Message::Response(response) => {
-            response.provider_response_id = None;
-            response.annotations.clear();
-            response
-                .parts
-                .retain(|part| matches!(part, ResponsePart::Content(content) if public(content)));
-            response.status != ResponseStatus::InterruptedPrefix || !response.parts.is_empty()
+            let parts: Vec<_> = response.parts.iter()
+                .filter(|part| matches!(part, ResponsePart::Content(content) if public_content(content)))
+                .cloned().collect();
+            (response.status != ResponseStatus::InterruptedPrefix || !parts.is_empty())
+                .then(|| Message::Response(ModelResponse {
+                    id: response.id.clone(), provider_response_id: None, status: response.status,
+                    parts, annotations: BTreeMap::new(),
+                }))
         }
-        Message::Request(request) => {
-            request.annotations.clear();
-            request.parts.retain_mut(|part| match part {
-                RequestPart::UserInput {
-                    content,
-                    annotations,
-                    ..
-                }
-                | RequestPart::RetryPrompt {
-                    content,
-                    annotations,
-                    ..
-                } => {
-                    annotations.clear();
-                    content.retain(public);
-                    true
-                }
-                _ => false,
-            });
-            true
-        }
-    });
-    history
+        Message::Request(request) => Some(Message::Request(ModelRequest {
+            parts: request.parts.iter().filter_map(public_request_part).collect(),
+            annotations: BTreeMap::new(),
+        })),
+    }).collect();
+    CanonicalHistory {
+        scope: history.scope.clone(),
+        messages,
+    }
+}
+
+fn public_request_part(part: &RequestPart) -> Option<RequestPart> {
+    let copy_content = |content: &[Content]| {
+        content
+            .iter()
+            .filter(|item| public_content(item))
+            .cloned()
+            .collect()
+    };
+    match part {
+        RequestPart::UserInput { input, content, .. } => Some(RequestPart::UserInput {
+            input: input.clone(),
+            content: copy_content(content),
+            annotations: BTreeMap::new(),
+        }),
+        RequestPart::RetryPrompt {
+            call,
+            source,
+            content,
+            ..
+        } => Some(RequestPart::RetryPrompt {
+            call: call.clone(),
+            source: *source,
+            content: copy_content(content),
+            annotations: BTreeMap::new(),
+        }),
+        _ => None,
+    }
 }

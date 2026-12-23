@@ -342,6 +342,12 @@ fn pinned_eipd_vectors_and_length_status_validation() {
         assert_eq!(frame.selectors, selectors);
         assert_eq!(frame.offset, case["offset"].as_u64().unwrap());
         assert_eq!(hex::encode(&frame.payload), case["payload_hex"]);
+        if !frame.payload.is_empty() {
+            assert_eq!(
+                frame.payload.as_ptr(),
+                wire[selectors.overhead()..].as_ptr()
+            );
+        }
         assert_eq!(
             frame.reset,
             (kind == Kind::Reset).then_some(ResetStatus::Source)
@@ -495,4 +501,23 @@ fn eipd_chunk_offset_overflow_is_rejected_with_selectors() {
         frame.encode(LIMITS.frame),
         Err(TransferError::Malformed)
     ));
+}
+
+#[test]
+fn esf1_owned_payload_shares_carrier_storage_and_consumes_one_record() {
+    let mut data = record(1, 3);
+    data.extend_from_slice(b"one");
+    data.extend(record(2, 3));
+    data.extend_from_slice(b"two");
+    let mut data = Bytes::from(data);
+    let first = data[esf1::HEADER_LEN..].as_ptr();
+    let mut parser = esf1::Parser::new(4).unwrap();
+    let frame = parser.push_bytes(&mut data).unwrap().unwrap();
+    assert_eq!(frame.jpeg.as_ptr(), first);
+    assert_eq!(frame.jpeg, "one");
+    let header_fragment = &mut data.split_to(7);
+    assert!(parser.push_bytes(header_fragment).unwrap().is_none());
+    let frame = parser.push_bytes(&mut data).unwrap().unwrap();
+    assert_eq!(frame.jpeg, "two");
+    assert_eq!(parser.finish(), Ok(()));
 }

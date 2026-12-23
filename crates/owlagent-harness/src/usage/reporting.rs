@@ -103,37 +103,37 @@ pub(crate) fn display_chunks(
     };
     let mut chunks = Vec::new();
     let mut chunk = empty();
+    let overhead = compact_bytes(&chunk, DISPLAY_BYTES);
+    let record_limit = overhead.map(|overhead| DISPLAY_BYTES - overhead);
+    let mut used = 0;
     for record in records {
-        if chunk.records.len() == DISPLAY_RECORDS {
-            chunks.push(std::mem::replace(&mut chunk, empty()));
-        }
-        chunk.records.push(DisplayUsageRecord {
+        let mut item = DisplayUsageRecord {
             record,
             context_omitted: false,
-        });
-        if compact_bytes(&chunk, DISPLAY_BYTES).is_some() {
-            continue;
-        }
-        let record = chunk.records.pop().expect("added display record");
-        if !chunk.records.is_empty() {
+        };
+        let size = record_limit.and_then(|limit| compact_bytes(&item, limit));
+        if !chunk.records.is_empty()
+            && (chunk.records.len() == DISPLAY_RECORDS
+                || size
+                    .zip(record_limit)
+                    .is_none_or(|(size, limit)| used + 1 + size > limit))
+        {
             chunks.push(std::mem::replace(&mut chunk, empty()));
+            used = 0;
         }
-        chunk.records.push(record);
-        if compact_bytes(&chunk, DISPLAY_BYTES).is_some() {
-            continue;
-        }
-        let item = &mut chunk.records[0];
-        item.context_omitted = item.record.context.take().is_some();
-        if compact_bytes(&chunk, DISPLAY_BYTES).is_none() {
-            let record = chunk
-                .records
-                .pop()
-                .expect("oversized display record")
-                .record;
+        let size = size.or_else(|| {
+            item.context_omitted = item.record.context.take().is_some();
+            item.context_omitted.then_some(())?;
+            compact_bytes(&item, record_limit?)
+        });
+        if let Some(size) = size {
+            used += usize::from(!chunk.records.is_empty()) + size;
+            chunk.records.push(item);
+        } else {
             chunks.push(UsageDisplay {
                 gap: Some(UsageDisplayGap {
-                    key: record.key,
-                    revision: record.revision,
+                    key: item.record.key,
+                    revision: item.record.revision,
                 }),
                 ..empty()
             });

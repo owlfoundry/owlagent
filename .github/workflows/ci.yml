@@ -92,6 +92,32 @@ jobs:
     if: needs.changes.outputs.docs == 'true'
     uses: ./.github/workflows/docs-check.yml
 
+  bench:
+    name: Performance benchmarks
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run workspace benchmarks
+        shell: bash
+        run: |
+          make bench | tee "$RUNNER_TEMP/bench.log"
+      - name: Summarize benchmark measurements
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '### Workspace performance benchmarks'
+            echo '```text'
+            if [[ -f "$RUNNER_TEMP/bench.log" ]]; then
+              sed -n '/^bench=/p' "$RUNNER_TEMP/bench.log"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   gate:
     name: CI Gate
     needs: [changes, hygiene, workflows, rust, docs]

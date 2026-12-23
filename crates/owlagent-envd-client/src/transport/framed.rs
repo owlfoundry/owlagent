@@ -89,10 +89,10 @@ impl Entry {
         }
     }
 
-    fn receive(&mut self, frame: Frame) {
+    fn receive(&mut self, frame: &Frame) {
         if self.reset != Cleanup::Open {
             if frame.kind == Kind::Reset {
-                self.reset = cleanup_status(&frame);
+                self.reset = cleanup_status(frame);
                 self.outgoing.clear();
                 if self.reset == Cleanup::Unconfirmed {
                     self.failure = Some(Error::CleanupUnconfirmed);
@@ -102,20 +102,22 @@ impl Entry {
         }
         if frame.payload.len() + frame.selectors.overhead() > self.limit
             || frame.kind == Kind::Credit && frame.offset > self.published
-            || self.wire.receive(&frame).is_err()
+            || self.wire.receive(frame).is_err()
         {
             self.failure = Some(Error::Transfer);
             self.reset(ResetStatus::Protocol);
             return;
         }
         match frame.kind {
-            Kind::Chunk => self.incoming.push_back((frame.payload, self.wire.total())),
+            Kind::Chunk => self
+                .incoming
+                .push_back((frame.payload.clone(), self.wire.total())),
             Kind::Reset => {
                 self.active.store(false, Ordering::Release);
                 self.incoming.clear();
                 self.outgoing.clear();
                 self.failure = Some(Error::Transfer);
-                self.reset = cleanup_status(&frame);
+                self.reset = cleanup_status(frame);
             }
             _ => (),
         }
@@ -357,13 +359,17 @@ impl Shared {
                 if session.is_some() {
                     remember(&mut state.completed_requests, routed.route.clone());
                 }
+                drop(state);
                 let response = routed
                     .decode(pending.method, pending.limit)
                     .map_err(Error::InvalidResponse);
                 if response.is_err()
                     && let Some(session) = &session
                 {
-                    state.retire_session(session);
+                    self.state
+                        .lock()
+                        .expect("EIP pump state")
+                        .retire_session(session);
                 }
                 let _ = pending.response.send(response);
             }
@@ -377,7 +383,7 @@ impl Shared {
                 };
                 if let Some(entry) = state.transfers.get_mut(selectors) {
                     if let Ok(frame) = &decoded {
-                        entry.receive(frame.clone());
+                        entry.receive(frame);
                     } else {
                         entry.failure = Some(Error::Transfer);
                         entry.reset(ResetStatus::Protocol);

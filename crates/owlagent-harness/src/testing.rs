@@ -2,6 +2,8 @@
 mod checkpoint;
 mod execution;
 mod host;
+#[doc(hidden)]
+pub use crate::usage::benchmarks;
 pub use checkpoint::{BlobFault, CutFault, TestCheckpointStore, TestCheckpoints};
 pub use execution::{
     AdmitFault, ExecutionEvent, GateFault, TestExecution, TestInvocation, prepared_execution,

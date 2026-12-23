@@ -526,7 +526,7 @@ impl Model for OpenAiResponses {
         let transport = self.transport(original);
         let before = self.lower(original, transport).ok()?;
         let next = match rejection {
-            Rejection::InputCount { max } => self.trim(original, &before, max, transport)?,
+            Rejection::InputCount { max } => return self.trim(original, &before, max, transport),
             Rejection::InvalidLocator {
                 target: LocatorTarget::Predecessor,
             } if original.settings().predecessor.is_none() && !before.automatic_prefix => {
@@ -573,23 +573,25 @@ impl OpenAiResponses {
             .iter()
             .copied()
             .chain((0..original.instructions().len()).filter(|index| !emitted_set.contains(index)));
-        let mut removed = BTreeSet::new();
-        for (index, _) in eligible {
-            removed.insert(index);
-            if let Some(max) = max {
-                let projection = original.without_overlays(order.clone(), &removed);
-                let after = self.lower(&projection, transport).ok()?;
-                if after.sources.len() <= max && after.sources.len() < before.sources.len() {
-                    return Some(projection);
-                }
-            }
-        }
-        if max.is_some() || removed.is_empty() {
+        // Each emitted overlay is exactly one top-level item. A retained nonempty
+        // prefix emits no overlays and therefore cannot reach the lowering below.
+        let count = max.map_or(eligible.len(), |max| {
+            before.sources.len().saturating_sub(max).max(1)
+        });
+        if count == 0 || count > eligible.len() {
             return None;
         }
-        let projection = original.without_overlays(order.clone(), &removed);
+        let removed = eligible
+            .into_iter()
+            .take(count)
+            .map(|(index, _)| index)
+            .collect();
+        let projection = original.without_overlays(order, &removed);
         let after = self.lower(&projection, transport).ok()?;
-        (after.sources.len() < before.sources.len()).then_some(projection)
+        (after.sources.len() < before.sources.len()
+            && max.is_none_or(|max| after.sources.len() <= max)
+            && after.body != before.body)
+            .then_some(projection)
     }
 }
 
@@ -757,25 +759,29 @@ impl Wire {
                 *remaining = remaining
                     .checked_sub(data.len())
                     .ok_or_else(|| protocol("provider_response_limit"))?;
-                (None, data)
+                return parse_wire_frame(data.as_str(), None).map(Some);
             }
         };
-        if text == "[DONE]" {
-            return Ok(Some(Frame::ChatDone));
-        }
-        let mut value: Value =
-            serde_json::from_str(&text).map_err(|_| protocol("provider_invalid_json"))?;
-        if let Some(event) = event.filter(|event| !matches!(event.as_str(), "" | "message")) {
-            if let Some(kind) = value["type"].as_str() {
-                if kind != event {
-                    return Err(protocol("provider_conflicting_sse_event"));
-                }
-            } else if let Some(object) = value.as_object_mut() {
-                object.insert("type".into(), Value::String(event));
-            }
-        }
-        Ok(Some(Frame::Json(value)))
+        parse_wire_frame(&text, event).map(Some)
     }
+}
+
+fn parse_wire_frame(text: &str, event: Option<String>) -> Result<Frame, SafeFailure> {
+    if text == "[DONE]" {
+        return Ok(Frame::ChatDone);
+    }
+    let mut value: Value =
+        serde_json::from_str(text).map_err(|_| protocol("provider_invalid_json"))?;
+    if let Some(event) = event.filter(|event| !matches!(event.as_str(), "" | "message")) {
+        if let Some(kind) = value["type"].as_str() {
+            if kind != event {
+                return Err(protocol("provider_conflicting_sse_event"));
+            }
+        } else if let Some(object) = value.as_object_mut() {
+            object.insert("type".into(), Value::String(event));
+        }
+    }
+    Ok(Frame::Json(value))
 }
 
 enum Decoder {

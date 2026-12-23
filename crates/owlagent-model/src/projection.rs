@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use owlagent_core::{
     BytesValue, CanonicalHistory, Content, ErrorKind, MediaSource, Message, ModelResponse,
@@ -224,7 +227,7 @@ pub struct PreparedModelRequest(Arc<Prepared>);
 struct Prepared {
     profile: ModelProfile,
     requested_id: String,
-    history: CanonicalHistory,
+    history: Arc<CanonicalHistory>,
     instructions: Vec<TransientInstruction>,
     history_instruction_role: Option<&'static str>,
     tools: Vec<ToolSchemaSpec>,
@@ -238,7 +241,7 @@ struct Prepared {
     requires_predecessor: bool,
     suppress_retained_prefix: bool,
     overlay_trim_origin: Option<PreparedModelRequest>,
-    canonical_digests: Vec<[u8; 32]>,
+    canonical: Arc<CanonicalDigestSource>,
 }
 
 /// Versioned identity of the projection authorized for one suspended generation.
@@ -283,8 +286,18 @@ impl PreparedModelRequest {
         self.0.history_instruction_role
     }
 
-    pub(crate) fn canonical_digests(&self) -> &[[u8; 32]] {
-        &self.0.canonical_digests
+    pub(crate) fn canonical_digests(&self, through: usize) -> Result<&[[u8; 32]], SafeFailure> {
+        if through == 0 {
+            return Ok(&[]);
+        }
+        self.0
+            .canonical
+            .digests
+            .get_or_init(|| self.0.canonical.compute())
+            .as_ref()
+            .map_err(Clone::clone)?
+            .get(..through)
+            .ok_or_else(|| projection_failure("provider_prefix_unavailable"))
     }
 
     pub(crate) fn suppress_retained_prefix(&self) -> bool {
@@ -335,7 +348,9 @@ impl PreparedModelRequest {
             Rejection::InvalidLocator {
                 target: LocatorTarget::Response { message },
             } => {
-                let Message::Response(response) = next.history.messages.get_mut(message)? else {
+                let Message::Response(response) =
+                    Arc::make_mut(&mut next.history).messages.get_mut(message)?
+                else {
                     return None;
                 };
                 response.provider_response_id.take()?;
@@ -349,7 +364,7 @@ impl PreparedModelRequest {
                 if !next.lossy_media.contains(&target) {
                     return None;
                 }
-                let media = media_content(&mut next.history, target)?;
+                let media = media_content(Arc::make_mut(&mut next.history), target)?;
                 if !inline_media(media) {
                     return None;
                 }
@@ -417,12 +432,44 @@ pub(crate) fn projection_digest(
     Ok(digest.finalize().into())
 }
 
-fn canonical_digests(history: &CanonicalHistory) -> Result<Vec<[u8; 32]>, SafeFailure> {
-    history
-        .messages
-        .iter()
-        .map(|message| projection_digest(b"owlagent:canonical-message:v1\0", message))
-        .collect()
+// Preserve the preprojection identity without hashing it until a Responses prefix
+// actually needs it. Unchanged messages share the original prepared allocation.
+struct CanonicalDigestSource {
+    projected: Arc<CanonicalHistory>,
+    originals: BTreeMap<usize, Message>,
+    digests: OnceLock<Result<Vec<[u8; 32]>, SafeFailure>>,
+}
+
+impl PartialEq for CanonicalDigestSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.projected == other.projected && self.originals == other.originals
+    }
+}
+
+impl Eq for CanonicalDigestSource {}
+
+impl CanonicalDigestSource {
+    fn new(projected: Arc<CanonicalHistory>, originals: BTreeMap<usize, Message>) -> Self {
+        Self {
+            projected,
+            originals,
+            digests: OnceLock::new(),
+        }
+    }
+
+    fn compute(&self) -> Result<Vec<[u8; 32]>, SafeFailure> {
+        self.projected
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                projection_digest(
+                    b"owlagent:canonical-message:v1\0",
+                    self.originals.get(&index).unwrap_or(message),
+                )
+            })
+            .collect()
+    }
 }
 
 struct ProjectionDigest<'a>(&'a mut Sha256);
@@ -466,8 +513,9 @@ pub fn prepare(
     validate_settings(profile, &settings)?;
     validate_tools(profile, &tools, &output, &settings)?;
     let (instructions, overlays) = prepare_instructions(profile, &output, instructions, overlays)?;
-    let canonical_digests = canonical_digests(history)?;
-    let mut history = history.clone();
+    let canonical = history;
+    let mut history = canonical.clone();
+    let mut originals = BTreeMap::new();
     if lossy_media.iter().any(|&target| {
         !media_content(&mut history, target).is_some_and(|value| inline_media(value))
     }) {
@@ -497,12 +545,15 @@ pub fn prepare(
             }
             Message::Response(response) => {
                 let required = required.remove(&response.id).unwrap_or_default();
-                let projected = project_response(
+                let (projected, changed) = project_response(
                     response,
                     profile,
                     &required,
                     replay.response_origins.get(&response.id),
                 )?;
+                if changed {
+                    originals.insert(index, canonical.messages[index].clone());
+                }
                 projected_required.extend(projected.into_iter().map(|part| PartTarget {
                     message: index,
                     part,
@@ -519,6 +570,8 @@ pub fn prepare(
         return Err(projection_failure("required_replay_unavailable"));
     }
     let protected_headers = protected_headers(&header_policy);
+    let history = Arc::new(history);
+    let canonical = Arc::new(CanonicalDigestSource::new(history.clone(), originals));
     Ok(PreparedModelRequest(Arc::new(Prepared {
         profile: profile.clone(),
         requested_id,
@@ -536,7 +589,7 @@ pub fn prepare(
         requires_predecessor,
         suppress_retained_prefix: false,
         overlay_trim_origin: None,
-        canonical_digests,
+        canonical,
     })))
 }
 
@@ -1049,7 +1102,7 @@ fn project_response(
     profile: &ModelProfile,
     required: &BTreeSet<u32>,
     response_origin: Option<&ProviderOrigin>,
-) -> Result<Vec<usize>, SafeFailure> {
+) -> Result<(Vec<usize>, bool), SafeFailure> {
     let parts = &response.parts;
     let mut groups = Groups::new(parts.len());
     let mut invalid = vec![false; parts.len()];
@@ -1132,24 +1185,37 @@ fn project_response(
     }) {
         return Err(projection_failure("required_replay_unavailable"));
     }
-    if keep.contains(&false) || !compatible_locator {
-        response.provider_response_id = None;
-    }
     let offsets = retained_offsets(keep.iter().copied());
-    retain_parts(&mut response.parts, &keep);
+    let changed = retain_projected_response(response, &keep, compatible_locator);
+    Ok((
+        required
+            .iter()
+            .map(|&part| offsets[part as usize] as usize)
+            .collect(),
+        changed,
+    ))
+}
+
+fn retain_projected_response(
+    response: &mut ModelResponse,
+    keep: &[bool],
+    compatible_locator: bool,
+) -> bool {
+    let mut changed = keep.contains(&false);
+    if changed || !compatible_locator {
+        changed |= response.provider_response_id.take().is_some();
+    }
+    retain_parts(&mut response.parts, keep);
     if !compatible_locator {
         for part in &mut response.parts {
             match part {
-                ResponsePart::ToolCall(call) => call.provider_call_id = None,
-                ResponsePart::OutputCall(call) => call.provider_call_id = None,
+                ResponsePart::ToolCall(call) => changed |= call.provider_call_id.take().is_some(),
+                ResponsePart::OutputCall(call) => changed |= call.provider_call_id.take().is_some(),
                 _ => (),
             }
         }
     }
-    Ok(required
-        .iter()
-        .map(|&part| offsets[part as usize] as usize)
-        .collect())
+    changed
 }
 
 pub(crate) fn retained_offsets(keep: impl Iterator<Item = bool>) -> Vec<u32> {
@@ -1232,7 +1298,10 @@ fn inline_media(content: &Content) -> bool {
 }
 
 fn repair_group(next: &mut Prepared, target: PartTarget, rejection: Rejection) -> Option<()> {
-    let Message::Response(response) = next.history.messages.get_mut(target.message)? else {
+    let Message::Response(response) = Arc::make_mut(&mut next.history)
+        .messages
+        .get_mut(target.message)?
+    else {
         return None;
     };
     let selected = response.parts.get(target.part)?;
@@ -1319,4 +1388,40 @@ fn repair_group(next: &mut Prepared, target: PartTarget, rejection: Rejection) -
         })
         .collect();
     Some(())
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+    use owlagent_core::{HistoryScope, LineageId, ResponseStatus, ThreadId};
+
+    #[test]
+    fn lazy_digest_keeps_original_history_even_when_projection_changes_it() {
+        let history = CanonicalHistory {
+            scope: HistoryScope {
+                thread_id: ThreadId::new("thread"),
+                lineage_id: LineageId::new("lineage"),
+            },
+            messages: vec![Message::Response(ModelResponse {
+                id: ResponseId::new("response"),
+                provider_response_id: Some("remote".into()),
+                status: ResponseStatus::Accepted,
+                parts: vec![ResponsePart::Content(Content::Text("text".into()))],
+                annotations: BTreeMap::new(),
+            })],
+        };
+        let profile = crate::testing::fixture_profile();
+        let opts = ProjectionOptions {
+            requested_id: "model".into(),
+            ..ProjectionOptions::default()
+        };
+        let prepared = prepare(&history, &profile, opts.clone()).unwrap();
+        assert_ne!(prepared.history(), &history);
+        assert_eq!(prepared.canonical_digests(0).unwrap(), &[] as &[[u8; 32]]);
+        assert!(prepared.0.canonical.digests.get().is_none());
+        let expected =
+            projection_digest(b"owlagent:canonical-message:v1\0", &history.messages[0]).unwrap();
+        assert_eq!(prepared.canonical_digests(1).unwrap(), [expected]);
+        assert_eq!(prepared, prepare(&history, &profile, opts).unwrap());
+    }
 }

@@ -4,7 +4,7 @@ PRE_COMMIT ?= pre-commit
 PYTHON ?= python3
 PNPM ?= corepack pnpm
 
-.PHONY: help install format lint lint-workflows test-scripts rust-check rust-test deny release-check docs-install docs-dev docs-check docs-build check
+.PHONY: help install format lint lint-workflows test-scripts rust-check rust-test bench deny release-check docs-install docs-dev docs-check docs-build check
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "; printf "Usage: make <target> [PRE_COMMIT=command]\n\nTargets:\n"} /^[a-zA-Z_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -35,6 +35,9 @@ rust-check: ## Check Rust formatting and Clippy on the all-feature graph
 rust-test: ## Test both the base and full workspace feature graphs
 	cargo test --workspace --no-default-features --locked
 	cargo test --workspace --all-features --locked
+
+bench: ## Run the lightweight workspace performance benchmarks
+	cargo bench --workspace --all-features --locked
 
 deny: ## Check dependency advisories, licenses, bans, and sources
 	cargo deny --locked check

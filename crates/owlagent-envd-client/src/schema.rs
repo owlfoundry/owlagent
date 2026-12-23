@@ -38,6 +38,24 @@ fn matches(schema: &Value, value: &mut Value, mode: Mode) -> bool {
             .is_some_and(|rule| matches(rule, value, mode));
     }
     if let Some(alternatives) = schema["anyOf"].as_array() {
+        if let [left, right] = alternatives.as_slice() {
+            let plain_null = |rule: &Value| {
+                rule.as_object()
+                    .is_some_and(|fields| fields.len() == 1 && rule["type"] == "null")
+            };
+            let other = if plain_null(right) {
+                Some(left)
+            } else if plain_null(left) {
+                Some(right)
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                // There is no fallback for non-null input. As with other failed
+                // object checks, callers discard the value if validation fails.
+                return value.is_null() || matches(other, value, mode);
+            }
+        }
         for rule in alternatives {
             let mut candidate = value.clone();
             if matches(rule, &mut candidate, mode) {

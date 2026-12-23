@@ -15,7 +15,7 @@ use reqwest::{
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Message,
+        Message, Utf8Bytes,
         handshake::{client::generate_key, derive_accept_key},
         protocol::{Role, WebSocketConfig},
     },
@@ -156,11 +156,14 @@ impl WsLease {
         })?
     }
 
-    pub(super) async fn next_text(&mut self, io: &IoScope) -> Result<Option<String>, SafeFailure> {
+    pub(super) async fn next_text(
+        &mut self,
+        io: &IoScope,
+    ) -> Result<Option<Utf8Bytes>, SafeFailure> {
         let socket = self.socket.as_mut().expect("connected before read");
         loop {
             match io.run(socket.next()).await? {
-                Some(Ok(Message::Text(value))) => return Ok(Some(value.to_string())),
+                Some(Ok(Message::Text(value))) => return Ok(Some(value)),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
                 Some(Ok(Message::Close(_))) | None => return Ok(None),
                 _ => return Err(protocol("provider_websocket_read_io")),
