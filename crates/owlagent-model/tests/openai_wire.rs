@@ -2658,6 +2658,59 @@ async fn gateway_error_keeps_structured_native_usage_without_exposing_a_stream()
 }
 
 #[tokio::test]
+async fn gateway_error_scrubs_sensitive_headers_and_preserves_usage() {
+    for (name, credential) in [
+        ("api-key", "azure-key-fixture"),
+        ("x-provider-credential", "custom-key-fixture"),
+        ("authorization", "Basic non-bearer-fixture"),
+    ] {
+        let wire = Wire::new([Action::json_error(
+            504,
+            &json!({"response":{"id":credential,"usage":{"input_tokens":9}}}),
+        )])
+        .await;
+        let model = OpenAiResponses::bind(
+            profile("requested"),
+            &wire.http("/gateway/responses"),
+            ResponsesOptions::default(),
+            &policy(),
+            TransportLimits::default(),
+            Arc::new(StaticApiKey::header(name, credential).unwrap()),
+        )
+        .unwrap();
+        let admission = Admission::default();
+        let err = model
+            .stream(
+                request(model.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.failure.code, "openai_gateway_uncertain");
+        assert!(!format!("{err:?}").contains(credential));
+        let evidence = err.evidence.unwrap();
+        assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+        assert_eq!(evidence.provider_response_id, None);
+        assert_eq!(evidence.usage.usage.counts.input_tokens, Some(9));
+        let log = admission.log();
+        let [BudgetLog::Finished(_, disposition)] = log.as_slice() else {
+            panic!("expected exactly one budget finalization");
+        };
+        assert!(!format!("{disposition:?}").contains(credential));
+        assert!(
+            matches!(&**disposition, BudgetDisposition::Reconcile(observed) if observed == evidence.as_ref())
+        );
+        let traffic = http_requests(&wire);
+        assert_eq!(traffic.len(), 1);
+        assert!(
+            traffic[0].headers[name] == [credential],
+            "unexpected credential on the wire"
+        );
+    }
+}
+
+#[tokio::test]
 async fn responses_ignores_progress_and_accepts_terminal_snapshot_extensions() {
     let item = json!({"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"kept"}]});
     let mut final_item = item.clone();

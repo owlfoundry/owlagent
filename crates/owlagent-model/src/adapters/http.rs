@@ -318,21 +318,23 @@ impl HttpRejection {
         let mut body = serde_json::from_slice(&bytes).ok();
         let classification = classify(body.as_ref(), &bytes);
         if let Some(body) = &mut body {
-            let authorization = self.sent_headers.get(AUTHORIZATION);
             #[cfg(feature = "oauth")]
             let previous = attempt.previous_authorization();
             #[cfg(not(feature = "oauth"))]
             let previous = None;
-            let secrets = [authorization, previous]
-                .into_iter()
-                .flatten()
-                .filter_map(bearer_token)
-                .map(|token| token.trim_start_matches(' '))
-                .chain(
-                    ["x-api-key", "x-goog-api-key"]
-                        .into_iter()
-                        .filter_map(|name| self.sent_headers.get(name)?.to_str().ok()),
-                )
+            let secrets = self
+                .sent_headers
+                .iter()
+                .filter(|(_, value)| value.is_sensitive())
+                .chain(previous.map(|value| (&AUTHORIZATION, value)))
+                .filter_map(|(name, value)| {
+                    if name == AUTHORIZATION
+                        && let Some(token) = bearer_token(value)
+                    {
+                        return Some(token.trim_start_matches(' '));
+                    }
+                    value.to_str().ok()
+                })
                 .filter(|secret| !secret.is_empty());
             for secret in secrets {
                 redact_echo(body, secret);
