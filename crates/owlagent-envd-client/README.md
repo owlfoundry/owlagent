@@ -14,12 +14,16 @@ Send `initialize` first. Its descriptor sets the Device ceiling for method and b
 budgets. The client correlates requests on that attachment with unique JSON-RPC IDs.
 An `OperationId` belongs to the native operation, not its delivery waiter. Caller
 cancellation releases the waiter; it does not cancel the native operation or make
-an uncertain effect safe to replay.
+an uncertain effect safe to replay. A verified resource reply that goes unclaimed
+triggers scoped cleanup. Resource requests retain a second deadline interval to
+receive such replies; an acquisition without a reply remains uncertain.
 
 A finite reader drains its bytes and verifies byte count and SHA-256 at the matching
 close RPC. A screen reader delivers bounded ESF1 records and closes without a digest.
 Sealing a writer does not publish the destination: explicitly commit the candidate
-when the Host authorizes publication. Abandonment and unconfirmed cleanup are distinct.
+when the Host authorizes publication. The client checks the transfer at handoff and
+compares the reported bytes and digest after commit. A mismatched commit reply
+retains its receipt without claiming that publication did not occur.
 
 The reviewed upstream revision, unchanged schema, inventory and conformance fixtures
 are recorded in [the EIP v1 fixture manifest](tests/fixtures/eip-v1/README.md).

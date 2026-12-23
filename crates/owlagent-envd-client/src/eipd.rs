@@ -149,6 +149,7 @@ pub enum TransferError {
 fn valid_shape(kind: Kind, reset: Option<ResetStatus>, offset: u64, length: usize) -> bool {
     (kind == Kind::Reset) == reset.is_some()
         && (kind == Kind::Chunk) == (length != 0)
+        && u32::try_from(length).is_ok_and(|size| offset.checked_add(u64::from(size)).is_some())
         && (!matches!(kind, Kind::Attach | Kind::Attached) || offset == 0)
 }
 

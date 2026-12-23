@@ -109,7 +109,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ReadWire for Reader<S> 
             Message::Text(text) if text.len() <= self.limits.response => {
                 Ok(Wire::Control(text.into()))
             }
-            Message::Binary(body) if body.len() <= self.limits.frame => Ok(Wire::Binary(body)),
+            Message::Binary(body) => Ok(Wire::Binary(body)),
             Message::Ping(_) => Ok(Wire::Ping),
             Message::Pong(_) => Ok(Wire::Pong),
             _ => Err(Error::Disconnected),

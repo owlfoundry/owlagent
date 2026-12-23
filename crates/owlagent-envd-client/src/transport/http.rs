@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,7 +23,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::{Carrier, Client, Config, Data, Error, TRANSFER_SLOTS, TransferOptions};
+use super::{
+    Carrier, Client, Config, Data, Dispatch, Error, RESOURCE_SLOTS, TRANSFER_SLOTS,
+    TransferOptions, acquisition,
+};
 use crate::{
     eipd::Selectors,
     inventory::Direction,
@@ -131,7 +137,7 @@ struct HttpInner {
     client: reqwest::Client,
     auth: HeaderValue,
     deadline: Duration,
-    transfers: Mutex<HashMap<Selectors, Arc<()>>>,
+    transfers: Mutex<HashMap<Selectors, Arc<AtomicBool>>>,
     detach: Notify,
     delete: Semaphore,
 }
@@ -168,7 +174,7 @@ impl HttpInner {
             .header("EIP-Transfer-Direction", direction))
     }
 
-    fn active(&self, selectors: &Selectors, token: &Arc<()>) -> bool {
+    fn active(&self, selectors: &Selectors, token: &Arc<AtomicBool>) -> bool {
         self.transfers
             .lock()
             .expect("HTTP EIP transfers")
@@ -176,18 +182,59 @@ impl HttpInner {
             .is_some_and(|current| Arc::ptr_eq(current, token))
     }
 
-    fn finish(&self, selectors: &Selectors, token: &Arc<()>) {
+    fn finish(&self, selectors: &Selectors, token: &Arc<AtomicBool>) {
         let mut transfers = self.transfers.lock().expect("HTTP EIP transfers");
         if transfers
             .get(selectors)
             .is_some_and(|current| Arc::ptr_eq(current, token))
         {
             transfers.remove(selectors);
+            token.store(false, Ordering::Release);
         }
         self.detach.notify_waiters();
     }
 
-    async fn wait_detach(&self, selectors: &Selectors, token: &Arc<()>) {
+    fn reserve(&self, options: &TransferOptions, limit: usize) -> Result<Arc<AtomicBool>, Error> {
+        let mut transfers = self.transfers.lock().expect("HTTP EIP transfers");
+        if !options.session_active.load(Ordering::Acquire) {
+            return Err(Error::Attachment);
+        }
+        if transfers.len() >= limit || transfers.contains_key(&options.selectors) {
+            return Err(Error::Busy);
+        }
+        let token = Arc::new(AtomicBool::new(true));
+        transfers.insert(options.selectors.clone(), token.clone());
+        Ok(token)
+    }
+
+    fn retire_session(&self, session: &SessionId) {
+        self.transfers
+            .lock()
+            .expect("HTTP EIP transfers")
+            .retain(|key, active| {
+                if key.session() != session.as_str() {
+                    return true;
+                }
+                active.store(false, Ordering::Release);
+                false
+            });
+        self.detach.notify_waiters();
+    }
+
+    async fn wait_session(&self, active: Option<&Arc<AtomicBool>>) {
+        let Some(active) = active else {
+            return std::future::pending().await;
+        };
+        loop {
+            let changed = self.detach.notified();
+            if !active.load(Ordering::Acquire) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    async fn wait_detach(&self, selectors: &Selectors, token: &Arc<AtomicBool>) {
         loop {
             let changed = self.detach.notified();
             if !self.active(selectors, token) {
@@ -200,7 +247,7 @@ impl HttpInner {
     async fn abandon(
         &self,
         selectors: &Selectors,
-        token: &Arc<()>,
+        token: &Arc<AtomicBool>,
         direction: Direction,
     ) -> Result<(), Error> {
         let _permit = self
@@ -263,43 +310,72 @@ fn check(
     Ok(())
 }
 
-impl Carrier for Http {
-    fn control(&self, request: Outbound) -> BoxFuture<'static, Result<Response, Error>> {
-        let http = self.0.clone();
-        Box::pin(async move {
-            let mut response = http
-                .request(Method::POST, CONTROL)
-                .header(header::CONTENT_TYPE, JSON)
-                .body(request.body)
-                .timeout(http.deadline)
-                .send()
-                .await
-                .map_err(|_| Error::Disconnected)?;
-            check(&response, StatusCode::OK, Some(JSON))?;
-            let budget = request.response_limit;
-            if response.content_length().is_some_and(|n| n > budget as u64) {
+impl HttpInner {
+    async fn exchange(&self, request: Outbound) -> Result<Response, Error> {
+        let deadline = if acquisition(request.method) {
+            self.deadline.saturating_mul(2)
+        } else {
+            self.deadline
+        };
+        let mut response = self
+            .request(Method::POST, CONTROL)
+            .header(header::CONTENT_TYPE, JSON)
+            .body(request.body)
+            .timeout(deadline)
+            .send()
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        check(&response, StatusCode::OK, Some(JSON))?;
+        let budget = request.response_limit;
+        if response.content_length().is_some_and(|n| n > budget as u64) {
+            return Err(Error::InvalidResponse(ProtocolError::TooLarge));
+        }
+        let mut body = BytesMut::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Disconnected)? {
+            if chunk.len() > budget - body.len() {
                 return Err(Error::InvalidResponse(ProtocolError::TooLarge));
             }
-            let mut body = BytesMut::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| Error::Disconnected)? {
-                if chunk.len() > budget - body.len() {
-                    return Err(Error::InvalidResponse(ProtocolError::TooLarge));
-                }
-                body.extend_from_slice(&chunk);
+            body.extend_from_slice(&chunk);
+        }
+        let routed = RoutedResponse::route(&body, budget).map_err(Error::InvalidResponse)?;
+        if routed.route != request.route {
+            return Err(Error::InvalidResponse(ProtocolError::Route));
+        }
+        routed
+            .decode(request.method, budget)
+            .map_err(Error::InvalidResponse)
+    }
+}
+
+impl Carrier for Http {
+    fn control(
+        &self,
+        request: Outbound,
+        dispatch: Dispatch,
+    ) -> BoxFuture<'static, Result<Response, Error>> {
+        let http = self.0.clone();
+        Box::pin(async move {
+            if !dispatch.allowed() {
+                return Err(Error::NotAdmitted);
             }
-            let routed = RoutedResponse::route(&body, budget).map_err(Error::InvalidResponse)?;
-            if routed.route != request.route {
-                return Err(Error::InvalidResponse(ProtocolError::Route));
+            let session = request.route.session.clone();
+            let result = tokio::select! {
+                biased;
+                () = http.wait_session(dispatch.session.as_ref()) => Err(Error::Disconnected),
+                result = http.exchange(request) => result,
+            };
+            if matches!(result, Err(Error::InvalidResponse(_)))
+                && let (Some(active), Some(session)) = (dispatch.session.as_ref(), session)
+            {
+                active.store(false, Ordering::Release);
+                http.retire_session(&session);
             }
-            routed
-                .decode(request.method, budget)
-                .map_err(Error::InvalidResponse)
+            result
         })
     }
 
     fn open(&self, options: TransferOptions) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
         Box::pin(async move {
-            let token = Arc::new(());
             let method = if options.live {
                 Method::GET
             } else {
@@ -308,24 +384,13 @@ impl Carrier for Http {
             let request = self
                 .0
                 .transfer(method, &options.selectors, options.direction)?;
-            {
-                let mut transfers = self.0.transfers.lock().expect("HTTP EIP transfers");
-                if !options
-                    .session_active
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    return Err(Error::Attachment);
-                }
-                if transfers.len() >= TRANSFER_SLOTS || transfers.contains_key(&options.selectors) {
-                    return Err(Error::Busy);
-                }
-                transfers.insert(options.selectors.clone(), token.clone());
-            }
+            let token = self.0.reserve(&options, TRANSFER_SLOTS)?;
             let mut data = HttpData {
                 inner: self.0.clone(),
                 selectors: options.selectors,
                 direction: options.direction,
                 token,
+                live: options.live,
                 body: None,
                 sender: None,
                 upload: None,
@@ -366,20 +431,25 @@ impl Carrier for Http {
         })
     }
 
+    fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let token = self.0.reserve(&options, TRANSFER_SLOTS + RESOURCE_SLOTS)?;
+            self.0
+                .abandon(&options.selectors, &token, options.direction)
+                .await
+        })
+    }
+
     fn detach(&self, session: &SessionId) {
-        self.0
-            .transfers
-            .lock()
-            .expect("HTTP EIP transfers")
-            .retain(|key, _| key.session() != session.as_str());
-        self.0.detach.notify_waiters();
+        self.0.retire_session(session);
     }
 }
 
 struct HttpData {
     inner: Arc<HttpInner>,
     selectors: Selectors,
-    token: Arc<()>,
+    token: Arc<AtomicBool>,
+    live: bool,
     direction: Direction,
     body: Option<reqwest::Response>,
     sender: Option<mpsc::Sender<Bytes>>,
@@ -413,8 +483,8 @@ impl HttpData {
 }
 
 impl Data for HttpData {
-    fn active(&self) -> bool {
-        self.inner.active(&self.selectors, &self.token)
+    fn completion(&self) -> Arc<AtomicBool> {
+        self.token.clone()
     }
 
     fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, Error>> {
@@ -423,7 +493,11 @@ impl Data for HttpData {
             tokio::select! {
                 biased;
                 () = self.inner.wait_detach(&self.selectors, &self.token) => Err(Error::Disconnected),
-                chunk = tokio::time::timeout(self.inner.deadline, body.chunk()) => chunk.map_err(|_| Error::Disconnected)?.map_err(|_| Error::Disconnected),
+                chunk = async {
+                    if self.live { body.chunk().await } else {
+                        tokio::time::timeout(self.inner.deadline, body.chunk()).await.map_err(|_| Error::Disconnected)?
+                    }.map_err(|_| Error::Disconnected)
+                } => chunk,
             }
         })
     }

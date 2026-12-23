@@ -42,6 +42,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
     async fn read(&mut self) -> Result<Wire, Error> {
         let mut header = Vec::new();
         let mut line_bytes = 0;
+        let mut lines = 0;
         loop {
             let byte = self
                 .input
@@ -50,13 +51,17 @@ impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
                 .map_err(|_| Error::Disconnected)?;
             header.push(byte);
             line_bytes += 1;
-            if !byte.is_ascii() || header.len() > HEADER_LIMIT || line_bytes > LINE_LIMIT + 2 {
+            if !byte.is_ascii() || header.len() > HEADER_LIMIT || line_bytes > LINE_LIMIT {
                 return Err(Error::Disconnected);
             }
             if header.ends_with(b"\r\n\r\n") {
                 break;
             }
             if header.ends_with(b"\r\n") {
+                lines += 1;
+                if lines > HEADER_COUNT {
+                    return Err(Error::Disconnected);
+                }
                 line_bytes = 0;
             }
         }
@@ -94,10 +99,12 @@ fn headers(header: &[u8], limits: Limits) -> Result<(usize, bool), Error> {
             return Err(Error::Disconnected);
         }
         let value = value.trim_matches([' ', '\t']);
+        if value.is_empty() || value.contains('\t') {
+            return Err(Error::Disconnected);
+        }
         match name.as_str() {
             "content-length" => {
-                if value.is_empty()
-                    || !value.bytes().all(|b| b.is_ascii_digit())
+                if !value.bytes().all(|b| b.is_ascii_digit())
                     || value.len() > 1 && value.starts_with('0')
                 {
                     return Err(Error::Disconnected);
@@ -192,4 +199,30 @@ mod tests {
         }
         assert!(headers(format!("{many}Content-Length: 1").as_bytes(), limits).is_err());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejects_oversized_header_without_waiting_for_terminator_or_eof() {
+    use std::fmt::Write as _;
+    let mut names = String::new();
+    for i in 0..33 {
+        write!(names, "X-Test-{i}: value\r\n").unwrap();
+    }
+    for body in [vec![b'X'; 4097], names.into_bytes()] {
+        let (mut writer, input) = tokio::io::duplex(8192);
+        writer.write_all(&body).await.unwrap();
+        let mut reader = Reader {
+            input: BufReader::new(input),
+            limits: Config::default().limits,
+        };
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), reader.read()).await,
+            Ok(Err(Error::Disconnected))
+        ));
+        drop(writer);
+    }
+    let limits = Config::default().limits;
+    assert!(headers(b"Content-Length: 1\r\nX-Vacant: \t ", limits).is_err());
+    assert!(headers(b"Content-Length: 1\r\nX-Tab: a\tb", limits).is_err());
 }

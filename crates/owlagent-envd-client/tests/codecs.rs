@@ -473,3 +473,26 @@ fn esf1_incremental_frames_and_bounds() {
             .is_err()
     );
 }
+
+#[test]
+fn eipd_chunk_offset_overflow_is_rejected_with_selectors() {
+    let selectors = Selectors::new("session", "reader").unwrap();
+    let mut frame = Frame {
+        selectors: selectors.clone(),
+        kind: Kind::Chunk,
+        reset: None,
+        offset: u64::MAX - 1,
+        payload: Bytes::from_static(b"x"),
+    };
+    let mut bytes = frame.encode(LIMITS.frame).unwrap().to_vec();
+    bytes[12..20].copy_from_slice(&u64::MAX.to_be_bytes());
+    assert_eq!(
+        Frame::decode(&bytes.into(), LIMITS.frame).unwrap_err(),
+        FrameError::Malformed(selectors)
+    );
+    frame.offset = u64::MAX;
+    assert!(matches!(
+        frame.encode(LIMITS.frame),
+        Err(TransferError::Malformed)
+    ));
+}

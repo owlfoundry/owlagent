@@ -6,7 +6,7 @@ pub mod stdio;
 pub mod ws;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     num::NonZeroU64,
     sync::{
@@ -27,10 +27,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use crate::{
     eipd::Selectors,
     esf1::{self, ScreenFrame},
-    inventory::{self, Admission, Capabilities, CapabilityError, Direction, Scope},
+    inventory::{
+        self, Admission, Capabilities, CapabilityError, Direction, MethodSpec, Scope,
+        TransferAction,
+    },
     protocol::{
-        Effect, Limits, Outbound, ProtocolError, RemoteError, Request, RequestId, Response,
-        Session, SessionId,
+        Effect, Limits, Outbound, ProtocolError, Receipt, RemoteError, Request, RequestId,
+        Response, Session, SessionId,
     },
 };
 
@@ -38,6 +41,8 @@ const ORDINARY_SLOTS: usize = 32;
 const CONTROL_SLOTS: usize = 8;
 const TRANSFER_SLOTS: usize = 16;
 const SESSION_SLOTS: usize = 64;
+const RESOURCE_SLOTS: usize = 16;
+const RESOURCE_HISTORY: usize = 256;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
@@ -63,6 +68,10 @@ pub enum Error {
     Transfer,
     #[error("EIP transfer completion does not match received content")]
     Integrity,
+    #[error(
+        "EIP commit completion does not match the sealed candidate; publication may have occurred"
+    )]
+    CommitIntegrity(Box<Receipt>),
     #[error("EIP transfer cleanup was not confirmed")]
     CleanupUnconfirmed,
 }
@@ -104,7 +113,8 @@ pub struct Config {
     /// Local ceilings intersected with any proxy and remote ceilings.
     pub limits: Limits,
     pub proxy_limits: Option<Limits>,
-    /// HTTP request or framed write deadline. A control timeout does not free correlation.
+    /// Request and finite transfer progress deadline. Resource acquisitions retain a bounded
+    /// late-reply window for cleanup after the caller's deadline.
     pub deadline: Duration,
 }
 
@@ -135,19 +145,50 @@ impl Default for Config {
 }
 
 trait Carrier: Send + Sync {
-    fn control(&self, request: Outbound) -> BoxFuture<'static, Result<Response, Error>>;
+    fn control(
+        &self,
+        request: Outbound,
+        dispatch: Dispatch,
+    ) -> BoxFuture<'static, Result<Response, Error>>;
+    fn register_session(&self, _session: SessionId, _active: Arc<AtomicBool>) {}
     fn open(&self, options: TransferOptions) -> BoxFuture<'_, Result<Box<dyn Data>, Error>>;
+    fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>>;
     fn detach(&self, session: &SessionId);
 }
 
 trait Data: Send {
-    fn active(&self) -> bool;
+    fn completion(&self) -> Arc<AtomicBool>;
+    fn active(&self) -> bool {
+        self.completion().load(Ordering::Acquire)
+    }
     fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, Error>>;
     fn consumed(&mut self) -> Result<(), Error>;
     fn send(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<(), Error>>;
     fn seal(&mut self) -> BoxFuture<'_, Result<(), Error>>;
     fn abandon(&mut self) -> BoxFuture<'_, Result<(), Error>>;
     fn finish(&mut self);
+}
+
+#[derive(Default)]
+struct Dispatch {
+    session: Option<Arc<AtomicBool>>,
+    transfer: Option<Arc<AtomicBool>>,
+}
+
+impl Dispatch {
+    fn allowed(&self) -> bool {
+        [&self.session, &self.transfer]
+            .into_iter()
+            .flatten()
+            .all(|active| active.load(Ordering::Acquire))
+    }
+}
+
+fn acquisition(method: &MethodSpec) -> bool {
+    matches!(method.name, "session.open" | "session.attach")
+        || method
+            .transfer
+            .is_some_and(|(action, _)| action == TransferAction::Open)
 }
 
 struct TransferOptions {
@@ -201,6 +242,8 @@ struct Binding {
     sessions: HashMap<SessionId, SessionDescriptor>,
     opening: usize,
     switching: HashSet<SessionId>,
+    issued_handles: VecDeque<Selectors>,
+    issued_sessions: VecDeque<Session>,
 }
 
 struct Lanes {
@@ -282,6 +325,7 @@ struct Inner {
     limits: Limits,
     deadline: Duration,
     lanes: Lanes,
+    resources: Arc<Semaphore>,
     next_id: AtomicI64,
 }
 
@@ -303,12 +347,15 @@ impl Client {
             limits: config.checked()?,
             deadline: config.deadline,
             lanes: Lanes::new(),
+            resources: Arc::new(Semaphore::new(RESOURCE_SLOTS)),
             next_id: AtomicI64::new(1),
         })))
     }
 
-    /// Call a known method with the next unique request ID on this attachment. A dropped
-    /// call or deadline releases only the waiter, never the pending correlation.
+    /// Call a known method with the next unique request ID on this attachment.
+    /// Finite reader acceptance and writer publication require the corresponding transfer handle.
+    /// Cancellation releases the waiter, never reassigns the request ID, and cleans
+    /// up verified resources delivered inside the late-reply window.
     ///
     /// # Errors
     /// Reports local admission failures, transport uncertainty, or a typed remote rejection.
@@ -318,45 +365,166 @@ impl Client {
         name: &str,
         params: P,
     ) -> Result<Value, Error> {
+        self.call_with_completion(session, name, params, None).await
+    }
+
+    fn request_id(&self) -> Result<i64, Error> {
+        self.0
+            .next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::NotAdmitted)
+    }
+
+    async fn call_with_completion<P: Serialize>(
+        &self,
+        session: Option<&Session>,
+        name: &str,
+        params: P,
+        transfer: Option<Arc<AtomicBool>>,
+    ) -> Result<Value, Error> {
+        if matches!(
+            name,
+            "file.commit_writer" | "file.close_reader" | "computer.close_observation"
+        ) && transfer.is_none()
+        {
+            return Err(Error::NotAdmitted);
+        }
         let method = inventory::method(name).ok_or(ProtocolError::UnknownMethod)?;
         if (method.scope == Scope::Session) != session.is_some() {
             return Err(Error::Attachment);
         }
-        let id = self
-            .0
-            .next_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::NotAdmitted)?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::Configuration)?;
         let permit = self
             .0
             .lanes
             .admit(method.admission, session.map(|session| session.id.clone()))?;
-        let outbound = self.prepare(session, name, params, id)?;
-        let method = outbound.method.name;
-        let session = session.cloned();
-        let (tx, rx) = oneshot::channel();
-        let context = Lifecycle {
-            name: method,
-            session,
-            expected_device: outbound.expected_device.clone(),
-            required_methods: outbound.required_methods.clone(),
+        let reserve = if acquisition(method) {
+            Some(
+                self.0
+                    .resources
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Error::Busy)?,
+            )
+        } else {
+            None
         };
+        let (outbound, mut dispatch) = self.prepare(session, name, params, self.request_id()?)?;
+        dispatch.transfer = transfer;
+        let context = Lifecycle::new(&outbound, session);
+        let owner = reserve.is_some().then(|| self.clone());
         let inner = Arc::downgrade(&self.0);
-        let call = self.0.carrier.control(outbound);
+        let call = self.0.carrier.control(outbound, dispatch);
+        let (tx, rx) = oneshot::channel();
+        let until = tokio::time::Instant::now() + self.0.deadline;
+        let cleanup_runtime = runtime.clone();
         runtime.spawn(async move {
-            let result = call.await;
-            let result = inner
-                .upgrade()
+            tokio::pin!(call);
+            let result = tokio::select! {
+                result = &mut call => { drop(permit); result }
+                () = tokio::time::sleep_until(until) => { drop(permit); call.await }
+            };
+            let result = owner
+                .or_else(|| inner.upgrade().map(Self))
                 .ok_or(Error::Disconnected)
-                .and_then(|inner| Self(inner).settle(context, result));
-            drop(permit);
+                .and_then(|client| {
+                    client.deliver(method, context, result, reserve, cleanup_runtime)
+                });
             let _ = tx.send(result);
         });
-        tokio::time::timeout(self.0.deadline, rx)
+        let delivery = tokio::time::timeout_at(until, rx)
             .await
             .map_err(|_| Error::Disconnected)?
-            .map_err(|_| Error::Disconnected)?
+            .map_err(|_| Error::Disconnected)??;
+        Ok(delivery.claim())
+    }
+
+    fn deliver(
+        &self,
+        method: &MethodSpec,
+        context: Lifecycle,
+        result: Result<Response, Error>,
+        reserve: Option<OwnedSemaphorePermit>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Delivery, Error> {
+        let session = context.session.clone();
+        let value = self.settle(context, result)?;
+        let cleanup = if let Some(permit) = reserve {
+            let resource = self.acquired(method, session, &value)?;
+            Some(Unclaimed {
+                client: self.clone(),
+                runtime,
+                resource: Some((resource, permit)),
+            })
+        } else {
+            None
+        };
+        Ok(Delivery { value, cleanup })
+    }
+
+    fn acquired(
+        &self,
+        method: &MethodSpec,
+        session: Option<Session>,
+        value: &Value,
+    ) -> Result<Acquired, Error> {
+        match method.name {
+            "session.open" => Ok(Acquired::Scope {
+                session: session_from(value)?,
+                close: "session.close",
+            }),
+            "session.attach" => Ok(Acquired::Scope {
+                session: session.ok_or(Error::Attachment)?,
+                close: "session.detach",
+            }),
+            _ => {
+                let Some((TransferAction::Open, direction)) = method.transfer else {
+                    return Err(Error::Attachment);
+                };
+                let session = session.ok_or(Error::Attachment)?;
+                let field = match direction {
+                    Direction::ClientToServer => "writer",
+                    Direction::ServerToClient => "reader",
+                };
+                let handle = value[field]
+                    .as_str()
+                    .ok_or(Error::InvalidResponse(ProtocolError::Payload))?;
+                let options = self.transfer_options(
+                    &session,
+                    handle,
+                    direction,
+                    method.name == "computer.open_screen_stream",
+                )?;
+                let mut binding = self.0.binding.lock().expect("EIP binding lock");
+                record_resource(&mut binding.issued_handles, options.selectors.clone())?;
+                Ok(Acquired::Transfer(options))
+            }
+        }
+    }
+
+    async fn clean_unclaimed(&self, resource: Acquired) {
+        match resource {
+            Acquired::Scope { session, close } => {
+                // Cleanup has its own reservation; ordinary/control saturation must not block it.
+                let Ok(id) = self.request_id() else {
+                    return;
+                };
+                let Ok((outbound, dispatch)) = self.prepare(Some(&session), close, json!({}), id)
+                else {
+                    return;
+                };
+                let context = Lifecycle::new(&outbound, Some(&session));
+                let reply = self.0.carrier.control(outbound, dispatch).await;
+                let _ = self.settle(context, reply);
+            }
+            Acquired::Transfer(options) => {
+                let _ = tokio::time::timeout(
+                    self.0.deadline,
+                    self.0.carrier.discard_unclaimed(options),
+                )
+                .await;
+            }
+        }
     }
 
     fn control_limits(
@@ -411,7 +579,7 @@ impl Client {
         name: &str,
         params: P,
         id: i64,
-    ) -> Result<Outbound, Error> {
+    ) -> Result<(Outbound, Dispatch), Error> {
         let limits = {
             let binding = self.0.binding.lock().expect("EIP binding lock");
             self.control_limits(&binding, session, name)?
@@ -448,7 +616,17 @@ impl Client {
             }
             _ => (),
         }
-        Ok(outbound)
+        let active = session
+            .filter(|_| name != "session.attach")
+            .and_then(|session| binding.sessions.get(&session.id))
+            .map(|scope| scope.active.clone());
+        Ok((
+            outbound,
+            Dispatch {
+                session: active,
+                transfer: None,
+            },
+        ))
     }
 
     fn settle(
@@ -507,38 +685,7 @@ impl Client {
                 binding.device = Some(descriptor);
             }
             "session.open" | "session.attach" => {
-                let selector = value["descriptor"]["session_id"]
-                    .as_str()
-                    .ok_or(Error::Disconnected)?;
-                let id = SessionId::new(selector).map_err(Error::InvalidResponse)?;
-                let epoch = value["descriptor"]["owner_epoch"]
-                    .as_u64()
-                    .and_then(NonZeroU64::new)
-                    .ok_or(Error::Disconnected)?;
-                let descriptor = Descriptor::parse(&value["descriptor"])?;
-                let device = binding.device.as_ref().ok_or(Error::Disconnected)?;
-                if descriptor.device != device.device
-                    || descriptor.generation != device.generation
-                    || session
-                        .is_some_and(|expected| expected.id != id || expected.owner_epoch != epoch)
-                    || session.is_none() && binding.sessions.contains_key(&id)
-                {
-                    return Err(Error::Disconnected);
-                }
-                let effective = device.methods.intersect(&descriptor.methods);
-                for method in &required_methods {
-                    if effective.require(method).is_err() {
-                        return Err(Error::InvalidResponse(ProtocolError::UnsupportedMethod));
-                    }
-                }
-                binding.sessions.insert(
-                    id,
-                    SessionDescriptor {
-                        epoch,
-                        descriptor,
-                        active: Arc::new(AtomicBool::new(true)),
-                    },
-                );
+                self.bind_session(&mut binding, session, &required_methods, &value)?;
             }
             _ => {
                 if let Some(session) = session
@@ -555,6 +702,52 @@ impl Client {
             }
         }
         Ok(value)
+    }
+
+    fn bind_session(
+        &self,
+        binding: &mut Binding,
+        session: Option<&Session>,
+        required_methods: &[String],
+        value: &Value,
+    ) -> Result<(), Error> {
+        let Session {
+            id,
+            owner_epoch: epoch,
+        } = session_from(value)?;
+        let descriptor = Descriptor::parse(&value["descriptor"])?;
+        let device = binding.device.as_ref().ok_or(Error::Disconnected)?;
+        if descriptor.device != device.device
+            || descriptor.generation != device.generation
+            || session.is_some_and(|expected| expected.id != id || expected.owner_epoch != epoch)
+            || session.is_none() && binding.sessions.contains_key(&id)
+        {
+            return Err(Error::Disconnected);
+        }
+        let effective = device.methods.intersect(&descriptor.methods);
+        for method in required_methods {
+            if effective.require(method).is_err() {
+                return Err(Error::InvalidResponse(ProtocolError::UnsupportedMethod));
+            }
+        }
+        record_resource(
+            &mut binding.issued_sessions,
+            Session {
+                id: id.clone(),
+                owner_epoch: epoch,
+            },
+        )?;
+        let active = Arc::new(AtomicBool::new(true));
+        self.0.carrier.register_session(id.clone(), active.clone());
+        binding.sessions.insert(
+            id,
+            SessionDescriptor {
+                epoch,
+                active,
+                descriptor,
+            },
+        );
+        Ok(())
     }
 
     fn transfer_options(
@@ -652,6 +845,83 @@ struct Lifecycle {
     session: Option<Session>,
     expected_device: Option<String>,
     required_methods: Vec<String>,
+}
+
+impl Lifecycle {
+    fn new(outbound: &Outbound, session: Option<&Session>) -> Self {
+        Self {
+            name: outbound.method.name,
+            session: session.cloned(),
+            expected_device: outbound.expected_device.clone(),
+            required_methods: outbound.required_methods.clone(),
+        }
+    }
+}
+
+fn session_from(value: &Value) -> Result<Session, Error> {
+    let descriptor = &value["descriptor"];
+    let id = descriptor["session_id"]
+        .as_str()
+        .ok_or(Error::InvalidResponse(ProtocolError::Payload))?;
+    let owner_epoch = descriptor["owner_epoch"]
+        .as_u64()
+        .and_then(NonZeroU64::new)
+        .ok_or(Error::InvalidResponse(ProtocolError::Payload))?;
+    Ok(Session {
+        id: SessionId::new(id).map_err(Error::InvalidResponse)?,
+        owner_epoch,
+    })
+}
+
+struct Delivery {
+    value: Value,
+    cleanup: Option<Unclaimed>,
+}
+
+impl Delivery {
+    fn claim(mut self) -> Value {
+        if let Some(cleanup) = self.cleanup.as_mut() {
+            cleanup.resource = None;
+        }
+        self.value
+    }
+}
+
+enum Acquired {
+    Scope {
+        session: Session,
+        close: &'static str,
+    },
+    Transfer(TransferOptions),
+}
+
+fn record_resource<T: PartialEq>(history: &mut VecDeque<T>, resource: T) -> Result<(), Error> {
+    if history.contains(&resource) {
+        return Err(Error::InvalidResponse(ProtocolError::Payload));
+    }
+    if history.len() == RESOURCE_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(resource);
+    Ok(())
+}
+
+struct Unclaimed {
+    client: Client,
+    runtime: tokio::runtime::Handle,
+    resource: Option<(Acquired, OwnedSemaphorePermit)>,
+}
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        if let Some((resource, permit)) = self.resource.take() {
+            let client = self.client.clone();
+            self.runtime.spawn(async move {
+                client.clean_unclaimed(resource).await;
+                drop(permit);
+            });
+        }
+    }
 }
 
 fn result(response: Result<Response, Error>) -> Result<Value, Error> {
@@ -758,10 +1028,11 @@ impl Reader {
         };
         let value = self
             .client
-            .call(
+            .call_with_completion(
                 Some(&self.session),
                 method,
                 json!({"context": {"operation_id": operation}, "reader": &self.handle}),
+                self.parser.is_none().then(|| self.data.completion()),
             )
             .await?;
         if self.parser.is_some() {
@@ -847,10 +1118,20 @@ impl SealedWriter {
     /// # Errors
     /// Reports call rejection or an unknown effect; RESET cannot cancel an accepted commit.
     pub async fn commit(mut self, operation: &OperationId) -> Result<Value, Error> {
-        let value = self.0.client.call(Some(&self.0.session), "file.commit_writer", json!({"context": {"operation_id": operation},
-            "writer": &self.0.handle, "transferred_bytes": self.0.total,
-            "transfer_digest": {"algorithm": "sha256", "value": hex::encode(self.0.hash.clone().finalize())} })).await?;
+        let total = self.0.total;
+        let digest = hex::encode(self.0.hash.clone().finalize());
+        let value = self.0.client.call_with_completion(Some(&self.0.session), "file.commit_writer", json!({
+            "context": {"operation_id": operation}, "writer": &self.0.handle, "transferred_bytes": total,
+            "transfer_digest": {"algorithm": "sha256", "value": digest}
+        }), Some(self.0.data.completion())).await?;
         self.0.data.finish();
+        if value["transferred_bytes"].as_u64() != Some(total)
+            || value["transfer_digest"]["value"] != digest
+        {
+            let receipt = serde_json::from_value(value["receipt"].clone())
+                .map_err(|_| Error::InvalidResponse(ProtocolError::Payload))?;
+            return Err(Error::CommitIntegrity(Box::new(receipt)));
+        }
         Ok(value)
     }
 

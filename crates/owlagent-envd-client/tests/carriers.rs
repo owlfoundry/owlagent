@@ -110,6 +110,8 @@ fn control_result(request: &Value) -> Value {
                 .trim_start_matches('/');
             json!({"descriptor":descriptor(Some(session))})
         }
+        "session.close" => json!({"closed":true}),
+        "session.detach" => json!({"detached":true}),
         "session.keepalive" => json!({"alive":true}),
         "operation.cancel" => json!({"status":"cancellation_requested"}),
         "file.stat" => file_stat(request["params"]["path"]["path"].as_str().unwrap()),
@@ -313,6 +315,12 @@ enum Peer {
 
 impl Peer {
     async fn recv(&mut self) -> Packet {
+        timeout(DEADLINE, self.read_packet())
+            .await
+            .expect("peer packet deadline")
+    }
+
+    async fn read_packet(&mut self) -> Packet {
         let (body, binary) = match self {
             Self::Socket(socket) => loop {
                 match socket.next().await.unwrap().unwrap() {
@@ -464,11 +472,15 @@ impl Peer {
 }
 
 async fn reverse_socket() -> (Client, Peer) {
+    reverse_socket_with(config()).await
+}
+
+async fn reverse_socket_with(settings: Config) -> (Client, Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let host = tokio::spawn(async move {
         let stream = listener.accept().await.unwrap().0;
-        ws::accept(stream, config(), DEADLINE, |auth| {
+        ws::accept(stream, settings, DEADLINE, |auth| {
             assert!(auth.is_sensitive());
             auth == format!("Bearer {AUTH}").as_str()
         })
@@ -930,6 +942,9 @@ async fn http_chunks(stream: &mut BufReader<TcpStream>, chunks: Vec<Bytes>) {
 #[derive(Default)]
 struct HttpState {
     slow_closed: Notify,
+    orphan_requested: Notify,
+    orphan_release: Notify,
+    orphan_cleaned: Notify,
     sealed: std::sync::atomic::AtomicBool,
     committed: std::sync::atomic::AtomicBool,
 }
@@ -957,7 +972,14 @@ async fn http_peer(stream: TcpStream, state: &HttpState) {
             if value["params"]["path"]["path"] == "/unpublished" {
                 assert!(!state.committed.load(SeqCst));
             }
-            let body = response(&value, control_result(&value)).to_string();
+            let result = if value["method"] == "computer.open_screen_stream" {
+                state.orphan_requested.notify_one();
+                state.orphan_release.notified().await;
+                json!({"reader":"http-orphan-screen", "target_id":"display", "display_width":800, "display_height":600,"mime_type":"image/jpeg"})
+            } else {
+                control_result(&value)
+            };
+            let body = response(&value, result).to_string();
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -973,6 +995,9 @@ async fn http_peer(stream: TcpStream, state: &HttpState) {
                 assert!(request.body.is_empty());
                 if handle == "slow" {
                     state.slow_closed.notify_one();
+                } else if handle == "http-orphan-screen" {
+                    assert_eq!(direction, "read");
+                    state.orphan_cleaned.notify_one();
                 } else if handle == "buffered" {
                     assert_eq!(direction, "read");
                 } else if handle == "empty-writer" {
@@ -1056,6 +1081,28 @@ async fn http_loopback_method_body_integrity_and_independent_delete() {
                 .await
                 .is_err()
         );
+        let c = client.clone();
+        let scope = b.clone();
+        let pending = tokio::spawn(async move {
+            c.call(
+                Some(&scope),
+                "computer.open_screen_stream",
+                json!({"context":{"operation_id":"cancel-http-open"}}),
+            )
+            .await
+        });
+        state.orphan_requested.notified().await;
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        state.orphan_release.notify_one();
+        state.orphan_cleaned.notified().await;
+        assert_eq!(
+            client
+                .call(Some(&b), "session.keepalive", json!({}))
+                .await
+                .unwrap()["alive"],
+            true
+        );
         verify_readers(&client, &b).await;
         verify_commit(&client, &b).await;
     };
@@ -1094,4 +1141,439 @@ fn http_endpoint_policy_never_formats_credentials_or_urls() {
     }
     assert!(http::connect("http://10.0.0.2", AUTH, true, config()).is_ok());
     assert!(http::connect("http://198.51.100.1", AUTH, true, config()).is_err());
+}
+
+async fn ws_ready(deadline: Duration) -> (Client, Peer, Session, Session) {
+    let (client, mut peer) = reverse_socket_with(Config {
+        deadline,
+        ..config()
+    })
+    .await;
+    let ((a, b), ()) = tokio::join!(boot(&client), async {
+        for method in ["initialize", "session.open", "session.open"] {
+            peer.handle_control(method).await;
+        }
+    });
+    (client, peer, a, b)
+}
+
+async fn keepalive(client: &Client, peer: &mut Peer, scope: &Session) {
+    let (alive, ()) = tokio::join!(
+        client.call(Some(scope), "session.keepalive", json!({})),
+        peer.handle_control("session.keepalive")
+    );
+    assert_eq!(alive.unwrap()["alive"], true);
+}
+
+#[tokio::test]
+async fn late_reset_after_screen_close_preserves_both_sessions() {
+    let (client, mut peer, a, b) = ws_ready(DEADLINE).await;
+    let (reader, selectors) = tokio::join!(
+        client.open_reader(&a, "screen", ReaderKind::Screen { max_dimension: 300 }),
+        peer.attach("screen")
+    );
+    let operation = OperationId::new("close-screen");
+    let (closed, ()) = tokio::join!(
+        reader.unwrap().close(&operation),
+        peer.handle_control("computer.close_screen_stream")
+    );
+    closed.unwrap();
+    peer.frame(
+        &selectors,
+        Kind::Reset,
+        0,
+        Bytes::new(),
+        Some(ResetStatus::Cancelled),
+    )
+    .await;
+    keepalive(&client, &mut peer, &b).await;
+    keepalive(&client, &mut peer, &a).await;
+}
+
+#[tokio::test]
+async fn scoped_bad_route_or_payload_fences_only_that_session() {
+    for violation in ["duplicate", "nested-duplicate", "unknown-handle"] {
+        let (client, mut peer, a, b) = ws_ready(DEADLINE).await;
+        let c = client.clone();
+        let a_for_call = a.clone();
+        let waiter = tokio::spawn(async move {
+            c.call(Some(&a_for_call), "file.stat", stat_params("/pending"))
+                .await
+        });
+        let pending = peer.control().await;
+        match violation {
+            "duplicate" => {
+                let (result, duplicate) = tokio::join!(
+                    client.call(Some(&a), "file.stat", stat_params("/completed")),
+                    async {
+                        let done = peer.control().await;
+                        peer.answer(&done, control_result(&done)).await;
+                        done
+                    }
+                );
+                result.unwrap();
+                peer.answer(&duplicate, control_result(&duplicate)).await;
+            }
+            "nested-duplicate" => {
+                let (result, ()) = tokio::join!(
+                    client.call(Some(&a), "file.stat", stat_params("/bad")),
+                    async {
+                        let bad = peer.control().await;
+                        let body = response(&bad, control_result(&bad))
+                            .to_string()
+                            .replace("\"kind\":\"file\"", "\"kind\":\"file\",\"kind\":\"file\"");
+                        peer.send(body.into(), false).await;
+                    }
+                );
+                assert!(matches!(result, Err(Error::InvalidResponse(_))));
+            }
+            _ => {
+                let unknown = Selectors::new("A", "not-owned").unwrap();
+                peer.frame(
+                    &unknown,
+                    Kind::Reset,
+                    0,
+                    Bytes::new(),
+                    Some(ResetStatus::Cancelled),
+                )
+                .await;
+            }
+        }
+        keepalive(&client, &mut peer, &b).await;
+        assert!(matches!(waiter.await.unwrap(), Err(Error::Disconnected)));
+        assert!(matches!(
+            client.call(Some(&a), "session.keepalive", json!({})).await,
+            Err(Error::Attachment)
+        ));
+        // A response for the cancelled in-flight sibling stays retired.
+        peer.answer(&pending, control_result(&pending)).await;
+        keepalive(&client, &mut peer, &b).await;
+    }
+}
+
+#[tokio::test]
+async fn unclaimed_sessions_and_screen_reader_cleanup_the_exact_resource() {
+    let (client, mut peer, a, b) = ws_ready(Duration::from_millis(300)).await;
+    let c = client.clone();
+    let fresh = tokio::spawn(async move {
+        c.call(
+            None,
+            "session.open",
+            json!({"expected_device_id":"device-fixture","expected_generation":7,
+        "configuration":{"working_directory":"/orphan"}}),
+        )
+        .await
+    });
+    let opened = peer.control().await;
+    assert!(matches!(fresh.await.unwrap(), Err(Error::Disconnected)));
+    peer.answer(&opened, control_result(&opened)).await;
+    let cleanup = peer.control().await;
+    assert_eq!(cleanup["method"], "session.close");
+    assert_eq!(cleanup["eip_session"], "orphan");
+    peer.answer(&cleanup, control_result(&cleanup)).await;
+
+    let c = client.clone();
+    let mut attach = a.clone();
+    attach.owner_epoch = NonZeroU64::new(2).unwrap();
+    let takeover =
+        tokio::spawn(async move { c.call(Some(&attach), "session.attach", json!({})).await });
+    let opened = peer.control().await;
+    takeover.abort();
+    assert!(takeover.await.unwrap_err().is_cancelled());
+    let mut rebound = descriptor(Some("A"));
+    rebound["owner_epoch"] = json!(2);
+    peer.answer(&opened, json!({"descriptor": rebound})).await;
+    let cleanup = peer.control().await;
+    assert_eq!(cleanup["method"], "session.detach");
+    assert_eq!(cleanup["eip_session"], "A");
+    assert_eq!(cleanup["eip_owner_epoch"], 2);
+    peer.answer(&cleanup, control_result(&cleanup)).await;
+
+    let c = client.clone();
+    let scope = b.clone();
+    let abandoned = tokio::spawn(async move {
+        c.call(
+            Some(&scope),
+            "computer.open_screen_stream",
+            json!({"context":{"operation_id":"orphan-screen"}}),
+        )
+        .await
+    });
+    let opened = peer.control().await;
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    peer.answer(&opened, json!({"reader":"orphan-screen", "target_id":"display", "display_width":800, "display_height":600, "mime_type":"image/jpeg"})).await;
+    let reset = peer.data(Kind::Reset).await;
+    assert_eq!(
+        reset.selectors,
+        Selectors::new("B", "orphan-screen").unwrap()
+    );
+    assert_eq!(reset.reset, Some(ResetStatus::Cancelled));
+    peer.frame(&reset.selectors, Kind::Reset, 0, Bytes::new(), reset.reset)
+        .await;
+    keepalive(&client, &mut peer, &b).await;
+}
+
+#[tokio::test]
+async fn failed_sealed_writer_and_finite_reader_cannot_publish_or_accept() {
+    let (client, mut peer, a, b) = ws_ready(DEADLINE).await;
+    let (writer, selectors) = tokio::join!(
+        client.open_writer(&a, "failed-writer"),
+        peer.attach("failed-writer")
+    );
+    let (sealed, ()) = tokio::join!(writer.unwrap().seal(), async {
+        assert_eq!(peer.data(Kind::End).await.offset, 0);
+        peer.frame(&selectors, Kind::EndAck, 0, Bytes::new(), None)
+            .await;
+    });
+    peer.frame(&selectors, Kind::Credit, 1, Bytes::new(), None)
+        .await;
+    let reset = peer.data(Kind::Reset).await;
+    assert_eq!(reset.selectors, selectors);
+    assert_eq!(reset.reset, Some(ResetStatus::Protocol));
+    peer.frame(&selectors, Kind::Reset, 0, Bytes::new(), reset.reset)
+        .await;
+    keepalive(&client, &mut peer, &b).await;
+    let error = sealed
+        .unwrap()
+        .commit(&OperationId::new("never-published"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotAdmitted));
+    assert_eq!(error.effect(), Effect::NotDispatched);
+    assert!(matches!(client.call(Some(&a), "file.commit_writer", json!({
+        "context":{"operation_id":"raw-commit"}, "writer":"failed-writer", "transferred_bytes":0,
+        "transfer_digest":{"algorithm":"sha256", "value":"0".repeat(64)}
+    })).await, Err(Error::NotAdmitted)));
+    keepalive(&client, &mut peer, &a).await; // An unexpected commit packet would be consumed instead.
+
+    let (reader, selectors) = tokio::join!(
+        client.open_reader(&a, "failed-reader", ReaderKind::File),
+        peer.attach("failed-reader")
+    );
+    peer.frame(&selectors, Kind::End, 0, Bytes::new(), None)
+        .await;
+    let mut reader = reader.unwrap();
+    assert!(reader.next_chunk().await.unwrap().is_none());
+    peer.frame(
+        &selectors,
+        Kind::Reset,
+        0,
+        Bytes::new(),
+        Some(ResetStatus::Source),
+    )
+    .await;
+    keepalive(&client, &mut peer, &b).await;
+    assert!(matches!(
+        reader.close(&OperationId::new("never-accepted")).await,
+        Err(Error::NotAdmitted)
+    ));
+    keepalive(&client, &mut peer, &a).await;
+}
+
+#[tokio::test]
+async fn commit_integrity_mismatch_keeps_remote_receipt_and_uncertain_effect() {
+    for mismatch in ["count", "digest"] {
+        let (client, mut peer, _, b) = ws_ready(DEADLINE).await;
+        let (writer, selectors) =
+            tokio::join!(client.open_writer(&b, "commit"), peer.attach("commit"));
+        let writer = async {
+            let mut writer = writer.unwrap();
+            writer
+                .send(Bytes::from_static(b"written-content"))
+                .await
+                .unwrap();
+            writer
+                .seal()
+                .await
+                .unwrap()
+                .commit(&OperationId::new("commit-op"))
+                .await
+                .unwrap_err()
+        };
+        let mock = async {
+            let chunk = peer.data(Kind::Chunk).await;
+            let total = chunk.payload.len() as u64;
+            peer.frame(&selectors, Kind::Credit, total, Bytes::new(), None)
+                .await;
+            assert_eq!(peer.data(Kind::End).await.offset, total);
+            peer.frame(&selectors, Kind::EndAck, total, Bytes::new(), None)
+                .await;
+            let commit = peer.control().await;
+            let mut reply = control_result(&commit);
+            if mismatch == "count" {
+                reply["transferred_bytes"] = json!(1);
+            } else {
+                reply["transfer_digest"]["value"] = json!("0".repeat(64));
+            }
+            peer.answer(&commit, reply).await;
+        };
+        let (error, ()) = tokio::join!(writer, mock);
+        assert_eq!(error.effect(), Effect::UnknownEffect);
+        let Error::CommitIntegrity(receipt) = error else {
+            panic!("missing remote commit receipt")
+        };
+        assert_eq!(receipt.operation_id, OperationId::new("commit-op"));
+        keepalive(&client, &mut peer, &b).await;
+    }
+}
+
+#[tokio::test]
+async fn closed_scopes_retire_waiters_release_keepalive_lanes_and_absorb_late_replies() {
+    let (client, mut peer, a, b) = ws_ready(Duration::from_millis(350)).await;
+    let mut old_requests = Vec::new();
+    let mut waiters = Vec::new();
+    for scope in [&a, &b] {
+        let c = client.clone();
+        let scope = scope.clone();
+        waiters.push(tokio::spawn(async move {
+            c.call(Some(&scope), "session.keepalive", json!({})).await
+        }));
+        old_requests.push(peer.control().await);
+    }
+    for scope in [&a, &b] {
+        let (closed, ()) = tokio::join!(
+            client.call(Some(scope), "session.close", json!({})),
+            peer.handle_control("session.close")
+        );
+        assert_eq!(closed.unwrap()["closed"], true);
+    }
+    for waiter in waiters {
+        assert!(matches!(waiter.await.unwrap(), Err(Error::Disconnected)));
+    }
+    let (c, ()) = tokio::join!(
+        open_session(&client, "C"),
+        peer.handle_control("session.open")
+    );
+    for old in old_requests {
+        peer.answer(&old, control_result(&old)).await;
+    }
+    let caller = client.clone();
+    let scope = c.clone();
+    let silent = tokio::spawn(async move {
+        caller
+            .call(Some(&scope), "session.keepalive", json!({}))
+            .await
+    });
+    let timed_out = peer.control().await;
+    assert!(matches!(silent.await.unwrap(), Err(Error::Disconnected)));
+    // The timeout must release the keepalive lane without a reply or a scope close.
+    let barrier = async {
+        let new = peer.control().await;
+        assert_eq!(new["method"], "session.keepalive");
+        assert_ne!(timed_out["id"], new["id"]);
+        peer.answer(&timed_out, control_result(&timed_out)).await;
+        peer.answer(&new, control_result(&new)).await;
+    };
+    let (fresh, ()) = tokio::join!(
+        client.call(Some(&c), "session.keepalive", json!({})),
+        barrier
+    );
+    assert_eq!(fresh.unwrap()["alive"], true);
+}
+
+#[tokio::test]
+async fn transfer_progress_deadline_is_independent_of_live_screen_silence() {
+    let deadline = Duration::from_millis(160);
+    let (client, mut peer, a, b) = ws_ready(deadline).await;
+    let (writer, selectors) = tokio::join!(
+        client.open_writer(&a, "no-credit"),
+        peer.attach("no-credit")
+    );
+    let mut writer = writer.unwrap();
+    let completed = async {
+        for _ in 0..8 {
+            writer.send(Bytes::from_static(b"x")).await.unwrap();
+        }
+        assert!(matches!(
+            writer.send(Bytes::from_static(b"y")).await,
+            Err(Error::Transfer)
+        ));
+    };
+    let mock = async {
+        for _ in 0..8 {
+            assert_eq!(peer.data(Kind::Chunk).await.selectors, selectors);
+        }
+        let reset = peer.data(Kind::Reset).await;
+        assert_eq!(reset.selectors, selectors);
+        peer.frame(&selectors, Kind::Reset, 8, Bytes::new(), reset.reset)
+            .await;
+    };
+    tokio::join!(completed, mock);
+    keepalive(&client, &mut peer, &b).await;
+
+    let (reader, selectors) = tokio::join!(
+        client.open_reader(&a, "no-chunks", ReaderKind::File),
+        peer.attach("no-chunks")
+    );
+    let mut reader = reader.unwrap();
+    assert!(matches!(reader.next_chunk().await, Err(Error::Transfer)));
+    let reset = peer.data(Kind::Reset).await;
+    assert_eq!(reset.selectors, selectors);
+    peer.frame(&selectors, Kind::Reset, 0, Bytes::new(), reset.reset)
+        .await;
+
+    let (reader, _) = tokio::join!(
+        client.open_reader(&a, "screen", ReaderKind::Screen { max_dimension: 300 }),
+        peer.attach("screen")
+    );
+    let mut reader = reader.unwrap();
+    assert!(timeout(deadline * 2, reader.next_frame()).await.is_err());
+    let operation = OperationId::new("close-idle-screen");
+    let (closed, ()) = tokio::join!(
+        reader.close(&operation),
+        peer.handle_control("computer.close_screen_stream")
+    );
+    closed.unwrap();
+    keepalive(&client, &mut peer, &b).await;
+}
+
+#[tokio::test]
+async fn acquired_result_already_queued_for_nonpolling_waiter_is_still_cleaned() {
+    use std::{
+        future::{Future as _, poll_fn},
+        task::Poll,
+    };
+    let (client, mut peer, _, b) = ws_ready(DEADLINE).await;
+    let mut undelivered = Box::pin(client.call(None, "session.open", json!({
+        "expected_device_id":"device-fixture","expected_generation":7,"configuration":{"working_directory":"/queued"}
+    })));
+    poll_fn(|cx| {
+        assert!(undelivered.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    peer.handle_control("session.open").await;
+
+    // The fixture knows the selector; using it as a barrier witnesses local settlement.
+    // The original future remains unpolled, even after the sender has queued the reply.
+    let queued = Session {
+        id: SessionId::new("queued").unwrap(),
+        owner_epoch: NonZeroU64::MIN,
+    };
+    let witness = async {
+        loop {
+            match client
+                .call(Some(&queued), "session.keepalive", json!({}))
+                .await
+            {
+                Err(Error::Attachment) => tokio::task::yield_now().await,
+                reply => {
+                    assert_eq!(reply.unwrap()["alive"], true);
+                    break;
+                }
+            }
+        }
+    };
+    timeout(DEADLINE, async {
+        tokio::join!(witness, peer.handle_control("session.keepalive"));
+    })
+    .await
+    .unwrap();
+    drop(undelivered);
+    let cleanup = peer.control().await;
+    assert_eq!(cleanup["method"], "session.close");
+    assert_eq!(cleanup["eip_session"], "queued");
+    peer.answer(&cleanup, control_result(&cleanup)).await;
+    keepalive(&client, &mut peer, &b).await;
 }
