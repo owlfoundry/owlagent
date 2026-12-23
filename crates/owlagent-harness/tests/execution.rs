@@ -1756,3 +1756,89 @@ async fn batch_and_recovery_fold_distinct_targets_reusing_one_operation_id() {
         Some(EffectDisposition::NotDispatched)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn cold_restore_gets_open_foreground_receipts_before_closed_result_lookups() {
+    let (agent, host, execution) = fixture(true);
+    host.checkpoints()
+        .fault_next(BoundaryKind::Terminal, CutFault::Reject);
+    let targets: [_; 2] = std::array::from_fn(|_| Arc::new(Target::default()));
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 2)),
+        [0, 1]
+            .into_iter()
+            .zip(&targets)
+            .map(|(ordinal, target)| {
+                invocation(
+                    tool(
+                        call("call", ordinal),
+                        &["target"],
+                        &format!("operation-{ordinal}"),
+                    ),
+                    OrderingPolicy::Independent,
+                    target,
+                    TargetMode::Hold,
+                )
+                .retain(now())
+            })
+            .collect(),
+    );
+    let original = agent
+        .run((), input("call"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    for target in &targets {
+        target.sent.notified().await;
+    }
+    let expected = latest_replies(&original);
+    assert_eq!(expected.len(), 2);
+    assert!(
+        expected
+            .iter()
+            .all(|part| matches!(part.disposition, CallDisposition::Retained { .. }))
+    );
+    let cut = host.checkpoints().head(&original.history.scope).unwrap();
+    assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
+    let Some(owlagent_core::FrontierEvidence::Interrupted {
+        completed_replies,
+        unanswered,
+        ..
+    }) = &cut.state().history_evidence
+    else {
+        panic!("expected an open reply group");
+    };
+    assert_eq!(completed_replies, &[CallReply::Return(expected[0].clone())]);
+    assert_eq!(unanswered.len(), 1);
+    assert_eq!(unanswered[0].key, expected[1].call);
+    assert!(cut.state().execution.entries[0].receipt.is_some());
+    assert!(cut.state().execution.entries[1].receipt.is_none());
+
+    execution.miss_next_result(true);
+    let bindings = host
+        .successor_bindings(&cut)
+        .unwrap()
+        .0
+        .with_thread_ordering(fresh_ordering(&original.history.scope));
+    let restored = agent
+        .run_from(
+            (),
+            RestoreRequest::new(cut),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&latest_replies(&restored)).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    for target in &targets {
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), 1);
+        target.release.notify_one();
+    }
+    assert_eq!(
+        execution.close(now() + Duration::from_secs(1)).await,
+        CloseStatus::Closed
+    );
+}

@@ -413,12 +413,12 @@ impl RunDriver {
                 _ => None,
             };
             let resolve = async {
-                for entry in state.entries.iter().filter(|entry| {
-                    !matches!(
-                        entry.owner,
-                        ExecutionOwner::Foreground | ExecutionOwner::Admitting
-                    ) && entry.admission.scope == live.identity.history
-                }) {
+                let entries = state.entries.iter().filter_map(|entry| {
+                    if matches!(entry.owner, ExecutionOwner::Foreground | ExecutionOwner::Admitting)
+                        || entry.admission.scope != live.identity.history
+                    {
+                        return None;
+                    }
                     let exact = exact.filter(|effect| {
                         entry.admission.owner == effect.owner.admission_owner()
                             && entry.operations.iter().any(|record| {
@@ -430,9 +430,22 @@ impl RunDriver {
                         matches!(&self.history_evidence, Some(FrontierEvidence::Interrupted { unanswered, .. })
                             if unanswered.iter().any(|slot| &slot.key == call))
                     });
-                    if entry.owner != ExecutionOwner::Settled || exact.is_some() || open {
-                        reconcile_entry(live, ordering, entry, exact, open).await?;
-                    }
+                    (entry.owner != ExecutionOwner::Settled || exact.is_some() || open)
+                        .then_some((entry, exact, open))
+                });
+                // Open slots get their foreground decisions independently, before any already
+                // closed slot can spend the recovery budget looking for later results.
+                futures_util::future::try_join_all(
+                    entries
+                        .clone()
+                        .filter(|(_, _, open)| *open)
+                        .map(|(entry, exact, _)| {
+                            reconcile_entry(live, ordering, entry, exact, true)
+                        }),
+                )
+                .await?;
+                for (entry, exact, _) in entries.filter(|(_, _, open)| !open) {
+                    reconcile_entry(live, ordering, entry, exact, false).await?;
                 }
                 Ok::<_, SafeFailure>(())
             };
