@@ -822,6 +822,8 @@ dependencies = [
 name = "owlagent-harness"
 version = "0.0.0-dev"
 dependencies = [
+ "futures-core",
+ "futures-util",
  "owlagent-core",
  "owlagent-envd-client",
  "owlagent-model",
@@ -829,7 +831,9 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "time",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

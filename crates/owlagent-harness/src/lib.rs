@@ -4,8 +4,13 @@ pub mod capability;
 pub mod composition;
 pub mod run;
 pub mod testing;
+pub mod usage;
 
 pub use composition::{Agent, AgentDefinition, HarnessBuilder};
+pub use run::{
+    HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent, HarnessRunStream, RunInput,
+    StreamTruncated,
+};
 
 /// Boundary for structured output, deferred tools, approval, and `ToolExecutionRuntime`.
 pub mod tools {}

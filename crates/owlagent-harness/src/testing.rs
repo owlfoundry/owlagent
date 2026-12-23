@@ -1,4 +1,6 @@
 //! Drive the real composition lifecycle with test bindings, without starting model or tool work.
+mod host;
+pub use host::{TestHost, TestHostEvidence, TestReporting};
 
 use std::any::Any;
 
@@ -113,6 +115,7 @@ impl<'a> TestAttempt<'a> {
         GenerationGate {
             run: self.0.live(),
             usage,
+            expected: None,
         }
         .admit(request)
         .await

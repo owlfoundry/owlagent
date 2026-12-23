@@ -1,0 +1,1313 @@
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_util::{StreamExt, stream};
+use owlagent_core::{
+    Content, EffectDisposition, ErrorKind, InputId, InputKey, InputSource, Message, RequestPart,
+    RequestUsage, ResponseStatus, RetryHint, SafeFailure, Usage, UsageUpdate, UsageUpdateMode,
+};
+use owlagent_harness::{
+    Agent, HarnessBuilder, HarnessRunEvent, HarnessRunResult, HarnessRunStream, RunInput,
+    capability::{
+        Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, PostRunContext,
+        PostRunParticipant,
+    },
+    composition::{JsonProjection, ModelCostPolicy, OutputCandidate, OutputContract, OutputSchema},
+    run::{
+        AgentContext, AttemptFacts, BindContext, BudgetLimits, HarnessObservation,
+        HostConfiguration, ModelRequestFacts, ModelResponseFacts, RunDisposition, RunLimits,
+        RunOverrides, StepFacts,
+    },
+    testing::{TestHost, TestReporting},
+};
+use owlagent_model::{
+    DispatchError, DispatchFailure, FinishReason, ModelFuture, ModelStreamEvent,
+    NewGenerationReason, PartKind, PartValue, SuspensionRequirements, Transport,
+    testing::{FunctionModel, ScriptedModel, Step, StepBarrier, TestModel, Turn},
+};
+use serde_json::{Value, json};
+
+fn input() -> RunInput {
+    RunInput {
+        key: InputKey {
+            source: InputSource::new("test"),
+            input_id: InputId::new("hello"),
+        },
+        content: vec![
+            Content::Text("é🦉e\u{301}".into()),
+            Content::Text("repeat".into()),
+            Content::Text("repeat".into()),
+        ],
+    }
+}
+
+fn text_agent() -> Agent<(), String> {
+    HarnessBuilder::new("test")
+        .instructions("文")
+        .default_dependencies(|| ())
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap()
+}
+
+fn error(code: &str, kind: ErrorKind) -> SafeFailure {
+    SafeFailure {
+        code: code.into(),
+        kind,
+        message: "Test failure.".into(),
+        retry_hint: None,
+        effect: None,
+        correlation: None,
+    }
+}
+
+fn failed<O>(result: &HarnessRunResult<O>) -> &SafeFailure {
+    let RunDisposition::Failed(failure) = result.outcome.disposition() else {
+        panic!("expected failure, got {:?}", result.outcome.disposition());
+    };
+    failure
+}
+
+async fn drain<O>(
+    mut stream: HarnessRunStream<O>,
+) -> (Vec<HarnessObservation>, HarnessRunResult<O>) {
+    let mut events = Vec::new();
+    let mut sequence = 0;
+    while let Some(event) = stream.next().await {
+        sequence += 1;
+        match event {
+            HarnessRunEvent::Observation {
+                header,
+                observation,
+            } => {
+                assert_eq!(header.sequence, sequence);
+                events.push(observation);
+            }
+            HarnessRunEvent::Result(event) => {
+                assert_eq!(event.header.sequence, sequence);
+                assert_eq!(
+                    &event.header.run_id,
+                    &event.result.outcome.identity().run_id
+                );
+                assert!(stream.next().await.is_none());
+                return (events, event.result);
+            }
+        }
+    }
+    panic!("missing Harness terminal");
+}
+
+fn finish(reason: FinishReason) -> Step {
+    Step::Emit(ModelStreamEvent::Finished {
+        reason,
+        safe_detail: None,
+    })
+}
+fn usage(position: u64, input: Option<u64>, output: Option<u64>) -> UsageUpdate {
+    UsageUpdate {
+        position,
+        mode: UsageUpdateMode::Cumulative,
+        usage: RequestUsage {
+            counts: Usage {
+                input_tokens: input,
+                output_tokens: output,
+                ..Usage::default()
+            },
+            issues: Vec::new(),
+        },
+    }
+}
+fn text(value: &str) -> [Step; 2] {
+    [
+        Step::Emit(ModelStreamEvent::PartStart {
+            id: 1,
+            kind: PartKind::Text,
+        }),
+        Step::Emit(ModelStreamEvent::PartEnd {
+            id: 1,
+            value: Some(PartValue::Text(value.into())),
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn lazy_start_and_no_started_for_failed_preflight() {
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    let agent = text_agent();
+    let (bindings, cancellation) = host.bindings();
+    let stream = agent.stream((), input(), bindings, RunOverrides::default());
+    let recovery = stream.usage_recovery();
+    drop(stream);
+    tokio::task::yield_now().await;
+    assert_eq!(host.evidence().admissions.len(), 0);
+    assert_eq!(recovery.read().0.records.len(), 0);
+    assert!(!cancellation.is_cancelled());
+
+    let (bindings, token) = host.bindings();
+    token.cancel();
+    let (events, result) =
+        drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    assert_eq!(events.len(), 0);
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+
+    let (bindings, _) = host.bindings();
+    let mut invalid = input();
+    invalid.content.clear();
+    let (events, result) =
+        drain(agent.stream((), invalid, bindings, RunOverrides::default())).await;
+    assert_eq!(events.len(), 0);
+    assert_eq!(failed(&result).code, "invalid_run_input");
+
+    let (bindings, _) = host.clone().with_reporting(TestReporting::None).bindings();
+    let bindings = bindings.with_host_configuration(HostConfiguration {
+        require_usage_reporting: true,
+        ..Default::default()
+    });
+    let (events, result) =
+        drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    assert_eq!(events.len(), 0);
+    assert_eq!(failed(&result).code, "usage_reporter_missing");
+    assert_eq!(host.evidence().admissions.len(), 0);
+}
+
+#[tokio::test]
+async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() {
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    let agent = text_agent();
+    let (bindings, _) = host.bindings();
+    let overrides = RunOverrides {
+        limits: RunLimits {
+            budget: BudgetLimits {
+                requests: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (events, result) = drain(agent.stream((), input(), bindings, overrides)).await;
+    assert_eq!(events, [HarnessObservation::RunStarted]);
+    assert_eq!(failed(&result).code, "usage_limit_exceeded");
+    assert_eq!(result.usage, owlagent_harness::run::BudgetUsage::default());
+    assert_eq!(host.evidence().admissions.len(), 0);
+
+    let (bindings, _) = host.bindings();
+    host.reject_admission(true);
+    let (events, result) =
+        drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    assert_eq!(events, [HarnessObservation::RunStarted]);
+    assert_eq!(failed(&result).code, "model_call_check_failed");
+    assert_eq!(host.evidence().admissions.len(), 1);
+    assert_eq!(host.evidence().offers.len(), 0);
+    assert_eq!(result.usage_snapshot.records.len(), 0);
+}
+
+#[tokio::test]
+async fn deferred_is_closed_at_driver_preflight_even_when_configuration_allows_it() {
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    let (bindings, _) = host.bindings();
+    let bindings = bindings.with_host_configuration(HostConfiguration {
+        deferred_tools_supported: true,
+        ..Default::default()
+    });
+    let (events, result) = drain(text_agent().stream(
+        (),
+        input(),
+        bindings,
+        RunOverrides {
+            deferred_tools: Some(true),
+            ..Default::default()
+        },
+    ))
+    .await;
+    assert_eq!(events.len(), 0);
+    assert_eq!(failed(&result).code, "unsupported_tool_surface");
+    assert_eq!(host.evidence().admissions.len(), 0);
+}
+
+struct Lifecycle {
+    id: CapabilityId,
+    log: Arc<Mutex<Vec<(&'static str, String)>>>,
+    fail: Option<&'static str>,
+    required: bool,
+    post: Arc<AtomicUsize>,
+}
+impl Lifecycle {
+    fn note(&self, phase: &'static str) -> Result<(), SafeFailure> {
+        self.log
+            .lock()
+            .unwrap()
+            .push((phase, self.id.as_str().to_owned()));
+        if self.fail == Some(phase) {
+            Err(error(phase, ErrorKind::CapabilityOrLifecycle))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Post(Arc<AtomicUsize>);
+impl PostRunParticipant for Post {
+    fn invoke<'a>(&'a mut self, _: PostRunContext<'a>) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+macro_rules! hook {
+    ($name:ident, $facts:ty, $phase:literal) => {
+        fn $name<'a>(
+            &'a self,
+            _: AgentContext<'a>,
+            _: &'a $facts,
+        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+            Box::pin(std::future::ready(self.note($phase)))
+        }
+    };
+}
+impl Capability for Lifecycle {
+    fn id(&self) -> &CapabilityId {
+        &self.id
+    }
+    fn requirements(&self) -> CapabilityRequirements {
+        CapabilityRequirements {
+            cleanup_required: self.required,
+            ..Default::default()
+        }
+    }
+    fn bind(&self, _: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+        self.note("bind")?;
+        Ok(CapabilityBinding::default().with_post_run(Post(self.post.clone())))
+    }
+    fn on_run_enter<'a>(&'a self, _: AgentContext<'a>) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(std::future::ready(self.note("run_enter")))
+    }
+    hook!(on_run_exit, RunDisposition, "run_exit");
+    hook!(on_step_enter, StepFacts, "step_enter");
+    hook!(on_step_exit, StepFacts, "step_exit");
+    hook!(on_attempt_enter, AttemptFacts, "attempt_enter");
+    hook!(on_attempt_exit, AttemptFacts, "attempt_exit");
+    hook!(on_model_request, ModelRequestFacts, "request");
+    hook!(on_model_response, ModelResponseFacts, "response");
+}
+
+fn owners(
+    fail: Option<&'static str>,
+    required: bool,
+) -> (HarnessBuilder<(), String>, Arc<Lifecycle>) {
+    let a = Arc::new(Lifecycle {
+        id: CapabilityId::new("a"),
+        log: Arc::default(),
+        fail: None,
+        required: true,
+        post: Arc::default(),
+    });
+    let b = Arc::new(Lifecycle {
+        id: CapabilityId::new("b"),
+        log: a.log.clone(),
+        fail,
+        required,
+        post: a.post.clone(),
+    });
+    (
+        HarnessBuilder::new("test")
+            .output(OutputContract::text())
+            .cost_policy(ModelCostPolicy::Disabled)
+            .capability(a.clone())
+            .capability(b),
+        a,
+    )
+}
+
+#[tokio::test]
+async fn inner_lifecycles_are_ordered_and_required_exit_failure_revokes_output() {
+    for required in [false, true] {
+        let (builder, a) = owners(Some("attempt_exit"), required);
+        let agent = builder.build().unwrap();
+        let host = TestHost::new(Arc::new(TestModel::new()));
+        let result = agent
+            .run((), input(), host.bindings().0, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            a.log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(step, owner)| (*step, owner.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("bind", "a"),
+                ("bind", "b"),
+                ("run_enter", "a"),
+                ("run_enter", "b"),
+                ("step_enter", "a"),
+                ("step_enter", "b"),
+                ("attempt_enter", "a"),
+                ("attempt_enter", "b"),
+                ("request", "a"),
+                ("request", "b"),
+                ("response", "a"),
+                ("response", "b"),
+                ("attempt_exit", "b"),
+                ("attempt_exit", "a"),
+                ("step_exit", "b"),
+                ("step_exit", "a"),
+                ("run_exit", "b"),
+                ("run_exit", "a"),
+            ]
+        );
+        assert!(
+            matches!(result.history.messages.last(), Some(Message::Response(response)) if response.status == ResponseStatus::Accepted)
+        );
+        assert_eq!(result.outcome.cleanup_issues().len(), 1);
+        assert_eq!(result.output.is_none(), required);
+        if required {
+            assert_eq!(failed(&result).code, "attempt_exit");
+        }
+        assert!(result.post_run.is_some());
+        assert_eq!(a.post.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn failed_entry_only_unwinds_successfully_entered_owners() {
+    for phase in ["bind", "run_enter", "step_enter", "attempt_enter"] {
+        let (builder, a) = owners(Some(phase), true);
+        let host = TestHost::new(Arc::new(TestModel::new()));
+        let (events, result) = drain(builder.build().unwrap().stream(
+            (),
+            input(),
+            host.bindings().0,
+            RunOverrides::default(),
+        ))
+        .await;
+        assert_eq!(failed(&result).code, phase);
+        assert_eq!(
+            events.len(),
+            usize::from(matches!(phase, "step_enter" | "attempt_enter"))
+        );
+        assert_eq!(host.evidence().admissions.len(), 0);
+        let log = a.log.lock().unwrap();
+        if phase != "bind" {
+            let exit = phase.replace("enter", "exit");
+            assert!(
+                log.iter()
+                    .any(|(hook, owner)| *hook == exit && owner == "a")
+            );
+            assert!(
+                !log.iter()
+                    .any(|(hook, owner)| *hook == exit && owner == "b")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn typed_and_erased_results_keep_present_null_and_validate_once_per_run() {
+    for projection in [JsonProjection::NativeSchema, JsonProjection::Prompted] {
+        struct NonJson(Option<u8>);
+        let validations = Arc::new(AtomicUsize::new(0));
+        let count = validations.clone();
+        let contract = OutputContract::new(
+            OutputSchema::Json(json!({"type": "object"})),
+            |value| {
+                assert_eq!(value, OutputCandidate::Json(Value::Null));
+                Ok(NonJson(None))
+            },
+            move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| Some(Value::Null),
+        )
+        .json_projection(projection);
+        let agent = HarnessBuilder::new("typed")
+            .default_dependencies(|| ())
+            .output(contract)
+            .cost_policy(ModelCostPolicy::Disabled)
+            .build()
+            .unwrap();
+        let host = TestHost::new(Arc::new(TestModel::new().custom_output(Value::Null)));
+        let typed = agent
+            .run((), input(), host.bindings().0, RunOverrides::default())
+            .await
+            .unwrap();
+        assert!(matches!(typed.output, Some(NonJson(None))));
+        assert_eq!(typed.public_view, Some(Value::Null));
+        let (_, erased) = drain(agent.definition().stream_erased(
+            input(),
+            host.bindings().0,
+            RunOverrides::default(),
+        ))
+        .await;
+        assert!(matches!(
+            erased.output.unwrap().get::<NonJson>(),
+            Some(NonJson(None))
+        ));
+        assert_eq!(erased.public_view, Some(Value::Null));
+        assert_eq!(validations.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn retries_preserve_accepted_history_and_meter_each_generation() {
+    let bad = text("null trailing")
+        .into_iter()
+        .chain([
+            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(1), Some(2)))),
+            finish(FinishReason::Stop),
+        ])
+        .collect();
+    let good = text("null")
+        .into_iter()
+        .chain([
+            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(3), Some(4)))),
+            finish(FinishReason::Stop),
+        ])
+        .collect();
+    let model = Arc::new(ScriptedModel::from_steps([bad, good]));
+    let host = TestHost::new(model.clone()).with_reporting(TestReporting::Both);
+    let agent = HarnessBuilder::new("bounded")
+        .max_output_retries(1)
+        .output(
+            OutputContract::new(
+                OutputSchema::Json(json!(true)),
+                |_| Ok(Some(None::<u8>)),
+                |_| Ok(()),
+                |_| Some(Value::Null),
+            )
+            .json_projection(JsonProjection::Prompted),
+        )
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let (events, result) =
+        drain(agent.stream((), input(), host.bindings().0, RunOverrides::default())).await;
+    assert_eq!(result.output, Some(Some(None)));
+    assert_eq!(result.usage.requests, 2);
+    assert_eq!(result.usage.tokens.input_tokens, Some(4));
+    assert_eq!(result.usage.tokens.output_tokens, Some(6));
+    assert_eq!(result.history.messages.len(), 4);
+    assert!(
+        matches!(&result.history.messages[2], Message::Request(request) if matches!(&request.parts[0], RequestPart::RetryPrompt { call: None, .. }))
+    );
+    assert!(events.contains(&HarnessObservation::Recovery {
+        retry: 1,
+        limit: 1,
+        reason: NewGenerationReason::OutputRetry
+    }));
+    let evidence = host.evidence();
+    assert_eq!(
+        evidence.admissions[1].reason,
+        NewGenerationReason::OutputRetry
+    );
+    assert_ne!(
+        evidence.admissions[0].binding,
+        evidence.admissions[1].binding
+    );
+    assert_eq!(evidence.offers.len(), 2);
+    assert_eq!(
+        evidence.offers[1].after_sequence,
+        evidence.offers[0].scope.sequence
+    );
+    assert_eq!(model.received().len(), 2);
+    assert_eq!(result.pending.unconfirmed, None);
+    let context = result
+        .usage_snapshot
+        .records
+        .iter()
+        .find_map(|record| record.context.as_ref())
+        .unwrap();
+    assert_eq!(context.conversation.characters, 16);
+    assert_eq!(context.conversation.occurrences, 3);
+}
+
+#[tokio::test]
+async fn exhausted_and_indeterminate_budgets_and_never_hint_stop_retries() {
+    for (ceiling, hint, retries, code) in [
+        (None, Some(RetryHint::Never), 1, "business"),
+        (None, None, 0, "business"),
+        (Some(1), None, 1, "usage_limit_exceeded"),
+    ] {
+        let host = TestHost::new(Arc::new(TestModel::new()));
+        let contract = OutputContract::new(
+            OutputSchema::Text,
+            |_| Ok(()),
+            move |()| {
+                let mut failure = error("business", ErrorKind::OutputOrLimit);
+                failure.retry_hint = hint;
+                Err(failure)
+            },
+            |()| None,
+        );
+        let agent = HarnessBuilder::new("retries")
+            .max_output_retries(retries)
+            .limits(RunLimits {
+                budget: BudgetLimits {
+                    input_tokens: ceiling,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .cost_policy(ModelCostPolicy::Disabled)
+            .output(contract)
+            .build()
+            .unwrap();
+        let result = agent
+            .run((), input(), host.bindings().0, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(failed(&result).code, code);
+        assert_eq!(result.usage.requests, 1);
+        assert_eq!(host.evidence().admissions.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn unsupported_calls_do_not_accept_mixed_responses_or_create_returns() {
+    for kind in [
+        PartKind::FunctionCall {
+            name: "tool".into(),
+            provider_call_id: None,
+        },
+        PartKind::OutputCall {
+            name: "output".into(),
+            provider_call_id: None,
+        },
+    ] {
+        let steps = text("correct answer")
+            .into_iter()
+            .chain([
+                Step::Emit(ModelStreamEvent::PartStart { id: 0, kind }),
+                Step::Emit(ModelStreamEvent::PartEnd {
+                    id: 0,
+                    value: Some(PartValue::Arguments("{}".into())),
+                }),
+                finish(FinishReason::Stop),
+            ])
+            .collect();
+        let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
+        let result = text_agent()
+            .run((), input(), host.bindings().0, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(failed(&result).code, "unsupported_tool_surface");
+        assert_eq!(result.pending.rejected_calls.len(), 1);
+        assert_eq!(
+            result.pending.rejected_calls[0].1,
+            EffectDisposition::NotDispatched
+        );
+        assert_eq!(result.history.messages.len(), 1);
+        assert!(result.output.is_none());
+    }
+}
+
+#[tokio::test]
+async fn truncation_is_a_model_failure_and_possible_dispatch_counts() {
+    let model = ScriptedModel::from_steps([vec![Step::Truncate]]);
+    let result = text_agent()
+        .run(
+            (),
+            input(),
+            TestHost::new(Arc::new(model)).bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed(&result).kind, ErrorKind::ModelOrTransport);
+    assert_eq!(result.usage.requests, 1);
+    for (disposition, count) in [
+        (DispatchFailure::Uncertain, 1),
+        (DispatchFailure::NeverStarted, 0),
+    ] {
+        let model = ScriptedModel::new([Turn::Reject(DispatchError {
+            failure: Box::new(error("dispatch", ErrorKind::ModelOrTransport)),
+            disposition,
+        })]);
+        let (events, result) = drain(text_agent().stream(
+            (),
+            input(),
+            TestHost::new(Arc::new(model)).bindings().0,
+            RunOverrides::default(),
+        ))
+        .await;
+        assert_eq!(result.usage.requests, count);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    HarnessObservation::ModelRequest {
+                        transport: None,
+                        ..
+                    }
+                ))
+                .count(),
+            usize::try_from(count).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_in_the_provider_poll_keeps_the_final_usage_update() {
+    let model = FunctionModel::new(|_, info| {
+        stream::iter([ModelStreamEvent::Usage(usage(1, Some(17), Some(9)))])
+            .inspect(move |_| info.cancel.cancel())
+    });
+    // Cancelling only the provider classifies a model failure, not a Host cancellation.
+    let (events, result) = drain(text_agent().stream(
+        (),
+        input(),
+        TestHost::new(Arc::new(model)).bindings().0,
+        RunOverrides::default(),
+    ))
+    .await;
+    assert_eq!(failed(&result).code, "model_cancelled");
+    assert_eq!(result.usage.tokens.input_tokens, Some(17));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HarnessObservation::ModelRequest {
+            transport: Some(Transport::InMemory),
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn dropping_a_blocked_stream_detaches_usage_and_cleans_up_without_its_consumer() {
+    let model = TestModel::new()
+        .chunk_chars(NonZeroUsize::new(1).unwrap())
+        .custom_output(json!("x".repeat(100)));
+    let host = TestHost::new(Arc::new(model));
+    let (bindings, parent) = host.bindings();
+    let (builder, observer) = owners(None, true);
+    let mut stream =
+        builder
+            .build()
+            .unwrap()
+            .stream((), input(), bindings, RunOverrides::default());
+    let recovery = stream.usage_recovery();
+    assert!(matches!(
+        stream.next().await,
+        Some(HarnessRunEvent::Observation {
+            observation: HarnessObservation::RunStarted,
+            ..
+        })
+    ));
+    tokio::task::yield_now().await;
+    assert_eq!(host.evidence().offers.len(), 0);
+    drop(stream);
+    host.wait_for_reports(1).await;
+    assert_eq!(recovery.read().0.records.len(), 1);
+    assert!(!parent.is_cancelled());
+    assert_eq!(observer.post.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_reporting_continues_the_same_inflight_offer_with_a_five_second_shield() {
+    for release in [true, false] {
+        let host = TestHost::new(Arc::new(TestModel::new()));
+        let (bindings, cancellation) = host.bindings();
+        host.pause_next_report();
+        let agent = text_agent();
+        let stream = agent.stream((), input(), bindings, RunOverrides::default());
+        let recovery = stream.usage_recovery();
+        let task = tokio::spawn(drain(stream));
+        host.wait_for_reports(1).await;
+        cancellation.cancel();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(4_999)).await;
+        assert!(!task.is_finished());
+        if release {
+            host.release_report();
+        } else {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let (_, result) = task.await.unwrap();
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+        assert_eq!(host.evidence().offers.len(), 1);
+        assert_eq!(recovery.read().1.unconfirmed.is_none(), release);
+        assert_eq!(result.pending.cleanup.is_empty(), release);
+        assert!(result.post_run.is_none());
+    }
+}
+
+#[tokio::test]
+async fn lost_ack_is_reconciled_before_a_later_delta_without_repeating_model_work() {
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    host.lose_next_ack();
+    let contract = OutputContract::new(
+        OutputSchema::Text,
+        |_| Ok(()),
+        |()| Err(error("business", ErrorKind::OutputOrLimit)),
+        |()| None,
+    );
+    let agent = HarnessBuilder::new("lost-ack")
+        .max_output_retries(1)
+        .output(contract)
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let result = agent
+        .run((), input(), host.bindings().0, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(failed(&result).code, "business");
+    assert_eq!(result.pending.unconfirmed, None);
+    let evidence = host.evidence();
+    assert_eq!(evidence.offers.len(), 2);
+    assert_eq!(
+        evidence.offers[1].after_sequence,
+        evidence.offers[0].scope.sequence
+    );
+    assert_eq!(evidence.admissions.len(), 2);
+}
+
+#[tokio::test]
+async fn stop_with_native_activity_retains_provider_evidence_but_never_accepts() {
+    let native = [
+        Step::Emit(ModelStreamEvent::PartStart {
+            id: 2,
+            kind: PartKind::NativeCall {
+                kind: "search".into(),
+                provider_call_id: "native-call".into(),
+            },
+        }),
+        Step::Emit(ModelStreamEvent::PartEnd {
+            id: 2,
+            value: Some(PartValue::Json(json!({"hidden": "argument"}))),
+        }),
+        Step::Emit(ModelStreamEvent::PartStart {
+            id: 3,
+            kind: PartKind::NativeResult {
+                call: 2,
+                provider_call_id: "native-call".into(),
+            },
+        }),
+        Step::Emit(ModelStreamEvent::PartEnd {
+            id: 3,
+            value: Some(PartValue::Json(json!({"hidden": "result"}))),
+        }),
+        finish(FinishReason::Stop),
+    ];
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([text("good answer")
+        .into_iter()
+        .chain(native)
+        .collect()])));
+    let result = text_agent()
+        .run((), input(), host.bindings().0, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(failed(&result).code, "unsupported_tool_surface");
+    assert_ne!(
+        failed(&result).effect,
+        Some(EffectDisposition::NotDispatched)
+    );
+    assert!(result.pending.native_effects[0].result_observed);
+    assert_eq!(result.history.messages.len(), 1);
+    assert_eq!(host.evidence().admissions.len(), 1);
+}
+
+#[tokio::test]
+async fn tool_stop_and_nonbusiness_terminal_reasons_never_validate_or_retry() {
+    for (reason, code) in [
+        (FinishReason::ToolRequest, "unsupported_tool_surface"),
+        (FinishReason::OutputLimit, "model_output_limit"),
+        (FinishReason::ContextExhausted, "model_context_exhausted"),
+        (FinishReason::Filtered, "model_filtered"),
+        (FinishReason::Failure, "model_generation_failed"),
+    ] {
+        let model = ScriptedModel::from_steps([text("good answer")
+            .into_iter()
+            .chain([finish(reason)])
+            .collect()]);
+        let host = TestHost::new(Arc::new(model));
+        let agent = HarnessBuilder::new("business")
+            .max_output_retries(3)
+            .cost_policy(ModelCostPolicy::Disabled)
+            .output(OutputContract::new(
+                OutputSchema::Text,
+                |_| -> Result<(), SafeFailure> { panic!("must not validate") },
+                |()| Ok(()),
+                |()| None,
+            ))
+            .build()
+            .unwrap();
+        let result = agent
+            .run((), input(), host.bindings().0, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(failed(&result).code, code);
+        assert_eq!(host.evidence().admissions.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn provider_suspension_keeps_its_hold_and_private_recovery_evidence() {
+    let steps = vec![
+        Step::Emit(ModelStreamEvent::Usage(usage(1, Some(9), Some(2)))),
+        Step::Emit(ModelStreamEvent::Suspended(SuspensionRequirements {
+            predecessor: "provider-response".into(),
+            continuation: "private".into(),
+        })),
+    ];
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
+    let (_, result) =
+        drain(text_agent().stream((), input(), host.bindings().0, RunOverrides::default())).await;
+    assert_eq!(failed(&result).code, "unsupported_provider_suspension");
+    assert_eq!(result.usage.tokens.input_tokens, Some(9));
+    let suspension = result.pending.suspension().unwrap();
+    assert_eq!(suspension.requirements().continuation, "private");
+    assert_eq!(result.pending.holds[0].call_id, *suspension.call_id());
+    assert!(matches!(
+        host.evidence().holds.get(suspension.call_id()),
+        Some(owlagent_model::BudgetDisposition::PreserveSuspended)
+    ));
+}
+
+#[tokio::test]
+async fn host_cancel_and_drain_returns_one_cancelled_terminal_and_no_post_run() {
+    let (mut barrier, waiter) = StepBarrier::pair();
+    let steps = text("visible prefix")
+        .into_iter()
+        .chain([
+            Step::Emit(ModelStreamEvent::Usage(usage(1, Some(5), Some(1)))),
+            Step::Pause(waiter),
+            finish(FinishReason::Stop),
+        ])
+        .collect();
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
+    let (bindings, token) = host.bindings();
+    let (builder, _) = owners(None, true);
+    let task = tokio::spawn(drain(builder.build().unwrap().stream(
+        (),
+        input(),
+        bindings,
+        RunOverrides::default(),
+    )));
+    barrier.arrived().await.unwrap();
+    token.cancel();
+    let (_, result) = task.await.unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+    assert!(result.post_run.is_none());
+    assert_eq!(result.usage.tokens.input_tokens, Some(5));
+    assert!(
+        matches!(result.history.messages.last(), Some(Message::Response(response)) if response.status == ResponseStatus::InterruptedPrefix)
+    );
+}
+
+#[tokio::test]
+async fn panic_in_the_producer_truncates_instead_of_inventing_a_terminal() {
+    let fixture = FunctionModel::new(|_, _| {
+        futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<owlagent_model::ProviderEvent>> {
+                panic!("injected producer panic");
+            },
+        )
+    });
+    let host = TestHost::new(Arc::new(fixture));
+    let result = text_agent()
+        .run((), input(), host.bindings().0, RunOverrides::default())
+        .await;
+    assert!(matches!(result, Err(owlagent_harness::StreamTruncated)));
+    assert_eq!(host.evidence().abandoned.len(), 1);
+}
+
+#[tokio::test]
+async fn display_sees_reported_usage_in_full_reporter_mode() {
+    let host = TestHost::new(Arc::new(TestModel::new())).with_reporting(TestReporting::Full);
+    let mut stream = text_agent().stream((), input(), host.bindings().0, RunOverrides::default());
+    let mut report_seen = false;
+    while let Some(event) = stream.next().await {
+        match event {
+            HarnessRunEvent::Observation {
+                observation: HarnessObservation::UsageReport(chunk),
+                ..
+            } => {
+                assert_eq!(
+                    host.evidence().snapshots[&chunk.scope.usage_id].scope,
+                    chunk.scope
+                );
+                assert_eq!(chunk.records.len(), 1);
+                report_seen = true;
+            }
+            HarnessRunEvent::Result(event) => assert_eq!(event.result.pending.unconfirmed, None),
+            HarnessRunEvent::Observation { .. } => {}
+        }
+    }
+    assert!(report_seen);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exact catalog exercises valuation and integration"
+)]
+async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modality() {
+    use owlagent_core::{
+        DimensionTariff, ModalityUsage, ModelCostInput, ModelCostQuote, PricingBand,
+        PricingCatalog, PricingDecline, PricingMatcher, PricingRuleFamily, PricingTier,
+        ServiceTier, UsageCounter,
+    };
+    use owlagent_harness::composition::{CatalogModelCostCapability, NoModelCostCapability};
+    use time::OffsetDateTime;
+
+    let band = |rule_id: &str| PricingBand {
+        rule_id: rule_id.into(),
+        max_input_tokens: None,
+        unit_divisor: std::num::NonZeroU64::MIN,
+        currency: owlagent_core::CurrencyCode::default(),
+        rounding: None,
+        tariffs: [UsageCounter::Input, UsageCounter::Output]
+            .into_iter()
+            .map(|counter| (counter, DimensionTariff::Rate("1".parse().unwrap())))
+            .chain(
+                [
+                    UsageCounter::CacheRead,
+                    UsageCounter::CacheWrite,
+                    UsageCounter::Reasoning,
+                    UsageCounter::InputOther,
+                    UsageCounter::OutputAudio,
+                    UsageCounter::OutputOther,
+                ]
+                .into_iter()
+                .map(|counter| (counter, DimensionTariff::Included)),
+            )
+            .collect(),
+    };
+    let origin = owlagent_model::testing::fixture_profile().route.origin;
+    let catalog = PricingCatalog::new(
+        "frozen".into(),
+        vec![PricingRuleFamily {
+            matcher: PricingMatcher {
+                provider: Some("testing".into()),
+                model: Some("test-model".into()),
+                route: Some(origin.clone()),
+            },
+            effective_from: OffsetDateTime::UNIX_EPOCH,
+            effective_until: None,
+            tiers: vec![
+                PricingTier {
+                    service_tier: None,
+                    bands: vec![band("default")],
+                },
+                PricingTier {
+                    service_tier: Some(ServiceTier::new("priority")),
+                    bands: vec![band("priority")],
+                },
+            ],
+        }],
+    );
+    let agent = HarnessBuilder::new("priced")
+        .output(OutputContract::text())
+        .capability(Arc::new(CatalogModelCostCapability::new(Arc::new(catalog))))
+        .build()
+        .unwrap();
+    let mut quote = ModelCostInput {
+        selected_model_id: Some("test-model".into()),
+        provider: "testing".into(),
+        model: "test-model".into(),
+        origin,
+        request_start: OffsetDateTime::UNIX_EPOCH,
+        response_at: OffsetDateTime::UNIX_EPOCH,
+        usage: Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            input_modalities: ModalityUsage {
+                audio_tokens: Some(0),
+                other_tokens: Some(0),
+            },
+            ..Usage::default()
+        },
+        service_tier: Some(ServiceTier::new("priority")),
+    };
+    assert!(
+        matches!(agent.definition().evaluate_cost(&quote), ModelCostQuote::Applied { matched_rule_id, .. } if matched_rule_id == "priority")
+    );
+    quote.service_tier = Some(ServiceTier::new("unknown"));
+    assert!(matches!(
+        agent.definition().evaluate_cost(&quote),
+        ModelCostQuote::Declined {
+            reason: PricingDecline::UnknownTier,
+            ..
+        }
+    ));
+    quote.service_tier = None;
+    quote.usage.input_modalities.audio_tokens = Some(1);
+    assert!(matches!(
+        agent.definition().evaluate_cost(&quote),
+        ModelCostQuote::Declined {
+            reason: PricingDecline::UnpricedUsage,
+            ..
+        }
+    ));
+    let disabled = HarnessBuilder::<(), String>::new("disabled")
+        .output(OutputContract::text())
+        .capability(Arc::new(NoModelCostCapability::new()))
+        .build()
+        .unwrap();
+    assert_eq!(
+        disabled.definition().evaluate_cost(&quote),
+        ModelCostQuote::Disabled
+    );
+
+    let metered = UsageUpdate {
+        position: 1,
+        mode: UsageUpdateMode::Cumulative,
+        usage: RequestUsage {
+            counts: quote.usage,
+            issues: Vec::new(),
+        },
+    };
+    let model = TestModel::new().usage(vec![metered]);
+    let result = agent
+        .run(
+            (),
+            input(),
+            TestHost::new(Arc::new(model)).bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(result.output.is_some());
+    assert!(matches!(
+        result.usage_snapshot.records[0].valuation,
+        ModelCostQuote::Declined {
+            reason: PricingDecline::UnpricedUsage,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_or_mismatched_required_ack_cannot_advance_or_fund_a_retry() {
+    use owlagent_core::{ModelUsageRecord, RunId, UsageId, UsageScope};
+    use owlagent_harness::usage::{UsageAck, UsageDeltaReporter};
+    struct WrongAck(usize);
+    impl UsageDeltaReporter for WrongAck {
+        fn report_delta(
+            &self,
+            writer: RunId,
+            after_sequence: u64,
+            scope: UsageScope,
+            _: Vec<ModelUsageRecord>,
+        ) -> ModelFuture<'_, Result<UsageAck, SafeFailure>> {
+            let mut ack = UsageAck {
+                writer,
+                after_sequence,
+                scope,
+            };
+            match self.0 {
+                0 => ack.writer = RunId::new("wrong-writer"),
+                1 => ack.scope.usage_id = UsageId::new("wrong-scope"),
+                2 => ack.after_sequence += 1,
+                _ => ack.scope.sequence -= 1,
+            }
+            Box::pin(std::future::ready(Ok(ack)))
+        }
+    }
+    for mismatch in 0..4 {
+        let host = TestHost::new(Arc::new(TestModel::new())).with_reporting(TestReporting::None);
+        let bindings = host
+            .bindings()
+            .0
+            .with_usage_delta_reporter(Arc::new(WrongAck(mismatch)))
+            .with_host_configuration(HostConfiguration {
+                require_usage_reporting: true,
+                ..Default::default()
+            });
+        let result = text_agent()
+            .run((), input(), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(failed(&result).code, "usage_report_failed");
+        assert_eq!(result.pending.acknowledged_through, 0);
+        assert_eq!(
+            result.pending.unconfirmed,
+            Some((0, result.usage_snapshot.scope.sequence))
+        );
+        assert!(result.output.is_none());
+        assert_eq!(host.evidence().admissions.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn measured_usage_beyond_the_limit_is_retained_in_full() {
+    let host = TestHost::new(Arc::new(TestModel::new().usage(vec![usage(
+        1,
+        Some(19),
+        Some(13),
+    )])));
+    let overrides = RunOverrides {
+        limits: RunLimits {
+            budget: BudgetLimits {
+                input_tokens: Some(7),
+                ..BudgetLimits::default()
+            },
+            ..RunLimits::default()
+        },
+        ..RunOverrides::default()
+    };
+    let result = text_agent()
+        .run((), input(), host.bindings().0, overrides)
+        .await
+        .unwrap();
+    assert_eq!(failed(&result).code, "usage_limit_exceeded");
+    assert_eq!(
+        failed(&result).retry_hint,
+        Some(RetryHint::DependencyChange)
+    );
+    assert_eq!(result.usage.tokens.input_tokens, Some(19));
+    assert_eq!(result.usage.tokens.total_tokens(), Some(32));
+    assert_eq!(host.evidence().admissions.len(), 1);
+}
+
+#[tokio::test]
+async fn real_host_cancel_during_admission_preserves_unknown_hold_without_counting_a_request() {
+    use owlagent_model::{AdmittedGeneration, GenerationAdmission, GenerationAdmissionRequest};
+    struct Check(tokio::sync::Notify);
+    impl GenerationAdmission for Check {
+        fn admit(
+            &self,
+            _: GenerationAdmissionRequest,
+        ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+            Box::pin(async {
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+    let check = Arc::new(Check(tokio::sync::Notify::new()));
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    let (bindings, token) = host.bindings();
+    let bindings = bindings.with_model_call_check(check.clone());
+    let task = tokio::spawn(text_agent().run((), input(), bindings, RunOverrides::default()));
+    check.0.notified().await;
+    token.cancel();
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+    assert_eq!(result.usage.requests, 0);
+    assert_eq!(result.pending.unfenced.len(), 1);
+    assert!(result.pending.unfenced[0].1.is_none());
+}
+
+#[tokio::test]
+async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
+    let model = FunctionModel::new(|_, _| {
+        stream::iter(
+            std::iter::once(ModelStreamEvent::PartStart {
+                id: 1,
+                kind: PartKind::Text,
+            })
+            .chain((0..256).map(|_| ModelStreamEvent::PartDelta {
+                id: 1,
+                delta: owlagent_model::PartDelta::Text("a".into()),
+            })),
+        )
+    });
+    let host = TestHost::new(Arc::new(model));
+    let (bindings, token) = host.bindings();
+    let (builder, _) = owners(None, true);
+    let mut stream =
+        builder
+            .build()
+            .unwrap()
+            .stream((), input(), bindings, RunOverrides::default());
+    assert!(matches!(
+        stream.next().await,
+        Some(HarnessRunEvent::Observation {
+            observation: HarnessObservation::RunStarted,
+            ..
+        })
+    ));
+    tokio::task::yield_now().await;
+    token.cancel();
+    host.wait_for_reports(1).await;
+    let mut last = 1;
+    let mut terminal = false;
+    while let Some(event) = stream.next().await {
+        last += 1;
+        match event {
+            HarnessRunEvent::Observation { header, .. } => assert_eq!(header.sequence, last),
+            HarnessRunEvent::Result(event) => {
+                assert_eq!(event.header.sequence, last);
+                assert_eq!(
+                    event.result.outcome.disposition(),
+                    &RunDisposition::Cancelled
+                );
+                assert_eq!(event.result.usage.requests, 1);
+                assert!(event.result.post_run.is_none());
+                terminal = true;
+            }
+        }
+    }
+    assert!(terminal);
+}
+
+#[tokio::test]
+async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
+    use owlagent_model::CancellationToken;
+    struct CancelOnStepExit {
+        id: CapabilityId,
+        host: CancellationToken,
+    }
+    impl Capability for CancelOnStepExit {
+        fn id(&self) -> &CapabilityId {
+            &self.id
+        }
+        fn on_attempt_exit<'a>(
+            &'a self,
+            _: AgentContext<'a>,
+            _: &'a AttemptFacts,
+        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+            Box::pin(std::future::ready(Err(error(
+                "attempt_cleanup_failed",
+                ErrorKind::CapabilityOrLifecycle,
+            ))))
+        }
+        fn on_step_exit<'a>(
+            &'a self,
+            _: AgentContext<'a>,
+            _: &'a StepFacts,
+        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+            self.host.cancel();
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    let (bindings, token) = host.bindings();
+    let agent = HarnessBuilder::new("cleanup")
+        .cost_policy(ModelCostPolicy::Disabled)
+        .output(OutputContract::new(
+            OutputSchema::Text,
+            |_| -> Result<(), SafeFailure> {
+                panic!("required attempt cleanup must block validation");
+            },
+            |()| Ok(()),
+            |()| None,
+        ))
+        .capability(Arc::new(CancelOnStepExit {
+            id: CapabilityId::new("cancel"),
+            host: token,
+        }))
+        .build()
+        .unwrap();
+    let result = agent
+        .run((), input(), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+    assert_eq!(
+        result.pending.cleanup[0].failure.code,
+        "attempt_cleanup_failed"
+    );
+    assert!(result.output.is_none());
+}

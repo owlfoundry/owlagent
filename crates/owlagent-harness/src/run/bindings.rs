@@ -1,15 +1,23 @@
-use std::{any::Any, collections::BTreeMap, future::pending, sync::Arc, time::Instant};
+use std::{
+    any::Any,
+    collections::BTreeMap,
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use owlagent_core::{ErrorKind, HistoryScope, ModelCallId, RetryHint, RunId, SafeFailure};
 use owlagent_model::{
-    AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest, Model,
-    ModelFuture, ModelProfile, ModelRoute, ModelSelector, ProviderCatalog, RunModelResolver,
+    AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
+    GenerationBinding, Model, ModelFuture, ModelProfile, ModelRoute, ModelSelector,
+    NewGenerationReason, ProviderCatalog, RunModelResolver,
 };
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
 
 use super::{
     BudgetUsage, EgressPolicy, HostConfiguration, RunConfiguration, configuration::binding_failure,
 };
+use crate::usage::{Reporters, UsageDeltaReporter, UsageReporter};
 use crate::{capability::CapabilityId, composition::DependencyValue, failure};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,6 +168,7 @@ pub struct RunBindings<'a> {
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) model: ModelBinding<'a>,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) reporters: Reporters,
     pub(crate) dependencies: Option<DependencyValue>,
     pub(crate) host: HostConfiguration,
     pub(crate) parent: Option<&'a RunConfiguration>,
@@ -179,6 +188,7 @@ impl<'a> RunBindings<'a> {
             authority,
             model,
             model_call_check: None,
+            reporters: Reporters::default(),
             dependencies: None,
             host: HostConfiguration::default(),
             parent: None,
@@ -216,6 +226,18 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
+    pub fn with_usage_delta_reporter(mut self, reporter: Arc<dyn UsageDeltaReporter>) -> Self {
+        self.reporters.delta = Some(reporter);
+        self
+    }
+
+    #[must_use]
+    pub fn with_usage_reporter(mut self, reporter: Arc<dyn UsageReporter>) -> Self {
+        self.reporters.full = Some(reporter);
+        self
+    }
+
+    #[must_use]
     pub fn with_input(mut self, owner: CapabilityId, input: impl Any + Send + Sync) -> Self {
         self.resources.entry(owner).or_default().input = Some(Arc::new(input));
         self
@@ -242,6 +264,7 @@ pub(crate) struct LiveRun {
     pub(crate) dependencies: DependencyValue,
     pub(crate) model: BoundModel,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) reporters: Reporters,
 }
 
 impl LiveRun {
@@ -266,6 +289,22 @@ impl LiveRun {
 pub(crate) struct GenerationGate<'a> {
     pub(crate) run: &'a LiveRun,
     pub(crate) usage: BudgetUsage,
+    pub(crate) expected: Option<&'a GateExpectation<'a>>,
+}
+
+pub(crate) struct GateExpectation<'a> {
+    pub(crate) binding: &'a GenerationBinding,
+    pub(crate) reason: NewGenerationReason,
+    pub(crate) ledger: &'a crate::usage::UsageRecoveryHandle,
+    pub(crate) admission: Mutex<AdmissionState>,
+}
+
+#[derive(Clone)]
+pub(crate) enum AdmissionState {
+    Unchecked,
+    Checking,
+    Denied,
+    Permitted(ModelCallId),
 }
 
 impl GenerationAdmission for GenerationGate<'_> {
@@ -304,33 +343,52 @@ impl GenerationAdmission for GenerationGate<'_> {
                     "No generation record capacity is available.",
                 ));
             }
-            let Some(check) = &run.model_call_check else {
-                // The driver owns capacity and contribution allocation even for local accounting.
-                let record = request.binding.contribution.record_id.as_str();
-                let call_id = ModelCallId::new(record)
-                    .ok()
-                    .filter(|_| !record.is_empty())
-                    .ok_or_else(|| {
+            if let Some(expected) = self.expected {
+                let mut admission = expected.admission.lock().expect("generation gate state");
+                if !matches!(*admission, AdmissionState::Unchecked)
+                    || request.binding != *expected.binding
+                    || request.reason != expected.reason
+                    || !expected
+                        .ledger
+                        .lock()
+                        .reserved(&request.binding.contribution)
+                {
+                    return Err(binding_failure(
+                        "generation_permit_denied",
+                        "The request does not match the reserved generation.",
+                    ));
+                }
+                *admission = AdmissionState::Checking;
+            }
+            let binding = request.binding.clone();
+            let permit = if let Some(check) = &run.model_call_check {
+                tokio::select! {
+                    biased;
+                    result = check.admit(request) => match result {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            if let Some(expected) = self.expected { *expected.admission.lock().expect("generation gate state") = AdmissionState::Denied; }
+                            return Err(error);
+                        }
+                    },
+                    error = interrupted(&run.cancellation, deadline) => return Err(error),
+                }
+            } else {
+                let call =
+                    ModelCallId::new(binding.contribution.record_id.as_str()).map_err(|_| {
                         binding_failure(
                             "invalid_local_call_id",
                             "Local generation requires a bounded contribution identity.",
                         )
                     })?;
-                return Ok(AdmittedGeneration::new(
-                    request.binding,
-                    call_id,
-                    None,
-                    |_| {},
-                ));
+                AdmittedGeneration::new(binding.clone(), call, None, |_| {})
             };
-            let expected = request.binding.clone();
-            let permit = tokio::select! {
-                biased;
-                error = interrupted(&run.cancellation, deadline) => return Err(error),
-                result = check.admit(request) => result?,
-            };
+            if let Some(expected) = self.expected {
+                *expected.admission.lock().expect("generation gate state") =
+                    AdmissionState::Permitted(permit.call_id().clone());
+            }
             check_running(&run.cancellation, deadline)?;
-            if permit.binding() != &expected
+            if permit.binding() != &binding
                 || permit.call_id().as_str().is_empty()
                 || !run.model_authorized()
             {
@@ -338,6 +396,17 @@ impl GenerationAdmission for GenerationGate<'_> {
                     "generation_permit_denied",
                     "The generation permit does not match current Run authority.",
                 ));
+            }
+            if let Some(expected) = self.expected {
+                let mut ledger = expected.ledger.lock();
+                if !ledger.reserved(&binding.contribution)
+                    || !ledger.register_call(permit.call_id().clone())
+                {
+                    return Err(binding_failure(
+                        "generation_permit_denied",
+                        "The generation reservation or call identity is invalid.",
+                    ));
+                }
             }
             Ok(permit)
         })
@@ -350,7 +419,7 @@ pub(crate) fn check_running(
 ) -> Result<(), SafeFailure> {
     if cancellation.is_cancelled() {
         Err(cancelled())
-    } else if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+    } else if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now().into_std()) {
         Err(deadline_elapsed())
     } else {
         Ok(())
