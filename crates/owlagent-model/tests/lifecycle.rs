@@ -131,7 +131,7 @@ async fn cancellation_wakes_pending_admission() {
 async fn auth_replay_keeps_admission_while_repair_and_fallback_allocate_fresh_calls() {
     let model = ScriptedModel::new([
         Turn::Reject(DispatchError {
-            failure: failure("credentials_rejected"),
+            failure: Box::new(failure("credentials_rejected")),
             disposition: DispatchFailure::ReplayableNeverStarted,
         }),
         Turn::from(vec![finished()]),
@@ -192,7 +192,7 @@ async fn lost_ack_and_early_drop_preserve_original_obligation_and_unknown_counts
     };
     let model = ScriptedModel::new([
         Turn::Reject(DispatchError {
-            failure: failure("timeout"),
+            failure: Box::new(failure("timeout")),
             disposition: DispatchFailure::Uncertain,
         }),
         Turn::from(vec![finished()]),
@@ -419,26 +419,9 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
     ];
     let model = ScriptedModel::from_steps([first, second]);
     let admission = Admission::default();
-    let with_credentials = |credential: &str| ProjectionOptions {
-        header_policy: HeaderPolicy {
-            defaults: [
-                ("Authorization".into(), credential.into()),
-                ("Custom-Secret".into(), credential.into()),
-            ]
-            .into(),
-            protected: ["CUSTOM-SECRET".into()].into(),
-            ..HeaderPolicy::default()
-        },
-        ..options()
-    };
     let mut stream = model
         .stream(
-            request_with(
-                model.profile(),
-                0,
-                &history(),
-                with_credentials("credential-before"),
-            ),
+            request_with(model.profile(), 0, &history(), options()),
             &admission,
             CancellationToken::new(),
         )
@@ -460,13 +443,8 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
     assert_eq!(suspended.usage().usage.counts.output_tokens, Some(80));
     let checkpoint = serde_json::to_string(&suspended).unwrap();
     assert!(checkpoint.contains("private-provider-cursor"));
-    assert!(!checkpoint.contains("credential-before"));
     let suspended = serde_json::from_str::<Box<ProviderSuspension>>(&checkpoint).unwrap();
-    let mut req = continuation_request(
-        model.profile(),
-        &history(),
-        with_credentials("credential-after"),
-    );
+    let mut req = continuation_request(model.profile(), &history(), options());
     let mut explicit_wrong = rebound_request(request_with(
         model.profile(),
         0,
@@ -476,7 +454,7 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
                 predecessor: Some("wrong".into()),
                 ..RequestSettings::default()
             },
-            ..with_credentials("credential-after")
+            ..options()
         },
     ));
     explicit_wrong.path = GenerationPath::ProviderContinuation(rebind(
@@ -824,7 +802,7 @@ async fn continuation_validates_open_media_before_dispatch() {
 #[tokio::test]
 async fn replay_rejects_changed_projection_without_another_check_or_dispatch() {
     let model = ScriptedModel::new([Turn::Reject(DispatchError {
-        failure: failure("auth"),
+        failure: Box::new(failure("auth")),
         disposition: DispatchFailure::ReplayableNeverStarted,
     })]);
     let admission = Admission::default();

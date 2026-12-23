@@ -3,6 +3,8 @@
     reason = "integration targets share fixture constructors selectively"
 )]
 
+pub mod wire;
+
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},

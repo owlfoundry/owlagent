@@ -1,0 +1,271 @@
+use std::{
+    error::Error,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use futures_util::{SinkExt, StreamExt};
+use owlagent_core::SafeFailure;
+use reqwest::{
+    Client, Response, StatusCode, Upgraded,
+    header::{CONNECTION, HeaderMap, UPGRADE},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::{client::generate_key, derive_accept_key},
+        protocol::{Role, WebSocketConfig},
+    },
+};
+
+use super::endpoint::{BoundEndpoint, IoScope};
+use super::http::{after_send, before_send};
+use crate::{
+    CancellationToken, DispatchError, DispatchFailure, DispatchRequest,
+    projection::projection_failure, stream::protocol,
+};
+
+type Socket = WebSocketStream<Upgraded>;
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct SocketKey {
+    pub(super) credential_scope: String,
+    pub(super) credential_revision: String,
+    pub(super) session: [u8; 32],
+}
+
+#[derive(Default)]
+pub(super) struct WsLane(Mutex<LaneState>);
+
+#[derive(Default)]
+struct LaneState {
+    owned: bool,
+    idle: Option<(SocketKey, Socket, String)>,
+}
+
+pub(super) struct WsLease {
+    lane: Arc<WsLane>,
+    key: SocketKey,
+    socket: Option<Socket>,
+    previous_response: Option<String>,
+    completed_response: Option<String>,
+    accepted_terminal: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+impl WsLane {
+    pub(super) fn checkout(
+        self: &Arc<Self>,
+        key: SocketKey,
+        cancel: CancellationToken,
+    ) -> Result<WsLease, DispatchError> {
+        let mut slot = self.0.lock().expect("no user code or awaits in lane lock");
+        if slot.owned {
+            return Err(handshake_unavailable());
+        }
+        slot.owned = true;
+        let (socket, previous_response) = slot
+            .idle
+            .take()
+            .filter(|(previous, _, _)| *previous == key)
+            .map_or((None, None), |(_, socket, id)| (Some(socket), Some(id)));
+        Ok(WsLease {
+            lane: self.clone(),
+            key,
+            socket,
+            previous_response,
+            completed_response: None,
+            accepted_terminal: Arc::new(AtomicBool::new(false)),
+            cancel,
+        })
+    }
+}
+
+impl Drop for WsLease {
+    fn drop(&mut self) {
+        let mut slot = self
+            .lane
+            .0
+            .lock()
+            .expect("no user code or awaits in lane lock");
+        slot.owned = false;
+        if self.accepted_terminal.load(Ordering::Relaxed)
+            && !self.cancel.is_cancelled()
+            && let Some(id) = self.completed_response.take()
+        {
+            slot.idle = self
+                .socket
+                .take()
+                .map(|socket| (self.key.clone(), socket, id));
+        }
+    }
+}
+
+impl WsLease {
+    pub(super) async fn connect(
+        &mut self,
+        client: &Client,
+        endpoint: &BoundEndpoint,
+        headers: HeaderMap,
+        io: &IoScope,
+    ) -> Result<(), DispatchError> {
+        if self.socket.is_some() {
+            return Ok(());
+        }
+        let key = generate_key();
+        let request = client
+            .get(endpoint.target.url.clone())
+            .headers(headers)
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", &key)
+            .build()
+            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
+        let response = io
+            .run(client.execute(request))
+            .await
+            .map_err(before_send)?
+            .map_err(|err| {
+                if !endpoint.via_proxy() && connection_refused(&err) {
+                    handshake_unavailable()
+                } else {
+                    before_send(protocol("provider_websocket_handshake_io"))
+                }
+            })?;
+        if matches!(
+            response.status(),
+            StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::UPGRADE_REQUIRED
+                | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(handshake_unavailable());
+        }
+        if !valid_handshake(&response, &key) {
+            return Err(before_send(protocol(
+                "provider_websocket_handshake_rejected",
+            )));
+        }
+        let upgraded = io
+            .run(response.upgrade())
+            .await
+            .map_err(before_send)?
+            .map_err(|_| before_send(protocol("provider_websocket_upgrade_io")))?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(endpoint.limits.event_bytes))
+            .max_frame_size(Some(endpoint.limits.event_bytes));
+        self.socket =
+            Some(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await);
+        Ok(())
+    }
+
+    pub(super) async fn send(
+        &mut self,
+        dispatch: &DispatchRequest,
+        body: String,
+        io: &IoScope,
+        before_create: impl FnOnce() -> Result<(), SafeFailure>,
+    ) -> Result<(), DispatchError> {
+        let socket = self.socket.as_mut().expect("connected before create");
+        io.run(async {
+            before_create().map_err(before_send)?;
+            dispatch.mark_dispatch_possible();
+            socket
+                .send(Message::Text(body.into()))
+                .await
+                .map_err(|_| after_send(protocol("provider_websocket_send_io")))
+        })
+        .await
+        .map_err(|failure| {
+            if dispatch.dispatch_may_have_started() {
+                after_send(failure)
+            } else {
+                before_send(failure)
+            }
+        })?
+    }
+
+    pub(super) async fn next_text(&mut self, io: &IoScope) -> Result<Option<String>, SafeFailure> {
+        let socket = self.socket.as_mut().expect("connected before read");
+        loop {
+            match io.run(socket.next()).await? {
+                Some(Ok(Message::Text(value))) => return Ok(Some(value.to_string())),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
+                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                _ => return Err(protocol("provider_websocket_read_io")),
+            }
+        }
+    }
+
+    pub(super) fn completion_ack(&self) -> impl FnOnce() + Send + 'static {
+        let accepted_terminal = self.accepted_terminal.clone();
+        move || accepted_terminal.store(true, Ordering::Relaxed)
+    }
+
+    pub(super) fn previous_response(&self) -> Option<&str> {
+        self.previous_response.as_deref()
+    }
+
+    pub(super) fn completed(&mut self, id: &str) {
+        self.completed_response = Some(id.into());
+    }
+}
+
+fn handshake_unavailable() -> DispatchError {
+    DispatchError {
+        failure: Box::new(protocol("provider_websocket_unavailable")),
+        disposition: DispatchFailure::ReplayableUnavailable,
+    }
+}
+
+fn connection_refused(error: &reqwest::Error) -> bool {
+    if !error.is_connect() {
+        return false;
+    }
+    let mut source = error.source();
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+fn valid_handshake(response: &Response, key: &str) -> bool {
+    let headers = response.headers();
+    let mut accept = headers.get_all("sec-websocket-accept").iter();
+    response.status() == StatusCode::SWITCHING_PROTOCOLS
+        && tokens(headers, "connection", "upgrade")
+        && tokens(headers, "upgrade", "websocket")
+        && accept
+            .next()
+            .is_some_and(|value| value.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes())
+        && accept.next().is_none()
+        && !headers.contains_key("sec-websocket-extensions")
+        && !headers.contains_key("sec-websocket-protocol")
+}
+
+fn tokens(headers: &HeaderMap, name: &str, expected: &str) -> bool {
+    let mut found = false;
+    for value in headers.get_all(name) {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        for token in value.split(',').map(str::trim) {
+            if reqwest::header::HeaderName::from_bytes(token.as_bytes()).is_err() {
+                return false;
+            }
+            found |= token.eq_ignore_ascii_case(expected);
+        }
+    }
+    found
+}

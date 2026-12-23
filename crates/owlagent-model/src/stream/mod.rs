@@ -5,7 +5,8 @@ use std::fmt;
 use bytes::Bytes;
 use owlagent_core::{
     Content, ContributionKey, MediaTiming, ModelAttemptId, ModelCallId, PartRange, ProviderOrigin,
-    RawUsageReport, RunId, SafeFailure, UsageAccumulatorState, UsageUpdate, UsageUpdateMode,
+    RawUsageReport, RunId, SafeFailure, ServiceTier, UsageAccumulatorState, UsageUpdate,
+    UsageUpdateMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,9 @@ use crate::{GenerationBinding, projection::ContinuationProjection};
 
 /// Provider-local part identity. It is independent of the normalized call ordinal.
 pub type PartId = u32;
+
+pub(crate) const REASONING_ITEM: &str = "provider_reasoning_item";
+pub(crate) const REASONING_SUMMARY_INDEX: &str = "provider_reasoning_summary_index";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PartKind {
@@ -30,6 +34,9 @@ pub enum PartKind {
         timing: Option<MediaTiming>,
     },
     PrivateReasoning,
+    PrivateReasoningItem {
+        item: u32,
+    },
     ThoughtSignature {
         associated_parts: PartRange,
     },
@@ -39,9 +46,15 @@ pub enum PartKind {
     },
     PublicEncryptedReasoning {
         disclosure_designation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<u32>,
     },
     ReasoningSummary {
         provenance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_index: Option<u32>,
     },
     FunctionCall {
         name: String,
@@ -59,6 +72,15 @@ pub enum PartKind {
         call: PartId,
         provider_call_id: String,
     },
+}
+
+impl PartKind {
+    pub(crate) const fn is_call(&self) -> bool {
+        matches!(
+            self,
+            Self::FunctionCall { .. } | Self::OutputCall { .. } | Self::NativeCall { .. }
+        )
+    }
 }
 
 /// Opaque private input to the assembler. The public stream exposes neither bytes nor a locator.
@@ -117,6 +139,13 @@ pub enum FinishReason {
 }
 
 impl FinishReason {
+    pub(crate) const fn truncated(self) -> bool {
+        matches!(
+            self,
+            Self::OutputLimit | Self::ContextExhausted | Self::Filtered
+        )
+    }
+
     /// Maps explicit context-limit evidence before applying a generic provider length result.
     #[must_use]
     pub const fn with_context_limit(self, context_exhausted: bool) -> Self {
@@ -155,6 +184,10 @@ pub struct ProviderSuspension {
     pub(crate) usage: UsageAccumulatorState,
     pub(crate) native_effects: Vec<NativeEffectEvidence>,
     pub(crate) provider_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) served_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) service_tier: Option<ServiceTier>,
 }
 
 impl ProviderSuspension {
@@ -192,6 +225,14 @@ impl ProviderSuspension {
     }
 }
 
+/// Request-local provider metadata. Absent fields leave previously observed values intact.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Metadata {
+    pub served_id: Option<String>,
+    pub provider_response_id: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+}
+
 /// Upstream supplies suspension requirements; the exposed stream reports only the suspension.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum ModelStreamEvent<S = ()> {
@@ -208,6 +249,14 @@ pub enum ModelStreamEvent<S = ()> {
         value: Option<PartValue>,
     },
     Usage(UsageUpdate),
+    /// Report a wire frame's metadata and usage together before its content events.
+    Metadata {
+        update: Metadata,
+        usage: Option<Box<UsageUpdate>>,
+        /// Native effects already observed in this frame, carried into the accounting guard.
+        #[serde(skip)]
+        native_effects: Vec<NativeEffectEvidence>,
+    },
     Finished {
         reason: FinishReason,
         safe_detail: Option<String>,

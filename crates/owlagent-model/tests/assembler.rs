@@ -198,6 +198,7 @@ fn atomic_and_delta_parts_are_identical_for_the_full_vocabulary() {
         (
             PartKind::PublicEncryptedReasoning {
                 disclosure_designation: "authorized".into(),
+                item: None,
             },
             PartValue::Text("encrypted".into()),
             vec![PartDelta::Text("encrypted".into())],
@@ -205,6 +206,8 @@ fn atomic_and_delta_parts_are_identical_for_the_full_vocabulary() {
         (
             PartKind::ReasoningSummary {
                 provenance: "provider".into(),
+                item: None,
+                summary_index: None,
             },
             PartValue::Text("summary".into()),
             vec![PartDelta::Text("summary".into())],

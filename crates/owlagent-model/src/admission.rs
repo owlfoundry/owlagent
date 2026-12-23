@@ -1,8 +1,14 @@
-use std::fmt;
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use owlagent_core::{
     ContributionKey, ErrorKind, ModelAttemptId, ModelCallId, ResponseId, RetryHint, RunId,
-    SafeFailure, UsageAccumulator, UsageAccumulatorState, UsageId,
+    SafeFailure, ServiceTier, UsageAccumulator, UsageAccumulatorState, UsageId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +94,8 @@ pub struct GenerationEvidence {
     pub dispatch: DispatchEvidence,
     pub usage: UsageAccumulatorState,
     pub provider_response_id: Option<String>,
+    pub served_id: Option<String>,
+    pub service_tier: Option<ServiceTier>,
     pub native_effects: Vec<NativeEffectEvidence>,
 }
 
@@ -149,11 +157,14 @@ impl AdmittedGeneration {
                     dispatch: DispatchEvidence::NotDispatched,
                     usage: UsageAccumulatorState::default(),
                     provider_response_id: None,
+                    served_id: None,
+                    service_tier: None,
                     native_effects: Vec::new(),
                 },
                 budget,
                 abandon: Some(Box::new(abandon)),
                 state: GuardState::Pending,
+                dispatch_marker: None,
             }),
         })
     }
@@ -259,6 +270,11 @@ impl ContinuationRebindProof {
             suspension.native_effects.clone(),
             suspension.provider_response_id.clone(),
         );
+        guard.observe_metadata(
+            suspension.served_id.clone(),
+            suspension.provider_response_id.clone(),
+            suspension.service_tier.clone(),
+        );
         let binding = &guard.evidence().binding;
         if !resume_usage
             || &fence.prior != suspension.run()
@@ -298,6 +314,7 @@ struct Obligation {
     budget: Option<Box<dyn RequestBudget>>,
     abandon: Option<Box<dyn FnOnce(PendingGeneration) + Send>>,
     state: GuardState,
+    dispatch_marker: Option<Arc<AtomicBool>>,
 }
 
 pub struct AdmissionGuard {
@@ -317,6 +334,41 @@ impl AdmissionGuard {
     #[must_use]
     pub fn evidence(&self) -> &GenerationEvidence {
         &self.obligation.evidence
+    }
+
+    pub(crate) fn arm_dispatch_marker(&mut self) -> Arc<AtomicBool> {
+        let marker = Arc::new(AtomicBool::new(false));
+        self.obligation.dispatch_marker = Some(marker.clone());
+        marker
+    }
+
+    pub(crate) fn synchronize_dispatch(&mut self) {
+        if self
+            .obligation
+            .dispatch_marker
+            .take()
+            .is_some_and(|marker| marker.load(Ordering::Relaxed))
+        {
+            self.dispatch_possible();
+        }
+    }
+
+    pub(crate) fn observe_metadata(
+        &mut self,
+        served_id: Option<String>,
+        response_id: Option<String>,
+        service_tier: Option<ServiceTier>,
+    ) {
+        let evidence = &mut self.obligation.evidence;
+        if served_id.is_some() {
+            evidence.served_id = served_id;
+        }
+        if response_id.is_some() {
+            evidence.provider_response_id = response_id;
+        }
+        if service_tier.is_some() {
+            evidence.service_tier = service_tier;
+        }
     }
 
     pub(crate) fn dispatch_possible(&mut self) {
@@ -345,7 +397,7 @@ impl AdmissionGuard {
         provider_response_id: Option<String>,
     ) {
         self.obligation.evidence.usage = usage;
-        self.obligation.evidence.native_effects = native_effects;
+        self.observe_native(native_effects);
         self.obligation.evidence.provider_response_id = provider_response_id;
     }
 
@@ -354,7 +406,13 @@ impl AdmissionGuard {
     }
 
     pub(crate) fn observe_native(&mut self, effects: Vec<NativeEffectEvidence>) {
-        self.obligation.evidence.native_effects = effects;
+        let known = &mut self.obligation.evidence.native_effects;
+        for effect in effects {
+            match known.binary_search_by(|prior| prior.key.cmp(&effect.key)) {
+                Ok(index) => known[index].result_observed |= effect.result_observed,
+                Err(index) => known.insert(index, effect),
+            }
+        }
     }
 
     pub(crate) fn unresolved_disposition(&self) -> BudgetDisposition {
@@ -392,6 +450,7 @@ impl AdmissionGuard {
 
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
+        self.synchronize_dispatch();
         let disposition =
             match std::mem::replace(&mut self.obligation.state, GuardState::PendingHandoff) {
                 GuardState::Settled | GuardState::PendingHandoff => return,

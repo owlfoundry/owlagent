@@ -14,6 +14,7 @@ Provider completion, accepted generation, and a validated Agent result are three
 | `ModelProfile`         | Capabilities and projection constraints for a serving route           | Effective Model selection |
 | `RunModelResolver`     | Authorized resolution of a logical model ID                           | Current Run binding       |
 | `Model`                | Incremental request execution and provider normalization              | Bound resource scope      |
+| `ModelFallback`        | Ordered availability fallback over Host-authorized routes             | Individual request        |
 | `SelfHealingModel`     | One exact request-only compatibility repair                           | Individual request        |
 | `OutputContract`       | Accepted value, representation and validation                         | Agent definition          |
 | `RealtimeSession`      | Optional duplex conversation and media controls                       | Live connection scope     |
@@ -164,6 +165,11 @@ A raw context-limit reason takes precedence over a generic length signal.
 An explicit suspension carries its provider-owned continuation requirements and origin.
 A disconnected socket alone proves neither suspension nor success.
 
+Late response metadata updates the open stream and its accounting evidence. The final candidate
+uses the observed served tier and model, including fields supplied only by the terminal frame.
+A wire frame’s usage and observed native effects enter the accounting obligation before its content
+can be consumed.
+
 The driver can stop consumption and request cancellation.
 The Model stops producing into the closed request, releases or fences its transport resources,
 and reports available usage and any uncertain provider activity.
@@ -221,14 +227,27 @@ WebSocket policy evaluation maps `ws` and `wss` to their corresponding HTTP orig
 The adapter rejects redirect-based endpoint changes and applies the Host's proxy and TLS policy.
 A shared connection cannot mix response lanes or route one request's metadata to another caller.
 
-Explicit conversation and predecessor settings follow the provider's exclusivity rules.
-Automatic previous-response selection applies only when neither setting overrides it.
-A changed prefix, compaction, route change, or incompatible account invalidates dependent automatic state.
-The adapter sends an independent full projection when valid; a required unavailable predecessor fails clearly.
+Explicit conversation and predecessor settings are mutually exclusive. Either setting needs Host
+confirmation of the exact retained prefix or of an empty remote seed. With a retained prefix, the
+adapter sends only the new input suffix. Instruction messages already retained as input are not
+resent; request-local top-level instructions are separate from persisted input.
+A conversation confirmation authorizes one create because the provider appends to that conversation.
+Claim the confirmation when sending the create, after preflight and handshake. A new turn requires
+an updated confirmation. A confirmed input-count rejection on an empty seed permits one exact trim
+of the rejected request under fresh admission; it does not reopen ordinary use of the confirmation.
 
-A failed handshake before dispatch can use an allowed fallback.
+Automatic previous-response selection applies only when neither setting overrides it. A changed
+prefix, compaction, route change, or incompatible account invalidates automatic selection for the
+request. The adapter sends a full projection only when it is independently valid; an unverified
+explicit locator or a required unavailable predecessor fails clearly.
+
+A failed handshake before dispatch can use an allowed fallback. An explicit WebSocket request
+remains on WebSocket. A binding may prefer WebSocket with HTTP fallback when the request leaves
+transport unset and the Host reauthorizes the one-time reuse of the original admission.
 A busy connection can use an independently authorized HTTP request before sending the response command.
 After possible dispatch the adapter preserves uncertainty and follows the protocol's actual replay guarantees.
+An unassociated first frame on a reused socket does not prove rejection of the current request.
+HTTP gateway errors after the create is sent do not prove that the upstream generation was unused.
 It never treats a lost response as proof that provider-native effects did not occur.
 
 Provider transport retries require a replayable request and a bounded policy.

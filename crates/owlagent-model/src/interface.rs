@@ -2,6 +2,10 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -9,7 +13,8 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use owlagent_core::{
     ContributionKey, ErrorKind, FailureCorrelation, ModelAttemptId, ModelCallId, ProviderOrigin,
-    RequestUsage, ResponseId, ResponsePart, SafeFailure, UsageAccumulator, UsageUpdate,
+    RequestUsage, ResponseId, ResponsePart, SafeFailure, ServiceTier, UsageAccumulator,
+    UsageUpdate,
 };
 pub use tokio_util::sync::CancellationToken;
 
@@ -17,9 +22,9 @@ use crate::admission::admission_failure;
 use crate::{
     AdmissionGuard, BudgetDisposition, DispatchEvidence, FinishReason, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
-    GenerationPath, ModelCapabilities, ModelProfile, NativeEffectEvidence, PartDelta, PartKind,
-    PartValue, PreDispatchReuseProof, PreparedModelRequest, ProviderEvent, ProviderSuspension,
-    StreamAssembler, Support, failure,
+    GenerationPath, Metadata, ModelCapabilities, ModelProfile, NativeEffectEvidence, PartDelta,
+    PartKind, PartValue, PreDispatchReuseProof, PreparedModelRequest, ProviderEvent,
+    ProviderSuspension, StreamAssembler, Support, failure,
     stream::{ModelStreamEvent, ReplayBytes, protocol},
 };
 
@@ -29,6 +34,21 @@ pub type ReuseAuthorization = dyn FnOnce(&GenerationBinding) -> bool + Send;
 
 pub trait Model: Send + Sync {
     fn profile(&self) -> &ModelProfile;
+
+    #[doc(hidden)]
+    fn recovery_plan(&self) -> Option<&crate::recovery::RecoveryPlan> {
+        None
+    }
+
+    /// Returns one effective, exact wire repair of the detached projection, if supported.
+    fn repair_projection(
+        &self,
+        _original: &PreparedModelRequest,
+        _rejection: Rejection,
+    ) -> Option<PreparedModelRequest> {
+        None
+    }
+
     fn stream<'a>(
         &'a self,
         request: ModelStreamRequest,
@@ -79,6 +99,7 @@ pub struct StreamMetadata {
     pub requested_id: String,
     pub selected_id: String,
     pub served_id: Option<String>,
+    pub service_tier: Option<ServiceTier>,
     pub origin: ProviderOrigin,
     pub transport: Transport,
     /// Adapter-sanitized provider identifier. Never a continuation token or raw response body.
@@ -131,6 +152,20 @@ pub struct EstablishError {
     pub evidence: Option<Box<GenerationEvidence>>,
     pub cleanup_failure: Option<Box<SafeFailure>>,
     pub reuse: Option<PreDispatchReuseProof>,
+    pub rejection: Option<Rejection>,
+}
+
+impl EstablishError {
+    pub(crate) async fn release_reuse(&mut self, cancel: &CancellationToken) {
+        if let Some(proof) = self.reuse.take() {
+            self.cleanup_failure = proof
+                .into_guard()
+                .finish(BudgetDisposition::ReleaseUnused, cancel)
+                .await
+                .err()
+                .map(Box::new);
+        }
+    }
 }
 
 impl fmt::Display for EstablishError {
@@ -149,6 +184,22 @@ pub struct DispatchRequest {
     /// On resume, the verified provider predecessor comes from these continuation requirements.
     /// The original request can still select a conversation without setting a predecessor.
     pub continuation: Option<Box<ProviderSuspension>>,
+    dispatch_marker: Option<Arc<AtomicBool>>,
+}
+
+impl DispatchRequest {
+    /// Trusted adapters call this immediately before polling the create request or send.
+    pub(crate) fn dispatch_may_have_started(&self) -> bool {
+        self.dispatch_marker
+            .as_ref()
+            .is_none_or(|marker| marker.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn mark_dispatch_possible(&self) {
+        if let Some(marker) = &self.dispatch_marker {
+            marker.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Adapter events for one response. Adapters must not send conflicting terminal frames.
@@ -159,6 +210,11 @@ pub struct DispatchStream {
     pub served_id: Option<String>,
     pub provider_response_id: Option<String>,
     pub eof_is_success: bool,
+    /// Observations already read during establishment, retained even when the stream is dropped.
+    pub initial_metadata: Metadata,
+    pub initial_usage: Option<UsageUpdate>,
+    pub initial_native_effects: Vec<NativeEffectEvidence>,
+    pub(crate) on_complete: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl DispatchStream {
@@ -173,23 +229,70 @@ impl DispatchStream {
             served_id: None,
             provider_response_id: None,
             eof_is_success: false,
+            initial_metadata: Metadata::default(),
+            initial_usage: None,
+            initial_native_effects: Vec::new(),
+            on_complete: None,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct DispatchError {
-    pub failure: SafeFailure,
+    pub failure: Box<SafeFailure>,
     pub disposition: DispatchFailure,
 }
 
+/// Valid provider observations from an unsuccessful dispatch, independent of retry eligibility.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DispatchObservation {
+    pub metadata: Metadata,
+    pub usage: Option<UsageUpdate>,
+    pub native_effects: Vec<NativeEffectEvidence>,
+}
+
 /// Positive evidence for establishment failure. A generic timeout or lost ACK is `Uncertain`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DispatchFailure {
     NeverStarted,
     /// The adapter proved never-started, request replayability and retry eligibility.
     ReplayableNeverStarted,
+    /// A pre-dispatch transport availability failure with a same-generation replay proof.
+    ReplayableUnavailable,
+    Rejected(Rejection),
     Uncertain,
+    UncertainObserved(Box<DispatchObservation>),
+}
+
+/// Exact structured rejection evidence. Targets refer to the detached projection, never raw JSON.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rejection {
+    Availability,
+    InvalidLocator { target: LocatorTarget },
+    StaleReasoning { target: PartTarget },
+    InvalidThinking { target: PartTarget },
+    InlineMedia { target: MediaTarget },
+    InputCount { max: Option<usize> },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PartTarget {
+    pub message: usize,
+    pub part: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocatorTarget {
+    Predecessor,
+    Conversation,
+    Response { message: usize },
+    Part(PartTarget),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MediaTarget {
+    pub part: PartTarget,
+    pub content: usize,
 }
 
 /// Validates the bound route, authorizes one generation and only then invokes `dispatch`.
@@ -197,16 +300,53 @@ pub enum DispatchFailure {
 ///
 /// # Errors
 /// Reports binding, admission and establishment failures, with evidence if a permit was acquired.
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep permit ownership and the dispatch boundary together"
-)]
 pub async fn establish<F, Fut>(
     profile: &ModelProfile,
     request: ModelStreamRequest,
     admission: &dyn GenerationAdmission,
     cancel: CancellationToken,
     transport: Transport,
+    dispatch: F,
+) -> Result<ModelStream, EstablishError>
+where
+    F: FnOnce(DispatchRequest) -> Fut + Send,
+    Fut: Future<Output = Result<DispatchStream, DispatchError>> + Send,
+{
+    establish_inner(
+        profile, request, admission, cancel, transport, false, dispatch,
+    )
+    .await
+}
+
+pub(crate) async fn establish_trusted<F, Fut>(
+    profile: &ModelProfile,
+    request: ModelStreamRequest,
+    admission: &dyn GenerationAdmission,
+    cancel: CancellationToken,
+    transport: Transport,
+    dispatch: F,
+) -> Result<ModelStream, EstablishError>
+where
+    F: FnOnce(DispatchRequest) -> Fut + Send,
+    Fut: Future<Output = Result<DispatchStream, DispatchError>> + Send,
+{
+    establish_inner(
+        profile, request, admission, cancel, transport, true, dispatch,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "admission and dispatch share the permit lifecycle"
+)]
+async fn establish_inner<F, Fut>(
+    profile: &ModelProfile,
+    request: ModelStreamRequest,
+    admission: &dyn GenerationAdmission,
+    cancel: CancellationToken,
+    transport: Transport,
+    trusted: bool,
     dispatch: F,
 ) -> Result<ModelStream, EstablishError>
 where
@@ -249,7 +389,8 @@ where
             "unsupported_transport",
         )));
     }
-    let (mut guard, continuation, assembler, usage) = match path {
+    let first_dispatch = matches!(path, GenerationPath::NewGeneration(_));
+    let (mut guard, continuation, assembler, mut usage) = match path {
         GenerationPath::NewGeneration(reason) => {
             if limits.usage_exhausted {
                 return Err(establishment(admission_failure("usage_limit_exceeded")));
@@ -351,17 +492,21 @@ where
         call_id: call_id.clone(),
         cancel: cancel.clone(),
         continuation,
+        dispatch_marker: trusted.then(|| guard.arm_dispatch_marker()),
     };
     if cancel.is_cancelled() {
         return Err(finalize_error(guard, cancelled(), &cancel).await);
     }
-    guard.dispatch_possible();
+    if !trusted {
+        guard.dispatch_possible();
+    }
     let mut invoked = false;
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
         result = async { invoked = true; dispatch(dispatch_request).await } => Some(result),
     };
+    guard.synchronize_dispatch();
     let Some(result) = result else {
         if !invoked {
             guard.proved_not_dispatched();
@@ -371,35 +516,75 @@ where
     let opened = match result {
         Ok(stream) => stream,
         Err(error) => {
-            if error.disposition != DispatchFailure::Uncertain {
-                guard.proved_not_dispatched();
+            match &error.disposition {
+                DispatchFailure::Uncertain | DispatchFailure::UncertainObserved(_) => {
+                    guard.dispatch_possible();
+                }
+                _ => guard.proved_not_dispatched(),
             }
-            if error.disposition == DispatchFailure::ReplayableNeverStarted
+            let rejection = match error.disposition {
+                DispatchFailure::Rejected(rejection) => Some(rejection),
+                DispatchFailure::ReplayableUnavailable => Some(Rejection::Availability),
+                _ => None,
+            };
+            if first_dispatch
+                && matches!(
+                    error.disposition,
+                    DispatchFailure::ReplayableNeverStarted
+                        | DispatchFailure::ReplayableUnavailable
+                )
                 && guard.evidence().dispatch == DispatchEvidence::NotDispatched
                 && !cancel.is_cancelled()
             {
                 return Err(EstablishError {
-                    failure: Box::new(correlate(error.failure, &call_id)),
+                    failure: Box::new(correlate(*error.failure, &call_id)),
                     evidence: Some(Box::new(guard.evidence().clone())),
                     cleanup_failure: None,
                     reuse: Some(PreDispatchReuseProof::new(guard, prepared)),
+                    rejection,
                 });
             }
-            return Err(finalize_error(guard, error.failure, &cancel).await);
+            if let DispatchFailure::UncertainObserved(observed) = error.disposition {
+                let metadata = sanitized_metadata(observed.metadata);
+                guard.observe_metadata(
+                    metadata.served_id,
+                    metadata.provider_response_id,
+                    metadata.service_tier,
+                );
+                guard.observe_native(observed.native_effects);
+                if let Some(update) = observed.usage
+                    && usage.apply(update).is_ok()
+                {
+                    guard.observe_usage(usage.export_state());
+                }
+            }
+            let mut result = finalize_error(guard, *error.failure, &cancel).await;
+            result.rejection = rejection;
+            return Err(result);
         }
     };
     guard.dispatched();
-    let provider_response_id = opened
-        .provider_response_id
-        .filter(|value| {
-            !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
-        })
-        .or_else(|| guard.evidence().provider_response_id.clone());
-    guard.observe(
-        usage.export_state(),
-        assembler.native_effects(),
-        provider_response_id.clone(),
+    let initial_metadata = sanitized_metadata(Metadata {
+        served_id: opened.initial_metadata.served_id.or(opened.served_id),
+        provider_response_id: opened
+            .initial_metadata
+            .provider_response_id
+            .or(opened.provider_response_id),
+        service_tier: opened.initial_metadata.service_tier,
+    });
+    guard.observe_metadata(
+        initial_metadata.served_id,
+        initial_metadata.provider_response_id,
+        initial_metadata.service_tier,
     );
+    guard.observe_native(assembler.native_effects());
+    guard.observe_native(opened.initial_native_effects);
+    if let Some(update) = opened.initial_usage
+        && usage.apply(update).is_err()
+    {
+        return Err(finalize_error(guard, protocol("conflicting_usage_update"), &cancel).await);
+    }
+    guard.observe_usage(usage.export_state());
     if cancel.is_cancelled() || opened.transport != transport {
         drop(opened.source);
         let failure = if cancel.is_cancelled() {
@@ -412,10 +597,11 @@ where
     let metadata = StreamMetadata {
         requested_id,
         selected_id: binding.route.model_id,
-        served_id: opened.served_id,
+        served_id: guard.evidence().served_id.clone(),
+        service_tier: guard.evidence().service_tier.clone(),
         origin: binding.route.origin,
         transport: opened.transport,
-        provider_response_id,
+        provider_response_id: guard.evidence().provider_response_id.clone(),
         attempt: binding.attempt,
         call_id,
         contribution: binding.contribution,
@@ -431,16 +617,28 @@ where
         cancel,
         eof_is_success: opened.eof_is_success,
         finishing: None,
+        on_complete: opened.on_complete,
         outcome: None,
     })
 }
 
-fn establishment(failure: SafeFailure) -> EstablishError {
+fn sanitized_metadata(mut metadata: Metadata) -> Metadata {
+    fn valid(value: &str) -> bool {
+        !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+    }
+    metadata.served_id = metadata.served_id.filter(|value| valid(value));
+    metadata.provider_response_id = metadata.provider_response_id.filter(|value| valid(value));
+    metadata.service_tier = metadata.service_tier.filter(|value| valid(value.as_str()));
+    metadata
+}
+
+pub(crate) fn establishment(failure: SafeFailure) -> EstablishError {
     EstablishError {
         failure: Box::new(failure),
         evidence: None,
         cleanup_failure: None,
         reuse: None,
+        rejection: None,
     }
 }
 
@@ -457,6 +655,7 @@ async fn finalize_error(
         cleanup_failure,
         evidence: Some(Box::new(evidence)),
         reuse: None,
+        rejection: None,
     }
 }
 
@@ -474,7 +673,7 @@ fn correlate(mut failure: SafeFailure, call_id: &ModelCallId) -> SafeFailure {
     failure
 }
 
-fn cancelled() -> SafeFailure {
+pub(crate) fn cancelled() -> SafeFailure {
     failure(
         ErrorKind::CapabilityOrLifecycle,
         "model_cancelled",
@@ -496,6 +695,7 @@ pub struct ModelStream {
     cancellation: ModelFuture<'static, ()>,
     eof_is_success: bool,
     finishing: Option<Finalization>,
+    on_complete: Option<Box<dyn FnOnce() + Send>>,
     outcome: Option<ModelStreamOutcome>,
 }
 
@@ -530,6 +730,11 @@ impl ModelStream {
     }
 
     fn finish(&mut self, event: ModelStreamEvent, disposition: StreamDisposition) {
+        if matches!(disposition, StreamDisposition::Completed(_))
+            && let Some(ack) = self.on_complete.take()
+        {
+            ack();
+        }
         self.source.take();
         let guard = self
             .guard
@@ -560,7 +765,13 @@ impl ModelStream {
     fn interrupt(&mut self, failure: SafeFailure) {
         let failure = correlate(failure, &self.metadata.call_id);
         let prefix = self.assembler.interrupted_parts();
-        let native_effects = self.assembler.native_effects();
+        let native_effects = self
+            .guard
+            .as_ref()
+            .expect("live guard")
+            .evidence()
+            .native_effects
+            .clone();
         self.finish(
             ModelStreamEvent::Interrupted(failure.clone()),
             StreamDisposition::Interrupted {
@@ -572,7 +783,12 @@ impl ModelStream {
     }
 
     fn completed(&mut self, reason: FinishReason, safe_detail: Option<String>) {
-        match self.assembler.complete_parts() {
+        let parts = if reason.truncated() {
+            Ok(self.assembler.interrupted_parts())
+        } else {
+            self.assembler.complete_parts()
+        };
+        match parts {
             Ok(parts) => self.finish(
                 ModelStreamEvent::Finished {
                     reason,
@@ -625,6 +841,24 @@ impl ModelStream {
                 }
                 Some(ModelStreamEvent::PartEnd { id, value })
             }
+            ProviderEvent::Metadata {
+                update,
+                usage,
+                native_effects,
+            } => {
+                let update = match self.observe_frame(update, usage.as_deref(), native_effects) {
+                    Ok(update) => update,
+                    Err(failure) => {
+                        self.interrupt(failure);
+                        return None;
+                    }
+                };
+                Some(ModelStreamEvent::Metadata {
+                    update,
+                    usage,
+                    native_effects: Vec::new(),
+                })
+            }
             ProviderEvent::Usage(update) => {
                 if let Err(failure) = self.observe_usage(update.clone()) {
                     self.interrupt(failure);
@@ -668,6 +902,8 @@ impl ModelStream {
                     usage: self.usage.export_state(),
                     native_effects: evidence.native_effects.clone(),
                     provider_response_id: evidence.provider_response_id.clone(),
+                    served_id: evidence.served_id.clone(),
+                    service_tier: evidence.service_tier.clone(),
                 });
                 self.finish(
                     ModelStreamEvent::Suspended(()),
@@ -681,6 +917,14 @@ impl ModelStream {
     // Cancellation wins the public terminal, but the event already pulled may carry evidence.
     fn observe_cancelled_event(&mut self, event: ProviderEvent) {
         let native = match event {
+            ProviderEvent::Metadata {
+                update,
+                usage,
+                native_effects,
+            } => {
+                let _ = self.observe_frame(update, usage.as_deref(), native_effects);
+                return;
+            }
             ProviderEvent::Usage(update) => {
                 let _ = self.observe_usage(update);
                 return;
@@ -697,6 +941,43 @@ impl ModelStream {
         if native && self.assembler.push(&event).is_ok() {
             self.update_native_evidence();
         }
+    }
+
+    fn observe_frame(
+        &mut self,
+        update: Metadata,
+        usage: Option<&UsageUpdate>,
+        native_effects: Vec<NativeEffectEvidence>,
+    ) -> Result<Metadata, SafeFailure> {
+        self.guard
+            .as_mut()
+            .expect("live guard")
+            .observe_native(native_effects);
+        let update = self.observe_metadata(update);
+        if let Some(usage) = usage {
+            self.observe_usage(usage.clone())?;
+        }
+        Ok(update)
+    }
+
+    fn observe_metadata(&mut self, update: Metadata) -> Metadata {
+        let update = sanitized_metadata(update);
+        let guard = self.guard.as_mut().expect("live guard");
+        guard.observe_metadata(
+            update.served_id.clone(),
+            update.provider_response_id.clone(),
+            update.service_tier.clone(),
+        );
+        self.metadata
+            .served_id
+            .clone_from(&guard.evidence().served_id);
+        self.metadata
+            .provider_response_id
+            .clone_from(&guard.evidence().provider_response_id);
+        self.metadata
+            .service_tier
+            .clone_from(&guard.evidence().service_tier);
+        update
     }
 
     fn observe_usage(&mut self, update: UsageUpdate) -> Result<(), SafeFailure> {

@@ -363,9 +363,11 @@ recovery explicitly; successful model continuation does not erase the loss.
 
 A confirmed pre-stream HTTP 400 for top-level input-item count uses the single
 [exact request repair](04-models-providers-and-output.md#exact-request-repair) allowance. Evict
-stale replaceable overlays in projection order, preserve semantic inputs, instructions, complete
-tool groups and outstanding obligations, then obtain fresh generation admission. If no safe
-change suffices, propagate the rejection. This path uses neither a summary nor the lossy budget.
+only sent overlays explicitly marked stale and replaceable, from lowest priority to highest and
+from latest to earliest within a priority. Count the remaining items after provider lowering.
+Preserve required instructions, semantic inputs, complete tool groups and outstanding obligations.
+Obtain fresh generation admission only for an effective change. If no safe change satisfies a
+known limit, propagate the rejection. This path uses neither a summary nor the lossy budget.
 
 ## Conformance vectors
 
