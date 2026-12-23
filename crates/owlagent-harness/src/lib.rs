@@ -1,13 +1,11 @@
 //! Process-local agent execution and host embedding boundaries for OwlAgent.
 
-/// Boundary for `AgentDefinition`, `Capability`, `Toolset`, and `HarnessBuilder`.
-pub mod composition {}
+pub mod capability;
+pub mod composition;
+pub mod run;
+pub mod testing;
 
-/// Boundary for outer `Plugin` middleware and its run lifecycle hooks.
-pub mod plugin {}
-
-/// Boundary for `RunBindings`, `AgentContext`, `HarnessRunStream`, and `ModelAttempt` recovery.
-pub mod run {}
+pub use composition::{Agent, AgentDefinition, HarnessBuilder};
 
 /// Boundary for structured output, deferred tools, approval, and `ToolExecutionRuntime`.
 pub mod tools {}
@@ -26,4 +24,19 @@ pub mod environment {
     /// EIP client API available to hosts enabling the `envd` environment connector.
     #[cfg(feature = "envd")]
     pub use owlagent_envd_client as envd;
+}
+
+fn failure(
+    kind: owlagent_core::ErrorKind,
+    code: &str,
+    message: &str,
+) -> owlagent_core::SafeFailure {
+    owlagent_core::SafeFailure {
+        kind,
+        code: code.into(),
+        message: message.into(),
+        correlation: None,
+        retry_hint: None,
+        effect: None,
+    }
 }

@@ -1,0 +1,390 @@
+use std::{any::Any, collections::BTreeMap, future::pending, sync::Arc, time::Instant};
+
+use owlagent_core::{ErrorKind, HistoryScope, ModelCallId, RetryHint, RunId, SafeFailure};
+use owlagent_model::{
+    AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest, Model,
+    ModelFuture, ModelProfile, ModelRoute, ModelSelector, ProviderCatalog, RunModelResolver,
+};
+use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
+
+use super::{
+    BudgetUsage, EgressPolicy, HostConfiguration, RunConfiguration, configuration::binding_failure,
+};
+use crate::{capability::CapabilityId, composition::DependencyValue, failure};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunIdentity {
+    pub history: HistoryScope,
+    pub run_id: RunId,
+    pub principal: String,
+}
+
+impl RunIdentity {
+    pub(crate) fn validate(&self) -> Result<(), SafeFailure> {
+        if self.history.thread_id.as_str().is_empty()
+            || self.history.lineage_id.as_str().is_empty()
+            || self.run_id.as_str().is_empty()
+            || self.principal.is_empty()
+        {
+            return Err(binding_failure(
+                "run_identity_missing",
+                "Run, history scope and principal are required.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The specific use presented to the current Host authority. Store owners must also
+/// authorize their exact operations and references when used.
+#[derive(Clone, Copy, Debug)]
+pub enum RunUse<'a> {
+    EnterRun,
+    Model(&'a ModelRoute),
+    Grant {
+        owner: &'a CapabilityId,
+        grant: &'a str,
+    },
+}
+
+pub type RunAuthority = dyn Fn(&RunIdentity, RunUse<'_>) -> bool + Send + Sync;
+
+/// A concrete, scoped Model adapter with optional borrowed profile-resolution inputs.
+/// An adapter's egress declaration describes the policy its owner actually enforces.
+pub struct ModelBinding<'a> {
+    model: Arc<dyn Model>,
+    egress: EgressPolicy,
+    catalog: Option<&'a ProviderCatalog>,
+    resolver: Option<&'a RunModelResolver<'a>>,
+}
+
+impl<'a> ModelBinding<'a> {
+    pub fn new(model: Arc<dyn Model>, egress: EgressPolicy) -> Self {
+        Self {
+            model,
+            egress,
+            catalog: None,
+            resolver: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: &'a ProviderCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: &'a RunModelResolver<'a>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    pub(crate) fn default_selector(&self) -> ModelSelector {
+        let route = &self.model.profile().route;
+        ModelSelector {
+            scope: route.scope.clone(),
+            dialect: route.dialect.clone(),
+            id: route.model_id.clone(),
+        }
+    }
+
+    pub(crate) fn resolve(
+        self,
+        identity: &RunIdentity,
+        configuration: &RunConfiguration,
+        authority: &RunAuthority,
+        profile_limits: &owlagent_model::ModelProfileOverride,
+    ) -> Result<BoundModel, SafeFailure> {
+        if !self
+            .egress
+            .enforces(configuration.limits().allowed_hosts.as_ref())
+        {
+            return Err(binding_failure(
+                "model_egress_unenforceable",
+                "The model adapter cannot enforce the effective egress limit.",
+            ));
+        }
+        let concrete = self.model.profile();
+        let default_catalog = ProviderCatalog::default();
+        let profile = self.catalog.unwrap_or(&default_catalog).resolve(
+            configuration.model(),
+            // With no resolver or catalog, an adapter is selectable by exact identity only.
+            (self.catalog.is_none()
+                && self.resolver.is_none()
+                && configuration.model() == &self.default_selector())
+                .then_some(concrete),
+            self.resolver,
+            &|profile| authority(identity, RunUse::Model(&profile.route)),
+        )?;
+        if profile.route != concrete.route {
+            return Err(binding_failure(
+                "model_adapter_route_mismatch",
+                "The bound model adapter does not serve the selected route.",
+            ));
+        }
+        let profile = profile.narrowed(profile_limits);
+        if !profile
+            .capabilities
+            .is_narrower_than(&concrete.capabilities)
+        {
+            return Err(binding_failure(
+                "model_adapter_profile_mismatch",
+                "The selected profile exceeds the bound model adapter's capabilities.",
+            ));
+        }
+        Ok(BoundModel {
+            model: self.model,
+            profile,
+        })
+    }
+}
+
+pub(crate) struct BoundModel {
+    pub(crate) model: Arc<dyn Model>,
+    pub(crate) profile: ModelProfile,
+}
+
+#[derive(Default)]
+pub(crate) struct OwnerResources {
+    pub(crate) input: Option<DependencyValue>,
+    pub(crate) state_store: Option<Arc<dyn StateBlobStore>>,
+    pub(crate) object_store: Option<Arc<dyn ObjectStore>>,
+}
+
+/// Live values consumed by exactly one binding. Borrowed resolution is used once; no
+/// resolver or catalog reference is retained in a definition or bound Run.
+pub struct RunBindings<'a> {
+    pub(crate) identity: RunIdentity,
+    pub(crate) cancellation: CancellationToken,
+    pub(crate) authority: Arc<RunAuthority>,
+    pub(crate) model: ModelBinding<'a>,
+    pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) dependencies: Option<DependencyValue>,
+    pub(crate) host: HostConfiguration,
+    pub(crate) parent: Option<&'a RunConfiguration>,
+    pub(crate) resources: BTreeMap<CapabilityId, OwnerResources>,
+}
+
+impl<'a> RunBindings<'a> {
+    pub fn new(
+        identity: RunIdentity,
+        model: ModelBinding<'a>,
+        authority: Arc<RunAuthority>,
+        cancellation: CancellationToken,
+    ) -> Self {
+        Self {
+            identity,
+            cancellation,
+            authority,
+            model,
+            model_call_check: None,
+            dependencies: None,
+            host: HostConfiguration::default(),
+            parent: None,
+            resources: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_host_configuration(mut self, host: HostConfiguration) -> Self {
+        self.host = host;
+        self
+    }
+
+    #[must_use]
+    pub fn with_parent_configuration(mut self, parent: &'a RunConfiguration) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    #[must_use]
+    pub fn with_dependencies(self, dependencies: impl Any + Send + Sync) -> Self {
+        self.with_erased_dependencies(Arc::new(dependencies))
+    }
+
+    #[must_use]
+    pub fn with_erased_dependencies(mut self, dependencies: Arc<dyn Any + Send + Sync>) -> Self {
+        self.dependencies = Some(dependencies);
+        self
+    }
+
+    #[must_use]
+    pub fn with_model_call_check(mut self, check: Arc<dyn GenerationAdmission>) -> Self {
+        self.model_call_check = Some(check);
+        self
+    }
+
+    #[must_use]
+    pub fn with_input(mut self, owner: CapabilityId, input: impl Any + Send + Sync) -> Self {
+        self.resources.entry(owner).or_default().input = Some(Arc::new(input));
+        self
+    }
+
+    #[must_use]
+    pub fn with_state_store(mut self, owner: CapabilityId, store: Arc<dyn StateBlobStore>) -> Self {
+        self.resources.entry(owner).or_default().state_store = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_object_store(mut self, owner: CapabilityId, store: Arc<dyn ObjectStore>) -> Self {
+        self.resources.entry(owner).or_default().object_store = Some(store);
+        self
+    }
+}
+
+pub(crate) struct LiveRun {
+    pub(crate) identity: RunIdentity,
+    pub(crate) cancellation: CancellationToken,
+    pub(crate) configuration: RunConfiguration,
+    pub(crate) authority: Arc<RunAuthority>,
+    pub(crate) dependencies: DependencyValue,
+    pub(crate) model: BoundModel,
+    pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+}
+
+impl LiveRun {
+    pub(crate) fn check_grant(&self, owner: &CapabilityId, grant: &str) -> bool {
+        self.configuration
+            .limits()
+            .grants
+            .as_ref()
+            .is_none_or(|grants| grants.contains(grant))
+            && (self.authority)(&self.identity, RunUse::Grant { owner, grant })
+    }
+
+    fn model_authorized(&self) -> bool {
+        let route = &self.model.profile.route;
+        self.model.model.profile().route == *route
+            && (self.authority)(&self.identity, RunUse::Model(route))
+    }
+}
+
+/// Admission combines the driver's local accounting frontier with live Host authority.
+/// The same value can be passed to a Model for the next generation without exposing bindings.
+pub(crate) struct GenerationGate<'a> {
+    pub(crate) run: &'a LiveRun,
+    pub(crate) usage: BudgetUsage,
+}
+
+impl GenerationAdmission for GenerationGate<'_> {
+    fn admit(
+        &self,
+        request: GenerationAdmissionRequest,
+    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+        Box::pin(async move {
+            let run = self.run;
+            let deadline = run.configuration.limits().deadline;
+            check_running(&run.cancellation, deadline)?;
+            if request.binding.run != run.identity.run_id
+                || request.binding.route != run.model.profile.route
+                || request.requested_model_id != run.configuration.model().id
+                || !run.model_authorized()
+            {
+                return Err(binding_failure(
+                    "generation_route_denied",
+                    "The generation route is not currently authorized for this Run.",
+                ));
+            }
+            let budget = &run.configuration.limits().budget;
+            if request.limits.usage_exhausted || budget.exhausted(self.usage) {
+                let mut error = failure(
+                    ErrorKind::OutputOrLimit,
+                    "usage_limit_exceeded",
+                    "This Run has exhausted its generation budget.",
+                );
+                error.retry_hint = Some(RetryHint::DependencyChange);
+                return Err(error);
+            }
+            if request.limits.capacity_exhausted {
+                return Err(failure(
+                    ErrorKind::OutputOrLimit,
+                    "usage_capacity_exceeded",
+                    "No generation record capacity is available.",
+                ));
+            }
+            let Some(check) = &run.model_call_check else {
+                // The driver owns capacity and contribution allocation even for local accounting.
+                let record = request.binding.contribution.record_id.as_str();
+                let call_id = ModelCallId::new(record)
+                    .ok()
+                    .filter(|_| !record.is_empty())
+                    .ok_or_else(|| {
+                        binding_failure(
+                            "invalid_local_call_id",
+                            "Local generation requires a bounded contribution identity.",
+                        )
+                    })?;
+                return Ok(AdmittedGeneration::new(
+                    request.binding,
+                    call_id,
+                    None,
+                    |_| {},
+                ));
+            };
+            let expected = request.binding.clone();
+            let permit = tokio::select! {
+                biased;
+                error = interrupted(&run.cancellation, deadline) => return Err(error),
+                result = check.admit(request) => result?,
+            };
+            check_running(&run.cancellation, deadline)?;
+            if permit.binding() != &expected
+                || permit.call_id().as_str().is_empty()
+                || !run.model_authorized()
+            {
+                return Err(binding_failure(
+                    "generation_permit_denied",
+                    "The generation permit does not match current Run authority.",
+                ));
+            }
+            Ok(permit)
+        })
+    }
+}
+
+pub(crate) fn check_running(
+    cancellation: &CancellationToken,
+    deadline: Option<Instant>,
+) -> Result<(), SafeFailure> {
+    if cancellation.is_cancelled() {
+        Err(cancelled())
+    } else if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+        Err(deadline_elapsed())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) async fn interrupted(
+    cancellation: &CancellationToken,
+    deadline: Option<Instant>,
+) -> SafeFailure {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => cancelled(),
+        () = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => pending::<()>().await,
+            }
+        } => deadline_elapsed(),
+    }
+}
+
+fn cancelled() -> SafeFailure {
+    failure(
+        ErrorKind::CapabilityOrLifecycle,
+        "run_cancelled",
+        "Run cancellation was requested.",
+    )
+}
+
+fn deadline_elapsed() -> SafeFailure {
+    failure(
+        ErrorKind::CapabilityOrLifecycle,
+        "run_deadline_elapsed",
+        "The Run deadline elapsed.",
+    )
+}

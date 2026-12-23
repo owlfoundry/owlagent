@@ -1,0 +1,266 @@
+use std::{collections::BTreeSet, time::Instant};
+
+use owlagent_core::{ErrorKind, ModelCostInput, ModelCostQuote, SafeFailure, Usage};
+use owlagent_model::{ModelProfileOverride, ModelSelector};
+
+use crate::{composition::ModelCostPolicy, failure};
+
+/// Limits are independent ceilings. `None` inherits; a zero budget denies the corresponding use.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BudgetLimits {
+    pub requests: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+impl BudgetLimits {
+    fn intersect(&mut self, other: &Self) {
+        self.requests = earlier(self.requests, other.requests);
+        self.input_tokens = earlier(self.input_tokens, other.input_tokens);
+        self.output_tokens = earlier(self.output_tokens, other.output_tokens);
+        self.total_tokens = earlier(self.total_tokens, other.total_tokens);
+    }
+
+    pub(crate) fn exhausted(&self, usage: BudgetUsage) -> bool {
+        fn exhausted(limit: Option<u64>, used: Option<u64>) -> bool {
+            limit.is_some_and(|limit| used.is_none_or(|used| used >= limit))
+        }
+        let input = usage.tokens.input_tokens;
+        let output = usage.tokens.output_tokens;
+        let total = input
+            .zip(output)
+            .map(|(input, output)| input.saturating_add(output));
+        exhausted(self.requests, Some(usage.requests))
+            || exhausted(self.input_tokens, input)
+            || exhausted(self.output_tokens, output)
+            || exhausted(self.total_tokens, total)
+    }
+}
+
+/// The Run driver's current accounting frontier for a new generation. Unknown counts
+/// cannot prove remaining capacity under a finite token ceiling. The default
+/// represents a fresh Run that has not dispatched a generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BudgetUsage {
+    pub requests: u64,
+    pub tokens: Usage,
+}
+
+impl Default for BudgetUsage {
+    fn default() -> Self {
+        Self {
+            requests: 0,
+            tokens: Usage {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                ..Usage::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RunLimits {
+    pub budget: BudgetLimits,
+    pub deadline: Option<Instant>,
+    pub grants: Option<BTreeSet<String>>,
+    pub allowed_hosts: Option<BTreeSet<String>>,
+}
+
+impl RunLimits {
+    fn intersect(&mut self, other: &Self) {
+        self.budget.intersect(&other.budget);
+        self.deadline = earlier(self.deadline, other.deadline);
+        restrict_set(&mut self.grants, other.grants.as_ref());
+        restrict_set(&mut self.allowed_hosts, other.allowed_hosts.as_ref());
+    }
+}
+
+fn earlier<T: Ord>(left: Option<T>, right: Option<T>) -> Option<T> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn restrict_set(set: &mut Option<BTreeSet<String>>, restriction: Option<&BTreeSet<String>>) {
+    if let Some(restriction) = restriction {
+        match set {
+            Some(set) => set.retain(|entry| restriction.contains(entry)),
+            None => *set = Some(restriction.clone()),
+        }
+    }
+}
+
+/// The egress an owner can actually enforce, not a request to grant additional egress.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum EgressPolicy {
+    #[default]
+    LocalOnly,
+    Unrestricted,
+    AllowedHosts(BTreeSet<String>),
+}
+
+impl EgressPolicy {
+    pub(crate) fn enforces(&self, ceiling: Option<&BTreeSet<String>>) -> bool {
+        ceiling.is_none_or(|ceiling| match self {
+            Self::LocalOnly => true,
+            Self::Unrestricted => false,
+            Self::AllowedHosts(hosts) => hosts.is_subset(ceiling),
+        })
+    }
+}
+
+/// Immutable model-selection rules of a definition. A Host may provide a concrete default
+/// when no definition default is declared. Explicit selection still requires permission here.
+#[derive(Clone, Debug, Default)]
+pub struct ModelRequirements {
+    pub default: Option<ModelSelector>,
+    pub allowed_overrides: BTreeSet<ModelSelector>,
+    pub profile_limits: ModelProfileOverride,
+    pub require_model_call_check: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RunMode {
+    #[default]
+    Standalone,
+    InlineChild,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HostConfiguration {
+    pub limits: RunLimits,
+    pub mode: RunMode,
+    pub deferred_tools_supported: bool,
+    pub require_model_call_check: bool,
+}
+
+/// Sparse input. Use `Some(empty_set)` for a deny-all set.
+#[derive(Clone, Debug, Default)]
+pub struct RunOverrides {
+    pub model: Option<ModelSelector>,
+    pub limits: RunLimits,
+    pub deferred_tools: Option<bool>,
+}
+
+/// Read-only effective configuration captured at admission. It is a ceiling, not live authority.
+#[derive(Clone, Debug)]
+pub struct RunConfiguration {
+    model: ModelSelector,
+    limits: RunLimits,
+    mode: RunMode,
+    deferred_tools: bool,
+    require_model_call_check: bool,
+    cost: ModelCostPolicy,
+}
+
+impl RunConfiguration {
+    #[must_use]
+    pub fn model(&self) -> &ModelSelector {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> &RunLimits {
+        &self.limits
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> RunMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub fn deferred_tools(&self) -> bool {
+        self.deferred_tools
+    }
+
+    #[must_use]
+    pub fn requires_model_call_check(&self) -> bool {
+        self.require_model_call_check
+    }
+
+    /// Valuation uses the root's frozen policy for an inline child.
+    #[must_use]
+    pub fn evaluate_cost(&self, input: &ModelCostInput) -> ModelCostQuote {
+        self.cost.evaluate(input)
+    }
+
+    pub(crate) fn resolve(
+        definition: &RunLimits,
+        models: &ModelRequirements,
+        host: &HostConfiguration,
+        parent: Option<&Self>,
+        overrides: RunOverrides,
+        bound_default: ModelSelector,
+        cost: &ModelCostPolicy,
+    ) -> Result<Self, SafeFailure> {
+        let model = match overrides.model {
+            Some(choice)
+                if models.default.as_ref() == Some(&choice)
+                    || models.allowed_overrides.contains(&choice) =>
+            {
+                choice
+            }
+            Some(_) => {
+                return Err(binding_failure(
+                    "model_override_denied",
+                    "This definition does not allow the selected model override.",
+                ));
+            }
+            None => models.default.clone().unwrap_or(bound_default),
+        };
+        if !valid_selector(&model) {
+            return Err(binding_failure(
+                "invalid_model_selector",
+                "A model selector must name a scope, dialect and model.",
+            ));
+        }
+        let mut limits = definition.clone();
+        limits.intersect(&host.limits);
+        if let Some(parent) = parent {
+            limits.intersect(&parent.limits);
+        }
+        limits.intersect(&overrides.limits);
+        let deferred_tools = overrides.deferred_tools.unwrap_or(false);
+        if deferred_tools && (!host.deferred_tools_supported || host.mode == RunMode::InlineChild) {
+            return Err(binding_failure(
+                "deferred_tools_unsupported",
+                "Deferred work requires both Host and Run mode support.",
+            ));
+        }
+        let cost = if host.mode == RunMode::InlineChild {
+            parent
+                .ok_or_else(|| {
+                    binding_failure(
+                        "parent_configuration_missing",
+                        "An inline child must inherit its parent configuration.",
+                    )
+                })?
+                .cost
+                .clone()
+        } else {
+            cost.clone()
+        };
+        Ok(Self {
+            model,
+            cost,
+            limits,
+            mode: host.mode,
+            deferred_tools,
+            require_model_call_check: models.require_model_call_check
+                || host.require_model_call_check
+                || parent.is_some_and(Self::requires_model_call_check),
+        })
+    }
+}
+
+pub(crate) fn valid_selector(model: &ModelSelector) -> bool {
+    !model.scope.is_empty() && !model.dialect.is_empty() && !model.id.is_empty()
+}
+
+pub(crate) fn binding_failure(code: &str, message: &str) -> SafeFailure {
+    failure(ErrorKind::InputOrBinding, code, message)
+}
