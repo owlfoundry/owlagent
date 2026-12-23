@@ -1,7 +1,11 @@
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    time::{Duration, SystemTime},
+};
 
 use reqwest::{Client, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value};
 
 use crate::{ModelFuture, Transport};
@@ -222,9 +226,43 @@ impl TokenReply {
     }
 }
 
-#[derive(Deserialize)]
 struct TokenRejection {
     error: String,
+}
+
+impl<'de> Deserialize<'de> for TokenRejection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RejectionVisitor;
+
+        impl<'de> de::Visitor<'de> for RejectionVisitor {
+            type Value = TokenRejection;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a token error object with unique fields")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut seen = BTreeSet::new();
+                let mut error = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    let is_error = field == "error";
+                    if !seen.insert(field) {
+                        return Err(de::Error::custom("duplicate token error field"));
+                    }
+                    if is_error {
+                        error = Some(map.next_value()?);
+                    } else {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                error
+                    .map(|error| TokenRejection { error })
+                    .ok_or_else(|| de::Error::missing_field("error"))
+            }
+        }
+
+        deserializer.deserialize_map(RejectionVisitor)
+    }
 }
 
 fn decode(

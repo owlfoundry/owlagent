@@ -1400,7 +1400,7 @@ async fn websocket_lane_cannot_reuse_an_older_credential_generation() {
 async fn token_endpoint_invalid_grant_retires_without_echoing_provider_diagnostic() {
     let token = Wire::new([Action::json_error(
         400,
-        &json!({"error":"invalid_grant","error_description":format!("{REFRESH_OLD} {RAW_ERROR}")}),
+        &json!({"error":"invalid_grant","error_description":format!("{REFRESH_OLD} {RAW_ERROR}"),"trace_id":"issuer-trace"}),
     )])
     .await;
     let wire = Wire::new([]).await;
@@ -1692,6 +1692,7 @@ async fn malformed_token_error_never_retires_the_reserved_grant() {
     for body in [
         r#"["invalid_grant"]"#,
         r#"{"error":"invalid_grant","error":"invalid_grant"}"#,
+        r#"{"error":"invalid_grant","error_description":"a","error_description":"b"}"#,
     ] {
         let token = Wire::new([Action::Http {
             status: 400,
