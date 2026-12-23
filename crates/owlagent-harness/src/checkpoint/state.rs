@@ -98,6 +98,7 @@ impl Frontier {
 
 /// Portable state at a producer frontier. Only detached data belongs here.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "HarnessStateFields")]
 pub struct HarnessState {
     #[serde(rename = "version")]
     format: Format,
@@ -106,29 +107,83 @@ pub struct HarnessState {
     pub capabilities: CapabilityState,
     #[serde(rename = "owlagent.usage")]
     pub(crate) usage: Box<crate::usage::UsageCheckpoint>,
-    #[serde(deserialize_with = "required_option")]
     pub compatibility: Option<CheckpointCompatibility>,
     pub model_profile: ModelProfile,
     pub retries: u32,
     pub frontier: Frontier,
-    #[serde(deserialize_with = "required_option")]
     pub history_evidence: Option<FrontierEvidence>,
     pub pending_inputs: Vec<PendingInput>,
     pub withdrawn_inputs: Vec<InputKey>,
-    #[serde(default)]
     pub execution: ExecutionState,
-    #[serde(
-        rename = "obligations",
-        default,
-        skip_serializing,
-        deserialize_with = "legacy_obligations"
-    )]
-    legacy_obligations: (),
     pub environments: BTreeMap<String, PortableState>,
     pub children: Vec<PortableState>,
     pub companions: Vec<BlobRef>,
     #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct HarnessStateFields {
+    #[serde(rename = "version")]
+    format: Format,
+    history: CanonicalHistory,
+    retired: Vec<ResponseId>,
+    capabilities: CapabilityState,
+    #[serde(rename = "owlagent.usage")]
+    usage: Box<crate::usage::UsageCheckpoint>,
+    #[serde(deserialize_with = "required_option")]
+    compatibility: Option<CheckpointCompatibility>,
+    model_profile: ModelProfile,
+    retries: u32,
+    frontier: Frontier,
+    #[serde(deserialize_with = "required_option")]
+    history_evidence: Option<FrontierEvidence>,
+    pending_inputs: Vec<PendingInput>,
+    withdrawn_inputs: Vec<InputKey>,
+    #[serde(default, deserialize_with = "present_execution")]
+    execution: Option<ExecutionState>,
+    #[serde(
+        rename = "obligations",
+        default,
+        deserialize_with = "legacy_obligations"
+    )]
+    legacy_obligations: Option<()>,
+    environments: BTreeMap<String, PortableState>,
+    children: Vec<PortableState>,
+    companions: Vec<BlobRef>,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+
+impl TryFrom<HarnessStateFields> for HarnessState {
+    type Error = &'static str;
+
+    fn try_from(fields: HarnessStateFields) -> Result<Self, Self::Error> {
+        let execution = match (fields.execution, fields.legacy_obligations) {
+            (Some(execution), _) => execution,
+            (None, Some(())) => ExecutionState::default(),
+            (None, None) => return Err("missing checkpoint execution state"),
+        };
+        Ok(Self {
+            format: fields.format,
+            history: fields.history,
+            retired: fields.retired,
+            capabilities: fields.capabilities,
+            usage: fields.usage,
+            compatibility: fields.compatibility,
+            model_profile: fields.model_profile,
+            retries: fields.retries,
+            frontier: fields.frontier,
+            history_evidence: fields.history_evidence,
+            pending_inputs: fields.pending_inputs,
+            withdrawn_inputs: fields.withdrawn_inputs,
+            environments: fields.environments,
+            children: fields.children,
+            companions: fields.companions,
+            extensions: fields.extensions,
+            execution,
+        })
+    }
 }
 
 impl HarnessState {
@@ -162,7 +217,6 @@ impl HarnessState {
             pending_inputs: Vec::new(),
             withdrawn_inputs: Vec::new(),
             execution: ExecutionState::default(),
-            legacy_obligations: (),
             environments: BTreeMap::new(),
             children: Vec::new(),
             companions: Vec::new(),
@@ -338,9 +392,15 @@ impl<'de> Deserialize<'de> for Format {
     }
 }
 
-fn legacy_obligations<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+fn present_execution<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ExecutionState>, D::Error> {
+    ExecutionState::deserialize(deserializer).map(Some)
+}
+
+fn legacy_obligations<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<()>, D::Error> {
     if Vec::<OperationId>::deserialize(deserializer)?.is_empty() {
-        Ok(())
+        Ok(Some(()))
     } else {
         Err(de::Error::custom(
             "legacy obligations are missing execution correlation",

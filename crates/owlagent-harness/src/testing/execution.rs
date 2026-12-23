@@ -94,6 +94,7 @@ pub enum GateFault {
     Refuse,
     LoseAcknowledgement,
     ExpiredPermit,
+    PauseBeforeClaim,
     Pause,
 }
 
@@ -119,6 +120,7 @@ pub enum ExecutionEvent {
 #[derive(Default)]
 struct GateState {
     fault: Option<GateFault>,
+    cancel_on_permit: Option<CancellationToken>,
     claims: BTreeMap<(HistoryScope, EffectTarget, OperationId), GateClaim>,
 }
 
@@ -142,6 +144,7 @@ struct RuntimeEntry {
 struct RuntimeState {
     records: BTreeMap<AdmissionKey, RuntimeEntry>,
     fault: Option<AdmitFault>,
+    unavailable_result: Option<bool>,
     conceal_admission: bool,
     closed: bool,
 }
@@ -201,6 +204,23 @@ impl TestExecution {
     /// If an earlier panic poisoned the fixture records.
     pub fn reveal_admissions(&self) {
         self.runtime.lock().expect("test runtime").conceal_admission = false;
+    }
+
+    /// Cancel in the same poll that issues the next valid permit.
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn cancel_on_permit(&self, token: CancellationToken) {
+        self.gates.lock().expect("test gate").cancel_on_permit = Some(token);
+    }
+
+    /// Make the next retained result lookup unknown or stall it until the caller stops observing.
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn miss_next_result(&self, stall: bool) {
+        self.runtime
+            .lock()
+            .expect("test runtime")
+            .unavailable_result = Some(stall);
     }
 
     pub async fn wait_for_gate(&self) {
@@ -285,7 +305,20 @@ impl EffectGate for TestExecution {
         Box::pin(async move {
             let key = gate_key(intent);
             self.event(ExecutionEvent::Gate(intent.effect.operation.clone()));
-            let fault = {
+            let pause_before_claim = {
+                let mut gate = self.gates.lock().expect("test gate");
+                if gate.fault == Some(GateFault::PauseBeforeClaim) {
+                    gate.fault.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if pause_before_claim {
+                self.gate_paused.notify_one();
+                self.gate_resume.notified().await;
+            }
+            let (fault, cancel) = {
                 let mut gate = self.gates.lock().expect("test gate");
                 if let Some(claim) = gate.claims.get(&key) {
                     if claim.intent.effect != intent.effect {
@@ -306,7 +339,7 @@ impl EffectGate for TestExecution {
                         }),
                     },
                 );
-                fault
+                (fault, gate.cancel_on_permit.take())
             };
             match fault {
                 Some(GateFault::Refuse) => return Ok(GateDecision::Refused),
@@ -323,6 +356,9 @@ impl EffectGate for TestExecution {
             } else {
                 now + Duration::from_secs(30)
             };
+            if let Some(token) = cancel {
+                token.cancel();
+            }
             Ok(GateDecision::Permit(EffectPermit::issue(
                 intent.clone(),
                 expires,
@@ -540,6 +576,17 @@ impl ToolExecutionRuntime for TestExecution {
         control: &'a ExecutionControl,
     ) -> ModelFuture<'a, Result<RetainedResult, SafeFailure>> {
         Box::pin(async move {
+            let fault = self
+                .runtime
+                .lock()
+                .expect("test runtime")
+                .unavailable_result
+                .take();
+            match fault {
+                Some(true) => return std::future::pending().await,
+                Some(false) => return Ok(RetainedResult::Unknown),
+                None => (),
+            }
             self.control(control, |entry| {
                 if let Some(reply) = entry.foreground.ready() {
                     return RetainedResult::Ready(reply);

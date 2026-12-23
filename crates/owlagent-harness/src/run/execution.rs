@@ -7,7 +7,7 @@ use std::{
 use owlagent_core::{
     CallBatch, CallDisposition, CallKey, CallReply, CallSlotKind, EffectDisposition, ErrorKind,
     FrontierEvidence, Message, ModelRequest, ModelResponse, OperationId, RequestPart, SafeFailure,
-    ToolReturnPart, UnansweredCall,
+    TerminalEffectOutcome, ToolReturnPart, UnansweredCall,
 };
 use owlagent_model::{CancellationToken, ModelFuture};
 use tokio::sync::oneshot;
@@ -22,9 +22,10 @@ use crate::{
     failure,
     tools::{
         Admission, AdmissionDecision, AdmissionKey, AdmissionStatus, EffectEvidence, EffectGate,
-        EffectIntent, EffectOwner, ExecutionControl, ExecutionLease, ExecutionState, Foreground,
-        GateDecision, OrderingPolicy, OwnedInvocation, ThreadOrdering,
-        ordering::{ExecutionOwner, Reservation, settled},
+        EffectIntent, EffectOwner, ExecutionControl, ExecutionEntry, ExecutionLease,
+        ExecutionState, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, RetainedResult,
+        ThreadOrdering,
+        ordering::{ExecutionOwner, ObservedOwner, Reservation, settled},
     },
 };
 
@@ -59,6 +60,7 @@ struct OperationTask {
     ordering: Arc<ThreadOrdering>,
     position: u64,
     authority: Arc<RunAuthority>,
+    enclosing_run: Option<CancellationToken>,
     dispatch: Dispatch,
     cleanup: Cleanup,
 }
@@ -97,13 +99,15 @@ impl RunDriver {
             }
             self.history.messages.push(Message::Response(response));
         }
+        let mut positions = Vec::new();
         let mut pending = batch.invocations.into_iter().peekable();
         while let Some(invocation) = pending.next() {
             let call = invocation.effect.owner.call().cloned();
             let result = Box::pin(self.execute_prepared(run, invocation)).await;
             match result {
-                Ok(evidence) => {
+                Ok((position, evidence)) => {
                     if let Some(call) = call {
+                        positions.push(position);
                         let has_followup = pending
                             .peek()
                             .is_some_and(|next| next.effect.owner.call() == Some(&call));
@@ -125,7 +129,8 @@ impl RunDriver {
                             }
                         }
                         if !has_followup || released || !settled(evidence.disposition) {
-                            self.resolve_slot(&call, evidence)?;
+                            self.resolve_slot(run.live(), &call, &positions)?;
+                            positions.clear();
                         }
                     }
                 }
@@ -149,7 +154,7 @@ impl RunDriver {
         &'a mut self,
         run: &'a EnteredRun,
         invocation: PreparedInvocation,
-    ) -> impl Future<Output = Result<EffectEvidence, SafeFailure>> + Send + 'a {
+    ) -> impl Future<Output = Result<(u64, EffectEvidence), SafeFailure>> + Send + 'a {
         let live = run.live();
         let state = run.state();
         async move {
@@ -181,33 +186,40 @@ impl RunDriver {
                 }
                 Ok(Reservation::Existing(position)) => {
                     drain(cleanup).await;
-                    self.note_operation(&admission.effect, None)?;
-                    return Ok(previous_evidence(&ordering, position, &admission.effect));
+                    if !recovery_authorized(live, &ordering.entry(position)) {
+                        return Err(execution_failure("execution_recovery_denied"));
+                    }
+                    ordering.verify_original(&admission)?;
+                    self.note_operation(&admission.effect)?;
+                    return Ok((
+                        position,
+                        previous_evidence(&ordering, position, &admission.effect),
+                    ));
                 }
                 Ok(Reservation::New(position)) => position,
             };
-            let gate = match wait_for_gate_binding(live, &ordering, &admission.effect, position)
-                .await
-            {
-                Ok(gate) => gate,
-                Err(error) => {
-                    drain(cleanup).await;
-                    ordering.record(
-                        position,
-                        &admission.effect.operation,
-                        &EffectEvidence::operation(EffectDisposition::NotDispatched),
-                        false,
-                    );
-                    self.note_operation(&admission.effect, Some(EffectDisposition::NotDispatched))?;
-                    return Err(error);
-                }
-            };
+            let gate =
+                match wait_for_gate_binding(live, &ordering, &admission.effect, position).await {
+                    Ok(gate) => gate,
+                    Err(error) => {
+                        drain(cleanup).await;
+                        ordering.record(
+                            position,
+                            &admission.effect.operation,
+                            &EffectEvidence::operation(EffectDisposition::NotDispatched),
+                            false,
+                        );
+                        self.note_operation(&admission.effect)?;
+                        return Err(error);
+                    }
+                };
             let (start, activation) = oneshot::channel();
             let task = OperationTask {
                 gate,
                 ordering: ordering.clone(),
                 position,
                 authority: live.authority.clone(),
+                enclosing_run: enclosing.as_ref().map(|_| live.cancellation.clone()),
                 dispatch,
                 cleanup,
             };
@@ -253,7 +265,7 @@ impl RunDriver {
                         Owner::Run(scope) => poll_foreground(scope, live, enclosing).await,
                         Owner::Runtime(control) => {
                             protected?;
-                            return Ok(wait_runtime(
+                            let evidence = wait_runtime(
                                 runtime.expect("accepted runtime"),
                                 live,
                                 &ordering,
@@ -262,21 +274,22 @@ impl RunDriver {
                                 control,
                                 release_at.expect("transfer has a foreground wait policy"),
                             )
-                            .await);
+                            .await;
+                            return Ok((position, evidence));
                         }
                         _ => unreachable!("refusals have no dispatch authority"),
                     };
                     if let Err(error) = protected {
                         ordering.record(position, &admission.effect.operation, &evidence, false);
-                        self.note_operation(&admission.effect, Some(evidence.disposition))?;
+                        self.note_operation(&admission.effect)?;
                         return Err(error);
                     }
                     evidence
                 }
             };
             ordering.record(position, &admission.effect.operation, &evidence, false);
-            self.note_operation(&admission.effect, Some(evidence.disposition))?;
-            Ok(evidence)
+            self.note_operation(&admission.effect)?;
+            Ok((position, evidence))
         }
     }
 
@@ -287,7 +300,7 @@ impl RunDriver {
         effect: &Arc<EffectFrontier>,
         start: oneshot::Sender<EffectIntent>,
     ) -> Result<(), SafeFailure> {
-        self.note_operation(effect, None)?;
+        self.note_operation(effect)?;
         let cut = Frontier::BeforeEffect {
             effect: Box::new((**effect).clone()),
         };
@@ -317,11 +330,7 @@ impl RunDriver {
         }
     }
 
-    fn note_operation(
-        &mut self,
-        effect: &EffectFrontier,
-        disposition: Option<EffectDisposition>,
-    ) -> Result<(), SafeFailure> {
+    fn note_operation(&mut self, effect: &EffectFrontier) -> Result<(), SafeFailure> {
         if let Some(call) = effect.owner.call() {
             let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &mut self.history_evidence
             else {
@@ -334,17 +343,15 @@ impl RunDriver {
             if !slot.operations.contains(&effect.operation) {
                 slot.operations.push(effect.operation.clone());
             }
-            if disposition.is_some() {
-                slot.effect = disposition;
-            }
         }
         Ok(())
     }
 
     fn resolve_slot(
         &mut self,
+        live: &LiveRun,
         call: &CallKey,
-        evidence: EffectEvidence,
+        positions: &[u64],
     ) -> Result<(), SafeFailure> {
         let Some(FrontierEvidence::Interrupted {
             completed_replies,
@@ -359,18 +366,14 @@ impl RunDriver {
             .position(|slot| &slot.key == call)
             .ok_or_else(|| state_failure("prepared_history_invalid"))?;
         let slot = unanswered.remove(index);
-        let reply = evidence.reply.map_or_else(
-            || interrupted_reply(slot.key, evidence.disposition, slot.operations),
-            Arc::unwrap_or_clone,
-        );
-        completed_replies.push(reply);
+        completed_replies.push(slot_reply(live, slot, Some(positions)));
         completed_replies.sort_unstable_by_key(|reply| reply.call().ordinal);
         Ok(())
     }
 
     /// Close one original reply group before new input or request preparation. A reply already
     /// sealed in the cut (especially an immutable receipt) takes precedence over later results.
-    pub(super) fn complete_reply_group(&mut self, live: &LiveRun) {
+    fn complete_reply_group(&mut self, live: &LiveRun) {
         let Some(FrontierEvidence::Interrupted { .. }) = &self.history_evidence else {
             return;
         };
@@ -382,61 +385,11 @@ impl RunDriver {
         else {
             unreachable!()
         };
-        let ordering = live.execution.ordering.as_deref();
-        let state = ordering.map_or_else(ExecutionState::default, ThreadOrdering::snapshot);
-        for slot in unanswered {
-            let mut operations = slot.operations;
-            let mut verified = BTreeMap::new();
-            let mut reply = None;
-            let mut receipt = None;
-            for entry in state.entries.iter().filter(|entry| {
-                entry.admission.scope == self.identity.history
-                    && entry.admission.owner.call() == Some(&slot.key)
-                    && recovery_authorized(live, entry)
-            }) {
-                let (entry, known) = ordering
-                    .expect("snapshot has an ordering authority")
-                    .duplicate(entry.position);
-                for operation in &entry.operations {
-                    if !operations.contains(&operation.operation) {
-                        operations.push(operation.operation.clone());
-                    }
-                    verified.insert(
-                        operation.operation.clone(),
-                        operation
-                            .disposition
-                            .unwrap_or(EffectDisposition::UnknownEffect),
-                    );
-                }
-                if known.is_some() {
-                    reply = known;
-                }
-                if let Some(known) = entry.receipt {
-                    receipt = Some(known);
-                }
-            }
-            let fallback = slot.effect.unwrap_or(EffectDisposition::UnknownEffect);
-            let effect = if operations.is_empty() {
-                slot.effect.unwrap_or(EffectDisposition::NotDispatched)
-            } else {
-                operations
-                    .iter()
-                    .fold(EffectDisposition::NotDispatched, |effect, operation| {
-                        combine(effect, verified.get(operation).copied().unwrap_or(fallback))
-                    })
-            };
-            let reply = if let Some(receipt) = receipt {
-                released_reply(Some(&slot.key), receipt, effect).reply
-            } else if settled(effect) {
-                reply
-            } else {
-                None
-            };
-            completed_replies.push(reply.map_or_else(
-                || interrupted_reply(slot.key, effect, operations),
-                Arc::unwrap_or_clone,
-            ));
-        }
+        completed_replies.extend(
+            unanswered
+                .into_iter()
+                .map(|slot| slot_reply(live, slot, None)),
+        );
         completed_replies.sort_unstable_by_key(|reply| reply.call().ordinal);
         if !completed_replies.is_empty() {
             self.history.messages.push(Message::Request(ModelRequest {
@@ -461,18 +414,24 @@ impl RunDriver {
             };
             let resolve = async {
                 for entry in state.entries.iter().filter(|entry| {
-                    entry.admission.scope == live.identity.history
-                        && recovery_authorized(live, entry)
+                    !matches!(
+                        entry.owner,
+                        ExecutionOwner::Foreground | ExecutionOwner::Admitting
+                    ) && entry.admission.scope == live.identity.history
                 }) {
                     let exact = exact.filter(|effect| {
                         entry.admission.owner == effect.owner.admission_owner()
-                            && entry
-                                .operations
-                                .iter()
-                                .any(|record| record.operation == effect.operation)
+                            && entry.operations.iter().any(|record| {
+                                record.operation == effect.operation
+                                    && record.target == effect.target
+                            })
                     });
-                    if entry.owner != ExecutionOwner::Settled || exact.is_some() {
-                        reconcile_entry(live, ordering, entry, exact).await?;
+                    let open = entry.admission.owner.call().is_some_and(|call| {
+                        matches!(&self.history_evidence, Some(FrontierEvidence::Interrupted { unanswered, .. })
+                            if unanswered.iter().any(|slot| &slot.key == call))
+                    });
+                    if entry.owner != ExecutionOwner::Settled || exact.is_some() || open {
+                        reconcile_entry(live, ordering, entry, exact, open).await?;
                     }
                 }
                 Ok::<_, SafeFailure>(())
@@ -490,24 +449,117 @@ impl RunDriver {
     }
 }
 
-fn recovery_authorized(live: &LiveRun, entry: &crate::tools::ExecutionEntry) -> bool {
-    entry.operations.iter().all(|record| {
-        (live.authority)(
-            &live.identity,
-            RunUse::Reconcile {
-                admission: &entry.admission,
-                operation: &record.operation,
+fn slot_reply(live: &LiveRun, slot: UnansweredCall, positions: Option<&[u64]>) -> CallReply {
+    let mut operations = slot.operations;
+    let mut scoped_operations = 0;
+    let mut covered = std::collections::BTreeSet::new();
+    let mut effect = EffectDisposition::NotDispatched;
+    let mut reply = None;
+    let mut receipt = None;
+    if let Some(ordering) = live.execution.ordering.as_deref() {
+        let entries = positions.map_or_else(
+            || ordering.entries_for_call(&live.identity.history, &slot.key),
+            |positions| {
+                positions
+                    .iter()
+                    .map(|position| ordering.entry(*position))
+                    .collect()
             },
-        )
-    })
+        );
+        // Ledger entries already distinguish every occurrence and target-scoped operation.
+        // Only the portable list of IDs is deduplicated, not the evidence contributing to the fold.
+        for entry in entries {
+            scoped_operations += entry.operations.len();
+            if positions.is_none() && !recovery_authorized(live, &entry) {
+                // Do not disclose inaccessible correlations or allow them to vanish from the fold.
+                effect = EffectDisposition::UnknownEffect;
+                continue;
+            }
+            for operation in &entry.operations {
+                if !operations.contains(&operation.operation) {
+                    operations.push(operation.operation.clone());
+                }
+                covered.insert(operation.operation.clone());
+                effect = combine(
+                    effect,
+                    operation
+                        .disposition
+                        .unwrap_or(EffectDisposition::UnknownEffect),
+                );
+            }
+            let (released, known) = ordering.foreground_decision(entry.position);
+            reply = known.map(|reply| (entry.admission.owner, reply));
+            if released.is_some() {
+                receipt = released;
+            }
+        }
+    }
+    let all_scoped = operations
+        .iter()
+        .all(|operation| covered.contains(operation));
+    if !all_scoped {
+        effect = EffectDisposition::UnknownEffect;
+    } else if operations.is_empty() {
+        effect = combine(
+            effect,
+            slot.effect.unwrap_or(EffectDisposition::NotDispatched),
+        );
+    }
+    let reply = if let Some(receipt) = receipt {
+        released_reply(Some(&slot.key), receipt, effect).reply
+    } else {
+        reply.and_then(|(owner, reply)| {
+            if effect == EffectDisposition::UnknownEffect
+                && all_scoped
+                && scoped_operations == 1
+                && matches!(
+                    reply.as_ref(),
+                    CallReply::Retry { .. }
+                        | CallReply::Return(ToolReturnPart {
+                            disposition: CallDisposition::Failed(_),
+                            ..
+                        })
+                )
+            {
+                return Some(reply);
+            }
+            EffectEvidence {
+                disposition: effect,
+                reply: Some(reply),
+            }
+            .checked(&owner)
+            .reply
+        })
+    };
+    reply.map_or_else(
+        || interrupted_reply(slot.key, effect, operations),
+        Arc::unwrap_or_clone,
+    )
+}
+
+fn recovery_authorized(live: &LiveRun, entry: &ExecutionEntry) -> bool {
+    entry.admission.scope == live.identity.history
+        && entry.operations.iter().all(|record| {
+            (live.authority)(
+                &live.identity,
+                RunUse::Reconcile {
+                    admission: &entry.admission,
+                    operation: &record.operation,
+                },
+            )
+        })
 }
 
 async fn reconcile_entry(
     live: &LiveRun,
     ordering: &ThreadOrdering,
-    entry: &crate::tools::ExecutionEntry,
+    entry: &ExecutionEntry,
     exact: Option<&EffectFrontier>,
+    open: bool,
 ) -> Result<(), SafeFailure> {
+    if !recovery_authorized(live, entry) {
+        return Ok(());
+    }
     let origin = RunIdentity {
         history: entry.admission.scope.clone(),
         run_id: entry.producing_run.clone(),
@@ -525,118 +577,140 @@ async fn reconcile_entry(
     } else {
         ordering.original(&entry.admission)
     };
-    let operation = &entry.operations[0].operation;
-    let (execution, has_owner) = reconcile_runtime(live, ordering, entry, original.as_ref()).await;
-    if let Some(gate) = live.execution.gate.as_deref() {
-        let effect = exact
-            .map(|effect| Arc::new(effect.clone()))
+    let mut entry = entry.clone();
+    let Some((owner, proof)) =
+        observe_runtime(live, ordering, &mut entry, original.as_ref(), open).await
+    else {
+        return Ok(());
+    };
+    let proof = proof.filter(|_| entry.operations.len() == 1).map(|proof| {
+        let operation = &entry.operations[0];
+        (
+            operation.target.clone(),
+            operation.operation.clone(),
+            EffectEvidence::operation(proof),
+        )
+    });
+    // Preserve owner completion even if a later gate query stalls. An unproved effect remains
+    // unowned and continues to block dependants until exact evidence arrives.
+    let query_gate = owner == ObservedOwner::Done && proof.is_none();
+    if !recovery_authorized(live, &entry) {
+        return Ok(());
+    }
+    let Some(entry) = ordering.recover(&entry, owner, proof) else {
+        return Ok(());
+    };
+    if query_gate && let Some(gate) = live.execution.gate.as_deref() {
+        let mut effect = exact
+            .cloned()
+            .map(Arc::new)
             .or_else(|| original.map(|original| original.effect));
-        if let Some(mut effect) = effect {
-            if exact.is_none()
-                && let EffectOwner::Tool {
-                    execution: binding, ..
-                } = &mut Arc::make_mut(&mut effect).owner
-            {
-                *binding = execution;
-            }
+        if let Some(effect) = &mut effect
+            && let EffectOwner::Tool { execution, .. } = &mut Arc::make_mut(effect).owner
+        {
+            execution.clone_from(&entry.execution);
+        }
+        if let Some(effect) = effect {
             let intent = EffectIntent {
                 run: origin,
                 effect,
             };
-            if let Ok(evidence) = gate.reconcile(&live.identity, &intent).await {
-                let evidence = evidence.checked(&intent.effect.owner);
-                ordering.record(entry.position, operation, &evidence, has_owner);
+            if let Ok(evidence) = gate.reconcile(&live.identity, &intent).await
+                && recovery_authorized(live, &entry)
+            {
+                let evidence = (
+                    intent.effect.target.clone(),
+                    intent.effect.operation.clone(),
+                    evidence.checked(&intent.effect.owner),
+                );
+                ordering.recover(&entry, ObservedOwner::Done, Some(evidence));
             }
         }
     }
     Ok(())
 }
 
-async fn reconcile_runtime(
+async fn observe_runtime(
     live: &LiveRun,
     ordering: &ThreadOrdering,
-    entry: &crate::tools::ExecutionEntry,
+    entry: &mut ExecutionEntry,
     original: Option<&Admission>,
-) -> (Option<owlagent_core::ExecutionId>, bool) {
-    use crate::tools::RetainedResult;
-    let operation = &entry.operations[0].operation;
-    let mut execution = entry.execution.clone();
-    let mut has_owner = matches!(
-        entry.owner,
-        ExecutionOwner::Runtime | ExecutionOwner::Admitting | ExecutionOwner::AdmissionUnknown
-    );
-    if let Some(runtime) = live
+    open: bool,
+) -> Option<(ObservedOwner, Option<EffectDisposition>)> {
+    let ownerless =
+        entry.owner == ExecutionOwner::Unowned || (entry.owner == ExecutionOwner::Settled && !open);
+    let Some(runtime) = live
         .execution
         .runtime
         .as_deref()
-        .filter(|_| entry.parent.is_none() && has_owner)
-    {
-        if entry.owner == ExecutionOwner::AdmissionUnknown
-            && execution.is_none()
-            && let Some(original) = original
-        {
-            match runtime.reconcile(&live.identity, original).await {
-                Ok(AdmissionStatus::Accepted(id)) => {
-                    ordering.accept(entry.position, id.clone());
-                    execution = Some(id);
-                }
-                Ok(AdmissionStatus::Refused) => {
-                    ordering.owner(entry.position, ExecutionOwner::Foreground);
-                    ordering.record(
-                        entry.position,
-                        operation,
-                        &EffectEvidence::operation(EffectDisposition::NotDispatched),
-                        false,
-                    );
-                    return (execution, false);
-                }
-                _ => (),
+        .filter(|_| entry.parent.is_none())
+    else {
+        return (ownerless || entry.owner == ExecutionOwner::Settled)
+            .then_some((ObservedOwner::Done, None));
+    };
+    if entry.owner == ExecutionOwner::AdmissionUnknown && entry.execution.is_none() {
+        match runtime.reconcile(&live.identity, original?).await.ok()? {
+            AdmissionStatus::Accepted(id)
+                if !id.as_str().is_empty() && recovery_authorized(live, entry) =>
+            {
+                *entry = ordering.rebind(entry.position, id)?;
             }
-        }
-        if let Some(execution) = execution.clone() {
-            let control = ExecutionControl {
-                caller: live.identity.clone(),
-                execution,
-            };
-            match runtime.result(&control).await {
-                Ok(RetainedResult::Pending(_)) => {
-                    ordering.accept(entry.position, control.execution);
-                }
-                Ok(RetainedResult::Ready(reply))
-                    if entry.admission.owner.call() == Some(reply.call()) =>
-                {
-                    // The runtime publishes a native result only after owner cleanup. Other
-                    // outcomes still use the operation's own gate evidence below.
-                    has_owner = false;
-                    if let CallReply::Return(ToolReturnPart {
-                        disposition: CallDisposition::Returned,
-                        ..
-                    }) = reply.as_ref()
-                    {
-                        ordering.owner(entry.position, ExecutionOwner::Foreground);
-                        ordering.record(
-                            entry.position,
-                            operation,
-                            &EffectEvidence {
-                                disposition: EffectDisposition::Terminal {
-                                    outcome: owlagent_core::TerminalEffectOutcome::Succeeded,
-                                },
-                                reply: Some(reply),
-                            },
-                            false,
-                        );
-                        return (Some(control.execution), false);
-                    }
-                }
-                Ok(RetainedResult::Lost | RetainedResult::Expired) => {
-                    has_owner = false;
-                    ordering.lost_owner(entry.position);
-                }
-                _ => (),
+            AdmissionStatus::Refused => {
+                return Some((ObservedOwner::Done, Some(EffectDisposition::NotDispatched)));
             }
+            _ => return None,
         }
     }
-    (execution, has_owner)
+    let Some(execution) = entry.execution.clone() else {
+        return (ownerless || entry.owner == ExecutionOwner::Settled)
+            .then_some((ObservedOwner::Done, None));
+    };
+    let control = ExecutionControl {
+        caller: live.identity.clone(),
+        execution,
+    };
+    if open
+        && entry.receipt.is_none()
+        && let Ok(decision) = runtime.release_or_result(&control).await
+        && recovery_authorized(live, entry)
+    {
+        // A later result lookup cannot consume the committed foreground choice.
+        let ready = match &decision {
+            Foreground::Ready(reply) if entry.admission.owner.call() == Some(reply.call()) => {
+                Some(reply.clone())
+            }
+            _ => None,
+        };
+        ordering.remember_foreground(entry.position, &control.execution, decision);
+        if let Some(reply) = ready {
+            return Some((ObservedOwner::Done, native_effect(&reply)));
+        }
+    }
+    if ownerless {
+        return Some((ObservedOwner::Done, None));
+    }
+    match runtime.result(&control).await {
+        Ok(RetainedResult::Pending(_)) => Some((ObservedOwner::Pending, None)),
+        Ok(RetainedResult::Ready(reply)) if entry.admission.owner.call() == Some(reply.call()) => {
+            Some((ObservedOwner::Done, native_effect(&reply)))
+        }
+        Ok(RetainedResult::Lost | RetainedResult::Expired) => Some((ObservedOwner::Done, None)),
+        _ => None,
+    }
+}
+
+// Native return is terminal success; a typed retry or failure does not determine the effect.
+fn native_effect(reply: &CallReply) -> Option<EffectDisposition> {
+    matches!(
+        reply,
+        CallReply::Return(ToolReturnPart {
+            disposition: CallDisposition::Returned,
+            ..
+        })
+    )
+    .then_some(EffectDisposition::Terminal {
+        outcome: TerminalEffectOutcome::Succeeded,
+    })
 }
 
 enum Owner {
@@ -655,7 +729,7 @@ async fn wait_for_gate_binding(
     tokio::select! {
         biased;
         error = interrupted(&live.cancellation, live.configuration.limits().deadline) => return Err(error),
-        () = ordering.ready(position) => (),
+        () = ordering.ready(position, |entry| refresh_owner(live, ordering, entry)) => (),
     }
     if !(live.authority)(
         &live.identity,
@@ -671,6 +745,41 @@ async fn wait_for_gate_binding(
         .gate
         .clone()
         .ok_or_else(|| execution_failure("effect_gate_required"))
+}
+
+// Only re-bound executions need external wakes: a local operation already notifies its own
+// ledger at owner cleanup. A blocked Run observes under its own cancellation and authority.
+async fn refresh_owner(live: &LiveRun, ordering: &ThreadOrdering, entry: ExecutionEntry) {
+    let until = tokio::time::Instant::now() + OWNER_CONTACT;
+    if let (Some(runtime), Some(execution)) =
+        (live.execution.runtime.as_deref(), entry.execution.clone())
+        && recovery_authorized(live, &entry)
+    {
+        let control = ExecutionControl {
+            caller: live.identity.clone(),
+            execution,
+        };
+        if tokio::time::timeout_at(until, runtime.wait(&control, until.into_std()))
+            .await
+            .is_ok_and(|result| {
+                result.is_ok_and(|status| {
+                    !matches!(
+                        status,
+                        crate::tools::ExecutionStatus::Queued
+                            | crate::tools::ExecutionStatus::Running
+                    )
+                })
+            })
+        {
+            let _ = tokio::time::timeout(
+                OWNER_CONTACT,
+                reconcile_entry(live, ordering, &entry, None, false),
+            )
+            .await;
+        }
+    }
+    // Some adapters return immediately for pending or unavailable observations. Do not spin.
+    tokio::time::sleep_until(until).await;
 }
 
 async fn select_owner(
@@ -745,14 +854,26 @@ async fn wait_runtime(
     let prior = previous_evidence(ordering, position, effect);
     match decision {
         Ok(Ok(Foreground::Ready(reply))) if Some(reply.call()) == effect.owner.call() => {
-            EffectEvidence {
+            let evidence = EffectEvidence {
                 reply: Some(reply),
                 disposition: prior.disposition,
             }
-            .checked(&effect.owner)
+            .checked(&effect.owner);
+            if let Some(reply) = &evidence.reply {
+                ordering.remember_foreground(
+                    position,
+                    &control.execution,
+                    Foreground::Ready(reply.clone()),
+                );
+            }
+            evidence
         }
         Ok(Ok(Foreground::Released(receipt))) if receipt.execution == control.execution => {
-            ordering.release(position, receipt.clone());
+            ordering.remember_foreground(
+                position,
+                &control.execution,
+                Foreground::Released(receipt.clone()),
+            );
             released_reply(effect.owner.call(), receipt, prior.disposition)
         }
         Ok(Ok(Foreground::Unavailable(_))) => {
@@ -768,11 +889,12 @@ fn previous_evidence(
     position: u64,
     effect: &EffectFrontier,
 ) -> EffectEvidence {
-    let (entry, reply) = ordering.duplicate(position);
+    let entry = ordering.entry(position);
+    let (receipt, reply) = ordering.foreground_decision(position);
     let disposition = entry.operations[0]
         .disposition
         .unwrap_or(EffectDisposition::UnknownEffect);
-    if let Some(receipt) = entry.receipt {
+    if let Some(receipt) = receipt {
         released_reply(effect.owner.call(), receipt, disposition)
     } else {
         EffectEvidence { disposition, reply }
@@ -790,6 +912,7 @@ impl OperationTask {
             ordering,
             position,
             authority,
+            enclosing_run,
             dispatch,
             cleanup,
         } = self;
@@ -800,7 +923,7 @@ impl OperationTask {
         };
         let Some(intent) = activation else {
             let cleaned = drain(cleanup).await;
-            let (entry, _) = ordering.duplicate(position);
+            let entry = ordering.entry(position);
             let evidence = EffectEvidence::operation(if cleaned {
                 EffectDisposition::NotDispatched
             } else {
@@ -821,6 +944,10 @@ impl OperationTask {
                         execution: intent.effect.owner.execution(),
                     },
                 )
+                && !lease.cancellation().is_cancelled()
+                && enclosing_run
+                    .as_ref()
+                    .is_none_or(|token| !token.is_cancelled())
         };
         let mut evidence = if current() {
             let answer = owner_wait(
@@ -894,11 +1021,10 @@ async fn poll_foreground(
     enclosing: Option<Arc<ExecutionLease>>,
 ) -> EffectEvidence {
     let deadline = live.configuration.limits().deadline;
-    let token = enclosing
-        .as_ref()
-        .map_or_else(CancellationToken::new, |lease| {
-            lease.cancellation().child_token()
-        });
+    let token = enclosing.as_ref().map_or_else(
+        || live.cancellation.child_token(),
+        |lease| lease.cancellation().child_token(),
+    );
     let lease = match enclosing {
         Some(lease) => ExecutionLease::child(lease, token.clone(), deadline),
         None => ExecutionLease::foreground(token.clone(), deadline),
@@ -950,7 +1076,21 @@ fn combine(left: EffectDisposition, right: EffectDisposition) -> EffectDispositi
         | (_, EffectDisposition::Dispatched | EffectDisposition::UnknownEffect) => {
             EffectDisposition::UnknownEffect
         }
-        (_, EffectDisposition::NotDispatched) => left,
+        (_, EffectDisposition::NotDispatched)
+        | (
+            EffectDisposition::Terminal {
+                outcome: TerminalEffectOutcome::Failed,
+            },
+            _,
+        )
+        | (
+            EffectDisposition::Terminal {
+                outcome: TerminalEffectOutcome::Cancelled,
+            },
+            EffectDisposition::Terminal {
+                outcome: TerminalEffectOutcome::Succeeded,
+            },
+        ) => left,
         (_, right) => right,
     }
 }

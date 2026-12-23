@@ -200,8 +200,9 @@ pub trait ToolExecutionRuntime: Send + Sync {
         &'a self,
         control: &'a ExecutionControl,
     ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>>;
-    /// Linearize release against ready publication on the same execution record. Return the
-    /// original ready reply or freeze one immutable receipt, including its status snapshot.
+    /// Linearize release against ready publication on the same execution record. Repeated
+    /// authorized calls return the original decision: a ready reply or the same immutable
+    /// receipt, even once `result` can return a later completion.
     fn release_or_result<'a>(
         &'a self,
         control: &'a ExecutionControl,

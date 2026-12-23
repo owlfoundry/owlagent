@@ -2,33 +2,36 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use owlagent_core::{
-    CallArguments, CallDisposition, CallKey, CallReply, Content, EffectDisposition, HistoryScope,
-    InputId, InputKey, InputSource, Message, ModelResponse, OccurrenceId, OperationId, RequestPart,
-    ResponseId, ResponsePart, ResponseStatus, RunId, TargetOccurrence, TerminalEffectOutcome,
-    ThreadId, ToolCallPart, ToolReturnPart,
+    CallArguments, CallDisposition, CallKey, CallReply, Content, EffectDisposition, ErrorKind,
+    HistoryScope, InputId, InputKey, InputSource, Message, ModelResponse, OccurrenceId,
+    OperationId, RequestPart, ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, RunId,
+    SafeFailure, TargetOccurrence, TerminalEffectOutcome, ThreadId, ToolCallPart, ToolReturnPart,
 };
 use owlagent_harness::{
     Agent, HarnessBuilder, RunInput,
-    checkpoint::{BoundaryKind, EffectFrontier, Frontier, RestoreRequest},
+    checkpoint::{BoundaryKind, CheckpointCandidate, EffectFrontier, Frontier, RestoreRequest},
     composition::{ModelCostPolicy, OutputContract},
-    run::{HarnessRunResult, HostConfiguration, RunDisposition, RunIdentity, RunOverrides},
+    run::{
+        EgressPolicy, HarnessRunResult, HostConfiguration, ModelBinding, RunBindings,
+        RunDisposition, RunIdentity, RunOverrides, RunUse,
+    },
     testing::{
         AdmitFault, CutFault, ExecutionEvent, GateFault, TestExecution, TestHost, TestInvocation,
         prepared_execution,
     },
     tools::{
         CloseStatus, DependencyDecision, EffectEvidence, EffectOwner, EffectTarget,
-        ExecutionControl, ExecutionObligation, ExecutionStatus, Foreground, OrderingPolicy,
-        RetainedResult, ToolExecutionRuntime,
+        ExecutionControl, ExecutionObligation, ExecutionOwner, ExecutionStatus, Foreground,
+        OrderingPolicy, RetainedResult, ThreadOrdering, ToolExecutionRuntime,
     },
 };
-use owlagent_model::testing::TestModel;
+use owlagent_model::{CancellationToken, testing::TestModel};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -1183,4 +1186,573 @@ async fn runtime_loss_before_release_keeps_only_an_unowned_obligation() {
     }
     assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
     assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_permit_returned_in_the_cancel_poll_never_dispatches() {
+    let (agent, host, execution) = fixture(false);
+    let (bindings, cancel) = host.checkpoint_bindings();
+    execution.cancel_on_permit(cancel);
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        bindings,
+        Some(response("call", 1)),
+        vec![invocation(
+            tool(call("call", 0), &["target"], "operation"),
+            OrderingPolicy::Independent,
+            &target,
+            TargetMode::Immediate,
+        )],
+    );
+    let result = agent
+        .run((), input("call"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.outcome.disposition(),
+        RunDisposition::Cancelled
+    ));
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
+    assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        latest_replies(&result)[0].disposition,
+        CallDisposition::Interrupted {
+            effect: EffectDisposition::NotDispatched,
+            ..
+        }
+    ));
+}
+
+async fn retained_hold(
+    agent: &Agent<(), String>,
+    host: &TestHost,
+) -> (HarnessRunResult<String>, Arc<Target>) {
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("retained", 1)),
+        vec![
+            invocation(
+                tool(call("retained", 0), &["target"], "retained"),
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Hold,
+            )
+            .retain(now()),
+        ],
+    );
+    let result = agent
+        .run((), input("retained"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    (result, target)
+}
+
+fn fresh_ordering(scope: &HistoryScope) -> Arc<ThreadOrdering> {
+    Arc::new(ThreadOrdering::new(
+        scope.thread_id.clone(),
+        Arc::new(|_, _| true),
+    ))
+}
+
+#[tokio::test(start_paused = true)]
+async fn restoring_an_older_cut_cannot_settle_another_runs_live_barrier() {
+    let (agent, host, execution) = fixture(true);
+    let (original, retained) = retained_hold(&agent, &host).await;
+    retained.sent.notified().await;
+    let scope = &original.history.scope;
+    let cut = host.checkpoints().head(scope).unwrap();
+    let ordering = execution.ordering(&scope.thread_id);
+    let barrier = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.thread_bindings(scope).0,
+        Some(response("barrier", 1)),
+        vec![invocation(
+            tool(call("barrier", 0), &["target"], "barrier"),
+            OrderingPolicy::Barrier,
+            &barrier,
+            TargetMode::Hold,
+        )],
+    );
+    let barrier_run =
+        tokio::spawn(agent.run((), input("barrier"), bindings, RunOverrides::default()));
+    ranked(&ordering, 2).await;
+    let next = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.successor_bindings(&cut).unwrap().0,
+        Some(response("next", 1)),
+        vec![invocation(
+            tool(call("next", 0), &["target"], "next"),
+            OrderingPolicy::Independent,
+            &next,
+            TargetMode::Immediate,
+        )],
+    );
+    let mut request = RestoreRequest::new(cut);
+    request.input = Some(input("next"));
+    let next_run = tokio::spawn(agent.run_from((), request, bindings, RunOverrides::default()));
+    ranked(&ordering, 3).await;
+    let state = ordering.snapshot();
+    assert_eq!(state.entries[1].owner, ExecutionOwner::Foreground);
+    assert_eq!(state.entries[1].operations[0].disposition, None);
+    assert_eq!(state.entries[2].predecessors, [2]);
+    assert!(
+        !execution
+            .events()
+            .contains(&ExecutionEvent::GateReconcile(OperationId::new("barrier")))
+    );
+    retained.release.notify_one();
+    barrier.sent.notified().await;
+    assert_eq!(next.dispatches.load(Ordering::Relaxed), 0);
+    barrier.release.notify_one();
+    barrier_run.await.unwrap().unwrap();
+    next_run.await.unwrap().unwrap();
+    assert_eq!(next.dispatches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_before_effect_restore_recovers_the_frozen_receipt_after_completion() {
+    for stall_result in [false, true] {
+        let (agent, host, execution) = fixture(true);
+        host.checkpoints()
+            .fault_next(BoundaryKind::Terminal, CutFault::Reject);
+        let (original, target) = retained_hold(&agent, &host).await;
+        target.sent.notified().await;
+        let cut = host.checkpoints().head(&original.history.scope).unwrap();
+        assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
+        assert!(cut.state().execution.entries[0].receipt.is_none());
+        let control = control(&original);
+        let Foreground::Released(receipt) = execution.release_or_result(&control).await.unwrap()
+        else {
+            panic!("expected the runtime's frozen receipt");
+        };
+        let expected = latest_replies(&original);
+        target.release.notify_one();
+        assert_eq!(
+            execution
+                .wait(&control, now() + Duration::from_secs(1))
+                .await
+                .unwrap(),
+            ExecutionStatus::Succeeded
+        );
+        assert!(matches!(
+            execution.result(&control).await.unwrap(),
+            RetainedResult::Ready(_)
+        ));
+        if stall_result {
+            execution.miss_next_result(true);
+        }
+        let ordering = fresh_ordering(&original.history.scope);
+        let bindings = host
+            .successor_bindings(&cut)
+            .unwrap()
+            .0
+            .with_thread_ordering(ordering.clone());
+        let restored = agent
+            .run_from(
+                (),
+                RestoreRequest::new(cut),
+                bindings,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest_replies(&restored), expected);
+        assert_eq!(ordering.snapshot().entries[0].receipt, Some(receipt));
+        assert_eq!(restored.execution_obligations.is_empty(), !stall_result);
+        assert_eq!(target.dispatches.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cold_rebound_runtime_wakes_its_waiting_barrier_after_owner_cleanup() {
+    for (before_claim, pending_known) in [(true, true), (false, false)] {
+        let (agent, host, execution) = fixture(true);
+        if before_claim {
+            host.checkpoints()
+                .fault_next(BoundaryKind::Terminal, CutFault::Reject);
+            execution.fault_gate(GateFault::PauseBeforeClaim);
+        }
+        let (original, target) = retained_hold(&agent, &host).await;
+        if before_claim {
+            execution.wait_for_gate().await;
+        }
+        let cut = host.checkpoints().head(&original.history.scope).unwrap();
+        assert_eq!(
+            cut.kind(),
+            if before_claim {
+                BoundaryKind::BeforeEffect
+            } else {
+                BoundaryKind::Terminal
+            }
+        );
+        let ordering = fresh_ordering(&original.history.scope);
+        let barrier = Arc::new(Target::default());
+        let bindings = prepared_execution(
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .with_thread_ordering(ordering.clone()),
+            Some(response("barrier", 1)),
+            vec![invocation(
+                tool(call("barrier", 0), &["target"], "barrier"),
+                OrderingPolicy::Barrier,
+                &barrier,
+                TargetMode::Immediate,
+            )],
+        );
+        let terminal = original.checkpoint.latest_candidate().unwrap();
+        assert_eq!(terminal.kind(), BoundaryKind::Terminal);
+        let mut wire = serde_json::to_value(terminal.as_ref()).unwrap();
+        wire["state"].as_object_mut().unwrap().remove("execution");
+        assert!(serde_json::from_value::<CheckpointCandidate>(wire).is_err());
+        if !pending_known {
+            execution.miss_next_result(false);
+        }
+        let mut request = RestoreRequest::new(cut);
+        request.input = Some(input("barrier"));
+        let run = tokio::spawn(agent.run_from((), request, bindings, RunOverrides::default()));
+        ranked(&ordering, 2).await;
+        let state = ordering.snapshot();
+        let observed = if pending_known {
+            ExecutionOwner::Runtime
+        } else {
+            ExecutionOwner::AdmissionUnknown
+        };
+        assert_eq!(state.entries[0].owner, observed);
+        assert_eq!(
+            state.entries[0].operations[0].disposition,
+            Some(EffectDisposition::UnknownEffect)
+        );
+        assert_eq!(state.entries[1].predecessors, [1]);
+        assert_eq!(barrier.dispatches.load(Ordering::Relaxed), 0);
+        assert!(
+            !execution
+                .events()
+                .contains(&ExecutionEvent::GateReconcile(OperationId::new("retained")))
+        );
+        if before_claim {
+            execution.resume_gate();
+        }
+        target.sent.notified().await;
+        target.release.notify_one();
+        let restored = tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(barrier.dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            ordering.snapshot().entries[0].owner,
+            ExecutionOwner::Settled
+        );
+        assert_eq!(restored.execution_obligations, []);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_runtime_recovery_preserves_ready_retry_and_failed_replies() {
+    for retry in [true, false] {
+        let (agent, host, _) = fixture(true);
+        host.checkpoints()
+            .fault_next(BoundaryKind::Terminal, CutFault::Reject);
+        let payload = vec![Content::Text("native correction".into())];
+        let reply = if retry {
+            CallReply::Retry {
+                call: call("call", 0),
+                source: RetryPromptSource::Policy,
+                content: payload,
+                annotations: BTreeMap::new(),
+            }
+        } else {
+            CallReply::Return(ToolReturnPart {
+                call: call("call", 0),
+                disposition: CallDisposition::Failed(SafeFailure {
+                    kind: ErrorKind::ToolOrExecution,
+                    code: "fixture_failure".into(),
+                    message: "The original target rejected the operation.".into(),
+                    correlation: None,
+                    retry_hint: None,
+                    effect: None,
+                }),
+                content: payload,
+                annotations: BTreeMap::new(),
+            })
+        };
+        let reply = Arc::new(reply);
+        let disposition = EffectDisposition::Terminal {
+            outcome: TerminalEffectOutcome::Failed,
+        };
+        let target = TestInvocation::new(
+            tool(call("call", 0), &["target"], "operation"),
+            OrderingPolicy::Independent,
+            move |_, _| {
+                Box::pin(async move {
+                    EffectEvidence {
+                        disposition,
+                        reply: Some(reply),
+                    }
+                })
+            },
+            || Box::pin(async {}),
+        )
+        .retain(now() + Duration::from_secs(30));
+        let bindings = prepared_execution(
+            host.checkpoint_bindings().0,
+            Some(response("call", 1)),
+            vec![target],
+        );
+        let original = agent
+            .run((), input("call"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        let before = original.checkpoint.latest_candidate().unwrap();
+        let Some(Message::Request(expected)) = before.state().history.messages.last() else {
+            panic!("expected the original typed reply");
+        };
+        let cut = host.checkpoints().head(&original.history.scope).unwrap();
+        assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
+        assert_eq!(
+            cut.state().execution.entries[0].owner,
+            ExecutionOwner::Runtime
+        );
+        let ordering = fresh_ordering(&original.history.scope);
+        let bindings = host
+            .successor_bindings(&cut)
+            .unwrap()
+            .0
+            .with_thread_ordering(ordering.clone());
+        let restored = agent
+            .run_from(
+                (),
+                RestoreRequest::new(cut),
+                bindings,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        let after = restored.checkpoint.latest_candidate().unwrap();
+        assert!(
+            after
+                .state()
+                .history
+                .messages
+                .iter()
+                .any(|message| message == &Message::Request(expected.clone()))
+        );
+        let state = ordering.snapshot();
+        assert_eq!(state.entries[0].owner, ExecutionOwner::Settled);
+        assert_eq!(
+            state.entries[0].operations[0].disposition,
+            Some(disposition)
+        );
+        assert_eq!(restored.execution_obligations, []);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_restore_after_gate_ack_without_a_send_marker_preserves_uncertainty() {
+    let (agent, host, execution) = fixture(false);
+    let ack = Arc::new(Notify::new());
+    let admitted = ack.clone();
+    let target = TestInvocation::new(
+        tool(call("call", 0), &["target"], "operation"),
+        OrderingPolicy::Independent,
+        move |_, _| {
+            // The permit has reached the invocation, but the native send and marker are absent.
+            admitted.notify_one();
+            Box::pin(std::future::pending())
+        },
+        || Box::pin(async {}),
+    );
+    let (bindings, cancel) = host.checkpoint_bindings();
+    let bindings = prepared_execution(bindings, Some(response("call", 1)), vec![target]);
+    let run = tokio::spawn(agent.run((), input("call"), bindings, RunOverrides::default()));
+    ack.notified().await;
+    let [cut] = host
+        .checkpoints()
+        .retained()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected only the original BeforeEffect cut"));
+    assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
+    assert_eq!(
+        execution.events(),
+        [ExecutionEvent::Gate(OperationId::new("operation"))]
+    );
+    let ordering = fresh_ordering(&cut.state().history.scope);
+    let bindings = host
+        .successor_bindings(&cut)
+        .unwrap()
+        .0
+        .with_thread_ordering(ordering.clone());
+    let restored = agent
+        .run_from(
+            (),
+            RestoreRequest::new(cut),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        latest_replies(&restored)[0].disposition,
+        CallDisposition::Interrupted {
+            effect: EffectDisposition::UnknownEffect,
+            ..
+        }
+    ));
+    assert!(matches!(
+        restored.execution_obligations.as_slice(),
+        [ExecutionObligation::UnownedUnknown(_)]
+    ));
+    assert_eq!(
+        execution.events(),
+        [
+            ExecutionEvent::Gate(OperationId::new("operation")),
+            ExecutionEvent::GateReconcile(OperationId::new("operation"))
+        ]
+    );
+    cancel.cancel();
+    run.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_duplicate_cannot_read_the_original_reply_after_reconcile_authority_is_revoked() {
+    let (agent, host, execution) = fixture(false);
+    let effect = tool(call("call", 0), &["target"], "private-result");
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 1)),
+        vec![invocation(
+            effect.clone(),
+            OrderingPolicy::Independent,
+            &target,
+            TargetMode::Immediate,
+        )],
+    );
+    let original = agent
+        .run((), input("call"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        latest_replies(&original)[0].content,
+        [Content::Text("private-result".into())]
+    );
+    let queried = Arc::new(AtomicBool::new(false));
+    let called = queried.clone();
+    let bindings = RunBindings::new(
+        successor(&original.history.scope),
+        ModelBinding::new(Arc::new(TestModel::new()), EgressPolicy::LocalOnly),
+        Arc::new(move |caller, action| {
+            if let RunUse::Reconcile {
+                admission,
+                operation,
+            } = action
+            {
+                assert_eq!(caller.principal, "test-host");
+                assert_eq!(admission.scope, caller.history);
+                assert_eq!(operation.as_str(), "private-result");
+                called.store(true, Ordering::Relaxed);
+                return false;
+            }
+            true
+        }),
+        CancellationToken::new(),
+    )
+    .with_thread_ordering(execution.ordering(&original.history.scope.thread_id))
+    .with_effect_gate(execution.clone());
+    let bindings = prepared_execution(
+        bindings,
+        Some(response("call", 1)),
+        vec![invocation(
+            effect,
+            OrderingPolicy::Independent,
+            &target,
+            TargetMode::Immediate,
+        )],
+    );
+    let denied = agent
+        .run((), input("duplicate"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied.outcome.disposition(), RunDisposition::Failed(error) if error.code == "execution_recovery_denied")
+    );
+    assert!(queried.load(Ordering::Relaxed));
+    assert_eq!(latest_replies(&denied), []);
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 1);
+    assert_eq!(target.cleanups.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn batch_and_recovery_fold_distinct_targets_reusing_one_operation_id() {
+    let (agent, host, execution) = fixture(false);
+    host.checkpoints()
+        .fault_next(BoundaryKind::Terminal, CutFault::Reject);
+    let first = tool(call("call", 0), &["direct"], "shared-op");
+    let mut second = tool(call("call", 0), &["remote"], "shared-op");
+    second.target.surface = "another-target".into();
+    let gate = execution.clone();
+    let sent = EffectDisposition::Terminal {
+        outcome: TerminalEffectOutcome::Succeeded,
+    };
+    let first = TestInvocation::new(
+        first,
+        OrderingPolicy::Independent,
+        move |_, _| {
+            gate.fault_gate(GateFault::Refuse);
+            Box::pin(async move { EffectEvidence::operation(sent) })
+        },
+        || Box::pin(async {}),
+    );
+    let target = Arc::new(Target::default());
+    let bindings = prepared_execution(
+        host.checkpoint_bindings().0,
+        Some(response("call", 1)),
+        vec![
+            first,
+            invocation(
+                second,
+                OrderingPolicy::Independent,
+                &target,
+                TargetMode::Immediate,
+            ),
+        ],
+    );
+    let result = agent
+        .run((), input("call"), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    let expected = CallDisposition::Interrupted {
+        effect: sent,
+        operations: vec![OperationId::new("shared-op")],
+    };
+    assert_eq!(latest_replies(&result)[0].disposition, expected);
+    assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
+    let cut = host.checkpoints().head(&result.history.scope).unwrap();
+    assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
+    let ordering = fresh_ordering(&result.history.scope);
+    let bindings = host
+        .successor_bindings(&cut)
+        .unwrap()
+        .0
+        .with_thread_ordering(ordering.clone());
+    let restored = agent
+        .run_from(
+            (),
+            RestoreRequest::new(cut),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest_replies(&restored)[0].disposition, expected);
+    let state = ordering.snapshot();
+    assert_eq!(state.entries[0].operations[0].disposition, Some(sent));
+    assert_eq!(
+        state.entries[1].operations[0].disposition,
+        Some(EffectDisposition::NotDispatched)
+    );
 }

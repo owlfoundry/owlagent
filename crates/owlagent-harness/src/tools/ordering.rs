@@ -1,17 +1,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::{Arc, Mutex},
 };
 
 use owlagent_core::{
-    CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope, OperationId, RunId,
-    SafeFailure, ThreadId,
+    CallKey, CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope, OperationId,
+    RunId, SafeFailure, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::{
-    Admission, EffectEvidence, EffectOwner, EffectTarget, ExecutionStatus, ReleaseReceipt,
+    Admission, EffectEvidence, EffectOwner, EffectTarget, ExecutionStatus, Foreground,
+    ReleaseReceipt,
 };
 use crate::{
     failure,
@@ -102,11 +104,19 @@ pub(crate) enum Reservation {
     Existing(u64),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ObservedOwner {
+    Pending,
+    Done,
+}
+
 #[derive(Default)]
 struct Ledger {
     state: ExecutionState,
     admissions: BTreeMap<AdmissionKey, Admission>,
     replies: BTreeMap<u64, Arc<CallReply>>,
+    // Cold-rebound owners publish completion into their original ledger, not this one.
+    rebound: BTreeSet<u64>,
 }
 
 /// One ordering authority lives with the Host's Thread, not with an individual Run or writer.
@@ -218,6 +228,9 @@ impl ThreadOrdering {
                     operation.disposition = Some(EffectDisposition::UnknownEffect);
                 }
             }
+            if entry.owner == ExecutionOwner::AdmissionUnknown && entry.runtime_root() {
+                ledger.rebound.insert(entry.position);
+            }
             ledger.state.entries.push(entry);
         }
         ledger.state.high_water = ledger.state.high_water.max(saved.high_water);
@@ -320,16 +333,6 @@ impl ThreadOrdering {
             .iter()
             .find(|entry| &entry.admission == key)
         {
-            let original = ledger.admissions.get(key).ok_or_else(|| {
-                failure(
-                    ErrorKind::ToolOrExecution,
-                    "execution_admission_unavailable",
-                    "The original immutable admission could not be verified.",
-                )
-            })?;
-            if original.effect != admission.effect || original.policy != admission.policy {
-                return Err(conflict());
-            }
             return Ok(Reservation::Existing(entry.position));
         }
         if ledger
@@ -399,7 +402,35 @@ impl ThreadOrdering {
         Ok(Reservation::New(position))
     }
 
-    pub(crate) async fn ready(&self, position: u64) {
+    /// Called only after authorizing access to the original admission's immutable operands.
+    pub(crate) fn verify_original(&self, admission: &Admission) -> Result<(), SafeFailure> {
+        let ledger = self.ledger.lock().expect("ordering lock");
+        let original = ledger.admissions.get(&admission.key).ok_or_else(|| {
+            failure(
+                ErrorKind::ToolOrExecution,
+                "execution_admission_unavailable",
+                "The original immutable admission could not be verified.",
+            )
+        })?;
+        if original.effect != admission.effect || original.policy != admission.policy {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn ready<F: Future<Output = ()>>(
+        &self,
+        position: u64,
+        observe: impl Fn(ExecutionEntry) -> F,
+    ) {
+        tokio::select! {
+            biased;
+            () = self.wait_for_dependencies(position) => (),
+            () = self.observe_rebound(position, observe) => unreachable!("observe until ready"),
+        }
+    }
+
+    async fn wait_for_dependencies(&self, position: u64) {
         let mut changed = self.changed.subscribe();
         loop {
             let ready = {
@@ -413,6 +444,37 @@ impl ThreadOrdering {
                 return;
             }
             let _ = changed.changed().await;
+        }
+    }
+
+    async fn observe_rebound<F: Future<Output = ()>>(
+        &self,
+        position: u64,
+        observe: impl Fn(ExecutionEntry) -> F,
+    ) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let rebound = {
+                let ledger = self.ledger.lock().expect("ordering lock");
+                let state = &ledger.state;
+                let waiting = state.entry(position).expect("reserved entry");
+                ledger
+                    .rebound
+                    .range(..position)
+                    .filter_map(|position| state.entry(*position))
+                    .filter(|owner| {
+                        owner.admission.scope == waiting.admission.scope && !owner.released()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if rebound.is_empty() {
+                let _ = changed.changed().await;
+            } else {
+                // A completion can wake the dependency check while this observer is still
+                // awaiting its operation evidence. Keep observing until the barrier can proceed.
+                futures_util::future::join_all(rebound.into_iter().map(&observe)).await;
+            }
         }
     }
 
@@ -495,11 +557,39 @@ impl ThreadOrdering {
         });
     }
 
-    pub(crate) fn release(&self, position: u64, receipt: ReleaseReceipt) {
-        self.update(position, |entry| {
-            entry.foreground_done = true;
-            entry.receipt.get_or_insert(receipt);
-        });
+    /// The runtime's foreground decision is independent of its eventual effect evidence.
+    pub(crate) fn remember_foreground(
+        &self,
+        position: u64,
+        execution: &ExecutionId,
+        decision: Foreground,
+    ) {
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let Ledger { state, replies, .. } = &mut *ledger;
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.position == position)
+            .expect("reserved entry");
+        if !entry.runtime_root()
+            || entry.execution.as_ref() != Some(execution)
+            || entry.receipt.is_some()
+            || replies.contains_key(&position)
+        {
+            return;
+        }
+        match decision {
+            Foreground::Released(receipt) if &receipt.execution == execution => {
+                entry.receipt = Some(receipt);
+                entry.foreground_done = true;
+                drop(ledger);
+                self.changed.send_replace(());
+            }
+            Foreground::Ready(reply) if entry.admission.owner.call() == Some(reply.call()) => {
+                replies.insert(position, reply);
+            }
+            _ => (),
+        }
     }
 
     pub(crate) fn record(
@@ -538,7 +628,10 @@ impl ThreadOrdering {
                 ExecutionOwner::Unowned
             };
         }
-        if let Some(reply) = &evidence.reply {
+        // A transferred task reports effect evidence, not its record's foreground decision.
+        if let Some(reply) = &evidence.reply
+            && !entry.runtime_root()
+        {
             ledger
                 .replies
                 .entry(position)
@@ -548,16 +641,159 @@ impl ThreadOrdering {
         self.changed.send_replace(());
     }
 
-    pub(crate) fn duplicate(&self, position: u64) -> (ExecutionEntry, Option<Arc<CallReply>>) {
+    /// Remember a positively reconciled admission without inferring liveness or completion.
+    pub(crate) fn rebind(&self, position: u64, execution: ExecutionId) -> Option<ExecutionEntry> {
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let entry = ledger
+            .state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.position == position)
+            .expect("merged entry");
+        if entry.execution.as_ref() == Some(&execution) {
+            return Some(entry.clone());
+        }
+        if entry.owner != ExecutionOwner::AdmissionUnknown
+            || entry.execution.is_some()
+            || entry.parent.is_some()
+        {
+            return None;
+        }
+        entry.execution = Some(execution);
+        let entry = entry.clone();
+        ledger.rebound.insert(position);
+        drop(ledger);
+        self.changed.send_replace(());
+        Some(entry)
+    }
+
+    /// Commit an asynchronous observation only while it still addresses the same owner.
+    pub(crate) fn recover(
+        &self,
+        expected: &ExecutionEntry,
+        owner: ObservedOwner,
+        evidence: Option<(EffectTarget, OperationId, EffectEvidence)>,
+    ) -> Option<ExecutionEntry> {
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let Ledger {
+            state,
+            replies,
+            rebound,
+            ..
+        } = &mut *ledger;
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.position == expected.position)
+            .expect("merged entry");
+        if entry.owner != expected.owner
+            || entry.execution != expected.execution
+            || matches!(
+                entry.owner,
+                ExecutionOwner::Foreground | ExecutionOwner::Admitting
+            )
+        {
+            return None;
+        }
+        let mut changed = false;
+        if let Some((target, operation, evidence)) = evidence
+            && let Some(record) = entry
+                .operations
+                .iter_mut()
+                .find(|record| record.target == target && record.operation == operation)
+            && record
+                .disposition
+                .is_none_or(|known| !settled(known) || known == evidence.disposition)
+        {
+            changed |= record.disposition != Some(evidence.disposition);
+            record.disposition = Some(evidence.disposition);
+            if !entry.runtime_root()
+                && let Some(reply) = evidence.reply
+                && let std::collections::btree_map::Entry::Vacant(slot) =
+                    replies.entry(entry.position)
+            {
+                slot.insert(reply);
+                changed = true;
+            }
+        }
+        match owner {
+            ObservedOwner::Pending if entry.owner == ExecutionOwner::AdmissionUnknown => {
+                entry.owner = ExecutionOwner::Runtime;
+                changed = true;
+            }
+            ObservedOwner::Done => {
+                rebound.remove(&entry.position);
+                let owner = if entry
+                    .operations
+                    .iter()
+                    .all(|record| record.disposition.is_some_and(settled))
+                {
+                    ExecutionOwner::Settled
+                } else {
+                    ExecutionOwner::Unowned
+                };
+                changed |= !entry.foreground_done || entry.owner != owner;
+                entry.foreground_done = true;
+                entry.owner = owner;
+            }
+            ObservedOwner::Pending => (),
+        }
+        let entry = entry.clone();
+        drop(ledger);
+        if changed {
+            self.changed.send_replace(());
+        }
+        Some(entry)
+    }
+
+    pub(crate) fn entries_for_call(
+        &self,
+        scope: &HistoryScope,
+        call: &CallKey,
+    ) -> Vec<ExecutionEntry> {
+        self.ledger
+            .lock()
+            .expect("ordering lock")
+            .state
+            .entries
+            .iter()
+            .filter(|entry| {
+                &entry.admission.scope == scope && entry.admission.owner.call() == Some(call)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn entry(&self, position: u64) -> ExecutionEntry {
+        self.ledger
+            .lock()
+            .expect("ordering lock")
+            .state
+            .entry(position)
+            .expect("reserved entry")
+            .clone()
+    }
+
+    pub(crate) fn foreground_decision(
+        &self,
+        position: u64,
+    ) -> (Option<ReleaseReceipt>, Option<Arc<CallReply>>) {
         let ledger = self.ledger.lock().expect("ordering lock");
-        (
-            ledger
-                .state
-                .entry(position)
-                .expect("reserved entry")
-                .clone(),
-            ledger.replies.get(&position).cloned(),
-        )
+        let receipt = ledger
+            .state
+            .entry(position)
+            .expect("reserved entry")
+            .receipt
+            .clone();
+        (receipt, ledger.replies.get(&position).cloned())
+    }
+
+    pub(crate) fn obligations(&self) -> Vec<ExecutionObligation> {
+        self.ledger
+            .lock()
+            .expect("ordering lock")
+            .state
+            .obligations()
     }
 
     fn update(&self, position: u64, update: impl FnOnce(&mut ExecutionEntry)) {
@@ -752,6 +988,10 @@ impl ExecutionState {
 }
 
 impl ExecutionEntry {
+    fn runtime_root(&self) -> bool {
+        self.parent.is_none() && self.execution.is_some()
+    }
+
     fn operation_done(&self) -> bool {
         self.owner == ExecutionOwner::Settled || self.released()
     }

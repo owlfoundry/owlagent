@@ -165,7 +165,7 @@ impl RunDriver {
                 execution_obligations: self
                     .ordering
                     .as_ref()
-                    .map_or_else(Vec::new, |ordering| ordering.snapshot().obligations()),
+                    .map_or_else(Vec::new, |ordering| ordering.obligations()),
                 checkpoint: self.boundary.handle.clone(),
                 post_run: None,
             },
