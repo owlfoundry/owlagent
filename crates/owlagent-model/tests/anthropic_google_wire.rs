@@ -1367,6 +1367,60 @@ async fn google_rejected_candidates_reconcile_native_evidence_without_cross_pair
 }
 
 #[tokio::test]
+async fn google_native_results_follow_candidate_identity_across_frames() {
+    let first = g_frame(
+        json!([{"executableCode":{"language":"PYTHON","code":"print(1)"}}]),
+        Value::Null,
+        json!({"promptTokenCount":3}),
+    );
+    let action = |same_candidate| {
+        let mut last = g_frame(
+            json!([{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}}]),
+            json!("STOP"),
+            json!({"candidatesTokenCount":6}),
+        );
+        if same_candidate {
+            last["candidates"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"index":1}));
+        } else {
+            last["candidates"][0]["index"] = json!(1);
+        }
+        Action::sse(vec![sse(&first), sse(&last)])
+    };
+    let wire = Wire::new([action(true), action(false)]).await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    for same_candidate in [true, false] {
+        let admission = Admission::default();
+        let stream = model
+            .stream(
+                request_with(model.profile(), 1, &dialog(), options()),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let outcome = stream.collect().await;
+        assert!(
+            matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == "google_multiple_candidates_unsupported")
+        );
+        assert_eq!(outcome.evidence.usage.usage.counts.output_tokens, Some(6));
+        let [effect] = outcome.evidence.native_effects.as_slice() else {
+            panic!("{:?}", outcome.evidence);
+        };
+        assert_eq!(effect.result_observed, same_candidate);
+        assert!(
+            matches!(&admission.log()[..], [BudgetLog::Finished(_, disposition)] if **disposition == BudgetDisposition::Reconcile(outcome.evidence))
+        );
+    }
+}
+
+#[tokio::test]
 async fn google_same_frame_native_evidence_is_recorded_before_content_cancel() {
     let first = json!({"responseId":"google-response","usageMetadata":{"promptTokenCount":3}});
     let second = g_frame(

@@ -249,7 +249,12 @@ impl GoogleDecoder {
         Ok(())
     }
 
-    fn observe_parts(&mut self, parts: &[Value], native: &mut Vec<NativeEffectEvidence>) {
+    fn observe_parts(
+        &mut self,
+        parts: &[Value],
+        pending: &mut VecDeque<NativeEffectEvidence>,
+        native: &mut Vec<NativeEffectEvidence>,
+    ) {
         for part in parts {
             self.thought |= part["thought"] == true;
             if part["functionCall"].is_object() {
@@ -267,10 +272,10 @@ impl GoogleDecoder {
                     result_observed: false,
                 };
                 self.ordinal += 1;
-                self.observed_code.push_back(evidence.clone());
+                pending.push_back(evidence.clone());
                 native.push(evidence);
             } else if part["codeExecutionResult"].is_object()
-                && let Some(mut call) = self.observed_code.pop_front()
+                && let Some(mut call) = pending.pop_front()
             {
                 call.result_observed = true;
                 native.push(call);
@@ -291,15 +296,27 @@ impl Decoder for GoogleDecoder {
         let had_thought = self.thought;
         let mut native = Vec::new();
         if let Some(candidates) = value["candidates"].as_array() {
+            let mut primary = std::mem::take(&mut self.observed_code);
+            let unique_zero = candidates
+                .iter()
+                .filter(|candidate| candidate["index"].as_u64() == Some(0))
+                .count()
+                == 1;
             for candidate in candidates {
-                if candidates.len() > 1 {
-                    // This frame will be rejected. Do not pair calls across candidate boundaries.
-                    self.observed_code.clear();
-                }
                 if let Some(parts) = candidate["content"]["parts"].as_array() {
-                    self.observe_parts(parts, &mut native);
+                    let index = &candidate["index"];
+                    let mut isolated = VecDeque::new();
+                    let pending = if (unique_zero && index.as_u64() == Some(0))
+                        || (candidates.len() == 1 && index.is_null())
+                    {
+                        &mut primary
+                    } else {
+                        &mut isolated
+                    };
+                    self.observe_parts(parts, pending, &mut native);
                 }
             }
+            self.observed_code = primary;
         }
         let raw = &value["usageMetadata"];
         let usage = if !raw.is_null() {
