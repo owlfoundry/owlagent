@@ -31,7 +31,7 @@ use crate::{
 use super::{
     AuthSource, EndpointPolicy, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, scoped_client},
-    http::{SseConnection, SseResponse, after_send, before_send, headers, is_sse, read_error},
+    http::{SseConnection, SseResponse, after_send, before_send, headers},
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
     ws::{SocketKey, WsLane, WsLease},
@@ -152,18 +152,16 @@ impl Connection {
             status,
             StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
         );
-        let streaming = is_sse(&response);
-        let data = read_error(response, self.http.endpoint.limits.error_bytes, &attempt.io)
-            .await
-            .map_err(after_send)?;
-        let mut body = serde_json::from_slice::<Value>(&data).ok();
-        let rejection = if !streaming && rejection::http_availability(status, body.as_ref(), &data)
-        {
-            Some(Rejection::Availability)
-        } else {
-            body.as_ref()
-                .and_then(|body| rejection::classify(Some(status), body, lowered))
-        };
+        let streaming = response.is_sse();
+        let (mut body, rejection) = response
+            .read(attempt, |body, bytes| {
+                if !streaming && rejection::http_availability(status, body, bytes) {
+                    Some(Rejection::Availability)
+                } else {
+                    body.and_then(|body| rejection::classify(Some(status), body, lowered))
+                }
+            })
+            .await?;
         if matches!(rejection, Some(Rejection::InputCount { .. }))
             && let Some(conversation) = conversation
         {

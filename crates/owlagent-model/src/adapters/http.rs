@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use owlagent_core::SafeFailure;
 use reqwest::{
     Client, Request, Response, StatusCode,
-    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 
 use serde::de;
@@ -34,7 +34,7 @@ pub(super) struct SseConnection {
 
 pub(super) enum SseResponse {
     Stream(Box<SseReader>),
-    Rejected(Response),
+    Rejected(HttpRejection),
     #[cfg(feature = "oauth")]
     Unauthorized(Box<Unauthorized>),
 }
@@ -81,24 +81,27 @@ impl SseConnection {
         if status.is_redirection() {
             return Err(after_send(protocol("provider_redirect_denied")));
         }
-        #[cfg(feature = "oauth")]
-        if status == StatusCode::UNAUTHORIZED
-            && let Some(ticket) = auth.recovery
-        {
-            return Unauthorized::read(
-                response,
-                self.endpoint.limits.error_bytes,
-                attempt,
-                replayable_body,
-                ticket,
-                &auth.headers,
-                &self.endpoint.target.origin.api_family,
-            )
-            .await
-            .map(SseResponse::Unauthorized);
-        }
         if status != StatusCode::OK {
-            return Ok(SseResponse::Rejected(response));
+            let rejection = HttpRejection {
+                response,
+                sent_headers: auth.headers,
+                limit: self.endpoint.limits.error_bytes,
+            };
+            #[cfg(feature = "oauth")]
+            if status == StatusCode::UNAUTHORIZED
+                && let Some(ticket) = auth.recovery
+            {
+                return Unauthorized::read(
+                    rejection,
+                    attempt,
+                    replayable_body,
+                    ticket,
+                    &self.endpoint.target.origin.api_family,
+                )
+                .await
+                .map(SseResponse::Unauthorized);
+            }
+            return Ok(SseResponse::Rejected(rejection));
         }
         if !is_sse(&response) {
             return Err(after_send(protocol("provider_sse_content_type")));
@@ -269,7 +272,7 @@ async fn execute_create(
     })?
 }
 
-pub(super) fn is_sse(response: &Response) -> bool {
+fn is_sse(response: &Response) -> bool {
     let mut values = response.headers().get_all(CONTENT_TYPE).iter();
     values
         .next()
@@ -283,7 +286,81 @@ pub(super) fn is_sse(response: &Response) -> bool {
         && values.next().is_none()
 }
 
-pub(super) async fn read_error(
+pub(super) struct HttpRejection {
+    response: Response,
+    sent_headers: HeaderMap,
+    limit: usize,
+}
+
+impl HttpRejection {
+    pub(super) fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    pub(super) fn is_sse(&self) -> bool {
+        is_sse(&self.response)
+    }
+
+    #[cfg(feature = "oauth")]
+    pub(super) fn headers(&self) -> &HeaderMap {
+        self.response.headers()
+    }
+
+    /// Inspect the original envelope for rejection proofs; return only scrubbed evidence.
+    pub(super) async fn read<T>(
+        self,
+        attempt: &ReplayAttempt,
+        classify: impl FnOnce(Option<&Value>, &[u8]) -> T,
+    ) -> Result<(Option<Value>, T), DispatchError> {
+        let bytes = read_error(self.response, self.limit, &attempt.io)
+            .await
+            .map_err(after_send)?;
+        let mut body = serde_json::from_slice(&bytes).ok();
+        let classification = classify(body.as_ref(), &bytes);
+        if let Some(body) = &mut body {
+            let authorization = self.sent_headers.get(AUTHORIZATION);
+            #[cfg(feature = "oauth")]
+            let previous = attempt.previous_authorization();
+            #[cfg(not(feature = "oauth"))]
+            let previous = None;
+            let secrets = [authorization, previous]
+                .into_iter()
+                .flatten()
+                .filter_map(bearer_token)
+                .map(|token| token.trim_start_matches(' '))
+                .chain(
+                    ["x-api-key", "x-goog-api-key"]
+                        .into_iter()
+                        .filter_map(|name| self.sent_headers.get(name)?.to_str().ok()),
+                )
+                .filter(|secret| !secret.is_empty());
+            for secret in secrets {
+                redact_echo(body, secret);
+            }
+        }
+        Ok((body, classification))
+    }
+}
+
+pub(super) fn bearer_token(value: &HeaderValue) -> Option<&str> {
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+}
+
+fn redact_echo(value: &mut Value, secret: &str) {
+    match value {
+        Value::String(text) if text.contains(secret) => *value = Value::Null,
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_echo(value, secret)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| redact_echo(value, secret)),
+        _ => (),
+    }
+}
+
+async fn read_error(
     mut response: Response,
     limit: usize,
     io: &IoScope,
@@ -304,8 +381,10 @@ pub(super) async fn read_error(
 
 /// A non-consumption proof must be a complete object without ambiguous keys or evidence.
 pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
+    #[derive(Default)]
     struct EnvelopeValue {
         event_type: bool,
+        content: bool,
     }
 
     impl<'de> de::DeserializeSeed<'de> for EnvelopeValue {
@@ -324,6 +403,9 @@ pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
         }
 
         fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            if self.content {
+                return Err(de::Error::custom("structured content in error envelope"));
+            }
             let mut keys = BTreeSet::new();
             while let Some(key) = map.next_key::<String>()? {
                 if matches!(
@@ -344,28 +426,44 @@ pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
                         | "candidates"
                         | "promptFeedback"
                         | "content_block"
+                        | "tool_use_id"
+                        | "stop_reason"
                 ) {
                     return Err(de::Error::custom("consumption evidence in error envelope"));
                 }
-                let event_type = key == "type";
+                let message = key == "message";
+                let seed = Self {
+                    event_type: key == "type",
+                    content: key == "content",
+                };
                 if !keys.insert(key) {
                     return Err(de::Error::custom("duplicate key in error envelope"));
                 }
-                map.next_value_seed(Self { event_type })?;
+                if message {
+                    map.next_value::<String>()?;
+                } else {
+                    map.next_value_seed(seed)?;
+                }
             }
             Ok(())
         }
 
         fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
-            while seq.next_element_seed(Self { event_type: false })?.is_some() {}
+            if self.content {
+                return Err(de::Error::custom("structured content in error envelope"));
+            }
+            while seq.next_element_seed(Self::default())?.is_some() {}
             Ok(())
         }
 
         fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
             if self.event_type
-                && ["response.", "message_", "content_block_"]
+                && (["response.", "message_", "content_block_"]
                     .iter()
                     .any(|prefix| value.starts_with(prefix))
+                    || ["_tool_result", "_tool_use"]
+                        .iter()
+                        .any(|suffix| value.ends_with(suffix)))
             {
                 return Err(E::custom("provider event in error envelope"));
             }
@@ -390,6 +488,33 @@ pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
     }
 
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    de::Deserializer::deserialize_map(&mut decoder, EnvelopeValue { event_type: false }).is_ok()
+    de::Deserializer::deserialize_map(&mut decoder, EnvelopeValue::default()).is_ok()
         && decoder.end().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::non_consumption_envelope;
+
+    #[test]
+    fn error_envelope_rejects_structured_provider_evidence_at_any_depth() {
+        assert!(non_consumption_envelope(
+            br#"{"error":{"type":"authentication_error","message":"expired","content":"diagnostic"}}"#
+        ));
+        for evidence in [
+            r#""message":null"#,
+            r#""message":{"role":"assistant"}"#,
+            r#""content":[]"#,
+            r#""content":{}"#,
+            r#""tool_use_id":"tool-1""#,
+            r#""stop_reason":"end_turn""#,
+            r#""type":"web_search_tool_result""#,
+            r#""type":"server_tool_use""#,
+            r#""candidates":[]"#,
+            r#""usageMetadata":{}"#,
+        ] {
+            let body = format!(r#"{{"error":{{"details":[{{{evidence}}}]}}}}"#);
+            assert!(!non_consumption_envelope(body.as_bytes()), "{evidence}");
+        }
+    }
 }

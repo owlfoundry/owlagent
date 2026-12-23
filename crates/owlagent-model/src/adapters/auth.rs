@@ -92,6 +92,9 @@ impl StaticApiKey {
     pub fn header(name: &str, value: &str) -> Result<Self, SafeFailure> {
         let invalid = || projection_failure("invalid_provider_credentials");
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
+        if value.is_empty() || value.trim() != value {
+            return Err(invalid());
+        }
         let mut value = HeaderValue::from_str(value).map_err(|_| invalid())?;
         value.set_sensitive(true);
         Ok(Self {
@@ -209,6 +212,10 @@ mod tests {
             StaticApiKey::new("fixture-key bad"),
             StaticApiKey::header("fixture-key bad", "fixture-key"),
             StaticApiKey::header("x-goog-api-key", "fixture-key\r\n"),
+            StaticApiKey::header("x-api-key", ""),
+            StaticApiKey::header("x-api-key", "   "),
+            StaticApiKey::header("x-api-key", " fixture-key"),
+            StaticApiKey::header("x-api-key", "fixture-key "),
         ] {
             let error = key.unwrap_err();
             assert_eq!(error.code, "invalid_provider_credentials");

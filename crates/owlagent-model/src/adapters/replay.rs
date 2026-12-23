@@ -81,14 +81,8 @@ impl ReplayAttempt {
     }
 
     #[cfg(feature = "oauth")]
-    pub(super) fn presented_tokens<'a>(
-        &'a self,
-        current: Option<&'a HeaderValue>,
-    ) -> impl Iterator<Item = &'a str> {
-        [self.previous_authorization.as_ref(), current]
-            .into_iter()
-            .flatten()
-            .filter_map(|value| value.to_str().ok()?.strip_prefix("Bearer "))
+    pub(super) fn previous_authorization(&self) -> Option<&HeaderValue> {
+        self.previous_authorization.as_ref()
     }
 }
 

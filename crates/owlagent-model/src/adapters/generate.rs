@@ -15,7 +15,7 @@ use crate::{
 use super::{
     AuthSource, EndpointPolicy, ScopedHeaders, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, append_sse_query},
-    http::{SseConnection, SseResponse, after_send, before_send, read_error},
+    http::{SseConnection, SseResponse, after_send, bearer_token, before_send},
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
 };
@@ -79,15 +79,14 @@ impl HttpModel {
         let credential = present.next().filter(|name| credentials.contains(name));
         let value = credential.and_then(|name| {
             let mut values = auth.headers.get_all(name).iter();
-            let value = values.next()?.to_str().ok()?;
+            let value = values.next()?;
             if values.next().is_some() {
                 return None;
             }
             if name == "authorization" {
-                let (scheme, token) = value.split_once(' ')?;
-                scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+                bearer_token(value)
             } else {
-                Some(value)
+                value.to_str().ok()
             }
         });
         if present.next().is_some()
@@ -175,18 +174,8 @@ impl HttpModel {
             SseResponse::Stream(reader) => reader,
             SseResponse::Rejected(response) => {
                 let status = response.status();
-                let bytes = read_error(
-                    response,
-                    self.connection.endpoint.limits.error_bytes,
-                    &attempt.io,
-                )
-                .await
-                .map_err(after_send)?;
-                return Err(rejected(
-                    status,
-                    serde_json::from_slice(&bytes).ok().as_ref(),
-                    &mut decoder,
-                ));
+                let (body, ()) = response.read(attempt, |_, _| ()).await?;
+                return Err(rejected(status, body.as_ref(), &mut decoder));
             }
             #[cfg(feature = "oauth")]
             SseResponse::Unauthorized(error) => {

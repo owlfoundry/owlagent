@@ -1,9 +1,6 @@
 use std::collections::BTreeSet;
 
-use reqwest::{
-    Response,
-    header::{AUTHORIZATION, HeaderMap, WWW_AUTHENTICATE},
-};
+use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -14,7 +11,7 @@ use crate::{
 
 use super::{
     google::VERTEX_DIALECT,
-    http::{after_send, non_consumption_envelope, read_error},
+    http::{HttpRejection, non_consumption_envelope},
     replay::ReplayAttempt,
 };
 
@@ -28,33 +25,22 @@ pub(super) struct Unauthorized {
 
 impl Unauthorized {
     pub(super) async fn read(
-        response: Response,
-        limit: usize,
+        response: HttpRejection,
         attempt: &ReplayAttempt,
         replayable_body: bool,
         ticket: RecoveryTicket,
-        sent_headers: &HeaderMap,
         dialect: &str,
     ) -> Result<Box<Self>, DispatchError> {
         let challenged = invalid_token_challenge(response.headers());
-        let bytes = read_error(response, limit, &attempt.io)
-            .await
-            .map_err(after_send)?;
-        let mut body: Option<Value> = serde_json::from_slice(&bytes).ok();
-        let invalid_token = challenged
-            && (bytes.is_empty()
-                || body
-                    .as_ref()
-                    .is_some_and(|value| authentication_envelope(value, &bytes, dialect)));
-        if invalid_token {
-            body = None;
-        } else if let Some(body) = &mut body {
-            for token in attempt.presented_tokens(sent_headers.get(AUTHORIZATION)) {
-                redact_echo(body, token);
-            }
-        }
+        let (body, invalid_token) = response
+            .read(attempt, |body, bytes| {
+                challenged
+                    && (bytes.is_empty()
+                        || body.is_some_and(|value| authentication_envelope(value, bytes, dialect)))
+            })
+            .await?;
         Ok(Box::new(Self {
-            body,
+            body: if invalid_token { None } else { body },
             invalid_token,
             replayable_body,
             ticket,
@@ -248,18 +234,5 @@ fn authentication_envelope(value: &Value, bytes: &[u8], dialect: &str) -> bool {
             }
             _ => false,
         },
-    }
-}
-
-fn redact_echo(value: &mut Value, token: &str) {
-    match value {
-        Value::String(text) if text.contains(token) => *value = Value::Null,
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|value| redact_echo(value, token)),
-        Value::Object(fields) => fields
-            .values_mut()
-            .for_each(|value| redact_echo(value, token)),
-        _ => (),
     }
 }

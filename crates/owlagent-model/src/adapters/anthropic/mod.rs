@@ -54,7 +54,8 @@ pub struct AnthropicMessages {
 impl AnthropicMessages {
     /// Binds `/v1/messages` at the given base URL (or `https://api.anthropic.com`).
     /// Use the bound profile to prepare requests. The profile's account must match the opaque
-    /// credential scope returned by `auth`, which supplies `x-api-key` for this exact target.
+    /// credential scope returned by `auth`, which supplies `x-api-key` or
+    /// `Authorization: Bearer ...` for this exact target.
     ///
     /// # Errors
     /// Rejects invalid options, account identity, endpoint or transport configuration.
