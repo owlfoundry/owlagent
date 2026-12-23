@@ -1,9 +1,22 @@
 //! Per-Run effective settings, live bindings, and owner-scoped contexts.
 
-mod bindings;
+pub(crate) mod bindings;
 mod configuration;
 mod context;
+mod driver;
+mod event;
+mod generation;
 mod lifecycle;
+mod output;
+mod step;
+mod stream;
+
+pub use event::{
+    EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent,
+    RunInput,
+};
+pub use step::{AttemptFacts, ModelRequestFacts, ModelResponseFacts, StepFacts};
+pub use stream::{HarnessRunStream, StreamTruncated};
 
 pub use bindings::{ModelBinding, RunAuthority, RunBindings, RunIdentity, RunUse};
 pub use configuration::{
@@ -17,3 +30,5 @@ pub(crate) use configuration::valid_selector;
 pub(crate) use lifecycle::{BoundRun, EnteredRun};
 
 pub(crate) use bindings::GenerationGate;
+
+pub(crate) use stream::{start, typed};

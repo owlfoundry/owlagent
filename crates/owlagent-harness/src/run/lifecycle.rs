@@ -1,7 +1,7 @@
 use std::{
     any::{Any, TypeId},
     collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use owlagent_core::{ErrorKind, SafeFailure};
@@ -11,6 +11,7 @@ use super::{
     AgentContext, BindContext, RunBindings, RunConfiguration, RunIdentity, RunOverrides, RunUse,
     bindings::{LiveRun, OwnerResources, check_running, interrupted},
     configuration::binding_failure,
+    step::{Entry, Exit},
 };
 use crate::{
     capability::{
@@ -32,7 +33,7 @@ pub enum RunDisposition {
 }
 
 impl RunDisposition {
-    fn cancel_if_clean(&mut self, cancellation: &CancellationToken) {
+    pub(crate) fn cancel_if_clean(&mut self, cancellation: &CancellationToken) {
         if cancellation.is_cancelled() && matches!(self, Self::Completed | Self::Suspended) {
             *self = Self::Cancelled;
         }
@@ -80,6 +81,32 @@ impl RunOutcome {
         &self.state
     }
 
+    pub(crate) fn prestart(identity: RunIdentity, disposition: RunDisposition) -> Self {
+        Self {
+            identity,
+            disposition,
+            cancelled_entry_failure: None,
+            cleanup_issues: Vec::new(),
+            state: CapabilityState::default(),
+            participants: Vec::new(),
+        }
+    }
+
+    pub(super) fn add_cleanup(&mut self, issues: Vec<CleanupIssue>) {
+        if matches!(
+            self.disposition,
+            RunDisposition::Completed | RunDisposition::Suspended
+        ) && let Some(required) = issues.iter().find(|issue| issue.required)
+        {
+            self.disposition = RunDisposition::Failed(required.failure.clone());
+        }
+        for issue in issues {
+            if !self.cleanup_issues.contains(&issue) {
+                self.cleanup_issues.push(issue);
+            }
+        }
+    }
+
     pub(crate) fn delivered(&mut self) -> Option<PostRunSession> {
         PostRunSession::delivered(
             self.identity.clone(),
@@ -108,7 +135,7 @@ pub(crate) struct BoundRun {
     participants: PostRunParticipants,
 }
 
-pub(crate) struct EnteredRun(BoundRun);
+pub(crate) struct EnteredRun(BoundRun, Option<SafeFailure>);
 
 impl BoundRun {
     pub(crate) fn bind(
@@ -141,6 +168,12 @@ impl BoundRun {
             return Err(binding_failure(
                 "model_call_check_missing",
                 "This Run requires a Host model admission check.",
+            ));
+        }
+        if configuration.requires_usage_reporting() && !bindings.reporters.available() {
+            return Err(binding_failure(
+                "usage_reporter_missing",
+                "This Run requires a Host usage reporter.",
             ));
         }
         check_dependencies(
@@ -180,6 +213,7 @@ impl BoundRun {
             dependencies,
             model,
             model_call_check: bindings.model_call_check,
+            reporters: bindings.reporters,
         };
         let mut owners = Vec::with_capacity(selected.len());
         let mut participants = Vec::new();
@@ -227,7 +261,7 @@ impl BoundRun {
                 ));
             }
             let Some(bound) = self.owners.get_mut(entered) else {
-                return Ok(EnteredRun(self));
+                return Ok(EnteredRun(self, None));
             };
             let owner = &self.definition.0.capabilities[bound.index];
             let context = AgentContext {
@@ -252,19 +286,23 @@ impl BoundRun {
                 error = interrupted(token, deadline) => break setup_interrupted(token, error),
             }
         };
-        let mut outcome = self.finish(entered, disposition).await;
+        let mut outcome = self.finish(entered, disposition, Vec::new()).await;
         outcome.cancelled_entry_failure = cancelled_entry_failure;
         Err(Box::new(outcome))
     }
 
-    async fn finish(mut self, entered: usize, mut disposition: RunDisposition) -> RunOutcome {
-        let cleanup_deadline = Instant::now() + CLEANUP_BUDGET;
-        let mut cleanup_issues = Vec::new();
+    async fn finish(
+        mut self,
+        entered: usize,
+        mut disposition: RunDisposition,
+        mut cleanup_issues: Vec<CleanupIssue>,
+    ) -> RunOutcome {
+        let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
         for (index, bound) in self.owners[..entered].iter_mut().enumerate().rev() {
             disposition.cancel_if_clean(&self.live.cancellation);
             let owner = &self.definition.0.capabilities[bound.index];
             // A stalled owner cannot prevent all earlier owners from receiving cleanup time.
-            let now = Instant::now();
+            let now = tokio::time::Instant::now();
             let remaining = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let share = cleanup_deadline.saturating_duration_since(now) / remaining;
             let deadline = now + share;
@@ -276,13 +314,11 @@ impl BoundRun {
                 state: &mut self.state,
                 scratch: bound.scratch.as_mut(),
                 cancellation: &cancellation,
-                deadline: Some(deadline),
+                deadline: Some(deadline.into_std()),
             };
-            let result = tokio::time::timeout_at(
-                deadline.into(),
-                owner.hooks.on_run_exit(context, &disposition),
-            )
-            .await;
+            let result =
+                tokio::time::timeout_at(deadline, owner.hooks.on_run_exit(context, &disposition))
+                    .await;
             let error = match result {
                 Ok(Ok(())) => continue,
                 Ok(Err(error)) => error,
@@ -330,7 +366,109 @@ impl EnteredRun {
 
     pub(crate) async fn exit(self, disposition: RunDisposition) -> RunOutcome {
         let entered = self.0.owners.len();
-        self.0.finish(entered, disposition).await
+        self.0.finish(entered, disposition, Vec::new()).await
+    }
+
+    pub(super) async fn exit_with(
+        self,
+        disposition: RunDisposition,
+        issues: Vec<CleanupIssue>,
+    ) -> RunOutcome {
+        let entered = self.0.owners.len();
+        let mut outcome = self.0.finish(entered, disposition, issues).await;
+        outcome.cancelled_entry_failure = self.1;
+        outcome
+    }
+
+    pub(super) async fn hooks(
+        &mut self,
+        entry: Entry<'_>,
+        mut entered: Option<&mut usize>,
+    ) -> Result<(), SafeFailure> {
+        let live = &self.0.live;
+        let deadline = live.configuration.limits().deadline;
+        let token = &live.cancellation;
+        for bound in &mut self.0.owners {
+            check_running(token, deadline)?;
+            let owner = &self.0.definition.0.capabilities[bound.index];
+            let context = AgentContext {
+                owner,
+                live,
+                resources: &bound.resources,
+                state: &mut self.0.state,
+                scratch: bound.scratch.as_mut(),
+                cancellation: token,
+                deadline,
+            };
+            let hook = match entry {
+                Entry::Step(facts) => owner.hooks.on_step_enter(context, facts),
+                Entry::Attempt(facts) => owner.hooks.on_attempt_enter(context, facts),
+                Entry::Request(facts) => owner.hooks.on_model_request(context, facts),
+                Entry::Response(facts) => owner.hooks.on_model_response(context, facts),
+            };
+            tokio::select! {
+                biased;
+                result = hook => match result {
+                    Ok(()) => {},
+                    Err(error) if token.is_cancelled() => {
+                        self.1 = Some(error);
+                        return check_running(token, deadline);
+                    }
+                    Err(error) => return Err(error),
+                },
+                error = interrupted(token, deadline) => return Err(error),
+            }
+            if let Some(entered) = entered.as_deref_mut() {
+                *entered += 1;
+            }
+        }
+        check_running(token, deadline)
+    }
+
+    pub(super) async fn unwind(
+        &mut self,
+        exit: Exit<'_>,
+        entered: usize,
+        issues: &mut Vec<CleanupIssue>,
+    ) {
+        let end = tokio::time::Instant::now() + CLEANUP_BUDGET;
+        for (index, bound) in self.0.owners[..entered].iter_mut().enumerate().rev() {
+            let owner = &self.0.definition.0.capabilities[bound.index];
+            let now = tokio::time::Instant::now();
+            let slots = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let deadline = now + end.saturating_duration_since(now) / slots;
+            let cancellation = CancellationToken::new();
+            let context = AgentContext {
+                owner,
+                live: &self.0.live,
+                resources: &bound.resources,
+                state: &mut self.0.state,
+                scratch: bound.scratch.as_mut(),
+                cancellation: &cancellation,
+                deadline: Some(deadline.into_std()),
+            };
+            let hook = match exit {
+                Exit::Step(facts) => owner.hooks.on_step_exit(context, facts),
+                Exit::Attempt(facts) => owner.hooks.on_attempt_exit(context, facts),
+            };
+            let failure = match tokio::time::timeout_at(deadline, hook).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => error,
+                Err(_) => {
+                    cancellation.cancel();
+                    failure(
+                        ErrorKind::CapabilityOrLifecycle,
+                        "capability_cleanup_timeout",
+                        "The owner did not acknowledge cleanup before its deadline.",
+                    )
+                }
+            };
+            issues.push(CleanupIssue {
+                owner: owner.id.clone(),
+                required: owner.requirements.cleanup_required,
+                failure,
+            });
+        }
     }
 }
 

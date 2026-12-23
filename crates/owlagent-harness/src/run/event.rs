@@ -1,0 +1,77 @@
+use owlagent_core::{
+    CanonicalHistory, Content, InputKey, ModelAttemptId, ModelCallId, ResponseId, RunId, ThreadId,
+    UsageSnapshot,
+};
+use owlagent_model::{NewGenerationReason, Transport};
+use time::OffsetDateTime;
+
+use super::{BudgetUsage, RunOutcome};
+use crate::{
+    capability::PostRunSession,
+    usage::{PendingUsage, UsageDisplay},
+};
+
+/// Fresh semantic input. Its history scope comes exclusively from the live Run binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunInput {
+    pub key: InputKey,
+    pub content: Vec<Content>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventHeader {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub sequence: u64,
+    pub occurred_at: OffsetDateTime,
+}
+
+/// Safe observations. Canonical replay parts and provider payload metadata stay in the driver.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HarnessObservation {
+    RunStarted,
+    ModelRequest {
+        attempt: ModelAttemptId,
+        call_id: ModelCallId,
+        transport: Option<Transport>,
+    },
+    ModelTextDelta {
+        attempt: ModelAttemptId,
+        part: owlagent_model::PartId,
+        text: String,
+    },
+    ModelResponse {
+        response: ResponseId,
+        accepted: bool,
+    },
+    Recovery {
+        retry: u32,
+        limit: u32,
+        reason: NewGenerationReason,
+    },
+    UsageReport(UsageDisplay),
+}
+
+pub enum HarnessRunEvent<O> {
+    Observation {
+        header: EventHeader,
+        observation: HarnessObservation,
+    },
+    Result(Box<HarnessRunResultEvent<O>>),
+}
+
+pub struct HarnessRunResultEvent<O> {
+    pub header: EventHeader,
+    pub result: HarnessRunResult<O>,
+}
+
+pub struct HarnessRunResult<O> {
+    pub outcome: RunOutcome,
+    pub output: Option<O>,
+    pub public_view: Option<serde_json::Value>,
+    pub history: CanonicalHistory,
+    pub usage: BudgetUsage,
+    pub usage_snapshot: UsageSnapshot,
+    pub pending: PendingUsage,
+    pub post_run: Option<PostRunSession>,
+}

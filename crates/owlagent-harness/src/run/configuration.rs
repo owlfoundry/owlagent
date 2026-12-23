@@ -36,6 +36,16 @@ impl BudgetLimits {
             || exhausted(self.output_tokens, output)
             || exhausted(self.total_tokens, total)
     }
+
+    pub(crate) fn exceeded(&self, usage: BudgetUsage) -> bool {
+        fn exceeded(limit: Option<u64>, used: Option<u64>) -> bool {
+            limit.is_some_and(|limit| used.is_none_or(|used| used > limit))
+        }
+        exceeded(self.requests, Some(usage.requests))
+            || exceeded(self.input_tokens, usage.tokens.input_tokens)
+            || exceeded(self.output_tokens, usage.tokens.output_tokens)
+            || exceeded(self.total_tokens, usage.tokens.total_tokens())
+    }
 }
 
 /// The Run driver's current accounting frontier for a new generation. Unknown counts
@@ -135,6 +145,7 @@ pub struct HostConfiguration {
     pub mode: RunMode,
     pub deferred_tools_supported: bool,
     pub require_model_call_check: bool,
+    pub require_usage_reporting: bool,
 }
 
 /// Sparse input. Use `Some(empty_set)` for a deny-all set.
@@ -153,6 +164,7 @@ pub struct RunConfiguration {
     mode: RunMode,
     deferred_tools: bool,
     require_model_call_check: bool,
+    require_usage_reporting: bool,
     cost: ModelCostPolicy,
 }
 
@@ -180,6 +192,11 @@ impl RunConfiguration {
     #[must_use]
     pub fn requires_model_call_check(&self) -> bool {
         self.require_model_call_check
+    }
+
+    #[must_use]
+    pub fn requires_usage_reporting(&self) -> bool {
+        self.require_usage_reporting
     }
 
     /// Valuation uses the root's frozen policy for an inline child.
@@ -246,6 +263,8 @@ impl RunConfiguration {
         };
         Ok(Self {
             model,
+            require_usage_reporting: host.require_usage_reporting
+                || parent.is_some_and(Self::requires_usage_reporting),
             cost,
             limits,
             mode: host.mode,

@@ -1,0 +1,14 @@
+//! Host accounting interfaces and Run-local usage recovery.
+
+mod context;
+mod ledger;
+mod reporting;
+
+pub use ledger::{PendingUsage, UsageRecoveryHandle};
+pub use reporting::{
+    DisplayUsageRecord, UsageAck, UsageDeltaReporter, UsageDisplay, UsageDisplayGap, UsageReporter,
+};
+
+pub(crate) use context::measure;
+pub(crate) use ledger::{RECORD_RESERVATION, compact_bytes};
+pub(crate) use reporting::{Reporters, Reporting, display_chunks};

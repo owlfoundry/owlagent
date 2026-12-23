@@ -12,7 +12,10 @@ use super::{
 };
 use crate::{
     capability::{Capability, CapabilityId, CapabilityState, FrozenCapability, FrozenCodec},
-    run::{BoundRun, ModelRequirements, RunBindings, RunLimits, RunOverrides},
+    run::{
+        BoundRun, HarnessRunResult, HarnessRunStream, ModelRequirements, RunBindings, RunInput,
+        RunLimits, RunOverrides, StreamTruncated,
+    },
 };
 
 pub(crate) type DependencyValue = Arc<dyn Any + Send + Sync>;
@@ -104,12 +107,43 @@ impl<D, O: Any + Send + Sync> Agent<D, O> {
     }
 }
 
+impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
+    #[must_use]
+    pub fn stream(
+        &self,
+        deps: D,
+        input: RunInput,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> HarnessRunStream<O> {
+        crate::run::start(
+            &self.definition,
+            input,
+            bindings.with_dependencies(deps),
+            overrides,
+            crate::run::typed::<O>,
+        )
+    }
+
+    /// The returned future owns its stream; borrowed Model resolution ends before it is created.
+    pub fn run(
+        &self,
+        deps: D,
+        input: RunInput,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> impl Future<Output = Result<HarnessRunResult<O>, StreamTruncated>> + Send + 'static {
+        self.stream(deps, input, bindings, overrides).collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentDefinition(pub(crate) Arc<AgentCore>);
 
 pub(crate) struct AgentCore {
     pub(crate) id: String,
     pub(crate) instructions: String,
+    pub(crate) max_output_retries: u32,
     pub(crate) dependency_type: TypeId,
     pub(crate) default_dependencies: Option<Box<DefaultDependencies>>,
     pub(crate) models: ModelRequirements,
@@ -173,6 +207,26 @@ impl AgentDefinition {
         Ok(())
     }
 
+    #[must_use]
+    pub fn stream_erased(
+        &self,
+        input: RunInput,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> HarnessRunStream<AcceptedOutput> {
+        crate::run::start(self, input, bindings, overrides, std::convert::identity)
+    }
+
+    pub fn run_erased(
+        &self,
+        input: RunInput,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> impl Future<Output = Result<HarnessRunResult<AcceptedOutput>, StreamTruncated>> + Send + 'static
+    {
+        self.stream_erased(input, bindings, overrides).collect()
+    }
+
     pub(crate) fn bind(
         &self,
         bindings: RunBindings<'_>,
@@ -206,6 +260,7 @@ pub struct HarnessBuilder<D = (), O = String> {
     default_dependencies: Option<Box<DefaultDependencies>>,
     models: ModelRequirements,
     outputs: Vec<ErasedOutputContract>,
+    max_output_retries: u32,
     limits: RunLimits,
     capabilities: Vec<Arc<dyn Capability>>,
     policies: Vec<ModelCostPolicy>,
@@ -220,6 +275,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             default_dependencies: None,
             models: ModelRequirements::default(),
             outputs: Vec::new(),
+            max_output_retries: 0,
             limits: RunLimits::default(),
             capabilities: Vec::new(),
             policies: Vec::new(),
@@ -244,6 +300,11 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
 
     pub fn limits(mut self, limits: RunLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    pub fn max_output_retries(mut self, count: u32) -> Self {
+        self.max_output_retries = count;
         self
     }
 
@@ -316,6 +377,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         let definition = AgentDefinition(Arc::new(AgentCore {
             id: self.id,
             instructions: self.instructions,
+            max_output_retries: self.max_output_retries,
             dependency_type: TypeId::of::<D>(),
             default_dependencies: self.default_dependencies,
             models: self.models,

@@ -145,6 +145,54 @@ pub trait Capability: Send + Sync {
     ) -> ModelFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn on_step_enter<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::StepFacts,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_step_exit<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::StepFacts,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_attempt_enter<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::AttemptFacts,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_attempt_exit<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::AttemptFacts,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_model_request<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::ModelRequestFacts,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_model_response<'a>(
+        &'a self,
+        _context: AgentContext<'a>,
+        _facts: &'a crate::run::ModelResponseFacts,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 pub(crate) struct FrozenCapability {

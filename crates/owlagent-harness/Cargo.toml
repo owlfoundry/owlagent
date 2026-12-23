@@ -15,6 +15,10 @@ default = []
 envd = ["dep:owlagent-envd-client"]
 
 [dependencies]
+futures-core.workspace = true
+futures-util.workspace = true
+time.workspace = true
+uuid.workspace = true
 owlagent-core.workspace = true
 owlagent-model.workspace = true
 owlagent-storage.workspace = true
@@ -25,7 +29,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "test-util"] }
 
 [lints]
 workspace = true

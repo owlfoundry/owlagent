@@ -63,3 +63,40 @@ impl Capability for ModelCostCapability {
         Some(self.policy.clone())
     }
 }
+
+/// Reserve the cost slot with a pinned pricing catalog.
+pub struct CatalogModelCostCapability(ModelCostCapability);
+
+impl CatalogModelCostCapability {
+    #[must_use]
+    pub fn new(catalog: Arc<PricingCatalog>) -> Self {
+        Self(ModelCostCapability::new(ModelCostPolicy::Catalog(catalog)))
+    }
+}
+
+/// Reserve the cost slot with explicit valuation opt-out.
+pub struct NoModelCostCapability(ModelCostCapability);
+
+impl Default for NoModelCostCapability {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NoModelCostCapability {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(ModelCostCapability::new(ModelCostPolicy::Disabled))
+    }
+}
+
+macro_rules! delegate_cost_slot {
+    ($($capability:ty),+) => {$(
+        impl Capability for $capability {
+            fn id(&self) -> &CapabilityId { self.0.id() }
+            fn model_cost_policy(&self) -> Option<ModelCostPolicy> { self.0.model_cost_policy() }
+        }
+    )+};
+}
+
+delegate_cost_slot!(CatalogModelCostCapability, NoModelCostCapability);

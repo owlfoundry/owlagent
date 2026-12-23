@@ -57,7 +57,17 @@ type Accept = dyn Fn(OutputCandidate) -> ModelFuture<'static, Result<AcceptedOut
     + Send
     + Sync;
 
+/// Structured output projection selected at definition time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JsonProjection {
+    #[default]
+    NativeSchema,
+    Prompted,
+    NativeSchemaOrPrompted,
+}
+
 pub(crate) struct ErasedOutputContract {
+    pub(crate) projection: JsonProjection,
     pub(crate) schema: OutputSchema,
     accept: Box<Accept>,
 }
@@ -122,6 +132,12 @@ impl<O: Any + Send + Sync> OutputContract<O> {
         )
     }
 
+    #[must_use]
+    pub fn json_projection(mut self, projection: JsonProjection) -> Self {
+        self.erased.projection = projection;
+        self
+    }
+
     pub fn with_async_validator(
         schema: OutputSchema,
         decode: impl Fn(OutputCandidate) -> Result<O, SafeFailure> + Send + Sync + 'static,
@@ -135,6 +151,7 @@ impl<O: Any + Send + Sync> OutputContract<O> {
         Self {
             erased: ErasedOutputContract {
                 schema,
+                projection: JsonProjection::default(),
                 accept: Box::new(move |candidate| {
                     let validators = Arc::clone(&validators);
                     Box::pin(async move {
