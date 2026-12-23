@@ -826,6 +826,10 @@ dependencies = [
  "owlagent-envd-client",
  "owlagent-model",
  "owlagent-storage",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

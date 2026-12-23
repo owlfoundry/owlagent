@@ -19,6 +19,13 @@ owlagent-core.workspace = true
 owlagent-model.workspace = true
 owlagent-storage.workspace = true
 owlagent-envd-client = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "sync"] }
 
 [lints]
 workspace = true

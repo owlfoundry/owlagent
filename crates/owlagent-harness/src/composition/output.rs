@@ -1,0 +1,160 @@
+use std::{any::Any, marker::PhantomData, sync::Arc};
+
+use owlagent_core::{ErrorKind, SafeFailure};
+use owlagent_model::ModelFuture;
+use serde_json::Value;
+
+use crate::failure;
+
+/// The model-facing declaration for the business output. The registered decoder and
+/// validator implement local acceptance independently of the provider's projection.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputSchema {
+    Text,
+    Json(Value),
+}
+
+/// A complete candidate in the selected representation. `Json(Value::Null)` is present.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputCandidate {
+    Text(String),
+    Json(Value),
+}
+
+/// An accepted owned business value, optionally accompanied by a public representation.
+pub struct AcceptedOutput {
+    value: Box<dyn Any + Send + Sync>,
+    public_view: Option<Value>,
+}
+
+impl AcceptedOutput {
+    #[must_use]
+    pub fn get<O: Any>(&self) -> Option<&O> {
+        self.value.downcast_ref()
+    }
+
+    #[must_use]
+    pub fn public_view(&self) -> Option<&Value> {
+        self.public_view.as_ref()
+    }
+
+    /// A mismatched view returns the original result, intact and still validated.
+    ///
+    /// # Errors
+    /// Returns the unchanged accepted value when its type is not `O`.
+    pub fn into_typed<O: Any>(self) -> Result<O, Self> {
+        match self.value.downcast::<O>() {
+            Ok(value) => Ok(*value),
+            Err(value) => Err(Self {
+                value,
+                public_view: self.public_view,
+            }),
+        }
+    }
+}
+
+type Accept = dyn Fn(OutputCandidate) -> ModelFuture<'static, Result<AcceptedOutput, SafeFailure>>
+    + Send
+    + Sync;
+
+pub(crate) struct ErasedOutputContract {
+    pub(crate) schema: OutputSchema,
+    accept: Box<Accept>,
+}
+
+impl ErasedOutputContract {
+    pub(crate) async fn accept(
+        &self,
+        candidate: Option<OutputCandidate>,
+    ) -> Result<AcceptedOutput, SafeFailure> {
+        let candidate = candidate.ok_or_else(|| {
+            failure(
+                ErrorKind::OutputOrLimit,
+                "output_missing",
+                "No output candidate was supplied.",
+            )
+        })?;
+        if !matches!(
+            (&self.schema, &candidate),
+            (OutputSchema::Text, OutputCandidate::Text(_))
+                | (OutputSchema::Json(_), OutputCandidate::Json(_))
+        ) {
+            return Err(failure(
+                ErrorKind::OutputOrLimit,
+                "output_representation_mismatch",
+                "The candidate does not match the output representation.",
+            ));
+        }
+        (self.accept)(candidate).await
+    }
+}
+
+/// One schema, decoder and validator for both typed and erased callers.
+pub struct OutputContract<O> {
+    pub(crate) erased: ErasedOutputContract,
+    marker: PhantomData<fn() -> O>,
+}
+
+impl<O: Any + Send + Sync> OutputContract<O> {
+    pub fn new(
+        schema: OutputSchema,
+        decode: impl Fn(OutputCandidate) -> Result<O, SafeFailure> + Send + Sync + 'static,
+        validate: impl Fn(&O) -> Result<(), SafeFailure> + Send + Sync + 'static,
+        public_view: impl Fn(&O) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_async_validator(
+            schema,
+            decode,
+            move |value| {
+                let validation = validate(value);
+                Box::pin(std::future::ready(validation))
+            },
+            public_view,
+        )
+    }
+
+    pub fn with_async_validator(
+        schema: OutputSchema,
+        decode: impl Fn(OutputCandidate) -> Result<O, SafeFailure> + Send + Sync + 'static,
+        validate: impl for<'a> Fn(&'a O) -> ModelFuture<'a, Result<(), SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+        public_view: impl Fn(&O) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        let validators = Arc::new((decode, validate, public_view));
+        Self {
+            erased: ErasedOutputContract {
+                schema,
+                accept: Box::new(move |candidate| {
+                    let validators = Arc::clone(&validators);
+                    Box::pin(async move {
+                        let (decode, validate, public_view) = &*validators;
+                        let value = decode(candidate)?;
+                        validate(&value).await?;
+                        Ok(AcceptedOutput {
+                            public_view: public_view(&value),
+                            value: Box::new(value),
+                        })
+                    })
+                }),
+            },
+            marker: PhantomData,
+        }
+    }
+}
+
+impl OutputContract<String> {
+    #[must_use]
+    pub fn text() -> Self {
+        Self::new(
+            OutputSchema::Text,
+            |candidate| match candidate {
+                OutputCandidate::Text(text) => Ok(text),
+                OutputCandidate::Json(_) => unreachable!("representation checked by the contract"),
+            },
+            |_| Ok(()),
+            |text| Some(Value::String(text.clone())),
+        )
+    }
+}
