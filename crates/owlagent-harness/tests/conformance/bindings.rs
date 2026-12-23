@@ -17,7 +17,7 @@ use owlagent_harness::{
         BudgetLimits, BudgetUsage, EgressPolicy, HostConfiguration, ModelBinding,
         ModelRequirements, RunBindings, RunDisposition, RunLimits, RunMode, RunOverrides, RunUse,
     },
-    testing::TestRunContext,
+    testing::{TestHost, TestRunContext},
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
@@ -192,12 +192,28 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
         .code,
         "deferred_tools_unsupported"
     );
+    let supported = HostConfiguration {
+        deferred_tools_supported: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        TestRunContext::bind(
+            child.definition(),
+            bindings("no-sink").with_host_configuration(supported.clone()),
+            deferred.clone(),
+            &state,
+        )
+        .err()
+        .unwrap()
+        .code,
+        "checkpoint_sink_required"
+    );
     let bound = TestRunContext::bind(
         child.definition(),
-        bindings("deferred").with_host_configuration(HostConfiguration {
-            deferred_tools_supported: true,
-            ..Default::default()
-        }),
+        TestHost::new(Arc::new(TestModel::new()))
+            .checkpoint_bindings()
+            .0
+            .with_host_configuration(supported),
         deferred,
         &state,
     )

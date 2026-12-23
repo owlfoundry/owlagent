@@ -23,6 +23,7 @@ use super::{
     RunIdentity, RunInput, RunOutcome, StepFacts,
     bindings::{LiveRun, check_running, interrupted},
     boundary::BoundaryDelivery,
+    deferred::DeferredRestore,
     generation::{GenerationEnd, GenerationPurpose, usage_limit, validate_attribution},
     output,
     step::{Entry, Exit},
@@ -36,7 +37,10 @@ use crate::{
     },
     composition::{AcceptedOutput, AgentDefinition},
     failure,
-    tools::{ThreadOrdering, surface::PreparedSurface},
+    tools::{
+        DeferredBatch, ThreadOrdering,
+        surface::{PreparedSurface, SurfaceExecution},
+    },
     usage::{Reporters, Reporting, UsageRecoveryHandle, display_chunks, measure},
 };
 
@@ -56,25 +60,28 @@ pub(super) struct RunDriver {
     terminal_public_history: Option<CanonicalHistory>,
     tx: mpsc::Sender<Observed>,
     finish: oneshot::Sender<Finished>,
-    sequence: u64,
+    pub(super) sequence: u64,
     tail: VecDeque<Observed>,
     delivery_interrupted: bool,
     pub(super) reporting: Reporting,
-    displayed: u64,
-    boundary: BoundaryDelivery,
-    incorporated: Vec<InputKey>,
+    pub(super) displayed: u64,
+    pub(super) boundary: BoundaryDelivery,
+    pub(super) incorporated: Vec<InputKey>,
     pub(super) retries: u32,
-    step_ordinal: u32,
-    next_reason: NewGenerationReason,
+    pub(super) step_ordinal: u32,
+    pub(super) next_reason: NewGenerationReason,
     pub(super) tool_corrections: BTreeMap<String, u32>,
     pub(super) history_evidence: Option<FrontierEvidence>,
+    pub(super) deferred: Option<DeferredBatch>,
+    pub(super) deferred_restore: Option<DeferredRestore>,
+    pub(super) deferred_confirmed: bool,
     retired: BTreeSet<ResponseId>,
     pub(super) pending_inputs: Vec<PendingInput>,
     withdrawn_inputs: Vec<InputKey>,
     companions: Vec<BlobRef>,
     extensions: BTreeMap<String, serde_json::Value>,
     continuation: Option<RestoringGeneration>,
-    usage_start: u64,
+    pub(super) usage_start: u64,
     continuation_usage: Option<(ContributionKey, Usage)>,
     pub(super) continuation_accounting: bool,
     pub(super) public_parts: BTreeMap<owlagent_model::PartId, bool>,
@@ -127,6 +134,9 @@ impl RunDriver {
             next_reason: NewGenerationReason::Primary,
             tool_corrections: BTreeMap::new(),
             history_evidence: None,
+            deferred: None,
+            deferred_restore: None,
+            deferred_confirmed: false,
             retired: BTreeSet::new(),
             pending_inputs: Vec::new(),
             withdrawn_inputs: Vec::new(),
@@ -154,6 +164,14 @@ impl RunDriver {
             let usage = ledger.totals_since(self.usage_start, self.continuation_usage.as_ref());
             (usage, ledger.snapshot.clone(), ledger.pending())
         };
+        let deferred = (self.deferred_confirmed
+            && matches!(outcome.disposition(), RunDisposition::Suspended))
+        .then(|| {
+            self.deferred
+                .as_ref()
+                .expect("confirmed deferred batch")
+                .public_requests()
+        });
         let event = HarnessRunResultEvent {
             header: header(
                 &self.identity,
@@ -176,6 +194,7 @@ impl RunDriver {
                     .map_or_else(Vec::new, |ordering| ordering.obligations()),
                 checkpoint: self.boundary.handle.clone(),
                 post_run: None,
+                deferred,
             },
         };
         drop(self.tx);
@@ -223,7 +242,7 @@ impl RunDriver {
                 None,
             );
         }
-        if self.continuation.is_none() {
+        if self.continuation.is_none() && self.deferred_restore.is_none() {
             self.emit(HarnessObservation::RunStarted, true).await;
         }
         let result = if let Some(fixture) = fixture {
@@ -345,6 +364,27 @@ impl RunDriver {
         self.history_evidence = state.history_evidence;
         self.extensions = state.extensions;
         self.companions = state.companions;
+        if let Some(deferred) = state.deferred {
+            self.step_ordinal = deferred.ordinal;
+            self.next_reason = match deferred.reason {
+                NextModel::Primary => NewGenerationReason::Primary,
+                NextModel::OutputRetry => NewGenerationReason::OutputRetry,
+            };
+            self.deferred = Some(deferred);
+            if let Some(mut input) = request.input.take() {
+                restore::hydrate_input(&plan.live, &mut input).await?;
+                self.queue(input)?;
+            }
+            let usage = request.resume_usage.then_some(state.usage);
+            self.deferred_restore = Some(DeferredRestore {
+                request,
+                frontier: state.frontier,
+                execution: state.execution,
+                usage,
+            });
+            self.preflight(&plan.live)?;
+            return plan.bind(capabilities);
+        }
         Box::pin(self.recover_execution(&plan.live, &state.frontier, state.execution)).await?;
         if let Some(mut input) = request.input.take() {
             restore::hydrate_input(&plan.live, &mut input).await?;
@@ -500,6 +540,7 @@ impl RunDriver {
             .compatibility
             .clone_from(&live.checkpoint.compatibility);
         state.history_evidence.clone_from(&self.history_evidence);
+        state.deferred.clone_from(&self.deferred);
         state.retries = self.retries;
         state.step_ordinal = Some(self.step_ordinal);
         state.tool_corrections.clone_from(&self.tool_corrections);
@@ -518,7 +559,7 @@ impl RunDriver {
     ) -> Result<Option<PublicationReceipt>, SafeFailure> {
         match self
             .boundary
-            .deliver(live, state, self.incorporated.clone(), self.sequence)
+            .deliver(live, state, self.incorporated.clone(), self.sequence, None)
             .await
         {
             Ok(receipt) => Ok(receipt),
@@ -538,18 +579,11 @@ impl RunDriver {
         matches!(
             self.history_evidence,
             Some(FrontierEvidence::ProviderSuspended { .. })
-        )
+        ) || self.deferred_confirmed
     }
 
     fn preflight(&self, run: &LiveRun) -> Result<(), SafeFailure> {
         check_running(&self.cancellation, self.deadline)?;
-        if run.configuration.deferred_tools() {
-            return Err(failure(
-                ErrorKind::InputOrBinding,
-                "unsupported_tool_surface",
-                "Deferred tools are not available in this Run driver.",
-            ));
-        }
         if run.model.model.recovery_plan().is_some() {
             return Err(failure(
                 ErrorKind::InputOrBinding,
@@ -645,6 +679,11 @@ impl RunDriver {
         run: &mut EnteredRun,
         step: &StepFacts,
     ) -> Result<StepEnd, StepFailure> {
+        if self.deferred_restore.is_some() {
+            return Box::pin(self.resume_deferred(run, step))
+                .await
+                .map_err(StepFailure::Run);
+        }
         let PreparedStep {
             surface,
             request: prepared,
@@ -1068,11 +1107,18 @@ impl RunDriver {
         }
     }
 
-    async fn prepare(
+    pub(super) async fn prepare_surface(
         &mut self,
         run: &mut EnteredRun,
         step: &StepFacts,
-    ) -> Result<PreparedStep, SafeFailure> {
+    ) -> Result<
+        (
+            PreparedSurface,
+            OutputRequirement,
+            Option<OutputRequirement>,
+        ),
+        SafeFailure,
+    > {
         let candidates = run.tool_candidates(step).await?;
         let live = run.live();
         let (output, fallback) = output::requirements(&self.definition);
@@ -1087,8 +1133,28 @@ impl RunDriver {
             &core.permissions,
             core.dependency_type,
             declarations,
-            live.execution.ordering.is_some() && live.execution.gate.is_some(),
+            SurfaceExecution {
+                local: live.execution.ordering.is_some() && live.execution.gate.is_some(),
+                deferred: live.configuration.deferred_tools(),
+                external: live.execution.ordering.is_some()
+                    && live.execution.gate.is_some()
+                    && live
+                        .execution
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.supports_external()),
+            },
         )?;
+        Ok((surface, output, fallback))
+    }
+
+    async fn prepare(
+        &mut self,
+        run: &mut EnteredRun,
+        step: &StepFacts,
+    ) -> Result<PreparedStep, SafeFailure> {
+        let (surface, output, fallback) = self.prepare_surface(run, step).await?;
+        let live = run.live();
         let mut instructions = if self.definition.instructions().is_empty() {
             Vec::new()
         } else {
@@ -1215,7 +1281,7 @@ fn header(identity: &RunIdentity, sequence: &mut u64, occurred_at: OffsetDateTim
     }
 }
 
-fn checkpoint_reason(reason: NewGenerationReason) -> NextModel {
+pub(super) fn checkpoint_reason(reason: NewGenerationReason) -> NextModel {
     if reason == NewGenerationReason::OutputRetry {
         NextModel::OutputRetry
     } else {

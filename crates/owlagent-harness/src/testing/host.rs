@@ -18,8 +18,9 @@ use tokio::sync::Notify;
 
 use crate::{
     checkpoint::{
-        CheckpointCandidate, CheckpointCompatibility, ContinuationBinding, PublicationSelection,
-        ReattachedGeneration, RestoreAuthority, RestoreRequest,
+        BoundarySink, CheckpointCandidate, CheckpointCompatibility, ContinuationBinding,
+        DeferredClaim, Publication, PublicationSelection, ReattachedGeneration, RestoreAuthority,
+        RestoreRequest,
     },
     failure,
     run::{EgressPolicy, ModelBinding, RunBindings, RunIdentity},
@@ -193,7 +194,7 @@ impl TestHost {
         selection: PublicationSelection,
     ) -> RunBindings<'static> {
         bindings
-            .with_boundary_sink(self.checkpoints.clone())
+            .with_boundary_sink(Arc::new(self.clone()))
             .with_publication_selection(selection)
             .with_restore_authority(Arc::new(self.clone()))
             .with_checkpoint_store(self.checkpoints.blobs())
@@ -312,6 +313,53 @@ impl GenerationAdmission for TestHost {
     }
 }
 
+impl BoundarySink for TestHost {
+    fn publish(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+        self.checkpoints.publish(cut)
+    }
+
+    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+        self.checkpoints.reconcile(cut)
+    }
+
+    fn supports_deferred_claim(&self) -> bool {
+        true
+    }
+    fn deferred_now(&self) -> time::OffsetDateTime {
+        self.checkpoints.deferred_now()
+    }
+
+    fn deferred_incarnation(&self, binding: crate::tools::DeferredBinding<'_>) -> Option<String> {
+        self.checkpoints.deferred_incarnation(binding)
+    }
+
+    fn verify_deferred<'a>(
+        &'a self,
+        entry: crate::tools::DeferredVerification<'a>,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        self.checkpoints.verify_deferred(entry)
+    }
+
+    fn deferred_replay<'a>(
+        &'a self,
+        entry: crate::tools::DeferredVerification<'a>,
+    ) -> ModelFuture<'a, crate::tools::ReplayEligibility> {
+        self.checkpoints.deferred_replay(entry)
+    }
+
+    fn deferred_decision_current(&self, entry: crate::tools::DeferredVerification<'_>) -> bool {
+        self.checkpoints.deferred_decision_current(entry)
+    }
+
+    fn claim_deferred(
+        &self,
+        cut: Arc<CheckpointCandidate>,
+        claim: DeferredClaim,
+    ) -> ModelFuture<'_, Publication> {
+        Box::pin(self.checkpoints.claim(cut, claim, &self.state.evidence))
+    }
+}
+
 impl RestoreAuthority for TestHost {
     fn verify<'a>(
         &'a self,
@@ -344,10 +392,12 @@ impl RestoreAuthority for TestHost {
                 {
                     return Err(usage_resume_required());
                 }
-                if !matches!(
-                    request.cut.state().history_evidence,
-                    Some(FrontierEvidence::ProviderSuspended { .. })
-                ) {
+                if request.cut.state().deferred.is_none()
+                    && !matches!(
+                        request.cut.state().history_evidence,
+                        Some(FrontierEvidence::ProviderSuspended { .. })
+                    )
+                {
                     host.writers.insert(usage.clone(), identity.run_id.clone());
                 }
             }

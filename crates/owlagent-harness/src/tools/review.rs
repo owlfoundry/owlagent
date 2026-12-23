@@ -22,7 +22,8 @@ pub enum Risk {
     ExtraHigh,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReviewAction {
     #[default]
     Deny,
@@ -64,15 +65,22 @@ impl Default for ReviewPolicy {
 
 impl ReviewPolicy {
     pub(crate) fn decision(&self, identity: &str, risk: Option<Risk>) -> Option<ReviewAction> {
-        let rule = select(&self.rules, identity);
+        let (threshold, at_threshold, on_failure) = self.effective_rule(identity);
         match risk {
-            None => Some(rule.and_then(|r| r.on_failure).unwrap_or(self.on_failure)),
-            Some(risk) if risk >= rule.and_then(|r| r.threshold).unwrap_or(self.threshold) => Some(
-                rule.and_then(|r| r.at_threshold)
-                    .unwrap_or(self.at_threshold),
-            ),
+            None => Some(on_failure),
+            Some(risk) if risk >= threshold => Some(at_threshold),
             Some(_) => None,
         }
+    }
+
+    pub(crate) fn effective_rule(&self, identity: &str) -> (Risk, ReviewAction, ReviewAction) {
+        let rule = select(&self.rules, identity);
+        (
+            rule.and_then(|r| r.threshold).unwrap_or(self.threshold),
+            rule.and_then(|r| r.at_threshold)
+                .unwrap_or(self.at_threshold),
+            rule.and_then(|r| r.on_failure).unwrap_or(self.on_failure),
+        )
     }
 }
 

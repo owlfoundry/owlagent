@@ -171,10 +171,20 @@ async fn standalone_and_external_construct_for_a_nonunit_agent() {
             |_, _| Box::pin(async { Ok(()) }),
             |()| Ok(Vec::new()),
         ))
-        .tool(Tool::external(ToolDeclaration::new(
-            "external",
-            json!({"type":"object"}),
-        )))
+        .tool(Tool::external(
+            ToolDeclaration::new("external", json!({"type":"object"})),
+            owlagent_harness::tools::ExternalContract::new("fixture", json!({}), Ok, |_, _| {
+                Ok(Value::Null)
+            }),
+            owlagent_harness::tools::ExternalDelivery::Blocking,
+        ))
+        .tool_override(
+            "tool/native/external",
+            owlagent_harness::tools::ToolOverride {
+                defer: Some(false),
+                presentation: None,
+            },
+        )
         .build()
         .unwrap();
     let host = TestHost::new(model([no_args("read"), no_args("external"), text("done")]))

@@ -188,6 +188,7 @@ impl<O> Stream for HarnessRunStream<O> {
             pending,
             execution_obligations,
             checkpoint,
+            deferred,
             ..
         } = result;
         let post_run = outcome.delivered();
@@ -205,6 +206,7 @@ impl<O> Stream for HarnessRunStream<O> {
                     execution_obligations,
                     checkpoint,
                     post_run,
+                    deferred,
                 },
             },
         ))))

@@ -1,24 +1,29 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
 use bytes::Bytes;
-use owlagent_core::{BlobRef, CutId, HistoryScope, SafeFailure};
+use owlagent_core::{BatchId, BlobRef, Content, CutId, HistoryScope, ResponseId, SafeFailure};
 use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError, StoreFuture,
     reference::InMemoryStateBlobStore,
     state::{PinId, StateBlobStore, StateStoreConfig},
 };
-use tokio::sync::Notify;
+use time::OffsetDateTime;
+use tokio::sync::{Barrier, Notify};
 
 use crate::{
     checkpoint::{
-        BoundaryKind, BoundarySink, CheckpointCandidate, Publication, PublicationReceipt,
-        PublicationSelection, state_failure,
+        BoundaryKind, BoundarySink, CheckpointCandidate, DeferredClaim, Publication,
+        PublicationReceipt, PublicationSelection, state_failure,
     },
     run::RunIdentity,
+    tools::{
+        AcceptedFeedback, ApprovalDecision, DeferredBatch, DeferredBinding, DeferredFeedback,
+        DeferredVerification, ExternalResult, ReplayEligibility,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +43,8 @@ struct Head {
     sequence: u64,
 }
 
+type BatchKey = (HistoryScope, ResponseId, BatchId);
+
 #[derive(Default)]
 struct Transactions {
     heads: BTreeMap<HistoryScope, Head>,
@@ -45,6 +52,13 @@ struct Transactions {
     uncommitted: BTreeMap<CutId, (Arc<CheckpointCandidate>, Publication)>,
     faults: BTreeMap<BoundaryKind, CutFault>,
     offers: Vec<CutId>,
+    claims: BTreeMap<BatchKey, (Vec<AcceptedFeedback>, PublicationReceipt)>,
+    uncertain_claims: BTreeSet<BatchKey>,
+    claim_barrier: Option<Arc<Barrier>>,
+    revoked: bool,
+    incarnation: Option<String>,
+    clock: Option<OffsetDateTime>,
+    replay: BTreeMap<String, ReplayEligibility>,
 }
 
 #[derive(Default)]
@@ -126,10 +140,26 @@ impl TestCheckpoints {
                 .retained
                 .get(predecessor.cut_id())
                 .ok_or_else(conflict)?;
-            if head.current.as_ref() != Some(predecessor.cut_id())
-                || **cut != *predecessor
-                || cut.run_id() == &identity.run_id
-            {
+            if **cut != *predecessor || cut.run_id() == &identity.run_id {
+                return Err(conflict());
+            }
+            if let Some(batch) = &predecessor.state().deferred {
+                let receipt = &state
+                    .retained
+                    .get(predecessor.cut_id())
+                    .expect("retained cut")
+                    .1;
+                if head.current.as_ref() != Some(predecessor.cut_id())
+                    && (batch.accepted.is_some() || !state.claims.contains_key(&batch_key(batch)))
+                {
+                    return Err(conflict());
+                }
+                selection.predecessor_cut_id = Some(predecessor.cut_id().clone());
+                selection.base_revision = receipt.committed_revision;
+                selection.writer_epoch = receipt.selection.writer_epoch + 1;
+                return Ok(selection);
+            }
+            if head.current.as_ref() != Some(predecessor.cut_id()) {
                 return Err(conflict());
             }
             selection.predecessor_cut_id = Some(predecessor.cut_id().clone());
@@ -159,10 +189,15 @@ impl TestCheckpoints {
         let state = self.transaction();
         let head = state.heads.get(&identity.history).ok_or_else(conflict)?;
         let (retained, receipt) = state.retained.get(cut.cut_id()).ok_or_else(conflict)?;
-        if head.writer == *selection
-            && head.current.as_ref() == Some(cut.cut_id())
-            && head.revision == receipt.committed_revision
-            && head.revision == selection.base_revision
+        let selected = if let Some(batch) = &cut.state().deferred {
+            selection.writer_epoch == receipt.selection.writer_epoch + 1
+                && (head.current.as_ref() == Some(cut.cut_id())
+                    || (batch.accepted.is_none() && state.claims.contains_key(&batch_key(batch))))
+        } else {
+            head.writer == *selection && head.current.as_ref() == Some(cut.cut_id())
+        };
+        if selected
+            && receipt.committed_revision == selection.base_revision
             && **retained == *cut
             && identity.principal == "test-host"
         {
@@ -171,9 +206,240 @@ impl TestCheckpoints {
             Err(conflict())
         }
     }
+
+    pub fn synchronize_claims(&self, contenders: usize) {
+        self.transaction().claim_barrier = Some(Arc::new(Barrier::new(contenders)));
+    }
+
+    pub fn revoke_deferred_decisions(&self, revoked: bool) {
+        self.transaction().revoked = revoked;
+    }
+
+    pub fn set_deferred_time(&self, now: OffsetDateTime) {
+        self.transaction().clock = Some(now);
+    }
+
+    pub fn set_deferred_incarnation(&self, incarnation: impl Into<String>) {
+        self.transaction().incarnation = Some(incarnation.into());
+    }
+
+    pub fn set_replay_eligibility(
+        &self,
+        request: impl Into<String>,
+        eligibility: ReplayEligibility,
+    ) {
+        self.transaction()
+            .replay
+            .insert(request.into(), eligibility);
+    }
+
+    #[must_use]
+    pub fn deferred_claims(&self) -> usize {
+        self.transaction().claims.len()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture transaction compares, claims and transfers ownership"
+    )]
+    pub(super) async fn claim(
+        &self,
+        cut: Arc<CheckpointCandidate>,
+        claim: DeferredClaim,
+        accounting: &Mutex<super::host::TestHostEvidence>,
+    ) -> Publication {
+        let (barrier, fault) = {
+            let mut state = self.transaction();
+            let barrier = state.claim_barrier.clone();
+            state.offers.push(cut.cut_id().clone());
+            (barrier, state.faults.remove(&cut.kind()))
+        };
+        if let Some(barrier) = barrier
+            && barrier.wait().await.is_leader()
+        {
+            self.transaction().claim_barrier = None;
+        }
+        if fault == Some(CutFault::Pause) {
+            self.arrived.notify_one();
+            self.resume.notified().await;
+        }
+        let mut state = self.transaction();
+        let Some(batch) = &cut.state().deferred else {
+            return Publication::Rejected(conflict());
+        };
+        let Some(payload) = &batch.accepted else {
+            return Publication::Rejected(conflict());
+        };
+        let key = batch_key(batch);
+        let consume = matches!(claim, DeferredClaim::Consume { .. });
+        if let Some((prior, receipt)) = state.retained.get(cut.cut_id()) {
+            return if **prior == *cut {
+                Publication::Committed(receipt.clone())
+            } else {
+                Publication::Rejected(conflict())
+            };
+        }
+        if let Some((original, receipt)) = state.claims.get(&key) {
+            if original != payload {
+                return Publication::Rejected(conflict());
+            }
+            if consume {
+                return Publication::Observed(receipt.clone());
+            }
+        } else if !consume {
+            return Publication::Rejected(conflict());
+        }
+        if state.uncertain_claims.contains(&key) {
+            return Publication::Unknown(conflict());
+        }
+        let Some(head) = state.heads.get(&batch.scope) else {
+            return Publication::Rejected(conflict());
+        };
+        let Some((predecessor, _)) = head.current.as_ref().and_then(|id| state.retained.get(id))
+        else {
+            return Publication::Rejected(conflict());
+        };
+        let now = state.clock.unwrap_or_else(OffsetDateTime::now_utc);
+        let matching = head.current.as_ref() == cut.predecessor_cut_id()
+            && head.revision == cut.base_revision()
+            && head.writer.writer_epoch + 1 == cut.writer_epoch()
+            && predecessor.state().deferred.as_ref().is_some_and(|prior| {
+                batch_key(prior) == key
+                    && prior.accepted.is_none() == consume
+                    && prior.targets == batch.targets
+            });
+        if !matching
+            || (consume
+                && !batch.targets.iter().zip(payload).all(|(target, accepted)| {
+                    let feedback = &accepted.feedback.feedback;
+                    (feedback == &DeferredFeedback::Cancelled || now < target.request.expires_at)
+                        && (accepted.operation.is_none()
+                            || (!state.revoked
+                                && state
+                                    .replay
+                                    .get(&target.request.request_id)
+                                    .is_none_or(|entry| *entry == ReplayEligibility::Eligible)))
+                }))
+        {
+            return Publication::Rejected(conflict());
+        }
+        let resume_usage = match claim {
+            DeferredClaim::Consume { resume_usage } | DeferredClaim::Takeover { resume_usage } => {
+                resume_usage
+            }
+        };
+        let mut accounting = accounting.lock().expect("fixture usage evidence");
+        if resume_usage
+            && accounting
+                .writers
+                .get(&cut.usage_snapshot().scope.usage_id)
+                .is_some_and(|writer| writer != predecessor.run_id())
+        {
+            return Publication::Rejected(conflict());
+        }
+        if fault == Some(CutFault::Unknown) {
+            state.uncertain_claims.insert(key);
+            return Publication::Unknown(conflict());
+        }
+        if matches!(fault, Some(CutFault::Decline | CutFault::Reject)) {
+            return Publication::Rejected(conflict());
+        }
+        let receipt = PublicationReceipt::for_cut(&cut, cut.base_revision() + 1);
+        if consume {
+            state.claims.insert(key, (payload.clone(), receipt.clone()));
+        }
+        if resume_usage {
+            accounting.writers.insert(
+                cut.usage_snapshot().scope.usage_id.clone(),
+                cut.run_id().clone(),
+            );
+        }
+        state.heads.insert(
+            batch.scope.clone(),
+            Head {
+                writer: receipt.selection.clone(),
+                current: Some(cut.cut_id().clone()),
+                revision: receipt.committed_revision,
+                sequence: cut.boundary_seq(),
+            },
+        );
+        state
+            .retained
+            .insert(cut.cut_id().clone(), (cut, receipt.clone()));
+        if fault == Some(CutFault::LoseAck) {
+            Publication::Unknown(conflict())
+        } else {
+            Publication::Committed(receipt)
+        }
+    }
 }
 
 impl BoundarySink for TestCheckpoints {
+    fn supports_deferred_claim(&self) -> bool {
+        true
+    }
+
+    fn deferred_now(&self) -> OffsetDateTime {
+        self.transaction()
+            .clock
+            .unwrap_or_else(OffsetDateTime::now_utc)
+    }
+
+    fn deferred_incarnation(&self, binding: DeferredBinding<'_>) -> Option<String> {
+        (binding.identity.principal == "test-host").then(|| {
+            self.transaction()
+                .incarnation
+                .clone()
+                .unwrap_or_else(|| format!("fixture:{}:{}", binding.owner, binding.target))
+        })
+    }
+
+    fn verify_deferred<'a>(
+        &'a self,
+        entry: DeferredVerification<'a>,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async move {
+            let valid = match &entry.feedback.feedback {
+                DeferredFeedback::Approval(ApprovalDecision::Approve { decision_ref, .. }) => {
+                    !decision_ref.trim().is_empty() && !self.transaction().revoked
+                }
+                DeferredFeedback::External(ExternalResult::Success { attachments, .. }) => {
+                    !attachments
+                        .iter()
+                        .any(|content| matches!(content, Content::Object(_)))
+                }
+                _ => true,
+            };
+            if valid && entry.identity.principal == "test-host" {
+                Ok(())
+            } else {
+                Err(conflict())
+            }
+        })
+    }
+
+    fn deferred_replay<'a>(
+        &'a self,
+        entry: DeferredVerification<'a>,
+    ) -> ModelFuture<'a, ReplayEligibility> {
+        let eligibility = self
+            .transaction()
+            .replay
+            .get(&entry.target.request.request_id)
+            .copied()
+            .unwrap_or(ReplayEligibility::Eligible);
+        Box::pin(std::future::ready(eligibility))
+    }
+
+    fn deferred_decision_current(&self, entry: DeferredVerification<'_>) -> bool {
+        let state = self.transaction();
+        !state.revoked
+            && state
+                .heads
+                .get(&entry.identity.history)
+                .is_some_and(|head| head.writer.writer_run == entry.identity.run_id)
+    }
+
     fn publish(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
         Box::pin(async move {
             let fault = {
@@ -264,6 +530,14 @@ impl BoundarySink for TestCheckpoints {
             Publication::Unknown(conflict())
         })
     }
+}
+
+fn batch_key(batch: &DeferredBatch) -> BatchKey {
+    (
+        batch.scope.clone(),
+        batch.response_id.clone(),
+        batch.batch_id.clone(),
+    )
 }
 
 fn conflict() -> SafeFailure {

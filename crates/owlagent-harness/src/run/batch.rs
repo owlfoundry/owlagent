@@ -9,9 +9,9 @@ use std::{
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use owlagent_core::{
-    CallDisposition, CallKey, CallReply, Content, EffectDisposition, ErrorKind, OutputCallPart,
-    OutputSettlement, ResponsePart, RetryPromptSource, SafeFailure, ToolCallPart, ToolReturnPart,
-    UnansweredCall,
+    CallDisposition, CallKey, CallReply, Content, EffectDisposition, ErrorKind, FrontierEvidence,
+    OutputCallPart, OutputSettlement, ResponsePart, RetryPromptSource, SafeFailure, ToolCallPart,
+    ToolReturnPart, UnansweredCall,
 };
 use owlagent_model::{ModelFuture, NewGenerationReason};
 use serde_json::Value;
@@ -41,6 +41,7 @@ struct Completion {
     required: bool,
     position: u64,
     evidence: EffectEvidence,
+    deferred: bool,
 }
 type Pending = FuturesUnordered<ModelFuture<'static, Completion>>;
 
@@ -53,6 +54,7 @@ pub(super) struct FunctionState {
     replies: Vec<CallReply>,
     correction: bool,
     stopped: Option<SafeFailure>,
+    deferred_fence: bool,
 }
 
 impl RunDriver {
@@ -105,8 +107,9 @@ impl RunDriver {
                 self.settle_reply(skipped(&call.key))?;
                 continue;
             }
+            let blocked = state.deferred_fence || (boundary && self.deferred.is_some());
             let result = self
-                .admit_call(run, surface, call, control, route, &mut state)
+                .admit_call(run, surface, call, control, &mut state, blocked)
                 .await;
             if let Err(error) = result {
                 state.stopped.get_or_insert(error);
@@ -114,6 +117,7 @@ impl RunDriver {
             }
             if boundary {
                 self.drain_batch(live, &mut state).await?;
+                state.deferred_fence |= self.deferred.is_some();
             }
         }
         self.drain_batch(live, &mut state).await?;
@@ -121,15 +125,55 @@ impl RunDriver {
             state.stopped =
                 check_running(&live.cancellation, live.configuration.limits().deadline).err();
         }
+        state.recheck_receipts(live);
+        if let Some(deferred) = &mut self.deferred {
+            deferred.stop.clone_from(&state.stopped);
+            if let Some(error) = state.stopped {
+                return Err(error);
+            }
+            return self.suspend_deferred(run).await;
+        }
+        self.finish_batch(live, &outputs, &mut state).await
+    }
+
+    pub(super) async fn finish_deferred_batch(
+        &mut self,
+        live: &LiveRun,
+        parts: &[ResponsePart],
+        state: &mut FunctionState,
+    ) -> Result<StepEnd, SafeFailure> {
+        let mut outputs: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                ResponsePart::OutputCall(call) if self.unanswered_slot(&call.key).is_ok() => {
+                    Some(call)
+                }
+                _ => None,
+            })
+            .collect();
+        outputs.sort_unstable_by_key(|call| call.key.ordinal);
+        if let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &self.history_evidence
+            && unanswered.len() != outputs.len()
+        {
+            return Err(state.stopped.clone().unwrap_or_else(unresolved_effect));
+        }
+        self.finish_batch(live, &outputs, state).await
+    }
+
+    async fn finish_batch(
+        &mut self,
+        live: &LiveRun,
+        outputs: &[&OutputCallPart],
+        state: &mut FunctionState,
+    ) -> Result<StepEnd, SafeFailure> {
         let steered = !self.pending_inputs.is_empty();
-        let end = self
-            .settle_outputs(live, &outputs, &mut state, steered)
-            .await?;
+        let end = self.settle_outputs(live, outputs, state, steered).await?;
         self.complete_reply_group(live)?;
+        self.deferred = None;
         if steered {
             self.incorporate();
         }
-        match state.stopped {
+        match state.stopped.clone() {
             Some(error) => Err(error),
             None => Ok(end),
         }
@@ -209,39 +253,25 @@ impl RunDriver {
         surface: &PreparedSurface,
         call: &ToolCallPart,
         control: Option<Control>,
-        direct: Option<&Target>,
         state: &mut FunctionState,
+        dispatch_blocked: bool,
     ) -> Result<(), SafeFailure> {
-        let (target, requested, forwarded) = match control {
-            Some(Control::Call) => match decode::<Forward>(call.arguments.as_ref()) {
-                Ok(forward) if !forward.group.is_empty() && !forward.name.is_empty() => {
-                    let Some(target) = surface.member(forward.group, forward.name) else {
-                        return self.settle_reply(search_result(&call.key, miss()));
-                    };
-                    (target, Some(Value::Object(forward.arguments)), true)
+        if let Some(control) = control.filter(|control| *control != Control::Call) {
+            return match surface.directory().query(control, call.arguments.as_ref()) {
+                Ok(value) => self.settle_reply(search_result(&call.key, value)),
+                Err(SearchError::Invalid) => {
+                    self.correct(&call.key, &format!("@{}", control.name()), 2, state)
                 }
-                _ => {
-                    self.correct(&call.key, "@call_tool", 2, state)?;
-                    return Ok(());
-                }
-            },
-            Some(control) => {
-                return match surface.directory().query(control, call.arguments.as_ref()) {
-                    Ok(value) => self.settle_reply(search_result(&call.key, value)),
-                    Err(SearchError::Invalid) => {
-                        self.correct(&call.key, &format!("@{}", control.name()), 2, state)
-                    }
-                    Err(error) => self.settle_reply(returned(
-                        call.key.clone(),
-                        CallDisposition::Failed(error.failure()),
-                    )),
-                };
-            }
-            None => (
-                direct.expect("accepted name on frozen surface"),
-                json_arguments(call.arguments.as_ref()),
-                false,
-            ),
+                Err(error) => self.settle_reply(returned(
+                    call.key.clone(),
+                    CallDisposition::Failed(error.failure()),
+                )),
+            };
+        }
+        let (target, requested, forwarded) = match resolve_tool(surface, call) {
+            Ok(Some(route)) => route,
+            Ok(None) => return self.settle_reply(search_result(&call.key, miss())),
+            Err(()) => return self.correct(&call.key, "@call_tool", 2, state),
         };
         let live = run.live();
         // Review borrows the driver but does not use the correction budget or save cuts.
@@ -260,6 +290,23 @@ impl RunDriver {
         if state.stopped.is_some() {
             return self.settle_reply(skipped(&call.key));
         }
+        if dispatch_blocked && matches!(prepared, PreparedCall::Invoke(_)) {
+            return self.settle_reply(skipped(&call.key));
+        }
+        self.apply_prepared(run, surface, call, target, prepared, state)
+            .await
+    }
+
+    pub(super) async fn apply_prepared(
+        &mut self,
+        run: &mut EnteredRun,
+        surface: &PreparedSurface,
+        call: &ToolCallPart,
+        target: &Target,
+        prepared: PreparedCall,
+        state: &mut FunctionState,
+    ) -> Result<(), SafeFailure> {
+        let live = run.live();
         let declaration = &target.candidate.tool.declaration;
         match prepared {
             PreparedCall::Correct => self.correct(
@@ -268,8 +315,9 @@ impl RunDriver {
                 declaration.retry_limit,
                 state,
             ),
+            PreparedCall::Deferred(request) => self.remember_deferred(surface, *request),
             PreparedCall::Reply(reply) => {
-                if declaration.required {
+                if declaration.required && state.stopped.is_none() {
                     state.stopped = blocking_failure(&reply);
                 }
                 self.settle_reply(reply)
@@ -282,6 +330,9 @@ impl RunDriver {
                 let correction_key = format!("target:{}", target.identity);
                 let required = declaration.required;
                 let retry_limit = declaration.retry_limit;
+                let deferred = self.deferred.as_ref().is_some_and(|batch| {
+                    batch.accepted.is_some() && batch.target(&call.key).is_some()
+                });
                 state.pending.push(Box::pin(async move {
                     let (position, evidence) = wait.await;
                     Completion {
@@ -291,6 +342,7 @@ impl RunDriver {
                         required,
                         position,
                         evidence,
+                        deferred,
                     }
                 }));
                 Ok(())
@@ -314,7 +366,7 @@ impl RunDriver {
         self.settle_reply(reply)
     }
 
-    async fn drain_batch(
+    pub(super) async fn drain_batch(
         &mut self,
         live: &LiveRun,
         state: &mut FunctionState,
@@ -326,7 +378,11 @@ impl RunDriver {
         Ok(())
     }
 
-    fn fold_ready(&mut self, live: &LiveRun, state: &mut FunctionState) -> Result<(), SafeFailure> {
+    pub(super) fn fold_ready(
+        &mut self,
+        live: &LiveRun,
+        state: &mut FunctionState,
+    ) -> Result<(), SafeFailure> {
         while let Some(Some(result)) = state.pending.next().now_or_never() {
             state.observe(live, &mut self.tool_corrections, result);
             self.commit_completions(state)?;
@@ -343,9 +399,44 @@ impl RunDriver {
         }
         Ok(())
     }
+    pub(super) fn apply_reconciled(
+        &mut self,
+        target: &Target,
+        reply: CallReply,
+        state: &mut FunctionState,
+    ) -> Result<(), SafeFailure> {
+        let declaration = &target.candidate.tool.declaration;
+        let reply = if matches!(reply, CallReply::Retry { .. }) {
+            state.charge_correction(
+                &mut self.tool_corrections,
+                reply,
+                &format!("target:{}", target.identity),
+                declaration.retry_limit,
+            )
+        } else {
+            if declaration.required && state.stopped.is_none() {
+                state.stopped = blocking_failure(&reply);
+            }
+            reply
+        };
+        self.settle_reply(reply)
+    }
 }
 
 impl FunctionState {
+    pub(super) fn restored(
+        evidence: Option<&FrontierEvidence>,
+        stopped: Option<SafeFailure>,
+    ) -> Self {
+        let correction = matches!(evidence, Some(FrontierEvidence::Interrupted { completed_replies, .. })
+            if completed_replies.iter().any(|reply| matches!(reply, CallReply::Retry { .. })));
+        Self {
+            correction,
+            stopped,
+            ..Default::default()
+        }
+    }
+
     fn charge_correction(
         &mut self,
         corrections: &mut BTreeMap<String, u32>,
@@ -383,6 +474,7 @@ impl FunctionState {
             required,
             position,
             evidence,
+            deferred,
         } = completed;
         let mut reply = slot_reply(live, slot, Some(&[position]));
         let owner = live
@@ -426,7 +518,19 @@ impl FunctionState {
         if self.stopped.is_none() {
             self.stopped = stop;
         }
-        self.replies.push(reply);
+        if !deferred
+            || !matches!(
+                evidence.disposition,
+                EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
+            )
+        {
+            self.replies.push(reply);
+        }
+    }
+
+    pub(super) fn stop(&mut self, error: SafeFailure) {
+        self.stop_dispatch.store(true, Ordering::SeqCst);
+        self.stopped.get_or_insert(error);
     }
 
     pub(super) fn stopped(&self) -> Option<&SafeFailure> {
@@ -523,7 +627,7 @@ fn blocking_failure(reply: &CallReply) -> Option<SafeFailure> {
 fn ack(call: &CallKey, settlement: OutputSettlement) -> CallReply {
     returned(call.clone(), CallDisposition::Output(settlement))
 }
-fn skipped(call: &CallKey) -> CallReply {
+pub(super) fn skipped(call: &CallKey) -> CallReply {
     returned(
         call.clone(),
         CallDisposition::Skipped {
@@ -549,4 +653,32 @@ fn search_result(call: &CallKey, value: Value) -> CallReply {
         }],
         annotations: BTreeMap::new(),
     })
+}
+
+pub(super) fn resolved_tool<'a>(
+    surface: &'a PreparedSurface,
+    call: &ToolCallPart,
+) -> Option<(&'a Target, Option<Value>, bool)> {
+    resolve_tool(surface, call).ok().flatten()
+}
+
+type ResolvedTool<'a> = (&'a Target, Option<Value>, bool);
+
+fn resolve_tool<'a>(
+    surface: &'a PreparedSurface,
+    call: &ToolCallPart,
+) -> Result<Option<ResolvedTool<'a>>, ()> {
+    if surface.control(&call.tool_name) == Some(Control::Call) {
+        let forward = decode::<Forward>(call.arguments.as_ref()).map_err(|_| ())?;
+        if forward.group.is_empty() || forward.name.is_empty() {
+            return Err(());
+        }
+        Ok(surface
+            .member(forward.group, forward.name)
+            .map(|target| (target, Some(Value::Object(forward.arguments)), true)))
+    } else {
+        Ok(surface
+            .direct(&call.tool_name)
+            .map(|target| (target, json_arguments(call.arguments.as_ref()), false)))
+    }
 }

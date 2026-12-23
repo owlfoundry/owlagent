@@ -520,6 +520,16 @@ impl RunDriver {
         frontier: &Frontier,
         saved: ExecutionState,
     ) -> Result<(), SafeFailure> {
+        self.reconcile_execution(live, frontier, saved).await?;
+        self.complete_reply_group(live)
+    }
+
+    pub(super) async fn reconcile_execution(
+        &mut self,
+        live: &LiveRun,
+        frontier: &Frontier,
+        saved: ExecutionState,
+    ) -> Result<(), SafeFailure> {
         if let Some(ordering) = live.execution.ordering.as_deref() {
             ordering.merge(saved)?;
             let state = ordering.snapshot();
@@ -534,7 +544,9 @@ impl RunDriver {
                     {
                         return None;
                     }
-                    let exact = exact.filter(|effect| {
+                    let exact = exact.or_else(|| self.deferred.as_ref().and_then(|batch| {
+                        batch.target(entry.admission.owner.call()?).and_then(|target| target.effect.as_ref())
+                    })).filter(|effect| {
                         entry.admission.owner == effect.owner.admission_owner()
                             && entry.operations.iter().any(|record| {
                                 record.operation == effect.operation
@@ -572,7 +584,7 @@ impl RunDriver {
                 result = tokio::time::timeout(OWNER_CONTACT, resolve) => { if let Ok(result) = result { result?; } },
             }
         }
-        self.complete_reply_group(live)
+        Ok(())
     }
 }
 
@@ -708,6 +720,29 @@ async fn reconcile_entry(
     } else {
         ordering.original(&entry.admission)
     };
+    if matches!(entry.admission.owner, EffectOwner::External { .. }) {
+        if let (Some(runtime), Some(original)) =
+            (live.execution.runtime.as_ref(), original.as_ref())
+        {
+            let status = runtime
+                .reconcile_external(&live.identity, original)
+                .await
+                .unwrap_or(AdmissionStatus::Unknown);
+            let evidence = external_admission_evidence(&original.effect, status);
+            if recovery_authorized(live, entry) {
+                ordering.recover(
+                    entry,
+                    ObservedOwner::Done,
+                    Some((
+                        original.effect.target.clone(),
+                        original.effect.operation.clone(),
+                        evidence,
+                    )),
+                );
+            }
+        }
+        return Ok(());
+    }
     let mut entry = entry.clone();
     let Some((owner, proof)) =
         observe_runtime(live, ordering, &mut entry, original.as_ref(), open).await
@@ -1334,4 +1369,190 @@ fn execution_failure(code: &str) -> SafeFailure {
         code,
         "The prepared operation could not proceed under the current execution policy.",
     )
+}
+
+pub(super) fn prepare_external(
+    live: &LiveRun,
+    target: &crate::tools::surface::Target,
+    outer: &owlagent_core::ToolCallPart,
+    occurrence: owlagent_core::TargetOccurrence,
+    requested: &serde_json::Value,
+    contract: &crate::tools::ExternalContract,
+) -> Result<super::pipeline::PreparedCall, SafeFailure> {
+    use super::{
+        deferred::external_arguments,
+        pipeline::{PreparedCall, new_operation, target_scope},
+    };
+    let declaration = &target.candidate.tool.declaration;
+    let Some(runtime) = live
+        .execution
+        .runtime
+        .clone()
+        .filter(|runtime| runtime.supports_external())
+    else {
+        return Err(execution_failure("external_execution_binding_required"));
+    };
+    let Ok(arguments) = external_arguments(contract, target, requested.clone()) else {
+        return Ok(PreparedCall::Correct);
+    };
+    let effect = EffectFrontier {
+        owner: EffectOwner::External { occurrence },
+        target: target_scope(target),
+        method: declaration.name.clone(),
+        operands: Arc::new(arguments),
+        proposal: Arc::new(serde_json::json!({"outer": outer, "requested": requested})),
+        decision: Arc::new(
+            serde_json::json!({"owner": target.candidate.owner.as_str(), "contract": contract.version,
+            "grant": declaration.grant, "permission": target.permission}),
+        ),
+        operation: new_operation(),
+    };
+    let expires_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(15);
+    let identity = live.identity.clone();
+    let origin = identity.clone();
+    let contract = contract.clone();
+    let policy = declaration.ordering;
+    let max_result_bytes = declaration.max_result_bytes;
+    let materialize = Box::new(move || {
+        let dispatch: Dispatch = Box::new(move |effect, _| {
+            Box::pin(async move {
+                let admission = crate::tools::ExternalAdmission {
+                    admission: admission(&identity, policy, effect.clone()),
+                    expires_at,
+                    contract,
+                    max_result_bytes,
+                };
+                let mut status =
+                    tokio::time::timeout(OWNER_CONTACT, runtime.admit_external(&admission))
+                        .await
+                        .unwrap_or(AdmissionStatus::Unknown);
+                if status == AdmissionStatus::Unknown {
+                    status = tokio::time::timeout(
+                        OWNER_CONTACT,
+                        runtime.reconcile_external(&identity, &admission.admission),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(AdmissionStatus::Unknown);
+                }
+                external_admission_evidence(&effect, status)
+            })
+        });
+        Box::pin(std::future::ready(Ok(dispatch)))
+            as ModelFuture<'static, Result<Dispatch, SafeFailure>>
+    });
+    let owner = target.candidate.owner.clone();
+    let authority = live.authority.clone();
+    let grant = declaration.grant.clone();
+    Ok(PreparedCall::Invoke(Box::new(PreparedInvocation {
+        effect,
+        ordering: policy,
+        transferable: false,
+        release_at: None,
+        enclosing: None,
+        materialize,
+        authorize_objects: None,
+        authorize: Box::new(move || {
+            time::OffsetDateTime::now_utc() < expires_at
+                && grant.as_deref().is_none_or(|grant| {
+                    authority(
+                        &origin,
+                        RunUse::Grant {
+                            owner: &owner,
+                            grant,
+                        },
+                    )
+                })
+        }),
+        cleanup: Box::new(|| Box::pin(async {})),
+    })))
+}
+
+fn external_admission_evidence(effect: &EffectFrontier, status: AdmissionStatus) -> EffectEvidence {
+    match status {
+        AdmissionStatus::Accepted(execution_id) => EffectEvidence {
+            disposition: EffectDisposition::Terminal {
+                outcome: TerminalEffectOutcome::Succeeded,
+            },
+            reply: Some(Arc::new(returned(
+                effect
+                    .owner
+                    .call()
+                    .expect("external tool occurrence")
+                    .clone(),
+                CallDisposition::Retained { execution_id },
+            ))),
+        }
+        .checked(&effect.owner),
+        AdmissionStatus::Refused => EffectEvidence::operation(EffectDisposition::NotDispatched),
+        AdmissionStatus::Unknown => EffectEvidence::operation(EffectDisposition::UnknownEffect),
+    }
+}
+
+pub(crate) fn validate_external_result(
+    contract: &crate::tools::ExternalContract,
+    limit: usize,
+    arguments: &serde_json::Value,
+    result: &mut crate::tools::ExternalResult,
+) -> Result<(), SafeFailure> {
+    use crate::tools::{ExternalResult, deferred::deferred_failure};
+    use owlagent_core::{BytesValue, Content, MediaSource};
+    if crate::usage::compact_bytes(result, limit).is_none() {
+        return Err(deferred_failure("external_result_too_large"));
+    }
+    match result {
+        ExternalResult::Failure => return Ok(()),
+        ExternalResult::Success { attachments, .. }
+            if !attachments.iter().all(|content| match content {
+                Content::Object(_) => true,
+                Content::Image { source, .. }
+                | Content::Audio { source, .. }
+                | Content::Video { source, .. }
+                | Content::Document { source, .. } => {
+                    matches!(source, MediaSource::Bytes(BytesValue::Inline(_)))
+                }
+                _ => false,
+            }) =>
+        {
+            return Err(deferred_failure("external_attachment_invalid"));
+        }
+        _ => (),
+    }
+    let projected = (contract.result)(arguments, result)?;
+    match result {
+        ExternalResult::Success { value, .. } | ExternalResult::Answer(value) => *value = projected,
+        ExternalResult::Failure => unreachable!(),
+    }
+    if crate::usage::compact_bytes(result, limit).is_none() {
+        return Err(deferred_failure("external_result_too_large"));
+    }
+    Ok(())
+}
+
+pub(crate) fn external_reply(call: &CallKey, result: &crate::tools::ExternalResult) -> CallReply {
+    use crate::tools::ExternalResult;
+    use owlagent_core::Content;
+    let structured = |value: &serde_json::Value| Content::Structured {
+        role: "tool_result".into(),
+        value: value.clone(),
+    };
+    let content = match result {
+        ExternalResult::Success { value, attachments } => std::iter::once(structured(value))
+            .chain(attachments.iter().cloned())
+            .collect(),
+        ExternalResult::Answer(answer) => vec![structured(answer)],
+        ExternalResult::Failure => {
+            return returned(
+                call.clone(),
+                CallDisposition::Failed(execution_failure("external_result_unavailable")),
+            );
+        }
+    };
+    CallReply::Return(ToolReturnPart {
+        call: call.clone(),
+        disposition: CallDisposition::Returned,
+        content,
+        annotations: BTreeMap::new(),
+    })
 }

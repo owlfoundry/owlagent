@@ -40,6 +40,7 @@ struct Counted {
     fault: Fault,
     reads: AtomicUsize,
     info: AtomicUsize,
+    replaced: AtomicBool,
 }
 
 impl ObjectStore for Counted {
@@ -68,7 +69,13 @@ impl ObjectStore for Counted {
     }
     fn info<'a>(&'a self, reference: &'a ObjectRef) -> StoreFuture<'a, ObjectInfo> {
         self.info.fetch_add(1, Ordering::SeqCst);
-        self.inner.info(reference)
+        Box::pin(async move {
+            let mut info = self.inner.info(reference).await?;
+            if self.replaced.load(Ordering::SeqCst) {
+                info.sha256 = "0".repeat(64);
+            }
+            Ok(info)
+        })
     }
     fn store<'a>(&'a self, reference: &'a ObjectRef) -> StoreFuture<'a, ObjectInfo> {
         self.inner.store(reference)
@@ -98,6 +105,7 @@ async fn export(
         fault,
         reads: AtomicUsize::new(0),
         info: AtomicUsize::new(0),
+        replaced: AtomicBool::new(false),
     });
     let mut reference = store
         .put(
@@ -166,6 +174,7 @@ fn tool_for_source(
 ) -> Tool<()> {
     let mut declaration = ToolDeclaration::new("store", json!({"type":"object"}));
     declaration.source = source;
+    declaration.version = "fixture".into();
     declaration.permission = mode;
     declaration.supports_object_refs = export_on;
     if forwarded {
@@ -200,6 +209,25 @@ fn tool_for_source(
             }
         },
     )
+}
+
+pub(super) async fn approval_export() -> (
+    impl Fn(bool) -> (usize, usize),
+    ObjectExport,
+    Tool<()>,
+    Value,
+) {
+    let (store, export, uri) = export(Fault::None, 4096, false).await;
+    let counts = Arc::new(Counts::default());
+    let tool = tool(&counts, PermissionMode::Ask, false, true, false);
+    let inspect = move |replaced: bool| {
+        store.replaced.store(replaced, Ordering::SeqCst);
+        (
+            store.reads.load(Ordering::SeqCst),
+            counts.dispatch.load(Ordering::SeqCst),
+        )
+    };
+    (inspect, export, tool, arguments(&uri))
 }
 
 fn arguments(uri: &str) -> Value {

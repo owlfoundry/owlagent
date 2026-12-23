@@ -8,7 +8,8 @@ use owlagent_model::ModelFuture;
 use owlagent_storage::{StoreError, state::StateBlobStore};
 use serde::{Deserialize, Serialize};
 
-use super::CheckpointCandidate;
+use super::{CheckpointCandidate, state_failure};
+use crate::tools::{DeferredBinding, DeferredVerification, ReplayEligibility};
 
 /// The Host's captured starting head and exclusive writer fence for this Run.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -58,10 +59,19 @@ pub enum Publication {
     Committed(PublicationReceipt),
     /// The Host declined before committing; this offer can never become committed later.
     Declined,
+    /// The same feedback was already committed by a different claim offer. This receipt
+    /// is observable evidence only and never grants this writer permission to continue.
+    Observed(PublicationReceipt),
     /// Definite failure: the Host proved this offer did not and cannot commit.
     Rejected(SafeFailure),
     /// Retain the cut and its pin. Neither missing ACK nor current head proves rejection.
     Unknown(SafeFailure),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeferredClaim {
+    Consume { resume_usage: bool },
+    Takeover { resume_usage: bool },
 }
 
 pub trait BoundarySink: Send + Sync {
@@ -70,6 +80,56 @@ pub trait BoundarySink: Send + Sync {
 
     /// Look up evidence of the original offer without reissuing the write.
     fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication>;
+
+    /// Explicit opt-in to the atomic deferred claim protocol.
+    fn supports_deferred_claim(&self) -> bool {
+        false
+    }
+
+    /// The authoritative UTC clock used with this Host's approval lifetimes.
+    fn deferred_now(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+
+    /// Identify the actual current binding without acquiring or reading the resource payload.
+    fn deferred_incarnation(&self, _binding: DeferredBinding<'_>) -> Option<String> {
+        None
+    }
+
+    /// Check decision/responder authority and attachments without mutating any Host state.
+    fn verify_deferred<'a>(
+        &'a self,
+        _entry: DeferredVerification<'a>,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async { Err(state_failure("deferred_verification_unsupported")) })
+    }
+
+    /// Read the execution owner's replay evidence, independently of the decision maker.
+    fn deferred_replay<'a>(
+        &'a self,
+        _entry: DeferredVerification<'a>,
+    ) -> ModelFuture<'a, ReplayEligibility> {
+        Box::pin(async { ReplayEligibility::Unknown })
+    }
+
+    /// In one Host transaction compare predecessor, head, revision, writer epoch and open
+    /// (scope, response, batch), recheck expiry, authority and replay eligibility, and
+    /// commit the exact Accepted cut and payload. Transfer usage ownership only inside that
+    /// transaction when requested. `reconcile` must resolve this original offer without
+    /// replaying it. A duplicate distinct offer returns `Observed`, never `Committed`.
+    fn claim_deferred(
+        &self,
+        _cut: Arc<CheckpointCandidate>,
+        _claim: DeferredClaim,
+    ) -> ModelFuture<'_, Publication> {
+        Box::pin(async { Publication::Rejected(state_failure("deferred_claim_unsupported")) })
+    }
+
+    /// Synchronous, non-yielding lookup of current authority for a previously accepted
+    /// approval. Used at the effect permit both before object reads and at dispatch.
+    fn deferred_decision_current(&self, _entry: DeferredVerification<'_>) -> bool {
+        false
+    }
 }
 
 /// Local receipt and uncertainty evidence, independent of observation delivery.

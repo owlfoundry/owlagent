@@ -5,6 +5,7 @@ pub(crate) mod bindings;
 mod boundary;
 pub(crate) mod configuration;
 mod context;
+mod deferred;
 mod driver;
 mod event;
 pub(crate) mod execution;

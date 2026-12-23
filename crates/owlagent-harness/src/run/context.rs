@@ -50,6 +50,11 @@ impl BindContext<'_> {
     }
 
     #[must_use]
+    pub fn has_input(&self) -> bool {
+        self.resources.input.is_some()
+    }
+
+    #[must_use]
     pub fn input<T: Any>(&self) -> Option<&T> {
         self.resources.input.as_deref()?.downcast_ref()
     }

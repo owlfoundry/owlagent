@@ -62,6 +62,16 @@ macro_rules! visit {
             }
             None => {},
         }
+        if let Some(deferred) = &$($m)* ($state).deferred
+            && let Some(accepted) = &$($m)* deferred.accepted
+        {
+            for entry in accepted {
+                use crate::tools::{DeferredFeedback, ExternalResult};
+                if let DeferredFeedback::External(ExternalResult::Success { attachments, .. }) = &$($m)* entry.feedback.feedback {
+                    for part in attachments { visit!(@media, bytes, part); }
+                }
+            }
+        }
         for state in ($state).environments.$values() {
             bytes(&$($m)* state.payload);
         }

@@ -1,6 +1,9 @@
 //! Host contracts for effect authorization, execution ownership, and Thread ordering.
 
+mod client;
+pub(crate) mod deferred;
 pub(crate) mod effect;
+mod interaction;
 pub(crate) mod objects;
 pub(crate) mod ordering;
 pub(crate) mod permissions;
@@ -10,9 +13,18 @@ pub(crate) mod runtime;
 pub(crate) mod search;
 pub(crate) mod surface;
 
+pub use client::{ClientTool, ClientTools, ClientToolsInput};
+pub use deferred::{
+    AcceptedFeedback, ApprovalDecision, ApprovalProposal, ApprovalReason, DeferWhen, DeferredBatch,
+    DeferredBinding, DeferredFeedback, DeferredRequest, DeferredRequestKind, DeferredRoute,
+    DeferredTarget, DeferredToolEntry, DeferredToolRequests, DeferredToolResume,
+    DeferredVerification, ExternalContract, ExternalDelivery, ExternalRequest, ExternalResult,
+    ReplayEligibility,
+};
 pub use effect::{
     EffectEvidence, EffectGate, EffectIntent, EffectOwner, EffectPermit, EffectTarget, GateDecision,
 };
+pub use interaction::UserInteraction;
 pub use objects::{ObjectExport, ObjectExportAuthority, ObjectExportResolver, ObjectRefTools};
 pub use ordering::{
     AdmissionKey, DependencyDecision, ExecutionEntry, ExecutionObligation, ExecutionOwner,
@@ -28,6 +40,6 @@ pub use review::{
 };
 pub use runtime::{
     Admission, AdmissionDecision, AdmissionStatus, CloseStatus, ExecutionControl, ExecutionLease,
-    ExecutionStatus, Foreground, OwnedInvocation, ReleaseReceipt, RetainedResult,
-    ToolExecutionRuntime,
+    ExecutionStatus, ExternalAdmission, Foreground, OwnedInvocation, ReleaseReceipt,
+    RetainedResult, ToolExecutionRuntime,
 };

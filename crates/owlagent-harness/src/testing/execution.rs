@@ -24,8 +24,9 @@ use crate::{
     tools::{
         Admission, AdmissionDecision, AdmissionKey, AdmissionStatus, CloseStatus, EffectEvidence,
         EffectGate, EffectIntent, EffectPermit, EffectTarget, ExecutionControl, ExecutionLease,
-        ExecutionStatus, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, ReleaseReceipt,
-        RetainedResult, ThreadOrdering, ToolExecutionRuntime,
+        ExecutionStatus, ExternalAdmission, ExternalResult, Foreground, GateDecision,
+        OrderingPolicy, OwnedInvocation, ReleaseReceipt, RetainedResult, ThreadOrdering,
+        ToolExecutionRuntime,
     },
 };
 
@@ -154,6 +155,8 @@ pub enum ExecutionEvent {
     GateReconcile(OperationId),
     Admit,
     AdmitReconcile,
+    AdmitExternal,
+    ReconcileExternal,
     Complete(ExecutionId),
     Cancel(ExecutionId),
     Close,
@@ -177,7 +180,8 @@ struct RuntimeEntry {
     cancellation: CancellationToken,
     cancelled: bool,
     lease: Arc<AtomicBool>,
-    owner_lease: Arc<ExecutionLease>,
+    owner_lease: Option<Arc<ExecutionLease>>,
+    external: Option<ExternalAdmission>,
     status: ExecutionStatus,
     foreground: ForegroundRecord,
 }
@@ -299,7 +303,7 @@ impl TestExecution {
             .records
             .values_mut()
         {
-            if pending(entry.status) {
+            if entry.external.is_none() && pending(entry.status) {
                 entry.lease.store(false, Ordering::Release);
                 entry.status = ExecutionStatus::Lost;
             }
@@ -315,7 +319,37 @@ impl TestExecution {
         &self,
         control: &ExecutionControl,
     ) -> Result<Arc<ExecutionLease>, SafeFailure> {
-        self.control(control, |entry| entry.owner_lease.clone())
+        self.control(control, |entry| entry.owner_lease.clone())?
+            .ok_or_else(test_conflict)
+    }
+
+    /// Submit an answer to the original external execution. Answer and cancel share this
+    /// record's single terminal transition; reading a terminal result does not consume it.
+    ///
+    /// # Errors
+    /// Rejects invalid answers and callers without access to the original external record.
+    pub fn answer_external(
+        &self,
+        control: &ExecutionControl,
+        result: ExternalResult,
+    ) -> Result<ExecutionStatus, SafeFailure> {
+        let result = self
+            .control(control, |entry| entry.external.clone())?
+            .ok_or_else(test_conflict)?
+            .result(result, |attachment| {
+                !matches!(attachment, owlagent_core::Content::Object(_))
+            })?;
+        self.control(control, |entry| {
+            if pending(entry.status) {
+                entry.status = if matches!(result, CallReply::Return(ref reply) if matches!(reply.disposition, owlagent_core::CallDisposition::Failed(_))) {
+                    ExecutionStatus::Failed
+                } else { ExecutionStatus::Succeeded };
+                entry.foreground.complete(Arc::new(result));
+                self.event(ExecutionEvent::Complete(entry.execution.clone()));
+                self.changed.send_replace(());
+            }
+            entry.status
+        })
     }
 
     fn event(&self, event: ExecutionEvent) {
@@ -469,6 +503,68 @@ impl EffectGate for TestExecution {
 }
 
 impl ToolExecutionRuntime for TestExecution {
+    fn supports_external(&self) -> bool {
+        true
+    }
+
+    fn admit_external<'a>(
+        &'a self,
+        request: &'a ExternalAdmission,
+    ) -> ModelFuture<'a, AdmissionStatus> {
+        Box::pin(async move {
+            self.event(ExecutionEvent::AdmitExternal);
+            let admission = &request.admission;
+            let mut runtime = self.runtime.lock().expect("test runtime");
+            if let Some(record) = runtime.records.get(&admission.key) {
+                return if record.external.is_some() && record.admission == *admission {
+                    AdmissionStatus::Accepted(record.execution.clone())
+                } else {
+                    AdmissionStatus::Unknown
+                };
+            }
+            let fault = runtime.fault.take();
+            if runtime.closed
+                || fault == Some(AdmitFault::Refuse)
+                || time::OffsetDateTime::now_utc() >= request.expires_at
+            {
+                return AdmissionStatus::Refused;
+            }
+            let execution = ExecutionId::new(format!("exec-{}", uuid::Uuid::new_v4()));
+            let mut foreground = ForegroundRecord::default();
+            foreground.release(&execution, ExecutionStatus::Queued);
+            runtime.records.insert(
+                admission.key.clone(),
+                RuntimeEntry {
+                    admission: admission.clone(),
+                    execution: execution.clone(),
+                    cancelled: false,
+                    cancellation: CancellationToken::new(),
+                    lease: Arc::new(AtomicBool::new(false)),
+                    owner_lease: None,
+                    external: Some(request.clone()),
+                    status: ExecutionStatus::Queued,
+                    foreground,
+                },
+            );
+            runtime.conceal_admission |= fault == Some(AdmitFault::Unresolved);
+            self.changed.send_replace(());
+            if fault.is_some() {
+                AdmissionStatus::Unknown
+            } else {
+                AdmissionStatus::Accepted(execution)
+            }
+        })
+    }
+
+    fn reconcile_external<'a>(
+        &'a self,
+        caller: &'a RunIdentity,
+        admission: &'a Admission,
+    ) -> ModelFuture<'a, Result<AdmissionStatus, SafeFailure>> {
+        self.event(ExecutionEvent::ReconcileExternal);
+        ToolExecutionRuntime::reconcile(self, caller, admission)
+    }
+
     fn admit<'a>(
         &'a self,
         admission: &'a Admission,
@@ -505,7 +601,8 @@ impl ToolExecutionRuntime for TestExecution {
                         cancellation,
                         cancelled: false,
                         lease: live,
-                        owner_lease: lease.clone(),
+                        owner_lease: Some(lease.clone()),
+                        external: None,
                         status: ExecutionStatus::Queued,
                         foreground: ForegroundRecord::default(),
                     },
@@ -677,14 +774,18 @@ impl ToolExecutionRuntime for TestExecution {
                     if !runtime.closed {
                         runtime.closed = true;
                         self.event(ExecutionEvent::Close);
-                        for entry in runtime.records.values_mut() {
+                        for entry in runtime
+                            .records
+                            .values_mut()
+                            .filter(|entry| entry.external.is_none())
+                        {
                             self.signal(entry);
                         }
                     }
                     runtime
                         .records
                         .values()
-                        .filter(|entry| pending(entry.status))
+                        .filter(|entry| entry.external.is_none() && pending(entry.status))
                         .map(|entry| entry.execution.clone())
                         .collect::<Vec<_>>()
                 };
@@ -718,6 +819,15 @@ impl TestExecution {
                     && entry.admission.origin.principal == control.caller.principal
             })
             .ok_or_else(test_conflict)?;
+        if pending(entry.status)
+            && entry
+                .external
+                .as_ref()
+                .is_some_and(|external| time::OffsetDateTime::now_utc() >= external.expires_at)
+        {
+            entry.status = ExecutionStatus::Expired;
+            self.changed.send_replace(());
+        }
         Ok(f(entry))
     }
 
@@ -725,7 +835,12 @@ impl TestExecution {
         if pending(entry.status) && !entry.cancelled {
             entry.cancelled = true;
             self.event(ExecutionEvent::Cancel(entry.execution.clone()));
-            entry.cancellation.cancel();
+            if entry.external.is_some() {
+                entry.status = ExecutionStatus::Cancelled;
+                self.changed.send_replace(());
+            } else {
+                entry.cancellation.cancel();
+            }
         }
     }
 }

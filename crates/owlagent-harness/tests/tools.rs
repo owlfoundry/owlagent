@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 
 #[path = "tools/batch.rs"]
 mod batch;
+#[path = "tools/deferred.rs"]
+mod deferred;
 #[path = "tools/effects.rs"]
 mod effects;
 #[path = "tools/objects.rs"]
