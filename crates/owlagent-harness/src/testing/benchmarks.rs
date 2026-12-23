@@ -2,13 +2,10 @@
 
 use owlagent_core::{ContributionKey, ModelUsageRecord, UsageId, UsageRecordId};
 
-use super::{
-    UsageDisplay, display_chunks,
-    ledger::{Ledger, fixture_record},
-};
 use crate::{
     checkpoint::{HarnessState, blobs},
     run::BudgetUsage,
+    usage::{Ledger, UsageDisplay, display_chunks, fixture_record},
 };
 
 pub struct UsageFixture {

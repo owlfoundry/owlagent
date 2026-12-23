@@ -241,7 +241,7 @@ struct Prepared {
     requires_predecessor: bool,
     suppress_retained_prefix: bool,
     overlay_trim_origin: Option<PreparedModelRequest>,
-    canonical: Arc<CanonicalDigestSource>,
+    canonical: CanonicalDigestSource,
 }
 
 /// Versioned identity of the projection authorized for one suspended generation.
@@ -292,9 +292,7 @@ impl PreparedModelRequest {
         }
         self.0
             .canonical
-            .digests
-            .get_or_init(|| self.0.canonical.compute())
-            .as_ref()
+            .digests()
             .map_err(Clone::clone)?
             .get(..through)
             .ok_or_else(|| projection_failure("provider_prefix_unavailable"))
@@ -434,7 +432,10 @@ pub(crate) fn projection_digest(
 
 // Preserve the preprojection identity without hashing it until a Responses prefix
 // actually needs it. Unchanged messages share the original prepared allocation.
-struct CanonicalDigestSource {
+#[derive(Clone)]
+struct CanonicalDigestSource(Arc<CanonicalDigestInput>);
+
+struct CanonicalDigestInput {
     projected: Arc<CanonicalHistory>,
     originals: BTreeMap<usize, Message>,
     digests: OnceLock<Result<Vec<[u8; 32]>, SafeFailure>>,
@@ -442,7 +443,11 @@ struct CanonicalDigestSource {
 
 impl PartialEq for CanonicalDigestSource {
     fn eq(&self, other: &Self) -> bool {
-        self.projected == other.projected && self.originals == other.originals
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        // Structural JSON equality merges signed zero; reuse requires serialized identity.
+        matches!((self.digests(), other.digests()), (Ok(left), Ok(right)) if left == right)
     }
 }
 
@@ -450,13 +455,19 @@ impl Eq for CanonicalDigestSource {}
 
 impl CanonicalDigestSource {
     fn new(projected: Arc<CanonicalHistory>, originals: BTreeMap<usize, Message>) -> Self {
-        Self {
+        Self(Arc::new(CanonicalDigestInput {
             projected,
             originals,
             digests: OnceLock::new(),
-        }
+        }))
     }
 
+    fn digests(&self) -> Result<&[[u8; 32]], &SafeFailure> {
+        self.0.digests.get_or_init(|| self.0.compute()).as_deref()
+    }
+}
+
+impl CanonicalDigestInput {
     fn compute(&self) -> Result<Vec<[u8; 32]>, SafeFailure> {
         self.projected
             .messages
@@ -571,7 +582,7 @@ pub fn prepare(
     }
     let protected_headers = protected_headers(&header_policy);
     let history = Arc::new(history);
-    let canonical = Arc::new(CanonicalDigestSource::new(history.clone(), originals));
+    let canonical = CanonicalDigestSource::new(history.clone(), originals);
     Ok(PreparedModelRequest(Arc::new(Prepared {
         profile: profile.clone(),
         requested_id,
@@ -1393,7 +1404,11 @@ fn repair_group(next: &mut Prepared, target: PartTarget, rejection: Rejection) -
 #[cfg(test)]
 mod digest_tests {
     use super::*;
-    use owlagent_core::{HistoryScope, LineageId, ResponseStatus, ThreadId};
+    use crate::{AdmittedGeneration, GenerationBinding, PreDispatchReuseProof};
+    use owlagent_core::{
+        ContributionKey, HistoryScope, LineageId, ModelAttemptId, ModelCallId, ResponseStatus,
+        RunId, ThreadId, UsageId, UsageRecordId,
+    };
 
     #[test]
     fn lazy_digest_keeps_original_history_even_when_projection_changes_it() {
@@ -1418,10 +1433,31 @@ mod digest_tests {
         let prepared = prepare(&history, &profile, opts.clone()).unwrap();
         assert_ne!(prepared.history(), &history);
         assert_eq!(prepared.canonical_digests(0).unwrap(), &[] as &[[u8; 32]]);
-        assert!(prepared.0.canonical.digests.get().is_none());
+        assert!(prepared.0.canonical.0.digests.get().is_none());
         let expected =
             projection_digest(b"owlagent:canonical-message:v1\0", &history.messages[0]).unwrap();
         assert_eq!(prepared.canonical_digests(1).unwrap(), [expected]);
-        assert_eq!(prepared, prepare(&history, &profile, opts).unwrap());
+
+        let independent = prepare(&history, &profile, opts).unwrap();
+        assert!(independent.0.canonical.0.digests.get().is_none());
+        let binding = GenerationBinding {
+            run: RunId::new("run"),
+            attempt: ModelAttemptId::new("attempt"),
+            response: ResponseId::new("response"),
+            route: profile.route,
+            contribution: ContributionKey {
+                usage_id: UsageId::new("usage"),
+                record_id: UsageRecordId::new("record"),
+                response_ordinal: 0,
+            },
+        };
+        let admission = AdmittedGeneration::new(
+            binding.clone(),
+            ModelCallId::new("call").unwrap(),
+            None,
+            |_| {},
+        );
+        let proof = PreDispatchReuseProof::new(admission.into_guard(), prepared);
+        assert!(proof.allows(&binding, &independent));
     }
 }

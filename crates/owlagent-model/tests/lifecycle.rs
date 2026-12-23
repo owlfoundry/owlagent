@@ -805,40 +805,62 @@ async fn continuation_validates_open_media_before_dispatch() {
 
 #[tokio::test]
 async fn replay_rejects_changed_projection_without_another_check_or_dispatch() {
-    let model = ScriptedModel::new([Turn::Reject(DispatchError {
-        failure: Box::new(failure("auth")),
-        disposition: DispatchFailure::ReplayableNeverStarted,
-    })]);
-    let admission = Admission::default();
-    let error = model
-        .stream(
-            request(model.profile(), 0),
-            &admission,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    let mut changed = request_with(
-        model.profile(),
-        0,
-        &history(),
-        ProjectionOptions {
-            requested_id: "different".into(),
-            ..options()
-        },
-    );
-    changed.path = GenerationPath::ReuseVerifiedPreDispatch(error.reuse.unwrap());
-    changed.authorize_reuse = Some(Box::new(|_| true));
-    let result = model
-        .stream(changed, &admission, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert_eq!(result.failure.code, "model_call_check_failed");
-    assert_eq!(model.received().len(), 1);
-    assert_eq!(admission.calls(), 1);
-    assert!(
-        matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if **disposition == BudgetDisposition::ReleaseUnused)
-    );
+    let history_with_value = |value| {
+        let mut history = history();
+        history.messages.push(Message::Request(ModelRequest {
+            parts: vec![RequestPart::UserInput {
+                input: InputKey {
+                    source: InputSource::new("user"),
+                    input_id: InputId::new("input"),
+                },
+                content: vec![Content::Structured {
+                    role: "value".into(),
+                    value,
+                }],
+                annotations: Annotations::new(),
+            }],
+            annotations: Annotations::new(),
+        }));
+        history
+    };
+    let original = history_with_value(serde_json::json!(0.0_f64));
+    let changed_number = history_with_value(serde_json::json!(-0.0_f64));
+    assert_eq!(original, changed_number);
+    let changed_alias = ProjectionOptions {
+        requested_id: "different".into(),
+        ..options()
+    };
+
+    for (changed_history, changed_options) in
+        [(&original, changed_alias), (&changed_number, options())]
+    {
+        let model = ScriptedModel::new([Turn::Reject(DispatchError {
+            failure: Box::new(failure("auth")),
+            disposition: DispatchFailure::ReplayableNeverStarted,
+        })]);
+        let admission = Admission::default();
+        let error = model
+            .stream(
+                request_with(model.profile(), 0, &original, options()),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        let mut changed = request_with(model.profile(), 0, changed_history, changed_options);
+        changed.path = GenerationPath::ReuseVerifiedPreDispatch(error.reuse.unwrap());
+        changed.authorize_reuse = Some(Box::new(|_| true));
+        let result = model
+            .stream(changed, &admission, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(result.failure.code, "model_call_check_failed");
+        assert_eq!(model.received().len(), 1);
+        assert_eq!(admission.calls(), 1);
+        assert!(
+            matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if **disposition == BudgetDisposition::ReleaseUnused)
+        );
+    }
 }
 
 #[tokio::test]

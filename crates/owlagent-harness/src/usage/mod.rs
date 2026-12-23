@@ -16,5 +16,5 @@ pub(crate) use ledger::{
 };
 pub(crate) use reporting::{Reporters, Reporting, display_chunks};
 
-#[cfg(feature = "testing")]
-pub mod benchmarks;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use ledger::{Ledger, fixture_record};

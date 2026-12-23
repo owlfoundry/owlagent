@@ -102,9 +102,7 @@ fn main() {
         display = measure("display_chunks", scale, 0, 250, display, || {
             usage.display(black_box(&records).clone())
         });
-        record = measure("usage_ledger_record", scale, 0, 8_000, record, || {
-            black_box(&mut usage).record();
-        });
+        assert_eq!(usage.changed_after(4).len(), 4);
         totals = measure("usage_ledger_totals", scale, 0, 25_000, totals, || {
             black_box(&usage).totals()
         });
@@ -124,6 +122,9 @@ fn main() {
             unchanged,
             || black_box(&usage).changed_after(0),
         );
+        record = measure("usage_ledger_record", scale, 0, 8_000, record, || {
+            black_box(&mut usage).record();
+        });
         let state = checkpoint(64 * scale);
         closure = measure("checkpoint_blob_closure", scale, 0, 600, closure, || {
             blob_closure_len(black_box(&state))

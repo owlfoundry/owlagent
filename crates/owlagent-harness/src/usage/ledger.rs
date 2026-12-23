@@ -103,7 +103,7 @@ pub(crate) struct Ledger {
 pub(crate) const RECORD_RESERVATION: usize = 256 * 1024;
 
 impl Ledger {
-    pub(super) fn new(usage_id: UsageId) -> Self {
+    pub(crate) fn new(usage_id: UsageId) -> Self {
         Self::try_new(usage_id).expect("bounded fresh usage scope")
     }
 
@@ -374,7 +374,7 @@ pub(crate) fn usage_capacity_failure() -> SafeFailure {
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub(super) fn fixture_record(key: ContributionKey) -> ModelUsageRecord {
+pub(crate) fn fixture_record(key: ContributionKey) -> ModelUsageRecord {
     use owlagent_core::{LineageId, ModelCostQuote, ModelUsageSource, RequestUsage};
     ModelUsageRecord {
         key,
