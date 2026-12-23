@@ -85,15 +85,21 @@ impl PartKind {
 
 /// Opaque private input to the assembler. The public stream exposes neither bytes nor a locator.
 #[derive(Clone, Eq, PartialEq)]
-pub struct ReplayBytes(Option<Bytes>);
+pub struct ReplayBytes(Option<Bytes>, Option<Value>);
+
+pub(crate) const REPLAY_BINDING: &str = "owlagent.provider_replay_binding";
 
 impl ReplayBytes {
     #[must_use]
     pub fn new(bytes: Bytes) -> Self {
-        Self(Some(bytes))
+        Self(Some(bytes), None)
     }
 
-    pub(crate) const REDACTED: Self = Self(None);
+    pub(crate) fn with_binding(bytes: Bytes, binding: Value) -> Self {
+        Self(Some(bytes), Some(binding))
+    }
+
+    pub(crate) const REDACTED: Self = Self(None, None);
 }
 
 impl fmt::Debug for ReplayBytes {

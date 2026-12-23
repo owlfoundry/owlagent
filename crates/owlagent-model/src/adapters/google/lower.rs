@@ -1,0 +1,428 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use owlagent_core::{Content, MediaSource, Message, ModelResponse, ResponsePart, SafeFailure};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    OutputRequirement, PreparedModelRequest, ToolChoice, ToolKind,
+    projection::{projection_digest, projection_failure, validate_content},
+    stream::REPLAY_BINDING,
+};
+
+use super::super::history::{
+    Call, Reply, authenticated_url, batch, bytes, output_limit, plain_part, portable_text, private,
+    required, turn, unsupported,
+};
+use super::{GenerateContentOptions, GoogleDeployment, GoogleSchema};
+
+pub(super) fn request(
+    prepared: &PreparedModelRequest,
+    deployment: &GoogleDeployment,
+    options: &GenerateContentOptions,
+) -> Result<Value, SafeFailure> {
+    let mut body = json!({});
+    configure(prepared, options, &mut body)?;
+    let mut system = Vec::new();
+    for instruction in prepared.instructions() {
+        if instruction.role != "system" {
+            return Err(unsupported());
+        }
+        system.extend(
+            instruction
+                .content
+                .iter()
+                .map(system_part)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    let mut contents = Vec::new();
+    let mut pending: Vec<(Call<'_>, Option<String>)> = Vec::new();
+    for (index, message) in prepared.history().messages.iter().enumerate() {
+        match message {
+            Message::Request(request) => {
+                let (replies, parts) = batch(request, pending.iter().map(|(call, _)| call))?;
+                let mut user = pending
+                    .iter()
+                    .zip(replies)
+                    .map(|((call, id), reply)| settle(call, id.as_deref(), reply, deployment))
+                    .collect::<Result<Vec<_>, _>>()?;
+                pending.clear();
+                for part in parts {
+                    let (instruction, content) = plain_part(part)?;
+                    if instruction {
+                        system.extend(
+                            content
+                                .iter()
+                                .map(system_part)
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    } else {
+                        user.extend(
+                            content
+                                .iter()
+                                .map(|value| wire_part(value, deployment))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    }
+                }
+                turn(&mut contents, "user", "parts", user, true);
+            }
+            Message::Response(response) => {
+                if !pending.is_empty() {
+                    return Err(projection_failure("invalid_tool_reply_batch"));
+                }
+                let model =
+                    assistant(prepared, deployment, options, response, index, &mut pending)?;
+                turn(&mut contents, "model", "parts", model, false);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(projection_failure("invalid_tool_reply_batch"));
+    }
+    if contents.is_empty() {
+        return Err(projection_failure("google_contents_required"));
+    }
+    if !system.is_empty() {
+        body["systemInstruction"] = json!({"parts":system});
+    }
+    body["contents"] = json!(contents);
+    Ok(body)
+}
+
+fn configure(
+    prepared: &PreparedModelRequest,
+    options: &GenerateContentOptions,
+    body: &mut Value,
+) -> Result<(), SafeFailure> {
+    let settings = prepared.settings();
+    if settings.cache_breakpoints.is_some_and(|count| count != 0)
+        || settings.parallel_tools == Some(false)
+    {
+        return Err(unsupported());
+    }
+    let mut config = Map::new();
+    if let Some(max) = output_limit(prepared)? {
+        config.insert("maxOutputTokens".into(), json!(max));
+    }
+    if let Some(thinking) = &settings.thinking {
+        let thinking = match thinking.as_str() {
+            "minimal" | "low" | "medium" | "high" => {
+                json!({"thinkingLevel":thinking.to_ascii_uppercase()})
+            }
+            other => {
+                json!({"thinkingBudget":other.parse::<i32>().ok().filter(|&value| value >= -1).ok_or_else(unsupported)?})
+            }
+        };
+        config.insert("thinkingConfig".into(), thinking);
+    }
+    let (out, forced) = match prepared.output() {
+        OutputRequirement::Native { schema } => {
+            match options.schema {
+                GoogleSchema::ResponseSchema | GoogleSchema::ResponseJsonSchema => {
+                    config.insert("responseMimeType".into(), json!("application/json"));
+                    if let Some(schema) = schema {
+                        let key = if matches!(options.schema, GoogleSchema::ResponseSchema) {
+                            "responseSchema"
+                        } else {
+                            "responseJsonSchema"
+                        };
+                        config.insert(key.into(), schema.clone());
+                    }
+                }
+                GoogleSchema::ResponseFormat => {
+                    let mut text = json!({"mimeType":"APPLICATION_JSON"});
+                    if let Some(schema) = schema {
+                        text["schema"] = schema.clone();
+                    }
+                    config.insert("responseFormat".into(), json!({"text":text}));
+                }
+            }
+            (&[][..], None)
+        }
+        OutputRequirement::OutputTool {
+            declarations,
+            forced_choice,
+        } => (declarations.as_slice(), forced_choice.as_deref()),
+        _ => (&[][..], None),
+    };
+    if !config.is_empty() {
+        body["generationConfig"] = Value::Object(config);
+    }
+    let mut tools = Vec::new();
+    let mut declarations = Vec::new();
+    for tool in prepared.tools().iter().chain(out) {
+        match &tool.kind {
+            ToolKind::Function | ToolKind::Proxy => {
+                if !tool.schema.is_object() {
+                    return Err(unsupported());
+                }
+                declarations.push(json!({"name":tool.name, "parametersJsonSchema":tool.schema}));
+            }
+            ToolKind::Native { kind }
+                if kind == "code_execution"
+                    && tool.schema.as_object().is_some_and(Map::is_empty) =>
+            {
+                tools.push(json!({"codeExecution":{}}));
+            }
+            ToolKind::Native { .. } => return Err(unsupported()),
+        }
+    }
+    if !declarations.is_empty() {
+        tools.push(json!({"functionDeclarations":declarations}));
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    let forced_name = |name: &str| json!({"mode":"ANY", "allowedFunctionNames":[name]});
+    let choice = if let Some(name) = forced {
+        if matches!(
+            &settings.tool_choice,
+            Some(ToolChoice::None | ToolChoice::Named(_))
+        ) {
+            return Err(unsupported());
+        }
+        Some(forced_name(name))
+    } else {
+        settings.tool_choice.as_ref().map(|choice| match choice {
+            ToolChoice::Auto => json!({"mode":"AUTO"}),
+            ToolChoice::None => json!({"mode":"NONE"}),
+            ToolChoice::Required => json!({"mode":"ANY"}),
+            ToolChoice::Named(name) => forced_name(name),
+        })
+    };
+    if let Some(choice) = choice {
+        body["toolConfig"] = json!({"functionCallingConfig":choice});
+    }
+    Ok(())
+}
+
+fn system_part(content: &Content) -> Result<Value, SafeFailure> {
+    Ok(json!({"text":portable_text(content).ok_or_else(unsupported)?}))
+}
+
+pub(super) fn media_class(mime: &str) -> Option<&str> {
+    let (class, subtype) = mime.split_once('/')?;
+    if subtype.is_empty()
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    {
+        return None;
+    }
+    match (class, mime) {
+        ("image" | "audio" | "video", _) => Some(class),
+        ("text", _) | (_, "application/pdf") => Some("document"),
+        _ => None,
+    }
+}
+
+fn file_allowed(uri: &str, deployment: &GoogleDeployment) -> bool {
+    (deployment.is_vertex() && authenticated_url(uri, "gs")) || authenticated_url(uri, "https")
+}
+
+fn wire_part(content: &Content, deployment: &GoogleDeployment) -> Result<Value, SafeFailure> {
+    let (class, mime, source) = match content {
+        Content::Image {
+            media_type,
+            source,
+            detail: None,
+        } => ("image", media_type, source),
+        Content::Audio {
+            media_type,
+            source,
+            format: None,
+            channels: None,
+        } => ("audio", media_type, source),
+        Content::Video {
+            media_type,
+            source,
+            timing: None,
+        } => ("video", media_type, source),
+        Content::Document {
+            media_type, source, ..
+        } => ("document", media_type, source),
+        Content::ProviderFile {
+            file_id,
+            media_type: Some(mime),
+            ..
+        } if media_class(mime).is_some() && file_allowed(file_id, deployment) => {
+            return Ok(json!({"fileData":{"mimeType":mime, "fileUri":file_id}}));
+        }
+        _ => return system_part(content),
+    };
+    if media_class(mime) != Some(class) {
+        return Err(unsupported());
+    }
+    match source {
+        MediaSource::Bytes(value) => {
+            Ok(json!({"inlineData":{"mimeType":mime,"data":bytes(value)?}}))
+        }
+        MediaSource::Url(uri) if file_allowed(uri, deployment) => {
+            Ok(json!({"fileData":{"mimeType":mime,"fileUri":uri}}))
+        }
+        MediaSource::Url(_) => Err(unsupported()),
+    }
+}
+
+fn settle(
+    call: &Call<'_>,
+    id: Option<&str>,
+    reply: Reply<'_>,
+    deployment: &GoogleDeployment,
+) -> Result<Value, SafeFailure> {
+    let mut output = Vec::new();
+    let mut media = Vec::new();
+    for content in reply.content {
+        match content {
+            Content::Text(value) => output.push(json!(value)),
+            Content::Structured { value, .. } => output.push(value.clone()),
+            _ => media.push(wire_part(content, deployment)?),
+        }
+    }
+    let status = reply.status();
+    let response =
+        if status == "returned" && media.is_empty() && output.len() == 1 && output[0].is_object() {
+            output.pop().expect("one output object")
+        } else {
+            json!({"status":status, "output":output})
+        };
+    let mut value = json!({"name":call.name,"response":response});
+    if let Some(id) = id {
+        value["id"] = json!(id);
+    }
+    if !media.is_empty() {
+        value["parts"] = json!(media);
+    }
+    Ok(json!({"functionResponse":value}))
+}
+
+fn assistant<'a>(
+    prepared: &PreparedModelRequest,
+    deployment: &GoogleDeployment,
+    options: &GenerateContentOptions,
+    response: &'a ModelResponse,
+    message: usize,
+    pending: &mut Vec<(Call<'a>, Option<String>)>,
+) -> Result<Vec<Value>, SafeFailure> {
+    let signatures = signatures(prepared, response, message)?;
+    let mut ids = BTreeSet::new();
+    let mut result = Vec::new();
+    let mut wire_index = 0;
+    for (index, part) in response.parts.iter().enumerate() {
+        let mut call = None;
+        let mut value = match part {
+            ResponsePart::Content(value) => {
+                validate_content(prepared.profile(), std::slice::from_ref(value))?;
+                wire_part(value, deployment)?
+            }
+            ResponsePart::ReasoningSummary { text, .. } => json!({"text":text}),
+            ResponsePart::PrivateReasoning(reasoning) => match private(&reasoning.payload) {
+                Some(thinking) => json!({"thought":true, "text":thinking}),
+                None => continue,
+            },
+            ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_) => {
+                let candidate = Call::from_part(part)?;
+                let mut function = json!({"name":candidate.name,"args":candidate.arguments});
+                if let Some(id) = candidate.id {
+                    function["id"] = json!(id);
+                }
+                call = Some(candidate);
+                json!({"functionCall":function})
+            }
+            ResponsePart::NativeToolCall(call)
+                if call.kind == "code_execution" && call.payload["executableCode"].is_object() =>
+            {
+                call.payload.clone()
+            }
+            ResponsePart::NativeToolResult(result)
+                if result.payload["codeExecutionResult"].is_object() =>
+            {
+                result.payload.clone()
+            }
+            ResponsePart::ThoughtSignature(_) => continue,
+            _ => {
+                if required(prepared, message, index) {
+                    return Err(projection_failure("required_replay_unavailable"));
+                }
+                continue;
+            }
+        };
+        if let Some(&(signature_index, signature)) = signatures.get(&index) {
+            let binding = signature.annotations.get(REPLAY_BINDING);
+            let mut signed = value.clone();
+            if binding.is_some_and(|binding| binding["omit_text"] == true) && signed["text"] == "" {
+                signed
+                    .as_object_mut()
+                    .expect("constructed object")
+                    .remove("text");
+            }
+            if binding.is_some_and(|binding| binding["explicit_false"] == true)
+                && signed["thought"].is_null()
+            {
+                signed["thought"] = json!(false);
+            }
+            if let Some(signature) = private(&signature.signature) {
+                signed["thoughtSignature"] = json!(signature);
+            }
+            let actual = signature_binding(wire_index, &signed)?;
+            if binding == Some(&actual) && signed["thoughtSignature"].is_string() {
+                value = signed;
+            } else if required(prepared, message, signature_index)
+                || required(prepared, message, index)
+            {
+                return Err(projection_failure("required_replay_unavailable"));
+            } else if matches!(part, ResponsePart::PrivateReasoning(_)) {
+                wire_index += 1;
+                continue;
+            }
+        }
+        if let Some(call) = call {
+            let mut id = call.id.map(str::to_owned);
+            if options.require_function_ids && id.is_none() {
+                if value["thoughtSignature"].is_string() {
+                    return Err(projection_failure("google_signed_call_without_required_id"));
+                }
+                let generated = call.generated_id();
+                value["functionCall"]["id"] = json!(generated);
+                id = Some(generated);
+            }
+            if id
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || !ids.insert(id.clone()))
+            {
+                return Err(projection_failure("ambiguous_tool_call_id"));
+            }
+            pending.push((call, id));
+        }
+        wire_index += 1;
+        result.push(value);
+    }
+    Ok(result)
+}
+
+fn signatures<'a>(
+    prepared: &PreparedModelRequest,
+    response: &'a ModelResponse,
+    message: usize,
+) -> Result<BTreeMap<usize, (usize, &'a owlagent_core::ThoughtSignaturePart)>, SafeFailure> {
+    let mut signatures = BTreeMap::new();
+    for (index, part) in response.parts.iter().enumerate() {
+        if let ResponsePart::ThoughtSignature(signature) = part {
+            let at = signature.associated_parts.start as usize;
+            if signature.associated_parts.end as usize == index && at + 1 == index {
+                signatures.insert(at, (index, signature));
+            } else if required(prepared, message, index) || required(prepared, message, at) {
+                return Err(projection_failure("required_replay_unavailable"));
+            }
+        }
+    }
+    Ok(signatures)
+}
+
+pub(super) fn signature_binding(index: usize, value: &Value) -> Result<Value, SafeFailure> {
+    let digest = projection_digest(b"owlagent:google-thought-signature:v1\0", &(index, value))?;
+    Ok(
+        json!({"digest":digest, "omit_text":value.get("text").is_none(), "explicit_false":value["thought"] == false}),
+    )
+}

@@ -1,0 +1,582 @@
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use owlagent_core::{
+    CallKey, PartRange, RawUsageReport, ResponseId, SafeFailure, SubsetInclusion, Usage,
+    UsageCounter,
+};
+use serde_json::{Value, json};
+
+use crate::{
+    DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, OutputRequirement, PartDelta,
+    PartId, PartKind, PartValue, ProviderEvent, ReplayBytes, stream::protocol,
+};
+
+use super::super::{
+    generate::{Decoder, Events, Parts, count, identity, metadata, optional_text, terminal, text},
+    history::call_kind,
+};
+use super::{PublicEncryptedBlock, lower::group_binding};
+
+pub(super) struct MessagesDecoder {
+    phase: Phase,
+    next_block: usize,
+    active: Option<Block>,
+    parts: Parts,
+    output: OutputRequirement,
+    private: Vec<PrivateBlock>,
+    public_encrypted: Option<PublicEncryptedBlock>,
+    response: ResponseId,
+    call_ordinal: u32,
+    observed_native: BTreeMap<String, NativeEffectEvidence>,
+    native_parts: BTreeMap<String, PartId>,
+    usage: Usage,
+    usage_position: u64,
+    missing_cache_write: bool,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Start,
+    Content,
+    Delta(FinishReason),
+    Done,
+}
+
+struct PrivateBlock {
+    index: usize,
+    value: Value,
+    deltas: Vec<String>,
+}
+
+enum Block {
+    Text(PartId),
+    Tool {
+        part: PartId,
+        input: Value,
+        incremental: bool,
+    },
+    Thinking {
+        initial: String,
+        deltas: Vec<String>,
+        signature: String,
+    },
+    Redacted(String),
+    Native {
+        part: PartId,
+        value: Value,
+        arguments: String,
+    },
+    ClosedValue,
+}
+
+impl MessagesDecoder {
+    pub(super) fn new(
+        dispatch: &DispatchRequest,
+        public_encrypted: Option<PublicEncryptedBlock>,
+    ) -> Self {
+        Self {
+            phase: Phase::Start,
+            next_block: 0,
+            active: None,
+            parts: Parts::default(),
+            private: Vec::new(),
+            output: dispatch.prepared.output().clone(),
+            public_encrypted,
+            response: dispatch.binding.response.clone(),
+            call_ordinal: 0,
+            observed_native: BTreeMap::new(),
+            native_parts: BTreeMap::new(),
+            usage: Usage::default(),
+            usage_position: 0,
+            missing_cache_write: false,
+        }
+    }
+
+    fn usage(&mut self, usage: &Value) -> Result<RawUsageReport, SafeFailure> {
+        if !usage.is_object() {
+            return Err(protocol("provider_invalid_usage"));
+        }
+        let mut next = self.usage;
+        next.input_tokens = count(usage, "input_tokens")?.or(next.input_tokens);
+        next.output_tokens = count(usage, "output_tokens")?.or(next.output_tokens);
+        next.cache_read_tokens =
+            count(usage, "cache_read_input_tokens")?.or(next.cache_read_tokens);
+        next.cache_write_tokens =
+            count(usage, "cache_creation_input_tokens")?.or(next.cache_write_tokens);
+        next.reasoning_tokens =
+            count(&usage["output_tokens_details"], "thinking_tokens")?.or(next.reasoning_tokens);
+        self.missing_cache_write |= usage["cache_creation"].as_object().is_some_and(|details| {
+            details
+                .values()
+                .any(|value| value.as_u64().is_some_and(|n| n > 0))
+        });
+        self.usage = next;
+        let mut report = RawUsageReport {
+            counts: next,
+            ..RawUsageReport::default()
+        };
+        // TTL subdivisions never add to the provider's aggregate cache creation count.
+        if self.missing_cache_write && next.cache_write_tokens.is_none() {
+            report.counts.input_tokens = None;
+        }
+        for (counter, inclusion) in [
+            (UsageCounter::CacheRead, SubsetInclusion::Excluded),
+            (UsageCounter::CacheWrite, SubsetInclusion::Excluded),
+            (UsageCounter::Reasoning, SubsetInclusion::Inclusive),
+        ] {
+            if next.count(counter).is_some() {
+                report.inclusion.insert(counter, inclusion);
+            }
+        }
+        Ok(report)
+    }
+
+    fn observe_block(&mut self, block: &Value, native: &mut Vec<NativeEffectEvidence>) {
+        let kind = block["type"].as_str().unwrap_or_default();
+        match kind {
+            "tool_use" => self.call_ordinal += 1,
+            "server_tool_use" => {
+                if let Ok(id) = identity(block, "id")
+                    && let Ok(name) = identity(block, "name")
+                    && !self.observed_native.contains_key(id)
+                {
+                    let evidence = NativeEffectEvidence {
+                        key: CallKey {
+                            response_id: self.response.clone(),
+                            ordinal: self.call_ordinal,
+                        },
+                        provider_call_id: id.into(),
+                        kind: name.into(),
+                        result_observed: false,
+                    };
+                    self.observed_native.insert(id.into(), evidence.clone());
+                    native.push(evidence);
+                }
+                self.call_ordinal += 1;
+            }
+            kind if kind.ends_with("_tool_result") => {
+                if let Ok(id) = identity(block, "tool_use_id")
+                    && let Some(evidence) = self.observed_native.get_mut(id)
+                {
+                    evidence.result_observed = true;
+                    native.push(evidence.clone());
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn start(
+        &mut self,
+        index: usize,
+        value: &Value,
+        events: &mut Events,
+    ) -> Result<(), SafeFailure> {
+        if !matches!(self.phase, Phase::Content)
+            || index != self.next_block
+            || self.active.is_some()
+        {
+            return Err(protocol("anthropic_block_out_of_order"));
+        }
+        let kind = identity(value, "type")?;
+        if !matches!(kind, "thinking" | "redacted_thinking") {
+            self.flush_private(events)?;
+        }
+        let block = match kind {
+            "text" => {
+                let initial = text(value, "text")?;
+                let id = self.parts.start(PartKind::Text, events);
+                if !initial.is_empty() {
+                    delta(events, id, PartDelta::Text(initial.into()));
+                }
+                Block::Text(id)
+            }
+            "tool_use" => {
+                let input = &value["input"];
+                if !input.is_object() {
+                    return Err(protocol("anthropic_invalid_tool_input"));
+                }
+                let kind = call_kind(
+                    &self.output,
+                    identity(value, "name")?.into(),
+                    Some(identity(value, "id")?.into()),
+                );
+                let part = self.parts.start(kind, events);
+                Block::Tool {
+                    part,
+                    input: input.clone(),
+                    incremental: false,
+                }
+            }
+            "thinking" => Block::Thinking {
+                initial: text(value, "thinking")?.into(),
+                deltas: Vec::new(),
+                signature: optional_text(value, "signature")?
+                    .unwrap_or_default()
+                    .into(),
+            },
+            "redacted_thinking" => Block::Redacted(identity(value, "data")?.into()),
+            "server_tool_use" => {
+                let id = identity(value, "id")?;
+                let kind = identity(value, "name")?;
+                if !value["input"].is_object() || self.native_parts.contains_key(id) {
+                    return Err(protocol("anthropic_invalid_native_call"));
+                }
+                let part = self.parts.start(
+                    PartKind::NativeCall {
+                        kind: kind.into(),
+                        provider_call_id: id.into(),
+                    },
+                    events,
+                );
+                self.native_parts.insert(id.into(), part);
+                Block::Native {
+                    part,
+                    value: value.clone(),
+                    arguments: String::new(),
+                }
+            }
+            kind if kind.ends_with("_tool_result") => {
+                let id = identity(value, "tool_use_id")?;
+                let &call = self
+                    .native_parts
+                    .get(id)
+                    .ok_or_else(|| protocol("anthropic_orphan_native_result"))?;
+                self.parts.complete(
+                    PartKind::NativeResult {
+                        call,
+                        provider_call_id: id.into(),
+                    },
+                    PartValue::Json(value.clone()),
+                    events,
+                );
+                Block::ClosedValue
+            }
+            _ => return Err(protocol("anthropic_unsupported_content_block")),
+        };
+        self.active = Some(block);
+        Ok(())
+    }
+
+    fn delta(
+        &mut self,
+        index: usize,
+        value: &Value,
+        events: &mut Events,
+    ) -> Result<(), SafeFailure> {
+        if index != self.next_block {
+            return Err(protocol("anthropic_block_out_of_order"));
+        }
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| protocol("anthropic_block_out_of_order"))?;
+        match (active, identity(value, "type")?) {
+            (Block::Text(id), "text_delta") => {
+                delta(events, *id, PartDelta::Text(text(value, "text")?.into()));
+            }
+            (
+                Block::Tool {
+                    part,
+                    input,
+                    incremental,
+                },
+                "input_json_delta",
+            ) => {
+                if input.as_object().is_some_and(|input| !input.is_empty()) {
+                    return Err(protocol("anthropic_conflicting_tool_input"));
+                }
+                *incremental = true;
+                delta(
+                    events,
+                    *part,
+                    PartDelta::Arguments(text(value, "partial_json")?.into()),
+                );
+            }
+            (
+                Block::Native {
+                    value: base,
+                    arguments,
+                    ..
+                },
+                "input_json_delta",
+            ) => {
+                if base["input"]
+                    .as_object()
+                    .is_some_and(|input| !input.is_empty())
+                {
+                    return Err(protocol("anthropic_conflicting_tool_input"));
+                }
+                arguments.push_str(text(value, "partial_json")?);
+            }
+            (
+                Block::Thinking {
+                    deltas, signature, ..
+                },
+                "thinking_delta",
+            ) if signature.is_empty() => deltas.push(text(value, "thinking")?.into()),
+            (Block::Thinking { signature, .. }, "signature_delta") => {
+                signature.push_str(text(value, "signature")?);
+            }
+            _ => return Err(protocol("anthropic_mismatched_content_delta")),
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, index: usize, events: &mut Events) -> Result<(), SafeFailure> {
+        if index != self.next_block {
+            return Err(protocol("anthropic_block_out_of_order"));
+        }
+        let part = self
+            .active
+            .take()
+            .ok_or_else(|| protocol("anthropic_block_out_of_order"))?;
+        self.next_block += 1;
+        match part {
+            Block::Text(id) => end(events, id, None),
+            Block::Tool {
+                part,
+                input,
+                incremental,
+            } => end(
+                events,
+                part,
+                (!incremental).then(|| PartValue::Arguments(input.to_string())),
+            ),
+            Block::Thinking {
+                initial,
+                deltas,
+                signature,
+            } => {
+                if signature.is_empty() {
+                    return Err(protocol("anthropic_thinking_missing_signature"));
+                }
+                let thinking = std::iter::once(initial.as_str())
+                    .chain(deltas.iter().map(String::as_str))
+                    .collect::<String>();
+                let mut all_deltas = vec![initial];
+                all_deltas.extend(deltas);
+                self.private.push(PrivateBlock {
+                    index,
+                    value: json!({"type":"thinking", "thinking":thinking, "signature":signature}),
+                    deltas: all_deltas,
+                });
+            }
+            Block::Redacted(data) => self.private.push(PrivateBlock {
+                index,
+                value: json!({"type":"redacted_thinking", "data":data}),
+                deltas: Vec::new(),
+            }),
+            Block::Native {
+                part,
+                mut value,
+                arguments,
+            } => {
+                if !arguments.is_empty() {
+                    value["input"] = serde_json::from_str::<Value>(&arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or_else(|| protocol("anthropic_invalid_native_call"))?;
+                }
+                end(events, part, Some(PartValue::Json(value)));
+            }
+            Block::ClosedValue => (),
+        }
+        Ok(())
+    }
+
+    fn flush_private(&mut self, events: &mut Events) -> Result<(), SafeFailure> {
+        let Some(first) = self.private.first() else {
+            return Ok(());
+        };
+        let digest = group_binding(
+            first.index,
+            &self
+                .private
+                .iter()
+                .map(|item| item.value.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        for item in self.private.drain(..) {
+            if item.value["type"] == "thinking" {
+                let id = self.parts.start(PartKind::PrivateReasoning, events);
+                for piece in item.deltas {
+                    delta(
+                        events,
+                        id,
+                        PartDelta::Private(ReplayBytes::new(Bytes::from(piece))),
+                    );
+                }
+                end(
+                    events,
+                    id,
+                    Some(replay(
+                        text(&item.value, "thinking")?,
+                        json!({"kind":"thinking", "group":digest}),
+                    )),
+                );
+                self.parts.complete(
+                    PartKind::ThoughtSignature {
+                        associated_parts: PartRange {
+                            start: id,
+                            end: id + 1,
+                        },
+                    },
+                    replay(text(&item.value, "signature")?, json!({"group":digest})),
+                    events,
+                );
+            } else {
+                let data = text(&item.value, "data")?;
+                if let Some(grant) = self
+                    .public_encrypted
+                    .as_ref()
+                    .filter(|grant| grant.value == data)
+                {
+                    self.parts.complete(
+                        PartKind::PublicEncryptedReasoning {
+                            disclosure_designation: grant.designation.clone(),
+                            item: None,
+                        },
+                        PartValue::Text(data.into()),
+                        events,
+                    );
+                } else {
+                    self.parts.complete(
+                        PartKind::PrivateReasoning,
+                        replay(data, json!({"kind":"redacted", "group":digest})),
+                        events,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decoder for MessagesDecoder {
+    fn evidence(&mut self, value: &Value, events: &mut Events) -> Result<(), SafeFailure> {
+        let mut native = Vec::new();
+        if let Some(blocks) = value["message"]["content"].as_array() {
+            for block in blocks {
+                self.observe_block(block, &mut native);
+            }
+        }
+        if value["content_block"].is_object() {
+            self.observe_block(&value["content_block"], &mut native);
+        }
+        let mut usage = None;
+        let mut invalid = None;
+        for report in [&value["message"]["usage"], &value["usage"]] {
+            if !report.is_null() {
+                match self.usage(report) {
+                    Ok(report) => usage = Some(report),
+                    Err(failure) => invalid = Some(failure),
+                }
+            }
+        }
+        let update = Metadata {
+            served_id: value["message"]["model"].as_str().map(str::to_owned),
+            provider_response_id: value["message"]["id"].as_str().map(str::to_owned),
+            service_tier: None,
+        };
+        metadata(events, update, usage, &mut self.usage_position, native);
+        invalid.map_or(Ok(()), Err)
+    }
+
+    fn frame(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+        events: &mut Events,
+    ) -> Result<(), SafeFailure> {
+        let kind = identity(value, "type")?;
+        if event.is_some_and(|event| event != kind) {
+            return Err(protocol("anthropic_conflicting_event_type"));
+        }
+        match kind {
+            "ping" => (),
+            "error" => return Err(protocol("anthropic_stream_error")),
+            "message_start" if matches!(self.phase, Phase::Start) => {
+                let message = &value["message"];
+                let _ = identity(message, "id")?;
+                if optional_text(message, "role")?.is_some_and(|role| role != "assistant") {
+                    return Err(protocol("anthropic_invalid_message_start"));
+                }
+                self.phase = Phase::Content;
+                if let Some(blocks) = message["content"].as_array() {
+                    for (index, block) in blocks.iter().enumerate() {
+                        self.start(index, block, events)?;
+                        self.stop(index, events)?;
+                    }
+                } else if !message["content"].is_null() {
+                    return Err(protocol("anthropic_invalid_message_start"));
+                }
+            }
+            "content_block_start" => self.start(index(value)?, &value["content_block"], events)?,
+            "content_block_delta" => self.delta(index(value)?, &value["delta"], events)?,
+            "content_block_stop" => self.stop(index(value)?, events)?,
+            "message_delta"
+                if self.active.is_none()
+                    && matches!(self.phase, Phase::Content | Phase::Delta(_)) =>
+            {
+                self.flush_private(events)?;
+                if let Some(reason) = optional_text(&value["delta"], "stop_reason")? {
+                    let reason = finish(reason)?;
+                    if matches!(self.phase, Phase::Delta(previous) if previous != reason) {
+                        return Err(protocol("anthropic_conflicting_stop_reason"));
+                    }
+                    self.phase = Phase::Delta(reason);
+                }
+            }
+            "message_stop" => {
+                let Phase::Delta(reason) = self.phase else {
+                    return Err(protocol("anthropic_missing_stop_reason"));
+                };
+                self.phase = Phase::Done;
+                terminal(events, reason);
+            }
+            _ => return Err(protocol("anthropic_event_out_of_order")),
+        }
+        Ok(())
+    }
+
+    fn eof(&self, _: &mut Events) -> Result<(), SafeFailure> {
+        Err(protocol("anthropic_missing_message_stop"))
+    }
+}
+
+fn index(value: &Value) -> Result<usize, SafeFailure> {
+    value["index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(|| protocol("anthropic_invalid_content_index"))
+}
+
+fn delta(events: &mut Events, id: PartId, delta: PartDelta) {
+    events.push_back(ProviderEvent::PartDelta { id, delta });
+}
+
+fn end(events: &mut Events, id: PartId, value: Option<PartValue>) {
+    events.push_back(ProviderEvent::PartEnd { id, value });
+}
+
+fn replay(bytes: &str, binding: Value) -> PartValue {
+    PartValue::Private(ReplayBytes::with_binding(
+        Bytes::copy_from_slice(bytes.as_bytes()),
+        binding,
+    ))
+}
+
+fn finish(reason: &str) -> Result<FinishReason, SafeFailure> {
+    Ok(match reason {
+        "end_turn" | "stop_sequence" => FinishReason::Stop,
+        "tool_use" => FinishReason::ToolRequest,
+        "max_tokens" => FinishReason::OutputLimit,
+        "model_context_window_exceeded" | "context_limit" => FinishReason::ContextExhausted,
+        "refusal" => FinishReason::Filtered,
+        "pause_turn" => return Err(protocol("anthropic_pause_without_continuation")),
+        _ => return Err(protocol("anthropic_unknown_stop_reason")),
+    })
+}

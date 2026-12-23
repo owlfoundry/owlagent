@@ -1,0 +1,1408 @@
+mod common;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+use futures_util::StreamExt;
+use owlagent_core::{
+    Annotations, BytesValue, CallArguments, CallDisposition, CanonicalHistory, Content, InputId,
+    InputKey, InputSource, MediaSource, Message, ModelRequest, ModelResponse, OutputSettlement,
+    ProviderOrigin, RequestPart, ResponsePart, ResponseStatus, ToolReturnPart,
+};
+use owlagent_model::{
+    BudgetDisposition, CancellationToken, EstablishError, FinishReason, HeaderPolicy, Model,
+    ModelCapabilities, ModelProfile, ModelStreamEvent, ModelStreamOutcome, OutputRequirement,
+    ReplayRequirements, ResponseCandidate, StreamDisposition, Support, ToolKind, ToolSchemaSpec,
+    TransientInstruction,
+    adapters::{
+        AuthSource, CallbackAuth, EndpointPolicy, ScopedHeaders, TransportLimits,
+        anthropic::{AnthropicMessages, MessagesOptions, PublicEncryptedBlock},
+        google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent, GoogleSchema},
+    },
+    prepare,
+};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{Value, json};
+
+use common::{
+    Admission, BudgetLog, failure, history, options, request_with,
+    wire::{Action, HttpRequest, Observed, Segment, Wire, sse},
+};
+
+fn profile() -> ModelProfile {
+    ModelProfile {
+        route: owlagent_model::ModelRoute {
+            scope: "fixture".into(),
+            dialect: "fixture".into(),
+            model_id: "model-a".into(),
+            origin: ProviderOrigin {
+                adapter: String::new(),
+                api_family: String::new(),
+                endpoint_or_deployment: String::new(),
+                account: Some("test-account".into()),
+                model: None,
+                session: None,
+            },
+        },
+        capabilities: ModelCapabilities {
+            http: Support::Yes,
+            function_tools: Support::Yes,
+            native_tools: Support::Yes,
+            tool_choice: Support::Yes,
+            parallel_tools: Support::Yes,
+            output_tool: Support::Yes,
+            native_json_schema: Support::Yes,
+            native_json_object: Support::Yes,
+            forced_output_choice: Support::Yes,
+            thinking_control: Support::Yes,
+            reasoning_replay: Support::Yes,
+            cache_breakpoints: Support::Yes,
+            media_bytes: Support::Yes,
+            media_url: Support::Yes,
+            provider_file: Support::Yes,
+            output_limit: Some(2048),
+            max_cache_breakpoints: Some(9),
+            instruction_roles: Some(BTreeSet::from(["system".into()])),
+            image_mime: Some(BTreeSet::from(["image/png".into(), "image/svg+xml".into()])),
+            document_mime: Some(BTreeSet::from(["application/pdf".into()])),
+            native_tool_kinds: Some(BTreeSet::from([
+                "web_search".into(),
+                "code_execution".into(),
+            ])),
+            ..ModelCapabilities::default()
+        },
+    }
+}
+
+fn policy(wire: &Wire) -> EndpointPolicy {
+    EndpointPolicy {
+        allowed_hosts: Some(vec![format!("127.0.0.1:{}", wire.port())]),
+        allow_loopback_cleartext: true,
+        proxy: None,
+    }
+}
+
+fn auth(name: &'static str, value: &'static str) -> Arc<dyn AuthSource> {
+    Arc::new(CallbackAuth::new(move |target, _| {
+        Box::pin(async move {
+            let headers = HeaderMap::from_iter([(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            )]);
+            Ok(ScopedHeaders::for_target(
+                target,
+                headers,
+                "test-account".into(),
+                "1".into(),
+            ))
+        })
+    }))
+}
+
+fn anthropic(wire: &Wire, options: MessagesOptions) -> AnthropicMessages {
+    AnthropicMessages::bind(
+        profile(),
+        Some(&wire.http("")),
+        options,
+        &policy(wire),
+        TransportLimits::default(),
+        auth("x-api-key", "anthropic-test-secret"),
+    )
+    .unwrap()
+}
+
+fn vertex(location: &str) -> GoogleDeployment {
+    GoogleDeployment::Vertex {
+        project: "example-project".into(),
+        location: location.into(),
+    }
+}
+
+fn google(
+    wire: &Wire,
+    deployment: GoogleDeployment,
+    options: GenerateContentOptions,
+) -> GoogleGenerateContent {
+    let auth = match &deployment {
+        GoogleDeployment::Vertex { .. } => auth("authorization", "Bearer vertex-test-secret"),
+        GoogleDeployment::GenerativeLanguage => auth("x-goog-api-key", "google-test-secret"),
+    };
+    GoogleGenerateContent::bind(
+        profile(),
+        deployment,
+        Some(&wire.http("")),
+        options,
+        &policy(wire),
+        TransportLimits::default(),
+        auth,
+    )
+    .unwrap()
+}
+
+fn tool(name: &str) -> ToolSchemaSpec {
+    ToolSchemaSpec {
+        name: name.into(),
+        schema: json!({"type":"object","properties":{}}),
+        kind: ToolKind::Function,
+    }
+}
+
+fn user(number: u32, content: Vec<Content>) -> RequestPart {
+    RequestPart::UserInput {
+        input: InputKey {
+            source: InputSource::new("user"),
+            input_id: InputId::new(format!("input-{number}")),
+        },
+        content,
+        annotations: Annotations::new(),
+    }
+}
+
+fn message(parts: Vec<RequestPart>) -> Message {
+    Message::Request(ModelRequest {
+        parts,
+        annotations: Annotations::new(),
+    })
+}
+
+fn dialog() -> CanonicalHistory {
+    let mut h = history();
+    h.messages
+        .push(message(vec![user(1, vec![Content::Text("hello".into())])]));
+    h
+}
+
+fn retain(history: &mut CanonicalHistory, candidate: &ResponseCandidate) -> ReplayRequirements {
+    history.messages.push(Message::Response(ModelResponse {
+        id: candidate.id.clone(),
+        provider_response_id: candidate.metadata.provider_response_id.clone(),
+        status: ResponseStatus::Accepted,
+        parts: candidate.parts.clone(),
+        annotations: Annotations::new(),
+    }));
+    ReplayRequirements {
+        response_origins: BTreeMap::from([(
+            candidate.id.clone(),
+            candidate.metadata.origin.clone(),
+        )]),
+        ..ReplayRequirements::default()
+    }
+}
+
+fn http(wire: &Wire, index: usize) -> HttpRequest {
+    let Observed::Http(request) = wire.traffic().into_iter().nth(index).unwrap() else {
+        panic!()
+    };
+    request
+}
+
+async fn run(
+    model: &dyn Model,
+    history: &CanonicalHistory,
+    options: owlagent_model::ProjectionOptions,
+) -> Result<ModelStreamOutcome, EstablishError> {
+    let stream = model
+        .stream(
+            request_with(
+                model.profile(),
+                history.messages.len().try_into().unwrap(),
+                history,
+                options,
+            ),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await?;
+    Ok(stream.collect().await)
+}
+
+fn completed(outcome: ModelStreamOutcome) -> Box<ResponseCandidate> {
+    let StreamDisposition::Completed(candidate) = outcome.disposition else {
+        panic!("{outcome:?}");
+    };
+    candidate
+}
+
+fn anth_start(usage: Value) -> Value {
+    let mut frame = json!({"type":"message_start","message":{"id":"msg_1","model":"claude-served","content":[]}});
+    frame["message"]["usage"] = usage;
+    frame
+}
+
+fn anth_block(index: usize, value: Value) -> Segment {
+    let mut frame = json!({"type":"content_block_start","index":index});
+    frame["content_block"] = value;
+    sse(&frame)
+}
+
+fn anth_delta(index: usize, value: Value) -> Segment {
+    let mut frame = json!({"type":"content_block_delta","index":index});
+    frame["delta"] = value;
+    sse(&frame)
+}
+
+fn anth_stop(index: usize) -> Segment {
+    sse(&json!({"type":"content_block_stop","index":index}))
+}
+
+fn anth_end(reason: &str, usage: Value) -> [Segment; 2] {
+    [
+        {
+            let mut frame = json!({"type":"message_delta","delta":{"stop_reason":reason}});
+            frame["usage"] = usage;
+            sse(&frame)
+        },
+        sse(&json!({"type":"message_stop"})),
+    ]
+}
+
+fn anth_ok() -> Action {
+    Action::sse(
+        std::iter::once(sse(&anth_start(json!({}))))
+            .chain(anth_end("end_turn", json!({})))
+            .collect(),
+    )
+}
+
+fn g_frame(parts: Value, finish: Value, usage: Value) -> Value {
+    let mut frame = json!({"responseId":"google-response","modelVersion":"gemini-served","candidates":[{"index":0,"content":{"role":"model"}}]});
+    frame["candidates"][0]["content"]["parts"] = parts;
+    frame["candidates"][0]["finishReason"] = finish;
+    frame["usageMetadata"] = usage;
+    frame
+}
+
+fn g_ok() -> Action {
+    Action::sse(vec![sse(&g_frame(json!([]), json!("STOP"), Value::Null))])
+}
+
+#[tokio::test]
+async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() {
+    let mut bytes = format!("\u{feff}: ignored\r\n\r\nevent: message_start\r\ndata: {{\"type\":\"message_start\",\r\ndata: \"message\":{}}}\r\n\r\n", anth_start(json!({"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":16,"ephemeral_1h_input_tokens":4},"output_tokens":1}))["message"]).into_bytes();
+    bytes.extend_from_slice(b"data: {\"type\":\"ping\"}\n\n");
+    let text = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"naïve café"}});
+    bytes.extend_from_slice(format!("data: {text}\r\n\r\n").as_bytes());
+    let action = Action::sse(
+        bytes
+            .into_iter()
+            .map(|b| Segment::Data(vec![b]))
+            .chain([anth_stop(0)])
+            .chain(anth_end(
+                "end_turn",
+                json!({"output_tokens":9,"output_tokens_details":{"thinking_tokens":4}}),
+            ))
+            .collect(),
+    );
+    let wire = Wire::new([action, anth_ok(), anth_ok()]).await;
+    let model = anthropic(
+        &wire,
+        MessagesOptions {
+            beta: Some("fixture-beta".into()),
+            strict_tools: true,
+            ..MessagesOptions::default()
+        },
+    );
+    let mut h = history();
+    h.messages.push(message(vec![user(
+        1,
+        vec![
+            Content::Image {
+                media_type: "image/png".into(),
+                source: MediaSource::Bytes(BytesValue::Inline(vec![1, 2, 3].into())),
+                detail: None,
+            },
+            Content::Document {
+                media_type: "application/pdf".into(),
+                source: MediaSource::Url("https://example.com/file.pdf".into()),
+                display_name: Some("report".into()),
+            },
+            Content::Text("question".into()),
+        ],
+    )]));
+    let mut plan = options();
+    plan.instructions.push(TransientInstruction {
+        role: "system".into(),
+        content: vec![Content::Text("instructions".into())],
+    });
+    plan.tools.push(tool("lookup"));
+    plan.output = OutputRequirement::Native {
+        schema: Some(json!({"type":"object"})),
+    };
+    plan.settings.cache_breakpoints = Some(3);
+    let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
+    assert_eq!(
+        candidate.parts,
+        [ResponsePart::Content(Content::Text("naïve café".into()))]
+    );
+    assert_eq!(
+        candidate.metadata.served_id.as_deref(),
+        Some("claude-served")
+    );
+    assert_eq!(candidate.usage.counts.input_tokens, Some(123));
+    assert_eq!(candidate.usage.counts.cache_read_tokens, Some(100));
+    assert_eq!(candidate.usage.counts.cache_write_tokens, Some(20));
+    assert_eq!(candidate.usage.counts.output_tokens, Some(9));
+    assert_eq!(candidate.usage.counts.reasoning_tokens, Some(4));
+    let request = http(&wire, 0);
+    assert_eq!(request.line, "POST /v1/messages HTTP/1.1");
+    assert_eq!(request.headers["x-api-key"], ["anthropic-test-secret"]);
+    assert_eq!(request.headers["anthropic-version"], ["2023-06-01"]);
+    assert_eq!(request.headers["anthropic-beta"], ["fixture-beta"]);
+    let cache = json!({"type":"ephemeral"});
+    assert_eq!(
+        request.json(),
+        json!({"model":"model-a","max_tokens":2048,"stream":true,
+            "system":[{"type":"text","text":"instructions","cache_control":cache}],
+            "messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}},
+                {"type":"document","source":{"type":"url","url":"https://example.com/file.pdf"},"title":"report"},
+                {"type":"text","text":"question","cache_control":cache}]}],
+            "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}},"strict":true,"cache_control":cache}],
+            "output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}
+        })
+    );
+    plan.settings.cache_breakpoints = Some(0);
+    run(&model, &h, plan.clone()).await.unwrap();
+    assert!(!http(&wire, 1).json().to_string().contains("cache_control"));
+    plan.settings.cache_breakpoints = Some(5);
+    assert_eq!(
+        run(&model, &h, plan.clone())
+            .await
+            .unwrap_err()
+            .failure
+            .code,
+        "cache_breakpoint_limit_exceeded"
+    );
+    plan.settings.cache_breakpoints = Some(4);
+    assert_eq!(
+        run(&model, &h, plan).await.unwrap_err().failure.code,
+        "anthropic_cache_boundaries_unavailable"
+    );
+    assert_eq!(wire.accepts(), 2);
+}
+
+#[tokio::test]
+async fn anthropic_tool_placeholders_invalid_raw_and_output_declarations() {
+    let mut chunks = vec![
+        sse(&anth_start(json!({}))),
+        anth_block(
+            0,
+            json!({"type":"tool_use","name":"lookup","id":"one","input":{}}),
+        ),
+        anth_delta(
+            0,
+            json!({"type":"input_json_delta","partial_json":"{\"v\":"}),
+        ),
+        anth_delta(0, json!({"type":"input_json_delta","partial_json":"4}"})),
+        anth_stop(0),
+        anth_block(
+            1,
+            json!({"type":"tool_use","name":"answer","id":"two","input":{}}),
+        ),
+        anth_stop(1),
+        anth_block(
+            2,
+            json!({"type":"tool_use","name":"lookup","id":"three","input":{}}),
+        ),
+        anth_delta(2, json!({"type":"input_json_delta","partial_json":"{oops"})),
+        anth_stop(2),
+    ];
+    chunks.extend(anth_end("tool_use", json!({})));
+    let wire = Wire::new([Action::sse(chunks)]).await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    let mut plan = options();
+    plan.tools.push(tool("lookup"));
+    plan.output = OutputRequirement::OutputTool {
+        declarations: vec![tool("answer")],
+        forced_choice: Some("answer".into()),
+    };
+    let candidate = completed(run(&model, &dialog(), plan.clone()).await.unwrap());
+    assert_eq!(candidate.finish_reason, FinishReason::ToolRequest);
+    assert!(
+        matches!(&candidate.parts[0], ResponsePart::ToolCall(call) if call.arguments == Some(CallArguments::Json(json!({"v":4}))))
+    );
+    assert!(
+        matches!(&candidate.parts[1], ResponsePart::OutputCall(call) if call.arguments == Some(CallArguments::Json(json!({}))))
+    );
+    assert!(
+        matches!(&candidate.parts[2], ResponsePart::ToolCall(call) if call.arguments == Some(CallArguments::InvalidRaw("{oops".into())))
+    );
+    let request = http(&wire, 0);
+    assert!(!request.headers.contains_key("anthropic-beta"));
+    let body = request.json();
+    assert_eq!(body["tool_choice"], json!({"type":"tool","name":"answer"}));
+    assert!(body["tools"][0].get("strict").is_none());
+    plan.settings.thinking = Some("adaptive".into());
+    assert_eq!(
+        run(&model, &dialog(), plan).await.unwrap_err().failure.code,
+        "anthropic_thinking_tool_choice_conflict"
+    );
+    assert_eq!(wire.accepts(), 1);
+}
+
+fn anth_private() -> Action {
+    let mut chunks = vec![
+        sse(&anth_start(json!({}))),
+        anth_block(0, json!({"type":"thinking","thinking":""})),
+        anth_delta(
+            0,
+            json!({"type":"thinking_delta","thinking":"hidden reasoning"}),
+        ),
+        anth_delta(0, json!({"type":"signature_delta","signature":"sig"})),
+        anth_delta(0, json!({"type":"signature_delta","signature":"-one"})),
+        anth_stop(0),
+        anth_block(
+            1,
+            json!({"type":"redacted_thinking","data":"opaque-ciphertext"}),
+        ),
+        anth_stop(1),
+        anth_block(2, json!({"type":"thinking","thinking":""})),
+        anth_delta(2, json!({"type":"signature_delta","signature":"sig-two"})),
+        anth_stop(2),
+        anth_block(3, json!({"type":"text","text":"public answer"})),
+        anth_stop(3),
+        anth_block(
+            4,
+            json!({"type":"tool_use","id":"tool-1","name":"lookup","input":{"x":1}}),
+        ),
+        anth_stop(4),
+        anth_block(
+            5,
+            json!({"type":"tool_use","id":"tool-2","name":"answer","input":{"x":2}}),
+        ),
+        anth_stop(5),
+    ];
+    chunks.extend(anth_end("tool_use", json!({})));
+    Action::sse(chunks)
+}
+
+fn response_mut(history: &mut CanonicalHistory) -> &mut ModelResponse {
+    let Message::Response(response) = &mut history.messages[1] else {
+        panic!()
+    };
+    response
+}
+
+#[tokio::test]
+async fn anthropic_private_group_round_trip_scope_integrity_and_tool_reply_order() {
+    let wire = Wire::new([anth_private(), anth_ok(), anth_ok()]).await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    let mut h = dialog();
+    let mut plan = options();
+    plan.tools.push(tool("lookup"));
+    plan.output = OutputRequirement::OutputTool {
+        declarations: vec![tool("answer")],
+        forced_choice: None,
+    };
+    let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
+    assert!(!format!("{candidate:?}").contains("opaque-ciphertext"));
+    assert!(matches!(
+        &candidate.parts[2],
+        ResponsePart::PrivateReasoning(_)
+    ));
+    let (ResponsePart::ToolCall(call), ResponsePart::OutputCall(output)) =
+        (&candidate.parts[6], &candidate.parts[7])
+    else {
+        panic!("{candidate:?}");
+    };
+    plan.replay = retain(&mut h, &candidate);
+    h.messages.push(message(vec![
+        RequestPart::ToolReturn(ToolReturnPart {
+            call: output.key.clone(),
+            disposition: CallDisposition::Output(OutputSettlement::Selected),
+            content: vec![],
+            annotations: Annotations::new(),
+        }),
+        RequestPart::RetryPrompt {
+            call: Some(call.key.clone()),
+            source: owlagent_core::RetryPromptSource::Validator,
+            content: vec![Content::Text("correction".into())],
+            annotations: Annotations::new(),
+        },
+        user(2, vec![Content::Text("continue".into())]),
+    ]));
+    plan.settings.cache_breakpoints = Some(1);
+    run(&model, &h, plan.clone()).await.unwrap();
+    let body = http(&wire, 1).json();
+    let assistant = &body["messages"][1]["content"];
+    assert_eq!(
+        assistant[0],
+        json!({"type":"thinking","thinking":"hidden reasoning","signature":"sig-one"})
+    );
+    assert_eq!(
+        assistant[1],
+        json!({"type":"redacted_thinking","data":"opaque-ciphertext"})
+    );
+    assert_eq!(
+        assistant[2],
+        json!({"type":"thinking","thinking":"","signature":"sig-two"})
+    );
+    let user = &body["messages"][2]["content"];
+    assert_eq!(user[0]["tool_use_id"], "tool-1");
+    assert_eq!(user[0]["is_error"], true);
+    assert_eq!(user[1]["tool_use_id"], "tool-2");
+    assert_eq!(user[2]["text"], "continue");
+    assert_eq!(user[2]["cache_control"], json!({"type":"ephemeral"}));
+    let mut edited = h.clone();
+    let ResponsePart::PrivateReasoning(reasoning) = &mut response_mut(&mut edited).parts[0] else {
+        panic!()
+    };
+    reasoning.payload = BytesValue::Inline("edited".into());
+    run(&model, &edited, plan.clone()).await.unwrap();
+    assert_eq!(
+        http(&wire, 2).json()["messages"][1]["content"][0]["text"],
+        "public answer"
+    );
+    plan.replay
+        .required_parts
+        .insert(candidate.id.clone(), BTreeSet::from([1]));
+    assert_eq!(
+        run(&model, &edited, plan.clone())
+            .await
+            .unwrap_err()
+            .failure
+            .code,
+        "required_replay_unavailable"
+    );
+    let other_wire = Wire::new([anth_ok()]).await;
+    let other = anthropic(&other_wire, MessagesOptions::default());
+    assert!(prepare(&h, other.profile(), plan.clone()).is_err());
+    plan.replay.required_parts.clear();
+    run(&other, &h, plan).await.unwrap();
+    assert_eq!(
+        http(&other_wire, 0).json()["messages"][1]["content"][0]["text"],
+        "public answer"
+    );
+}
+
+#[tokio::test]
+async fn only_explicitly_designated_anthropic_ciphertext_becomes_public() {
+    let wire = Wire::new([anth_private()]).await;
+    let model = anthropic(
+        &wire,
+        MessagesOptions {
+            public_encrypted_reasoning: Some(PublicEncryptedBlock {
+                value: "opaque-ciphertext".into(),
+                designation: "fixture-audience".into(),
+            }),
+            ..MessagesOptions::default()
+        },
+    );
+    let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
+    assert!(
+        matches!(&candidate.parts[2], ResponsePart::PublicEncryptedReasoning(part) if part.encrypted_value == "opaque-ciphertext" && part.disclosure_designation == "fixture-audience")
+    );
+    assert!(matches!(
+        &candidate.parts[0],
+        ResponsePart::PrivateReasoning(_)
+    ));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compare all three wire schema selections and two deployment routes in one fixture"
+)]
+async fn google_dialects_paths_keys_media_schema_and_served_usage() {
+    let first = g_frame(
+        json!([{"text":"complete"}]),
+        json!("STOP"),
+        json!({"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":9,"promptTokensDetails":[{"modality":"IMAGE","tokenCount":5}]}),
+    );
+    let terminal = json!({"responseId":"google-response","usageMetadata":{"toolUsePromptTokenCount":4,"thoughtsTokenCount":6,"totalTokenCount":119,"traffic_type":"ON_DEMAND_PRIORITY","toolUsePromptTokensDetails":[{"modality":"IMAGE","tokenCount":2}]}});
+    let wire = Wire::new([
+        Action::sse(vec![sse(&first), sse(&terminal)]),
+        g_ok(),
+        g_ok(),
+    ])
+    .await;
+    let vertex_model = google(
+        &wire,
+        vertex("global"),
+        GenerateContentOptions {
+            schema: GoogleSchema::ResponseJsonSchema,
+            vertex_headers: BTreeMap::from([(
+                "X-Vertex-AI-LLM-Shared-Request-Type".into(),
+                "flex".into(),
+            )]),
+            ..GenerateContentOptions::default()
+        },
+    );
+    let mut h = history();
+    h.messages.push(message(vec![user(
+        1,
+        vec![
+            Content::Image {
+                media_type: "image/png".into(),
+                source: MediaSource::Bytes(BytesValue::Inline(vec![1, 2, 3].into())),
+                detail: None,
+            },
+            Content::Document {
+                media_type: "application/pdf".into(),
+                source: MediaSource::Url("gs://bucket/report.pdf".into()),
+                display_name: None,
+            },
+        ],
+    )]));
+    let mut plan = options();
+    plan.instructions.push(TransientInstruction {
+        role: "system".into(),
+        content: vec![Content::Text("instructions".into())],
+    });
+    let schema = json!({"type":"object"});
+    plan.output = OutputRequirement::Native {
+        schema: Some(schema.clone()),
+    };
+    let candidate = completed(run(&vertex_model, &h, plan.clone()).await.unwrap());
+    assert_eq!(candidate.usage.counts.input_tokens, Some(104));
+    assert_eq!(candidate.usage.counts.output_tokens, Some(15));
+    assert_eq!(candidate.usage.counts.total_tokens(), Some(119));
+    assert_eq!(candidate.usage.counts.cache_read_tokens, Some(40));
+    assert_eq!(
+        candidate.usage.counts.input_modalities.other_tokens,
+        Some(7)
+    );
+    assert_eq!(
+        candidate.metadata.service_tier.unwrap().as_str(),
+        "priority"
+    );
+    let request = http(&wire, 0);
+    assert_eq!(
+        request.line,
+        "POST /v1/projects/example-project/locations/global/publishers/google/models/model-a:streamGenerateContent?alt=sse HTTP/1.1"
+    );
+    assert_eq!(
+        request.headers["authorization"],
+        ["Bearer vertex-test-secret"]
+    );
+    assert_eq!(
+        request.headers["x-vertex-ai-llm-shared-request-type"],
+        ["flex"]
+    );
+    assert_eq!(
+        request.json(),
+        json!({"systemInstruction":{"parts":[{"text":"instructions"}]},
+            "generationConfig":{"maxOutputTokens":2048,"responseMimeType":"application/json","responseJsonSchema":schema},
+            "contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"AQID"}},
+                {"fileData":{"mimeType":"application/pdf","fileUri":"gs://bucket/report.pdf"}}]}]
+        })
+    );
+    let gla = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions {
+            schema: GoogleSchema::ResponseFormat,
+            ..GenerateContentOptions::default()
+        },
+    );
+    assert!(
+        !gla.profile()
+            .route
+            .origin
+            .is_compatible_with(&vertex_model.profile().route.origin)
+    );
+    assert_eq!(
+        run(&gla, &h, plan.clone()).await.unwrap_err().failure.code,
+        "unsupported_provider_projection"
+    );
+    run(&gla, &dialog(), plan.clone()).await.unwrap();
+    let request = http(&wire, 1);
+    assert_eq!(
+        request.line,
+        "POST /v1beta/models/model-a:streamGenerateContent?alt=sse HTTP/1.1"
+    );
+    assert_eq!(request.headers["x-goog-api-key"], ["google-test-secret"]);
+    assert!(!request.headers.contains_key("authorization"));
+    assert_eq!(
+        request.json()["generationConfig"],
+        json!({"maxOutputTokens":2048,"responseFormat":{"text":{"mimeType":"APPLICATION_JSON","schema":schema}}})
+    );
+    let classic = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    run(&classic, &dialog(), plan).await.unwrap();
+    assert_eq!(
+        http(&wire, 2).json()["generationConfig"],
+        json!({"maxOutputTokens":2048,"responseMimeType":"application/json","responseSchema":schema})
+    );
+}
+
+#[tokio::test]
+async fn google_default_region_and_global_authorized_targets() {
+    for (deployment, address) in [
+        (
+            GoogleDeployment::GenerativeLanguage,
+            "https://generativelanguage.googleapis.com/v1beta/models/model-a:streamGenerateContent?alt=sse",
+        ),
+        (
+            vertex("global"),
+            "https://aiplatform.googleapis.com/v1/projects/example-project/locations/global/publishers/google/models/model-a:streamGenerateContent?alt=sse",
+        ),
+        (
+            vertex("us-central1"),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/example-project/locations/us-central1/publishers/google/models/model-a:streamGenerateContent?alt=sse",
+        ),
+    ] {
+        let observed = Arc::new(Mutex::new(String::new()));
+        let write = observed.clone();
+        let auth = Arc::new(CallbackAuth::new(move |target, _| {
+            *write.lock().unwrap() = target.url().to_string();
+            Box::pin(async { Err(failure("no_live_provider")) })
+        }));
+        let model = GoogleGenerateContent::bind(
+            profile(),
+            deployment,
+            None,
+            GenerateContentOptions::default(),
+            &EndpointPolicy::default(),
+            TransportLimits::default(),
+            auth,
+        )
+        .unwrap();
+        assert!(run(&model, &dialog(), options()).await.is_err());
+        assert_eq!(*observed.lock().unwrap(), address);
+    }
+}
+
+fn g_parallel(ids: bool) -> Action {
+    let mut one = json!({"name":"lookup","args":{"sequence":1}});
+    let mut two = json!({"name":"lookup","args":{"sequence":2}});
+    if ids {
+        one["id"] = json!("original-first");
+        two["id"] = json!("original-second");
+    }
+    Action::sse(vec![sse(&g_frame(
+        json!([
+            {"thought":true,"text":"hidden thought","thoughtSignature":"private-sig"},
+            {"text":"public text","thoughtSignature":"text-sig"},
+            {"functionCall":one,"thoughtSignature":"first-only"},
+            {"functionCall":two},
+            {"text":"","thoughtSignature":"empty-tail"}
+        ]),
+        json!("STOP"),
+        Value::Null,
+    ))])
+}
+
+#[tokio::test]
+async fn google_parallel_calls_keep_signature_on_original_part_and_pair_by_key() {
+    for ids in [false, true] {
+        let wire = Wire::new([g_parallel(ids), g_ok(), g_ok()]).await;
+        let model = google(
+            &wire,
+            GoogleDeployment::GenerativeLanguage,
+            GenerateContentOptions::default(),
+        );
+        let mut plan = options();
+        plan.tools.push(tool("lookup"));
+        let mut h = dialog();
+        let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
+        assert_eq!(candidate.finish_reason, FinishReason::ToolRequest);
+        assert!(matches!(
+            &candidate.parts[0],
+            ResponsePart::PrivateReasoning(_)
+        ));
+        assert!(
+            matches!(&candidate.parts[2], ResponsePart::Content(Content::Text(text)) if text == "public text")
+        );
+        let ResponsePart::ToolCall(call) = &candidate.parts[4] else {
+            panic!("{candidate:?}");
+        };
+        assert_eq!(call.provider_call_id.is_some(), ids);
+        assert!(!format!("{candidate:?}").contains("hidden thought"));
+        plan.replay = retain(&mut h, &candidate);
+        // The second call follows the first call's attached signature in canonical history.
+        h.messages.push(message(g_replies_for_parallel(&candidate)));
+        run(&model, &h, plan.clone()).await.unwrap();
+        let body = http(&wire, 1).json();
+        let parts = &body["contents"][1]["parts"];
+        assert_eq!(
+            parts[0],
+            json!({"thought":true,"text":"hidden thought","thoughtSignature":"private-sig"})
+        );
+        assert_eq!(parts[1]["thoughtSignature"], "text-sig");
+        assert_eq!(parts[2]["thoughtSignature"], "first-only");
+        assert!(parts[3].get("thoughtSignature").is_none());
+        assert_eq!(parts[4], json!({"text":"","thoughtSignature":"empty-tail"}));
+        for (n, id) in [(0, "original-first"), (1, "original-second")] {
+            let call = &parts[n + 2]["functionCall"];
+            let reply = &body["contents"][2]["parts"][n]["functionResponse"];
+            assert_eq!(call["args"]["sequence"], n + 1);
+            assert_eq!(reply["response"]["result"], n + 1);
+            assert_eq!(call["name"], reply["name"]);
+            if ids {
+                assert_eq!(call["id"], id);
+                assert_eq!(reply["id"], id);
+            } else {
+                assert!(call.get("id").is_none());
+                assert!(reply.get("id").is_none());
+            }
+        }
+        let mut edited = h.clone();
+        response_mut(&mut edited).parts[2] = ResponsePart::Content(Content::Text("edited".into()));
+        run(&model, &edited, plan.clone()).await.unwrap();
+        let body = http(&wire, 2).json();
+        assert_eq!(body["contents"][1]["parts"][1], json!({"text":"edited"}));
+        assert_eq!(
+            body["contents"][1]["parts"][2]["thoughtSignature"],
+            "first-only"
+        );
+        plan.replay
+            .required_parts
+            .insert(candidate.id.clone(), BTreeSet::from([3]));
+        assert_eq!(
+            run(&model, &edited, plan.clone())
+                .await
+                .unwrap_err()
+                .failure
+                .code,
+            "required_replay_unavailable"
+        );
+        let cross_wire = Wire::new([g_ok()]).await;
+        let cross = google(
+            &cross_wire,
+            vertex("us-central1"),
+            GenerateContentOptions::default(),
+        );
+        assert!(prepare(&h, cross.profile(), plan.clone()).is_err());
+        plan.replay.required_parts.clear();
+        run(&cross, &h, plan).await.unwrap();
+        let body = http(&cross_wire, 0).json();
+        assert_eq!(
+            body["contents"][1]["parts"][0],
+            json!({"text":"public text"})
+        );
+        assert!(!body.to_string().contains("thoughtSignature"));
+        assert!(!body.to_string().contains("hidden thought"));
+    }
+}
+
+fn g_replies_for_parallel(candidate: &ResponseCandidate) -> Vec<RequestPart> {
+    [6, 4]
+        .into_iter()
+        .map(|index| {
+            let ResponsePart::ToolCall(call) = &candidate.parts[index] else {
+                panic!("{candidate:?}");
+            };
+            RequestPart::ToolReturn(ToolReturnPart {
+                call: call.key.clone(),
+                disposition: CallDisposition::Returned,
+                content: vec![Content::Structured {
+                    role: "tool".into(),
+                    value: json!({"result":call.key.ordinal + 1}),
+                }],
+                annotations: Annotations::new(),
+            })
+        })
+        .chain([user(2, vec![Content::Text("continue".into())])])
+        .collect()
+}
+
+#[tokio::test]
+async fn vertex_service_tiers_and_google_filtered_or_malformed_streams() {
+    let cases = [
+        (Some("ON_DEMAND"), Some("on_demand")),
+        (Some("ON_DEMAND_PRIORITY"), Some("priority")),
+        (Some("ON_DEMAND_FLEX"), Some("flex")),
+        (
+            Some("PROVISIONED_THROUGHPUT"),
+            Some("provisioned_throughput"),
+        ),
+        (Some("UNSPECIFIED"), None),
+        (Some("TRAFFIC_TYPE_UNSPECIFIED"), None),
+        (None, None),
+        (Some("VENDOR_NEW_X"), Some("unknown")),
+        (Some("VENDOR_NEW_Y"), Some("unknown")),
+    ];
+    let actions = cases.iter().map(|(raw, _)| {
+        Action::sse(vec![sse(&g_frame(
+            json!([]),
+            json!("STOP"),
+            json!({"trafficType":raw,"promptTokenCount":5,"candidatesTokenCount":2}),
+        ))])
+    });
+    let wire = Wire::new(actions.chain([
+        Action::sse(vec![sse(&json!({"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":2}}))]),
+        Action::sse(vec![sse(&json!({"usageMetadata":{"promptTokenCount":2}})), sse(&g_frame(json!([{"functionCall":{"name":"lookup","args":{"a":1}}}]),json!("MALFORMED_FUNCTION_CALL"),Value::Null)), sse(&json!({"usageMetadata":{"candidatesTokenCount":6}}))]),
+        Action::sse(vec![sse(&g_frame(json!([{"text":"truncated"}]),Value::Null,Value::Null))]),
+        Action::sse(vec![sse(&json!({"candidates":[{"index":0},{"index":1}]}))]),
+        Action::sse(vec![sse(&g_frame(json!([]), json!("STOP"), Value::Null)), "data: {not-json}\n\n".into()]),
+    ])).await;
+    let model = google(&wire, vertex("global"), GenerateContentOptions::default());
+    let mut unknown = BTreeSet::new();
+    for (_, expected) in cases {
+        let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
+        let tier = candidate
+            .metadata
+            .service_tier
+            .as_ref()
+            .map(owlagent_core::ServiceTier::as_str);
+        if expected == Some("unknown") {
+            let label = tier.unwrap();
+            assert!(label.starts_with("vertex_unknown_") && unknown.insert(label.to_owned()));
+        } else {
+            assert_eq!(tier, expected);
+        }
+        assert_eq!(candidate.usage.counts.input_tokens, Some(5));
+        assert_eq!(candidate.usage.counts.output_tokens, Some(2));
+        assert_eq!(candidate.usage.counts.reasoning_tokens, None);
+        assert_eq!(candidate.usage.issues, []);
+    }
+    assert_eq!(
+        completed(run(&model, &dialog(), options()).await.unwrap()).finish_reason,
+        FinishReason::Filtered
+    );
+    for code in [
+        "google_invalid_function_call",
+        "google_missing_finish_reason",
+    ] {
+        let outcome = run(&model, &dialog(), options()).await.unwrap();
+        let StreamDisposition::Interrupted {
+            failure, prefix, ..
+        } = outcome.disposition
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(failure.code, code);
+        if code == "google_invalid_function_call" {
+            assert_eq!(outcome.evidence.usage.usage.counts.output_tokens, Some(6));
+        }
+        assert!(
+            !prefix
+                .iter()
+                .any(|part| matches!(part, ResponsePart::ToolCall(_)))
+        );
+    }
+    assert_eq!(
+        run(&model, &dialog(), options())
+            .await
+            .unwrap_err()
+            .failure
+            .code,
+        "google_multiple_candidates_unsupported"
+    );
+    let outcome = run(&model, &dialog(), options()).await.unwrap();
+    assert!(
+        matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == "provider_invalid_json")
+    );
+}
+
+#[tokio::test]
+async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
+    let mut first = anth_start(json!({"input_tokens":10}));
+    first["message"]["content"] = json!([{"type":"server_tool_use","id":"server-one","name":"web_search","input":{"query":"test"}}]);
+    let late_error = json!({"type":"error","usage":{"output_tokens":7},"error":{"message":"sensitive raw error body"}});
+    let first_error = json!({"type":"error","message":first["message"],"error":{"message":"sensitive raw error body"}});
+    let wire = Wire::new([
+        Action::sse(vec![sse(&first_error)]),
+        Action::json_error(502, &first_error),
+        Action::sse(vec![sse(&first), sse(&late_error)]),
+        Action::sse(vec![sse(&first)]),
+        Action::sse(vec![
+            sse(&anth_start(json!({"input_tokens":3}))),
+            sse(&late_error),
+        ]),
+        Action::sse(vec![sse(&anth_start(json!({}))), anth_stop(9)]),
+        Action::sse(vec![sse(&anth_start(json!({})))]),
+        Action::sse(
+            std::iter::once(sse(&anth_start(json!({}))))
+                .chain(anth_end("pause_turn", json!({})))
+                .collect(),
+        ),
+    ])
+    .await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    for expected in ["anthropic_stream_error", "provider_gateway_uncertain"] {
+        let error = run(&model, &dialog(), options()).await.unwrap_err();
+        assert_eq!(error.failure.code, expected);
+        assert!(!format!("{error:?}").contains("sensitive raw error body"));
+        let evidence = error.evidence.unwrap();
+        assert_eq!(evidence.usage.usage.counts.input_tokens, Some(10));
+        assert_eq!(evidence.native_effects[0].provider_call_id, "server-one");
+    }
+    let outcome = run(&model, &dialog(), options()).await.unwrap();
+    assert_eq!(outcome.evidence.usage.usage.counts.output_tokens, Some(7));
+    assert!(
+        matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == "anthropic_stream_error")
+    );
+    let admission = Admission::default();
+    let stream = model
+        .stream(
+            request_with(model.profile(), 1, &dialog(), options()),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    drop(stream);
+    let [BudgetLog::Abandoned(pending)] = &admission.log()[..] else {
+        panic!();
+    };
+    assert!(matches!(
+        pending.disposition,
+        BudgetDisposition::Reconcile(_)
+    ));
+    assert_eq!(pending.evidence.usage.usage.counts.input_tokens, Some(10));
+    assert_eq!(
+        pending.evidence.native_effects[0].provider_call_id,
+        "server-one"
+    );
+    for code in [
+        "anthropic_stream_error",
+        "anthropic_block_out_of_order",
+        "anthropic_missing_message_stop",
+        "anthropic_pause_without_continuation",
+    ] {
+        let outcome = run(&model, &dialog(), options()).await.unwrap();
+        assert!(
+            matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == code)
+        );
+    }
+}
+
+#[tokio::test]
+async fn google_same_frame_native_evidence_is_recorded_before_content_cancel() {
+    let first = json!({"responseId":"google-response","usageMetadata":{"promptTokenCount":3}});
+    let second = g_frame(
+        json!([
+            {"text":"first visible content"},
+            {"executableCode":{"language":"PYTHON","code":"print(1)"}},
+            {"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}},
+        ]),
+        json!("STOP"),
+        json!({"candidatesTokenCount":6,"totalTokenCount":9}),
+    );
+    let wire = Wire::new([Action::sse(vec![sse(&first), sse(&second)])]).await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let admission = Admission::default();
+    let cancel = CancellationToken::new();
+    let mut stream = model
+        .stream(
+            request_with(model.profile(), 1, &dialog(), options()),
+            &admission,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    loop {
+        match stream.next().await {
+            Some(ModelStreamEvent::Metadata { .. }) => (),
+            Some(ModelStreamEvent::PartStart { .. }) => {
+                cancel.cancel();
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let outcome = stream.collect().await;
+    assert_eq!(outcome.evidence.usage.usage.counts.output_tokens, Some(6));
+    assert_eq!(outcome.evidence.native_effects.len(), 1);
+    assert!(outcome.evidence.native_effects[0].result_observed);
+    assert!(
+        matches!(&admission.log()[..], [BudgetLog::Finished(_, disposition)] if matches!(**disposition, BudgetDisposition::Reconcile(_)))
+    );
+}
+
+#[tokio::test]
+async fn dispatch_refuses_admission_redirects_unbound_ports_and_protected_headers() {
+    let destination = Wire::new([g_ok()]).await;
+    let source = Wire::new([Action::Http {
+        status: 307,
+        headers: vec![("location".into(), destination.http("/receive"))],
+        chunks: vec![],
+    }])
+    .await;
+    let model = google(
+        &source,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let refusing = Admission {
+        refusal: Some(failure("denied")),
+        ..Admission::default()
+    };
+    let result = model
+        .stream(
+            request_with(model.profile(), 1, &dialog(), options()),
+            &refusing,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().failure.code, "model_call_check_failed");
+    assert_eq!(source.accepts(), 0);
+    let result = GoogleGenerateContent::bind(
+        profile(),
+        GoogleDeployment::GenerativeLanguage,
+        Some(&source.http("")),
+        GenerateContentOptions::default(),
+        &policy(&destination),
+        TransportLimits::default(),
+        auth("x-goog-api-key", "dummy"),
+    );
+    assert!(matches!(result, Err(failure) if failure.code == "provider_endpoint_denied"));
+    for name in [
+        "x-goog-api-key",
+        "x-vertex-ai-llm-request-type",
+        "X-Vertex-AI-LLM-Shared-Request-Type",
+        "authorization",
+        "anthropic-version",
+        "anthropic-beta",
+        "x-goog-user-project",
+        "x-goog-request-params",
+        "x-vertex-ai-endpoint-id",
+    ] {
+        let mut plan = options();
+        plan.header_policy = HeaderPolicy {
+            allowlisted: BTreeSet::from([name.into()]),
+            ..HeaderPolicy::default()
+        };
+        plan.request_headers
+            .insert(name.into(), "must-not-send".into());
+        assert_eq!(
+            prepare(&dialog(), model.profile(), plan).unwrap_err().code,
+            "protected_model_header"
+        );
+    }
+    assert_eq!(
+        run(&model, &dialog(), options())
+            .await
+            .unwrap_err()
+            .failure
+            .code,
+        "provider_redirect_denied"
+    );
+    assert_eq!(source.accepts(), 1);
+    assert_eq!(destination.accepts(), 0);
+}
+
+#[tokio::test]
+async fn anthropic_marks_four_latest_legal_boundaries_and_never_marks_redacted_thinking() {
+    let mut chunks = vec![
+        sse(&anth_start(json!({}))),
+        anth_block(0, json!({"type":"text","text":"answer"})),
+        anth_stop(0),
+        anth_block(1, json!({"type":"redacted_thinking","data":"standalone"})),
+        anth_stop(1),
+    ];
+    chunks.extend(anth_end("end_turn", json!({})));
+    let wire = Wire::new([Action::sse(chunks), anth_ok()]).await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    let mut h = dialog();
+    let candidate = completed(run(&model, &h, options()).await.unwrap());
+    assert!(matches!(
+        &candidate.parts[1],
+        ResponsePart::PrivateReasoning(_)
+    ));
+    let mut plan = options();
+    plan.replay = retain(&mut h, &candidate);
+    h.messages.push(message(vec![user(
+        2,
+        vec![Content::Text("continue".into())],
+    )]));
+    plan.tools.push(tool("lookup"));
+    plan.instructions.push(TransientInstruction {
+        role: "system".into(),
+        content: vec![Content::Text("instructions".into())],
+    });
+    plan.settings.cache_breakpoints = Some(4);
+    run(&model, &h, plan).await.unwrap();
+    let body = http(&wire, 1).json();
+    let marker = json!({"type":"ephemeral"});
+    assert_eq!(body["system"][0]["cache_control"], marker);
+    for index in 0..3 {
+        assert_eq!(
+            body["messages"][index]["content"][0]["cache_control"],
+            marker
+        );
+    }
+    assert_eq!(
+        body["messages"][1]["content"][1],
+        json!({"type":"redacted_thinking","data":"standalone"})
+    );
+    assert!(body["tools"][0].get("cache_control").is_none());
+}
+
+#[tokio::test]
+async fn google_output_tool_choice_and_required_wire_ids_apply_only_to_unsigned_calls() {
+    let frames = |signed| {
+        let mut call = json!({"functionCall":{"name":"answer","args":{}}});
+        if signed {
+            call["thoughtSignature"] = json!("shape-is-signed");
+        }
+        Action::sse(vec![sse(&g_frame(
+            json!([call]),
+            json!("STOP"),
+            Value::Null,
+        ))])
+    };
+    let wire = Wire::new([frames(false), g_ok(), frames(true)]).await;
+    let model = google(
+        &wire,
+        vertex("global"),
+        GenerateContentOptions {
+            require_function_ids: true,
+            ..GenerateContentOptions::default()
+        },
+    );
+    let mut plan = options();
+    plan.tools.push(tool("lookup"));
+    plan.output = OutputRequirement::OutputTool {
+        declarations: vec![tool("answer")],
+        forced_choice: Some("answer".into()),
+    };
+    for signed in [false, true] {
+        let mut h = dialog();
+        let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
+        let ResponsePart::OutputCall(call) = &candidate.parts[0] else {
+            panic!()
+        };
+        assert!(call.provider_call_id.is_none());
+        let mut followup = plan.clone();
+        followup.replay = retain(&mut h, &candidate);
+        h.messages
+            .push(message(vec![RequestPart::ToolReturn(ToolReturnPart {
+                call: call.key.clone(),
+                disposition: CallDisposition::Output(OutputSettlement::Selected),
+                content: vec![],
+                annotations: Annotations::new(),
+            })]));
+        if signed {
+            assert_eq!(
+                run(&model, &h, followup).await.unwrap_err().failure.code,
+                "google_signed_call_without_required_id"
+            );
+        } else {
+            let body = http(&wire, 0).json();
+            assert_eq!(
+                body["toolConfig"]["functionCallingConfig"],
+                json!({"mode":"ANY","allowedFunctionNames":["answer"]})
+            );
+            assert_eq!(
+                body["tools"][0]["functionDeclarations"][0]["name"],
+                "lookup"
+            );
+            run(&model, &h, followup).await.unwrap();
+            let body = http(&wire, 1).json();
+            let id = &body["contents"][1]["parts"][0]["functionCall"]["id"];
+            assert!(id.as_str().is_some_and(|id| id.starts_with("call_")));
+            assert_eq!(
+                *id,
+                body["contents"][2]["parts"][0]["functionResponse"]["id"]
+            );
+        }
+    }
+    assert_eq!(wire.accepts(), 3);
+}
+
+#[tokio::test]
+async fn usage_keeps_known_missing_subsets_unavailable_without_inventing_zero() {
+    let anth = anth_start(
+        json!({"input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":12},"output_tokens":1}),
+    );
+    let wire = Wire::new([
+        Action::sse(
+            std::iter::once(sse(&anth))
+                .chain(anth_end("max_tokens", json!({"output_tokens":2})))
+                .collect(),
+        ),
+        Action::sse(vec![sse(&g_frame(
+            json!([{"thought":true,"text":"hidden"}]),
+            json!("MAX_TOKENS"),
+            json!({"promptTokenCount":100,"candidatesTokenCount":9,"totalTokenCount":115}),
+        ))]),
+        Action::sse(vec![
+            sse(&g_frame(
+                json!([{"text":"ok"}]),
+                Value::Null,
+                json!({"promptTokenCount":100,"candidatesTokenCount":1,"totalTokenCount":101}),
+            )),
+            sse(&g_frame(
+                json!([]),
+                json!("STOP"),
+                json!({"candidatesTokenCount":9}),
+            )),
+        ]),
+    ])
+    .await;
+    let candidate = completed(
+        run(
+            &anthropic(&wire, MessagesOptions::default()),
+            &dialog(),
+            options(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(candidate.finish_reason, FinishReason::OutputLimit);
+    assert_eq!(candidate.usage.counts.input_tokens, None);
+    assert_eq!(candidate.usage.counts.cache_write_tokens, None);
+    assert_eq!(candidate.usage.counts.output_tokens, Some(2));
+    assert_eq!(candidate.usage.issues, []);
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
+    assert_eq!(candidate.usage.counts.output_tokens, None);
+    assert_eq!(candidate.usage.counts.reasoning_tokens, None);
+    assert_eq!(candidate.usage.issues, []);
+    let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
+    assert_eq!(candidate.usage.counts.total_tokens(), Some(109));
+}
+
+#[tokio::test]
+async fn credential_source_cannot_override_a_binding_header() {
+    let wire = Wire::new([g_ok()]).await;
+    let callback = Arc::new(CallbackAuth::new(|target, _| {
+        Box::pin(async move {
+            let headers = HeaderMap::from_iter([
+                (
+                    HeaderName::from_static("x-goog-api-key"),
+                    HeaderValue::from_static("request-key"),
+                ),
+                (
+                    HeaderName::from_static("x-vertex-ai-llm-request-type"),
+                    HeaderValue::from_static("dedicated"),
+                ),
+            ]);
+            Ok(ScopedHeaders::for_target(
+                target,
+                headers,
+                "test-account".into(),
+                "1".into(),
+            ))
+        })
+    }));
+    let model = GoogleGenerateContent::bind(
+        profile(),
+        GoogleDeployment::GenerativeLanguage,
+        Some(&wire.http("")),
+        GenerateContentOptions::default(),
+        &policy(&wire),
+        TransportLimits::default(),
+        callback,
+    )
+    .unwrap();
+    let admission = Admission::default();
+    let error = model
+        .stream(
+            request_with(model.profile(), 1, &dialog(), options()),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.failure.code, "protected_model_header");
+    assert!(
+        matches!(&admission.log()[..], [BudgetLog::Finished(_, disposition)] if matches!(**disposition, BudgetDisposition::ReleaseUnused))
+    );
+    assert_eq!(wire.accepts(), 0);
+}

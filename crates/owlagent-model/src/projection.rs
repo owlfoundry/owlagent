@@ -666,7 +666,10 @@ fn validate_tools(
     Ok(())
 }
 
-fn validate_content(profile: &ModelProfile, content: &[Content]) -> Result<(), SafeFailure> {
+pub(crate) fn validate_content(
+    profile: &ModelProfile,
+    content: &[Content],
+) -> Result<(), SafeFailure> {
     let cap = &profile.capabilities;
     for value in content {
         let (media_type, source, types) = match value {
@@ -910,7 +913,14 @@ fn project_response(
                 }
                 _ => profile.capabilities.reasoning_replay == Support::Yes,
             };
-            invalid[i] = !origin.is_compatible_with(route) || !materialized || !supported;
+            let needs_response_origin = matches!(
+                origin.api_family.as_str(),
+                "anthropic-messages" | "google-gla" | "google-vertex"
+            );
+            invalid[i] = !origin.is_compatible_with(route)
+                || !materialized
+                || !supported
+                || (needs_response_origin && !compatible_locator);
         }
         if let Some(range) = restricted_range(part) {
             let range = range.start as usize..range.end as usize;
