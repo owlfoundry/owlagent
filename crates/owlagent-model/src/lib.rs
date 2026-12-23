@@ -19,23 +19,24 @@ pub use admission::{
 };
 pub use interface::{
     CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
-    EstablishError, Model, ModelFuture, ModelStream, ModelStreamOutcome, ModelStreamRequest,
-    ProviderEventStream, ResponseCandidate, ReuseAuthorization, StreamDisposition, StreamMetadata,
-    Transport, establish,
+    EstablishError, LocatorTarget, MediaTarget, Model, ModelFuture, ModelStream,
+    ModelStreamOutcome, ModelStreamRequest, PartTarget, ProviderEventStream, Rejection,
+    ResponseCandidate, ReuseAuthorization, StreamDisposition, StreamMetadata, Transport, establish,
 };
 pub use profile::{
     ModelCapabilities, ModelProfile, ModelProfileOverride, ModelRoute, ModelSelector, Provider,
     ProviderCatalog, RouteAuthorization, RunModelResolver, Support,
 };
 pub use projection::{
-    Deferral, HeaderPolicy, OutputRequirement, PreparedModelRequest, ProjectionOptions,
-    ReplayRequirements, RequestSettings, ToolAddition, ToolChoice, ToolKind, ToolSchemaSpec,
-    ToolSearch, TransientInstruction, prepare,
+    Deferral, HeaderPolicy, InstructionOverlay, OutputRequirement, PreparedModelRequest,
+    ProjectionOptions, ReplayRequirements, RequestSettings, ToolAddition, ToolChoice, ToolKind,
+    ToolSchemaSpec, ToolSearch, TransientInstruction, prepare,
 };
+pub use recovery::{FreshPlan, GenerationProjector, ModelFallback, SelfHealingModel};
 pub use stream::{
-    DetachedAssemblerState, FinishReason, ModelStreamEvent, NativeEffectEvidence, PartDelta,
-    PartId, PartKind, PartValue, ProviderEvent, ProviderSuspension, ReplayBytes, StreamAssembler,
-    SuspensionRequirements, normalize_usage,
+    DetachedAssemblerState, FinishReason, Metadata, ModelStreamEvent, NativeEffectEvidence,
+    PartDelta, PartId, PartKind, PartValue, ProviderEvent, ProviderSuspension, ReplayBytes,
+    StreamAssembler, SuspensionRequirements, normalize_usage,
 };
 
 fn failure(
@@ -54,10 +55,10 @@ fn failure(
 }
 
 /// Boundary for provider-specific HTTP and SSE adapters.
-pub mod adapters {}
+pub mod adapters;
 
 /// Boundary for `SelfHealingModel` and provider-specific recovery.
-pub mod recovery {}
+pub mod recovery;
 
 /// Boundary for optional provider OAuth integration.
 #[cfg(feature = "oauth")]

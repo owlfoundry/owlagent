@@ -9,7 +9,9 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{ModelProfile, Support, Transport, failure};
+use crate::{
+    LocatorTarget, MediaTarget, ModelProfile, PartTarget, Rejection, Support, Transport, failure,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ToolSchemaSpec {
@@ -87,6 +89,7 @@ pub struct RequestSettings {
     pub reasoning: Option<String>,
     pub thinking: Option<String>,
     pub predecessor: Option<String>,
+    pub prompt_cache_key: Option<String>,
     pub conversation: Option<String>,
     pub duplex: bool,
 }
@@ -106,10 +109,23 @@ pub struct ReplayRequirements {
     pub required_parts: BTreeMap<ResponseId, BTreeSet<u32>>,
 }
 
+/// An instruction overlay can be evicted only when explicitly marked stale and replaceable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstructionOverlay {
+    pub stale: bool,
+    pub replaceable: bool,
+    pub priority: i32,
+}
+
 #[derive(Clone, Default)]
 pub struct ProjectionOptions {
     pub requested_id: String,
     pub instructions: Vec<TransientInstruction>,
+    /// Keys are indices in `instructions`. Unmarked instructions are required.
+    pub overlays: BTreeMap<usize, InstructionOverlay>,
+    /// Exact canonical request media positions for which a text notice is authorized.
+    pub lossy_media: BTreeSet<MediaTarget>,
+    pub requires_predecessor: bool,
     pub tools: Vec<ToolSchemaSpec>,
     pub output: OutputRequirement,
     pub settings: RequestSettings,
@@ -122,7 +138,7 @@ pub struct ProjectionOptions {
 #[derive(Clone, Eq, PartialEq)]
 pub struct PreparedModelRequest(Arc<Prepared>);
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct Prepared {
     profile: ModelProfile,
     requested_id: String,
@@ -133,6 +149,12 @@ struct Prepared {
     settings: RequestSettings,
     headers: BTreeMap<String, String>,
     protected_headers: BTreeSet<String>,
+    overlays: BTreeMap<usize, InstructionOverlay>,
+    required_parts: BTreeSet<PartTarget>,
+    lossy_media: BTreeSet<MediaTarget>,
+    requires_predecessor: bool,
+    suppress_retained_prefix: bool,
+    canonical_digests: Vec<[u8; 32]>,
 }
 
 /// Versioned identity of the projection authorized for one suspended generation.
@@ -163,6 +185,84 @@ impl PreparedModelRequest {
         profile: ModelProfile, requested_id: str, history: CanonicalHistory,
         instructions: [TransientInstruction], tools: [ToolSchemaSpec], output: OutputRequirement,
         settings: RequestSettings, headers: BTreeMap<String, String>,
+        overlays: BTreeMap<usize, InstructionOverlay>, required_parts: BTreeSet<PartTarget>,
+        lossy_media: BTreeSet<MediaTarget>,
+    }
+
+    #[must_use]
+    pub fn requires_predecessor(&self) -> bool {
+        self.0.requires_predecessor
+    }
+
+    pub(crate) fn canonical_digests(&self) -> &[[u8; 32]] {
+        &self.0.canonical_digests
+    }
+
+    pub(crate) fn suppress_retained_prefix(&self) -> bool {
+        self.0.suppress_retained_prefix
+    }
+
+    pub(crate) fn without_overlays(&self, removed: &BTreeSet<usize>) -> Self {
+        let mut next = (*self.0).clone();
+        next.instructions.clear();
+        next.overlays.clear();
+        next.suppress_retained_prefix = true;
+        for (index, instruction) in self.instructions().iter().enumerate() {
+            if !removed.contains(&index) {
+                if let Some(overlay) = self.overlays().get(&index) {
+                    next.overlays.insert(next.instructions.len(), *overlay);
+                }
+                next.instructions.push(instruction.clone());
+            }
+        }
+        Self(Arc::new(next))
+    }
+
+    pub(crate) fn exact_repair(&self, rejection: Rejection) -> Option<Self> {
+        let mut next = (*self.0).clone();
+        match rejection {
+            Rejection::InvalidLocator {
+                target: LocatorTarget::Predecessor,
+            } => {
+                if next.requires_predecessor {
+                    return None;
+                }
+                if next.settings.predecessor.take().is_none() && next.suppress_retained_prefix {
+                    return None;
+                }
+            }
+            Rejection::InvalidLocator {
+                target: LocatorTarget::Conversation,
+            } => {
+                next.settings.conversation.take()?;
+            }
+            Rejection::InvalidLocator {
+                target: LocatorTarget::Response { message },
+            } => {
+                let Message::Response(response) = next.history.messages.get_mut(message)? else {
+                    return None;
+                };
+                response.provider_response_id.take()?;
+            }
+            Rejection::InvalidLocator {
+                target: LocatorTarget::Part(target),
+            }
+            | Rejection::StaleReasoning { target }
+            | Rejection::InvalidThinking { target } => repair_group(&mut next, target, rejection)?,
+            Rejection::InlineMedia { target } => {
+                if !next.lossy_media.contains(&target) {
+                    return None;
+                }
+                let media = media_content(&mut next.history, target)?;
+                if !inline_media(media) {
+                    return None;
+                }
+                *media = Content::Text("[inline media omitted]".into());
+            }
+            Rejection::Availability | Rejection::InputCount { .. } => return None,
+        }
+        next.suppress_retained_prefix = true;
+        Some(Self(Arc::new(next)))
     }
 
     pub(crate) fn continuation_projection(
@@ -209,6 +309,25 @@ impl PreparedModelRequest {
     }
 }
 
+pub(crate) fn projection_digest(
+    domain: &[u8],
+    value: &impl Serialize,
+) -> Result<[u8; 32], SafeFailure> {
+    let mut digest = Sha256::new();
+    digest.update(domain);
+    serde_json::to_writer(ProjectionDigest(&mut digest), value)
+        .map_err(|_| projection_failure("invalid_projection_digest"))?;
+    Ok(digest.finalize().into())
+}
+
+fn canonical_digests(history: &CanonicalHistory) -> Result<Vec<[u8; 32]>, SafeFailure> {
+    history
+        .messages
+        .iter()
+        .map(|message| projection_digest(b"owlagent:canonical-message:v1\0", message))
+        .collect()
+}
+
 struct ProjectionDigest<'a>(&'a mut Sha256);
 
 impl std::io::Write for ProjectionDigest<'_> {
@@ -234,6 +353,9 @@ pub fn prepare(
     let ProjectionOptions {
         requested_id,
         instructions,
+        overlays,
+        lossy_media,
+        requires_predecessor,
         tools,
         output,
         settings,
@@ -254,9 +376,18 @@ pub fn prepare(
         )?;
         validate_content(profile, &instruction.content)?;
     }
+    let canonical_digests = canonical_digests(history)?;
     let mut history = history.clone();
+    if overlays.keys().any(|&index| index >= instructions.len())
+        || lossy_media.iter().any(|&target| {
+            !media_content(&mut history, target).is_some_and(|value| inline_media(value))
+        })
+    {
+        return Err(projection_failure("invalid_projection_provenance"));
+    }
     let mut required = replay.required_parts;
-    for message in &mut history.messages {
+    let mut projected_required = BTreeSet::new();
+    for (index, message) in history.messages.iter_mut().enumerate() {
         match message {
             Message::Request(request) => {
                 for part in &request.parts {
@@ -279,12 +410,16 @@ pub fn prepare(
             }
             Message::Response(response) => {
                 let required = required.remove(&response.id).unwrap_or_default();
-                project_response(
+                let projected = project_response(
                     response,
                     profile,
                     &required,
                     replay.response_origins.get(&response.id),
                 )?;
+                projected_required.extend(projected.into_iter().map(|part| PartTarget {
+                    message: index,
+                    part,
+                }));
                 for part in &response.parts {
                     if let ResponsePart::Content(content) = part {
                         validate_content(profile, std::slice::from_ref(content))?;
@@ -307,6 +442,12 @@ pub fn prepare(
         settings,
         headers: merge_headers(header_policy, &protected_headers, request_headers)?,
         protected_headers,
+        overlays,
+        required_parts: projected_required,
+        lossy_media,
+        requires_predecessor,
+        suppress_retained_prefix: false,
+        canonical_digests,
     })))
 }
 
@@ -572,27 +713,62 @@ fn validate_content(profile: &ModelProfile, content: &[Content]) -> Result<(), S
 }
 
 fn protected_headers(policy: &HeaderPolicy) -> BTreeSet<String> {
-    [
-        "authorization",
-        "proxy-authorization",
-        "host",
-        "cookie",
-        "api-key",
-        "x-api-key",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "upgrade",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .chain(
-        policy
-            .protected
-            .iter()
-            .map(|name| name.to_ascii_lowercase()),
-    )
-    .collect()
+    policy
+        .protected
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect()
+}
+
+/// Names are canonical lowercase at both projection and sender boundaries.
+pub(crate) fn is_protected_header(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization"
+            | "proxy-authorization"
+            | "host"
+            | "cookie"
+            | "cookie2"
+            | "set-cookie"
+            | "api-key"
+            | "x-api-key"
+            | "x-goog-api-key"
+            | "x-account"
+            | "openai-organization"
+            | "openai-project"
+            | "chatgpt-account-id"
+            | "openai-version"
+            | "openai-beta"
+            | "anthropic-version"
+            | "anthropic-beta"
+            | "x-goog-user-project"
+            | "x-goog-request-params"
+            | "x-vertex-ai-endpoint-id"
+            | "x-codex-turn-state"
+            | "x-codex-turn-metadata"
+            | "x-openai-turn-state"
+            | "session-id"
+            | "x-session-id"
+            | "x-openai-session-id"
+            | "x-request-routing"
+            | "forwarded"
+            | "via"
+            | "x-http-method-override"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "accept"
+            | "accept-encoding"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "expect"
+            | "proxy-connection"
+    ) || name.starts_with("sec-websocket-")
+        || name.starts_with("x-forwarded-")
 }
 
 fn merge_headers(
@@ -620,8 +796,15 @@ fn merge_headers(
         Ok(normalized)
     }
     let mut result = normalize(policy.defaults)?;
+    if result
+        .keys()
+        .any(|name| is_protected_header(name) || protected.contains(name))
+    {
+        return Err(projection_failure("protected_model_header"));
+    }
     for (name, value) in normalize(overrides)? {
-        if protected.contains(&name)
+        if is_protected_header(&name)
+            || protected.contains(&name)
             || !policy
                 .allowlisted
                 .iter()
@@ -694,7 +877,7 @@ fn project_response(
     profile: &ModelProfile,
     required: &BTreeSet<u32>,
     response_origin: Option<&ProviderOrigin>,
-) -> Result<(), SafeFailure> {
+) -> Result<Vec<usize>, SafeFailure> {
     let parts = &response.parts;
     let mut groups = Groups::new(parts.len());
     let mut invalid = vec![false; parts.len()];
@@ -773,6 +956,7 @@ fn project_response(
     if keep.contains(&false) || !compatible_locator {
         response.provider_response_id = None;
     }
+    let offsets = retained_offsets(keep.iter().copied());
     retain_parts(&mut response.parts, &keep);
     if !compatible_locator {
         for part in &mut response.parts {
@@ -783,7 +967,10 @@ fn project_response(
             }
         }
     }
-    Ok(())
+    Ok(required
+        .iter()
+        .map(|&part| offsets[part as usize] as usize)
+        .collect())
 }
 
 pub(crate) fn retained_offsets(keep: impl Iterator<Item = bool>) -> Vec<u32> {
@@ -838,4 +1025,119 @@ impl Groups {
         let b = self.root(b);
         self.0[a] = b;
     }
+}
+
+fn media_content(history: &mut CanonicalHistory, target: MediaTarget) -> Option<&mut Content> {
+    let Message::Request(request) = history.messages.get_mut(target.part.message)? else {
+        return None;
+    };
+    let content = match request.parts.get_mut(target.part.part)? {
+        RequestPart::Instructions { content, .. }
+        | RequestPart::UserInput { content, .. }
+        | RequestPart::RetryPrompt { content, .. } => content,
+        RequestPart::ToolReturn(part) => &mut part.content,
+        RequestPart::Continuation { context, .. } => context,
+    };
+    content.get_mut(target.content)
+}
+
+fn inline_media(content: &Content) -> bool {
+    let (Content::Image { source, .. }
+    | Content::Audio { source, .. }
+    | Content::Video { source, .. }
+    | Content::Document { source, .. }) = content
+    else {
+        return false;
+    };
+    matches!(source, MediaSource::Bytes(BytesValue::Inline(_)))
+}
+
+fn repair_group(next: &mut Prepared, target: PartTarget, rejection: Rejection) -> Option<()> {
+    let Message::Response(response) = next.history.messages.get_mut(target.message)? else {
+        return None;
+    };
+    let selected = response.parts.get(target.part)?;
+    let compatible_target = match rejection {
+        Rejection::StaleReasoning { .. } | Rejection::InvalidThinking { .. } => matches!(
+            selected,
+            ResponsePart::PrivateReasoning(_)
+                | ResponsePart::ThoughtSignature(_)
+                | ResponsePart::OpaqueReplayArtifact(_)
+                | ResponsePart::PublicEncryptedReasoning(_)
+        ),
+        Rejection::InvalidLocator { .. } => {
+            restricted_origin(selected).is_some() || local_provider_locator(selected)
+        }
+        _ => false,
+    };
+    if !compatible_target {
+        return None;
+    }
+    let mut groups = Groups::new(response.parts.len());
+    let mut native = BTreeMap::new();
+    for (index, part) in response.parts.iter().enumerate() {
+        if let Some(range) = restricted_range(part) {
+            for neighbor in range.start as usize..range.end as usize {
+                groups.join(index, neighbor);
+            }
+        }
+        match part {
+            ResponsePart::NativeToolCall(call) => {
+                native.insert(&call.key, index);
+            }
+            ResponsePart::NativeToolResult(result) => {
+                if let Some(&call) = native.get(&result.call_key) {
+                    groups.join(index, call);
+                }
+            }
+            _ => (),
+        }
+    }
+    let root = groups.root(target.part);
+    if next
+        .required_parts
+        .iter()
+        .any(|part| part.message == target.message && groups.root(part.part) == root)
+    {
+        return None;
+    }
+    let keep: Vec<_> = response
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| groups.root(i) != root || restricted_origin(part).is_none())
+        .collect();
+    if let Rejection::InvalidLocator { .. } = rejection {
+        match &mut response.parts[target.part] {
+            ResponsePart::ToolCall(call) => call.provider_call_id = None,
+            ResponsePart::OutputCall(call) => call.provider_call_id = None,
+            _ => (),
+        }
+    }
+    if response.provider_response_id.is_some()
+        && response.provider_response_id == next.settings.predecessor
+    {
+        if next.requires_predecessor {
+            return None;
+        }
+        next.settings.predecessor = None;
+    }
+    response.provider_response_id = None;
+    let offsets = retained_offsets(keep.iter().copied());
+    retain_parts(&mut response.parts, &keep);
+    next.required_parts = next
+        .required_parts
+        .iter()
+        .map(|part| {
+            if part.message == target.message {
+                PartTarget {
+                    part: offsets[part.part] as usize,
+                    ..*part
+                }
+            } else {
+                *part
+            }
+        })
+        .collect();
+    Some(())
 }

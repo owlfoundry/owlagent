@@ -5,7 +5,8 @@ use std::fmt;
 use bytes::Bytes;
 use owlagent_core::{
     Content, ContributionKey, MediaTiming, ModelAttemptId, ModelCallId, PartRange, ProviderOrigin,
-    RawUsageReport, RunId, SafeFailure, UsageAccumulatorState, UsageUpdate, UsageUpdateMode,
+    RawUsageReport, RunId, SafeFailure, ServiceTier, UsageAccumulatorState, UsageUpdate,
+    UsageUpdateMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,6 +118,13 @@ pub enum FinishReason {
 }
 
 impl FinishReason {
+    pub(crate) const fn truncated(self) -> bool {
+        matches!(
+            self,
+            Self::OutputLimit | Self::ContextExhausted | Self::Filtered
+        )
+    }
+
     /// Maps explicit context-limit evidence before applying a generic provider length result.
     #[must_use]
     pub const fn with_context_limit(self, context_exhausted: bool) -> Self {
@@ -155,6 +163,10 @@ pub struct ProviderSuspension {
     pub(crate) usage: UsageAccumulatorState,
     pub(crate) native_effects: Vec<NativeEffectEvidence>,
     pub(crate) provider_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) served_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) service_tier: Option<ServiceTier>,
 }
 
 impl ProviderSuspension {
@@ -192,6 +204,14 @@ impl ProviderSuspension {
     }
 }
 
+/// Request-local provider metadata. Absent fields leave previously observed values intact.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Metadata {
+    pub served_id: Option<String>,
+    pub provider_response_id: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+}
+
 /// Upstream supplies suspension requirements; the exposed stream reports only the suspension.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum ModelStreamEvent<S = ()> {
@@ -208,6 +228,11 @@ pub enum ModelStreamEvent<S = ()> {
         value: Option<PartValue>,
     },
     Usage(UsageUpdate),
+    /// Report a wire frame's metadata and usage together before its content events.
+    Metadata {
+        update: Metadata,
+        usage: Option<Box<UsageUpdate>>,
+    },
     Finished {
         reason: FinishReason,
         safe_detail: Option<String>,

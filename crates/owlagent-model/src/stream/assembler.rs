@@ -180,8 +180,10 @@ impl StreamAssembler {
             ModelStreamEvent::PartStart { id, kind } => self.start(*id, kind.clone()),
             ModelStreamEvent::PartDelta { id, delta } => self.delta(*id, delta),
             ModelStreamEvent::PartEnd { id, value } => self.end(*id, value.as_ref()),
-            ModelStreamEvent::Finished { .. } => {
-                self.validate_complete()?;
+            ModelStreamEvent::Finished { reason, .. } => {
+                if !reason.truncated() {
+                    self.validate_complete()?;
+                }
                 self.terminal = true;
                 Ok(())
             }
@@ -189,7 +191,7 @@ impl StreamAssembler {
                 self.terminal = true;
                 Ok(())
             }
-            ModelStreamEvent::Usage(_) => Ok(()),
+            ModelStreamEvent::Usage(_) | ModelStreamEvent::Metadata { .. } => Ok(()),
         }
     }
 

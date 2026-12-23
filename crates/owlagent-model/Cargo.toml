@@ -15,21 +15,25 @@ default = []
 oauth = []
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 futures-core.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 owlagent-core.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
 insta.workspace = true
 pretty_assertions.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }
 
 [lints]
 workspace = true

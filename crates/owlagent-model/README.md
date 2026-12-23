@@ -10,6 +10,17 @@ Host admission before dispatch. `collect()` drains that same stream into a respo
 provider suspension, or interruption. The Host owns budget reservations and reconciliation; the
 Run driver separately decides whether to accept a completed candidate.
 
+Use `adapters::openai::OpenAiResponses` for OpenAI Responses over HTTP or WebSocket and
+`OpenAiChatCompletions` for Chat Completions-compatible HTTP routes. Bind an exact endpoint and
+Host credential source. `EndpointPolicy` applies the Host's destination and proxy rules;
+`TransportLimits` bounds I/O. An explicit WebSocket request stays on WebSocket.
+`ResponsesTransport::PreferWsAllowHttp` can switch transports before create only with a current
+Host reuse authorization. The stream reports its actual transport and observed service tier.
+
+`ModelFallback` retries configured availability rejections on an explicitly selected route.
+`SelfHealingModel` repairs at most one exact, effective wire incompatibility per request. Both
+operate before exposing a stream and obtain fresh admission from a Host-reprojected binding.
+
 The default build includes `testing::TestModel` for deterministic multi-turn responses,
 `testing::FunctionModel` and `testing::ScriptedModel` for controlled event sources, and
 `testing::StepBarrier` for pull and cancellation races. These Models use the same admission and

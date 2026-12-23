@@ -1,0 +1,808 @@
+//! `OpenAI` Responses and Chat Completions streaming.
+
+mod chat;
+mod events;
+mod lower;
+mod rejection;
+mod responses;
+
+use std::{collections::BTreeSet, fmt, sync::Arc};
+
+use owlagent_core::{SafeFailure, ThreadId};
+use reqwest::{
+    Client, StatusCode,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
+    EstablishError, FinishReason, GenerationAdmission, GenerationPath, LocatorTarget, Model,
+    ModelFuture, ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest,
+    ProviderEvent, Rejection, Support, Transport,
+    interface::establish_trusted,
+    projection::{is_protected_header, projection_digest, projection_failure},
+    stream::protocol,
+};
+
+use super::{
+    AuthSource, EndpointPolicy, TransportLimits,
+    endpoint::{BoundEndpoint, IoScope, scoped_client},
+    http::{
+        after_send, authorize_headers, before_send, execute_create, headers, is_sse, read_error,
+        sse_request,
+    },
+    sse::SseReader,
+    ws::{SocketKey, WsLane, WsLease},
+};
+
+pub use lower::RetainedPrefix;
+use lower::{InputSource, ResponsesRequest};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModelAffinity(Uuid);
+
+impl ModelAffinity {
+    #[must_use]
+    pub fn from_thread(thread: &ThreadId) -> Self {
+        Self(Uuid::new_v5(
+            &uuid::uuid!("abaa2d61-05a5-4e7b-b89c-44e34066e70a"),
+            thread.as_str().as_bytes(),
+        ))
+    }
+}
+
+impl fmt::Display for ModelAffinity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResponsesTransport {
+    #[default]
+    Http,
+    PreferWsAllowHttp,
+}
+
+#[derive(Clone, Default)]
+pub struct ResponsesOptions {
+    pub websocket_url: Option<String>,
+    pub transport: ResponsesTransport,
+    pub prompt_cache_key: bool,
+    /// Host-bound header. Explicit permitted request cache keys still take precedence in the body.
+    pub affinity_header: Option<HeaderName>,
+    pub retained_prefix: Option<RetainedPrefix>,
+    /// Designate encrypted reasoning for disclosure. The default stores private replay bytes.
+    pub public_encrypted_reasoning: Option<String>,
+}
+
+pub struct OpenAiResponses {
+    common: Connection,
+    websocket: Option<BoundEndpoint>,
+    lane: Arc<WsLane>,
+    options: ResponsesOptions,
+}
+
+struct Connection {
+    profile: ModelProfile,
+    client: Client,
+    http: BoundEndpoint,
+    auth: Arc<dyn AuthSource>,
+}
+
+impl Connection {
+    fn new(
+        profile: ModelProfile,
+        http_url: &str,
+        policy: &EndpointPolicy,
+        limits: TransportLimits,
+        auth: Arc<dyn AuthSource>,
+    ) -> Result<Self, SafeFailure> {
+        if !profile.route.valid() {
+            return Err(projection_failure("invalid_model_route"));
+        }
+        let http = BoundEndpoint::bind(
+            http_url,
+            &profile.route.origin,
+            Transport::Http,
+            policy,
+            limits,
+        )?;
+        Ok(Self {
+            profile,
+            client: scoped_client(policy)?,
+            http,
+            auth,
+        })
+    }
+
+    async fn sse(
+        &self,
+        dispatch: &DispatchRequest,
+        body: &Value,
+        lowered: Option<&ResponsesRequest>,
+        owned: &HeaderMap,
+        io: IoScope,
+    ) -> Result<Wire, DispatchError> {
+        let auth = authorize_headers(&self.http, dispatch, self.auth.as_ref(), &io).await?;
+        let headers = headers(&dispatch.prepared, &auth, owned)?;
+        let body = serde_json::to_vec(body)
+            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
+        let request = sse_request(&self.client, &self.http, headers, body)?;
+        let response = execute_create(&self.client, dispatch, request, &io).await?;
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(after_send(protocol("provider_redirect_denied")));
+        }
+        if status != StatusCode::OK {
+            let data = read_error(response, self.http.limits.error_bytes, &io)
+                .await
+                .map_err(after_send)?;
+            let mut body = serde_json::from_slice::<Value>(&data).ok();
+            let rejection = body
+                .as_ref()
+                .and_then(|body| rejection::classify(Some(status), body, lowered));
+            if rejection.is_none()
+                && let Some(body) = body.as_mut().and_then(Value::as_object_mut)
+                && ["usage", "response", "output"]
+                    .into_iter()
+                    .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
+            {
+                body.insert("type".into(), Value::String("error".into()));
+                return Ok(Wire::Single(Some(Frame::Json(Value::Object(
+                    std::mem::take(body),
+                )))));
+            }
+            return Err(rejection::error(rejection));
+        }
+        if !is_sse(&response) {
+            return Err(after_send(protocol("provider_sse_content_type")));
+        }
+        Ok(Wire::Sse(Box::new(SseReader::new(
+            response,
+            io,
+            self.http.limits,
+        ))))
+    }
+}
+
+impl OpenAiResponses {
+    /// Bind one exact API endpoint, an optional WebSocket transport, and Host-scoped credentials.
+    ///
+    /// # Errors
+    /// Rejects incompatible locations, routing policy or transport configuration.
+    pub fn bind(
+        profile: ModelProfile,
+        http_url: &str,
+        mut options: ResponsesOptions,
+        policy: &EndpointPolicy,
+        limits: TransportLimits,
+        auth: Arc<dyn AuthSource>,
+    ) -> Result<Self, SafeFailure> {
+        if options
+            .affinity_header
+            .as_ref()
+            .is_some_and(|name| is_protected_header(name.as_str()))
+            || options
+                .public_encrypted_reasoning
+                .as_ref()
+                .is_some_and(String::is_empty)
+        {
+            return Err(projection_failure("invalid_responses_options"));
+        }
+        let common = Connection::new(profile, http_url, policy, limits, auth)?;
+        let websocket = options
+            .websocket_url
+            .take()
+            .as_deref()
+            .map(|url| {
+                BoundEndpoint::bind(
+                    url,
+                    &common.profile.route.origin,
+                    Transport::WebSocket,
+                    policy,
+                    limits,
+                )
+            })
+            .transpose()?;
+        if options.transport == ResponsesTransport::PreferWsAllowHttp
+            && (common.profile.capabilities.http != Support::Yes
+                || common.profile.capabilities.websocket != Support::Yes
+                || websocket
+                    .as_ref()
+                    .is_none_or(|ws| ws.target.url != common.http.target.url))
+        {
+            return Err(projection_failure("invalid_transport_fallback_binding"));
+        }
+        Ok(Self {
+            common,
+            websocket,
+            lane: Arc::default(),
+            options,
+        })
+    }
+
+    /// Bind Host-confirmed retention through the accepted response at the exclusive cut.
+    /// The Host supplies positive evidence of retention in the selected provider session.
+    ///
+    /// # Errors
+    /// Rejects a foreign route, unsupported transport or a cut without the named accepted response.
+    pub fn confirm_retained_prefix(
+        &self,
+        prepared: &PreparedModelRequest,
+        response_id: &str,
+        through: usize,
+    ) -> Result<RetainedPrefix, SafeFailure> {
+        if prepared.profile().route != self.profile().route {
+            return Err(projection_failure("provider_prefix_unavailable"));
+        }
+        RetainedPrefix::confirm(
+            prepared,
+            response_id,
+            through,
+            self.destination(self.transport(prepared))?,
+        )
+    }
+
+    fn destination(&self, transport: Transport) -> Result<[u8; 32], SafeFailure> {
+        let target = match transport {
+            Transport::Http => &self.common.http.target,
+            Transport::WebSocket => {
+                &self
+                    .websocket
+                    .as_ref()
+                    .ok_or_else(|| projection_failure("unsupported_transport"))?
+                    .target
+            }
+            Transport::InMemory => return Err(projection_failure("unsupported_transport")),
+        };
+        projection_digest(
+            b"owlagent:openai-destination:v1\0",
+            &(target.url.as_str(), &target.origin),
+        )
+    }
+
+    fn transport(&self, prepared: &PreparedModelRequest) -> Transport {
+        prepared
+            .settings()
+            .transport
+            .unwrap_or(match self.options.transport {
+                ResponsesTransport::Http => Transport::Http,
+                ResponsesTransport::PreferWsAllowHttp => Transport::WebSocket,
+            })
+    }
+
+    fn lower(
+        &self,
+        prepared: &PreparedModelRequest,
+        transport: Transport,
+    ) -> Result<ResponsesRequest, SafeFailure> {
+        lower::responses(
+            prepared,
+            &self.options,
+            transport,
+            self.destination(transport)?,
+        )
+    }
+
+    async fn establish_on(
+        &self,
+        request: ModelStreamRequest,
+        admission: &dyn GenerationAdmission,
+        cancel: CancellationToken,
+        transport: Transport,
+        permit_switch: bool,
+        io: IoScope,
+    ) -> Result<ModelStream, EstablishError> {
+        establish_trusted(
+            self.profile(),
+            request,
+            admission,
+            cancel,
+            transport,
+            |dispatch| async move {
+                no_continuation(&dispatch)?;
+                let lowered = self
+                    .lower(&dispatch.prepared, transport)
+                    .map_err(before_send)?;
+                let mut owned = HeaderMap::new();
+                if let Some(name) = &self.options.affinity_header {
+                    let affinity =
+                        ModelAffinity::from_thread(&dispatch.prepared.history().scope.thread_id)
+                            .to_string();
+                    owned.insert(
+                        name.clone(),
+                        HeaderValue::from_str(&affinity).map_err(|_| {
+                            before_send(projection_failure("invalid_affinity_header"))
+                        })?,
+                    );
+                }
+                let decoder = Decoder::Responses(ResponsesDecoder::new(
+                    dispatch.prepared.output(),
+                    self.options.public_encrypted_reasoning.clone(),
+                ));
+                let wire = match transport {
+                    Transport::Http => {
+                        self.common
+                            .sse(&dispatch, &lowered.body, Some(&lowered), &owned, io)
+                            .await?
+                    }
+                    Transport::WebSocket => self
+                        .ws(&dispatch, &lowered.body, &owned, io)
+                        .await
+                        .map_err(|mut error| {
+                            if !permit_switch
+                                && error.disposition == DispatchFailure::ReplayableNeverStarted
+                            {
+                                error.disposition =
+                                    DispatchFailure::Rejected(Rejection::Availability);
+                            }
+                            error
+                        })?,
+                    Transport::InMemory => {
+                        return Err(before_send(projection_failure("unsupported_transport")));
+                    }
+                };
+                open(wire, decoder, transport, Some(&lowered)).await
+            },
+        )
+        .await
+    }
+
+    async fn ws(
+        &self,
+        dispatch: &DispatchRequest,
+        body: &Value,
+        owned: &HeaderMap,
+        io: IoScope,
+    ) -> Result<Wire, DispatchError> {
+        let endpoint = self
+            .websocket
+            .as_ref()
+            .ok_or_else(|| before_send(projection_failure("unsupported_transport")))?;
+        let auth = authorize_headers(endpoint, dispatch, self.common.auth.as_ref(), &io).await?;
+        let headers = headers(&dispatch.prepared, &auth, owned)?;
+        let session = projection_digest(
+            b"owlagent:openai-websocket-lane:v1\0",
+            &(
+                dispatch.prepared.history().scope.clone(),
+                dispatch.prepared.settings(),
+                dispatch.prepared.instructions(),
+                dispatch.prepared.tools(),
+                dispatch.prepared.output(),
+                dispatch.prepared.headers(),
+            ),
+        )
+        .map_err(before_send)?;
+        let key = SocketKey {
+            credential_scope: auth.scope,
+            credential_revision: auth.revision,
+            session,
+        };
+        let mut socket = self.lane.checkout(key, dispatch.cancel.clone())?;
+        let body = serde_json::to_string(body)
+            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
+        socket
+            .connect(&self.common.client, endpoint, headers, &io)
+            .await?;
+        socket.send(dispatch, body, &io).await?;
+        Ok(Wire::WebSocket {
+            socket: Box::new(socket),
+            io,
+            remaining: endpoint.limits.total_bytes,
+        })
+    }
+}
+
+impl Model for OpenAiResponses {
+    fn profile(&self) -> &ModelProfile {
+        &self.common.profile
+    }
+
+    fn stream<'a>(
+        &'a self,
+        mut request: ModelStreamRequest,
+        admission: &'a dyn GenerationAdmission,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+        Box::pin(async move {
+            let transport = self.transport(&request.prepared);
+            let io = IoScope::new(self.common.http.limits, cancel.clone());
+            let can_switch = self.options.transport == ResponsesTransport::PreferWsAllowHttp
+                && request.prepared.settings().transport.is_none()
+                && request.prepared.profile().capabilities.http == Support::Yes
+                && matches!(request.path, GenerationPath::NewGeneration(_))
+                && request.authorize_reuse.is_some();
+            let replay = can_switch.then(|| {
+                (
+                    request.prepared.clone(),
+                    request.binding.clone(),
+                    request.limits,
+                    request.authorize_reuse.take(),
+                )
+            });
+            match self
+                .establish_on(
+                    request,
+                    admission,
+                    cancel.clone(),
+                    transport,
+                    can_switch,
+                    io.clone(),
+                )
+                .await
+            {
+                Err(mut error) => {
+                    if let Some((prepared, binding, limits, authorize_reuse)) = replay
+                        && !cancel.is_cancelled()
+                        && let Some(proof) = error.reuse.take()
+                    {
+                        return self
+                            .establish_on(
+                                ModelStreamRequest {
+                                    prepared,
+                                    binding,
+                                    limits,
+                                    authorize_reuse,
+                                    path: GenerationPath::ReuseVerifiedPreDispatch(proof),
+                                },
+                                admission,
+                                cancel,
+                                Transport::Http,
+                                false,
+                                io,
+                            )
+                            .await;
+                    }
+                    error.release_reuse(&cancel).await;
+                    Err(error)
+                }
+                Ok(stream) => Ok(stream),
+            }
+        })
+    }
+
+    fn repair_projection(
+        &self,
+        original: &PreparedModelRequest,
+        rejection: Rejection,
+    ) -> Option<PreparedModelRequest> {
+        let transport = self.transport(original);
+        let before = self.lower(original, transport).ok()?;
+        let next = match rejection {
+            Rejection::InputCount { max } => self.trim(original, &before, max, transport)?,
+            Rejection::InvalidLocator {
+                target: LocatorTarget::Predecessor,
+            } if original.settings().predecessor.is_none() && !before.automatic_prefix => {
+                return None;
+            }
+            _ => original.exact_repair(rejection)?,
+        };
+        let after = self.lower(&next, transport).ok()?;
+        (before.body != after.body).then_some(next)
+    }
+}
+
+impl OpenAiResponses {
+    fn trim(
+        &self,
+        original: &PreparedModelRequest,
+        before: &ResponsesRequest,
+        max: Option<usize>,
+        transport: Transport,
+    ) -> Option<PreparedModelRequest> {
+        let mut eligible: Vec<_> = before
+            .sources
+            .iter()
+            .filter_map(|source| match source {
+                InputSource::Overlay(index) => original
+                    .overlays()
+                    .get(index)
+                    .filter(|overlay| overlay.stale && overlay.replaceable)
+                    .map(|overlay| (*index, overlay.priority)),
+                _ => None,
+            })
+            .collect();
+        eligible.sort_unstable_by_key(|&(index, priority)| (priority, std::cmp::Reverse(index)));
+        let mut removed = BTreeSet::new();
+        for (index, _) in eligible {
+            removed.insert(index);
+            if let Some(max) = max {
+                let projection = original.without_overlays(&removed);
+                let after = self.lower(&projection, transport).ok()?;
+                if after.sources.len() <= max && after.sources.len() < before.sources.len() {
+                    return Some(projection);
+                }
+            }
+        }
+        if max.is_some() || removed.is_empty() {
+            return None;
+        }
+        let projection = original.without_overlays(&removed);
+        let after = self.lower(&projection, transport).ok()?;
+        (after.sources.len() < before.sources.len()).then_some(projection)
+    }
+}
+
+#[derive(Clone)]
+pub struct ChatCompletionsOptions {
+    pub include_usage: bool,
+    /// Name of a compatibility delta property containing private reasoning text.
+    pub private_reasoning_field: Option<String>,
+}
+
+impl Default for ChatCompletionsOptions {
+    fn default() -> Self {
+        Self {
+            include_usage: true,
+            private_reasoning_field: None,
+        }
+    }
+}
+
+pub struct OpenAiChatCompletions {
+    common: Connection,
+    options: ChatCompletionsOptions,
+}
+
+impl OpenAiChatCompletions {
+    /// # Errors
+    /// Rejects an invalid HTTP endpoint, policy, or conflicting compatibility setting.
+    pub fn bind(
+        profile: ModelProfile,
+        url: &str,
+        options: ChatCompletionsOptions,
+        policy: &EndpointPolicy,
+        limits: TransportLimits,
+        auth: Arc<dyn AuthSource>,
+    ) -> Result<Self, SafeFailure> {
+        if profile.capabilities.http != Support::Yes
+            || options
+                .private_reasoning_field
+                .as_deref()
+                .is_some_and(|field| {
+                    matches!(
+                        field,
+                        "" | "content" | "refusal" | "role" | "tool_calls" | "function_call"
+                    )
+                })
+        {
+            return Err(projection_failure("invalid_chat_options"));
+        }
+        Ok(Self {
+            common: Connection::new(profile, url, policy, limits, auth)?,
+            options,
+        })
+    }
+}
+
+impl Model for OpenAiChatCompletions {
+    fn profile(&self) -> &ModelProfile {
+        &self.common.profile
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: ModelStreamRequest,
+        admission: &'a dyn GenerationAdmission,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+        Box::pin(establish_trusted(
+            self.profile(),
+            request,
+            admission,
+            cancel,
+            Transport::Http,
+            move |dispatch| async move {
+                no_continuation(&dispatch)?;
+                let body = lower::chat(&dispatch.prepared, self.options.include_usage)
+                    .map_err(before_send)?;
+                let decoder = Decoder::Chat(ChatDecoder::new(
+                    dispatch.prepared.output(),
+                    self.options.private_reasoning_field.clone(),
+                ));
+                let io = IoScope::new(self.common.http.limits, dispatch.cancel.clone());
+                let wire = self
+                    .common
+                    .sse(&dispatch, &body, None, &HeaderMap::new(), io)
+                    .await?;
+                open(wire, decoder, Transport::Http, None).await
+            },
+        ))
+    }
+}
+
+fn no_continuation(dispatch: &DispatchRequest) -> Result<(), DispatchError> {
+    if dispatch.continuation.is_some() {
+        Err(before_send(projection_failure(
+            "openai_continuation_unsupported",
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+use chat::ChatDecoder;
+use responses::ResponsesDecoder;
+
+enum Wire {
+    Single(Option<Frame>),
+    Sse(Box<SseReader>),
+    WebSocket {
+        socket: Box<WsLease>,
+        io: IoScope,
+        remaining: usize,
+    },
+}
+
+enum Frame {
+    Json(Value),
+    ChatDone,
+}
+
+impl Wire {
+    async fn next(&mut self) -> Result<Option<Frame>, SafeFailure> {
+        let (event, text) = match self {
+            Self::Single(frame) => return Ok(frame.take()),
+            Self::Sse(reader) => {
+                let Some(frame) = reader.next_frame().await? else {
+                    return Ok(None);
+                };
+                (frame.event, frame.data)
+            }
+            Self::WebSocket {
+                socket,
+                io,
+                remaining,
+            } => {
+                let Some(data) = socket.next_text(io).await? else {
+                    return Ok(None);
+                };
+                *remaining = remaining
+                    .checked_sub(data.len())
+                    .ok_or_else(|| protocol("provider_response_limit"))?;
+                (None, data)
+            }
+        };
+        if text == "[DONE]" {
+            return Ok(Some(Frame::ChatDone));
+        }
+        let mut value: Value =
+            serde_json::from_str(&text).map_err(|_| protocol("provider_invalid_json"))?;
+        if let Some(event) = event.filter(|event| !matches!(event.as_str(), "" | "message")) {
+            if let Some(kind) = value["type"].as_str() {
+                if kind != event {
+                    return Err(protocol("provider_conflicting_sse_event"));
+                }
+            } else if let Some(object) = value.as_object_mut() {
+                object.insert("type".into(), Value::String(event));
+            }
+        }
+        Ok(Some(Frame::Json(value)))
+    }
+}
+
+enum Decoder {
+    Responses(ResponsesDecoder),
+    Chat(ChatDecoder),
+}
+
+impl Decoder {
+    fn decode(&mut self, frame: Frame, events: &mut events::Events) {
+        let result = match (self, frame) {
+            (Self::Responses(decoder), Frame::Json(value)) => decoder.step(&value, events),
+            (Self::Chat(decoder), Frame::Json(value)) => decoder.step(&value, events),
+            (Self::Chat(decoder), Frame::ChatDone) => decoder.done(events),
+            (Self::Responses(_), Frame::ChatDone) => Err(protocol("openai_unexpected_done_marker")),
+        };
+        if let Err(error) = result {
+            events.push_back(ProviderEvent::Interrupted(error));
+        }
+    }
+}
+
+struct StreamState {
+    wire: Wire,
+    decoder: Decoder,
+    events: events::Events,
+}
+
+async fn open(
+    mut wire: Wire,
+    mut decoder: Decoder,
+    transport: Transport,
+    lowered: Option<&ResponsesRequest>,
+) -> Result<DispatchStream, DispatchError> {
+    let first = wire
+        .next()
+        .await
+        .map_err(after_send)?
+        .ok_or_else(|| after_send(protocol("missing_terminal_frame")))?;
+    if let Frame::Json(value) = &first
+        && leading_rejection(value)
+        && let Some(rejection) = rejection::classify(None, value, lowered)
+    {
+        return Err(rejection::error(Some(rejection)));
+    }
+    if let Wire::WebSocket { socket, .. } = &wire
+        && let Some(previous) = socket.previous_response()
+    {
+        let current = match &first {
+            Frame::Json(value)
+                if matches!(
+                    value["type"].as_str(),
+                    Some("response.created" | "response.in_progress")
+                ) =>
+            {
+                value["response"]["id"].as_str()
+            }
+            _ => None,
+        };
+        if current.is_none_or(|id| id.is_empty() || id == previous) {
+            return Err(after_send(protocol("openai_websocket_stale_lane")));
+        }
+    }
+    let mut events = events::Events::new();
+    decoder.decode(first, &mut events);
+    let initial = match events.front() {
+        Some(ProviderEvent::Metadata { update, usage }) => {
+            Some((update.clone(), usage.as_deref().cloned()))
+        }
+        _ => None,
+    };
+    let on_complete = match &wire {
+        Wire::WebSocket { socket, .. } => {
+            Some(Box::new(socket.completion_ack()) as Box<dyn FnOnce() + Send>)
+        }
+        Wire::Sse(_) | Wire::Single(_) => None,
+    };
+    let source = futures_util::stream::unfold(
+        StreamState {
+            wire,
+            decoder,
+            events,
+        },
+        |mut state| async move {
+            loop {
+                if let Some(event) = state.events.pop_front() {
+                    if let (
+                        ProviderEvent::Finished {
+                            reason: FinishReason::Stop | FinishReason::ToolRequest,
+                            ..
+                        },
+                        Wire::WebSocket { socket, .. },
+                        Decoder::Responses(decoder),
+                    ) = (&event, &mut state.wire, &state.decoder)
+                        && let Some(id) = decoder.response_id()
+                    {
+                        socket.completed(id);
+                    }
+                    return Some((event, state));
+                }
+                match state.wire.next().await {
+                    Ok(Some(frame)) => state.decoder.decode(frame, &mut state.events),
+                    Ok(None) => return None,
+                    Err(failure) => return Some((ProviderEvent::Interrupted(failure), state)),
+                }
+            }
+        },
+    );
+    let mut opened = DispatchStream::new(source, transport);
+    if let Some((metadata, usage)) = initial {
+        opened.initial_metadata = metadata;
+        opened.initial_usage = usage;
+    }
+    opened.on_complete = on_complete;
+    Ok(opened)
+}
+
+fn leading_rejection(value: &Value) -> bool {
+    (value["type"] == "error" || (value["type"].is_null() && value["error"].is_object()))
+        && [
+            "id", "model", "usage", "response", "item", "output", "choices",
+        ]
+        .into_iter()
+        .all(|field| value[field].is_null())
+}
