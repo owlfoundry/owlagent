@@ -1,9 +1,17 @@
-use std::{collections::BTreeMap, future::Future};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use owlagent_core::{
     CallDisposition, CallKey, CallReply, Content, EffectDisposition, ErrorKind, OutputCallPart,
     OutputSettlement, ResponsePart, RetryPromptSource, SafeFailure, ToolCallPart, ToolReturnPart,
+    UnansweredCall,
 };
 use owlagent_model::{ModelFuture, NewGenerationReason};
 use serde_json::Value;
@@ -12,7 +20,7 @@ use super::{
     EnteredRun,
     bindings::{LiveRun, check_running, interrupted},
     driver::{RunDriver, StepEnd},
-    execution::returned,
+    execution::{returned, slot_reply},
     output,
     pipeline::{PreparedCall, json_arguments},
 };
@@ -27,7 +35,7 @@ use crate::{
 };
 
 struct Completion {
-    call: CallKey,
+    slot: UnansweredCall,
     correction_key: String,
     retry_limit: u32,
     required: bool,
@@ -37,10 +45,12 @@ struct Completion {
 type Pending = FuturesUnordered<ModelFuture<'static, Completion>>;
 
 #[derive(Default)]
-struct FunctionState {
+pub(super) struct FunctionState {
     pending: Pending,
-    ready: Vec<Completion>,
+    // An exhausted correction fences new sends, without cancelling any owner or in-flight effect.
+    pub(super) stop_dispatch: Arc<AtomicBool>,
     receipts: Vec<u64>,
+    replies: Vec<CallReply>,
     correction: bool,
     stopped: Option<SafeFailure>,
 }
@@ -70,8 +80,7 @@ impl RunDriver {
             ..Default::default()
         };
         for call in functions {
-            state.poll_ready();
-            self.fold_completions(live, &mut state)?;
+            self.fold_ready(live, &mut state)?;
             if state.stopped.is_none() {
                 state.stopped =
                     check_running(&live.cancellation, live.configuration.limits().deadline).err();
@@ -235,13 +244,19 @@ impl RunDriver {
             ),
         };
         let live = run.live();
+        // Review borrows the driver but does not use the correction budget or save cuts.
+        let mut corrections = std::mem::take(&mut self.tool_corrections);
         let prepared = pump(
-            &mut state.pending,
-            &mut state.ready,
+            live,
+            Some(state),
+            &mut corrections,
+            PumpPhase::Finish,
             self.prepare_call(live, target, call, requested, forwarded),
         )
-        .await?;
-        self.fold_completions(live, state)?;
+        .await;
+        self.tool_corrections = corrections;
+        self.commit_completions(state)?;
+        let prepared = prepared??;
         if state.stopped.is_some() {
             return self.settle_reply(skipped(&call.key));
         }
@@ -260,20 +275,17 @@ impl RunDriver {
                 self.settle_reply(reply)
             }
             PreparedCall::Invoke(invocation) => {
-                let wait = pump(
-                    &mut state.pending,
-                    &mut state.ready,
-                    self.admit_prepared(live, run.state(), *invocation),
-                )
-                .await?;
-                let call = call.key.clone();
+                let wait = self
+                    .admit_prepared(live, run.state(), *invocation, Some(state))
+                    .await?;
+                let slot = self.unanswered_slot(&call.key)?.clone();
                 let correction_key = format!("target:{}", target.identity);
                 let required = declaration.required;
                 let retry_limit = declaration.retry_limit;
                 state.pending.push(Box::pin(async move {
                     let (position, evidence) = wait.await;
                     Completion {
-                        call,
+                        slot,
                         correction_key,
                         retry_limit,
                         required,
@@ -281,7 +293,7 @@ impl RunDriver {
                         evidence,
                     }
                 }));
-                self.fold_completions(live, state)
+                Ok(())
             }
         }
     }
@@ -298,31 +310,8 @@ impl RunDriver {
             RetryPromptSource::Validator,
             "Correct the arguments for this tool call and try again.",
         );
-        let reply = self.charge_correction(reply, target, limit, state);
+        let reply = state.charge_correction(&mut self.tool_corrections, reply, target, limit);
         self.settle_reply(reply)
-    }
-
-    fn charge_correction(
-        &mut self,
-        reply: CallReply,
-        target: &str,
-        limit: u32,
-        state: &mut FunctionState,
-    ) -> CallReply {
-        let count = self.tool_corrections.entry(target.to_owned()).or_default();
-        if *count < limit {
-            *count += 1;
-            state.correction = true;
-            reply
-        } else {
-            let error = failure(
-                ErrorKind::ToolOrExecution,
-                "tool_retry_limit",
-                "The tool correction budget is exhausted.",
-            );
-            state.stopped.get_or_insert_with(|| error.clone());
-            returned(reply.call().clone(), CallDisposition::Failed(error))
-        }
     }
 
     async fn drain_batch(
@@ -331,68 +320,25 @@ impl RunDriver {
         state: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
         while let Some(result) = state.pending.next().await {
-            state.ready.push(result);
-            self.fold_completions(live, state)?;
+            state.observe(live, &mut self.tool_corrections, result);
+            self.commit_completions(state)?;
         }
-        self.fold_completions(live, state)
+        Ok(())
     }
 
-    fn fold_completions(
+    fn fold_ready(&mut self, live: &LiveRun, state: &mut FunctionState) -> Result<(), SafeFailure> {
+        while let Some(Some(result)) = state.pending.next().now_or_never() {
+            state.observe(live, &mut self.tool_corrections, result);
+            self.commit_completions(state)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_completions(
         &mut self,
-        live: &LiveRun,
-        state: &mut FunctionState,
+        batch: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
-        for Completion {
-            call,
-            correction_key,
-            retry_limit,
-            required,
-            position,
-            evidence,
-        } in std::mem::take(&mut state.ready)
-        {
-            let mut reply = self.slot_resolution(live, &call, &[position])?;
-            let owner = live
-                .execution
-                .ordering
-                .as_ref()
-                .expect("admitted with Thread ordering")
-                .entry(position)
-                .owner;
-            let receipt = matches!(
-                &reply,
-                CallReply::Return(ToolReturnPart {
-                    disposition: CallDisposition::Retained { .. },
-                    ..
-                })
-            );
-            if receipt {
-                state.receipts.push(position);
-            }
-            let stop = if receipt
-                && !required
-                && matches!(owner, ExecutionOwner::Runtime | ExecutionOwner::Settled)
-            {
-                None
-            } else if matches!(
-                owner,
-                ExecutionOwner::Unowned | ExecutionOwner::AdmissionUnknown
-            ) || matches!(
-                evidence.disposition,
-                EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
-            ) {
-                Some(unresolved_effect())
-            } else if matches!(reply, CallReply::Retry { .. }) {
-                reply = self.charge_correction(reply, &correction_key, retry_limit, state);
-                None
-            } else if required {
-                blocking_failure(&reply)
-            } else {
-                None
-            };
-            if state.stopped.is_none() {
-                state.stopped = stop;
-            }
+        for reply in batch.replies.drain(..) {
             self.settle_reply(reply)?;
         }
         Ok(())
@@ -400,6 +346,93 @@ impl RunDriver {
 }
 
 impl FunctionState {
+    fn charge_correction(
+        &mut self,
+        corrections: &mut BTreeMap<String, u32>,
+        reply: CallReply,
+        target: &str,
+        limit: u32,
+    ) -> CallReply {
+        let count = corrections.entry(target.to_owned()).or_default();
+        if *count < limit {
+            *count += 1;
+            self.correction = true;
+            reply
+        } else {
+            let error = failure(
+                ErrorKind::ToolOrExecution,
+                "tool_retry_limit",
+                "The tool correction budget is exhausted.",
+            );
+            self.stop_dispatch.store(true, Ordering::SeqCst);
+            self.stopped.get_or_insert_with(|| error.clone());
+            returned(reply.call().clone(), CallDisposition::Failed(error))
+        }
+    }
+
+    fn observe(
+        &mut self,
+        live: &LiveRun,
+        corrections: &mut BTreeMap<String, u32>,
+        completed: Completion,
+    ) {
+        let Completion {
+            slot,
+            correction_key,
+            retry_limit,
+            required,
+            position,
+            evidence,
+        } = completed;
+        let mut reply = slot_reply(live, slot, Some(&[position]));
+        let owner = live
+            .execution
+            .ordering
+            .as_ref()
+            .expect("admitted with Thread ordering")
+            .entry(position)
+            .owner;
+        let receipt = matches!(
+            &reply,
+            CallReply::Return(ToolReturnPart {
+                disposition: CallDisposition::Retained { .. },
+                ..
+            })
+        );
+        if receipt {
+            self.receipts.push(position);
+        }
+        let stop = if receipt
+            && !required
+            && matches!(owner, ExecutionOwner::Runtime | ExecutionOwner::Settled)
+        {
+            None
+        } else if matches!(
+            owner,
+            ExecutionOwner::Unowned | ExecutionOwner::AdmissionUnknown
+        ) || matches!(
+            evidence.disposition,
+            EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
+        ) {
+            Some(unresolved_effect())
+        } else if matches!(reply, CallReply::Retry { .. }) {
+            reply = self.charge_correction(corrections, reply, &correction_key, retry_limit);
+            None
+        } else if required {
+            blocking_failure(&reply)
+        } else {
+            None
+        };
+        if self.stopped.is_none() {
+            self.stopped = stop;
+        }
+        self.replies.push(reply);
+    }
+
+    pub(super) fn stopped(&self) -> Option<&SafeFailure> {
+        self.stopped.as_ref()
+    }
+
     fn recheck_receipts(&mut self, live: &LiveRun) {
         if self.stopped.is_none() && !self.receipts.is_empty() {
             let ordering = live
@@ -417,28 +450,46 @@ impl FunctionState {
             }
         }
     }
-
-    fn poll_ready(&mut self) {
-        while let Some(Some(result)) = self.pending.next().now_or_never() {
-            self.ready.push(result);
-        }
-    }
 }
 
-/// Poll owned foreground operations during later preparation/admission, without a second driver.
-async fn pump<T>(
-    pending: &mut Pending,
-    completed: &mut Vec<Completion>,
+pub(super) enum PumpPhase {
+    WaitForBinding,
+    AdmitOwner,
+    Finish,
+}
+
+/// Fold authoritative evidence and fence dispatch before polling another owner. The driver
+/// commits the replies after the phase, when its exclusive borrow (review or ACK) ends.
+pub(super) async fn pump<T>(
+    live: &LiveRun,
+    batch: Option<&mut FunctionState>,
+    corrections: &mut BTreeMap<String, u32>,
+    phase: PumpPhase,
     future: impl Future<Output = T>,
-) -> T {
+) -> Result<T, SafeFailure> {
+    let Some(batch) = batch else {
+        return Ok(future.await);
+    };
     let mut future = std::pin::pin!(future);
+    let mut started = false;
     loop {
+        if let Some(error) = batch.stopped() {
+            match phase {
+                PumpPhase::WaitForBinding => return Err(error.clone()),
+                // Never drop an in-flight runtime admission; reconcile its owner first.
+                PumpPhase::AdmitOwner if !started => return Err(error.clone()),
+                PumpPhase::AdmitOwner | PumpPhase::Finish => (),
+            }
+        }
         tokio::select! {
             biased;
-            result = pending.next(), if !pending.is_empty() => {
-                if let Some(result) = result { completed.push(result); }
+            Some(completed) = batch.pending.next(), if !batch.pending.is_empty() => {
+                batch.observe(live, corrections, completed);
             },
-            result = &mut future => return result,
+            result = std::future::poll_fn(|cx| {
+                started = true;
+                future.as_mut().poll(cx)
+            }) => return Ok(result),
         }
     }
 }

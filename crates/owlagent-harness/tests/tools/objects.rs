@@ -121,6 +121,11 @@ async fn export(
     (store, export, uri.to_string())
 }
 
+pub(super) async fn counted_export() -> (impl Fn() -> usize, ObjectExport, String) {
+    let (store, export, uri) = export(Fault::None, 1024, false).await;
+    (move || store.reads.load(Ordering::SeqCst), export, uri)
+}
+
 #[derive(Deserialize, Serialize)]
 struct Arguments {
     field: String,

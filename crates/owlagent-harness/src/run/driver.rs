@@ -465,6 +465,16 @@ impl RunDriver {
         capabilities: &CapabilityState,
         frontier: Frontier,
     ) -> Result<Option<PublicationReceipt>, SafeFailure> {
+        let cut = self.cut_state(live, capabilities, frontier);
+        self.publish_cut(live, cut).await
+    }
+
+    pub(super) fn cut_state(
+        &mut self,
+        live: &LiveRun,
+        capabilities: &CapabilityState,
+        frontier: Frontier,
+    ) -> HarnessState {
         let usage = self
             .recovery
             .lock()
@@ -498,6 +508,14 @@ impl RunDriver {
         state.withdrawn_inputs.clone_from(&self.withdrawn_inputs);
         state.extensions.clone_from(&self.extensions);
         state.companions.clone_from(&self.companions);
+        state
+    }
+
+    pub(super) async fn publish_cut(
+        &mut self,
+        live: &LiveRun,
+        state: HarnessState,
+    ) -> Result<Option<PublicationReceipt>, SafeFailure> {
         match self
             .boundary
             .deliver(live, state, self.incorporated.clone(), self.sequence)

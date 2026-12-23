@@ -2,7 +2,9 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use owlagent_core::{CallReply, EffectDisposition, RetryPromptSource, TerminalEffectOutcome};
 use owlagent_harness::{
+    checkpoint::BoundaryKind,
     run::RunIdentity,
+    testing::{CutFault, TestCheckpoints},
     tools::{EffectEvidence, EffectGate, EffectIntent, EffectOwner, GateDecision},
 };
 use owlagent_model::ModelFuture;
@@ -140,6 +142,216 @@ async fn gate_retry_spends_the_actual_target_budget_and_suppresses_every_output(
             );
             super::sdk::assert_valid_cut_and_public_history(&result);
         }
+    }
+}
+
+struct ExhaustedBatchGate {
+    core: Arc<TestExecution>,
+    sibling_dispatched: bool,
+    checkpoints: Option<Arc<TestCheckpoints>>,
+    sibling_ready: tokio::sync::Notify,
+    release_sibling: tokio::sync::Notify,
+}
+
+impl EffectGate for ExhaustedBatchGate {
+    fn before_effect<'a>(
+        &'a self,
+        intent: &'a EffectIntent,
+    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+        Box::pin(async move {
+            if intent.effect.method == "correct" {
+                if let Some(checkpoints) = &self.checkpoints {
+                    checkpoints.wait_for_pause().await;
+                } else {
+                    self.sibling_ready.notified().await;
+                }
+                self.release_sibling.notify_one();
+                return CorrectBeforeDispatch.before_effect(intent).await;
+            }
+            assert_eq!(intent.effect.method, "store");
+            if !self.sibling_dispatched {
+                if let Some(checkpoints) = &self.checkpoints {
+                    checkpoints.fault_next(BoundaryKind::BeforeEffect, CutFault::Pause);
+                }
+                self.sibling_ready.notify_one();
+                self.release_sibling.notified().await;
+            }
+            self.core.before_effect(intent).await
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        intent: &'a EffectIntent,
+        evidence: EffectEvidence,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async move {
+            let result = self.core.record(intent, evidence).await;
+            if let Some(checkpoints) = &self.checkpoints {
+                checkpoints.resume_publish();
+            }
+            result
+        })
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        caller: &'a RunIdentity,
+        intent: &'a EffectIntent,
+    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+        self.core.reconcile(caller, intent)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_gate_retry_stops_pending_dispatch_but_keeps_started_sibling_result() {
+    for (sibling_dispatched, checkpoint_wait) in [(false, false), (true, false), (false, true)] {
+        let (reads, export, uri) = super::objects::counted_export().await;
+        let execution = Arc::new(TestExecution::default());
+        let mut correct = ToolDeclaration::new("correct", json!({"type":"object"}));
+        correct.retry_limit = 0;
+        let never = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut turn = vec![
+            call(0, "answer", true),
+            close(0, &json!({"answer":"not selected"})),
+            call(1, "correct", false),
+            close(1, &json!({})),
+            call(2, "store", false),
+            close(2, &json!({"field":uri})),
+            call(3, "answer", true),
+            close(3, &json!({"answer":"also not selected"})),
+        ];
+        if checkpoint_wait {
+            turn.extend([call(4, "later", false), close(4, &json!({}))]);
+        }
+        turn.push(finish(FinishReason::ToolRequest));
+        let model = model([turn]);
+        let host = TestHost::new(model.clone()).with_execution(execution.clone(), false);
+        let gate = Arc::new(ExhaustedBatchGate {
+            core: execution.clone(),
+            sibling_dispatched,
+            checkpoints: checkpoint_wait.then(|| host.checkpoints()),
+            sibling_ready: tokio::sync::Notify::new(),
+            release_sibling: tokio::sync::Notify::new(),
+        });
+        let agent = builder()
+            .output(output_contract())
+            .tool(counting_tool(correct, &never, true))
+            .tool(counting_tool(
+                ToolDeclaration::new("later", json!({"type":"object"})),
+                &never,
+                true,
+            ))
+            .tool(object_sibling(&calls, &gate))
+            .build()
+            .unwrap();
+        let bindings = if checkpoint_wait {
+            host.checkpoint_bindings()
+        } else {
+            host.bindings()
+        };
+        let result = agent
+            .run(
+                (),
+                input(),
+                bindings
+                    .0
+                    .with_effect_gate(gate)
+                    .with_tool_object_export(export),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_retry_limit"),
+            "dispatched={sibling_dispatched}, checkpoint_wait={checkpoint_wait}, outcome={:?}, replies={:?}",
+            result.outcome.disposition(),
+            reply_group(&result, 0)
+        );
+        assert_eq!(model.received().len(), 1);
+        assert_eq!(never.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(sibling_dispatched)
+        );
+        assert_eq!(reads(), usize::from(sibling_dispatched));
+        let replies = reply_group(&result, 0);
+        for output in [&replies[0], &replies[3]] {
+            assert_eq!(
+                disposition(output),
+                &CallDisposition::Output(OutputSettlement::Suppressed)
+            );
+        }
+        let ledger = execution
+            .ordering(&result.history.scope.thread_id)
+            .snapshot();
+        if checkpoint_wait {
+            assert_eq!(
+                ledger.entries[2].operations[0].disposition,
+                Some(EffectDisposition::NotDispatched)
+            );
+        }
+        assert_sibling_result(
+            &replies[2],
+            ledger.entries[1].operations[0].disposition,
+            sibling_dispatched,
+        );
+    }
+}
+
+fn object_sibling(calls: &Arc<AtomicUsize>, gate: &Arc<ExhaustedBatchGate>) -> Tool<()> {
+    let mut sibling = ToolDeclaration::new("store", json!({"type":"object"}));
+    sibling.supports_object_refs = true;
+    let invoke = calls.clone();
+    let handler_gate = gate.clone();
+    Tool::standalone(
+        sibling,
+        |args| {
+            serde_json::from_value::<BTreeMap<String, String>>(args).map_err(|_| failure("decode"))
+        },
+        Some(|args: &mut BTreeMap<String, String>, visit| {
+            visit(args.get_mut("field").unwrap());
+        }),
+        move |args, _| {
+            invoke.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(args["field"], "YWJjZGVmZ2hpamtsbW5v");
+            let gate = handler_gate.clone();
+            Box::pin(async move {
+                assert!(gate.sibling_dispatched);
+                gate.sibling_ready.notify_one();
+                gate.release_sibling.notified().await;
+                Ok(())
+            })
+        },
+        |()| Ok(vec![Content::Text("sibling returned".into())]),
+    )
+}
+
+fn assert_sibling_result(
+    reply: &RequestPart,
+    effect: Option<EffectDisposition>,
+    sibling_dispatched: bool,
+) {
+    if sibling_dispatched {
+        assert_eq!(
+            effect,
+            Some(EffectDisposition::Terminal {
+                outcome: TerminalEffectOutcome::Succeeded
+            })
+        );
+        assert!(
+            matches!(reply, RequestPart::ToolReturn(part) if part.disposition == CallDisposition::Returned && part.content == [Content::Text("sibling returned".into())])
+        );
+    } else {
+        assert_eq!(effect, Some(EffectDisposition::NotDispatched));
+        assert!(matches!(
+            disposition(reply),
+            CallDisposition::Interrupted {
+                effect: EffectDisposition::NotDispatched,
+                ..
+            } | CallDisposition::Skipped { .. }
+        ));
     }
 }
 

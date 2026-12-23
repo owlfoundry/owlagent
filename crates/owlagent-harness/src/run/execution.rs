@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -15,6 +18,7 @@ use tokio::sync::oneshot;
 
 use super::{
     EnteredRun, RunAuthority, RunIdentity, RunUse,
+    batch::{FunctionState, PumpPhase, pump},
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
 };
@@ -68,6 +72,7 @@ struct OperationTask {
     position: u64,
     authority: Arc<RunAuthority>,
     enclosing_run: Option<CancellationToken>,
+    stop_dispatch: Option<Arc<AtomicBool>>,
     materialize: Materialize,
     authorize: DispatchCheck,
     authorize_objects: Option<DispatchCheck>,
@@ -112,7 +117,8 @@ impl RunDriver {
         let mut pending = batch.invocations.into_iter().peekable();
         while let Some(invocation) = pending.next() {
             let call = invocation.effect.owner.call().cloned();
-            let result = Box::pin(self.admit_prepared(run.live(), run.state(), invocation)).await;
+            let result =
+                Box::pin(self.admit_prepared(run.live(), run.state(), invocation, None)).await;
             match result {
                 Ok(wait) => {
                     let (position, evidence) = wait.await;
@@ -166,6 +172,7 @@ impl RunDriver {
         live: &LiveRun,
         state: &crate::capability::CapabilityState,
         invocation: PreparedInvocation,
+        mut batch: Option<&mut FunctionState>,
     ) -> Result<ForegroundWait, SafeFailure> {
         let PreparedInvocation {
             effect,
@@ -206,7 +213,19 @@ impl RunDriver {
             }
             Ok(Reservation::New(position)) => position,
         };
-        let gate = match wait_for_gate_binding(live, &ordering, &admission.effect, position).await {
+        let gate = pump(
+            live,
+            batch.as_deref_mut(),
+            &mut self.tool_corrections,
+            PumpPhase::WaitForBinding,
+            wait_for_gate_binding(live, &ordering, &admission.effect, position),
+        )
+        .await
+        .flatten();
+        if let Some(batch) = batch.as_deref_mut() {
+            self.commit_completions(batch)?;
+        }
+        let gate = match gate {
             Ok(gate) => gate,
             Err(error) => {
                 drain(cleanup).await;
@@ -227,12 +246,15 @@ impl RunDriver {
             position,
             authority: live.authority.clone(),
             enclosing_run: enclosing.as_ref().map(|_| live.cancellation.clone()),
+            stop_dispatch: batch.as_deref().map(|batch| batch.stop_dispatch.clone()),
             materialize,
             authorize,
             authorize_objects,
             cleanup,
         };
-        let scope = OwnedInvocation::new(move |lease| Box::pin(task.execute(activation, lease)));
+        let mut scope = Some(OwnedInvocation::new(move |lease| {
+            Box::pin(task.execute(activation, lease))
+        }));
         let runtime = live.execution.runtime.as_deref().filter(|_| {
             transferable
                 && release_at.is_some()
@@ -245,7 +267,28 @@ impl RunDriver {
                     }
                 )
         });
-        let owner = select_owner(live, &ordering, position, &admission, scope, runtime).await;
+        let owner = pump(
+            live,
+            batch.as_deref_mut(),
+            &mut self.tool_corrections,
+            PumpPhase::AdmitOwner,
+            async {
+                select_owner(
+                    live,
+                    &ordering,
+                    position,
+                    &admission,
+                    scope.take().expect("unoffered invocation"),
+                    runtime,
+                )
+                .await
+            },
+        )
+        .await
+        .unwrap_or_else(|_| Owner::Refused(scope.take()));
+        if let Some(batch) = batch.as_deref_mut() {
+            self.commit_completions(batch)?;
+        }
         let owner = match owner {
             Owner::Run(_) | Owner::Runtime(_) => {
                 if let Owner::Runtime(control) = &owner
@@ -255,7 +298,7 @@ impl RunDriver {
                     *execution = Some(control.execution.clone());
                 }
                 if let Err(error) = self
-                    .activate_effect(live, state, &admission.effect, start)
+                    .activate_effect(live, state, &admission.effect, start, batch)
                     .await
                 {
                     if let Owner::Run(scope) = owner {
@@ -306,12 +349,33 @@ impl RunDriver {
         state: &crate::capability::CapabilityState,
         effect: &Arc<EffectFrontier>,
         start: oneshot::Sender<EffectIntent>,
+        mut batch: Option<&mut FunctionState>,
     ) -> Result<(), SafeFailure> {
         self.note_operation(effect)?;
+        if batch.as_deref().and_then(FunctionState::stopped).is_some() {
+            return Ok(());
+        }
         let cut = Frontier::BeforeEffect {
             effect: Box::new((**effect).clone()),
         };
-        let receipt = self.save(live, state, cut).await?;
+        let cut = self.cut_state(live, state, cut);
+        let mut corrections = std::mem::take(&mut self.tool_corrections);
+        let receipt = pump(
+            live,
+            batch.as_deref_mut(),
+            &mut corrections,
+            PumpPhase::Finish,
+            self.publish_cut(live, cut),
+        )
+        .await;
+        self.tool_corrections = corrections;
+        if let Some(batch) = batch {
+            self.commit_completions(batch)?;
+            if batch.stopped().is_some() {
+                return Ok(());
+            }
+        }
+        let receipt = receipt??;
         if live
             .configuration
             .requires_boundary(BoundaryKind::BeforeEffect)
@@ -364,20 +428,27 @@ impl RunDriver {
         self.settle_reply(reply)
     }
 
-    pub(super) fn slot_resolution(
+    fn slot_resolution(
         &self,
         live: &LiveRun,
         call: &CallKey,
         positions: &[u64],
     ) -> Result<CallReply, SafeFailure> {
+        Ok(slot_reply(
+            live,
+            self.unanswered_slot(call)?.clone(),
+            Some(positions),
+        ))
+    }
+
+    pub(super) fn unanswered_slot(&self, call: &CallKey) -> Result<&UnansweredCall, SafeFailure> {
         let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &self.history_evidence else {
             return Err(state_failure("prepared_history_invalid"));
         };
-        let slot = unanswered
+        unanswered
             .iter()
             .find(|slot| &slot.key == call)
-            .ok_or_else(|| state_failure("prepared_history_invalid"))?;
-        Ok(slot_reply(live, slot.clone(), Some(positions)))
+            .ok_or_else(|| state_failure("prepared_history_invalid"))
     }
 
     pub(super) fn settle_reply(&mut self, reply: CallReply) -> Result<(), SafeFailure> {
@@ -505,7 +576,11 @@ impl RunDriver {
     }
 }
 
-fn slot_reply(live: &LiveRun, slot: UnansweredCall, positions: Option<&[u64]>) -> CallReply {
+pub(super) fn slot_reply(
+    live: &LiveRun,
+    slot: UnansweredCall,
+    positions: Option<&[u64]>,
+) -> CallReply {
     let mut operations = slot.operations;
     let mut scoped_operations = 0;
     let mut covered = std::collections::BTreeSet::new();
@@ -973,6 +1048,7 @@ impl OperationTask {
             position,
             authority,
             enclosing_run,
+            stop_dispatch,
             materialize,
             authorize,
             authorize_objects,
@@ -1012,7 +1088,12 @@ impl OperationTask {
                     .as_ref()
                     .is_none_or(|token| !token.is_cancelled())
         };
-        let mut evidence = if current() {
+        let dispatch_open = || {
+            stop_dispatch
+                .as_ref()
+                .is_none_or(|stop| !stop.load(Ordering::SeqCst))
+        };
+        let mut evidence = if current() && dispatch_open() {
             let answer = owner_wait(
                 &lease,
                 tokio::time::timeout(OWNER_CONTACT, gate.before_effect(&intent)),
@@ -1020,7 +1101,7 @@ impl OperationTask {
             .await;
             match answer {
                 Some(Ok(Ok(GateDecision::Permit(permit)))) => {
-                    let evidence = match permit.check(&intent, current) {
+                    let evidence = match permit.check(&intent, || current() && dispatch_open()) {
                         Err(disposition) => EffectEvidence::operation(disposition),
                         Ok(()) => match owner_wait(&lease, materialize()).await {
                             Some(Ok(dispatch)) => {
@@ -1031,6 +1112,7 @@ impl OperationTask {
                                             && authorize_objects
                                                 .as_ref()
                                                 .is_none_or(|check| check())
+                                            && dispatch_open()
                                     },
                                     || {
                                         dispatch(
