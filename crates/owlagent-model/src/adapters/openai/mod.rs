@@ -150,6 +150,8 @@ impl Connection {
             conversation.map_or(Ok(()), lower::ConversationDispatch::claim)
         })
         .await?;
+        #[cfg(feature = "oauth")]
+        attempt.note_authorization(&auth);
         let status = response.status();
         if status.is_redirection() {
             return Err(after_send(protocol("provider_redirect_denied")));
@@ -160,7 +162,7 @@ impl Connection {
                 return Unauthorized::read(
                     response,
                     self.http.limits.error_bytes,
-                    io,
+                    attempt,
                     conversation.is_none(),
                     ticket,
                     &auth.headers,
@@ -473,6 +475,8 @@ impl OpenAiResponses {
             ),
         )
         .map_err(before_send)?;
+        #[cfg(feature = "oauth")]
+        attempt.note_authorization(&auth);
         let key = SocketKey {
             credential_scope: auth.scope,
             credential_revision: auth.revision,

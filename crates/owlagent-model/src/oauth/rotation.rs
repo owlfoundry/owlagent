@@ -130,6 +130,7 @@ type GrantResult = Result<Arc<CredentialSet>, OAuthError>;
 #[derive(Default)]
 struct State {
     flight: Option<watch::Receiver<Option<GrantResult>>>,
+    settled: Option<GrantResult>,
     current: Option<Arc<CredentialSet>>,
     generation_floor: u64,
     retired_through: Option<u64>,
@@ -248,17 +249,51 @@ impl RotationOwner {
                 return Err(cancelled());
             }
             let mut flight = self.flight(rejected);
-            let result = tokio::select! {
+            tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(cancelled()),
                 result = flight.wait_for(Option::is_some) => result.map_err(|_| OAuthError::Reconcile)?.as_ref().expect("predicate checked").clone(),
             }?;
-            // A 401 can join a load-only flight that hasn't seen that rejection.
-            // Elect again only if the successful flight returned the rejected grant.
-            if rejected.is_none_or(|generation| generation < result.generation) {
-                return Ok(result);
+            if let Some(grant) = self.deliver(rejected)? {
+                return Ok(grant);
             }
         }
+    }
+
+    fn deliver(&self, rejected: Option<u64>) -> Result<Option<Arc<CredentialSet>>, OAuthError> {
+        let state = self.state();
+        // A slow waiter can wake after another flight started or settled. Only
+        // the latest verified grant is eligible, not the watch's snapshot.
+        if state.flight.is_some() {
+            return Ok(None);
+        }
+        let grant = state
+            .settled
+            .as_ref()
+            .expect("flight settled")
+            .as_ref()
+            .map_err(|error| *error)?;
+        if let Some(blocked) = state.sdk_blocked {
+            return Err(blocked);
+        }
+        if state
+            .retired_through
+            .is_some_and(|retired| grant.generation <= retired)
+        {
+            return Err(OAuthError::Reauthenticate);
+        }
+        if grant.generation != state.generation_floor || state.publication.is_some() {
+            return Err(OAuthError::Reconcile);
+        }
+        if usable(grant, rejected.max(state.access_rejected)) {
+            return Ok(Some(grant.clone()));
+        }
+        // A newer but unusable grant cannot turn this rejected generation's
+        // replay into an expiry-driven exchange of its successor.
+        if rejected.is_some_and(|generation| grant.generation > generation) {
+            return Err(OAuthError::Reauthenticate);
+        }
+        Ok(None)
     }
 
     fn flight(self: &Arc<Self>, rejected: Option<u64>) -> watch::Receiver<Option<GrantResult>> {
@@ -381,7 +416,7 @@ impl RotationOwner {
         if usable(&current, rejected) {
             return Ok(current);
         }
-        let next_generation = prepare_exchange(&current)?;
+        let next_generation = prepare_exchange(&current, rejected)?;
         self.state().sdk_blocked = Some(OAuthError::Reconcile);
         let replacement = match exchange.run(&current).await {
             Ok(value) => next_set(&current, next_generation, value)?,
@@ -392,6 +427,10 @@ impl RotationOwner {
             Err(RefreshFailure::Rejected) => {
                 self.state().sdk_blocked = Some(OAuthError::Reauthenticate);
                 return Err(OAuthError::Reauthenticate);
+            }
+            Err(RefreshFailure::Incompatible) => {
+                self.state().sdk_blocked = Some(OAuthError::Incompatible);
+                return Err(OAuthError::Incompatible);
             }
             Err(RefreshFailure::Uncertain) => return Err(OAuthError::Reconcile),
         };
@@ -439,7 +478,7 @@ impl RotationOwner {
             if usable(&current, rejected) {
                 return Ok(current);
             }
-            let next_generation = prepare_exchange(&current)?;
+            let next_generation = prepare_exchange(&current, rejected)?;
             let fence = Reservation {
                 scope: self.scope.clone(),
                 generation: current.generation,
@@ -524,21 +563,30 @@ impl RotationOwner {
                 (Resolution::ReleaseNotDispatched, OAuthError::NotDispatched)
             }
             Err(RefreshFailure::Rejected) => (Resolution::Retire, OAuthError::Reauthenticate),
+            // A reply from a foreign identity cannot establish whether the old
+            // grant was consumed. Keep its durable reservation in place.
+            Err(RefreshFailure::Incompatible) => return Err(OAuthError::Incompatible),
             Err(RefreshFailure::Uncertain) => return Err(OAuthError::Reconcile),
         };
         let published = match &resolution {
             Resolution::Publish(credentials) => Some(credentials.clone()),
             _ => None,
         };
-        if let Ok(true) = store.resolve(&fence, resolution).await {
-            if let Some(credentials) = published {
-                self.state().publication = None;
-                return self.adopt_usable((*credentials).clone(), rejected);
+        match store.resolve(&fence, resolution).await {
+            Ok(true) => {
+                if let Some(credentials) = published {
+                    self.state().publication = None;
+                    return self.adopt_usable((*credentials).clone(), rejected);
+                }
+                if terminal == OAuthError::Reauthenticate {
+                    self.state().retired_through = Some(fence.generation);
+                }
+                return Err(terminal);
             }
-            if terminal == OAuthError::Reauthenticate {
-                self.state().retired_through = Some(fence.generation);
-            }
-            return Err(terminal);
+            // A definitive CAS miss is not a lost acknowledgement. The next
+            // authoritative grant may come from an independent login.
+            Ok(false) if published.is_some() => self.state().publication = None,
+            Ok(false) | Err(StoreError) => (),
         }
         match self.read(store).await? {
             AtomicRecord::Current { credentials, .. }
@@ -567,7 +615,14 @@ fn usable(credentials: &CredentialSet, rejected: Option<u64>) -> bool {
         && rejected.is_none_or(|generation| credentials.generation > generation)
 }
 
-fn prepare_exchange(credentials: &CredentialSet) -> Result<u64, OAuthError> {
+fn prepare_exchange(credentials: &CredentialSet, rejected: Option<u64>) -> Result<u64, OAuthError> {
+    if let Some(rejected) = rejected {
+        match credentials.generation.cmp(&rejected) {
+            std::cmp::Ordering::Greater => return Err(OAuthError::Reauthenticate),
+            std::cmp::Ordering::Less => return Err(OAuthError::Incompatible),
+            std::cmp::Ordering::Equal => (),
+        }
+    }
     if credentials.refresh_token.is_none() {
         return Err(OAuthError::Reauthenticate);
     }
@@ -607,6 +662,7 @@ impl CompleteFlight {
     fn settle(&mut self, result: GrantResult) {
         if let Some(send) = self.send.take() {
             let mut state = self.owner.state();
+            state.settled = Some(result.clone());
             send.send_replace(Some(result));
             state.flight = None;
         }

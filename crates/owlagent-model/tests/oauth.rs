@@ -365,13 +365,14 @@ enum Ack {
     Lost,
     WrongOperation,
     Incomplete,
-    SuccessorBeforeRetire,
+    SuccessorBeforeResolve,
 }
 
 struct Store {
     record: Mutex<(AtomicRecord, Option<CredentialSet>)>,
     ack: Ack,
     reserves: AtomicUsize,
+    resolves: AtomicUsize,
     observed_reserved: Notify,
 }
 
@@ -388,6 +389,7 @@ impl Store {
             )),
             ack,
             reserves: AtomicUsize::new(0),
+            resolves: AtomicUsize::new(0),
             observed_reserved: Notify::new(),
         })
     }
@@ -446,8 +448,9 @@ impl AtomicStore for Store {
     ) -> ModelFuture<'a, Result<bool, StoreError>> {
         Box::pin(async move {
             let mut state = self.record.lock().unwrap();
-            if matches!(self.ack, Ack::SuccessorBeforeRetire)
-                && matches!(resolution, Resolution::Retire)
+            self.resolves.fetch_add(1, Ordering::SeqCst);
+            if matches!(self.ack, Ack::SuccessorBeforeResolve)
+                && matches!(resolution, Resolution::Retire | Resolution::Publish(_))
             {
                 state.0 = AtomicRecord::Current {
                     credentials: CredentialSet::new(
@@ -1072,7 +1075,7 @@ async fn sdk_save_error_retries_only_the_complete_dirty_set() {
 
 #[tokio::test]
 async fn decisive_rejection_retires_only_its_own_fence_and_can_adopt_a_winner() {
-    for (ack, winner) in [(Ack::Normal, false), (Ack::SuccessorBeforeRetire, true)] {
+    for (ack, winner) in [(Ack::Normal, false), (Ack::SuccessorBeforeResolve, true)] {
         let wire = Wire::new([success()]).await;
         let store = Store::new(credentials(0, true), ack);
         let exchange = Exchanger::new(Behavior::Reject, false);
@@ -1253,7 +1256,8 @@ async fn real_token_exchange_is_scoped_and_does_not_forward_model_headers_or_sec
     for issue_redirect in [false, true] {
         let foreign = Wire::new([]).await;
         let token = Wire::new([if issue_redirect { redirect(foreign.http(TOKEN)) } else {
-            Action::json_error(200, &json!({"access_token":ACCESS_NEW,"refresh_token":REFRESH_NEW,"expires_in":60,"token_type":"Bearer"}))
+            Action::json_error(200, &json!({"access_token":ACCESS_NEW,"refresh_token":REFRESH_NEW,"expires_in":60,"token_type":"Bearer",
+                "issuer":scope().issuer,"account_id":scope().account,"client_id":scope().application,"tenant":scope().tenant,"scope":"model:read"}))
         }]).await;
         let model_wire = Wire::new([success()]).await;
         let store = Store::new(credentials(0, true), Ack::Normal);
@@ -1456,4 +1460,261 @@ fn dropping_executor_drops_leader_but_not_its_committed_fence() {
         assert_eq!(wire.accepts(), 0);
         assert!(matches!(store.record(), AtomicRecord::Reserved(_)));
     });
+}
+
+#[tokio::test]
+async fn token_reply_rejects_foreign_or_uninterpreted_identity_without_resolving_the_fence() {
+    for claims in [
+        json!({"account_id":"foreign","client_id":"other-app"}),
+        json!({"issuer":"foreign"}),
+        json!({"tenant":null}),
+        json!({"provider_identity":{"account":"bound-account"}}),
+    ] {
+        let mut reply = json!({"access_token":ACCESS_NEW,"refresh_token":REFRESH_NEW,"expires_in":60,"token_type":"Bearer"});
+        reply
+            .as_object_mut()
+            .unwrap()
+            .extend(claims.as_object().unwrap().clone());
+        for use_atomic in [true, false] {
+            let token = Wire::new([Action::json_error(200, &reply)]).await;
+            let wire = Wire::new([]).await;
+            let atomic_store = Store::new(credentials(0, true), Ack::Normal);
+            let sdk_store = Sdk::new(credentials(0, true));
+            let exchange = Arc::new(BearerTokenExchange::new(None, 1024).unwrap());
+            let endpoint = TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap();
+            let owner = if use_atomic {
+                RotationOwner::atomic(scope(), atomic_store.clone(), endpoint, exchange, LIMIT)
+            } else {
+                RotationOwner::sdk_managed(scope(), sdk_store.clone(), endpoint, exchange, LIMIT)
+            }
+            .unwrap();
+            let model = responses(&wire, auth(&wire, owner), false);
+            let err = run(&model, &Admission::default(), None).await.unwrap_err();
+            assert_eq!(err.failure.code, "oauth_incompatible_credentials");
+            assert_eq!(err.failure.retry_hint, Some(RetryHint::Never));
+            assert_safe(&err);
+            if use_atomic {
+                assert!(matches!(atomic_store.record(), AtomicRecord::Reserved(_)));
+                assert_eq!(atomic_store.resolves.load(Ordering::SeqCst), 0);
+            } else {
+                let again = run(&model, &Admission::default(), None).await.unwrap_err();
+                assert_eq!(again.failure.retry_hint, Some(RetryHint::Never));
+                assert!(sdk_store.saves.lock().unwrap().is_empty());
+            }
+            assert_eq!(token.accepts(), 1);
+            assert_eq!(wire.accepts(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn replay_rejection_redacts_both_presented_bearers_from_error_and_budget() {
+    let wire = Wire::new([
+        denial(json!({})),
+        denial(json!({"response":{"id":ACCESS_OLD,"model":ACCESS_NEW,"usage":{"input_tokens":0},
+            "output":[{"type":"web_search_call","id":"web_search_123","status":"completed","action":{"type":"search","query":"owl"}}]}})),
+    ]).await;
+    let exchange = Exchanger::new(Behavior::Replace, false);
+    let owner = sdk(Sdk::new(credentials(0, false)), exchange.clone());
+    let model = responses(&wire, auth(&wire, owner), false);
+    let admission = Admission::default();
+    let err = run(&model, &admission, Some(true)).await.unwrap_err();
+    assert_safe(&err);
+    assert_safe(&admission.log());
+    let evidence = err.evidence.unwrap();
+    assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+    assert_eq!(evidence.usage.usage.counts.input_tokens, Some(0));
+    assert_eq!(evidence.native_effects.len(), 1);
+    assert!(
+        matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(observed) if observed == evidence.as_ref()))
+    );
+    assert_eq!(wire.accepts(), 2);
+    assert_eq!(exchange.calls(), 1);
+}
+
+#[tokio::test]
+async fn slow_access_waiter_never_sends_a_rejected_flight_snapshot() {
+    for successor in [false, true] {
+        let access =
+            |g, token: &str| CredentialSet::new(scope(), g, fresh(), token.into(), None).unwrap();
+        let wire = Wire::new([denial(json!({})), success(), success()]).await;
+        let store = Sdk::new(access(0, ACCESS_OLD));
+        let model = responses(
+            &wire,
+            auth(
+                &wire,
+                RotationOwner::access_only(scope(), store.clone(), LIMIT).unwrap(),
+            ),
+            false,
+        );
+        let first_admission = Admission::default();
+        let slow_admission = Admission::default();
+        let first = run(&model, &first_admission, None);
+        let slow = run(&model, &slow_admission, None);
+        tokio::pin!(first, slow);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut slow).is_pending());
+        assert_eq!(
+            first.await.unwrap_err().failure.retry_hint,
+            Some(RetryHint::Never)
+        );
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+        if successor {
+            *store.grant.lock().unwrap() = access(1, ACCESS_NEW);
+            run(&model, &Admission::default(), None).await.unwrap();
+            assert_complete(&slow.await.unwrap(), &slow_admission, Transport::Http);
+            assert_eq!(wire.accepts(), 3);
+            for request in &http(&wire)[1..] {
+                sent(request, ACCESS_NEW);
+            }
+        } else {
+            assert_eq!(
+                slow.await.unwrap_err().failure.retry_hint,
+                Some(RetryHint::Never)
+            );
+            assert_eq!(wire.accepts(), 1);
+        }
+        sent(&http(&wire)[0], ACCESS_OLD);
+    }
+}
+
+#[tokio::test]
+async fn late_rejection_never_exchanges_an_expired_successor() {
+    for use_atomic in [true, false] {
+        let wire = Wire::new([denial(json!({}))]).await;
+        let atomic_store = Store::new(credentials(0, false), Ack::Normal);
+        let sdk_store = Sdk::new(credentials(0, false));
+        let exchange = Exchanger::new(Behavior::Replace, false);
+        let owner = if use_atomic {
+            atomic(atomic_store.clone(), exchange.clone(), LIMIT)
+        } else {
+            sdk(sdk_store.clone(), exchange.clone())
+        };
+        let model = responses(&wire, auth(&wire, owner), false);
+        let mut req = request(model.profile(), 1);
+        let fixture = atomic_store.clone();
+        req.authorize_reuse = Some(Box::new(move |_| {
+            let expired = credentials(1, true);
+            if use_atomic {
+                fixture.record.lock().unwrap().0 = AtomicRecord::Current {
+                    credentials: expired,
+                    revision: Uuid::new_v4(),
+                    publication: None,
+                };
+            } else {
+                *sdk_store.grant.lock().unwrap() = expired;
+            }
+            true
+        }));
+        let err = model
+            .stream(req, &Admission::default(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.failure.retry_hint, Some(RetryHint::Never));
+        assert_eq!(exchange.calls(), 0);
+        assert_eq!(atomic_store.reserves.load(Ordering::SeqCst), 0);
+        assert_eq!(wire.accepts(), 1);
+    }
+}
+
+#[tokio::test]
+async fn publication_compare_miss_adopts_independent_login() {
+    let wire = Wire::new([success(), success()]).await;
+    let exchange = Exchanger::new(Behavior::Replace, false);
+    let store = Store::new(credentials(0, true), Ack::SuccessorBeforeResolve);
+    let model = responses(
+        &wire,
+        auth(&wire, atomic(store.clone(), exchange.clone(), LIMIT)),
+        false,
+    );
+    for _ in 0..2 {
+        let admission = Admission::default();
+        assert_complete(
+            &run(&model, &admission, None).await.unwrap(),
+            &admission,
+            Transport::Http,
+        );
+    }
+    assert!(
+        matches!(store.record(), AtomicRecord::Current { credentials, publication: None, .. } if credentials.generation() == 1)
+    );
+    assert_eq!(exchange.calls(), 1);
+    assert_eq!(store.resolves.load(Ordering::SeqCst), 1);
+    for request in http(&wire) {
+        sent(&request, ACCESS_NEW);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_bearer_challenges_and_error_envelopes_never_prove_pre_dispatch() {
+    const CHALLENGE: &str = "Bearer error=\"invalid_token\"";
+    for (challenge, body) in [
+        (
+            r#"Bearer realm="a", Realm="b", error="invalid_token""#,
+            r#"{"error":"invalid_token"}"#,
+        ),
+        (CHALLENGE, r#"["invalid_token"]"#),
+        (CHALLENGE, r#"{"error":["invalid_token"]}"#),
+        (
+            CHALLENGE,
+            r#"{"error":"invalid_token","error":"invalid_token"}"#,
+        ),
+    ] {
+        let wire = Wire::new([Action::Http {
+            status: 401,
+            headers: vec![("www-authenticate".into(), challenge.into())],
+            chunks: vec![body.into()],
+        }])
+        .await;
+        let exchange = Exchanger::new(Behavior::Replace, false);
+        let model = responses(
+            &wire,
+            auth(
+                &wire,
+                sdk(Sdk::new(credentials(0, false)), exchange.clone()),
+            ),
+            false,
+        );
+        let admission = Admission::default();
+        let err = run(&model, &admission, Some(true)).await.unwrap_err();
+        let evidence = err.evidence.unwrap();
+        assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+        assert!(
+            matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(_)))
+        );
+        assert_eq!(exchange.calls(), 0);
+        assert_eq!(wire.accepts(), 1);
+    }
+}
+
+#[tokio::test]
+async fn malformed_token_error_never_retires_the_reserved_grant() {
+    for body in [
+        r#"["invalid_grant"]"#,
+        r#"{"error":"invalid_grant","error":"invalid_grant"}"#,
+    ] {
+        let token = Wire::new([Action::Http {
+            status: 400,
+            headers: vec![],
+            chunks: vec![body.into()],
+        }])
+        .await;
+        let wire = Wire::new([]).await;
+        let store = Store::new(credentials(0, true), Ack::Normal);
+        let owner = RotationOwner::atomic(
+            scope(),
+            store.clone(),
+            TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap(),
+            Arc::new(BearerTokenExchange::new(None, 1024).unwrap()),
+            LIMIT,
+        )
+        .unwrap();
+        let model = responses(&wire, auth(&wire, owner), false);
+        let err = run(&model, &Admission::default(), None).await.unwrap_err();
+        assert_eq!(err.failure.retry_hint, Some(RetryHint::Reconcile));
+        assert!(matches!(store.record(), AtomicRecord::Reserved(_)));
+        assert_eq!(store.resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(wire.accepts(), 0);
+        assert_eq!(token.accepts(), 1);
+    }
 }

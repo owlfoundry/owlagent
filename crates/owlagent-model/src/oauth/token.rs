@@ -2,6 +2,7 @@ use std::time::{Duration, SystemTime};
 
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::{ModelFuture, Transport};
 
@@ -47,6 +48,8 @@ impl TokenEndpoint {
 pub enum RefreshFailure {
     RefreshNotDispatched,
     Rejected,
+    /// A returned credential could not be attributed to the authorized identity.
+    Incompatible,
     Uncertain,
 }
 
@@ -70,6 +73,8 @@ pub trait RefreshExchange: Send + Sync + 'static {
 
 /// Form-encoded OAuth refresh with an optional `client_secret` body parameter.
 /// Uses an isolated direct client with redirects, retries, and ambient proxies disabled.
+/// Use a Host [`RefreshExchange`] for provider-specific response extensions that need
+/// additional identity validation.
 pub struct BearerTokenExchange {
     client: Client,
     client_secret: Option<String>,
@@ -148,7 +153,7 @@ impl RefreshExchange for BearerTokenExchange {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            decode(status, &bytes)
+            decode(status, &bytes, endpoint.scope())
         })
     }
 }
@@ -161,6 +166,26 @@ struct TokenReply {
     #[serde(default, deserialize_with = "optional_refresh")]
     refresh_token: Option<String>,
     error: Option<String>,
+    #[serde(rename = "scope")]
+    _scope: Option<String>,
+    #[serde(default, deserialize_with = "present_claim")]
+    issuer: Option<Value>,
+    #[serde(default, deserialize_with = "present_claim")]
+    iss: Option<Value>,
+    #[serde(default, deserialize_with = "present_claim")]
+    account: Option<Value>,
+    #[serde(default, deserialize_with = "present_claim")]
+    account_id: Option<Value>,
+    #[serde(default, deserialize_with = "present_claim")]
+    client_id: Option<Value>,
+    #[serde(default, deserialize_with = "present_claim")]
+    application: Option<Value>,
+    #[serde(default, deserialize_with = "present_claim")]
+    tenant: Option<Value>,
+    #[serde(default, deserialize_with = "present_claim")]
+    tenant_id: Option<Value>,
+    #[serde(flatten)]
+    extensions: Map<String, Value>,
 }
 
 fn optional_refresh<'de, D: serde::Deserializer<'de>>(
@@ -169,12 +194,47 @@ fn optional_refresh<'de, D: serde::Deserializer<'de>>(
     String::deserialize(input).map(Some)
 }
 
+fn present_claim<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(input).map(Some)
+}
+
+impl TokenReply {
+    fn matches(&self, expected: &CredentialScope) -> bool {
+        self.extensions.is_empty()
+            && [
+                (&self.issuer, Some(expected.issuer.as_str())),
+                (&self.iss, Some(expected.issuer.as_str())),
+                (&self.account, Some(expected.account.as_str())),
+                (&self.account_id, Some(expected.account.as_str())),
+                (&self.client_id, Some(expected.application.as_str())),
+                (&self.application, Some(expected.application.as_str())),
+                (&self.tenant, expected.tenant.as_deref()),
+                (&self.tenant_id, expected.tenant.as_deref()),
+            ]
+            .into_iter()
+            .all(|(claim, expected)| {
+                claim.as_ref().is_none_or(|claim| {
+                    claim
+                        .as_str()
+                        .is_some_and(|declared| Some(declared) == expected)
+                })
+            })
+    }
+}
+
 #[derive(Deserialize)]
 struct TokenRejection {
     error: String,
 }
 
-fn decode(status: StatusCode, bytes: &[u8]) -> Result<Replacement, RefreshFailure> {
+fn decode(
+    status: StatusCode,
+    bytes: &[u8],
+    expected: &CredentialScope,
+) -> Result<Replacement, RefreshFailure> {
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(RefreshFailure::Uncertain);
+    }
     if status != StatusCode::OK {
         let rejection: TokenRejection =
             serde_json::from_slice(bytes).map_err(|_| RefreshFailure::Uncertain)?;
@@ -194,6 +254,9 @@ fn decode(status: StatusCode, bytes: &[u8]) -> Result<Replacement, RefreshFailur
         );
     }
     let token: TokenReply = serde_json::from_slice(bytes).map_err(|_| RefreshFailure::Uncertain)?;
+    if !token.matches(expected) {
+        return Err(RefreshFailure::Incompatible);
+    }
     if !token.token_type.eq_ignore_ascii_case("bearer")
         || token.error.is_some()
         || !valid_bearer(&token.access_token)

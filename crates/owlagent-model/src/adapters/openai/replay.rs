@@ -16,18 +16,25 @@ use {
         adapters::{AuthSource, ScopedHeaders},
         oauth::RecoveryTicket,
     },
+    reqwest::header::{AUTHORIZATION, HeaderValue},
     std::sync::{Arc, Mutex},
 };
 
 #[cfg(feature = "oauth")]
-type RecoverySlot = Arc<Mutex<Option<RecoveryTicket>>>;
+#[derive(Default)]
+struct RecoverySlot {
+    ticket: Option<RecoveryTicket>,
+    authorization: Option<HeaderValue>,
+}
 
 pub(super) struct ReplayAttempt {
     pub(super) io: IoScope,
     #[cfg(feature = "oauth")]
     inbound: Option<RecoveryTicket>,
     #[cfg(feature = "oauth")]
-    outbound: Option<RecoverySlot>,
+    outbound: Option<Arc<Mutex<RecoverySlot>>>,
+    #[cfg(feature = "oauth")]
+    previous_authorization: Option<HeaderValue>,
 }
 
 impl ReplayAttempt {
@@ -57,10 +64,32 @@ impl ReplayAttempt {
     #[cfg(feature = "oauth")]
     pub(super) fn record(&self, ticket: RecoveryTicket) {
         if let Some(slot) = &self.outbound {
-            *slot
-                .lock()
-                .expect("no Host code or awaits in the recovery slot") = Some(ticket);
+            slot.lock()
+                .expect("no Host code or awaits in the recovery slot")
+                .ticket = Some(ticket);
         }
+    }
+
+    #[cfg(feature = "oauth")]
+    pub(super) fn note_authorization(&self, auth: &ScopedHeaders) {
+        if let Some(slot) = &self.outbound
+            && auth.recovery.is_some()
+        {
+            slot.lock()
+                .expect("no Host code or awaits in the recovery slot")
+                .authorization = auth.headers.get(AUTHORIZATION).cloned();
+        }
+    }
+
+    #[cfg(feature = "oauth")]
+    pub(super) fn presented_tokens<'a>(
+        &'a self,
+        current: Option<&'a HeaderValue>,
+    ) -> impl Iterator<Item = &'a str> {
+        [self.previous_authorization.as_ref(), current]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.to_str().ok()?.strip_prefix("Bearer "))
     }
 }
 
@@ -89,7 +118,7 @@ where
         )
     });
     #[cfg(feature = "oauth")]
-    let slot = eligible.then(RecoverySlot::default);
+    let slot = eligible.then(Arc::<Mutex<RecoverySlot>>::default);
     let result = establish(
         request,
         transport,
@@ -100,6 +129,8 @@ where
             inbound: None,
             #[cfg(feature = "oauth")]
             outbound: slot.clone(),
+            #[cfg(feature = "oauth")]
+            previous_authorization: None,
         },
     )
     .await;
@@ -107,10 +138,15 @@ where
         return result;
     };
     #[cfg(feature = "oauth")]
-    let ticket = slot.and_then(|slot| {
-        slot.lock()
-            .expect("no Host code or awaits in the recovery slot")
-            .take()
+    let RecoverySlot {
+        ticket,
+        authorization,
+    } = slot.map_or_else(RecoverySlot::default, |slot| {
+        std::mem::take(
+            &mut *slot
+                .lock()
+                .expect("no Host code or awaits in the recovery slot"),
+        )
     });
     let auth_retry = {
         #[cfg(feature = "oauth")]
@@ -144,6 +180,8 @@ where
                 inbound: ticket,
                 #[cfg(feature = "oauth")]
                 outbound: None,
+                #[cfg(feature = "oauth")]
+                previous_authorization: authorization,
             },
         )
         .await;

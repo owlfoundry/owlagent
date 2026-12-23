@@ -10,10 +10,7 @@ use crate::{
     oauth::{OAuthError, RecoveryTicket},
 };
 
-use super::super::{
-    endpoint::IoScope,
-    http::{after_send, read_error},
-};
+use super::super::http::{after_send, read_error};
 use super::{Decoder, Frame, events::Events, rejection, replay::ReplayAttempt};
 
 /// One bounded OAuth API rejection. It never becomes a stream frame or public error body.
@@ -28,24 +25,27 @@ impl Unauthorized {
     pub(super) async fn read(
         response: Response,
         limit: usize,
-        io: &IoScope,
+        attempt: &ReplayAttempt,
         replayable_body: bool,
         ticket: RecoveryTicket,
         sent_headers: &HeaderMap,
     ) -> Result<Box<Self>, DispatchError> {
         let challenged = invalid_token_challenge(response.headers());
-        let bytes = read_error(response, limit, io).await.map_err(after_send)?;
-        let invalid_token = challenged && (bytes.is_empty() || authentication_envelope(&bytes));
-        let mut body = (!invalid_token)
-            .then(|| serde_json::from_slice(&bytes).ok())
-            .flatten();
-        if let Some(body) = &mut body
-            && let Some(token) = sent_headers
-                .get(AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-        {
-            redact_echo(body, token);
+        let bytes = read_error(response, limit, &attempt.io)
+            .await
+            .map_err(after_send)?;
+        let mut body: Option<Value> = serde_json::from_slice(&bytes).ok();
+        let invalid_token = challenged
+            && (bytes.is_empty()
+                || body
+                    .as_ref()
+                    .is_some_and(|value| authentication_envelope(value, &bytes)));
+        if invalid_token {
+            body = None;
+        } else if let Some(body) = &mut body {
+            for token in attempt.presented_tokens(sent_headers.get(AUTHORIZATION)) {
+                redact_echo(body, token);
+            }
         }
         Ok(Box::new(Self {
             body,
@@ -117,6 +117,7 @@ fn preserve_observation_fields(body: &mut Map<String, Value>, chat: bool) {
 /// RFC 6750 §3: accept one unambiguous Bearer challenge naming `invalid_token`.
 /// Unsupported or ambiguous challenge syntax leaves dispatch unresolved.
 fn invalid_token_challenge(headers: &HeaderMap) -> bool {
+    const ERROR: u8 = 1;
     let mut values = headers.get_all(WWW_AUTHENTICATE).iter();
     let Some((scheme, params)) = values
         .next()
@@ -128,7 +129,7 @@ fn invalid_token_challenge(headers: &HeaderMap) -> bool {
     if !scheme.eq_ignore_ascii_case("Bearer") || values.next().is_some() {
         return false;
     }
-    let mut found = false;
+    let mut seen = 0_u8;
     for param in params.split(',') {
         let Some((key, value)) = param.trim().split_once('=') else {
             return false;
@@ -142,13 +143,20 @@ fn invalid_token_challenge(headers: &HeaderMap) -> bool {
         if value.contains(['"', '\\']) {
             return false;
         }
-        match key {
-            "error" if !found && value == "invalid_token" => found = true,
-            "realm" | "error_description" | "error_uri" | "scope" => (),
+        let flag = match key.to_ascii_lowercase().as_str() {
+            "error" if value == "invalid_token" => ERROR,
+            "realm" => 1 << 1,
+            "error_description" => 1 << 2,
+            "error_uri" => 1 << 3,
+            "scope" => 1 << 4,
             _ => return false,
+        };
+        if seen & flag != 0 {
+            return false;
         }
+        seen |= flag;
     }
-    found
+    seen & ERROR != 0
 }
 
 // Typed decoding rejects duplicate and unrecognized fields. In particular, even
@@ -182,7 +190,13 @@ struct AuthenticationDetails {
     _uri: Option<String>,
 }
 
-fn authentication_envelope(bytes: &[u8]) -> bool {
+fn authentication_envelope(value: &Value, bytes: &[u8]) -> bool {
+    if !value
+        .get("error")
+        .is_some_and(|error| error.is_string() || error.is_object())
+    {
+        return false;
+    }
     let Ok(envelope) = serde_json::from_slice::<AuthenticationEnvelope>(bytes) else {
         return false;
     };
