@@ -11,9 +11,10 @@ use crate::{
     MediaTarget, OutputRequirement, PartTarget, PreparedModelRequest, ToolChoice, ToolKind,
     ToolSchemaSpec, Transport,
     projection::{projection_digest, projection_failure},
+    stream::{REASONING_ITEM, REASONING_SUMMARY_INDEX},
 };
 
-use super::{ModelAffinity, ResponsesOptions};
+use super::{ModelAffinity, REASONING_REPLAY_ARTIFACT, ResponsesOptions};
 
 /// A Host-confirmed, exact provider-retained prefix ending at an accepted response.
 #[derive(Clone)]
@@ -21,41 +22,75 @@ pub struct RetainedPrefix {
     origin: ProviderOrigin,
     destination: [u8; 32],
     scope: HistoryScope,
-    response_id: String,
+    locator: PrefixLocator,
     through: usize,
     digest: [u8; 32],
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) enum PrefixLocator {
+    Predecessor(String),
+    Conversation(String),
+}
+
+impl PrefixLocator {
+    pub(super) fn explicit(prepared: &PreparedModelRequest) -> Option<Self> {
+        let settings = prepared.settings();
+        settings
+            .predecessor
+            .clone()
+            .map(Self::Predecessor)
+            .or_else(|| settings.conversation.clone().map(Self::Conversation))
+    }
 }
 
 impl RetainedPrefix {
     pub(super) fn confirm(
         prepared: &PreparedModelRequest,
-        response_id: &str,
+        locator: PrefixLocator,
         through: usize,
         destination: [u8; 32],
     ) -> Result<Self, SafeFailure> {
         let invalid = || projection_failure("provider_prefix_unavailable");
-        let Message::Response(response) = prepared
-            .history()
-            .messages
-            .get(through.checked_sub(1).ok_or_else(invalid)?)
-            .ok_or_else(invalid)?
-        else {
-            return Err(invalid());
-        };
-        if response_id.is_empty()
-            || response.status != ResponseStatus::Accepted
-            || response.provider_response_id.as_deref() != Some(response_id)
-            || prepared.settings().conversation.is_some()
-            || prepared.settings().predecessor.is_some()
-            || prepared.profile().capabilities.predecessor != crate::Support::Yes
+        let explicit = PrefixLocator::explicit(prepared);
+        if explicit.as_ref().is_some_and(|value| value != &locator)
+            || (through == 0 && explicit.is_none())
         {
             return Err(invalid());
+        }
+        match &locator {
+            PrefixLocator::Predecessor(id) => {
+                if id.is_empty()
+                    || prepared.profile().capabilities.predecessor != crate::Support::Yes
+                {
+                    return Err(invalid());
+                }
+                if let Some(last) = through.checked_sub(1) {
+                    let Some(Message::Response(response)) = prepared.history().messages.get(last)
+                    else {
+                        return Err(invalid());
+                    };
+                    if response.status != ResponseStatus::Accepted
+                        || response.provider_response_id.as_ref() != Some(id)
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
+            PrefixLocator::Conversation(id) => {
+                if id.is_empty()
+                    || explicit.is_none()
+                    || prepared.profile().capabilities.conversation != crate::Support::Yes
+                {
+                    return Err(invalid());
+                }
+            }
         }
         Ok(Self {
             origin: prepared.profile().route.origin.clone(),
             destination,
             scope: prepared.history().scope.clone(),
-            response_id: response_id.to_owned(),
+            locator,
             through,
             digest: prefix_digest(prepared, through)?,
         })
@@ -73,6 +108,9 @@ impl RetainedPrefix {
 
 fn prefix_digest(prepared: &PreparedModelRequest, through: usize) -> Result<[u8; 32], SafeFailure> {
     let invalid = || projection_failure("provider_prefix_unavailable");
+    let mut settings = prepared.settings().clone();
+    settings.predecessor = None;
+    settings.conversation = None;
     projection_digest(
         b"owlagent:openai-responses-prefix:v1\0",
         &(
@@ -89,7 +127,7 @@ fn prefix_digest(prepared: &PreparedModelRequest, through: usize) -> Result<[u8;
             prepared.instructions(),
             prepared.tools(),
             prepared.output(),
-            prepared.settings(),
+            settings,
             prepared.headers(),
         ),
     )
@@ -146,27 +184,30 @@ pub(super) fn responses(
     {
         return Err(unsupported());
     }
-    let prefix = if settings.predecessor.is_none()
-        && settings.conversation.is_none()
-        && !prepared.suppress_retained_prefix()
-    {
-        options
-            .retained_prefix
-            .as_ref()
-            .filter(|prefix| prefix.matches(prepared, destination))
-    } else {
-        None
-    };
-    let predecessor = settings
-        .predecessor
-        .as_deref()
-        .or_else(|| prefix.map(|prefix| prefix.response_id.as_str()));
-    if predecessor.is_none() && prepared.requires_predecessor() {
+    let explicit = PrefixLocator::explicit(prepared);
+    let prefix = options.retained_prefix.as_ref().filter(|prefix| {
+        !prepared.suppress_retained_prefix()
+            && explicit.as_ref().map_or_else(
+                || prefix.through != 0 && matches!(prefix.locator, PrefixLocator::Predecessor(_)),
+                |locator| *locator == prefix.locator,
+            )
+            && prefix.matches(prepared, destination)
+    });
+    if prefix.is_none() && (explicit.is_some() || prepared.requires_predecessor()) {
         return Err(projection_failure("provider_prefix_unavailable"));
     }
+    let locator = prefix.map(|proof| &proof.locator);
+    if prepared.requires_predecessor() && !matches!(locator, Some(PrefixLocator::Predecessor(_))) {
+        return Err(projection_failure("provider_prefix_unavailable"));
+    }
+    let through = prefix.map_or(0, |prefix| prefix.through);
     let mut input = HistoryLower::new(Dialect::Responses);
-    input.instructions(prepared)?;
-    input.history(prepared, prefix.map_or(0, |prefix| prefix.through))?;
+    // These roles are input items, not the Responses API's request-local `instructions` field.
+    // Nonempty retained prefixes attest the identical instruction items already on the provider.
+    if through == 0 {
+        input.instructions(prepared)?;
+    }
+    input.history(prepared, through)?;
     let mut body = json!({"model": prepared.profile().route.model_id, "input": input.items});
     match transport {
         Transport::Http => body["stream"] = Value::Bool(true),
@@ -179,11 +220,10 @@ pub(super) fn responses(
     if let Some(value) = settings.reasoning.as_deref() {
         body["reasoning"] = json!({"effort": value});
     }
-    if let Some(value) = predecessor {
-        body["previous_response_id"] = json!(value);
-    }
-    if let Some(value) = settings.conversation.as_deref() {
-        body["conversation"] = json!(value);
+    match locator {
+        Some(PrefixLocator::Predecessor(id)) => body["previous_response_id"] = json!(id),
+        Some(PrefixLocator::Conversation(id)) => body["conversation"] = json!(id),
+        None => (),
     }
     if let Some(value) = settings.prompt_cache_key.clone().or_else(|| {
         options
@@ -199,7 +239,7 @@ pub(super) fn responses(
     Ok(ResponsesRequest {
         body,
         sources: input.sources,
-        automatic_prefix: prefix.is_some(),
+        automatic_prefix: explicit.is_none() && prefix.is_some(),
     })
 }
 
@@ -345,6 +385,91 @@ fn lower_tool(tool: &ToolSchemaSpec, dialect: Dialect) -> Result<Value, SafeFail
     }
 }
 
+#[derive(Default)]
+struct ReasoningReplay<'a> {
+    summaries: BTreeMap<u64, &'a str>,
+    encrypted: Option<(usize, &'a BytesValue)>,
+}
+
+fn reasoning_index(part: &ResponsePart) -> Option<u64> {
+    let annotations = match part {
+        ResponsePart::ReasoningSummary {
+            provenance,
+            annotations,
+            ..
+        } if provenance == "openai_responses" => annotations,
+        ResponsePart::PrivateReasoning(part) => &part.annotations,
+        ResponsePart::PublicEncryptedReasoning(part) => &part.annotations,
+        _ => return None,
+    };
+    annotations.get(REASONING_ITEM)?.as_u64()
+}
+
+fn replay_reasoning(payload: &BytesValue) -> Result<Value, SafeFailure> {
+    let BytesValue::Inline(payload) = payload else {
+        return Err(unsupported());
+    };
+    let item: Value = serde_json::from_slice(payload.as_ref()).map_err(|_| unsupported())?;
+    if item["type"] != "reasoning"
+        || item["id"].as_str().is_none_or(str::is_empty)
+        || !item["summary"].is_array()
+        || item["encrypted_content"].as_str().is_none_or(str::is_empty)
+    {
+        return Err(unsupported());
+    }
+    Ok(item)
+}
+
+fn collect_reasoning(
+    parts: &[ResponsePart],
+) -> Result<BTreeMap<u64, ReasoningReplay<'_>>, SafeFailure> {
+    let mut groups = BTreeMap::<_, ReasoningReplay<'_>>::new();
+    for (index, part) in parts.iter().enumerate() {
+        if let ResponsePart::OpaqueReplayArtifact(artifact) = part
+            && artifact.kind == REASONING_REPLAY_ARTIFACT
+        {
+            let public = artifact.associated_parts.start as usize;
+            let Some(public @ ResponsePart::PublicEncryptedReasoning(_)) = parts.get(public) else {
+                return Err(unsupported());
+            };
+            let item = reasoning_index(public).ok_or_else(unsupported)?;
+            if groups
+                .entry(item)
+                .or_default()
+                .encrypted
+                .replace((index, &artifact.payload))
+                .is_some()
+            {
+                return Err(unsupported());
+            }
+        }
+        let Some(item) = reasoning_index(part) else {
+            continue;
+        };
+        let group = groups.entry(item).or_default();
+        match part {
+            ResponsePart::ReasoningSummary {
+                annotations, text, ..
+            } => {
+                let order = annotations
+                    .get(REASONING_SUMMARY_INDEX)
+                    .and_then(Value::as_u64)
+                    .ok_or_else(unsupported)?;
+                if group.summaries.insert(order, text).is_some() {
+                    return Err(unsupported());
+                }
+            }
+            ResponsePart::PrivateReasoning(part)
+                if group.encrypted.replace((index, &part.payload)).is_some() =>
+            {
+                return Err(unsupported());
+            }
+            _ => (),
+        }
+    }
+    Ok(groups)
+}
+
 struct HistoryLower {
     dialect: Dialect,
     items: Vec<Value>,
@@ -427,16 +552,6 @@ impl HistoryLower {
                             self.calls.remove(call);
                         }
                     }
-                    // Effective persistent instructions also apply to the successor request.
-                    for (part, entry) in request.parts.iter().enumerate() {
-                        if let RequestPart::Instructions { content, .. } = entry {
-                            self.message(
-                                "system",
-                                content,
-                                InputSource::Request(PartTarget { message, part }),
-                            )?;
-                        }
-                    }
                 }
                 Message::Response(response) => self.response(message, &response.parts, emit)?,
             }
@@ -514,23 +629,44 @@ impl HistoryLower {
         Ok(())
     }
 
-    fn call_id(&mut self, key: &CallKey, provider_id: Option<&str>) -> Result<String, SafeFailure> {
-        let id = if let Some(id) = provider_id {
+    fn call_id(
+        &mut self,
+        key: &CallKey,
+        provider_id: Option<&str>,
+        emit: bool,
+    ) -> Result<String, SafeFailure> {
+        let id = if !emit {
+            // Retained calls have their existing provider IDs, not IDs we would synthesize on replay.
+            let id = provider_id.ok_or_else(unsupported)?;
+            if self.calls.values().any(|active| active == id) {
+                return Err(unsupported());
+            }
+            self.ids.insert(id.to_owned());
+            id.to_owned()
+        } else if let Some(id) = provider_id.filter(|id| !self.ids.contains(*id)) {
+            self.ids.insert(id.to_owned());
             id.to_owned()
         } else {
-            format!(
-                "call_{}",
-                uuid::Uuid::new_v5(
-                    &uuid::uuid!("79db290e-b446-4147-b3c4-cdf1089a939c"),
-                    &serde_json::to_vec(key).map_err(|_| unsupported())?
-                )
-                .simple()
-            )
+            let mut suffix = 0_u32;
+            loop {
+                let seed = if suffix == 0 {
+                    serde_json::to_vec(key)
+                } else {
+                    serde_json::to_vec(&(key, suffix))
+                }
+                .map_err(|_| unsupported())?;
+                let id = format!(
+                    "call_{}",
+                    uuid::Uuid::new_v5(&uuid::uuid!("79db290e-b446-4147-b3c4-cdf1089a939c"), &seed)
+                        .simple()
+                );
+                if self.ids.insert(id.clone()) {
+                    break id;
+                }
+                suffix = suffix.checked_add(1).ok_or_else(unsupported)?;
+            }
         };
-        if id.is_empty()
-            || !self.ids.insert(id.clone())
-            || self.calls.insert(key.clone(), id.clone()).is_some()
-        {
+        if id.is_empty() || self.calls.insert(key.clone(), id.clone()).is_some() {
             return Err(unsupported());
         }
         Ok(id)
@@ -542,6 +678,12 @@ impl HistoryLower {
         parts: &[ResponsePart],
         emit: bool,
     ) -> Result<(), SafeFailure> {
+        let mut response_ids = BTreeSet::new();
+        let mut reasoning = if emit && self.dialect == Dialect::Responses {
+            collect_reasoning(parts)?
+        } else {
+            BTreeMap::new()
+        };
         let mut chat_calls = Vec::new();
         let mut chat_content = Vec::new();
         for (index, part) in parts.iter().enumerate() {
@@ -549,6 +691,30 @@ impl HistoryLower {
                 message,
                 part: index,
             });
+            if emit
+                && self.dialect == Dialect::Responses
+                && let Some(item) = reasoning_index(part)
+            {
+                if let Some(group) = reasoning.remove(&item) {
+                    if let Some((index, payload)) = group.encrypted {
+                        self.push(
+                            replay_reasoning(payload)?,
+                            InputSource::Response(PartTarget {
+                                message,
+                                part: index,
+                            }),
+                        );
+                    } else {
+                        let summary: Vec<_> = group
+                            .summaries
+                            .into_values()
+                            .map(|text| Content::Text(text.into()))
+                            .collect();
+                        self.message("assistant", &summary, source)?;
+                    }
+                }
+                continue;
+            }
             let call = match part {
                 ResponsePart::ToolCall(call) => Some((
                     &call.key,
@@ -565,7 +731,10 @@ impl HistoryLower {
                 _ => None,
             };
             if let Some((key, provider_id, name, arguments)) = call {
-                let id = self.call_id(key, provider_id)?;
+                if provider_id.is_some_and(|id| id.is_empty() || !response_ids.insert(id)) {
+                    return Err(unsupported());
+                }
+                let id = self.call_id(key, provider_id, emit)?;
                 if emit {
                     let arguments = arguments.map_or_else(String::new, |value| match value {
                         CallArguments::Json(value) => value.to_string(),
@@ -577,48 +746,7 @@ impl HistoryLower {
                     }
                 }
             } else if emit {
-                match (self.dialect, part) {
-                    (Dialect::Chat, ResponsePart::Content(value)) => {
-                        chat_content.push(lower_content(value, "assistant", self.dialect)?);
-                    }
-                    (Dialect::Chat, ResponsePart::ReasoningSummary { text, .. }) => {
-                        chat_content.push(json!({"type":"text","text":text}));
-                    }
-                    (Dialect::Responses, ResponsePart::Content(value)) => {
-                        self.message("assistant", std::slice::from_ref(value), source)?;
-                    }
-                    (Dialect::Responses, ResponsePart::ReasoningSummary { text, .. }) => self.push(
-                        json!({"type":"reasoning","summary":[{"type":"summary_text","text":text}]}),
-                        source,
-                    ),
-                    (Dialect::Responses, ResponsePart::PrivateReasoning(part)) => {
-                        let BytesValue::Inline(payload) = &part.payload else {
-                            return Err(unsupported());
-                        };
-                        let item: Value =
-                            serde_json::from_slice(payload.as_ref()).map_err(|_| unsupported())?;
-                        if item["type"] != "reasoning"
-                            || item["encrypted_content"].as_str().is_none()
-                        {
-                            return Err(unsupported());
-                        }
-                        self.push(item, source);
-                    }
-                    (Dialect::Responses, ResponsePart::PublicEncryptedReasoning(part)) => {
-                        self.push(json!({"type":"reasoning","encrypted_content":part.encrypted_value,"summary":[]}), source);
-                    }
-                    (Dialect::Responses, ResponsePart::NativeToolCall(call)) => {
-                        if call.payload["id"] != call.provider_call_id
-                            || call.payload["type"] != format!("{}_call", call.kind)
-                            || call.payload["status"] != "completed"
-                        {
-                            return Err(unsupported());
-                        }
-                        self.push(call.payload.clone(), source);
-                    }
-                    (Dialect::Responses, ResponsePart::NativeToolResult(_)) => (), // The completed native item carries the result.
-                    _ => return Err(unsupported()),
-                }
+                self.response_content(part, source, &mut chat_content)?;
             }
         }
         if !chat_calls.is_empty() || !chat_content.is_empty() {
@@ -627,6 +755,45 @@ impl HistoryLower {
                 item["tool_calls"] = json!(chat_calls);
             }
             self.push(item, InputSource::Generated);
+        }
+        Ok(())
+    }
+
+    fn response_content(
+        &mut self,
+        part: &ResponsePart,
+        source: InputSource,
+        chat_content: &mut Vec<Value>,
+    ) -> Result<(), SafeFailure> {
+        match (self.dialect, part) {
+            (Dialect::Chat, ResponsePart::Content(value)) => {
+                chat_content.push(lower_content(value, "assistant", self.dialect)?);
+            }
+            (Dialect::Chat, ResponsePart::ReasoningSummary { text, .. }) => {
+                chat_content.push(json!({"type":"text","text":text}));
+            }
+            (Dialect::Responses, ResponsePart::Content(value)) => {
+                self.message("assistant", std::slice::from_ref(value), source)?;
+            }
+            (Dialect::Responses, ResponsePart::ReasoningSummary { text, .. }) => {
+                self.message("assistant", &[Content::Text(text.clone())], source)?;
+            }
+            (Dialect::Responses, ResponsePart::PrivateReasoning(part)) => {
+                self.push(replay_reasoning(&part.payload)?, source);
+            }
+            (Dialect::Responses, ResponsePart::OpaqueReplayArtifact(part))
+                if part.kind == REASONING_REPLAY_ARTIFACT => {}
+            (Dialect::Responses, ResponsePart::NativeToolCall(call)) => {
+                if call.payload["id"] != call.provider_call_id
+                    || call.payload["type"] != format!("{}_call", call.kind)
+                    || call.payload["status"] != "completed"
+                {
+                    return Err(unsupported());
+                }
+                self.push(call.payload.clone(), source);
+            }
+            (Dialect::Responses, ResponsePart::NativeToolResult(_)) => (), // The completed native item carries the result.
+            _ => return Err(unsupported()),
         }
         Ok(())
     }

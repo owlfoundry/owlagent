@@ -159,7 +159,9 @@ impl ChatDecoder {
                 let fragment = match &mut self.text {
                     Some(part) if part.kind() == kind => part,
                     Some(_) => return Err(protocol("openai_conflicting_chat_content")),
-                    slot @ None => slot.insert(Fragment::start(&mut self.state, kind, events)?),
+                    slot @ None => {
+                        slot.insert(Fragment::start(&mut self.state, kind, None, events)?)
+                    }
                 };
                 fragment.delta(value, events)?;
             }

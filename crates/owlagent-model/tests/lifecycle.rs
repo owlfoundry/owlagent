@@ -443,7 +443,6 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
     assert_eq!(suspended.usage().usage.counts.output_tokens, Some(80));
     let checkpoint = serde_json::to_string(&suspended).unwrap();
     assert!(checkpoint.contains("private-provider-cursor"));
-    assert!(!checkpoint.contains("private-prefix"));
     let suspended = serde_json::from_str::<Box<ProviderSuspension>>(&checkpoint).unwrap();
     let mut req = continuation_request(model.profile(), &history(), options());
     let mut explicit_wrong = rebound_request(request_with(

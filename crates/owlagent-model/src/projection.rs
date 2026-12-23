@@ -744,6 +744,8 @@ pub(crate) fn is_protected_header(name: &str) -> bool {
             | "x-goog-user-project"
             | "x-goog-request-params"
             | "x-vertex-ai-endpoint-id"
+            | "x-vertex-ai-llm-request-type"
+            | "x-vertex-ai-llm-shared-request-type"
             | "x-codex-turn-state"
             | "x-codex-turn-metadata"
             | "x-openai-turn-state"

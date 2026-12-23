@@ -200,12 +200,7 @@ impl StreamAssembler {
             return Err(protocol("duplicate_part_id"));
         }
         self.validate_start(&kind)?;
-        let ordinal = if matches!(
-            kind,
-            PartKind::FunctionCall { .. }
-                | PartKind::OutputCall { .. }
-                | PartKind::NativeCall { .. }
-        ) {
+        let ordinal = if kind.is_call() {
             let ordinal =
                 u32::try_from(self.next_ordinal).map_err(|_| protocol("call_ordinal_overflow"))?;
             self.next_ordinal += 1;
@@ -234,8 +229,8 @@ impl StreamAssembler {
                     return Err(protocol("invalid_native_result"));
                 }
             }
-            PartKind::PublicEncryptedReasoning { disclosure_designation } if disclosure_designation.is_empty() => return Err(protocol("missing_disclosure_designation")),
-            PartKind::ReasoningSummary { provenance } if provenance.is_empty() => return Err(protocol("missing_reasoning_provenance")),
+            PartKind::PublicEncryptedReasoning { disclosure_designation, .. } if disclosure_designation.is_empty() => return Err(protocol("missing_disclosure_designation")),
+            PartKind::ReasoningSummary { provenance, .. } if provenance.is_empty() => return Err(protocol("missing_reasoning_provenance")),
             PartKind::FunctionCall { name, .. } | PartKind::OutputCall { name, .. } if name.is_empty() => return Err(protocol("missing_call_name")),
             _ => (),
         }
@@ -370,11 +365,19 @@ impl StreamAssembler {
                     agree(streamed, final_value)?.ok_or_else(|| protocol("missing_media_value"))?,
                 )
             }
-            PartKind::PrivateReasoning => ResponsePart::PrivateReasoning(PrivateReasoningPart {
-                origin: origin(),
-                payload: read_private(buffer, value)?,
-                annotations: annotations(),
-            }),
+            PartKind::PrivateReasoning | PartKind::PrivateReasoningItem { .. } => {
+                ResponsePart::PrivateReasoning(PrivateReasoningPart {
+                    origin: origin(),
+                    payload: read_private(buffer, value)?,
+                    annotations: reasoning_annotations(
+                        match slot.kind {
+                            PartKind::PrivateReasoningItem { item } => Some(item),
+                            _ => None,
+                        },
+                        None,
+                    ),
+                })
+            }
             PartKind::ThoughtSignature { associated_parts } => {
                 ResponsePart::ThoughtSignature(ThoughtSignaturePart {
                     origin: origin(),
@@ -395,16 +398,21 @@ impl StreamAssembler {
             }),
             PartKind::PublicEncryptedReasoning {
                 disclosure_designation,
+                item,
             } => ResponsePart::PublicEncryptedReasoning(PublicEncryptedReasoning {
                 origin: origin(),
                 disclosure_designation: disclosure_designation.clone(),
                 encrypted_value: read_text(buffer, value)?,
-                annotations: annotations(),
+                annotations: reasoning_annotations(*item, None),
             }),
-            PartKind::ReasoningSummary { provenance } => ResponsePart::ReasoningSummary {
+            PartKind::ReasoningSummary {
+                provenance,
+                item,
+                summary_index,
+            } => ResponsePart::ReasoningSummary {
                 text: read_text(buffer, value)?,
                 provenance: provenance.clone(),
-                annotations: annotations(),
+                annotations: reasoning_annotations(*item, *summary_index),
             },
             PartKind::FunctionCall {
                 name,
@@ -690,6 +698,17 @@ fn valid_range(range: PartRange, index: usize, len: usize) -> bool {
     !range.is_empty() && range.end <= len && !range.contains(&index)
 }
 
+fn reasoning_annotations(item: Option<u32>, summary: Option<u32>) -> Annotations {
+    let mut annotations = Annotations::new();
+    if let Some(item) = item {
+        annotations.insert(super::REASONING_ITEM.into(), item.into());
+    }
+    if let Some(index) = summary {
+        annotations.insert(super::REASONING_SUMMARY_INDEX.into(), index.into());
+    }
+    annotations
+}
+
 const fn text_kind(kind: &PartKind) -> bool {
     matches!(
         kind,
@@ -715,6 +734,7 @@ const fn private_kind(kind: &PartKind) -> bool {
     matches!(
         kind,
         PartKind::PrivateReasoning
+            | PartKind::PrivateReasoningItem { .. }
             | PartKind::ThoughtSignature { .. }
             | PartKind::OpaqueReplayArtifact { .. }
     )

@@ -40,6 +40,8 @@ use super::{
 pub use lower::RetainedPrefix;
 use lower::{InputSource, ResponsesRequest};
 
+const REASONING_REPLAY_ARTIFACT: &str = "openai_responses_reasoning_item";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModelAffinity(Uuid);
 
@@ -136,6 +138,15 @@ impl Connection {
         if status.is_redirection() {
             return Err(after_send(protocol("provider_redirect_denied")));
         }
+        if matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            return Err(after_send(protocol("openai_gateway_uncertain")));
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(rejection::error(Some(status), None, None));
+        }
         if status != StatusCode::OK {
             let data = read_error(response, self.http.limits.error_bytes, &io)
                 .await
@@ -155,7 +166,10 @@ impl Connection {
                     std::mem::take(body),
                 )))));
             }
-            return Err(rejection::error(rejection));
+            let code = body
+                .as_ref()
+                .and_then(|body| body["error"]["code"].as_str());
+            return Err(rejection::error(Some(status), code, rejection));
         }
         if !is_sse(&response) {
             return Err(after_send(protocol("provider_sse_content_type")));
@@ -240,7 +254,32 @@ impl OpenAiResponses {
         }
         RetainedPrefix::confirm(
             prepared,
-            response_id,
+            lower::PrefixLocator::Predecessor(response_id.to_owned()),
+            through,
+            self.destination(self.transport(prepared))?,
+        )
+    }
+
+    /// Bind a Host-confirmed prefix for the exact explicit locator in `prepared`.
+    /// A cut of zero attests that the remote seed contains no input or output items.
+    /// A nonempty conversation cut attests the canonical items and instruction input items
+    /// already stored remotely. A nonempty predecessor cut must end in that accepted response.
+    ///
+    /// # Errors
+    /// Rejects missing locators, foreign routes and invalid prefix cuts.
+    pub fn confirm_explicit_prefix(
+        &self,
+        prepared: &PreparedModelRequest,
+        through: usize,
+    ) -> Result<RetainedPrefix, SafeFailure> {
+        if prepared.profile().route != self.profile().route {
+            return Err(projection_failure("provider_prefix_unavailable"));
+        }
+        let locator = lower::PrefixLocator::explicit(prepared)
+            .ok_or_else(|| projection_failure("provider_prefix_unavailable"))?;
+        RetainedPrefix::confirm(
+            prepared,
+            locator,
             through,
             self.destination(self.transport(prepared))?,
         )
@@ -322,6 +361,7 @@ impl OpenAiResponses {
                 let decoder = Decoder::Responses(ResponsesDecoder::new(
                     dispatch.prepared.output(),
                     self.options.public_encrypted_reasoning.clone(),
+                    dispatch.binding.response.clone(),
                 ));
                 let wire = match transport {
                     Transport::Http => {
@@ -334,7 +374,7 @@ impl OpenAiResponses {
                         .await
                         .map_err(|mut error| {
                             if !permit_switch
-                                && error.disposition == DispatchFailure::ReplayableNeverStarted
+                                && error.disposition == DispatchFailure::ReplayableUnavailable
                             {
                                 error.disposition =
                                     DispatchFailure::Rejected(Rejection::Availability);
@@ -692,7 +732,23 @@ enum Decoder {
 impl Decoder {
     fn decode(&mut self, frame: Frame, events: &mut events::Events) {
         let result = match (self, frame) {
-            (Self::Responses(decoder), Frame::Json(value)) => decoder.step(&value, events),
+            (Self::Responses(decoder), Frame::Json(value)) => {
+                let result = decoder.step(&value, events);
+                let observed = decoder.take_native_evidence();
+                if !observed.is_empty() {
+                    if let Some(ProviderEvent::Metadata { native_effects, .. }) = events.front_mut()
+                    {
+                        *native_effects = observed;
+                    } else {
+                        events.push_front(ProviderEvent::Metadata {
+                            update: crate::Metadata::default(),
+                            usage: None,
+                            native_effects: observed,
+                        });
+                    }
+                }
+                result
+            }
             (Self::Chat(decoder), Frame::Json(value)) => decoder.step(&value, events),
             (Self::Chat(decoder), Frame::ChatDone) => decoder.done(events),
             (Self::Responses(_), Frame::ChatDone) => Err(protocol("openai_unexpected_done_marker")),
@@ -720,12 +776,6 @@ async fn open(
         .await
         .map_err(after_send)?
         .ok_or_else(|| after_send(protocol("missing_terminal_frame")))?;
-    if let Frame::Json(value) = &first
-        && leading_rejection(value)
-        && let Some(rejection) = rejection::classify(None, value, lowered)
-    {
-        return Err(rejection::error(Some(rejection)));
-    }
     if let Wire::WebSocket { socket, .. } = &wire
         && let Some(previous) = socket.previous_response()
     {
@@ -744,12 +794,24 @@ async fn open(
             return Err(after_send(protocol("openai_websocket_stale_lane")));
         }
     }
+    if let Frame::Json(value) = &first
+        && leading_rejection(value)
+        && let Some(rejection) = rejection::classify(None, value, lowered)
+    {
+        return Err(rejection::error(None, None, Some(rejection)));
+    }
     let mut events = events::Events::new();
     decoder.decode(first, &mut events);
     let initial = match events.front() {
-        Some(ProviderEvent::Metadata { update, usage }) => {
-            Some((update.clone(), usage.as_deref().cloned()))
-        }
+        Some(ProviderEvent::Metadata {
+            update,
+            usage,
+            native_effects,
+        }) => Some((
+            update.clone(),
+            usage.as_deref().cloned(),
+            native_effects.clone(),
+        )),
         _ => None,
     };
     let on_complete = match &wire {
@@ -790,9 +852,10 @@ async fn open(
         },
     );
     let mut opened = DispatchStream::new(source, transport);
-    if let Some((metadata, usage)) = initial {
+    if let Some((metadata, usage, native_effects)) = initial {
         opened.initial_metadata = metadata;
         opened.initial_usage = usage;
+        opened.initial_native_effects = native_effects;
     }
     opened.on_complete = on_complete;
     Ok(opened)

@@ -11,17 +11,18 @@ use std::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use owlagent_core::{
-    Annotations, BytesValue, CallArguments, Content, InputId, InputKey, InputSource, MediaSource,
-    Message, ModelRequest, ModelResponse, ProviderOrigin, RequestPart, ResponseId, ResponsePart,
-    ResponseStatus, ThreadId,
+    Annotations, BytesValue, CallArguments, CallDisposition, CallKey, Content, ErrorKind, InputId,
+    InputKey, InputSource, InstructionSource, MediaSource, Message, ModelRequest, ModelResponse,
+    ProviderOrigin, RequestPart, ResponseId, ResponsePart, ResponseStatus, ThreadId, ToolCallPart,
+    ToolReturnPart,
 };
 use owlagent_model::{
-    BudgetDisposition, CancellationToken, DispatchEvidence, FinishReason, FreshPlan,
-    GenerationBinding, GenerationProjector, HeaderPolicy, InstructionOverlay, MediaTarget, Model,
-    ModelCapabilities, ModelFallback, ModelProfile, ModelRoute, ModelStreamEvent,
-    NewGenerationReason, OutputRequirement, PartTarget, ProjectionOptions, Rejection,
-    ReplayRequirements, RequestSettings, SelfHealingModel, StreamDisposition, Support, ToolKind,
-    ToolSchemaSpec, TransientInstruction, Transport,
+    BudgetDisposition, CancellationToken, DispatchError, DispatchEvidence, DispatchFailure,
+    FinishReason, FreshPlan, GenerationBinding, GenerationProjector, HeaderPolicy,
+    InstructionOverlay, MediaTarget, Model, ModelCapabilities, ModelFallback, ModelProfile,
+    ModelRoute, ModelStreamEvent, NewGenerationReason, OutputRequirement, PartTarget,
+    ProjectionOptions, Rejection, ReplayRequirements, RequestSettings, SelfHealingModel,
+    StreamDisposition, Support, ToolKind, ToolSchemaSpec, TransientInstruction, Transport,
     adapters::{
         CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         openai::{
@@ -29,6 +30,7 @@ use owlagent_model::{
             ResponsesOptions, ResponsesTransport,
         },
     },
+    testing::{ScriptedModel, Turn},
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -415,6 +417,8 @@ fn protected_defaults_and_allowlisted_overrides_are_never_projected() {
         "Transfer-Encoding",
         "x-codex-turn-state",
         "x-goog-request-params",
+        "X-Vertex-Ai-Llm-Request-Type",
+        "x-vertex-ai-llm-shared-request-type",
     ] {
         let headers = BTreeMap::from([(name.into(), "secret".into())]);
         for defaults in [true, false] {
@@ -1351,8 +1355,18 @@ async fn exact_leading_rejection_repairs_locator_but_created_frame_ends_repair()
         },
         ..options()
     };
+    let base = responses(&wire, "requested", ResponsesOptions::default());
+    let prepared = owlagent_model::prepare(&history(), base.profile(), opts.clone()).unwrap();
+    let prefix = base.confirm_explicit_prefix(&prepared, 0).unwrap();
     let wrapped = SelfHealingModel::new(
-        Arc::new(responses(&wire, "requested", ResponsesOptions::default())),
+        Arc::new(responses(
+            &wire,
+            "requested",
+            ResponsesOptions {
+                retained_prefix: Some(prefix),
+                ..ResponsesOptions::default()
+            },
+        )),
         &projector(history(), opts.clone()),
     );
     let admission = Admission::default();
@@ -1394,7 +1408,7 @@ async fn exact_leading_rejection_repairs_locator_but_created_frame_ends_repair()
     reason = "one retention attestation exercises each invalidation boundary"
 )]
 async fn retained_prefix_requires_exact_accepted_history_destination_and_current_settings() {
-    let wire = Wire::new([simple(), simple(), simple()]).await;
+    let wire = Wire::new([simple(), simple()]).await;
     let base = responses(&wire, "requested", ResponsesOptions::default());
     let mut history = history();
     let prior = ResponseId::new("old-response");
@@ -1472,16 +1486,15 @@ async fn retained_prefix_requires_exact_accepted_history_destination_and_current
         .await;
     let mut explicit = opts.clone();
     explicit.settings.conversation = Some("explicit-conversation".into());
-    model
+    let unconfirmed = model
         .stream(
             req(&history, explicit),
             &admission,
             CancellationToken::new(),
         )
         .await
-        .unwrap()
-        .collect()
-        .await;
+        .unwrap_err();
+    assert_eq!(unconfirmed.failure.code, "provider_prefix_unavailable");
     let mut required = opts.clone();
     required.requires_predecessor = true;
     let err = model
@@ -1513,13 +1526,15 @@ async fn retained_prefix_requires_exact_accepted_history_destination_and_current
     assert_eq!(err.failure.code, "provider_prefix_unavailable");
     assert_eq!(elsewhere.accepts(), 0);
     let sent = http_requests(&wire);
-    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].json()["previous_response_id"], "resp_confirmed");
-    assert_eq!(sent[0].json()["input"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sent[0].json()["input"],
+        json!([{"role":"user", "content":[{"type":"input_text", "text":"new text"}]}])
+    );
+    assert!(sent[0].json().get("instructions").is_none());
     assert_eq!(sent[1].json()["input"].as_array().unwrap().len(), 4);
     assert!(sent[1].json().get("previous_response_id").is_none());
-    assert_eq!(sent[2].json()["conversation"], "explicit-conversation");
-    assert!(sent[2].json().get("previous_response_id").is_none());
 }
 
 #[tokio::test]
@@ -1670,4 +1685,633 @@ async fn sender_checks_header_collisions_and_admission_precedes_credentials() {
     assert!(!format!("{err:?}").contains("private-auth-header"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(wire.accepts(), 0);
+}
+
+#[tokio::test]
+async fn fallback_preserves_uncertain_post_and_keeps_auth_reuse_same_generation() {
+    let alternate = Wire::new([simple()]).await;
+    let alternate_model: Arc<dyn Model> = Arc::new(responses(
+        &alternate,
+        "alternate",
+        ResponsesOptions::default(),
+    ));
+    let project = projector(history(), options());
+    for (status, raw, kind, code) in [
+        (
+            502,
+            "service_unavailable",
+            ErrorKind::ModelOrTransport,
+            "openai_gateway_uncertain",
+        ),
+        (
+            504,
+            "service_unavailable",
+            ErrorKind::ModelOrTransport,
+            "openai_gateway_uncertain",
+        ),
+        (
+            400,
+            "context_length_exceeded",
+            ErrorKind::OutputOrLimit,
+            "model_context_exhausted",
+        ),
+        (
+            401,
+            "invalid_api_key",
+            ErrorKind::InputOrBinding,
+            "openai_credentials_rejected",
+        ),
+    ] {
+        let mut body = json!({"error":{"code":raw,"message":"private diagnostic"}});
+        if status == 504 {
+            body["usage"] = json!({"input_tokens":9});
+        }
+        let primary = Wire::new([Action::json_error(status, &body)]).await;
+        let fallback = ModelFallback::new(
+            Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
+            [alternate_model.clone()],
+            &project,
+        )
+        .unwrap();
+        let admission = Admission::default();
+        let err = fallback
+            .stream(
+                request(fallback.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.rejection, None);
+        assert_eq!(err.failure.kind, kind);
+        assert_eq!(err.failure.code, code);
+        assert!(!format!("{err:?}").contains("private diagnostic"));
+        assert_eq!(err.evidence.unwrap().dispatch, DispatchEvidence::Possible);
+        assert!(
+            matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(**disposition, BudgetDisposition::Reconcile(_)))
+        );
+        assert_eq!(primary.accepts(), 1);
+    }
+
+    let primary = ScriptedModel::new([Turn::Reject(DispatchError {
+        failure: Box::new(common::failure("credentials_rejected")),
+        disposition: DispatchFailure::ReplayableNeverStarted,
+    })]);
+    let fallback = ModelFallback::new(Arc::new(primary), [alternate_model], &project).unwrap();
+    let admission = Admission::default();
+    let err = fallback
+        .stream(
+            request(fallback.profile(), 1),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.rejection, None);
+    assert_eq!(err.failure.code, "credentials_rejected");
+    assert_eq!(
+        err.evidence.unwrap().dispatch,
+        DispatchEvidence::NotDispatched
+    );
+    assert!(err.reuse.is_some());
+    assert_eq!(admission.log(), [] as [BudgetLog; 0]);
+    assert_eq!(alternate.accepts(), 0);
+}
+
+#[tokio::test]
+async fn an_unassociated_error_on_a_reused_ws_lane_cannot_prove_rejection() {
+    let late = json!({"type":"error","code":"server_overloaded"});
+    let wire = Wire::new([
+        Action::websocket(vec![
+            vec![ws(&created()), ws(&completed())],
+            vec![ws(&late)],
+        ]),
+        Action::websocket(vec![vec![ws(&created()), ws(&completed())]]),
+    ])
+    .await;
+    let alternate = Wire::new([simple()]).await;
+    let project = projector(history(), options());
+    let fallback = ModelFallback::new(
+        Arc::new(responses(&wire, "primary", both(&wire))),
+        [Arc::new(responses(
+            &alternate,
+            "alternate",
+            ResponsesOptions::default(),
+        )) as Arc<dyn Model>],
+        &project,
+    )
+    .unwrap();
+    let model = SelfHealingModel::new(Arc::new(fallback), &project);
+    let admission = Admission::default();
+    let first = model
+        .stream(
+            request(model.profile(), 1),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(first.disposition, StreamDisposition::Completed(_)));
+    let err = model
+        .stream(
+            request(model.profile(), 2),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.failure.code, "openai_websocket_stale_lane");
+    assert_eq!(err.rejection, None);
+    assert_eq!(err.evidence.unwrap().dispatch, DispatchEvidence::Possible);
+    assert!(
+        matches!(admission.log().last(), Some(BudgetLog::Finished(_, disposition)) if matches!(**disposition, BudgetDisposition::Reconcile(_)))
+    );
+    assert_eq!(wire.accepts(), 1);
+    assert_eq!(admission.calls(), 2);
+    assert_eq!(alternate.accepts(), 0);
+    assert_eq!(http_requests(&wire).len(), 1);
+    assert_eq!(
+        model
+            .stream(
+                request(model.profile(), 3),
+                &admission,
+                CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .metadata
+            .transport,
+        Transport::WebSocket
+    );
+    assert_eq!(wire.accepts(), 2);
+}
+
+fn request_message(parts: Vec<RequestPart>) -> Message {
+    Message::Request(ModelRequest {
+        parts,
+        annotations: Annotations::new(),
+    })
+}
+
+fn accepted_response(id: &str, provider_id: Option<&str>, parts: Vec<ResponsePart>) -> Message {
+    Message::Response(ModelResponse {
+        id: ResponseId::new(id),
+        provider_response_id: provider_id.map(str::to_owned),
+        parts,
+        status: ResponseStatus::Accepted,
+        annotations: Annotations::new(),
+    })
+}
+
+fn stored_call(response: &str, ordinal: u32) -> ResponsePart {
+    ResponsePart::ToolCall(ToolCallPart {
+        key: CallKey {
+            response_id: ResponseId::new(response),
+            ordinal,
+        },
+        provider_call_id: Some("call_repeated".into()),
+        tool_name: "read".into(),
+        arguments: Some(CallArguments::Json(json!({}))),
+        annotations: Annotations::new(),
+    })
+}
+
+fn stored_return(response: &str, ordinal: u32, text: &str) -> RequestPart {
+    RequestPart::ToolReturn(ToolReturnPart {
+        call: CallKey {
+            response_id: ResponseId::new(response),
+            ordinal,
+        },
+        disposition: CallDisposition::Returned,
+        content: vec![Content::Text(text.into())],
+        annotations: Annotations::new(),
+    })
+}
+
+#[tokio::test]
+async fn explicit_locators_send_only_the_attested_suffix_including_tool_returns() {
+    let mut history = history();
+    history.messages.extend([
+        request_message(vec![
+            RequestPart::Instructions {
+                source: InstructionSource::Definition,
+                scope: "agent".into(),
+                content: vec![Content::Text("stored system".into())],
+                annotations: Annotations::new(),
+            },
+            user_input("first", "stored user"),
+        ]),
+        accepted_response(
+            "stored",
+            Some("resp_stored"),
+            vec![stored_call("stored", 0)],
+        ),
+        request_message(vec![stored_return("stored", 0, "tool result")]),
+        accepted_response(
+            "next",
+            Some("resp_next"),
+            vec![ResponsePart::Content(Content::Text(
+                "stored assistant".into(),
+            ))],
+        ),
+        request_message(vec![user_input("last", "new user")]),
+    ]);
+    for (predecessor, cut) in [(true, 2), (false, 4), (false, 0), (true, 0)] {
+        let wire = Wire::new([simple()]).await;
+        let base = responses(&wire, "requested", ResponsesOptions::default());
+        let locator = if predecessor {
+            "previous_response_id"
+        } else {
+            "conversation"
+        };
+        let value = if predecessor {
+            "resp_stored"
+        } else {
+            "conv_stored"
+        };
+        let opts = ProjectionOptions {
+            settings: RequestSettings {
+                predecessor: predecessor.then(|| value.into()),
+                conversation: (!predecessor).then(|| value.into()),
+                ..RequestSettings::default()
+            },
+            instructions: vec![TransientInstruction {
+                role: "developer".into(),
+                content: vec![Content::Text("stored developer".into())],
+            }],
+            replay: ReplayRequirements {
+                response_origins: ["stored", "next"]
+                    .into_iter()
+                    .map(|id| (ResponseId::new(id), base.profile().route.origin.clone()))
+                    .collect(),
+                ..ReplayRequirements::default()
+            },
+            ..options()
+        };
+        let req = request_with(base.profile(), 1, &history, opts);
+        let prefix = base.confirm_explicit_prefix(&req.prepared, cut).unwrap();
+        let model = responses(
+            &wire,
+            "requested",
+            ResponsesOptions {
+                retained_prefix: Some(prefix),
+                ..ResponsesOptions::default()
+            },
+        );
+        let outcome = model
+            .stream(req, &Admission::default(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            outcome.disposition,
+            StreamDisposition::Completed(_)
+        ));
+        let sent = http_requests(&wire)[0].json();
+        assert_eq!(sent[locator], value);
+        assert!(sent.get("instructions").is_none());
+        let items = sent["input"].as_array().unwrap();
+        let expected_last =
+            json!({"role":"user", "content":[{"type":"input_text", "text":"new user"}]});
+        assert_eq!(items.last(), Some(&expected_last));
+        if cut == 0 {
+            assert_eq!(items[0]["role"], "developer");
+            assert_eq!(items[1]["role"], "system");
+            assert_eq!(items[3]["call_id"], "call_repeated");
+            assert_eq!(items[4]["call_id"], "call_repeated");
+        } else if predecessor {
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0]["type"], "function_call_output");
+            assert_eq!(items[0]["call_id"], "call_repeated");
+            assert_eq!(items[1]["role"], "assistant");
+        } else {
+            assert_eq!(items, &[expected_last]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cross_response_duplicate_call_ids_are_remapped_without_ambiguous_returns() {
+    let wire = Wire::new([simple(), simple()]).await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    let origin = model.profile().route.origin.clone();
+    let mut history = history();
+    let opts = ProjectionOptions {
+        replay: ReplayRequirements {
+            response_origins: BTreeMap::from([
+                (ResponseId::new("one"), origin.clone()),
+                (ResponseId::new("two"), origin),
+            ]),
+            ..ReplayRequirements::default()
+        },
+        ..options()
+    };
+    history.messages.extend([
+        accepted_response("one", None, vec![stored_call("one", 0)]),
+        request_message(vec![stored_return("one", 0, "first")]),
+        accepted_response("two", None, vec![stored_call("two", 0)]),
+        request_message(vec![stored_return("two", 0, "second")]),
+    ]);
+    for number in 1..=2 {
+        let outcome = model
+            .stream(
+                request_with(model.profile(), number, &history, opts.clone()),
+                &Admission::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            outcome.disposition,
+            StreamDisposition::Completed(_)
+        ));
+    }
+    let sent = http_requests(&wire);
+    let items = sent[0].json()["input"].clone();
+    assert_eq!(items, sent[1].json()["input"]);
+    assert_eq!(items[0]["call_id"], "call_repeated");
+    assert_eq!(items[0]["call_id"], items[1]["call_id"]);
+    assert_ne!(items[0]["call_id"], items[2]["call_id"]);
+    assert_eq!(items[2]["call_id"], items[3]["call_id"]);
+    history.messages.splice(
+        2..4,
+        [
+            accepted_response(
+                "two",
+                None,
+                vec![stored_call("two", 0), stored_call("two", 1)],
+            ),
+            request_message(vec![
+                stored_return("two", 0, "first"),
+                stored_return("two", 1, "second"),
+            ]),
+        ],
+    );
+    let err = model
+        .stream(
+            request_with(model.profile(), 3, &history, opts),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.evidence.unwrap().dispatch,
+        DispatchEvidence::NotDispatched
+    );
+    assert_eq!(wire.accepts(), 2);
+}
+
+fn function_item() -> Value {
+    json!({"type":"function_call", "id":"item_call", "call_id":"call_read", "name":"read", "arguments":"{}", "status":"completed"})
+}
+
+#[tokio::test]
+async fn successful_responses_terminal_must_confirm_the_closed_call_and_members() {
+    let call = function_item();
+    let done = json!({"type":"response.output_item.done", "output_index":0, "item":call});
+    let mut changed_status = call.clone();
+    changed_status["status"] = json!("incomplete");
+    let mut changed_arguments = call.clone();
+    changed_arguments["arguments"] = json!("{\"other\":true}");
+    let mut terminals = vec![json!({"type":"response.completed"})];
+    for output in [
+        json!([changed_status]),
+        json!([changed_arguments]),
+        json!([]),
+    ] {
+        let mut end = completed();
+        end["response"]["output"] = output;
+        terminals.push(end);
+    }
+    for end in terminals {
+        let wire = Wire::new([Action::sse(vec![sse(&created()), sse(&done), sse(&end)])]).await;
+        let model = responses(&wire, "requested", ResponsesOptions::default());
+        let outcome = model
+            .stream(
+                request(model.profile(), 1),
+                &Admission::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let StreamDisposition::Interrupted {
+            prefix, failure, ..
+        } = outcome.disposition
+        else {
+            panic!("{outcome:?}")
+        };
+        assert!(matches!(
+            failure.code.as_str(),
+            "openai_invalid_stream_event"
+                | "openai_conflicting_item_snapshot"
+                | "openai_incomplete_output_snapshot"
+        ));
+        assert!(
+            !prefix
+                .iter()
+                .any(|part| matches!(part, ResponsePart::ToolCall(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_and_usage_evidence_are_retained_together_before_consuming_parts() {
+    for first in [true, false] {
+        let mut end = completed();
+        end["response"]["output"] = json!([function_item(), {"type":"web_search_call", "id":"ws_1", "status":"completed", "action":{"type":"search", "query":"fixture"}}]);
+        let frames = if first {
+            vec![sse(&end)]
+        } else {
+            vec![sse(&created()), sse(&end)]
+        };
+        let wire = Wire::new([Action::sse(frames)]).await;
+        let model = responses(&wire, "requested", ResponsesOptions::default());
+        let admission = Admission::default();
+        let cancel = CancellationToken::new();
+        let req = request(model.profile(), 1);
+        let response_id = req.binding.response.clone();
+        let mut stream = model.stream(req, &admission, cancel.clone()).await.unwrap();
+        if !first {
+            assert!(matches!(
+                stream.next().await,
+                Some(ModelStreamEvent::Metadata { usage: None, .. })
+            ));
+            assert!(matches!(
+                stream.next().await,
+                Some(ModelStreamEvent::Metadata { usage: Some(_), .. })
+            ));
+            cancel.cancel();
+        }
+        drop(stream);
+        let log = admission.log();
+        let [BudgetLog::Abandoned(pending)] = log.as_slice() else {
+            panic!("{log:?}")
+        };
+        let [effect] = pending.evidence.native_effects.as_slice() else {
+            panic!("{pending:?}")
+        };
+        assert_eq!(pending.evidence.usage.usage.counts.input_tokens, Some(10));
+        assert_eq!(
+            effect.key,
+            CallKey {
+                response_id,
+                ordinal: 1
+            }
+        );
+        assert_eq!(effect.provider_call_id, "ws_1");
+        assert!(effect.result_observed);
+        assert!(matches!(
+            pending.disposition,
+            BudgetDisposition::Reconcile(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn reasoning_summary_and_encrypted_value_replay_as_one_item_by_source() {
+    for public in [false, true] {
+        let reasoning = |id: &str, encrypted: &str| json!({"id":id, "type":"reasoning", "summary":[{"type":"summary_text", "text":"identical text"}], "encrypted_content":encrypted});
+        let first = reasoning("rs_first", "first-encrypted");
+        let second = reasoning("rs_second", "second-encrypted");
+        let mut end = completed();
+        end["response"]["output"] = json!([first, second]);
+        let wire = Wire::new([Action::sse(vec![sse(&end)]), simple()]).await;
+        let model = responses(
+            &wire,
+            "requested",
+            ResponsesOptions {
+                public_encrypted_reasoning: public.then(|| "test-designation".into()),
+                ..ResponsesOptions::default()
+            },
+        );
+        let first = model
+            .stream(
+                request(model.profile(), 1),
+                &Admission::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let StreamDisposition::Completed(candidate) = first.disposition else {
+            panic!("{first:?}")
+        };
+        assert_eq!(candidate.parts.len(), if public { 6 } else { 4 });
+        let response_id = candidate.id.clone();
+        let locator = candidate.provider_response_id().map(str::to_owned);
+        let mut history = history();
+        history.messages.push(accepted_response(
+            response_id.as_str(),
+            locator.as_deref(),
+            candidate.parts,
+        ));
+        let opts = ProjectionOptions {
+            replay: ReplayRequirements {
+                response_origins: BTreeMap::from([(
+                    response_id,
+                    model.profile().route.origin.clone(),
+                )]),
+                ..ReplayRequirements::default()
+            },
+            ..options()
+        };
+        let outcome = model
+            .stream(
+                request_with(model.profile(), 2, &history, opts),
+                &Admission::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            outcome.disposition,
+            StreamDisposition::Completed(_)
+        ));
+        let sent = http_requests(&wire)[1].json();
+        let items = sent["input"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for (item, (id, encrypted)) in items.iter().zip([
+            ("rs_first", "first-encrypted"),
+            ("rs_second", "second-encrypted"),
+        ]) {
+            assert_eq!(item["id"], id);
+            assert_eq!(item["type"], "reasoning");
+            assert_eq!(
+                item["summary"],
+                json!([{"type":"summary_text", "text":"identical text"}])
+            );
+            assert_eq!(item["encrypted_content"], encrypted);
+        }
+    }
+}
+
+#[tokio::test]
+async fn truncated_native_json_waits_for_terminal_reason_and_usage() {
+    let added = json!({"type":"response.output_item.added", "output_index":0, "item":{"id":"msg_json", "type":"message", "role":"assistant", "content":[], "status":"in_progress"}});
+    let delta = json!({"type":"response.output_text.delta", "output_index":0, "content_index":0, "item_id":"msg_json", "delta":"{"});
+    let done = json!({"type":"response.output_text.done", "output_index":0, "content_index":0, "item_id":"msg_json", "text":"{"});
+    for reason in [
+        FinishReason::OutputLimit,
+        FinishReason::ContextExhausted,
+        FinishReason::Failure,
+    ] {
+        let status = if reason == FinishReason::Failure {
+            "failed"
+        } else {
+            "incomplete"
+        };
+        let mut end = json!({"type":format!("response.{status}"), "response":{"id":"resp_1", "status":status, "incomplete_details":{"reason":"max_output_tokens"}, "output":[{"id":"msg_json", "type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"{"}], "status":"incomplete"}], "usage":{"input_tokens":24}}});
+        if reason != FinishReason::OutputLimit {
+            end["response"]["error"] = json!({"code":"context_length_exceeded"});
+        }
+        let wire = Wire::new([Action::sse(vec![
+            sse(&created()),
+            sse(&added),
+            sse(&delta),
+            sse(&done),
+            sse(&end),
+        ])])
+        .await;
+        let model = responses(&wire, "requested", ResponsesOptions::default());
+        let req = request_with(
+            model.profile(),
+            1,
+            &history(),
+            ProjectionOptions {
+                output: OutputRequirement::Native { schema: None },
+                ..options()
+            },
+        );
+        let outcome = model
+            .stream(req, &Admission::default(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(outcome.evidence.usage.usage.counts.input_tokens, Some(24));
+        match outcome.disposition {
+            StreamDisposition::Completed(candidate) if reason != FinishReason::Failure => {
+                assert_eq!(candidate.finish_reason, reason);
+                assert_eq!(candidate.parts, [] as [ResponsePart; 0]);
+            }
+            StreamDisposition::Interrupted { failure, .. } if reason == FinishReason::Failure => {
+                assert_eq!(failure.kind, ErrorKind::OutputOrLimit);
+                assert_eq!(failure.code, "model_context_exhausted");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

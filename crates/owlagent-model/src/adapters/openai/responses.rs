@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
+use owlagent_core::{CallKey, PartRange, ResponseId};
 use serde_json::Value;
 
 use crate::{
-    FinishReason, OutputRequirement, PartId, PartKind, PartValue, ProviderEvent, ReplayBytes,
-    stream::protocol,
+    FinishReason, NativeEffectEvidence, OutputRequirement, PartId, PartKind, PartValue,
+    ProviderEvent, ReplayBytes, stream::protocol,
 };
+
+use super::{REASONING_REPLAY_ARTIFACT, rejection};
 
 use super::events::{
     DecodeResult, EventState, Events, Fragment, FragmentKind, OutputKinds, field, finish, index,
@@ -15,6 +18,8 @@ use super::events::{
 
 pub(super) struct ResponsesDecoder {
     state: EventState,
+    response: ResponseId,
+    frame_native: Vec<NativeEffectEvidence>,
     kinds: OutputKinds,
     items: BTreeMap<usize, Item>,
     item_ids: BTreeSet<String>,
@@ -24,6 +29,7 @@ pub(super) struct ResponsesDecoder {
 }
 
 struct Item {
+    index: u32,
     id: String,
     kind: String,
     fragments: BTreeMap<usize, Fragment>,
@@ -31,6 +37,7 @@ struct Item {
     native: Option<Native>,
     reasoning: Option<Value>,
     complete: bool,
+    closed_snapshot: Option<Value>,
 }
 
 struct Function {
@@ -40,6 +47,7 @@ struct Function {
 }
 struct Native {
     part: PartId,
+    observed: NativeEffectEvidence,
     completed: Option<Value>,
 }
 
@@ -47,9 +55,18 @@ impl ResponsesDecoder {
     pub(super) fn response_id(&self) -> Option<&str> {
         self.state.response_id()
     }
-    pub(super) fn new(output: &OutputRequirement, public_encrypted: Option<String>) -> Self {
+    pub(super) fn take_native_evidence(&mut self) -> Vec<NativeEffectEvidence> {
+        std::mem::take(&mut self.frame_native)
+    }
+    pub(super) fn new(
+        output: &OutputRequirement,
+        public_encrypted: Option<String>,
+        response: ResponseId,
+    ) -> Self {
         Self {
             state: EventState::default(),
+            response,
+            frame_native: Vec::new(),
             kinds: OutputKinds::new(output),
             items: BTreeMap::new(),
             item_ids: BTreeSet::new(),
@@ -204,7 +221,11 @@ impl ResponsesDecoder {
                         self.item(index, item, Closure::Incomplete, events)?;
                     }
                 }
-                return Err(protocol("openai_provider_error"));
+                let code = wire["response"]["error"]["code"]
+                    .as_str()
+                    .or_else(|| wire["error"]["code"].as_str())
+                    .or_else(|| wire["code"].as_str());
+                return Err(rejection::failure(None, code, "openai_provider_error"));
             }
             // Activity notifications never establish success or a second native call.
             "response.web_search_call.in_progress"
@@ -240,15 +261,22 @@ impl ResponsesDecoder {
     fn terminal(&mut self, wire: &Value, kind: &str, events: &mut Events) -> DecodeResult {
         let response = &wire["response"];
         let completed = kind == "response.completed";
+        let status = kind.strip_prefix("response.").ok_or_else(invalid)?;
+        if completed {
+            nonempty(response, "id")?;
+            if response["status"] != "completed" || !response["output"].is_array() {
+                return Err(protocol("openai_incomplete_output_snapshot"));
+            }
+        } else if response.get("status").is_some_and(|value| value != status) {
+            return Err(protocol("openai_conflicting_terminal_status"));
+        }
         let closure = if completed {
-            Closure::Explicit
+            Closure::Complete
         } else {
             Closure::Incomplete
         };
-        let status = kind.strip_prefix("response.").ok_or_else(invalid)?;
-        if response.get("status").is_some_and(|value| value != status) {
-            return Err(protocol("openai_conflicting_response_status"));
-        }
+        let failed_context = kind == "response.failed"
+            && rejection::context_limit(response["error"]["code"].as_str());
         if let Some(output) = response["output"].as_array() {
             let mut error = None;
             for (index, item) in output.iter().enumerate() {
@@ -256,7 +284,9 @@ impl ResponsesDecoder {
                     error.get_or_insert(failure);
                 }
             }
-            if let Some(error) = error {
+            if let Some(error) = error
+                && !failed_context
+            {
                 return Err(error);
             }
             if completed && self.items.keys().any(|&index| index >= output.len()) {
@@ -264,17 +294,15 @@ impl ResponsesDecoder {
             }
         }
         match kind {
-            "response.failed" => Err(protocol("openai_provider_failed")),
+            "response.failed" => Err(rejection::failure(
+                None,
+                response["error"]["code"].as_str(),
+                "openai_provider_failed",
+            )),
             "response.incomplete" => {
                 let detail = response["incomplete_details"]["reason"].as_str();
                 let code = response["error"]["code"].as_str();
-                let reason = if matches!(
-                    detail,
-                    Some("context_length_exceeded" | "context_window_exceeded")
-                ) || matches!(
-                    code,
-                    Some("context_length_exceeded" | "context_window_exceeded")
-                ) {
+                let reason = if rejection::context_limit(detail) || rejection::context_limit(code) {
                     FinishReason::ContextExhausted
                 } else if matches!(detail, Some("max_output_tokens")) {
                     FinishReason::OutputLimit
@@ -353,14 +381,26 @@ impl ResponsesDecoder {
             "message" | "reasoning" | "function_call" => None,
             "web_search_call" | "file_search_call" | "code_interpreter_call" => {
                 let tool = kind.strip_suffix("_call").ok_or_else(invalid)?;
+                let observed = NativeEffectEvidence {
+                    key: CallKey {
+                        response_id: self.response.clone(),
+                        ordinal: self.state.next_call,
+                    },
+                    kind: tool.into(),
+                    provider_call_id: id.into(),
+                    result_observed: false,
+                };
+                let part = self.state.start(
+                    PartKind::NativeCall {
+                        kind: tool.into(),
+                        provider_call_id: id.into(),
+                    },
+                    events,
+                )?;
+                self.frame_native.push(observed.clone());
                 Some(Native {
-                    part: self.state.start(
-                        PartKind::NativeCall {
-                            kind: tool.into(),
-                            provider_call_id: id.into(),
-                        },
-                        events,
-                    )?,
+                    part,
+                    observed,
                     completed: None,
                 })
             }
@@ -369,6 +409,7 @@ impl ResponsesDecoder {
         self.items.insert(
             index,
             Item {
+                index: u32::try_from(index).map_err(|_| invalid())?,
                 id: id.into(),
                 kind: kind.into(),
                 fragments: BTreeMap::new(),
@@ -376,6 +417,7 @@ impl ResponsesDecoder {
                 native,
                 reasoning: None,
                 complete: false,
+                closed_snapshot: None,
             },
         );
         Ok(())
@@ -391,8 +433,19 @@ impl ResponsesDecoder {
         let id = nonempty(raw, "id")?;
         let kind = field(raw, "type")?;
         self.ensure_item(index, id, kind, events)?;
-        let exact_done = closure == Closure::Explicit
-            && raw.get("status").is_none_or(|value| value == "completed");
+        let done = matches!(closure, Closure::Explicit | Closure::Complete);
+        let exact_done = done && raw.get("status").is_none_or(|value| value == "completed");
+        if closure != Closure::Added
+            && self.items[&index]
+                .closed_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot != raw)
+        {
+            return Err(protocol("openai_conflicting_item_snapshot"));
+        }
+        if closure == Closure::Complete && !exact_done {
+            return Err(protocol("openai_unfinished_item"));
+        }
         let closure = if closure == Closure::Explicit && !exact_done {
             if !matches!(
                 raw["status"].as_str(),
@@ -413,6 +466,9 @@ impl ResponsesDecoder {
         if !is_native(kind) && exact_done {
             item.complete = true;
         }
+        if done {
+            item.closed_snapshot = Some(raw.clone());
+        }
         Ok(())
     }
 
@@ -428,6 +484,9 @@ impl ResponsesDecoder {
         if !summary && raw.get("role").is_some_and(|role| role != "assistant") {
             return Err(invalid());
         }
+        if matches!(closure, Closure::Explicit | Closure::Complete) && !raw[key].is_array() {
+            return Err(protocol("openai_incomplete_output_snapshot"));
+        }
         if let Some(parts) = raw[key].as_array() {
             for (position, part) in parts.iter().enumerate() {
                 let kind = if summary {
@@ -442,13 +501,17 @@ impl ResponsesDecoder {
                     self.items.get_mut(&index).ok_or_else(invalid)?,
                     position,
                     kind,
-                    part.get(text_field(kind)).and_then(Value::as_str),
+                    if matches!(closure, Closure::Explicit | Closure::Complete) {
+                        Some(field(part, text_field(kind))?)
+                    } else {
+                        part.get(text_field(kind)).and_then(Value::as_str)
+                    },
                     closure,
                     &mut self.state,
                     events,
                 )?;
             }
-            if closure == Closure::Explicit
+            if matches!(closure, Closure::Explicit | Closure::Complete)
                 && self.items[&index]
                     .fragments
                     .keys()
@@ -471,24 +534,34 @@ impl ResponsesDecoder {
                 }
                 return Ok(());
             }
-            let (kind, value) = if let Some(disclosure_designation) = &self.public_encrypted {
-                (
+            let bytes = Bytes::from(serde_json::to_vec(raw).map_err(|_| invalid())?);
+            let kind = if let Some(disclosure_designation) = &self.public_encrypted {
+                let public = self.state.start(
                     PartKind::PublicEncryptedReasoning {
                         disclosure_designation: disclosure_designation.clone(),
+                        item: Some(item.index),
                     },
-                    PartValue::Text(encrypted.into()),
-                )
+                    events,
+                )?;
+                events.push_back(ProviderEvent::PartEnd {
+                    id: public,
+                    value: Some(PartValue::Text(encrypted.into())),
+                });
+                // The exact provider locator and item stay private even when its encrypted value is public.
+                PartKind::OpaqueReplayArtifact {
+                    kind: REASONING_REPLAY_ARTIFACT.into(),
+                    associated_parts: PartRange {
+                        start: public,
+                        end: public.checked_add(1).ok_or_else(invalid)?,
+                    },
+                }
             } else {
-                let bytes = Bytes::from(serde_json::to_vec(raw).map_err(|_| invalid())?);
-                (
-                    PartKind::PrivateReasoning,
-                    PartValue::Private(ReplayBytes::new(bytes)),
-                )
+                PartKind::PrivateReasoningItem { item: item.index }
             };
             let part = self.state.start(kind, events)?;
             events.push_back(ProviderEvent::PartEnd {
                 id: part,
-                value: Some(value),
+                value: Some(PartValue::Private(ReplayBytes::new(bytes))),
             });
             item.reasoning = Some(raw.clone());
         }
@@ -525,7 +598,10 @@ impl ResponsesDecoder {
         if call.id != id || call.name != name {
             return Err(protocol("openai_conflicting_call_metadata"));
         }
-        if closure == Closure::Explicit
+        if closure == Closure::Complete {
+            call.arguments.require_present_final(arguments)?;
+        }
+        if matches!(closure, Closure::Explicit | Closure::Complete)
             || (closure == Closure::Incomplete && raw["status"] == "completed")
         {
             call.arguments.close(arguments, events)?;
@@ -571,6 +647,8 @@ impl ResponsesDecoder {
             id: part,
             value: Some(payload),
         });
+        native.observed.result_observed = true;
+        self.frame_native.push(native.observed.clone());
         native.completed = Some(raw.clone());
         item.complete = true;
         Ok(())
@@ -582,6 +660,7 @@ enum Closure {
     Added,
     Delta,
     Explicit,
+    Complete,
     Incomplete,
 }
 
@@ -622,13 +701,21 @@ fn update_fragment(
     use std::collections::btree_map::Entry;
     let fragment = match item.fragments.entry(index) {
         Entry::Occupied(value) => value.into_mut(),
-        Entry::Vacant(entry) => entry.insert(Fragment::start(state, kind, events)?),
+        Entry::Vacant(entry) => {
+            let source = if kind == FragmentKind::Summary {
+                Some((item.index, u32::try_from(index).map_err(|_| invalid())?))
+            } else {
+                None
+            };
+            entry.insert(Fragment::start(state, kind, source, events)?)
+        }
     };
     if fragment.kind() != kind {
         return Err(protocol("openai_conflicting_content_type"));
     }
     match closure {
-        Closure::Explicit => fragment.close(value, events),
+        Closure::Explicit if kind == FragmentKind::Json => fragment.defer_json(value),
+        Closure::Explicit | Closure::Complete => fragment.close(value, events),
         Closure::Added | Closure::Delta => {
             value.map_or(Ok(()), |value| fragment.delta(value, events))
         }

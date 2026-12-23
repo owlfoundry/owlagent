@@ -1,3 +1,4 @@
+use owlagent_core::{ErrorKind, SafeFailure};
 use reqwest::StatusCode;
 use serde_json::Value;
 
@@ -38,12 +39,7 @@ pub(super) fn classify(
     }
     if matches!(
         status,
-        Some(
-            StatusCode::TOO_MANY_REQUESTS
-                | StatusCode::SERVICE_UNAVAILABLE
-                | StatusCode::BAD_GATEWAY
-                | StatusCode::GATEWAY_TIMEOUT
-        ) | None
+        Some(StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) | None
     ) && matches!(
         code,
         "rate_limit_exceeded" | "server_overloaded" | "service_unavailable"
@@ -112,14 +108,51 @@ fn indexed<'a>(value: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
     Some((index.parse().ok()?, rest))
 }
 
-pub(super) fn error(rejection: Option<Rejection>) -> DispatchError {
+pub(super) fn context_limit(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("context_length_exceeded" | "context_window_exceeded")
+    )
+}
+
+pub(super) fn failure(
+    status: Option<StatusCode>,
+    code: Option<&str>,
+    default: &str,
+) -> SafeFailure {
+    if (status.is_none() || status == Some(StatusCode::BAD_REQUEST)) && context_limit(code) {
+        SafeFailure {
+            kind: ErrorKind::OutputOrLimit,
+            message: "The provider context window is exhausted.".into(),
+            ..protocol("model_context_exhausted")
+        }
+    } else if status == Some(StatusCode::UNAUTHORIZED) {
+        SafeFailure {
+            kind: ErrorKind::InputOrBinding,
+            message: "The provider rejected the bound credentials.".into(),
+            ..protocol("openai_credentials_rejected")
+        }
+    } else {
+        protocol(default)
+    }
+}
+
+pub(super) fn error(
+    status: Option<StatusCode>,
+    code: Option<&str>,
+    rejection: Option<Rejection>,
+) -> DispatchError {
     DispatchError {
-        failure: Box::new(protocol(match rejection {
-            Some(Rejection::Availability) => "openai_unavailable",
-            Some(Rejection::InputCount { .. }) => "openai_input_item_limit",
-            Some(_) => "openai_exact_rejection",
-            None => "openai_unclassified_rejection",
-        })),
+        failure: Box::new(failure(
+            status,
+            code,
+            match rejection {
+                Some(Rejection::Availability) => "openai_unavailable",
+                Some(Rejection::InputCount { .. }) => "openai_input_item_limit",
+                Some(_) => "openai_exact_rejection",
+                None => "openai_unclassified_rejection",
+            },
+        )),
         disposition: rejection.map_or(DispatchFailure::Uncertain, DispatchFailure::Rejected),
     }
 }

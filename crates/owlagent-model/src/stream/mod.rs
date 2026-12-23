@@ -19,6 +19,9 @@ use crate::{GenerationBinding, projection::ContinuationProjection};
 /// Provider-local part identity. It is independent of the normalized call ordinal.
 pub type PartId = u32;
 
+pub(crate) const REASONING_ITEM: &str = "provider_reasoning_item";
+pub(crate) const REASONING_SUMMARY_INDEX: &str = "provider_reasoning_summary_index";
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PartKind {
     Text,
@@ -31,6 +34,9 @@ pub enum PartKind {
         timing: Option<MediaTiming>,
     },
     PrivateReasoning,
+    PrivateReasoningItem {
+        item: u32,
+    },
     ThoughtSignature {
         associated_parts: PartRange,
     },
@@ -40,9 +46,15 @@ pub enum PartKind {
     },
     PublicEncryptedReasoning {
         disclosure_designation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<u32>,
     },
     ReasoningSummary {
         provenance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_index: Option<u32>,
     },
     FunctionCall {
         name: String,
@@ -60,6 +72,15 @@ pub enum PartKind {
         call: PartId,
         provider_call_id: String,
     },
+}
+
+impl PartKind {
+    pub(crate) const fn is_call(&self) -> bool {
+        matches!(
+            self,
+            Self::FunctionCall { .. } | Self::OutputCall { .. } | Self::NativeCall { .. }
+        )
+    }
 }
 
 /// Opaque private input to the assembler. The public stream exposes neither bytes nor a locator.
@@ -232,6 +253,9 @@ pub enum ModelStreamEvent<S = ()> {
     Metadata {
         update: Metadata,
         usage: Option<Box<UsageUpdate>>,
+        /// Native effects already observed in this frame, carried into the accounting guard.
+        #[serde(skip)]
+        native_effects: Vec<NativeEffectEvidence>,
     },
     Finished {
         reason: FinishReason,

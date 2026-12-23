@@ -213,6 +213,7 @@ pub struct DispatchStream {
     /// Observations already read during establishment, retained even when the stream is dropped.
     pub initial_metadata: Metadata,
     pub initial_usage: Option<UsageUpdate>,
+    pub initial_native_effects: Vec<NativeEffectEvidence>,
     pub(crate) on_complete: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -230,6 +231,7 @@ impl DispatchStream {
             eof_is_success: false,
             initial_metadata: Metadata::default(),
             initial_usage: None,
+            initial_native_effects: Vec::new(),
             on_complete: None,
         }
     }
@@ -247,6 +249,8 @@ pub enum DispatchFailure {
     NeverStarted,
     /// The adapter proved never-started, request replayability and retry eligibility.
     ReplayableNeverStarted,
+    /// A pre-dispatch transport availability failure with a same-generation replay proof.
+    ReplayableUnavailable,
     Rejected(Rejection),
     Uncertain,
 }
@@ -506,8 +510,17 @@ where
             if error.disposition != DispatchFailure::Uncertain {
                 guard.proved_not_dispatched();
             }
+            let rejection = match error.disposition {
+                DispatchFailure::Rejected(rejection) => Some(rejection),
+                DispatchFailure::ReplayableUnavailable => Some(Rejection::Availability),
+                _ => None,
+            };
             if first_dispatch
-                && error.disposition == DispatchFailure::ReplayableNeverStarted
+                && matches!(
+                    error.disposition,
+                    DispatchFailure::ReplayableNeverStarted
+                        | DispatchFailure::ReplayableUnavailable
+                )
                 && guard.evidence().dispatch == DispatchEvidence::NotDispatched
                 && !cancel.is_cancelled()
             {
@@ -516,18 +529,14 @@ where
                     evidence: Some(Box::new(guard.evidence().clone())),
                     cleanup_failure: None,
                     reuse: Some(PreDispatchReuseProof::new(guard, prepared)),
-                    rejection: Some(Rejection::Availability),
+                    rejection,
                 });
             }
             if error.disposition == DispatchFailure::Uncertain {
                 guard.dispatch_possible();
             }
             let mut result = finalize_error(guard, *error.failure, &cancel).await;
-            result.rejection = match error.disposition {
-                DispatchFailure::Rejected(rejection) => Some(rejection),
-                DispatchFailure::ReplayableNeverStarted => Some(Rejection::Availability),
-                _ => None,
-            };
+            result.rejection = rejection;
             return Err(result);
         }
     };
@@ -545,13 +554,14 @@ where
         initial_metadata.provider_response_id,
         initial_metadata.service_tier,
     );
+    guard.observe_native(assembler.native_effects());
+    guard.observe_native(opened.initial_native_effects);
     if let Some(update) = opened.initial_usage
         && usage.apply(update).is_err()
     {
         return Err(finalize_error(guard, protocol("conflicting_usage_update"), &cancel).await);
     }
     guard.observe_usage(usage.export_state());
-    guard.observe_native(assembler.native_effects());
     if cancel.is_cancelled() || opened.transport != transport {
         drop(opened.source);
         let failure = if cancel.is_cancelled() {
@@ -732,7 +742,13 @@ impl ModelStream {
     fn interrupt(&mut self, failure: SafeFailure) {
         let failure = correlate(failure, &self.metadata.call_id);
         let prefix = self.assembler.interrupted_parts();
-        let native_effects = self.assembler.native_effects();
+        let native_effects = self
+            .guard
+            .as_ref()
+            .expect("live guard")
+            .evidence()
+            .native_effects
+            .clone();
         self.finish(
             ModelStreamEvent::Interrupted(failure.clone()),
             StreamDisposition::Interrupted {
@@ -802,15 +818,23 @@ impl ModelStream {
                 }
                 Some(ModelStreamEvent::PartEnd { id, value })
             }
-            ProviderEvent::Metadata { update, usage } => {
-                let update = self.observe_metadata(update);
-                if let Some(usage) = &usage
-                    && let Err(failure) = self.observe_usage((**usage).clone())
-                {
-                    self.interrupt(failure);
-                    return None;
-                }
-                Some(ModelStreamEvent::Metadata { update, usage })
+            ProviderEvent::Metadata {
+                update,
+                usage,
+                native_effects,
+            } => {
+                let update = match self.observe_frame(update, usage.as_deref(), native_effects) {
+                    Ok(update) => update,
+                    Err(failure) => {
+                        self.interrupt(failure);
+                        return None;
+                    }
+                };
+                Some(ModelStreamEvent::Metadata {
+                    update,
+                    usage,
+                    native_effects: Vec::new(),
+                })
             }
             ProviderEvent::Usage(update) => {
                 if let Err(failure) = self.observe_usage(update.clone()) {
@@ -870,11 +894,12 @@ impl ModelStream {
     // Cancellation wins the public terminal, but the event already pulled may carry evidence.
     fn observe_cancelled_event(&mut self, event: ProviderEvent) {
         let native = match event {
-            ProviderEvent::Metadata { update, usage } => {
-                self.observe_metadata(update);
-                if let Some(usage) = usage {
-                    let _ = self.observe_usage(*usage);
-                }
+            ProviderEvent::Metadata {
+                update,
+                usage,
+                native_effects,
+            } => {
+                let _ = self.observe_frame(update, usage.as_deref(), native_effects);
                 return;
             }
             ProviderEvent::Usage(update) => {
@@ -893,6 +918,23 @@ impl ModelStream {
         if native && self.assembler.push(&event).is_ok() {
             self.update_native_evidence();
         }
+    }
+
+    fn observe_frame(
+        &mut self,
+        update: Metadata,
+        usage: Option<&UsageUpdate>,
+        native_effects: Vec<NativeEffectEvidence>,
+    ) -> Result<Metadata, SafeFailure> {
+        self.guard
+            .as_mut()
+            .expect("live guard")
+            .observe_native(native_effects);
+        let update = self.observe_metadata(update);
+        if let Some(usage) = usage {
+            self.observe_usage(usage.clone())?;
+        }
+        Ok(update)
     }
 
     fn observe_metadata(&mut self, update: Metadata) -> Metadata {

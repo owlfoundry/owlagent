@@ -215,7 +215,7 @@ impl WsLease {
 fn handshake_unavailable() -> DispatchError {
     DispatchError {
         failure: Box::new(protocol("provider_websocket_unavailable")),
-        disposition: DispatchFailure::ReplayableNeverStarted,
+        disposition: DispatchFailure::ReplayableUnavailable,
     }
 }
 

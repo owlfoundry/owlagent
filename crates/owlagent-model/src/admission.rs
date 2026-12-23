@@ -397,7 +397,7 @@ impl AdmissionGuard {
         provider_response_id: Option<String>,
     ) {
         self.obligation.evidence.usage = usage;
-        self.obligation.evidence.native_effects = native_effects;
+        self.observe_native(native_effects);
         self.obligation.evidence.provider_response_id = provider_response_id;
     }
 
@@ -406,7 +406,13 @@ impl AdmissionGuard {
     }
 
     pub(crate) fn observe_native(&mut self, effects: Vec<NativeEffectEvidence>) {
-        self.obligation.evidence.native_effects = effects;
+        let known = &mut self.obligation.evidence.native_effects;
+        for effect in effects {
+            match known.binary_search_by(|prior| prior.key.cmp(&effect.key)) {
+                Ok(index) => known[index].result_observed |= effect.result_observed,
+                Err(index) => known.insert(index, effect),
+            }
+        }
     }
 
     pub(crate) fn unresolved_disposition(&self) -> BudgetDisposition {

@@ -48,6 +48,7 @@ pub(super) fn list<'a>(value: &'a Value, field: &str) -> DecodeResult<&'a [Value
 #[derive(Default)]
 pub(super) struct EventState {
     next_part: u32,
+    pub(super) next_call: u32,
     position: u64,
     response_id: Option<String>,
 }
@@ -59,6 +60,9 @@ impl EventState {
     pub(super) fn start(&mut self, kind: PartKind, events: &mut Events) -> DecodeResult<PartId> {
         let id = self.next_part;
         self.next_part = id.checked_add(1).ok_or_else(invalid)?;
+        if kind.is_call() {
+            self.next_call = self.next_call.checked_add(1).ok_or_else(invalid)?;
+        }
         events.push_back(ProviderEvent::PartStart { id, kind });
         Ok(id)
     }
@@ -92,7 +96,11 @@ impl EventState {
             )))
         };
         if update != Metadata::default() || usage.is_some() {
-            events.push_back(ProviderEvent::Metadata { update, usage });
+            events.push_back(ProviderEvent::Metadata {
+                update,
+                usage,
+                native_effects: Vec::new(),
+            });
         }
         Ok(())
     }
@@ -219,12 +227,14 @@ pub(super) struct Fragment {
     kind: FragmentKind,
     value: Option<String>,
     closed: bool,
+    deferred: bool,
 }
 
 impl Fragment {
     pub(super) fn start(
         state: &mut EventState,
         kind: FragmentKind,
+        summary_source: Option<(u32, u32)>,
         events: &mut Events,
     ) -> DecodeResult<Self> {
         let part = match kind {
@@ -234,6 +244,8 @@ impl Fragment {
             },
             FragmentKind::Summary => PartKind::ReasoningSummary {
                 provenance: "openai_responses".into(),
+                item: summary_source.map(|(item, _)| item),
+                summary_index: summary_source.map(|(_, summary)| summary),
             },
             FragmentKind::Arguments => return Err(invalid()),
         };
@@ -245,6 +257,7 @@ impl Fragment {
             kind,
             value: None,
             closed: false,
+            deferred: false,
         }
     }
     pub(super) const fn kind(&self) -> FragmentKind {
@@ -255,7 +268,7 @@ impl Fragment {
     }
 
     pub(super) fn delta(&mut self, delta: &str, events: &mut Events) -> DecodeResult {
-        if self.closed {
+        if self.closed || self.deferred {
             return Err(protocol("openai_delta_after_done"));
         }
         if delta.is_empty() {
@@ -268,6 +281,29 @@ impl Fragment {
             _ => PartDelta::Text(delta.to_owned()),
         };
         events.push_back(ProviderEvent::PartDelta { id: self.id, delta });
+        Ok(())
+    }
+
+    pub(super) fn defer_json(&mut self, final_value: Option<&str>) -> DecodeResult {
+        if self
+            .value
+            .as_deref()
+            .zip(final_value)
+            .is_some_and(|(before, after)| before != after)
+        {
+            return Err(protocol("openai_conflicting_part_final"));
+        }
+        if self.value.is_none() {
+            self.value = final_value.map(str::to_owned);
+        }
+        self.deferred = true;
+        Ok(())
+    }
+
+    pub(super) fn require_present_final(&self, final_value: Option<&str>) -> DecodeResult {
+        if final_value.is_none() && self.value.is_some() {
+            return Err(protocol("openai_conflicting_part_final"));
+        }
         Ok(())
     }
 
