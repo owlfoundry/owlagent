@@ -1156,21 +1156,154 @@ async fn unresolved_result_is_unknown_after_interrupt_or_ack_deadline() {
 }
 
 #[tokio::test]
-async fn drain_fences_when_its_absolute_byte_budget_is_exhausted() {
+async fn drain_over_byte_limit_reconciles_only_associated_terminal_evidence() {
+    for correlated in [true, false] {
+        let listener = listen().await;
+        let model = model(
+            &listener,
+            TransportLimits {
+                total_bytes: 450,
+                ..limits()
+            },
+        );
+        let server =
+            tokio::spawn(async move {
+                let mut ws = accept(&listener).await;
+                ready(&mut ws).await;
+                created(&mut ws, "provider").await;
+                recv(&mut ws, "response.cancel").await;
+                emit(&mut ws, json!({"type":"response.done","response":{
+                "id":if correlated { "provider" } else { "unrelated" }, "status":"cancelled",
+                "model":"served", "usage":usage(), "padding":"a".repeat(400),
+                "output":[{"type":"web_search_call","id":"native","status":"completed"}]
+            }})).await;
+                assert!(next_text(&mut ws).await.is_none());
+            });
+        let admission = Arc::new(Admission::default());
+        let mut session = connect(
+            &model,
+            config(),
+            admission.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        let handle = session.handle();
+        handle
+            .create_response(binding(1), GenerationLimits::default())
+            .await
+            .unwrap();
+        event(&mut session).await;
+        assert_eq!(
+            handle
+                .interrupt(binding(1).response, None)
+                .await
+                .unwrap_err()
+                .code,
+            "realtime_byte_limit"
+        );
+        let close = handle.closed().await;
+        assert!(close.response.is_none());
+        assert!(session.next().await.is_none());
+        let evidence = close.unresolved_generation.as_deref().unwrap();
+        assert_eq!(
+            evidence.usage.usage.counts.total_tokens(),
+            correlated.then_some(26)
+        );
+        assert_eq!(
+            evidence.served_id.as_deref(),
+            correlated.then_some("served")
+        );
+        if correlated {
+            let [effect] = evidence.native_effects.as_slice() else {
+                panic!("one native effect")
+            };
+            assert_eq!(effect.provider_call_id, "native");
+            assert!(effect.result_observed);
+        } else {
+            assert_eq!(evidence.native_effects, []);
+        }
+        assert!(
+            matches!(admission.log().as_slice(), [BudgetLog::Finished(_, d)] if matches!(&**d, BudgetDisposition::Reconcile(observed) if observed == evidence))
+        );
+        server.await.unwrap();
+    }
+}
+
+fn function_item(id: &str, status: &str) -> Value {
+    json!({"id":id,"type":"function_call","status":status,"call_id":"c1","name":"tool","arguments":"{\"x\":42}"})
+}
+
+#[tokio::test]
+async fn native_and_function_calls_share_first_emission_ordinals() {
+    let listener = listen().await;
+    let model = model(&listener, limits());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener).await;
+        ready(&mut ws).await;
+        created(&mut ws, "provider").await;
+        emit(&mut ws, json!({"type":"response.output_item.added","response_id":"provider","item":function_item("f", "in_progress")})).await;
+        let native = json!({"type":"mcp_call","id":"native","status":"in_progress"});
+        emit(
+            &mut ws,
+            json!({"type":"response.output_item.added","response_id":"provider","item":native}),
+        )
+        .await;
+        emit(&mut ws, json!({"type":"response.output_item.done","response_id":"provider","item":function_item("f", "completed")})).await;
+        emit(
+            &mut ws,
+            json!({"type":"response.mcp_call.completed","item_id":"native"}),
+        )
+        .await;
+        emit(&mut ws, json!({"type":"response.done","response":{"id":"provider","status":"completed","usage":usage(),"output":[function_item("f", "completed"),native]}})).await;
+        assert!(next_text(&mut ws).await.is_none());
+    });
+    let mut session = connect(
+        &model,
+        tools_config(),
+        Arc::new(Admission::default()),
+        CancellationToken::new(),
+    )
+    .await;
+    session
+        .handle()
+        .create_response(binding(1), GenerationLimits::default())
+        .await
+        .unwrap();
+    call_event(&mut session).await;
+    let response = outcome(&mut session).await;
+    let [effect] = response.evidence.native_effects.as_slice() else {
+        panic!("one native effect")
+    };
+    assert_eq!(effect.key.response_id, binding(1).response);
+    assert_eq!(effect.key.ordinal, 1);
+    assert!(effect.result_observed);
+    session.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn late_cancel_race_does_not_close_or_contaminate_the_next_response() {
     let listener = listen().await;
     let model = model(
         &listener,
         TransportLimits {
-            total_bytes: 450,
+            total_bytes: 900,
             ..limits()
         },
     );
     let server = tokio::spawn(async move {
         let mut ws = accept(&listener).await;
         ready(&mut ws).await;
-        created(&mut ws, "provider").await;
-        recv(&mut ws, "response.cancel").await;
-        emit(&mut ws, json!({"type":"response.output_audio_transcript.delta","response_id":"provider","item_id":"speaker","content_index":0,"delta":"a".repeat(400)})).await;
+        created(&mut ws, "provider-a").await;
+        let cancel = recv(&mut ws, "response.cancel").await;
+        done(&mut ws, "provider-a", "completed").await;
+        let late = json!({"type":"error","error":{"event_id":cancel["event_id"],"code":"response_cancel_not_active"},"usage":{"input_tokens":999},"model":"unrelated", "padding":"a".repeat(1_200)});
+        emit(&mut ws, late.clone()).await;
+        created(&mut ws, "provider-b").await;
+        emit(&mut ws, late).await;
+        emit(&mut ws, json!({"type":"response.output_text.delta","response_id":"provider-b","item_id":"message","content_index":0,"delta":"ok"})).await;
+        emit(&mut ws, json!({"type":"response.output_text.done","response_id":"provider-b","item_id":"message","content_index":0,"text":"ok"})).await;
+        done(&mut ws, "provider-b", "completed").await;
         assert!(next_text(&mut ws).await.is_none());
     });
     let mut session = connect(
@@ -1186,15 +1319,185 @@ async fn drain_fences_when_its_absolute_byte_budget_is_exhausted() {
         .await
         .unwrap();
     event(&mut session).await;
-    assert_eq!(
+    handle.interrupt(binding(1).response, None).await.unwrap();
+    assert_eq!(outcome(&mut session).await.end, ResponseEnd::Completed);
+    handle
+        .create_response(binding(2), GenerationLimits::default())
+        .await
+        .unwrap();
+    loop {
+        match event(&mut session).await {
+            RealtimeEvent::ResponseDone(response) => {
+                assert_eq!(response.end, ResponseEnd::Completed);
+                assert_eq!(response.evidence.binding.response, binding(2).response);
+                assert_eq!(response.evidence.served_id, None);
+                assert_eq!(
+                    response.evidence.usage.usage.counts.total_tokens(),
+                    Some(26)
+                );
+                break;
+            }
+            RealtimeEvent::Usage { usage, .. } => assert_eq!(usage.counts.total_tokens(), Some(26)),
+            _ => (),
+        }
+    }
+    assert!(session.close().await.failure.is_none());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_input_acks_survive_drain_in_either_order_under_backpressure() {
+    const INPUTS: usize = 12; // more ACKs than the event channel can accept without a reader
+    for ack_first in [true, false] {
+        let listener = listen().await;
+        let model = model(&listener, limits());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener).await;
+            ready(&mut ws).await;
+            created(&mut ws, "provider").await;
+            let mut items = Vec::new();
+            for _ in 0..INPUTS {
+                items.push(recv(&mut ws, "conversation.item.create").await["item"].clone());
+            }
+            recv(&mut ws, "response.cancel").await;
+            if !ack_first {
+                done(&mut ws, "provider", "cancelled").await;
+            }
+            for item in items {
+                emit(
+                    &mut ws,
+                    json!({"type":"conversation.item.added","item":item}),
+                )
+                .await;
+                emit(
+                    &mut ws,
+                    json!({"type":"conversation.item.done","item":item}),
+                )
+                .await;
+            }
+            if ack_first {
+                done(&mut ws, "provider", "cancelled").await;
+            }
+            recv(&mut ws, "input_audio_buffer.clear").await;
+            emit(&mut ws, json!({"type":"input_audio_buffer.cleared"})).await;
+            assert!(next_text(&mut ws).await.is_none());
+        });
+        let mut session = connect(
+            &model,
+            config(),
+            Arc::new(Admission::default()),
+            CancellationToken::new(),
+        )
+        .await;
+        let handle = session.handle();
         handle
-            .interrupt(binding(1).response, None)
+            .create_response(binding(1), GenerationLimits::default())
             .await
-            .unwrap_err()
-            .code,
-        "realtime_byte_limit"
+            .unwrap();
+        event(&mut session).await;
+        let mut inputs = BTreeSet::new();
+        for _ in 0..INPUTS {
+            let InputReceipt::Item(id) = handle
+                .send(RealtimeInput::Text("input".into()))
+                .await
+                .unwrap()
+            else {
+                panic!("text item")
+            };
+            assert!(inputs.insert(id));
+        }
+        timeout(
+            Duration::from_secs(1),
+            handle.interrupt(binding(1).response, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        handle.send(RealtimeInput::Clear).await.unwrap();
+        loop {
+            match event(&mut session).await {
+                RealtimeEvent::InputAcknowledged(InputReceipt::Item(id)) => {
+                    assert!(inputs.remove(&id), "duplicate or unrelated ACK: {id}");
+                }
+                RealtimeEvent::InputAcknowledged(InputReceipt::Clear) => break,
+                _ => (),
+            }
+        }
+        assert_eq!(inputs, BTreeSet::new());
+        assert_eq!(session.close().await.unresolved_inputs, []);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_reused_call_id_requires_the_new_result_items_own_ack() {
+    let listener = listen().await;
+    let model = model(&listener, limits());
+    let (release, wait_for_release) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener).await;
+        ready(&mut ws).await;
+        created(&mut ws, "provider-a").await;
+        emit(&mut ws, json!({"type":"response.output_item.done","response_id":"provider-a","item":function_item("first", "completed")})).await;
+        done(&mut ws, "provider-a", "completed").await;
+        let first_output = recv(&mut ws, "conversation.item.create").await;
+        let first_ack = json!({"type":"conversation.item.added","item":first_output["item"]});
+        emit(&mut ws, first_ack.clone()).await;
+        created(&mut ws, "provider-b").await;
+        emit(&mut ws, json!({"type":"response.output_item.done","response_id":"provider-b","item":function_item("second", "completed")})).await;
+        let second_output = recv(&mut ws, "conversation.item.create").await;
+        assert_ne!(first_output["item"]["id"], second_output["item"]["id"]);
+        assert_eq!(
+            first_output["item"]["call_id"],
+            second_output["item"]["call_id"]
+        );
+        emit(&mut ws, first_ack).await;
+        done(&mut ws, "provider-b", "completed").await;
+        wait_for_release.await.unwrap();
+        emit(
+            &mut ws,
+            json!({"type":"conversation.item.done","item":second_output["item"]}),
+        )
+        .await;
+        assert!(next_text(&mut ws).await.is_none());
+    });
+    let mut session = connect(
+        &model,
+        tools_config(),
+        Arc::new(Admission::default()),
+        CancellationToken::new(),
+    )
+    .await;
+    let handle = session.handle();
+    handle
+        .create_response(binding(1), GenerationLimits::default())
+        .await
+        .unwrap();
+    let first = call_event(&mut session).await;
+    assert_eq!(outcome(&mut session).await.end, ResponseEnd::Completed);
+    let ResultDelivery::Confirmed(first) = handle.send_result(first, "first result".into()).await
+    else {
+        panic!("first result ACK")
+    };
+    handle
+        .create_response(binding(2), GenerationLimits::default())
+        .await
+        .unwrap();
+    let second = call_event(&mut session).await;
+    let mut send = Box::pin(handle.send_result(second.clone(), "second result".into()));
+    assert!(futures_util::poll!(send.as_mut()).is_pending());
+    assert_eq!(outcome(&mut session).await.end, ResponseEnd::Completed);
+    assert!(
+        futures_util::poll!(send.as_mut()).is_pending(),
+        "old item ACK confirmed the new result"
     );
-    assert!(handle.closed().await.unresolved_generation.is_some());
+    release.send(()).unwrap();
+    let ResultDelivery::Confirmed(next) = send.await else {
+        panic!("second result ACK")
+    };
+    assert_eq!(next.call, second);
+    assert_ne!(next.item_id, first.item_id);
+    session.close().await;
     server.await.unwrap();
 }
 

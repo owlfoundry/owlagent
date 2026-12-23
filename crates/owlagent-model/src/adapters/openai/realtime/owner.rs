@@ -73,7 +73,7 @@ struct Active {
     remaining: usize,
     usage: UsageAccumulator,
     parts: BTreeMap<String, BTreeMap<(u32, PartKind), bool>>,
-    native: BTreeMap<String, u32>,
+    call_items: BTreeMap<String, (u32, bool)>,
     suppressed: Arc<AtomicBool>,
     drain: Option<Drain>,
     terminal: Option<(ResponseEnd, bool)>,
@@ -135,6 +135,7 @@ struct Owner {
     queued: VecDeque<MessageEvent>,
     active: Option<Active>,
     call_ids: BTreeSet<ModelCallId>,
+    cancel_events: BTreeSet<String>,
     responses: BTreeSet<ResponseId>,
     provider_responses: BTreeSet<String>,
     contributions: BTreeSet<ContributionKey>,
@@ -175,6 +176,7 @@ pub(super) fn start(
         queued: VecDeque::new(),
         active: None,
         call_ids: BTreeSet::new(),
+        cancel_events: BTreeSet::new(),
         responses: BTreeSet::new(),
         provider_responses: BTreeSet::new(),
         contributions: BTreeSet::new(),
@@ -381,7 +383,7 @@ impl Active {
             .iter()
             .chain(frame.response.iter().flat_map(|response| &response.output))
         {
-            self.observe_native(item)?;
+            self.observe_call_item(item)?;
         }
         usage.map(|complete| complete.unwrap_or(false))
     }
@@ -405,47 +407,80 @@ impl Active {
         Ok(complete)
     }
 
-    fn associate(&mut self, kind: EventKind, frame: &mut Frame<'_>) -> Result<bool, SafeFailure> {
+    fn matches_response(&self, frame: &Frame<'_>) -> bool {
         let id = wire_id(frame);
-        if id.is_none() && self.native_notification(kind, frame)? {
-            return Ok(true);
+        id.is_some()
+            && id == self.provider_id()
+            && consistent_wire_id(frame)
+            && correlation_matches(frame, &self.guard, false)
+    }
+
+    fn expects_created(&self, frame: &Frame<'_>, prior: &BTreeSet<String>) -> bool {
+        self.provider_id().is_none()
+            && consistent_wire_id(frame)
+            && wire_id(frame).is_some_and(|id| valid_id(id) && !prior.contains(id))
+            && correlation_matches(frame, &self.guard, true)
+    }
+
+    fn associate(&mut self, kind: EventKind, frame: &mut Frame<'_>) -> Result<(), SafeFailure> {
+        if self.matches_response(frame) {
+            return Ok(());
         }
-        if id.is_none() && kind == EventKind::Error {
-            let call = self.guard.evidence().call_id.as_str();
-            let event = frame
-                .error
-                .as_ref()
-                .and_then(|error| error.event_id.as_deref());
-            if self.drain.as_ref().is_some_and(|drain| drain.cancel_sent)
-                && frame.error.as_ref().is_some_and(|error| {
-                    error.code.as_deref() == Some("response_cancel_not_active")
-                })
-                && event.and_then(|event| event.strip_prefix("cancel_")) == Some(call)
+        if wire_id(frame).is_none() {
+            if correlation_matches(frame, &self.guard, false)
+                && self.native_notification(kind, frame)?
             {
-                self.observe(frame)?;
-                return Ok(false); // wait for the real response.done and usage
+                return Ok(());
             }
-            if event == Some(call) {
-                self.observe(frame)?;
+            if kind == EventKind::Error {
+                let call = self.guard.evidence().call_id.as_str();
+                if error_event_id(frame) == Some(call)
+                    && correlation_matches(frame, &self.guard, false)
+                {
+                    self.observe(frame)?;
+                }
+                return Err(protocol("realtime_provider_error"));
             }
-            return Err(protocol("realtime_provider_error"));
-        }
-        if id.is_some()
-            && frame
-                .response_id
-                .as_deref()
-                .is_none_or(|outer| Some(outer) == id)
+        } else if self.provider_id().is_none()
+            && consistent_wire_id(frame)
+            && correlation_matches(frame, &self.guard, true)
         {
-            if id == self.provider_id() && correlation_matches(frame, &self.guard, false) {
-                return Ok(true);
-            }
-            if self.provider_id().is_none() && correlation_matches(frame, &self.guard, true) {
-                // A confirmed correlation can preserve evidence without admitting a response
-                // that skipped the required response.created transition.
-                self.observe(frame)?;
-            }
+            // Preserve correlated accounting even when the provider skipped response.created.
+            self.observe(frame)?;
         }
         Err(protocol("realtime_response_mismatch"))
+    }
+
+    fn matches_cancel_error(&self, frame: &Frame<'_>) -> bool {
+        self.drain.as_ref().is_some_and(|drain| drain.cancel_sent)
+            && error_event_id(frame).and_then(|event| event.strip_prefix("cancel_"))
+                == Some(self.guard.evidence().call_id.as_str())
+            && (self.matches_response(frame)
+                || (wire_id(frame).is_none() && correlation_matches(frame, &self.guard, false)))
+    }
+
+    fn retain_over_limit(
+        &mut self,
+        frame: &mut Frame<'_>,
+        prior: &BTreeSet<String>,
+        cancel_race: bool,
+    ) {
+        let kind = frame.kind;
+        if cancel_race {
+            let _ = self.observe(frame);
+        } else if kind == EventKind::ResponseCreated {
+            if self.expects_created(frame, prior) {
+                self.guard
+                    .observe_metadata(None, wire_id(frame).map(str::to_owned), None);
+                let _ = self.observe(frame);
+            }
+        } else if (kind.is_response() || kind == EventKind::Error)
+            && !wire_id(frame)
+                .is_some_and(|id| Some(id) != self.provider_id() && prior.contains(id))
+            && self.associate(kind, frame).is_ok()
+        {
+            let _ = self.observe(frame);
+        }
     }
 
     fn native_notification(
@@ -459,16 +494,16 @@ impl Active {
         ) {
             return Ok(false);
         }
-        let Some(ordinal) = frame
+        let Some(effect) = frame
             .item_id
             .as_deref()
-            .and_then(|item| self.native.get(item))
+            .and_then(|item| self.call_items.get(item))
+            .and_then(|&(ordinal, _)| self.native_effect(ordinal))
         else {
             return Ok(false);
         };
-        // These provider notifications omit response_id. Only a previously bound item can
-        // identify the owning generation; never guess it from the single active slot.
-        let mut effect = self.guard.evidence().native_effects[*ordinal as usize].clone();
+        // Notifications without response_id need a previously bound item.
+        let mut effect = effect.clone();
         if effect.kind != "mcp_call" {
             return Err(protocol("realtime_response_mismatch"));
         }
@@ -477,8 +512,17 @@ impl Active {
         Ok(true)
     }
 
-    fn observe_native(&mut self, item: &Item<'_>) -> Result<(), SafeFailure> {
-        if !item.is_native() {
+    fn native_effect(&self, ordinal: u32) -> Option<&NativeEffectEvidence> {
+        let effects = &self.guard.evidence().native_effects;
+        effects
+            .binary_search_by_key(&ordinal, |effect| effect.key.ordinal)
+            .ok()
+            .map(|index| &effects[index])
+    }
+
+    fn observe_call_item(&mut self, item: &Item<'_>) -> Result<(), SafeFailure> {
+        let native = item.is_native();
+        if !native && item.kind != "function_call" {
             return Ok(());
         }
         let id = item
@@ -486,29 +530,35 @@ impl Active {
             .as_deref()
             .filter(|id| valid_id(id))
             .ok_or_else(invalid)?;
-        let ordinal = if let Some(ordinal) = self.native.get(id) {
-            if self.guard.evidence().native_effects[*ordinal as usize].kind != item.kind {
-                return Err(protocol("realtime_native_item_mismatch"));
+        let ordinal = if let Some(&(ordinal, was_native)) = self.call_items.get(id) {
+            if was_native != native
+                || self
+                    .native_effect(ordinal)
+                    .is_some_and(|effect| effect.kind != item.kind)
+            {
+                return Err(protocol("realtime_call_item_mismatch"));
             }
-            *ordinal
+            ordinal
         } else {
-            if self.native.len() >= MAX_USAGE_RECORDS {
+            if self.call_items.len() >= MAX_USAGE_RECORDS {
                 return Err(protocol("realtime_identity_capacity"));
             }
             let ordinal =
-                u32::try_from(self.native.len()).expect("native identity ceiling fits u32");
-            self.native.insert(id.to_owned(), ordinal);
+                u32::try_from(self.call_items.len()).expect("call identity ceiling fits u32");
+            self.call_items.insert(id.to_owned(), (ordinal, native));
             ordinal
         };
-        self.guard.observe_native([NativeEffectEvidence {
-            key: CallKey {
-                response_id: self.response().clone(),
-                ordinal,
-            },
-            kind: item.kind.to_string(),
-            provider_call_id: id.to_owned(),
-            result_observed: matches!(item.status.as_deref(), Some("completed" | "succeeded")),
-        }]);
+        if native {
+            self.guard.observe_native([NativeEffectEvidence {
+                key: CallKey {
+                    response_id: self.response().clone(),
+                    ordinal,
+                },
+                kind: item.kind.to_string(),
+                provider_call_id: id.to_owned(),
+                result_observed: matches!(item.status.as_deref(), Some("completed" | "succeeded")),
+            }]);
+        }
         Ok(())
     }
 }
@@ -583,7 +633,7 @@ impl Owner {
                 }
                 () = deadline(active_deadline) => return Err(protocol(if draining { "realtime_drain_timeout" } else { "realtime_response_timeout" })),
                 () = deadline(ack_deadline) => return Err(protocol("realtime_result_ack_timeout")),
-                reserved = output.reserve(), if !self.queued.is_empty() && !self.is_closing => {
+                reserved = output.reserve(), if !self.queued.is_empty() && !self.is_closing && !draining => {
                     reserved.map_err(|_| cancelled())?.send(self.queued.pop_front().expect("queued frame"));
                 }
                 work = async {
@@ -658,8 +708,10 @@ impl Owner {
                 event_id: &event_id,
             }
             .encode(self.limits.event_bytes)?;
-            drain.cancel_sent = true;
             write(&mut self.socket, json, &io).await?;
+            drain.cancel_sent = true;
+            // Each admitted response sends at most one cancel; call_ids caps this set.
+            self.cancel_events.insert(event_id);
         }
         if !drain.truncate_sent
             && let Some(playback) = &drain.playback
@@ -769,7 +821,7 @@ impl Owner {
             remaining: self.limits.total_bytes,
             usage: UsageAccumulator::default(),
             parts: BTreeMap::new(),
-            native: BTreeMap::new(),
+            call_items: BTreeMap::new(),
             suppressed: suppress_flag(),
             drain: None,
             terminal: None,
@@ -1010,12 +1062,37 @@ impl Owner {
     fn receive(&mut self, text: &str) -> Result<(), SafeFailure> {
         let mut frame = decode(text)?;
         let kind = frame.kind;
+        let cancel_race = kind == EventKind::Error
+            && frame
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code.as_deref() == Some("response_cancel_not_active"))
+            && error_event_id(&frame).is_some_and(|id| self.cancel_events.contains(id));
+        // A known late cancel rejection belongs to its old response, not the active byte budget.
+        if cancel_race
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| !active.matches_cancel_error(&frame))
+        {
+            return Ok(());
+        }
         if let Some(active) = &mut self.active {
             let remaining = active
                 .drain
                 .as_mut()
                 .map_or(&mut active.remaining, |drain| &mut drain.remaining);
-            charge(remaining, text.len())?;
+            if let Err(failure) = charge(remaining, text.len()) {
+                active.terminal = None;
+                active.retain_over_limit(&mut frame, &self.provider_responses, cancel_race);
+                return Err(failure);
+            }
+        }
+        if cancel_race {
+            if let Some(active) = &mut self.active {
+                active.observe(&mut frame)?;
+            }
+            return Ok(());
         }
         match kind {
             EventKind::SessionUpdated => return frame.assert_manual(),
@@ -1048,9 +1125,7 @@ impl Owner {
                 "realtime_unadmitted_response"
             }));
         };
-        if !active.associate(kind, &mut frame)? {
-            return Ok(());
-        }
+        active.associate(kind, &mut frame)?;
         let prior_usage = active.usage.position();
         let complete_usage = active.observe(&mut frame)?;
         let mask = active.suppressed.clone();
@@ -1094,20 +1169,12 @@ impl Owner {
             .active
             .as_mut()
             .ok_or_else(|| protocol("realtime_unadmitted_response"))?;
-        let id = wire_id(frame)
-            .filter(|id| valid_id(id))
-            .ok_or_else(invalid)?;
-        if active.provider_id().is_some()
-            || frame
-                .response_id
-                .as_deref()
-                .is_some_and(|outer| outer != id)
-            || self.provider_responses.contains(id)
-            || !correlation_matches(frame, &active.guard, true)
-        {
+        if !active.expects_created(frame, &self.provider_responses) {
             return Err(protocol("realtime_response_mismatch"));
         }
-        let id = id.to_owned();
+        let id = wire_id(frame)
+            .expect("associated response.created")
+            .to_owned();
         active.guard.dispatched();
         active.guard.observe_metadata(None, Some(id.clone()), None);
         self.provider_responses.insert(id.clone());
@@ -1150,9 +1217,10 @@ impl Owner {
         if self.calls.len() >= MAX_USAGE_RECORDS {
             return Err(protocol("realtime_identity_capacity"));
         }
-        if self.calls.keys().any(|prior| {
-            prior.provider_call_id == call.provider_call_id
-                || (prior.response == call.response && prior.item_id == call.item_id)
+        if self.calls.iter().any(|(prior, ack)| {
+            let same_call_id = prior.provider_call_id == call.provider_call_id;
+            (prior.response == call.response && prior.item_id == call.item_id)
+                || (same_call_id && (prior.response == call.response || ack.is_none()))
         }) {
             return Err(protocol("realtime_function_call_mismatch"));
         }
@@ -1212,13 +1280,9 @@ impl Owner {
     fn input_ack(&mut self, receipt: InputReceipt) {
         if let Some(index) = self.inputs.iter().position(|pending| pending == &receipt) {
             self.inputs.remove(index);
-            if self
-                .active
-                .as_ref()
-                .is_none_or(|active| active.drain.is_none())
-            {
-                self.enqueue(RealtimeEvent::InputAcknowledged(receipt), None);
-            }
+            // A drain accepts no new inputs. The bounded pending-input list supplies all
+            // ACKs that may be queued here, even when the consumer is backpressured.
+            self.enqueue(RealtimeEvent::InputAcknowledged(receipt), None);
         }
     }
 
@@ -1366,6 +1430,20 @@ fn wire_id<'a>(frame: &'a Frame<'_>) -> Option<&'a str> {
         .as_ref()
         .and_then(|response| response.id.as_deref())
         .or(frame.response_id.as_deref())
+}
+
+fn consistent_wire_id(frame: &Frame<'_>) -> bool {
+    frame
+        .response_id
+        .as_deref()
+        .is_none_or(|outer| Some(outer) == wire_id(frame))
+}
+
+fn error_event_id<'a>(frame: &'a Frame<'_>) -> Option<&'a str> {
+    frame
+        .error
+        .as_ref()
+        .and_then(|error| error.event_id.as_deref())
 }
 
 fn correlation_matches(frame: &Frame<'_>, guard: &AdmissionGuard, required: bool) -> bool {
