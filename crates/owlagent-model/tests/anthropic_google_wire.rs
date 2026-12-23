@@ -1783,3 +1783,40 @@ async fn credential_source_cannot_override_a_binding_header() {
     );
     assert_eq!(wire.accepts(), 0);
 }
+
+#[tokio::test]
+async fn anthropic_cache_tail_skips_a_thinking_only_assistant_message() {
+    let mut chunks = vec![
+        sse(&anth_start(json!({}))),
+        anth_block(0, json!({"type":"thinking","thinking":""})),
+        anth_delta(0, json!({"type":"thinking_delta","thinking":"hidden"})),
+        anth_delta(
+            0,
+            json!({"type":"signature_delta","signature":"fixture-signature"}),
+        ),
+        anth_stop(0),
+    ];
+    chunks.extend(anth_end("end_turn", json!({})));
+    let wire = Wire::new([Action::sse(chunks), anth_ok()]).await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    let mut history = dialog();
+    let candidate = completed(run(&model, &history, options()).await.unwrap());
+    let mut plan = options();
+    plan.replay = retain(&mut history, &candidate);
+    plan.settings.anthropic_cache = Some(PromptCacheConfig {
+        messages: Some(CacheTtl::FiveMinutes),
+        ..PromptCacheConfig::OFF
+    });
+    run(&model, &history, plan).await.unwrap();
+    let body = http(&wire, 1).json();
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([
+            {"type":"thinking","thinking":"hidden","signature":"fixture-signature"}
+        ])
+    );
+}

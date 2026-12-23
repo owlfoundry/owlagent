@@ -295,19 +295,21 @@ impl PreparedModelRequest {
         self.0.overlay_trim_origin.as_ref()
     }
 
-    pub(crate) fn without_overlays(&self, removed: &BTreeSet<usize>) -> Self {
+    pub(crate) fn without_overlays(
+        &self,
+        order: impl Iterator<Item = usize>,
+        removed: &BTreeSet<usize>,
+    ) -> Self {
         let mut next = (*self.0).clone();
         next.instructions.clear();
         next.overlays.clear();
         next.suppress_retained_prefix = true;
         next.overlay_trim_origin = Some(self.clone());
-        for (index, instruction) in self.instructions().iter().enumerate() {
-            if !removed.contains(&index) {
-                if let Some(overlay) = self.overlays().get(&index) {
-                    next.overlays.insert(next.instructions.len(), *overlay);
-                }
-                next.instructions.push(instruction.clone());
+        for index in order.filter(|index| !removed.contains(index)) {
+            if let Some(overlay) = self.overlays().get(&index) {
+                next.overlays.insert(next.instructions.len(), *overlay);
             }
+            next.instructions.push(self.instructions()[index].clone());
         }
         Self(Arc::new(next))
     }
@@ -633,10 +635,9 @@ fn validate_settings(
 ) -> Result<(), SafeFailure> {
     let cap = &profile.capabilities;
     let adapter = profile.route.origin.adapter.as_str();
-    if settings
-        .anthropic_cache
-        .is_some_and(|cache| cache != PromptCacheConfig::OFF)
-        && (adapter != "anthropic" || cap.cache_breakpoints != Support::Yes)
+    if let Some(cache) = settings.anthropic_cache
+        && (adapter != "anthropic"
+            || (cache != PromptCacheConfig::OFF && cap.cache_breakpoints != Support::Yes))
     {
         return Err(projection_failure("unsupported_anthropic_cache"));
     }

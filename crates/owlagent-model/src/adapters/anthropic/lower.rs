@@ -304,14 +304,17 @@ fn message_tails(messages: &[Value]) -> (Option<CacheSite>, Option<CacheSite>) {
                 _ => false,
             })
     }
-    let Some((last, prior)) = messages.split_last() else {
+    let Some((latest, new_tail)) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| tail(message).map(|block| (index, block)))
+    else {
         return (None, None);
     };
-    let Some(new_tail) = tail(last) else {
-        return (None, None);
-    };
+    let prior = &messages[..latest];
     let old_tail = (|| {
-        if last["role"] != "user" {
+        if messages[latest]["role"] != "user" {
             return None;
         }
         let assistant = prior
@@ -330,7 +333,7 @@ fn message_tails(messages: &[Value]) -> (Option<CacheSite>, Option<CacheSite>) {
             + 1;
         (gap >= 18).then_some(CacheSite::Message(old, tail))
     })();
-    (Some(CacheSite::Message(prior.len(), new_tail)), old_tail)
+    (Some(CacheSite::Message(latest, new_tail)), old_tail)
 }
 
 fn call_id(call: &Call<'_>) -> String {

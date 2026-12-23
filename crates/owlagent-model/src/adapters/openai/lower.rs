@@ -178,7 +178,7 @@ fn prefix_digest(prepared: &PreparedModelRequest, through: usize) -> Result<[u8;
                 .canonical_digests()
                 .get(..through)
                 .ok_or_else(invalid)?,
-            ResponsesInstructions(prepared.instructions()),
+            ResponsesInstructions(prepared),
             prepared.tools(),
             prepared.output(),
             settings,
@@ -188,24 +188,46 @@ fn prefix_digest(prepared: &PreparedModelRequest, through: usize) -> Result<[u8;
 }
 
 /// Shared retained/request-local split for the wire projection and both reuse identities.
-struct ResponsesInstructions<'a>(&'a [TransientInstruction]);
+struct ResponsesInstructions<'a>(&'a PreparedModelRequest);
 
 impl<'a> ResponsesInstructions<'a> {
     fn retained(&self) -> impl Iterator<Item = (usize, &'a TransientInstruction)> {
-        self.0
+        let retained = self
+            .0
+            .instructions()
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.stability != InstructionStability::Dynamic)
+            .filter(|(_, item)| item.stability != InstructionStability::Dynamic);
+        let mut ordered = Vec::new();
+        // Local instructions cannot separate adjacent retained peers. A trim already carries
+        // the original emitted order with only the rejected overlays removed.
+        let reorder = self.0.overlay_trim_origin().is_none()
+            && retained
+                .clone()
+                .zip(retained.clone().skip(1))
+                .any(|((_, left), (_, right))| {
+                    left.role == right.role && left.stability > right.stability
+                });
+        if reorder {
+            ordered.extend(retained.clone());
+            for peers in ordered.chunk_by_mut(|(_, left), (_, right)| left.role == right.role) {
+                peers.sort_by_key(|(_, item)| item.stability);
+            }
+        }
+        ordered
+            .into_iter()
+            .chain((!reorder).then_some(retained).into_iter().flatten())
     }
 
-    fn local(&self, prepared: &PreparedModelRequest) -> Result<Option<String>, SafeFailure> {
+    fn local(&self) -> Result<Option<String>, SafeFailure> {
         let mut text = String::new();
         for item in self
             .0
+            .instructions()
             .iter()
             .filter(|item| item.stability == InstructionStability::Dynamic)
         {
-            let profile = prepared.profile();
+            let profile = self.0.profile();
             if profile.capabilities.request_local_instructions != Support::Yes {
                 return Err(projection_failure("unsupported_request_local_instructions"));
             }
@@ -247,7 +269,7 @@ pub(super) fn websocket_session(prepared: &PreparedModelRequest) -> Result<[u8; 
             prepared.profile(),
             &prepared.history().scope,
             settings,
-            ResponsesInstructions(prepared.instructions()),
+            ResponsesInstructions(prepared),
             prepared.tools(),
             prepared.output(),
             prepared.headers(),
@@ -333,13 +355,13 @@ pub(super) fn responses(
     }
     let through = prefix.map_or(0, |prefix| prefix.through);
     let mut input = HistoryLower::new(Dialect::Responses);
-    let instructions = ResponsesInstructions(prepared.instructions());
+    let instructions = ResponsesInstructions(prepared);
     if through == 0 {
         input.instructions(instructions.retained())?;
     }
     input.history(prepared, through)?;
     let mut body = json!({"model": prepared.profile().route.model_id, "input": input.items});
-    if let Some(local) = instructions.local(prepared)? {
+    if let Some(local) = instructions.local()? {
         body["instructions"] = local.into();
     }
     match transport {

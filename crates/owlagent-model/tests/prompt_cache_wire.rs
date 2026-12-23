@@ -730,8 +730,6 @@ async fn roles_and_cache_fields_require_positive_route_evidence() {
             prepare(&h, model.profile(), opts.clone()).unwrap_err().code,
             "unsupported_anthropic_cache"
         );
-        opts.settings.anthropic_cache = Some(PromptCacheConfig::OFF);
-        assert!(prepare(&h, model.profile(), opts).is_ok());
     }
     assert_eq!(wire.accepts(), 0);
 }
@@ -923,23 +921,7 @@ fn anthropic_tool_dialog(gap: usize) -> CanonicalHistory {
 
 #[tokio::test]
 async fn exact_item_trim_follows_emitted_order_and_never_evicts_local_or_schema() {
-    let error = include_bytes!("fixtures/wire/responses/input_limit.json");
-    let wire = Wire::new([
-        Action::Http {
-            status: 400,
-            headers: vec![("content-type".into(), "application/json".into())],
-            chunks: chunks(error),
-        },
-        Action::sse(chunks(RESPONSE_SSE)),
-    ])
-    .await;
-    let base = Arc::new(responses(
-        &wire,
-        profile("openai", "responses", "gpt-5.6"),
-        ResponsesOptions::default(),
-    ));
-    let mut history = dialog();
-    history.messages.truncate(1);
+    let profile = profile("openai", "responses", "gpt-5.6");
     let mut opts = plan("D1");
     opts.instructions.push(TransientInstruction::text(""));
     for (index, priority) in [(0, -10), (2, 0), (3, 0), (5, -20)] {
@@ -955,9 +937,32 @@ async fn exact_item_trim_follows_emitted_order_and_never_evicts_local_or_schema(
     let mut invalid = opts.clone();
     invalid.overlays.insert(6, opts.overlays[&0]);
     assert_eq!(
-        prepare(&history, base.profile(), invalid).unwrap_err().code,
+        prepare(&dialog(), &profile, invalid).unwrap_err().code,
         "invalid_projection_provenance"
     );
+    let wire = exercise_item_trim(profile, opts).await;
+    let mut expected = full_responses(1);
+    assert_eq!(wire[0]["input"], json!(expected));
+    expected.remove(3);
+    assert_eq!(wire[1]["input"], json!(expected));
+    assert_eq!(wire[0]["instructions"], "D1\n\nD1b\n\nD2");
+    assert_eq!(wire[0]["instructions"], wire[1]["instructions"]);
+}
+
+async fn exercise_item_trim(profile: ModelProfile, opts: ProjectionOptions) -> Vec<Value> {
+    let error = include_bytes!("fixtures/wire/responses/input_limit.json");
+    let wire = Wire::new([
+        Action::Http {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            chunks: chunks(error),
+        },
+        Action::sse(chunks(RESPONSE_SSE)),
+    ])
+    .await;
+    let base = Arc::new(responses(&wire, profile, ResponsesOptions::default()));
+    let mut history = dialog();
+    history.messages.truncate(1);
     let projector: Arc<dyn owlagent_model::GenerationProjector> = Arc::new({
         let history = history.clone();
         let opts = opts.clone();
@@ -972,13 +977,7 @@ async fn exact_item_trim_follows_emitted_order_and_never_evicts_local_or_schema(
     });
     let model = owlagent_model::SelfHealingModel::new(base, &projector);
     send(&model, 1, &history, opts).await.unwrap();
-    let wire = bodies(&wire);
-    let mut expected = full_responses(1);
-    assert_eq!(wire[0]["input"], json!(expected));
-    expected.remove(3);
-    assert_eq!(wire[1]["input"], json!(expected));
-    assert_eq!(wire[0]["instructions"], "D1\n\nD1b\n\nD2");
-    assert_eq!(wire[0]["instructions"], wire[1]["instructions"]);
+    bodies(&wire)
 }
 
 #[tokio::test]
@@ -1077,4 +1076,210 @@ async fn anthropic_lookback_uses_the_previous_tool_result_tail() {
     assert_eq!(body["messages"][2]["content"][1]["type"], "tool_result");
     assert_eq!(body["messages"][2]["content"][1]["cache_control"], marker);
     assert_eq!(body["messages"][4]["content"][0]["cache_control"], marker);
+}
+
+fn mixed_responses_profile() -> ModelProfile {
+    let mut profile = profile("openai", "responses", "gpt-5.6");
+    profile
+        .capabilities
+        .instruction_roles
+        .as_mut()
+        .unwrap()
+        .insert("system".into());
+    profile
+}
+
+fn mixed_responses_plan(local: bool) -> ProjectionOptions {
+    let mut instructions = vec![
+        baseline("A").with_role("system"),
+        TransientInstruction::text("S").with_role("system"),
+    ];
+    if local {
+        instructions.insert(1, TransientInstruction::dynamic("D"));
+    }
+    ProjectionOptions {
+        instructions,
+        ..options()
+    }
+}
+
+#[tokio::test]
+async fn adding_or_removing_local_instructions_preserves_responses_prefix_and_lane() {
+    for ws in [false, true] {
+        for (locator, through) in [
+            (Locator::Automatic, 0),
+            (Locator::Automatic, 2),
+            (Locator::Predecessor, 2),
+        ] {
+            for first_local in [false, true] {
+                let wire = if ws {
+                    Wire::new([Action::websocket(vec![ws_frames(true), ws_frames(false)])]).await
+                } else {
+                    Wire::new([
+                        Action::sse(chunks(RESPONSE_SSE)),
+                        Action::sse(chunks(RESPONSE_SSE)),
+                    ])
+                    .await
+                };
+                let profile = mixed_responses_profile();
+                let base = responses(&wire, profile.clone(), response_options(&wire, ws));
+                let h = dialog();
+                let opts = |local| {
+                    let mut opts = mixed_responses_plan(local);
+                    opts.replay
+                        .response_origins
+                        .insert(ResponseId::new("accepted"), profile.route.origin.clone());
+                    opts.settings.predecessor =
+                        (locator == Locator::Predecessor).then(|| "resp_fixture".into());
+                    opts
+                };
+                let original = prepare(&h, base.profile(), opts(first_local)).unwrap();
+                let retained_prefix = match (locator, through) {
+                    (Locator::Automatic, 0) => None,
+                    (Locator::Automatic, _) => Some(
+                        base.confirm_retained_prefix(&original, "resp_fixture", through)
+                            .unwrap(),
+                    ),
+                    _ => Some(base.confirm_explicit_prefix(&original, through).unwrap()),
+                };
+                let model = responses(
+                    &wire,
+                    profile.clone(),
+                    ResponsesOptions {
+                        retained_prefix,
+                        ..response_options(&wire, ws)
+                    },
+                );
+                for (index, local) in [(1, first_local), (2, !first_local)] {
+                    send(&model, index, &h, opts(local)).await.unwrap();
+                }
+                let wire_bodies = bodies(&wire);
+                assert_eq!(wire_bodies.len(), 2);
+                for (body, local) in wire_bodies.iter().zip([first_local, !first_local]) {
+                    assert_eq!(body["instructions"].as_str(), local.then_some("D"));
+                    assert_eq!(
+                        body["previous_response_id"].as_str(),
+                        (through > 0).then_some("resp_fixture")
+                    );
+                    let expected = if through == 0 {
+                        json!([item("system", "input_text", &["S"]), item("system", "input_text", &["A"]),
+                            item("user", "input_text", &["U1"]),
+                            {"role":"assistant","content":[{"type":"output_text","text":"M1","annotations":[]}]},
+                            item("user", "input_text", &["U2"])])
+                    } else {
+                        json!([item("user", "input_text", &["U2"])])
+                    };
+                    assert_eq!(body["input"], expected);
+                }
+                assert_eq!(wire.accepts(), if ws { 1 } else { 2 });
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_anthropic_cache_off_is_rejected_on_other_providers() {
+    let wire = Wire::new([]).await;
+    let http = responses(
+        &wire,
+        mixed_responses_profile(),
+        ResponsesOptions::default(),
+    );
+    let chat = chat(&wire, profile("openai", "chat", "gpt-5.6"));
+    let gla = google(&wire, false);
+    let vertex = google(&wire, true);
+    let mut opts = options();
+    opts.settings.anthropic_cache = Some(PromptCacheConfig::OFF);
+    for model in [&http as &dyn Model, &chat, &gla, &vertex] {
+        assert_eq!(
+            prepare(&dialog(), model.profile(), opts.clone())
+                .unwrap_err()
+                .code,
+            "unsupported_anthropic_cache"
+        );
+    }
+    assert_eq!(wire.accepts(), 0);
+}
+
+#[tokio::test]
+async fn anthropic_latest_markable_message_can_precede_the_final_wire_message() {
+    let wire = Wire::new([
+        Action::sse(chunks(ANTHROPIC)),
+        Action::sse(chunks(ANTHROPIC)),
+    ])
+    .await;
+    let model = anthropic(
+        &wire,
+        profile("anthropic", "messages", "claude-sonnet-4-5"),
+        PromptCacheConfig {
+            messages: Some(CacheTtl::FiveMinutes),
+            ..PromptCacheConfig::OFF
+        },
+    );
+    let mut history = anthropic_tool_dialog(18);
+    history
+        .messages
+        .push(assistant("blank", vec![ResponsePart::Content(text(""))]));
+    send(&model, 1, &history, options()).await.unwrap();
+    history.messages = vec![request(vec![user("blank", vec![text("")])])];
+    send(&model, 2, &history, options()).await.unwrap();
+    let wire = bodies(&wire);
+    let messages = &wire[0]["messages"];
+    let marker = json!({"type":"ephemeral"});
+    assert_eq!(messages[0]["content"][0]["cache_control"], marker);
+    assert_eq!(messages[2]["content"][1]["cache_control"], marker);
+    assert_eq!(messages[3]["content"], json!([{"type":"text","text":""}]));
+    assert_eq!(
+        wire[1]["messages"][0]["content"],
+        json!([{"type":"text","text":""}])
+    );
+}
+
+#[tokio::test]
+async fn responses_trim_removes_the_later_wire_peer_and_preserves_survivor_order() {
+    for local in [false, true] {
+        let mut opts = mixed_responses_plan(true);
+        if !local {
+            opts.instructions[1] = TransientInstruction::text("fence");
+        }
+        opts.instructions.push(TransientInstruction::text("keep"));
+        if local {
+            opts.instructions.push(TransientInstruction::text("keep2"));
+        }
+        for index in if local { &[0, 2][..] } else { &[1][..] } {
+            opts.overlays.insert(
+                *index,
+                InstructionOverlay {
+                    stale: true,
+                    replaceable: true,
+                    priority: 0,
+                },
+            );
+        }
+        let wire = exercise_item_trim(mixed_responses_profile(), opts).await;
+        let system = |text| item("system", "input_text", &[text]);
+        let developer = |text| item("developer", "input_text", &[text]);
+        let user = item("user", "input_text", &["U1"]);
+        let mut expected = if local {
+            vec![
+                system("S"),
+                system("A"),
+                developer("keep"),
+                developer("keep2"),
+                user,
+            ]
+        } else {
+            vec![
+                system("A"),
+                developer("fence"),
+                system("S"),
+                developer("keep"),
+                user,
+            ]
+        };
+        assert_eq!(wire[0]["input"], json!(expected));
+        expected.remove(1);
+        assert_eq!(wire[1]["input"], json!(expected));
+        assert_eq!(wire[1]["instructions"].as_str(), local.then_some("D"));
+    }
 }
