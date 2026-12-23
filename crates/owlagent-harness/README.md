@@ -135,10 +135,14 @@ actual binding, not the display name. Approval is scoped permission, independent
 eligibility and any external result. Only an eligible approval may enter the normal effect
 gate again. The permit rechecks current authority and expiry before any object payload read
 and at dispatch. An external result fills the original slot through output policy; it never
-invokes the local target. When the group closes, an eligible output can complete the Run
+invokes the local target. An approval cannot authorize local dispatch if the tool classifies
+the approved arguments as an external request. When the group closes, an eligible output can complete the Run
 without a new model generation.
 
 Add `UserInteraction` for structured questions and `ClientTools` for data-only client tools.
+`UserInteraction::new()` registers `ask_user_question` and `ask_user_question_async`;
+use `.with_async(false)` to expose only the blocking tool without an execution runtime.
+Return choices or multiline free text as `ExternalResult::Answer`.
 `ClientToolsInput` replaces the full default list when overrides are enabled; an empty list
 clears it. The Host's versioned `ExternalContract` validates arguments and return values
 against the declaration. Blocking external targets occupy original call slots. Asynchronous

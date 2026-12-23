@@ -453,7 +453,7 @@ impl HarnessState {
                     .zip(&deferred.targets)
                     .all(|(entry, target)| {
                         entry.feedback.request_id == target.request.request_id
-                            && entry.feedback.target == target.request.occurrence
+                            && entry.feedback.occurrence == target.request.occurrence
                             && match (&entry.feedback.feedback, &target.request.kind) {
                                 (
                                     DeferredFeedback::Approval(ApprovalDecision::Approve {

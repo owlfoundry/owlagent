@@ -544,14 +544,17 @@ impl RunDriver {
                     {
                         return None;
                     }
-                    let exact = exact.or_else(|| self.deferred.as_ref().and_then(|batch| {
-                        batch.target(entry.admission.owner.call()?).and_then(|target| target.effect.as_ref())
-                    })).filter(|effect| {
+                    let matches_entry = |effect: &&EffectFrontier| {
                         entry.admission.owner == effect.owner.admission_owner()
                             && entry.operations.iter().any(|record| {
                                 record.operation == effect.operation
                                     && record.target == effect.target
                             })
+                    };
+                    let exact = exact.filter(matches_entry).or_else(|| {
+                        self.deferred.as_ref()?
+                            .target(entry.admission.owner.call()?)?
+                            .effect.as_ref().filter(matches_entry)
                     });
                     let open = entry.admission.owner.call().is_some_and(|call| {
                         matches!(&self.history_evidence, Some(FrontierEvidence::Interrupted { unanswered, .. })
@@ -572,7 +575,10 @@ impl RunDriver {
                 )
                 .await?;
                 for (entry, exact, _) in entries.filter(|(_, _, open)| !open) {
-                    reconcile_entry(live, ordering, entry, exact, false).await?;
+                    let checked = reconcile_entry(live, ordering, entry, exact, false).await?;
+                    if self.deferred.is_some() && entry.receipt.is_some() && !checked {
+                        return Err(execution_failure("deferred_receipt_owner_unverified"));
+                    }
                 }
                 Ok::<_, SafeFailure>(())
             };
@@ -680,7 +686,32 @@ pub(super) fn slot_reply(
     )
 }
 
-fn recovery_authorized(live: &LiveRun, entry: &ExecutionEntry) -> bool {
+pub(super) async fn refresh_receipts(live: &LiveRun, positions: &[u64]) -> Result<(), SafeFailure> {
+    let ordering = live
+        .execution
+        .ordering
+        .as_deref()
+        .expect("retained positions have ordering");
+    let verify = futures_util::future::try_join_all(positions.iter().map(|position| async move {
+        let entry = ordering.entry(*position);
+        if entry.owner == ExecutionOwner::Runtime
+            && !reconcile_entry(live, ordering, &entry, None, false).await?
+        {
+            return Err(execution_failure("deferred_receipt_owner_unverified"));
+        }
+        Ok(())
+    }));
+    tokio::select! {
+        biased;
+        error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(error),
+        result = tokio::time::timeout(OWNER_CONTACT, verify) => {
+            result.map_err(|_| execution_failure("deferred_receipt_owner_unverified"))??;
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn recovery_authorized(live: &LiveRun, entry: &ExecutionEntry) -> bool {
     entry.admission.scope == live.identity.history
         && entry.operations.iter().all(|record| {
             (live.authority)(
@@ -699,9 +730,9 @@ async fn reconcile_entry(
     entry: &ExecutionEntry,
     exact: Option<&EffectFrontier>,
     open: bool,
-) -> Result<(), SafeFailure> {
+) -> Result<bool, SafeFailure> {
     if !recovery_authorized(live, entry) {
-        return Ok(());
+        return Ok(false);
     }
     let origin = RunIdentity {
         history: entry.admission.scope.clone(),
@@ -741,13 +772,13 @@ async fn reconcile_entry(
                 );
             }
         }
-        return Ok(());
+        return Ok(true);
     }
     let mut entry = entry.clone();
     let Some((owner, proof)) =
         observe_runtime(live, ordering, &mut entry, original.as_ref(), open).await
     else {
-        return Ok(());
+        return Ok(false);
     };
     let proof = proof.filter(|_| entry.operations.len() == 1).map(|proof| {
         let operation = &entry.operations[0];
@@ -761,10 +792,10 @@ async fn reconcile_entry(
     // unowned and continues to block dependants until exact evidence arrives.
     let query_gate = owner == ObservedOwner::Done && proof.is_none();
     if !recovery_authorized(live, &entry) {
-        return Ok(());
+        return Ok(false);
     }
     let Some(entry) = ordering.recover(&entry, owner, proof) else {
-        return Ok(());
+        return Ok(false);
     };
     if query_gate && let Some(gate) = live.execution.gate.as_deref() {
         let mut effect = exact
@@ -793,7 +824,7 @@ async fn reconcile_entry(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn observe_runtime(

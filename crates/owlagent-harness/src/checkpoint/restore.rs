@@ -218,6 +218,8 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     {
         return Err(invalid());
     }
+    // Reject mismatched feedback before authority verification can transfer a usage writer.
+    check_deferred(run, cut.state(), request)?;
     authority.verify(&run.identity, selection, request).await?;
     let store = run.checkpoint.store.as_deref();
     let mut state = cut.state().clone();
@@ -235,7 +237,6 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
             "The selected checkpoint has obligations this Run cannot reconcile.",
         ));
     }
-    check_deferred(run, &state, request)?;
     let suspension = decode_suspension(&state)?;
     if let Some(envelope) = suspension.as_ref() {
         let suspension = &envelope.suspension;

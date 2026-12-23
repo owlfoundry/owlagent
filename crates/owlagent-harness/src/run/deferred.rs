@@ -11,7 +11,7 @@ use time::Duration;
 
 use super::{
     EnteredRun, HarnessObservation, RunIdentity, StepFacts,
-    batch::{FunctionState, resolved_tool},
+    batch::{FunctionState, reply_policy, resolved_tool, skipped},
     bindings::{LiveRun, check_running, interrupted},
     driver::{RunDriver, StepEnd, checkpoint_reason},
     execution::{returned, slot_reply},
@@ -50,6 +50,7 @@ pub(super) struct AcceptedApproval {
     identity: RunIdentity,
     target: DeferredTarget,
     accepted: AcceptedFeedback,
+    effective: Value,
 }
 
 impl AcceptedApproval {
@@ -63,16 +64,13 @@ impl AcceptedApproval {
     }
 
     pub(super) fn current(&self) -> bool {
-        let DeferredRequestKind::Approval(proposal) = &self.target.request.kind else {
-            return false;
-        };
         self.sink.deferred_now() < self.target.request.expires_at
             && incarnation(
                 self.sink.as_ref(),
                 &self.identity,
                 &self.target.owner,
                 &self.target.request.target,
-                &proposal.requested,
+                &self.effective,
             )
             .as_ref()
                 == Some(&self.target.incarnation)
@@ -91,7 +89,7 @@ impl RunDriver {
         target: &Target,
         occurrence: TargetOccurrence,
         requested: Value,
-        mut validated: Option<ValidatedInvocation>,
+        validated: Option<ValidatedInvocation>,
         reason: ApprovalReason,
     ) -> Result<PreparedCall, SafeFailure> {
         if !live.configuration.deferred_tools() {
@@ -99,22 +97,21 @@ impl RunDriver {
         }
         let operation = new_operation();
         let mut objects = json!({});
+        let validated = if let Some(validated) = validated {
+            validated
+        } else if let Ok(validated) = validate_local(live, target, requested.clone()) {
+            validated
+        } else {
+            return Ok(PreparedCall::Correct);
+        };
         // A declared object visitor is the only authority for which operands are references.
-        // Decode first only when necessary to describe those exact references for approval.
         if target.candidate.tool.fields {
-            if validated.is_none() {
-                validated = match validate_local(live, target, requested.clone()) {
-                    Ok(validated) => Some(validated),
-                    Err(_) => return Ok(PreparedCall::Correct),
-                };
-            }
-            let operands = validated.as_ref().expect("validated objects");
             let plan = match plan_objects(
                 live,
                 target,
                 &operation,
-                &operands.effective,
-                &operands.references,
+                &validated.effective,
+                &validated.references,
             )
             .await
             {
@@ -130,7 +127,7 @@ impl RunDriver {
         }
         let proposal = ApprovalProposal {
             requested,
-            normalized: validated.map(|validated| validated.effective),
+            normalized: Some(validated.effective),
             target: target_scope(target),
             grant: target.candidate.tool.declaration.grant.clone(),
             objects,
@@ -139,7 +136,12 @@ impl RunDriver {
         let redact = &target.candidate.tool.redact;
         let public = ApprovalProposal {
             requested: redact(&proposal.requested),
-            normalized: proposal.normalized.as_ref().map(|value| redact(value)),
+            normalized: proposal
+                .normalized
+                .as_ref()
+                .map(|value| redact(value))
+                .filter(|value| !value.is_null()),
+            objects: json!({}),
             ..proposal.clone()
         };
         self.prepare_deferred(
@@ -285,19 +287,32 @@ impl RunDriver {
         surface: &PreparedSurface,
         request: DeferredTarget,
     ) -> Result<(), SafeFailure> {
-        let response = response(self)?;
-        let batch = DeferredBatch {
-            scope: self.identity.history.clone(),
-            response_id: response.id.clone(),
-            batch_id: BatchId::new(uuid::Uuid::new_v4().to_string()),
-            reason: checkpoint_reason(self.next_reason),
-            ordinal: self.step_ordinal,
-            targets: Vec::new(),
-            accepted: None,
-            stop: None,
-            output_contract: output_contract(surface, response),
-        };
-        self.deferred.get_or_insert(batch).targets.push(request);
+        let response = last_response(&self.history)?;
+        self.deferred
+            .get_or_insert_with(|| DeferredBatch {
+                scope: self.identity.history.clone(),
+                response_id: response.id.clone(),
+                batch_id: BatchId::new(uuid::Uuid::new_v4().to_string()),
+                reason: checkpoint_reason(self.next_reason),
+                ordinal: self.step_ordinal,
+                targets: Vec::new(),
+                accepted: None,
+                stop: None,
+                output_contract: output_contract(surface, response),
+                reply_policies: response
+                    .parts
+                    .iter()
+                    .filter_map(|part| {
+                        let ResponsePart::ToolCall(call) = part else {
+                            return None;
+                        };
+                        let (target, _, _) = resolved_tool(surface, call)?;
+                        Some((call.key.clone(), reply_policy(target)))
+                    })
+                    .collect(),
+            })
+            .targets
+            .push(request);
         Ok(())
     }
 
@@ -355,7 +370,7 @@ impl RunDriver {
             .deferred
             .clone()
             .ok_or_else(|| state_failure("deferred_frontier_invalid"))?;
-        let response = response(self)?.clone();
+        let response = last_response(&self.history)?.clone();
         let plan = tokio::select! {
             biased;
             error = interrupted(&live.cancellation, live.configuration.limits().deadline) => return Err(error),
@@ -466,16 +481,20 @@ impl RunDriver {
                 } else {
                     let proposed = approval_operands(target, &accepted.feedback);
                     let validated = validate_local(live, route.target, proposed.clone())?;
-                    if !approval_coverage(target, &accepted.feedback, &validated) {
-                        return Err(deferred_failure("deferred_approval_scope_changed"));
+                    check_approval_operands(live, target, route.target, &accepted, &validated)?;
+                    if is_external_approval(route.target, &proposed, &validated.effective) {
+                        // A local approval does not convert an external operation into a local one.
+                        SettlementAction::Reply(denied_reply(
+                            &route.call.key,
+                            "approval_requires_external_result",
+                        ))
+                    } else {
+                        SettlementAction::Approve(Box::new(ApprovalPlan {
+                            proposed,
+                            validated,
+                            objects: None,
+                        }))
                     }
-                    // Check without acquiring a gate or reading any object payload. The
-                    // operation binds this same typed decoder output after the Host claim.
-                    SettlementAction::Approve(Box::new(ApprovalPlan {
-                        proposed,
-                        validated,
-                        objects: None,
-                    }))
                 }
             } else {
                 let reply = external_or_denied(target, &accepted.feedback);
@@ -613,7 +632,10 @@ impl RunDriver {
             )
         } else {
             (
-                restore.frontier.clone(),
+                match &restore.frontier {
+                    Frontier::Terminal { .. } => Frontier::Waiting,
+                    frontier => frontier.clone(),
+                },
                 DeferredClaim::Takeover {
                     resume_usage: restore.request.resume_usage,
                 },
@@ -628,7 +650,6 @@ impl RunDriver {
             state.usage.clone_from(usage);
         }
         let batch = state.deferred.clone();
-        let evidence = state.history_evidence.clone();
         let receipt = self
             .boundary
             .deliver(
@@ -644,7 +665,6 @@ impl RunDriver {
             return Err(state_failure("deferred_claim_unconfirmed"));
         }
         self.deferred = batch;
-        self.history_evidence = evidence;
         if let Some(usage) = &restore.usage {
             self.recovery
                 .restore(*usage.clone(), &self.identity.history.lineage_id, None)?;
@@ -698,11 +718,12 @@ impl RunDriver {
         plan: Vec<Settlement<'_>>,
     ) -> Result<StepEnd, SafeFailure> {
         let live = &run.live().clone();
-        self.settle_recovered_siblings(live, response)?;
         let mut state = FunctionState::restored(
+            live,
             self.history_evidence.as_ref(),
             self.deferred.as_ref().and_then(|batch| batch.stop.clone()),
         );
+        let mut unknown = self.settle_recovered_siblings(live, response, &mut state)?;
         // First apply facts that cannot cause a local effect, in original slot order.
         let mut approvals = Vec::new();
         for entry in plan {
@@ -721,17 +742,26 @@ impl RunDriver {
                 }
                 SettlementAction::Reconcile => {
                     let reply = slot_reply(live, self.unanswered_slot(call)?.clone(), None);
-                    if matches!(&reply, CallReply::Return(part) if matches!(part.disposition, CallDisposition::Interrupted { effect: EffectDisposition::Dispatched | EffectDisposition::UnknownEffect, .. }))
-                    {
-                        return Err(deferred_failure("deferred_original_effect_unknown"));
+                    if unresolved_reply(&reply) {
+                        unknown.get_or_insert("deferred_original_effect_unknown");
+                    } else {
+                        self.apply_reconciled(
+                            live,
+                            &reply_policy(entry.route.target),
+                            reply,
+                            &mut state,
+                        )?;
                     }
-                    self.apply_reconciled(entry.route.target, reply, &mut state)?;
                 }
                 SettlementAction::Approve(approval) => {
                     approvals.push((entry.target, entry.route, entry.accepted, approval));
                 }
             }
         }
+        if let Some(code) = unknown {
+            return Err(deferred_failure(code));
+        }
+        state.recheck_receipts(live);
         for (target, route, accepted, approval) in approvals {
             self.fold_ready(live, &mut state)?;
             let declaration = &route.target.candidate.tool.declaration;
@@ -776,6 +806,7 @@ impl RunDriver {
             identity: live.identity.clone(),
             target: target.clone(),
             accepted: accepted.clone(),
+            effective: approval.validated.effective.clone(),
         };
         if state.stopped().is_some() {
             PreparedCall::Reply(super::batch::skipped(&route.call.key))
@@ -823,7 +854,8 @@ impl RunDriver {
         &mut self,
         live: &LiveRun,
         response: &ModelResponse,
-    ) -> Result<(), SafeFailure> {
+        state: &mut FunctionState,
+    ) -> Result<Option<&'static str>, SafeFailure> {
         let calls: Vec<_> = response
             .parts
             .iter()
@@ -840,16 +872,37 @@ impl RunDriver {
                 _ => None,
             })
             .collect();
+        let mut unknown = None;
         for slot in calls {
-            let reply = slot_reply(live, slot, None);
-            if matches!(&reply, CallReply::Return(part) if matches!(part.disposition, CallDisposition::Interrupted { effect: EffectDisposition::UnknownEffect | EffectDisposition::Dispatched, .. }))
+            let policy = self.deferred.as_ref().and_then(|batch| {
+                batch
+                    .reply_policies
+                    .iter()
+                    .find_map(|(call, policy)| (call == &slot.key).then_some(policy.clone()))
+            });
+            let reply = if slot.operations.is_empty() && slot.effect.is_none() {
+                skipped(&slot.key)
+            } else {
+                slot_reply(live, slot, None)
+            };
+            if unresolved_reply(&reply) {
+                unknown = Some("deferred_sibling_effect_pending");
+            } else if let Some(policy) = policy {
+                self.apply_reconciled(live, &policy, reply, state)?;
+            } else if matches!(&reply, CallReply::Return(part) if matches!(part.disposition, CallDisposition::Skipped { .. }))
             {
-                return Err(deferred_failure("deferred_sibling_effect_pending"));
+                self.settle_reply(reply)?;
+            } else {
+                return Err(state_failure("deferred_sibling_policy_missing"));
             }
-            self.settle_reply(reply)?;
         }
-        Ok(())
+        Ok(unknown)
     }
+}
+
+fn unresolved_reply(reply: &CallReply) -> bool {
+    matches!(reply, CallReply::Return(part) if matches!(part.disposition,
+        CallDisposition::Interrupted { effect: EffectDisposition::Dispatched | EffectDisposition::UnknownEffect, .. }))
 }
 
 struct RestoredRoute<'a> {
@@ -877,8 +930,8 @@ struct ApprovalPlan {
     objects: Option<ObjectPlan>,
 }
 
-fn response(driver: &RunDriver) -> Result<&ModelResponse, SafeFailure> {
-    match driver.history.messages.last() {
+fn last_response(history: &owlagent_core::CanonicalHistory) -> Result<&ModelResponse, SafeFailure> {
+    match history.messages.last() {
         Some(Message::Response(response)) => Ok(response),
         _ => Err(state_failure("deferred_frontier_invalid")),
     }
@@ -909,7 +962,9 @@ fn incarnation(
 
 fn proposal_arguments(kind: &DeferredRequestKind) -> &Value {
     match kind {
-        DeferredRequestKind::Approval(proposal) => &proposal.requested,
+        DeferredRequestKind::Approval(proposal) => {
+            proposal.normalized.as_ref().unwrap_or(&proposal.requested)
+        }
         DeferredRequestKind::ExternalResult(request) => &request.arguments,
     }
 }
@@ -975,36 +1030,61 @@ fn approval_operands(target: &DeferredTarget, entry: &DeferredToolEntry) -> Valu
     {
         return value.clone();
     }
-    proposal_arguments(&target.request.kind).clone()
+    let DeferredRequestKind::Approval(proposal) = &target.request.kind else {
+        unreachable!("only an approval has approved operands");
+    };
+    // Re-run the trusted decoder against the original value, never its normalized output.
+    proposal.requested.clone()
 }
 
-fn approval_coverage(
-    target: &DeferredTarget,
-    entry: &DeferredToolEntry,
+fn check_approval_operands(
+    live: &LiveRun,
+    saved: &DeferredTarget,
+    target: &Target,
+    accepted: &AcceptedFeedback,
     validated: &ValidatedInvocation,
-) -> bool {
-    let DeferredRequestKind::Approval(proposal) = &target.request.kind else {
-        return false;
-    };
+) -> Result<(), SafeFailure> {
+    let covered_proposal = proposal_arguments(&saved.request.kind);
+    let entry = &accepted.feedback;
     if let DeferredFeedback::Approval(ApprovalDecision::Approve {
         authorized_override: Some(value),
         ..
     }) = &entry.feedback
     {
-        // Review is scoped to its assessed operands. A different proposal needs fresh review
-        // and cannot use this interrupt's decision to acquire that authority.
-        return value.is_object()
-            && covered(value, &validated.effective)
-            && (proposal.reason != ApprovalReason::Review
-                || covered(
-                    proposal.normalized.as_ref().unwrap_or(&proposal.requested),
-                    value,
-                ));
+        // The effective policy still requires review when a tool's own classifier asked.
+        if !value.is_object()
+            || !covered(value, &validated.effective)
+            || (target.permission == PermissionMode::Review && !covered(covered_proposal, value))
+        {
+            return Err(deferred_failure("deferred_approval_scope_changed"));
+        }
+    } else if !covered(covered_proposal, &validated.effective) {
+        return Err(deferred_failure("deferred_approval_scope_changed"));
     }
-    covered(
-        proposal.normalized.as_ref().unwrap_or(&proposal.requested),
+    let sink = live.checkpoint.sink.as_deref().expect("validated sink");
+    if incarnation(
+        sink,
+        &live.identity,
+        &saved.owner,
+        &saved.request.target,
         &validated.effective,
     )
+    .as_ref()
+        != Some(&saved.incarnation)
+    {
+        return Err(deferred_failure("deferred_target_changed"));
+    }
+    Ok(())
+}
+
+fn is_external_approval(target: &Target, proposed: &Value, effective: &Value) -> bool {
+    let classify = |value| {
+        matches!(
+            target.candidate.tool.classify(value),
+            DeferWhen::External(_)
+        )
+    };
+    classify(proposed) || (proposed != effective && classify(effective))
 }
 
 fn already_closed(driver: &RunDriver, occurrence: &TargetOccurrence) -> bool {

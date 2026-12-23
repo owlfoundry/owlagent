@@ -108,24 +108,16 @@ impl RunDriver {
                 ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
             }
         }
-        match candidate.tool.classify(&requested) {
-            DeferWhen::Continue => (),
-            DeferWhen::Ask => {
-                return self
-                    .prepare_approval(
-                        live,
-                        target,
-                        occurrence,
-                        requested,
-                        None,
-                        ApprovalReason::Tool,
-                    )
-                    .await;
+        let asks = match candidate.tool.classify(&requested) {
+            DeferWhen::Continue => false,
+            DeferWhen::Ask if !live.configuration.deferred_tools() => {
+                return Ok(denied(call, "approval_unsupported"));
             }
+            DeferWhen::Ask => true,
             DeferWhen::External(contract) => {
                 return self.prepare_external(live, target, occurrence, requested, &contract);
             }
-        }
+        };
         // The only call to the local schema/typed decoder. `bind` carries that instance of A.
         let Ok(validated) = validate_local(live, target, requested.clone()) else {
             return Ok(PreparedCall::Correct);
@@ -155,6 +147,18 @@ impl RunDriver {
                     ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
                 }
             }
+        }
+        if asks {
+            return self
+                .prepare_approval(
+                    live,
+                    target,
+                    occurrence,
+                    requested,
+                    Some(validated),
+                    ApprovalReason::Tool,
+                )
+                .await;
         }
         let operation = new_operation();
         let plan = match plan_objects(

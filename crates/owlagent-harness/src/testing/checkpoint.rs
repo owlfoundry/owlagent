@@ -57,6 +57,7 @@ struct Transactions {
     claim_barrier: Option<Arc<Barrier>>,
     revoked: bool,
     incarnation: Option<String>,
+    incarnation_argument: Option<String>,
     clock: Option<OffsetDateTime>,
     replay: BTreeMap<String, ReplayEligibility>,
 }
@@ -70,6 +71,11 @@ pub struct TestCheckpoints {
 }
 
 impl TestCheckpoints {
+    /// Include an operand in the fixture resource identity, as with a path-bound Host target.
+    pub fn bind_deferred_incarnation_to(&self, argument: impl Into<String>) {
+        self.transaction().incarnation_argument = Some(argument.into());
+    }
+
     fn transaction(&self) -> std::sync::MutexGuard<'_, Transactions> {
         self.transactions
             .lock()
@@ -387,10 +393,15 @@ impl BoundarySink for TestCheckpoints {
 
     fn deferred_incarnation(&self, binding: DeferredBinding<'_>) -> Option<String> {
         (binding.identity.principal == "test-host").then(|| {
-            self.transaction()
+            let tx = self.transaction();
+            let base = tx
                 .incarnation
                 .clone()
-                .unwrap_or_else(|| format!("fixture:{}:{}", binding.owner, binding.target))
+                .unwrap_or_else(|| format!("fixture:{}:{}", binding.owner, binding.target));
+            tx.incarnation_argument.as_ref().map_or_else(
+                || base.clone(),
+                |key| format!("{base}:{}", binding.arguments[key]),
+            )
         })
     }
 

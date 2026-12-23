@@ -12,14 +12,18 @@ use crate::{
     run::{AgentContext, StepFacts},
 };
 
+/// Exposes `ask_user_question` and, by default, `ask_user_question_async`.
+/// The Host submits a structured reply as [`ExternalResult::Answer`].
 pub struct UserInteraction {
     id: CapabilityId,
+    asynchronous: bool,
 }
 
 impl Default for UserInteraction {
     fn default() -> Self {
         Self {
             id: CapabilityId::new("owlagent.user_interaction"),
+            asynchronous: true,
         }
     }
 }
@@ -28,6 +32,13 @@ impl UserInteraction {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Include the asynchronous tool. Disable it for blocking-only Hosts without a runtime.
+    #[must_use]
+    pub fn with_async(mut self, enabled: bool) -> Self {
+        self.asynchronous = enabled;
+        self
     }
 }
 
@@ -41,25 +52,25 @@ impl Capability for UserInteraction {
         _context: AgentContext<'a>,
         _facts: &'a StepFacts,
     ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
-        Box::pin(std::future::ready(Ok(vec![
-            Toolset::default()
-                .external(
-                    declaration(
-                        "ask_user_question",
-                        "Ask and wait for a structured user answer.",
-                    ),
-                    contract(),
-                    ExternalDelivery::Blocking,
-                )
-                .external(
-                    declaration(
-                        "ask_user_question_async",
-                        "Ask a structured question and continue without waiting.",
-                    ),
-                    contract(),
-                    ExternalDelivery::Asynchronous,
+        let mut tools = Toolset::default().external(
+            declaration(
+                "ask_user_question",
+                "Ask and wait for a structured user answer.",
+            ),
+            contract(),
+            ExternalDelivery::Blocking,
+        );
+        if self.asynchronous {
+            tools = tools.external(
+                declaration(
+                    "ask_user_question_async",
+                    "Ask a structured question and continue without waiting.",
                 ),
-        ])))
+                contract(),
+                ExternalDelivery::Asynchronous,
+            );
+        }
+        Box::pin(std::future::ready(Ok(vec![tools])))
     }
 }
 
@@ -159,19 +170,18 @@ fn question(value: Value) -> Result<Value, SafeFailure> {
 }
 
 fn answer(arguments: &Value, result: &ExternalResult) -> Result<Value, SafeFailure> {
+    let invalid = || super::deferred::deferred_failure("external_result_invalid");
     let ExternalResult::Answer(value) = result else {
-        return Err(validation_failure());
+        return Err(invalid());
     };
-    let question: Question =
-        serde_json::from_value(arguments.clone()).map_err(|_| validation_failure())?;
-    let mut answer: Answer =
-        serde_json::from_value(value.clone()).map_err(|_| validation_failure())?;
-    unique_labels(&mut answer.choices)?;
+    let question: Question = serde_json::from_value(arguments.clone()).map_err(|_| invalid())?;
+    let mut answer: Answer = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    unique_labels(&mut answer.choices).map_err(|_| invalid())?;
     if let Some(text) = &mut answer.text {
-        if !question.allow_free_form {
-            return Err(validation_failure());
+        if !question.allow_free_form || text.chars().count() > 4096 || text.trim().is_empty() {
+            return Err(invalid());
         }
-        normalize(text, 4096)?;
+        *text = text.trim().to_owned();
     }
     if answer.choices.len() < question.min_selections.unwrap_or_default()
         || answer.choices.len() > question.max_selections.unwrap_or_default()
@@ -181,7 +191,7 @@ fn answer(arguments: &Value, result: &ExternalResult) -> Result<Value, SafeFailu
             .any(|choice| !question.options.contains(choice))
         || (answer.choices.is_empty() && answer.text.is_none())
     {
-        return Err(validation_failure());
+        return Err(invalid());
     }
-    serde_json::to_value(answer).map_err(|_| validation_failure())
+    serde_json::to_value(answer).map_err(|_| invalid())
 }

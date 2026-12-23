@@ -82,11 +82,23 @@ pub enum DeferredRoute {
 #[serde(deny_unknown_fields)]
 pub struct ApprovalProposal {
     pub requested: Value,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
     pub normalized: Option<Value>,
     pub target: EffectTarget,
     pub grant: Option<String>,
     pub objects: Value,
     pub reason: ApprovalReason,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    // A trusted typed decoder may normalize to JSON null; only the missing field means None.
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -185,7 +197,7 @@ pub enum DeferredFeedback {
 #[serde(deny_unknown_fields)]
 pub struct DeferredToolEntry {
     pub request_id: String,
-    pub target: TargetOccurrence,
+    pub occurrence: TargetOccurrence,
     pub feedback: DeferredFeedback,
 }
 
@@ -231,6 +243,17 @@ pub struct DeferredBatch {
     pub accepted: Option<Vec<AcceptedFeedback>>,
     pub stop: Option<SafeFailure>,
     pub(crate) output_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) reply_policies: Vec<(CallKey, ReplyPolicy)>,
+}
+
+/// The issuing surface's settlement policy for a sibling that outlives its Run.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplyPolicy {
+    pub(crate) correction_key: String,
+    pub(crate) retry_limit: u32,
+    pub(crate) required: bool,
 }
 
 impl DeferredBatch {
@@ -266,7 +289,7 @@ impl DeferredBatch {
                 .find(|target| target.request.request_id == entry.request_id)
                 .ok_or_else(invalid)?
                 .request;
-            if request.occurrence != entry.target
+            if request.occurrence != entry.occurrence
                 || !matches!(
                     (&request.kind, &entry.feedback),
                     (_, DeferredFeedback::Cancelled)

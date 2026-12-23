@@ -4,7 +4,10 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use owlagent_core::{FrontierEvidence, ObjectRef, PendingSlotKind, validate_history};
+use owlagent_core::{
+    BatchId, CallKey, CallReply, EffectDisposition, FrontierEvidence, ObjectRef, PendingSlotKind,
+    ResponseId, RetryPromptSource, TerminalEffectOutcome, ToolReturnPart, validate_history,
+};
 use owlagent_harness::{
     capability::{Capability, CapabilityId},
     checkpoint::{BoundaryKind, CheckpointCandidate, Frontier, RestoreRequest},
@@ -15,11 +18,11 @@ use owlagent_harness::{
     testing::{AdmitFault, CutFault, ExecutionEvent, GateFault},
     tools::{
         ApprovalDecision, ClientTool, ClientTools, ClientToolsInput, CloseStatus, DeferWhen,
-        DeferredFeedback, DeferredToolEntry, DeferredToolResume, ExecutionControl, ExecutionStatus,
-        ExternalContract, ExternalDelivery, ExternalResult, OrderingPolicy, ReplayEligibility,
-        RetainedResult, ReviewAction, ReviewPolicy, ReviewRule, ThreadOrdering,
-        ToolExecutionRuntime, ToolOverride, ToolPermissions, ToolPresentation, ToolReviewer,
-        Toolset, UserInteraction,
+        DeferredFeedback, DeferredToolEntry, DeferredToolResume, EffectEvidence, EffectGate,
+        EffectIntent, EffectOwner, ExecutionControl, ExecutionStatus, ExternalContract,
+        ExternalDelivery, ExternalResult, OrderingPolicy, ReplayEligibility, RetainedResult,
+        ReviewAction, ReviewPolicy, ReviewRule, ThreadOrdering, ToolExecutionRuntime, ToolOverride,
+        ToolPermissions, ToolPresentation, ToolReviewer, Toolset, UserInteraction,
     },
 };
 use owlagent_model::ModelFuture;
@@ -125,7 +128,7 @@ fn feedback(
             .rev()
             .map(|target| DeferredToolEntry {
                 request_id: target.request.request_id.clone(),
-                target: target.request.occurrence.clone(),
+                occurrence: target.request.occurrence.clone(),
                 feedback: decide(&target.request.target),
             })
             .collect(),
@@ -380,7 +383,8 @@ async fn malformed_feedback_has_no_checkpoint_usage_or_execution_side_effects() 
     settled.entries[external_index].request_id = "closed-or-unknown".into();
     invalid.push(settled);
     let mut wrong_slot = valid.clone();
-    wrong_slot.entries[external_index].target = valid.entries[approval_index].target.clone();
+    wrong_slot.entries[external_index].occurrence =
+        valid.entries[approval_index].occurrence.clone();
     invalid.push(wrong_slot);
     let mut bad_answer = valid.clone();
     bad_answer.entries[question_index].feedback =
@@ -582,6 +586,7 @@ async fn review_rule_drift_does_not_reuse_an_open_approval() {
 #[tokio::test]
 async fn approval_compares_object_digest_without_reading_revoked_payload() {
     let (inspect, export, tool, arguments) = super::objects::approval_export().await;
+    let uri = arguments["field"].as_str().unwrap().to_owned();
     let agent = builder()
         .output(output_contract())
         .tool(tool)
@@ -602,6 +607,18 @@ async fn approval_compares_object_digest_without_reading_revoked_payload() {
     assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
     assert_eq!(inspect(true), (0, 0));
     let cut = head(&host, &issued);
+    let public = serde_json::to_string(issued.deferred.as_ref().unwrap()).unwrap();
+    let private = serde_json::to_string(cut.as_ref()).unwrap();
+    for marker in ["catalog_id", "private-attached-object.txt", &uri] {
+        assert!(
+            !public.contains(marker),
+            "public request disclosed {marker}"
+        );
+        assert!(
+            private.contains(marker),
+            "cut lost object evidence {marker}"
+        );
+    }
     let resume = || {
         agent.run_from(
             (),
@@ -894,7 +911,17 @@ async fn mixed_batch_settles_retained_proxy_external_question_and_outputs_in_ori
 }
 
 fn roundtrip(cut: &CheckpointCandidate) -> Arc<CheckpointCandidate> {
-    Arc::new(serde_json::from_slice(&serde_json::to_vec(cut).unwrap()).unwrap())
+    let value = serde_json::to_value(cut).unwrap();
+    let decoded: CheckpointCandidate =
+        serde_json::from_slice(&serde_json::to_vec(cut).unwrap()).unwrap();
+    let serialized = serde_json::to_value(&decoded).unwrap();
+    assert_eq!(value, serialized);
+    assert!(
+        &decoded == cut,
+        "checkpoint changed after roundtrip: {:?}",
+        cut.kind()
+    );
+    Arc::new(decoded)
 }
 
 fn check_history(cut: &CheckpointCandidate) {
@@ -986,13 +1013,33 @@ async fn cold_takeover_of_original_effect_never_consumes_feedback_or_redispatche
             in_flight.state().frontier,
             Frontier::BeforeEffect { .. }
         ));
+        let intent = exact_intent(&in_flight);
         let cold = restore(&agent, &host, RestoreRequest::new(in_flight)).await;
         assert_eq!(failed(&cold), "deferred_original_effect_unknown");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         execution.resume_gate();
-        cold
+        (cold, intent)
     };
-    let (_, cold) = tokio::join!(restore(&agent, &host, req), coordinate);
+    let (_, (cold, intent)) = tokio::join!(restore(&agent, &host, req), coordinate);
+    let terminal = roundtrip(&head(&host, &cold));
+    assert_eq!(terminal.kind(), BoundaryKind::Terminal);
+    record_original(
+        &execution,
+        &intent,
+        original_reply(&intent, CallDisposition::Returned),
+    )
+    .await;
+    let recovered = restore(&agent, &host, RestoreRequest::new(terminal)).await;
+    assert_eq!(recovered.output.as_deref(), Some("original"));
+    check_history(&head(&host, &recovered));
+    validate_history(
+        &recovered.history.scope,
+        &recovered.history,
+        &BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(recovered.deferred.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(host.checkpoints().deferred_claims(), 1);
     for cut in host.checkpoints().retained() {
@@ -1330,4 +1377,773 @@ async fn settlement_only_restore_enters_one_step_and_emits_no_primary_attempt() 
         counts.each_ref().map(|count| count.load(Ordering::SeqCst)),
         [1, 1, 1, 1, 0]
     );
+}
+
+#[tokio::test]
+async fn approval_never_turns_a_dynamic_external_route_into_a_local_dispatch() {
+    for permission in [PermissionMode::Ask, PermissionMode::Review] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut declaration = ToolDeclaration::new("write", json!({"type":"object"}));
+        declaration.version = "fixture".into();
+        declaration.permission = permission;
+        let agent = builder()
+            .output(output_contract())
+            .tool(
+                counting_tool(declaration, &calls, true)
+                    .defer_when(|_| DeferWhen::External(result_contract())),
+            )
+            .tool_review_policy(ReviewPolicy {
+                at_threshold: ReviewAction::Ask,
+                ..ReviewPolicy::default()
+            })
+            .build()
+            .unwrap();
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([
+            turn(&[("write", json!({}))], true),
+            text(r#"{"risk":"high","reason":null}"#),
+        ]))
+        .with_execution(execution.clone(), false);
+        let issued = agent
+            .run(
+                (),
+                input(),
+                fresh(&host).with_tool_reviewer(ToolReviewer::default()),
+                overrides(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
+        let cut = head(&host, &issued);
+        let result = agent
+            .run_from(
+                (),
+                request(&cut, |_| approving()),
+                successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()),
+                overrides(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            disposition(&reply_group(&result, 0)[0]),
+            &CallDisposition::Denied {
+                reason: "approval_requires_external_result".into()
+            }
+        );
+        assert!(result.deferred.is_none());
+        assert_eq!(execution.events(), []);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn overrides_cannot_move_the_operation_to_another_resource_or_bypass_its_review() {
+    for permission in [PermissionMode::Ask, PermissionMode::Review] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut declaration = ToolDeclaration::new("write", json!({"type":"object"}));
+        declaration.version = "fixture".into();
+        declaration.permission = permission;
+        let agent = builder()
+            .output(output_contract())
+            .tool(counting_tool(declaration, &calls, true).defer_when(|_| DeferWhen::Ask))
+            .build()
+            .unwrap();
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([
+            turn(&[("write", json!({"path":"low-risk"}))], true),
+            text(r#"{"risk":"low","reason":null}"#),
+        ]))
+        .with_execution(execution.clone(), false);
+        let expected = if permission == PermissionMode::Ask {
+            host.checkpoints().bind_deferred_incarnation_to("path");
+            "deferred_target_changed"
+        } else {
+            "deferred_approval_scope_changed"
+        };
+        let issued = agent
+            .run(
+                (),
+                input(),
+                fresh(&host).with_tool_reviewer(ToolReviewer::default()),
+                overrides(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
+        let cut = head(&host, &issued);
+        let result = agent
+            .run_from(
+                (),
+                request(&cut, |_| {
+                    DeferredFeedback::Approval(ApprovalDecision::Approve {
+                        authorized_override: Some(json!({"path":"high-risk"})),
+                        decision_ref: "host-authorized-override".into(),
+                    })
+                }),
+                successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()),
+                overrides(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed(&result), expected);
+        assert_eq!(head(&host, &issued).cut_id(), cut.cut_id());
+        assert_eq!(host.checkpoints().deferred_claims(), 0);
+        assert_eq!(execution.events(), []);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn typed_approval_includes_effective_defaults_and_bad_input_corrects_without_suspending() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Arguments {
+        #[serde(default)]
+        extra: bool,
+    }
+    for good in [false, true] {
+        let mut declaration = ToolDeclaration::new("write", json!({"type":"object"}));
+        declaration.version = "typed".into();
+        declaration.permission = PermissionMode::Ask;
+        let tool = Tool::standalone(
+            declaration,
+            |value| serde_json::from_value::<Arguments>(value).map_err(|_| failure("decode")),
+            None,
+            |args, _| {
+                Box::pin(async move {
+                    assert!(!args.extra);
+                    Ok(())
+                })
+            },
+            |()| Ok(vec![]),
+        );
+        let agent = builder()
+            .tool(tool)
+            .output(output_contract())
+            .build()
+            .unwrap();
+        let arguments = if good {
+            json!({})
+        } else {
+            json!({"extra":"wrong type"})
+        };
+        let host = TestHost::new(model([
+            turn(&[("write", arguments)], true),
+            output_turn("corrected"),
+        ]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+        let result = agent
+            .run((), input(), fresh(&host), overrides())
+            .await
+            .unwrap();
+        if good {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
+            let cut = head(&host, &result);
+            assert_eq!(
+                restore(&agent, &host, request(&cut, |_| approving()))
+                    .await
+                    .output
+                    .as_deref(),
+                Some("original")
+            );
+        } else {
+            assert_eq!(result.output.as_deref(), Some("corrected"));
+            assert!(result.deferred.is_none());
+            assert!(matches!(
+                &reply_group(&result, 0)[0],
+                RequestPart::RetryPrompt { .. }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn blocking_only_interaction_preserves_multiline_free_text_without_a_runtime() {
+    let agent = builder()
+        .output(output_contract())
+        .capability(Arc::new(UserInteraction::new().with_async(false)))
+        .build()
+        .unwrap();
+    let model = model([turn(
+        &[(
+            "ask_user_question",
+            json!({"question":"A message?","allow_free_form":true}),
+        )],
+        true,
+    )]);
+    let host = TestHost::new(model.clone());
+    let issued = issue(&agent, &host).await;
+    assert!(
+        model.received()[0]
+            .0
+            .tools()
+            .iter()
+            .all(|tool| tool.name != "ask_user_question_async")
+    );
+    let cut = head(&host, &issued);
+    let send = |value| {
+        request(&cut, |_| {
+            DeferredFeedback::External(ExternalResult::Answer(json!({"text":value})))
+        })
+    };
+    assert_eq!(
+        failed(&restore(&agent, &host, send(" \n ")).await),
+        "external_result_invalid"
+    );
+    let result = restore(&agent, &host, send(" \nfirst line\n  second  line\n ")).await;
+    let replies = reply_group(&result, 0);
+    let RequestPart::ToolReturn(reply) = &replies[0] else {
+        panic!("expected answer");
+    };
+    let [Content::Structured { value, .. }] = reply.content.as_slice() else {
+        panic!("expected structured answer");
+    };
+    assert_eq!(value["text"], "first line\n  second  line");
+}
+
+#[tokio::test]
+async fn stray_feedback_on_an_ordinary_terminal_cut_never_moves_the_usage_writer() {
+    let agent = builder().build().unwrap();
+    let host = TestHost::new(model([text("first"), text("second")]));
+    let first = agent
+        .run((), input(), fresh(&host), RunOverrides::default())
+        .await
+        .unwrap();
+    let cut = head(&host, &first);
+    let writers = host.evidence().writers;
+    let request = RestoreRequest {
+        resume_usage: true,
+        input: Some(RunInput {
+            key: owlagent_core::InputKey {
+                input_id: owlagent_core::InputId::new("follow-up"),
+                ..input().key
+            },
+            ..input()
+        }),
+        ..RestoreRequest::new(cut.clone())
+    };
+    let invalid = RestoreRequest {
+        deferred: Some(DeferredToolResume {
+            scope: first.history.scope.clone(),
+            response_id: ResponseId::new("unexpected"),
+            batch_id: BatchId::new("unexpected"),
+            entries: vec![],
+        }),
+        ..request.clone()
+    };
+    assert_eq!(
+        failed(&restore(&agent, &host, invalid).await),
+        "deferred_restore_unsupported"
+    );
+    assert_eq!(host.evidence().writers, writers);
+    let result = restore(&agent, &host, request).await;
+    assert_eq!(result.output.as_deref(), Some("second"));
+    assert_eq!(
+        host.evidence().writers[&cut.usage_snapshot().scope.usage_id],
+        result.outcome.identity().run_id
+    );
+}
+
+#[tokio::test]
+async fn a_required_sequential_call_skipped_by_deferred_ordering_cannot_select_output() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut required = ToolDeclaration::new("required", json!({"type":"object"}));
+    required.required = true;
+    required.ordering = OrderingPolicy::BatchSequential;
+    let agent = builder()
+        .output(output_contract())
+        .tool(mutate("write", "fixture", false, &calls))
+        .tool(counting_tool(required, &calls, true))
+        .build()
+        .unwrap();
+    let execution = Arc::new(TestExecution::default());
+    let host = TestHost::new(model([turn(
+        &[("write", json!({})), ("required", json!({}))],
+        true,
+    )]))
+    .with_execution(execution.clone(), false);
+    let result = agent
+        .run((), input(), fresh(&host), overrides())
+        .await
+        .unwrap();
+    assert_eq!(failed(&result), "required_tool_failed");
+    assert!(result.output.is_none());
+    assert!(result.deferred.is_none());
+    assert_eq!(execution.events(), []);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let cut = head(&host, &result);
+    assert_eq!(
+        cut.state()
+            .deferred
+            .as_ref()
+            .unwrap()
+            .stop
+            .as_ref()
+            .unwrap()
+            .code,
+        "required_tool_failed"
+    );
+}
+
+fn exact_intent(cut: &CheckpointCandidate) -> EffectIntent {
+    let Frontier::BeforeEffect { effect } = &cut.state().frontier else {
+        panic!("expected before-effect cut");
+    };
+    EffectIntent {
+        run: owlagent_harness::run::RunIdentity {
+            history: cut.state().history.scope.clone(),
+            run_id: cut.run_id().clone(),
+            principal: "test-host".into(),
+        },
+        effect: Arc::new(effect.as_ref().clone()),
+    }
+}
+
+async fn record_original(execution: &TestExecution, intent: &EffectIntent, reply: CallReply) {
+    execution.record(intent, EffectEvidence {
+        disposition: EffectDisposition::Terminal {
+            outcome: if matches!(&reply, CallReply::Return(part) if part.disposition == CallDisposition::Returned) {
+                TerminalEffectOutcome::Succeeded
+            } else {
+                TerminalEffectOutcome::Failed
+            },
+        },
+        reply: Some(Arc::new(reply)),
+    }).await.unwrap();
+}
+
+fn original_call(intent: &EffectIntent) -> &CallKey {
+    let EffectOwner::Tool { occurrence, .. } = &intent.effect.owner else {
+        panic!("expected a local tool");
+    };
+    &occurrence.call
+}
+
+fn original_reply(intent: &EffectIntent, disposition: CallDisposition) -> CallReply {
+    CallReply::Return(ToolReturnPart {
+        call: original_call(intent).clone(),
+        disposition,
+        content: vec![],
+        annotations: BTreeMap::new(),
+    })
+}
+
+#[tokio::test]
+async fn cold_before_waiting_uses_the_issuing_policy_for_an_ordinary_sibling() {
+    for retry in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut sibling = ToolDeclaration::new("sibling", json!({"type":"object"}));
+        sibling.required = !retry;
+        sibling.retry_limit = 0;
+        let agent = builder()
+            .output(output_contract())
+            .tool(mutate("write", "fixture", false, &calls))
+            .tool(counting_tool(sibling, &calls, true))
+            .build()
+            .unwrap();
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([turn(
+            &[("write", json!({})), ("sibling", json!({}))],
+            true,
+        )]))
+        .with_execution(execution.clone(), false);
+        execution.fault_gate(GateFault::Pause);
+        let coordinate = async {
+            execution.wait_for_gate().await;
+            let cut = roundtrip(&host.checkpoints().retained().last().unwrap().clone());
+            let intent = exact_intent(&cut);
+            let reply = if retry {
+                CallReply::Retry {
+                    call: original_call(&intent).clone(),
+                    source: RetryPromptSource::Validator,
+                    content: vec![Content::Text("correct".into())],
+                    annotations: BTreeMap::new(),
+                }
+            } else {
+                original_reply(
+                    &intent,
+                    CallDisposition::Failed(failure("required_sibling_failed")),
+                )
+            };
+            record_original(&execution, &intent, reply).await;
+            let result = restore(&agent, &host, request(&cut, |_| approving())).await;
+            assert_eq!(
+                failed(&result),
+                if retry {
+                    "tool_retry_limit"
+                } else {
+                    "required_sibling_failed"
+                }
+            );
+            let replies = reply_group(&result, 0);
+            assert_eq!(
+                disposition(&replies[2]),
+                &CallDisposition::Output(OutputSettlement::Suppressed)
+            );
+            assert_eq!(
+                disposition(&replies[3]),
+                &CallDisposition::Output(OutputSettlement::Suppressed)
+            );
+        };
+        tokio::select! {
+            result = agent.run((), input(), fresh(&host), overrides()) => panic!("issuer finished before the gate: {:?}", result.err()),
+            () = coordinate => (),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+fn pending_tool(declaration: ToolDeclaration, release: Arc<tokio::sync::Notify>) -> Tool<()> {
+    Tool::standalone(
+        declaration,
+        Ok::<Value, _>,
+        None,
+        move |_, cancellation| {
+            let release = release.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    () = cancellation.cancelled() => (),
+                    () = release.notified() => (),
+                }
+                Ok(())
+            })
+        },
+        |()| Ok(vec![Content::Text("later result".into())]),
+    )
+}
+
+fn releasable(name: &str) -> ToolDeclaration {
+    let mut declaration = ToolDeclaration::new(name, json!({"type":"object"}));
+    declaration.version = "fixture".into();
+    declaration.transferable = true;
+    declaration.release_after = Some(StdDuration::from_secs(1));
+    declaration
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_retained_sibling_cannot_hide_lost_supervision_from_resumed_output() {
+    for loss in ["unavailable", "before_resume", "during_resume"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent = builder()
+            .output(output_contract())
+            .tool(pending_tool(releasable("retained"), release.clone()))
+            .tool(mutate("write", "fixture", false, &calls))
+            .build()
+            .unwrap();
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([turn(
+            &[("retained", json!({})), ("write", json!({}))],
+            true,
+        )]))
+        .with_execution(execution.clone(), true);
+        let issued = issue(&agent, &host).await;
+        let cut = head(&host, &issued);
+        let original = retained_replies(&cut);
+        assert_eq!(original.len(), 1);
+        let resume = restore(&agent, &host, request(&cut, |_| approving()));
+        let result = match loss {
+            "unavailable" => {
+                execution.miss_next_result(false);
+                resume.await
+            }
+            "before_resume" => {
+                execution.lose_supervision();
+                resume.await
+            }
+            "during_resume" => {
+                execution.fault_gate(GateFault::Pause);
+                let lose = async {
+                    execution.wait_for_gate().await;
+                    execution.lose_supervision();
+                    execution.resume_gate();
+                };
+                tokio::join!(resume, lose).0
+            }
+            _ => unreachable!(),
+        };
+        assert!(matches!(
+            result.outcome.disposition(),
+            RunDisposition::Failed(_)
+        ));
+        assert!(result.output.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(loss == "during_resume")
+        );
+        let failed = head(&host, &result);
+        assert_eq!(retained_replies(&failed), original);
+        assert!(
+            failed
+                .state()
+                .execution
+                .entries
+                .iter()
+                .any(|entry| entry.receipt.is_some())
+        );
+        release.notify_one();
+    }
+}
+
+fn retained_replies(cut: &CheckpointCandidate) -> Vec<CallReply> {
+    match cut.state().history_evidence.as_ref() {
+        Some(FrontierEvidence::PendingBatch { completed_replies, .. } | FrontierEvidence::Interrupted { completed_replies, .. }) => completed_replies.iter().filter(|reply| matches!(reply, CallReply::Return(part) if matches!(part.disposition, CallDisposition::Retained { .. }))).cloned().collect(),
+        _ => cut.state().history.messages.iter().flat_map(|message| match message {
+            owlagent_core::Message::Request(request) => request.parts.as_slice(),
+            owlagent_core::Message::Response(_) => &[],
+        }).filter_map(|part| match part {
+            RequestPart::ToolReturn(part) if matches!(part.disposition, CallDisposition::Retained { .. }) => Some(CallReply::Return(part.clone())),
+            _ => None,
+        }).collect(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_transferable_call_can_release_a_live_receipt_before_terminal_effect() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut declaration = releasable("held");
+    declaration.permission = PermissionMode::Ask;
+    let agent = builder()
+        .output(output_contract())
+        .tool(pending_tool(declaration, release.clone()))
+        .build()
+        .unwrap();
+    let execution = Arc::new(TestExecution::default());
+    let host = TestHost::new(model([turn(&[("held", json!({}))], true)]))
+        .with_execution(execution.clone(), true);
+    let issued = issue(&agent, &host).await;
+    let result = restore(
+        &agent,
+        &host,
+        request(&head(&host, &issued), |_| approving()),
+    )
+    .await;
+    assert_eq!(result.output.as_deref(), Some("original"));
+    let replies = reply_group(&result, 0);
+    let CallDisposition::Retained { execution_id } = disposition(&replies[0]) else {
+        panic!("expected exactly one retained reply");
+    };
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|reply| matches!(disposition(reply), CallDisposition::Retained { .. }))
+            .count(),
+        1
+    );
+    let control = ExecutionControl {
+        caller: result.outcome.identity().clone(),
+        execution: execution_id.clone(),
+    };
+    assert!(matches!(
+        execution.result(&control).await.unwrap(),
+        RetainedResult::Pending(_)
+    ));
+    release.notify_one();
+    assert_eq!(
+        execution
+            .wait(
+                &control,
+                tokio::time::Instant::now().into_std() + StdDuration::from_secs(1)
+            )
+            .await
+            .unwrap(),
+        ExecutionStatus::Succeeded
+    );
+    let RetainedResult::Ready(later) = execution.result(&control).await.unwrap() else {
+        panic!("expected late result");
+    };
+    assert!(
+        matches!(later.as_ref(), CallReply::Return(part) if part.disposition == CallDisposition::Returned)
+    );
+    assert_eq!(reply_group(&result, 0), replies);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ownerless_external_admission_does_not_wait_for_an_existing_thread_barrier() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut barrier = releasable("barrier");
+    barrier.ordering = OrderingPolicy::Barrier;
+    let owner = builder()
+        .output(output_contract())
+        .tool(pending_tool(barrier, release.clone()))
+        .build()
+        .unwrap();
+    let question_agent = builder()
+        .output(output_contract())
+        .capability(Arc::new(UserInteraction::new()))
+        .build()
+        .unwrap();
+    let execution = Arc::new(TestExecution::default());
+    let host = TestHost::new(model([
+        turn(&[("barrier", json!({}))], true),
+        turn(&[("ask_user_question_async", question())], true),
+    ]))
+    .with_execution(execution.clone(), true);
+    let first = owner
+        .run((), input(), host.bindings().0, RunOverrides::default())
+        .await
+        .unwrap();
+    let CallDisposition::Retained { execution_id } =
+        disposition(&reply_group(&first, 0)[0]).clone()
+    else {
+        panic!("expected retained barrier");
+    };
+    let control = ExecutionControl {
+        caller: first.outcome.identity().clone(),
+        execution: execution_id,
+    };
+    let external = tokio::time::timeout(
+        StdDuration::from_secs(1),
+        question_agent.run(
+            (),
+            input(),
+            host.thread_bindings(&first.history.scope).0,
+            RunOverrides::default(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(external.output.as_deref(), Some("original"));
+    assert!(matches!(
+        disposition(&reply_group(&external, 0)[0]),
+        CallDisposition::Retained { .. }
+    ));
+    assert!(matches!(
+        execution.result(&control).await.unwrap(),
+        RetainedResult::Pending(_)
+    ));
+    release.notify_one();
+}
+
+fn concurrently_approved(
+    name: &str,
+    required: bool,
+    starts: Arc<tokio::sync::Semaphore>,
+) -> Tool<()> {
+    let mut declaration = ToolDeclaration::new(name, json!({"type":"object"}));
+    declaration.version = "fixture".into();
+    declaration.permission = PermissionMode::Ask;
+    declaration.required = required;
+    Tool::standalone(
+        declaration,
+        Ok::<Value, _>,
+        None,
+        move |_, _| {
+            let starts = starts.clone();
+            Box::pin(async move {
+                starts.add_permits(1);
+                std::future::pending::<Result<(), SafeFailure>>().await
+            })
+        },
+        |()| Ok(vec![]),
+    )
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compare a cold double settlement with a failure requiring a second takeover"
+)]
+async fn both_inflight_approvals_recover_their_exact_intents_and_required_stop_survives_unknown() {
+    for required_failure in [false, true] {
+        let starts = Arc::new(tokio::sync::Semaphore::new(0));
+        let agent = builder()
+            .output(output_contract())
+            .tool(concurrently_approved(
+                "first",
+                required_failure,
+                starts.clone(),
+            ))
+            .tool(concurrently_approved("second", false, starts.clone()))
+            .build()
+            .unwrap();
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([turn(
+            &[("first", json!({})), ("second", json!({}))],
+            true,
+        )]))
+        .with_execution(execution.clone(), false);
+        let issued = issue(&agent, &host).await;
+        let open = head(&host, &issued);
+        let cold = async {
+            let _starts = starts.acquire_many(2).await.unwrap();
+            let before = host
+                .checkpoints()
+                .retained()
+                .into_iter()
+                .filter(|cut| cut.kind() == BoundaryKind::BeforeEffect)
+                .collect::<Vec<_>>();
+            assert_eq!(before.len(), 2);
+            let first = exact_intent(&before[0]);
+            let second = exact_intent(&before[1]);
+            let outcome = if required_failure {
+                CallDisposition::Failed(failure("required_approval_failed"))
+            } else {
+                CallDisposition::Returned
+            };
+            record_original(&execution, &first, original_reply(&first, outcome)).await;
+            if !required_failure {
+                record_original(
+                    &execution,
+                    &second,
+                    original_reply(&second, CallDisposition::Returned),
+                )
+                .await;
+            }
+            let mut result =
+                restore(&agent, &host, RestoreRequest::new(roundtrip(&before[1]))).await;
+            if required_failure {
+                assert_eq!(failed(&result), "deferred_original_effect_unknown");
+                let terminal = roundtrip(&head(&host, &result));
+                assert_eq!(
+                    terminal
+                        .state()
+                        .deferred
+                        .as_ref()
+                        .unwrap()
+                        .stop
+                        .as_ref()
+                        .unwrap()
+                        .code,
+                    "required_approval_failed"
+                );
+                record_original(
+                    &execution,
+                    &second,
+                    original_reply(&second, CallDisposition::Returned),
+                )
+                .await;
+                result = restore(&agent, &host, RestoreRequest::new(terminal)).await;
+                assert_eq!(failed(&result), "required_approval_failed");
+                assert_eq!(
+                    disposition(&reply_group(&result, 0)[2]),
+                    &CallDisposition::Output(OutputSettlement::Suppressed)
+                );
+            } else {
+                assert_eq!(result.output.as_deref(), Some("original"));
+                assert_eq!(
+                    disposition(&reply_group(&result, 0)[0]),
+                    &CallDisposition::Returned
+                );
+                assert_eq!(
+                    disposition(&reply_group(&result, 0)[1]),
+                    &CallDisposition::Returned
+                );
+            }
+            check_history(&head(&host, &result));
+        };
+        tokio::select! {
+            result = restore(&agent, &host, request(&open, |_| approving())) => panic!("effect plan finished before the cut: {:?}", result.outcome.disposition()),
+            () = cold => (),
+        }
+        assert_eq!(
+            execution
+                .events()
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::Gate(_)))
+                .count(),
+            2
+        );
+        assert_eq!(host.checkpoints().deferred_claims(), 1);
+    }
 }

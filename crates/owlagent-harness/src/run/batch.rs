@@ -28,7 +28,8 @@ use crate::{
     composition::OutputCandidate,
     failure,
     tools::{
-        EffectEvidence, ExecutionOwner, OrderingPolicy,
+        EffectEvidence, EffectOwner, ExecutionOwner, OrderingPolicy,
+        deferred::ReplyPolicy,
         search::{Control, Forward, SearchError, decode, miss},
         surface::{PreparedSurface, Target},
     },
@@ -36,9 +37,7 @@ use crate::{
 
 struct Completion {
     slot: UnansweredCall,
-    correction_key: String,
-    retry_limit: u32,
-    required: bool,
+    policy: ReplyPolicy,
     position: u64,
     evidence: EffectEvidence,
     deferred: bool,
@@ -54,6 +53,7 @@ pub(super) struct FunctionState {
     replies: Vec<CallReply>,
     correction: bool,
     stopped: Option<SafeFailure>,
+    policy_stop: Option<SafeFailure>,
     deferred_fence: bool,
 }
 
@@ -127,7 +127,7 @@ impl RunDriver {
         }
         state.recheck_receipts(live);
         if let Some(deferred) = &mut self.deferred {
-            deferred.stop.clone_from(&state.stopped);
+            deferred.stop.clone_from(&state.policy_stop);
             if let Some(error) = state.stopped {
                 return Err(error);
             }
@@ -156,6 +156,12 @@ impl RunDriver {
             && unanswered.len() != outputs.len()
         {
             return Err(state.stopped.clone().unwrap_or_else(unresolved_effect));
+        }
+        if state.stopped.is_none()
+            && !state.receipts.is_empty()
+            && let Err(error) = super::execution::refresh_receipts(live, &state.receipts).await
+        {
+            state.stop(error);
         }
         self.finish_batch(live, &outputs, state).await
     }
@@ -291,7 +297,7 @@ impl RunDriver {
             return self.settle_reply(skipped(&call.key));
         }
         if dispatch_blocked && matches!(prepared, PreparedCall::Invoke(_)) {
-            return self.settle_reply(skipped(&call.key));
+            return self.apply_reconciled(live, &reply_policy(target), skipped(&call.key), state);
         }
         self.apply_prepared(run, surface, call, target, prepared, state)
             .await
@@ -317,19 +323,14 @@ impl RunDriver {
             ),
             PreparedCall::Deferred(request) => self.remember_deferred(surface, *request),
             PreparedCall::Reply(reply) => {
-                if declaration.required && state.stopped.is_none() {
-                    state.stopped = blocking_failure(&reply);
-                }
-                self.settle_reply(reply)
+                self.apply_reconciled(live, &reply_policy(target), reply, state)
             }
             PreparedCall::Invoke(invocation) => {
                 let wait = self
                     .admit_prepared(live, run.state(), *invocation, Some(state))
                     .await?;
                 let slot = self.unanswered_slot(&call.key)?.clone();
-                let correction_key = format!("target:{}", target.identity);
-                let required = declaration.required;
-                let retry_limit = declaration.retry_limit;
+                let policy = reply_policy(target);
                 let deferred = self.deferred.as_ref().is_some_and(|batch| {
                     batch.accepted.is_some() && batch.target(&call.key).is_some()
                 });
@@ -337,9 +338,7 @@ impl RunDriver {
                     let (position, evidence) = wait.await;
                     Completion {
                         slot,
-                        correction_key,
-                        retry_limit,
-                        required,
+                        policy,
                         position,
                         evidence,
                         deferred,
@@ -363,6 +362,7 @@ impl RunDriver {
             "Correct the arguments for this tool call and try again.",
         );
         let reply = state.charge_correction(&mut self.tool_corrections, reply, target, limit);
+        self.persist_policy_stop(state);
         self.settle_reply(reply)
     }
 
@@ -394,47 +394,121 @@ impl RunDriver {
         &mut self,
         batch: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
+        self.persist_policy_stop(batch);
         for reply in batch.replies.drain(..) {
             self.settle_reply(reply)?;
         }
         Ok(())
     }
+    fn persist_policy_stop(&mut self, state: &FunctionState) {
+        if let Some(batch) = &mut self.deferred {
+            batch.stop.clone_from(&state.policy_stop);
+        }
+    }
+
     pub(super) fn apply_reconciled(
         &mut self,
-        target: &Target,
+        live: &LiveRun,
+        policy: &ReplyPolicy,
         reply: CallReply,
         state: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
-        let declaration = &target.candidate.tool.declaration;
-        let reply = if matches!(reply, CallReply::Retry { .. }) {
-            state.charge_correction(
-                &mut self.tool_corrections,
-                reply,
-                &format!("target:{}", target.identity),
-                declaration.retry_limit,
-            )
-        } else {
-            if declaration.required && state.stopped.is_none() {
-                state.stopped = blocking_failure(&reply);
-            }
-            reply
-        };
+        state.track_receipt(live, &reply);
+        let reply = state.fold_reply(&mut self.tool_corrections, policy, reply);
+        self.persist_policy_stop(state);
         self.settle_reply(reply)
+    }
+}
+
+pub(super) fn reply_policy(target: &Target) -> ReplyPolicy {
+    let declaration = &target.candidate.tool.declaration;
+    ReplyPolicy {
+        correction_key: format!("target:{}", target.identity),
+        retry_limit: declaration.retry_limit,
+        required: declaration.required,
     }
 }
 
 impl FunctionState {
     pub(super) fn restored(
+        live: &LiveRun,
         evidence: Option<&FrontierEvidence>,
         stopped: Option<SafeFailure>,
     ) -> Self {
-        let correction = matches!(evidence, Some(FrontierEvidence::Interrupted { completed_replies, .. })
-            if completed_replies.iter().any(|reply| matches!(reply, CallReply::Retry { .. })));
-        Self {
-            correction,
+        let mut state = Self {
+            policy_stop: stopped.clone(),
             stopped,
             ..Default::default()
+        };
+        if let Some(FrontierEvidence::Interrupted {
+            completed_replies, ..
+        }) = evidence
+        {
+            for reply in completed_replies {
+                state.correction |= matches!(reply, CallReply::Retry { .. });
+                state.track_receipt(live, reply);
+            }
         }
+        state
+    }
+
+    fn track_receipt(&mut self, live: &LiveRun, reply: &CallReply) {
+        let CallReply::Return(ToolReturnPart {
+            disposition: CallDisposition::Retained { execution_id },
+            call,
+            ..
+        }) = reply
+        else {
+            return;
+        };
+        let entries = live
+            .execution
+            .ordering
+            .as_ref()
+            .map_or_default(|ordering| ordering.entries_for_call(&live.identity.history, call));
+        if let Some(entry) = entries.iter().find(|entry| {
+            entry
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| &receipt.execution == execution_id)
+        }) {
+            if !self.receipts.contains(&entry.position) {
+                self.receipts.push(entry.position);
+            }
+        } else if !entries
+            .iter()
+            .any(|entry| matches!(entry.admission.owner, EffectOwner::External { .. }))
+        {
+            self.stop(unresolved_effect());
+        }
+    }
+
+    fn fold_reply(
+        &mut self,
+        corrections: &mut BTreeMap<String, u32>,
+        policy: &ReplyPolicy,
+        reply: CallReply,
+    ) -> CallReply {
+        if matches!(reply, CallReply::Retry { .. }) {
+            self.charge_correction(
+                corrections,
+                reply,
+                &policy.correction_key,
+                policy.retry_limit,
+            )
+        } else {
+            if policy.required
+                && let Some(error) = blocking_failure(&reply)
+            {
+                self.stop_for_policy(error);
+            }
+            reply
+        }
+    }
+
+    fn stop_for_policy(&mut self, error: SafeFailure) {
+        self.policy_stop.get_or_insert_with(|| error.clone());
+        self.stop(error);
     }
 
     fn charge_correction(
@@ -455,8 +529,7 @@ impl FunctionState {
                 "tool_retry_limit",
                 "The tool correction budget is exhausted.",
             );
-            self.stop_dispatch.store(true, Ordering::SeqCst);
-            self.stopped.get_or_insert_with(|| error.clone());
+            self.stop_for_policy(error.clone());
             returned(reply.call().clone(), CallDisposition::Failed(error))
         }
     }
@@ -469,14 +542,12 @@ impl FunctionState {
     ) {
         let Completion {
             slot,
-            correction_key,
-            retry_limit,
-            required,
+            policy,
             position,
             evidence,
             deferred,
         } = completed;
-        let mut reply = slot_reply(live, slot, Some(&[position]));
+        let reply = slot_reply(live, slot, Some(&[position]));
         let owner = live
             .execution
             .ordering
@@ -484,46 +555,25 @@ impl FunctionState {
             .expect("admitted with Thread ordering")
             .entry(position)
             .owner;
-        let receipt = matches!(
-            &reply,
-            CallReply::Return(ToolReturnPart {
-                disposition: CallDisposition::Retained { .. },
-                ..
-            })
-        );
-        if receipt {
-            self.receipts.push(position);
-        }
-        let stop = if receipt
-            && !required
-            && matches!(owner, ExecutionOwner::Runtime | ExecutionOwner::Settled)
-        {
-            None
-        } else if matches!(
-            owner,
-            ExecutionOwner::Unowned | ExecutionOwner::AdmissionUnknown
-        ) || matches!(
-            evidence.disposition,
-            EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
-        ) {
-            Some(unresolved_effect())
-        } else if matches!(reply, CallReply::Retry { .. }) {
-            reply = self.charge_correction(corrections, reply, &correction_key, retry_limit);
-            None
-        } else if required {
-            blocking_failure(&reply)
-        } else {
-            None
-        };
-        if self.stopped.is_none() {
-            self.stopped = stop;
-        }
-        if !deferred
-            || !matches!(
+        self.track_receipt(live, &reply);
+        let live_receipt = matches!(&reply, CallReply::Return(part)
+            if matches!(part.disposition, CallDisposition::Retained { .. }))
+            && matches!(owner, ExecutionOwner::Runtime | ExecutionOwner::Settled);
+        let unknown = !live_receipt
+            && (matches!(
+                owner,
+                ExecutionOwner::Unowned | ExecutionOwner::AdmissionUnknown
+            ) || matches!(
                 evidence.disposition,
                 EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
-            )
-        {
+            ));
+        if unknown {
+            self.stop(unresolved_effect());
+            if !deferred {
+                self.replies.push(reply);
+            }
+        } else {
+            let reply = self.fold_reply(corrections, &policy, reply);
             self.replies.push(reply);
         }
     }
@@ -537,7 +587,7 @@ impl FunctionState {
         self.stopped.as_ref()
     }
 
-    fn recheck_receipts(&mut self, live: &LiveRun) {
+    pub(super) fn recheck_receipts(&mut self, live: &LiveRun) {
         if self.stopped.is_none() && !self.receipts.is_empty() {
             let ordering = live
                 .execution
@@ -545,12 +595,16 @@ impl FunctionState {
                 .as_ref()
                 .expect("admitted with Thread ordering");
             if self.receipts.iter().any(|position| {
-                matches!(
-                    ordering.entry(*position).owner,
-                    ExecutionOwner::Unowned | ExecutionOwner::AdmissionUnknown
-                )
+                let entry = ordering.entry(*position);
+                (entry.producing_run != live.identity.run_id
+                    && !super::execution::recovery_authorized(live, &entry))
+                    || match entry.owner {
+                        ExecutionOwner::Settled => false,
+                        ExecutionOwner::Runtime => live.execution.runtime.is_none(),
+                        _ => true,
+                    }
             }) {
-                self.stopped = Some(unresolved_effect());
+                self.stop(unresolved_effect());
             }
         }
     }

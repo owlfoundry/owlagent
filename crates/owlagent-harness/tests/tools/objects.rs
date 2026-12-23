@@ -111,7 +111,7 @@ async fn export(
         .put(
             Bytes::from_static(PAYLOAD.as_bytes()),
             "application/octet-stream",
-            None,
+            Some("private-attached-object.txt"),
         )
         .await
         .unwrap()

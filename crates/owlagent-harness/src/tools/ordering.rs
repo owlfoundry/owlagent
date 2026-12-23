@@ -897,7 +897,9 @@ impl ExecutionState {
     }
 
     fn predecessors(&self, admission: &Admission) -> Vec<u64> {
-        if admission.policy == OrderingPolicy::Control {
+        if admission.policy == OrderingPolicy::Control
+            || matches!(admission.key.owner, EffectOwner::External { .. })
+        {
             return Vec::new();
         }
         let needs_graph = admission.policy == OrderingPolicy::Barrier
@@ -911,7 +913,8 @@ impl ExecutionState {
             .filter_map(|entry| {
                 let completion_edge = (entry.policy == OrderingPolicy::Barrier
                     || admission.policy == OrderingPolicy::Barrier)
-                    && entry.policy != OrderingPolicy::Control;
+                    && entry.policy != OrderingPolicy::Control
+                    && !matches!(entry.admission.owner, EffectOwner::External { .. });
                 let needs_foreground = admission.policy == OrderingPolicy::BatchSequential
                     && entry.parent.is_none()
                     && admission.key.scope == entry.admission.scope
