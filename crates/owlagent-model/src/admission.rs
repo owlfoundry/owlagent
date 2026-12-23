@@ -245,12 +245,14 @@ impl ContinuationRebindProof {
         resume_usage: bool,
     ) -> Result<Self, SafeFailure> {
         let mut guard = permit.into_guard();
+        // The Host reattached an outstanding obligation, even if its identity does not match.
+        guard.dispatch_possible();
         if &guard.evidence().call_id != suspension.call_id()
             || &guard.evidence().binding.contribution != suspension.contribution()
         {
             return Err(admission_failure("usage_resume_required"));
         }
-        // A failed rebind must hand off the original dispatched obligation and its observations.
+        // Attach the snapshot's observations only after identifying the original obligation.
         guard.dispatched();
         guard.observe(
             suspension.usage().clone(),

@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::{ModelStreamEvent, PartDelta, PartId, PartKind, PartValue, ReplayBytes};
 use crate::{
     failure,
-    projection::{restricted_range, set_range},
+    projection::{Groups, remap_range, restricted_origin, restricted_range, retained_offsets},
 };
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -44,12 +44,17 @@ impl MediaBuffer {
         Self { content, bytes }
     }
 
-    fn value(&self) -> Content {
+    fn value(&self, origin: &ProviderOrigin) -> Result<Content, SafeFailure> {
         let mut value = self.content.clone();
-        if let (Some(target), Some(bytes)) = (inline_media(&mut value), &self.bytes) {
-            *target = Bytes::copy_from_slice(bytes);
+        match (inline_media(&mut value), &self.bytes) {
+            (Some(target), Some(bytes)) if target.is_empty() => {
+                *target = Bytes::copy_from_slice(bytes);
+            }
+            (None, None) => (),
+            _ => return Err(protocol("invalid_media_buffer")),
         }
-        value
+        validate_media(&value, origin)?;
+        Ok(value)
     }
 }
 
@@ -139,7 +144,9 @@ impl StreamAssembler {
             let index = assembler.lookup(slot.id)?;
             let fresh = &assembler.state.slots[index];
             let compatible = match &slot.value {
-                SlotValue::Open(buffer) => compatible_buffer(&fresh.kind, buffer),
+                SlotValue::Open(buffer) => {
+                    compatible_buffer(&fresh.kind, buffer, &assembler.state.origin)
+                }
                 SlotValue::Closed(part) => {
                     let value = checkpoint_value(part)?;
                     assembler
@@ -345,7 +352,7 @@ impl StreamAssembler {
             }),
             PartKind::Media => {
                 let streamed = if let Buffer::Media(media) = buffer {
-                    Some(media.value())
+                    Some(media.value(&self.state.origin)?)
                 } else {
                     None
                 };
@@ -515,9 +522,12 @@ impl StreamAssembler {
             .collect()
     }
 
-    pub(crate) fn is_native_result(&self, id: PartId) -> bool {
+    pub(crate) fn is_native_part(&self, id: PartId) -> bool {
         self.index.get(&id).is_some_and(|&index| {
-            matches!(self.state.slots[index].kind, PartKind::NativeResult { .. })
+            matches!(
+                self.state.slots[index].kind,
+                PartKind::NativeCall { .. } | PartKind::NativeResult { .. }
+            )
         })
     }
 
@@ -545,91 +555,94 @@ impl StreamAssembler {
                 _ => None,
             })
             .collect();
-        let results: BTreeSet<_> = parts
-            .iter()
-            .flatten()
-            .filter_map(|part| match part {
-                ResponsePart::NativeToolResult(result) => Some(result.call_key.clone()),
-                _ => None,
-            })
-            .collect();
-        // Canonical prefixes still require consecutive ordinals. A pair behind an excluded
-        // local call stays in effect evidence; renumbering would change its identity.
-        let closed_pairs: BTreeSet<_> = parts
-            .iter()
-            .flatten()
-            .filter_map(|part| match part {
-                ResponsePart::NativeToolCall(call) => Some(&call.key),
-                _ => None,
-            })
-            .enumerate()
-            .take_while(|(index, key)| key.ordinal as usize == *index && results.contains(*key))
-            .map(|(_, key)| key.clone())
-            .collect();
-        for part in &mut parts {
-            if part.as_ref().is_some_and(|part| match part {
-                ResponsePart::NativeToolCall(call) => !closed_pairs.contains(&call.key),
-                ResponsePart::NativeToolResult(result) => !closed_pairs.contains(&result.call_key),
-                _ => false,
-            }) {
-                *part = None;
-            }
-        }
-        loop {
-            let drop: Vec<_> = parts
-                .iter()
-                .enumerate()
-                .filter_map(|(i, part)| {
-                    let range = restricted_range(part.as_ref()?)?;
-                    (!valid_range(range, i, parts.len())
-                        || (range.start as usize..range.end as usize).any(|index| {
-                            parts[index].is_none()
-                                || !matches!(self.state.slots[index].value, SlotValue::Closed(_))
-                        }))
-                    .then_some(i)
-                })
-                .collect();
-            if drop.is_empty() {
-                break;
-            }
-            for index in drop {
-                parts[index] = None;
-            }
-        }
-        let mut offset = 0u32;
-        let offsets: Vec<_> = std::iter::once(0)
-            .chain(parts.iter().map(|part| {
-                offset += u32::from(part.is_some());
-                offset
-            }))
-            .collect();
+        self.prune_interrupted_groups(&mut parts);
+        let offsets = retained_offsets(parts.iter().map(Option::is_some));
         parts
             .into_iter()
             .flatten()
             .map(|mut part| {
-                if let Some(range) = restricted_range(&part) {
-                    set_range(
-                        &mut part,
-                        PartRange {
-                            start: offsets[range.start as usize],
-                            end: offsets[range.end as usize],
-                        },
-                    );
-                }
+                remap_range(&mut part, &offsets);
                 part
             })
             .collect()
     }
+
+    fn prune_interrupted_groups(&self, parts: &mut [Option<ResponsePart>]) {
+        let slots = &self.state.slots;
+        let mut groups = Groups::new(slots.len());
+        let mut invalid = Vec::new();
+        let mut native_calls = Vec::new();
+        let mut native_results = BTreeSet::new();
+        for (i, slot) in slots.iter().enumerate() {
+            if parts[i].is_none() || matches!(slot.value, SlotValue::Open(_)) {
+                invalid.push(i);
+            }
+            match slot.kind {
+                PartKind::ThoughtSignature { associated_parts }
+                | PartKind::OpaqueReplayArtifact {
+                    associated_parts, ..
+                } => {
+                    if !valid_range(associated_parts, i, slots.len()) {
+                        invalid.push(i);
+                    }
+                    for neighbor in associated_parts.start as usize
+                        ..(associated_parts.end as usize).min(slots.len())
+                    {
+                        groups.join(i, neighbor);
+                    }
+                }
+                PartKind::NativeCall { .. } => {
+                    native_calls.push((i, slot.ordinal.expect("native call ordinal")));
+                }
+                PartKind::NativeResult { call, .. } => {
+                    let call_index = self.index[&call];
+                    groups.join(i, call_index);
+                    native_results.insert(call_index);
+                }
+                _ => (),
+            }
+        }
+        invalid.extend(
+            native_calls
+                .iter()
+                .filter_map(|&(i, _)| (!native_results.contains(&i)).then_some(i)),
+        );
+        let roots: Vec<_> = (0..slots.len()).map(|i| groups.root(i)).collect();
+        let mut invalid: BTreeSet<_> = invalid.into_iter().map(|i| roots[i]).collect();
+        // Canonical prefixes require consecutive ordinals without changing call identities.
+        // Dropping a pair after a gap may also invalidate a group containing an earlier pair.
+        loop {
+            let count = invalid.len();
+            let first_gap =
+                native_calls
+                    .iter()
+                    .enumerate()
+                    .position(|(expected, &(i, ordinal))| {
+                        ordinal as usize != expected || invalid.contains(&roots[i])
+                    });
+            if let Some(gap) = first_gap {
+                invalid.extend(native_calls[gap..].iter().map(|&(i, _)| roots[i]));
+            }
+            if invalid.len() == count {
+                break;
+            }
+        }
+        for (part, root) in parts.iter_mut().zip(roots) {
+            if part.as_ref().and_then(restricted_origin).is_some() && invalid.contains(&root) {
+                *part = None;
+            }
+        }
+    }
 }
 
-fn compatible_buffer(kind: &PartKind, buffer: &Buffer) -> bool {
+fn compatible_buffer(kind: &PartKind, buffer: &Buffer, origin: &ProviderOrigin) -> bool {
     match buffer {
         Buffer::Empty => true,
         Buffer::Text(_) => text_kind(kind),
         Buffer::Json(_) => json_kind(kind),
         Buffer::Arguments(_) => args_kind(kind),
         Buffer::Private(_) => private_kind(kind),
-        Buffer::Media(_) => matches!(kind, PartKind::Media),
+        Buffer::Media(media) => matches!(kind, PartKind::Media) && media.value(origin).is_ok(),
     }
 }
 

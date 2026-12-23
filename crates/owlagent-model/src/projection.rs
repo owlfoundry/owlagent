@@ -5,25 +5,27 @@ use owlagent_core::{
     BytesValue, CanonicalHistory, Content, ErrorKind, MediaSource, Message, ModelResponse,
     PartRange, ProviderOrigin, RequestPart, ResponseId, ResponsePart, SafeFailure,
 };
+use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{ModelProfile, Support, Transport, failure};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ToolSchemaSpec {
     pub name: String,
     pub schema: Value,
     pub kind: ToolKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum ToolKind {
     Function,
     Proxy,
     Native { kind: String },
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub enum OutputRequirement {
     #[default]
     Text,
@@ -40,29 +42,29 @@ pub enum OutputRequirement {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TransientInstruction {
     pub role: String,
     pub content: Vec<Content>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Deferral {
     Standalone,
     WithToolSearch,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum ToolSearch {
     Native,
     Client,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum ToolAddition {
     ByReference,
     WithDefinitions,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum ToolChoice {
     Auto,
     None,
@@ -70,7 +72,7 @@ pub enum ToolChoice {
     Named(String),
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct RequestSettings {
     pub transport: Option<Transport>,
     pub input_tokens: Option<u64>,
@@ -130,6 +132,13 @@ struct Prepared {
     output: OutputRequirement,
     settings: RequestSettings,
     headers: BTreeMap<String, String>,
+    protected_headers: BTreeSet<String>,
+}
+
+/// Versioned identity of the projection authorized for one suspended generation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+pub(crate) enum ContinuationProjection {
+    V1([u8; 32]),
 }
 
 impl fmt::Debug for PreparedModelRequest {
@@ -154,6 +163,62 @@ impl PreparedModelRequest {
         profile: ModelProfile, requested_id: str, history: CanonicalHistory,
         instructions: [TransientInstruction], tools: [ToolSchemaSpec], output: OutputRequirement,
         settings: RequestSettings, headers: BTreeMap<String, String>,
+    }
+
+    pub(crate) fn continuation_projection(
+        &self,
+        transport: Transport,
+    ) -> Result<ContinuationProjection, SafeFailure> {
+        #[derive(Serialize)]
+        struct Projection<'a> {
+            profile: &'a ModelProfile,
+            requested_id: &'a str,
+            history: &'a CanonicalHistory,
+            instructions: &'a [TransientInstruction],
+            tools: &'a [ToolSchemaSpec],
+            output: &'a OutputRequirement,
+            settings: RequestSettings,
+            transport: Transport,
+            headers: BTreeMap<&'a str, &'a str>,
+        }
+
+        // Only the provider predecessor advances; protected transport headers are Host-bound.
+        let mut settings = self.settings().clone();
+        settings.predecessor = None;
+        let projection = Projection {
+            profile: self.profile(),
+            requested_id: self.requested_id(),
+            history: self.history(),
+            instructions: self.instructions(),
+            tools: self.tools(),
+            output: self.output(),
+            settings,
+            transport,
+            headers: self
+                .headers()
+                .iter()
+                .filter(|(name, _)| !self.0.protected_headers.contains(*name))
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect(),
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"owlagent:model-continuation:v1\0");
+        serde_json::to_writer(ProjectionDigest(&mut digest), &projection)
+            .map_err(|_| projection_failure("invalid_continuation_projection"))?;
+        Ok(ContinuationProjection::V1(digest.finalize().into()))
+    }
+}
+
+struct ProjectionDigest<'a>(&'a mut Sha256);
+
+impl std::io::Write for ProjectionDigest<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -231,6 +296,7 @@ pub fn prepare(
     if !required.is_empty() {
         return Err(projection_failure("required_replay_unavailable"));
     }
+    let protected_headers = protected_headers(&header_policy);
     Ok(PreparedModelRequest(Arc::new(Prepared {
         profile: profile.clone(),
         requested_id,
@@ -239,7 +305,8 @@ pub fn prepare(
         tools,
         output,
         settings,
-        headers: merge_headers(header_policy, request_headers)?,
+        headers: merge_headers(header_policy, &protected_headers, request_headers)?,
+        protected_headers,
     })))
 }
 
@@ -504,8 +571,33 @@ fn validate_content(profile: &ModelProfile, content: &[Content]) -> Result<(), S
     Ok(())
 }
 
+fn protected_headers(policy: &HeaderPolicy) -> BTreeSet<String> {
+    [
+        "authorization",
+        "proxy-authorization",
+        "host",
+        "cookie",
+        "api-key",
+        "x-api-key",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(
+        policy
+            .protected
+            .iter()
+            .map(|name| name.to_ascii_lowercase()),
+    )
+    .collect()
+}
+
 fn merge_headers(
     policy: HeaderPolicy,
+    protected: &BTreeSet<String>,
     overrides: BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, SafeFailure> {
     fn normalize(
@@ -528,24 +620,8 @@ fn merge_headers(
         Ok(normalized)
     }
     let mut result = normalize(policy.defaults)?;
-    let protected = [
-        "authorization",
-        "proxy-authorization",
-        "host",
-        "cookie",
-        "api-key",
-        "x-api-key",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "upgrade",
-    ];
     for (name, value) in normalize(overrides)? {
-        if protected.contains(&name.as_str())
-            || policy
-                .protected
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(&name))
+        if protected.contains(&name)
             || !policy
                 .allowlisted
                 .iter()
@@ -574,7 +650,7 @@ pub(crate) fn restricted_range(part: &ResponsePart) -> Option<PartRange> {
     }
 }
 
-pub(crate) fn set_range(part: &mut ResponsePart, range: PartRange) {
+fn set_range(part: &mut ResponsePart, range: PartRange) {
     match part {
         ResponsePart::ThoughtSignature(part) => part.associated_parts = range,
         ResponsePart::OpaqueReplayArtifact(part) => part.associated_parts = range,
@@ -582,7 +658,7 @@ pub(crate) fn set_range(part: &mut ResponsePart, range: PartRange) {
     }
 }
 
-fn restricted_origin(part: &ResponsePart) -> Option<(&ProviderOrigin, bool)> {
+pub(crate) fn restricted_origin(part: &ResponsePart) -> Option<(&ProviderOrigin, bool)> {
     match part {
         ResponsePart::PrivateReasoning(part) => {
             Some((&part.origin, matches!(part.payload, BytesValue::Inline(_))))
@@ -710,44 +786,54 @@ fn project_response(
     Ok(())
 }
 
-pub(crate) fn retain_parts(parts: &mut Vec<ResponsePart>, keep: &[bool]) {
+pub(crate) fn retained_offsets(keep: impl Iterator<Item = bool>) -> Vec<u32> {
     let mut count = 0;
-    let offsets: Vec<_> = std::iter::once(0)
-        .chain(keep.iter().map(|&keep| {
+    std::iter::once(0)
+        .chain(keep.map(|keep| {
             count += u32::from(keep);
             count
         }))
-        .collect();
+        .collect()
+}
+
+pub(crate) fn remap_range(part: &mut ResponsePart, offsets: &[u32]) {
+    if let Some(range) = restricted_range(part) {
+        set_range(
+            part,
+            PartRange {
+                start: offsets[range.start as usize],
+                end: offsets[range.end as usize],
+            },
+        );
+    }
+}
+
+pub(crate) fn retain_parts(parts: &mut Vec<ResponsePart>, keep: &[bool]) {
+    let offsets = retained_offsets(keep.iter().copied());
     let mut index = 0;
     parts.retain_mut(|part| {
         let retained = keep[index];
         index += 1;
-        if retained && let Some(range) = restricted_range(part) {
-            set_range(
-                part,
-                PartRange {
-                    start: offsets[range.start as usize],
-                    end: offsets[range.end as usize],
-                },
-            );
+        if retained {
+            remap_range(part, &offsets);
         }
         retained
     });
 }
 
-struct Groups(Vec<usize>);
+pub(crate) struct Groups(Vec<usize>);
 impl Groups {
-    fn new(size: usize) -> Self {
+    pub(crate) fn new(size: usize) -> Self {
         Self((0..size).collect())
     }
-    fn root(&mut self, mut i: usize) -> usize {
+    pub(crate) fn root(&mut self, mut i: usize) -> usize {
         while self.0[i] != i {
             self.0[i] = self.0[self.0[i]];
             i = self.0[i];
         }
         i
     }
-    fn join(&mut self, a: usize, b: usize) {
+    pub(crate) fn join(&mut self, a: usize, b: usize) {
         let a = self.root(a);
         let b = self.root(b);
         self.0[a] = b;

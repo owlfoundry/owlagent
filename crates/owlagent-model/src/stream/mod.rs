@@ -13,7 +13,7 @@ use serde_json::Value;
 pub(crate) use assembler::protocol;
 pub use assembler::{DetachedAssemblerState, NativeEffectEvidence, StreamAssembler};
 
-use crate::GenerationBinding;
+use crate::{GenerationBinding, projection::ContinuationProjection};
 
 /// Provider-local part identity. It is independent of the normalized call ordinal.
 pub type PartId = u32;
@@ -80,7 +80,13 @@ impl fmt::Debug for ReplayBytes {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+impl Serialize for ReplayBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum PartDelta {
     Text(String),
     Json(String),
@@ -90,7 +96,7 @@ pub enum PartDelta {
     Media(Content),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum PartValue {
     Text(String),
     Json(Value),
@@ -141,6 +147,7 @@ impl fmt::Debug for SuspensionRequirements {
 pub struct ProviderSuspension {
     pub(crate) assembler: DetachedAssemblerState,
     pub(crate) requirements: SuspensionRequirements,
+    pub(crate) projection: ContinuationProjection,
     pub(crate) origin: ProviderOrigin,
     pub(crate) call_id: ModelCallId,
     pub(crate) contribution: ContributionKey,
@@ -185,9 +192,9 @@ impl ProviderSuspension {
     }
 }
 
-/// Upstream supplies suspension requirements; the exposed stream supplies the detached state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ModelStreamEvent<S = Box<ProviderSuspension>> {
+/// Upstream supplies suspension requirements; the exposed stream reports only the suspension.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub enum ModelStreamEvent<S = ()> {
     PartStart {
         id: PartId,
         kind: PartKind,
@@ -205,7 +212,7 @@ pub enum ModelStreamEvent<S = Box<ProviderSuspension>> {
         reason: FinishReason,
         safe_detail: Option<String>,
     },
-    Suspended(S),
+    Suspended(#[serde(skip_serializing)] S),
     Interrupted(SafeFailure),
 }
 

@@ -427,3 +427,40 @@ fn interrupted_prefix_excludes_unaccepted_calls_and_retains_native_effect_eviden
     assert_eq!(fold.native_effects()[0].key.ordinal, 1);
     assert!(fold.native_effects()[0].result_observed);
 }
+
+#[test]
+fn interrupted_prefix_removes_private_group_when_associated_local_call_is_excluded() {
+    let mut fold = assembler();
+    for event in [
+        start(0, PartKind::PrivateReasoning),
+        end(0, Some(PartValue::Private(replay(b"private")))),
+        start(1, function()),
+        end(1, None),
+        start(
+            2,
+            PartKind::ThoughtSignature {
+                associated_parts: PartRange { start: 0, end: 2 },
+            },
+        ),
+        end(2, Some(PartValue::Private(replay(b"signature")))),
+        start(3, PartKind::Text),
+        end(3, Some(PartValue::Text("independent text".into()))),
+        start(4, native_call()),
+        end(4, Some(PartValue::Json(json!({})))),
+        start(5, native_result(4)),
+        end(5, Some(PartValue::Json(json!({})))),
+        ProviderEvent::Interrupted(common::failure("cancelled")),
+    ] {
+        fold.push(&event).unwrap();
+    }
+    assert_eq!(
+        fold.interrupted_parts(),
+        [ResponsePart::Content(Content::Text(
+            "independent text".into()
+        ))]
+    );
+    let evidence = fold.native_effects();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].key.ordinal, 1);
+    assert!(evidence[0].result_observed);
+}

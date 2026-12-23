@@ -2,15 +2,21 @@ mod common;
 
 use std::{pin::pin, sync::Arc, task::Poll};
 
-use futures_util::{StreamExt, poll};
-use owlagent_core::{ModelAttemptId, RawUsageReport, RetryHint, RunId, Usage, UsageUpdateMode};
+use bytes::Bytes;
+use futures_util::{StreamExt, poll, stream::poll_fn};
+use owlagent_core::{
+    Annotations, BlobIntegrity, BlobRef, BytesValue, CanonicalHistory, Content, InputId, InputKey,
+    InputSource, MediaSource, Message, ModelAttemptId, ModelRequest, RawUsageReport, RequestPart,
+    ResponsePart, RetryHint, RunId, Usage, UsageRecordId, UsageUpdateMode,
+};
 use owlagent_model::{
     AdmittedGeneration, BudgetDisposition, CancellationToken, ContinuationRebindProof,
     DispatchError, DispatchEvidence, DispatchFailure, FinishReason, GenerationAdmission,
-    GenerationAdmissionRequest, GenerationPath, Model, ModelFuture, ModelStreamEvent,
-    NewGenerationReason, PartDelta, PartKind, ProjectionOptions, ProviderEvent, StreamDisposition,
-    SuspensionRequirements, UsageWriterFence, normalize_usage,
-    testing::{ScriptedModel, Step, Turn},
+    GenerationAdmissionRequest, GenerationPath, HeaderPolicy, Model, ModelFuture, ModelProfile,
+    ModelStreamEvent, ModelStreamRequest, NewGenerationReason, OutputRequirement, PartDelta,
+    PartKind, PartValue, ProjectionOptions, ProviderEvent, ProviderSuspension, ReplayBytes,
+    StreamDisposition, SuspensionRequirements, UsageWriterFence, normalize_usage,
+    testing::{FunctionModel, ScriptedModel, Step, StepBarrier, Turn},
 };
 
 use common::{Admission, BudgetLog, failure, history, options, request, request_with};
@@ -321,6 +327,56 @@ async fn usage_preserves_measured_zero_and_rejects_position_conflicts() {
     assert_eq!(result.evidence.usage.usage.counts.output_tokens, None);
 }
 
+fn suspended() -> Step {
+    Step::Emit(ProviderEvent::Suspended(SuspensionRequirements {
+        predecessor: "p1".into(),
+        continuation: "private-provider-cursor".into(),
+    }))
+}
+
+fn continuation_request(
+    profile: &ModelProfile,
+    history: &CanonicalHistory,
+    mut options: ProjectionOptions,
+) -> ModelStreamRequest {
+    options.settings.predecessor = Some("p1".into());
+    let mut req = request_with(profile, 0, history, options);
+    req.binding.attempt = ModelAttemptId::new("resumed");
+    req.binding.run = RunId::new("run-2");
+    req
+}
+
+fn rebind(
+    req: &ModelStreamRequest,
+    suspension: Box<ProviderSuspension>,
+    admission: &Admission,
+) -> ContinuationRebindProof {
+    let fence = UsageWriterFence::verified_by_host(
+        suspension.run().clone(),
+        req.binding.run.clone(),
+        req.binding.contribution.usage_id.clone(),
+    );
+    let permit = admission.permit(req.binding.clone(), suspension.call_id().clone());
+    ContinuationRebindProof::verify(suspension, permit, &fence, "p1", true).unwrap()
+}
+
+async fn first_suspension(model: &ScriptedModel, admission: &Admission) -> Box<ProviderSuspension> {
+    let outcome = model
+        .stream(
+            request(model.profile(), 0),
+            admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Suspended(suspension) = outcome.disposition else {
+        panic!("expected a suspension");
+    };
+    suspension
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -336,11 +392,16 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
             id: 0,
             delta: PartDelta::Text("partial".into()),
         }),
+        Step::Emit(ProviderEvent::PartStart {
+            id: 1,
+            kind: PartKind::PrivateReasoning,
+        }),
+        Step::Emit(ProviderEvent::PartDelta {
+            id: 1,
+            delta: PartDelta::Private(ReplayBytes::new(Bytes::from_static(b"private-prefix"))),
+        }),
         Step::Emit(usage(1, UsageUpdateMode::Cumulative, Some(80))),
-        Step::Emit(ProviderEvent::Suspended(SuspensionRequirements {
-            predecessor: "p1".into(),
-            continuation: "cursor".into(),
-        })),
+        suspended(),
     ];
     let second = vec![
         Step::Emit(ProviderEvent::PartDelta {
@@ -348,42 +409,60 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
             delta: PartDelta::Text(" tail".into()),
         }),
         Step::Emit(ProviderEvent::PartEnd { id: 0, value: None }),
+        Step::Emit(ProviderEvent::PartEnd { id: 1, value: None }),
         Step::Emit(usage(2, UsageUpdateMode::Cumulative, Some(110))),
         finished(),
     ];
     let model = ScriptedModel::from_steps([first, second]);
     let admission = Admission::default();
-    let stream = model
+    let with_credentials = |credential: &str| ProjectionOptions {
+        header_policy: HeaderPolicy {
+            defaults: [
+                ("Authorization".into(), credential.into()),
+                ("Custom-Secret".into(), credential.into()),
+            ]
+            .into(),
+            protected: ["CUSTOM-SECRET".into()].into(),
+            ..HeaderPolicy::default()
+        },
+        ..options()
+    };
+    let mut stream = model
         .stream(
-            request(model.profile(), 0),
+            request_with(
+                model.profile(),
+                0,
+                &history(),
+                with_credentials("credential-before"),
+            ),
             &admission,
             CancellationToken::new(),
         )
         .await
         .unwrap();
-    let outcome = stream.collect().await;
+    let mut public = Vec::new();
+    while let Some(event) = stream.next().await {
+        public.push(serde_json::to_value(&event).unwrap());
+    }
+    assert_eq!(public.last(), Some(&serde_json::json!("Suspended")));
+    assert_eq!(
+        public[3]["PartDelta"]["delta"],
+        serde_json::json!({"Private": null})
+    );
+    let outcome = stream.outcome().unwrap().clone();
     let StreamDisposition::Suspended(suspended) = outcome.disposition else {
         panic!("expected a suspension");
     };
     assert_eq!(suspended.usage().usage.counts.output_tokens, Some(80));
-    let suspended = serde_json::from_value::<Box<owlagent_model::ProviderSuspension>>(
-        serde_json::to_value(&suspended).unwrap(),
-    )
-    .unwrap();
-    let mut req = request_with(
+    let checkpoint = serde_json::to_string(&suspended).unwrap();
+    assert!(checkpoint.contains("private-provider-cursor"));
+    assert!(!checkpoint.contains("credential-before"));
+    let suspended = serde_json::from_str::<Box<ProviderSuspension>>(&checkpoint).unwrap();
+    let mut req = continuation_request(
         model.profile(),
-        0,
         &history(),
-        ProjectionOptions {
-            settings: owlagent_model::RequestSettings {
-                predecessor: Some("p1".into()),
-                ..Default::default()
-            },
-            ..options()
-        },
+        with_credentials("credential-after"),
     );
-    req.binding.attempt = ModelAttemptId::new("resumed");
-    req.binding.run = RunId::new("run-2");
     let fence = UsageWriterFence::verified_by_host(
         RunId::new("run"),
         req.binding.run.clone(),
@@ -399,16 +478,7 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
     .unwrap_err();
     assert_eq!(rejected.code, "usage_resume_required");
     assert_eq!(model.received().len(), 1);
-    req.path = GenerationPath::ProviderContinuation(
-        ContinuationRebindProof::verify(
-            suspended,
-            admission.permit(req.binding.clone(), outcome.metadata.call_id.clone()),
-            &fence,
-            "p1",
-            true,
-        )
-        .unwrap(),
-    );
+    req.path = GenerationPath::ProviderContinuation(rebind(&req, suspended, &admission));
     let mut stream = model
         .stream(req, &admission, CancellationToken::new())
         .await
@@ -433,12 +503,215 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
             .output_tokens,
         Some(30)
     );
+    let [
+        ResponsePart::Content(Content::Text(text)),
+        ResponsePart::PrivateReasoning(private),
+    ] = candidate.parts.as_slice()
+    else {
+        panic!("expected resumed text and private reasoning");
+    };
+    assert_eq!(text, "partial tail");
     assert_eq!(
-        candidate.parts,
-        [owlagent_core::ResponsePart::Content(
-            owlagent_core::Content::Text("partial tail".into())
-        )]
+        private.payload,
+        BytesValue::Inline(Bytes::from_static(b"private-prefix"))
     );
+}
+
+#[tokio::test]
+async fn mismatched_continuation_permit_reconciles_without_transferring_usage() {
+    let model = ScriptedModel::from_steps([vec![
+        Step::Emit(usage(1, UsageUpdateMode::Cumulative, Some(80))),
+        suspended(),
+    ]]);
+    let admission = Admission::default();
+    let checkpoint = first_suspension(&model, &admission).await;
+    let mut req = continuation_request(model.profile(), &history(), options());
+    let fence = UsageWriterFence::verified_by_host(
+        checkpoint.run().clone(),
+        req.binding.run.clone(),
+        req.binding.contribution.usage_id.clone(),
+    );
+    let call_id = checkpoint.call_id().clone();
+    req.binding.contribution.record_id = UsageRecordId::new("foreign-record");
+    let permit = admission.permit(req.binding.clone(), call_id.clone());
+    let rejected =
+        ContinuationRebindProof::verify(checkpoint, permit, &fence, "p1", true).unwrap_err();
+    assert_eq!(rejected.code, "usage_resume_required");
+    let log = admission.log();
+    let [_, BudgetLog::Abandoned(handoff)] = log.as_slice() else {
+        panic!("expected reconciliation handoff for the mismatched permit");
+    };
+    assert_eq!(handoff.evidence.call_id, call_id);
+    assert_eq!(
+        handoff.evidence.binding.contribution,
+        req.binding.contribution
+    );
+    assert_eq!(handoff.evidence.dispatch, DispatchEvidence::Possible);
+    assert_eq!(handoff.evidence.usage.usage.counts.output_tokens, None);
+    assert_eq!(
+        handoff.disposition,
+        BudgetDisposition::Reconcile(handoff.evidence.clone())
+    );
+    assert_eq!(model.received().len(), 1);
+    assert_eq!(admission.calls(), 1);
+}
+
+#[tokio::test]
+async fn continuation_rejects_changed_history_output_and_headers_before_dispatch() {
+    let model = ScriptedModel::from_steps([vec![suspended()]]);
+    let admission = Admission::default();
+    let checkpoint = first_suspension(&model, &admission).await;
+    let checkpoint = serde_json::to_string(&checkpoint).unwrap();
+    let mut changed_history = history();
+    changed_history
+        .messages
+        .push(Message::Request(ModelRequest {
+            parts: vec![RequestPart::UserInput {
+                input: InputKey {
+                    source: InputSource::new("user"),
+                    input_id: InputId::new("queued"),
+                },
+                content: vec![Content::Text("queued for the next request".into())],
+                annotations: Annotations::new(),
+            }],
+            annotations: Annotations::new(),
+        }));
+    let requests = [
+        continuation_request(model.profile(), &changed_history, options()),
+        continuation_request(
+            model.profile(),
+            &history(),
+            ProjectionOptions {
+                output: OutputRequirement::Native { schema: None },
+                ..options()
+            },
+        ),
+        continuation_request(
+            model.profile(),
+            &history(),
+            ProjectionOptions {
+                header_policy: HeaderPolicy {
+                    allowlisted: ["x-feature".into()].into(),
+                    ..HeaderPolicy::default()
+                },
+                request_headers: [("X-Feature".into(), "other-behavior".into())].into(),
+                ..options()
+            },
+        ),
+    ];
+    for mut req in requests {
+        let snapshot = serde_json::from_str(&checkpoint).unwrap();
+        req.path = GenerationPath::ProviderContinuation(rebind(&req, snapshot, &admission));
+        let rejected = model
+            .stream(req, &admission, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.failure.code, "usage_resume_required");
+        let evidence = rejected.evidence.unwrap();
+        assert_eq!(evidence.dispatch, DispatchEvidence::Dispatched);
+        assert_eq!(
+            admission.log().last(),
+            Some(&BudgetLog::Finished(
+                evidence.call_id.clone(),
+                Box::new(BudgetDisposition::Reconcile(*evidence)),
+            ))
+        );
+    }
+    assert_eq!(model.received().len(), 1);
+    assert_eq!(admission.calls(), 1);
+}
+
+fn inline_image() -> Content {
+    Content::Image {
+        media_type: "image/png".into(),
+        source: MediaSource::Bytes(BytesValue::Inline(Bytes::from_static(b"image-fragment"))),
+        detail: None,
+    }
+}
+
+#[tokio::test]
+async fn continuation_validates_open_media_before_dispatch() {
+    let model = ScriptedModel::from_steps([
+        vec![
+            Step::Emit(ProviderEvent::PartStart {
+                id: 0,
+                kind: PartKind::Media,
+            }),
+            Step::Emit(ProviderEvent::PartDelta {
+                id: 0,
+                delta: PartDelta::Media(inline_image()),
+            }),
+            suspended(),
+        ],
+        vec![
+            Step::Emit(ProviderEvent::PartEnd { id: 0, value: None }),
+            finished(),
+        ],
+    ]);
+    let admission = Admission::default();
+    let checkpoint = serde_json::to_value(first_suspension(&model, &admission).await).unwrap();
+    let mut foreign = model.profile().route.origin.clone();
+    foreign.endpoint_or_deployment = "foreign".into();
+    let tampered_media = [
+        (Content::Text("not media".into()), serde_json::Value::Null),
+        (
+            Content::ProviderFile {
+                origin: foreign,
+                file_id: "foreign-file".into(),
+                media_type: None,
+                display_name: None,
+            },
+            serde_json::Value::Null,
+        ),
+        (
+            Content::Image {
+                media_type: "image/png".into(),
+                source: MediaSource::Bytes(BytesValue::Ref(BlobRef {
+                    locator: "unresolved-image".into(),
+                    expected_len: 12,
+                    integrity: BlobIntegrity::Sha256("unused".into()),
+                })),
+                detail: None,
+            },
+            serde_json::Value::Null,
+        ),
+        (
+            Content::Image {
+                media_type: "image/png".into(),
+                source: MediaSource::Url("https://example.invalid/image".into()),
+                detail: None,
+            },
+            serde_json::json!([1]),
+        ),
+    ];
+    for (content, bytes) in tampered_media {
+        let mut tampered = checkpoint.clone();
+        tampered["assembler"]["slots"][0]["value"]["Open"]["Media"] =
+            serde_json::json!({"content": content, "bytes": bytes});
+        let snapshot = serde_json::from_value(tampered).unwrap();
+        let mut req = continuation_request(model.profile(), &history(), options());
+        req.path = GenerationPath::ProviderContinuation(rebind(&req, snapshot, &admission));
+        let rejected = model
+            .stream(req, &admission, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.failure.code, "usage_resume_required");
+    }
+    assert_eq!(model.received().len(), 1);
+    let mut req = continuation_request(model.profile(), &history(), options());
+    let snapshot = serde_json::from_value(checkpoint).unwrap();
+    req.path = GenerationPath::ProviderContinuation(rebind(&req, snapshot, &admission));
+    let resumed = model
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(candidate) = resumed.disposition else {
+        panic!("expected resumed media completion");
+    };
+    assert_eq!(candidate.parts, [ResponsePart::Content(inline_image())]);
+    assert_eq!(admission.calls(), 1);
 }
 
 #[tokio::test]
@@ -476,6 +749,145 @@ async fn replay_rejects_changed_projection_without_another_check_or_dispatch() {
     assert_eq!(admission.calls(), 1);
     assert!(
         matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if **disposition == BudgetDisposition::ReleaseUnused)
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_source_poll_retains_usage_and_native_evidence() {
+    let native_start = ProviderEvent::PartStart {
+        id: 0,
+        kind: PartKind::NativeCall {
+            kind: "search".into(),
+            provider_call_id: "native".into(),
+        },
+    };
+    let scenarios = [
+        (
+            vec![],
+            usage(1, UsageUpdateMode::Cumulative, Some(9)),
+            Some(9),
+            None,
+        ),
+        (vec![], native_start.clone(), None, Some(false)),
+        (
+            vec![
+                native_start,
+                ProviderEvent::PartEnd {
+                    id: 0,
+                    value: Some(PartValue::Json(serde_json::json!({}))),
+                },
+                ProviderEvent::PartStart {
+                    id: 1,
+                    kind: PartKind::NativeResult {
+                        call: 0,
+                        provider_call_id: "native".into(),
+                    },
+                },
+            ],
+            ProviderEvent::PartEnd {
+                id: 1,
+                value: Some(PartValue::Json(serde_json::json!({}))),
+            },
+            None,
+            Some(true),
+        ),
+    ];
+    for (before_cancel, at_cancel, output_tokens, native_result_observed) in scenarios {
+        let public_count = before_cancel.len();
+        let model = FunctionModel::new(move |_, info| {
+            let mut before_cancel = before_cancel.clone().into_iter();
+            let mut at_cancel = Some(at_cancel.clone());
+            poll_fn(move |_| {
+                if let Some(event) = before_cancel.next() {
+                    return Poll::Ready(Some(event));
+                }
+                info.cancel.cancel();
+                Poll::Ready(Some(
+                    at_cancel.take().expect("source polled after cancellation"),
+                ))
+            })
+        });
+        let admission = Admission::default();
+        let mut stream = model
+            .stream(
+                request(model.profile(), 0),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..public_count {
+            assert!(matches!(
+                stream.next().await,
+                Some(ModelStreamEvent::PartStart { .. } | ModelStreamEvent::PartEnd { .. })
+            ));
+        }
+        assert!(
+            matches!(stream.next().await, Some(ModelStreamEvent::Interrupted(failure)) if failure.code == "model_cancelled")
+        );
+        let outcome = stream.collect().await;
+        assert_eq!(
+            outcome.evidence.usage.usage.counts.output_tokens,
+            output_tokens
+        );
+        let StreamDisposition::Interrupted { native_effects, .. } = outcome.disposition else {
+            panic!("cancellation must win the public terminal");
+        };
+        assert_eq!(native_effects, outcome.evidence.native_effects);
+        assert_eq!(
+            native_effects.len(),
+            usize::from(native_result_observed.is_some())
+        );
+        assert_eq!(
+            native_effects.first().map(|effect| effect.result_observed),
+            native_result_observed
+        );
+        assert_eq!(
+            admission.log(),
+            [BudgetLog::Finished(
+                outcome.evidence.call_id.clone(),
+                Box::new(BudgetDisposition::Reconcile(outcome.evidence)),
+            )]
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_terminal_drops_adapter_source_before_pause_and_second_terminal() {
+    let (mut barrier, waiter) = StepBarrier::pair();
+    let model = ScriptedModel::from_steps([vec![finished(), Step::Pause(waiter), suspended()]]);
+    let admission = Admission::default();
+    let mut stream = model
+        .stream(
+            request(model.profile(), 0),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll!(stream.next()),
+        Poll::Ready(Some(ModelStreamEvent::Finished {
+            reason: FinishReason::Stop,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        poll!(pin!(barrier.arrived())),
+        Poll::Ready(Err(_))
+    ));
+    assert!(stream.next().await.is_none());
+    let outcome = stream.collect().await;
+    assert!(matches!(
+        outcome.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    assert_eq!(
+        admission.log(),
+        [BudgetLog::Finished(
+            outcome.evidence.call_id.clone(),
+            Box::new(BudgetDisposition::Settle(outcome.evidence)),
+        )]
     );
 }
 

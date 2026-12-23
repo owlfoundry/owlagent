@@ -9,7 +9,7 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use owlagent_core::{
     ContributionKey, ErrorKind, FailureCorrelation, ModelAttemptId, ModelCallId, ProviderOrigin,
-    RequestUsage, ResponseId, ResponsePart, SafeFailure, UsageAccumulator,
+    RequestUsage, ResponseId, ResponsePart, SafeFailure, UsageAccumulator, UsageUpdate,
 };
 pub use tokio_util::sync::CancellationToken;
 
@@ -17,8 +17,8 @@ use crate::admission::admission_failure;
 use crate::{
     AdmissionGuard, BudgetDisposition, DispatchEvidence, FinishReason, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
-    GenerationPath, ModelCapabilities, ModelProfile, NativeEffectEvidence, PartDelta, PartValue,
-    PreDispatchReuseProof, PreparedModelRequest, ProviderEvent, ProviderSuspension,
+    GenerationPath, ModelCapabilities, ModelProfile, NativeEffectEvidence, PartDelta, PartKind,
+    PartValue, PreDispatchReuseProof, PreparedModelRequest, ProviderEvent, ProviderSuspension,
     StreamAssembler, Support, failure,
     stream::{ModelStreamEvent, ReplayBytes, protocol},
 };
@@ -57,7 +57,7 @@ impl fmt::Debug for ModelStreamRequest {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum Transport {
     Http,
     WebSocket,
@@ -149,6 +149,8 @@ pub struct DispatchRequest {
     pub continuation: Option<Box<ProviderSuspension>>,
 }
 
+/// Adapter events for one response. Adapters must not send conflicting terminal frames.
+/// `ModelStream` drops the source at the first terminal and never polls it again.
 pub struct DispatchStream {
     pub source: ProviderEventStream,
     pub transport: Transport,
@@ -303,6 +305,8 @@ where
             if guard.evidence().binding != binding
                 || prepared.settings().predecessor.as_deref()
                     != Some(&suspension.requirements().predecessor)
+                || prepared.continuation_projection(transport).ok().as_ref()
+                    != Some(&suspension.projection)
                 || !suspension
                     .assembler()
                     .origin()
@@ -413,6 +417,7 @@ where
     };
     Ok(ModelStream {
         source: Some(opened.source),
+        prepared,
         metadata,
         assembler,
         guard: Some(guard),
@@ -477,6 +482,7 @@ type Finalization = ModelFuture<'static, (ModelStreamOutcome, ModelStreamEvent)>
 /// Owned, single-consumer stream. It polls the adapter only when the consumer pulls.
 pub struct ModelStream {
     source: Option<ProviderEventStream>,
+    prepared: PreparedModelRequest,
     metadata: StreamMetadata,
     assembler: StreamAssembler,
     guard: Option<AdmissionGuard>,
@@ -594,7 +600,7 @@ impl ModelStream {
         }
         match event {
             ProviderEvent::PartStart { id, kind } => {
-                if matches!(kind, crate::PartKind::NativeCall { .. }) {
+                if matches!(kind, PartKind::NativeCall { .. }) {
                     self.update_native_evidence();
                 }
                 Some(ModelStreamEvent::PartStart { id, kind })
@@ -606,7 +612,7 @@ impl ModelStream {
                 Some(ModelStreamEvent::PartDelta { id, delta })
             }
             ProviderEvent::PartEnd { id, mut value } => {
-                if self.assembler.is_native_result(id) {
+                if self.assembler.is_native_part(id) {
                     self.update_native_evidence();
                 }
                 if let Some(PartValue::Private(bytes)) = &mut value {
@@ -615,17 +621,11 @@ impl ModelStream {
                 Some(ModelStreamEvent::PartEnd { id, value })
             }
             ProviderEvent::Usage(update) => {
-                if let Ok(advanced) = self.usage.apply(update.clone()) {
-                    if advanced {
-                        self.guard
-                            .as_mut()
-                            .expect("live guard")
-                            .observe_usage(self.usage.export_state());
-                    }
-                    Some(ModelStreamEvent::Usage(update))
-                } else {
-                    self.interrupt(protocol("conflicting_usage_update"));
+                if let Err(failure) = self.observe_usage(update.clone()) {
+                    self.interrupt(failure);
                     None
+                } else {
+                    Some(ModelStreamEvent::Usage(update))
                 }
             }
             ProviderEvent::Finished {
@@ -644,10 +644,18 @@ impl ModelStream {
                     self.interrupt(protocol("missing_provider_continuation"));
                     return None;
                 }
+                let Ok(projection) = self
+                    .prepared
+                    .continuation_projection(self.metadata.transport)
+                else {
+                    self.interrupt(protocol("invalid_continuation_projection"));
+                    return None;
+                };
                 let evidence = self.guard.as_ref().expect("live guard").evidence();
                 let suspension = Box::new(ProviderSuspension {
                     assembler: self.assembler.export_state(),
                     requirements,
+                    projection,
                     binding: evidence.binding.clone(),
                     origin: self.metadata.origin.clone(),
                     call_id: self.metadata.call_id.clone(),
@@ -657,12 +665,47 @@ impl ModelStream {
                     provider_response_id: evidence.provider_response_id.clone(),
                 });
                 self.finish(
-                    ModelStreamEvent::Suspended(suspension.clone()),
+                    ModelStreamEvent::Suspended(()),
                     StreamDisposition::Suspended(suspension),
                 );
                 None
             }
         }
+    }
+
+    // Cancellation wins the public terminal, but the event already pulled may carry evidence.
+    fn observe_cancelled_event(&mut self, event: ProviderEvent) {
+        let native = match event {
+            ProviderEvent::Usage(update) => {
+                let _ = self.observe_usage(update);
+                return;
+            }
+            ProviderEvent::PartStart { ref kind, .. } => {
+                matches!(
+                    kind,
+                    PartKind::NativeCall { .. } | PartKind::NativeResult { .. }
+                )
+            }
+            ProviderEvent::PartEnd { id, .. } => self.assembler.is_native_part(id),
+            _ => false,
+        };
+        if native && self.assembler.push(&event).is_ok() {
+            self.update_native_evidence();
+        }
+    }
+
+    fn observe_usage(&mut self, update: UsageUpdate) -> Result<(), SafeFailure> {
+        if self
+            .usage
+            .apply(update)
+            .map_err(|_| protocol("conflicting_usage_update"))?
+        {
+            self.guard
+                .as_mut()
+                .expect("live guard")
+                .observe_usage(self.usage.export_state());
+        }
+        Ok(())
     }
 
     fn update_native_evidence(&mut self) {
@@ -692,6 +735,9 @@ impl Stream for ModelStream {
                     .as_mut()
                     .poll_next(cx);
                 if this.cancel.is_cancelled() {
+                    if let Poll::Ready(Some(event)) = next {
+                        this.observe_cancelled_event(event);
+                    }
                     this.interrupt(cancelled());
                 } else {
                     match next {
