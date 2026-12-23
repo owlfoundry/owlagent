@@ -63,7 +63,16 @@ impl Directory {
         initialize: impl FnOnce() -> I,
         validate: impl FnOnce(&I) -> Result<(), StoreError>,
     ) -> Result<(Self, I), StoreError> {
-        if root.components().any(|part| part == Component::ParentDir) {
+        if root.components().any(|part| match part {
+            Component::ParentDir => true,
+            // A verbatim Windows path can retain `/` inside a normal component.
+            // Check both separators without a Unicode conversion before joining paths.
+            Component::Normal(segment) if cfg!(windows) => segment
+                .as_encoded_bytes()
+                .split(|byte| matches!(byte, b'/' | b'\\'))
+                .any(|segment| segment == b".."),
+            _ => false,
+        }) {
             return Err(StoreError::InvalidRef);
         }
         let namespace = std::path::absolute(root)

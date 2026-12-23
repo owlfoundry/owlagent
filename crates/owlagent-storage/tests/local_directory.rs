@@ -316,12 +316,38 @@ async fn directory_reference_traversal_cannot_touch_sentinel() {
     );
     state.close().await;
     assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
-    assert_eq!(
-        LocalDirStateBlobStore::open(path.join("missing/../other"), state_config())
-            .await
-            .err(),
-        Some(StoreError::InvalidRef)
-    );
+}
+
+#[tokio::test]
+async fn directory_rejects_parent_segments_before_normalizing_the_root() {
+    use std::{ffi::OsString, path::MAIN_SEPARATOR_STR};
+
+    let root = TempDir::new().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let slash = OsString::from("missing/../other");
+    #[cfg(not(windows))]
+    let suffixes = [slash];
+    #[cfg(windows)]
+    let suffixes = {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut non_unicode = OsString::from_wide(&[0xD800]);
+        non_unicode.push("/../other");
+        [slash, OsString::from(r"missing\..\other"), non_unicode]
+    };
+    for suffix in suffixes {
+        // Path::join can remove `..` before the store sees a Windows verbatim root.
+        let mut supplied = path.as_os_str().to_owned();
+        supplied.push(MAIN_SEPARATOR_STR);
+        supplied.push(suffix);
+        assert_eq!(
+            LocalDirStateBlobStore::open(PathBuf::from(supplied), state_config())
+                .await
+                .err(),
+            Some(StoreError::InvalidRef)
+        );
+    }
+    assert_eq!(fs::read_dir(path).unwrap().count(), 0);
 }
 
 #[cfg(unix)]
