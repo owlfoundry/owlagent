@@ -237,6 +237,29 @@ impl OAuthTarget {
         })
     }
 
+    /// Bind the live WebSocket grant to the same model query constructed by `CodexLiveModel`.
+    ///
+    /// # Errors
+    /// Rejects an invalid route, missing account or a URL with a caller-supplied query.
+    #[cfg(feature = "realtime")]
+    pub fn for_live(
+        route: &crate::ModelRoute,
+        ws_url: &str,
+        allow_loopback_cleartext: bool,
+    ) -> Result<Self, OAuthError> {
+        if !route.valid() {
+            return Err(OAuthError::TargetDenied);
+        }
+        let mut target = Self::new(
+            route.origin.clone(),
+            ws_url,
+            Transport::WebSocket,
+            allow_loopback_cleartext,
+        )?;
+        crate::realtime::set_live_model(&mut target.url, &route.model_id);
+        Ok(target)
+    }
+
     fn matches(&self, target: &AuthorizedTarget) -> bool {
         self.transport == target.transport()
             && self.origin.is_compatible_with(target.origin())

@@ -1,7 +1,7 @@
 //! Facade for the OwlAgent SDK and process-local harness.
 //!
 //! The `stream-protocol` and `envd-client` features expose optional boundaries.
-//! The `full` feature enables both along with model OAuth support.
+//! The `full` feature also enables model OAuth and realtime support.
 
 pub use owlagent_core as core;
 #[cfg(feature = "envd-client")]
@@ -26,6 +26,15 @@ mod tests {
         assert_eq!(
             std::any::TypeId::of::<super::model::oauth::OAuthAuthSource>(),
             std::any::TypeId::of::<owlagent_model::oauth::OAuthAuthSource>(),
+        );
+    }
+
+    #[cfg(feature = "realtime")]
+    #[test]
+    fn realtime_feature_exposes_the_same_model_types() {
+        assert_eq!(
+            std::any::TypeId::of::<super::model::realtime::RealtimeSession>(),
+            std::any::TypeId::of::<owlagent_model::realtime::RealtimeSession>(),
         );
     }
 

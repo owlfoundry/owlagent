@@ -33,6 +33,23 @@ route; the adapters pass locators through without downloading them.
 `SelfHealingModel` repairs at most one exact, effective wire incompatibility per request. Both
 operate before exposing a stream and obtain fresh admission from a Host-reprojected binding.
 
+## Duplex realtime
+
+Enable `realtime` on `owlagent-model` or `owlagent`. Bind a `realtime::CodexLiveModel` with a
+profile that declares duplex support, an exact query-free WebSocket endpoint, and Host-scoped
+authentication. The adapter adds the selected model to the credential target before connecting.
+`connect` returns a `RealtimeSession` after the provider confirms manual response creation.
+
+Poll the session for typed observations while a cloned `RealtimeHandle` sends inputs. Each response
+requires `create_response` with a fresh Host response and contribution; inputs and tool results never
+create responses by themselves. The Host executes prepared function calls. `send_result` distinguishes
+provider confirmation from an unknown send; reconnect explicitly and reconcile before replacing it.
+Use `interrupt` with the local response identity and an optional playback cursor, and await `close`
+for unresolved sends and effects. Keep a handle or register `RealtimeConfig::on_close` to receive
+this evidence when dropping the event consumer.
+
+## Model fixtures and retained evidence
+
 The default build includes `testing::TestModel` for deterministic multi-turn responses,
 `testing::FunctionModel` and `testing::ScriptedModel` for controlled event sources, and
 `testing::StepBarrier` for pull and cancellation races. These Models use the same admission and

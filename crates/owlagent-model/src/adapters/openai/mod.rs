@@ -3,6 +3,8 @@
 mod chat;
 mod events;
 mod lower;
+#[cfg(feature = "realtime")]
+pub mod realtime;
 mod rejection;
 mod replay;
 mod responses;

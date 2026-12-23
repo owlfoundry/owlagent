@@ -56,6 +56,8 @@ fn failure(
 
 /// Boundary for provider-specific HTTP and SSE adapters.
 pub mod adapters;
+#[cfg(feature = "realtime")]
+pub use adapters::openai::realtime;
 
 /// Boundary for `SelfHealingModel` and provider-specific recovery.
 pub mod recovery;

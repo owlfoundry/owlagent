@@ -15,7 +15,8 @@ default = []
 stream-protocol = ["dep:owlagent-stream-protocol"]
 envd-client = ["dep:owlagent-envd-client", "owlagent-harness/envd"]
 oauth = ["owlagent-model/oauth"]
-full = ["stream-protocol", "envd-client", "oauth"]
+realtime = ["owlagent-model/realtime"]
+full = ["stream-protocol", "envd-client", "oauth", "realtime"]
 
 [dependencies]
 owlagent-core.workspace = true

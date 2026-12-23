@@ -155,9 +155,26 @@ impl BoundEndpoint {
         self
     }
 
+    #[cfg(feature = "realtime")]
+    pub(super) fn bind_live(
+        raw: &str,
+        route: &crate::ModelRoute,
+        policy: &EndpointPolicy,
+        limits: TransportLimits,
+    ) -> Result<Self, SafeFailure> {
+        let mut endpoint = Self::bind(raw, &route.origin, Transport::WebSocket, policy, limits)?;
+        set_live_model(&mut endpoint.target.url, &route.model_id);
+        Ok(endpoint)
+    }
+
     pub(super) const fn via_proxy(&self) -> bool {
         self.via_proxy
     }
+}
+
+#[cfg(feature = "realtime")]
+pub(crate) fn set_live_model(url: &mut Url, model_id: &str) {
+    url.query_pairs_mut().append_pair("model", model_id);
 }
 
 fn host_ceiling(candidate: &str, target: &Url) -> bool {
@@ -209,6 +226,11 @@ impl IoScope {
             deadline: Instant::now() + limits.deadline,
             cancel,
         }
+    }
+
+    #[cfg(feature = "realtime")]
+    pub(super) const fn until(deadline: Instant, cancel: CancellationToken) -> Self {
+        Self { deadline, cancel }
     }
 
     pub(super) async fn run<T>(

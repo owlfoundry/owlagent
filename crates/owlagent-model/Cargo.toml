@@ -13,6 +13,7 @@ categories = ["api-bindings"]
 [features]
 default = []
 oauth = []
+realtime = []
 
 [dependencies]
 base64.workspace = true

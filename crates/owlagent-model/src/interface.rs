@@ -360,17 +360,12 @@ where
         limits,
         authorize_reuse,
     } = request;
-    if binding.route != profile.route
+    if !valid_generation_binding(&binding, &profile.route)
         || prepared.profile().route != binding.route
         || !prepared
             .profile()
             .capabilities
             .is_narrower_than(&profile.capabilities)
-        || binding.run.as_str().is_empty()
-        || binding.attempt.as_str().is_empty()
-        || binding.response.as_str().is_empty()
-        || binding.contribution.usage_id.as_str().is_empty()
-        || binding.contribution.record_id.as_str().is_empty()
     {
         return Err(establishment(crate::projection::projection_failure(
             "invalid_generation_binding",
@@ -392,33 +387,19 @@ where
     let first_dispatch = matches!(path, GenerationPath::NewGeneration(_));
     let (mut guard, continuation, assembler, mut usage) = match path {
         GenerationPath::NewGeneration(reason) => {
-            if limits.usage_exhausted {
-                return Err(establishment(admission_failure("usage_limit_exceeded")));
-            }
-            if limits.capacity_exhausted {
-                return Err(establishment(admission_failure("usage_capacity_exceeded")));
-            }
-            let check = admission.admit(GenerationAdmissionRequest {
-                binding: binding.clone(),
-                requested_model_id: prepared.requested_id().to_owned(),
-                reason,
-                limits,
-            });
-            let permit = tokio::select! {
-                biased;
-                result = check => result.map_err(|failure| establishment(normalize_admission_failure(&failure)))?,
-                () = cancel.cancelled() => return Err(establishment(cancelled())),
-            };
-            if permit.binding() != &binding || permit.call_id().as_str().is_empty() {
-                return Err(finalize_error(
-                    permit.into_guard(),
-                    admission_failure("model_call_check_failed"),
-                    &cancel,
-                )
-                .await);
-            }
+            let guard = admit_new(
+                admission,
+                GenerationAdmissionRequest {
+                    binding: binding.clone(),
+                    requested_model_id: prepared.requested_id().to_owned(),
+                    reason,
+                    limits,
+                },
+                &cancel,
+            )
+            .await?;
             (
-                permit.into_guard(),
+                guard,
                 None,
                 StreamAssembler::new(binding.response.clone(), binding.route.origin.clone()),
                 UsageAccumulator::default(),
@@ -622,7 +603,47 @@ where
     })
 }
 
-fn sanitized_metadata(mut metadata: Metadata) -> Metadata {
+pub(crate) fn valid_generation_binding(
+    binding: &GenerationBinding,
+    route: &crate::ModelRoute,
+) -> bool {
+    &binding.route == route
+        && !binding.run.as_str().is_empty()
+        && !binding.attempt.as_str().is_empty()
+        && !binding.response.as_str().is_empty()
+        && !binding.contribution.usage_id.as_str().is_empty()
+        && !binding.contribution.record_id.as_str().is_empty()
+}
+
+pub(crate) async fn admit_new(
+    admission: &dyn GenerationAdmission,
+    request: GenerationAdmissionRequest,
+    cancel: &CancellationToken,
+) -> Result<AdmissionGuard, EstablishError> {
+    if request.limits.usage_exhausted {
+        return Err(establishment(admission_failure("usage_limit_exceeded")));
+    }
+    if request.limits.capacity_exhausted {
+        return Err(establishment(admission_failure("usage_capacity_exceeded")));
+    }
+    let binding = request.binding.clone();
+    let permit = tokio::select! {
+        biased;
+        result = admission.admit(request) => result.map_err(|failure| establishment(normalize_admission_failure(&failure)))?,
+        () = cancel.cancelled() => return Err(establishment(cancelled())),
+    };
+    if permit.binding() != &binding || permit.call_id().as_str().is_empty() {
+        return Err(finalize_error(
+            permit.into_guard(),
+            admission_failure("model_call_check_failed"),
+            cancel,
+        )
+        .await);
+    }
+    Ok(permit.into_guard())
+}
+
+pub(crate) fn sanitized_metadata(mut metadata: Metadata) -> Metadata {
     fn valid(value: &str) -> bool {
         !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
     }
@@ -666,7 +687,7 @@ fn normalize_admission_failure(failure: &SafeFailure) -> SafeFailure {
     }
 }
 
-fn correlate(mut failure: SafeFailure, call_id: &ModelCallId) -> SafeFailure {
+pub(crate) fn correlate(mut failure: SafeFailure, call_id: &ModelCallId) -> SafeFailure {
     failure
         .correlation
         .get_or_insert_with(|| FailureCorrelation::Generation(call_id.clone()));
