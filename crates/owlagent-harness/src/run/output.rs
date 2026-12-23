@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
+
 use owlagent_core::{Content, ErrorKind, ResponsePart, RetryHint, SafeFailure};
 use owlagent_model::OutputRequirement;
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, SeqAccess, Visitor},
 };
-use serde_json::Value;
 
 use crate::{
     composition::{AgentDefinition, JsonProjection, OutputCandidate, OutputSchema},
@@ -70,8 +71,9 @@ pub(super) fn candidate(
             if text.next().is_some() {
                 return Err(invalid_output());
             }
-            serde_json::from_str::<UniqueJson>(value)
-                .map(|value| Some(OutputCandidate::Json(value.0)))
+            serde_json::from_str::<UniqueJson>(value).map_err(|_| invalid_output())?;
+            serde_json::from_str(value)
+                .map(|value| Some(OutputCandidate::Json(value)))
                 .map_err(|_| invalid_output())
         }
         OutputRequirement::OutputTool { .. } => {
@@ -97,8 +99,9 @@ fn invalid_output() -> SafeFailure {
 }
 
 // Value's default decoder silently retains the last occurrence of a repeated object field.
-// Prompted answers are exact documents: an ambiguous object is a correctable output error.
-struct UniqueJson(Value);
+// Only check uniqueness. Deserialize the value separately so arbitrary-precision numbers
+// keep serde_json's native representation instead of surfacing as visitor maps.
+struct UniqueJson;
 
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -110,44 +113,41 @@ impl<'de> Deserialize<'de> for UniqueJson {
                 formatter.write_str("a JSON value without duplicate object fields")
             }
 
-            fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
+            fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
             }
-            fn visit_i64<E: Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
+            fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
             }
-            fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
+            fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
             }
-            fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
+            fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
             }
-            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
+            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
             }
-            fn visit_string<E: Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
+            fn visit_string<E: Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
             }
             fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::Null))
+                Ok(UniqueJson)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
-                let mut array = Vec::new();
-                while let Some(UniqueJson(value)) = values.next_element()? {
-                    array.push(value);
-                }
-                Ok(UniqueJson(Value::Array(array)))
+                while values.next_element::<UniqueJson>()?.is_some() {}
+                Ok(UniqueJson)
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
-                let mut object = serde_json::Map::new();
-                while let Some((name, UniqueJson(value))) = fields.next_entry()? {
-                    if object.insert(name, value).is_some() {
+                let mut names = BTreeSet::new();
+                while let Some((name, UniqueJson)) = fields.next_entry::<String, UniqueJson>()? {
+                    if !names.insert(name) {
                         return Err(Error::custom("duplicate JSON field"));
                     }
                 }
-                Ok(UniqueJson(Value::Object(object)))
+                Ok(UniqueJson)
             }
         }
         deserializer.deserialize_any(JsonVisitor)
@@ -157,6 +157,7 @@ impl<'de> Deserialize<'de> for UniqueJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn prompted_output_rejects_ambiguous_documents_and_preserves_json_null() {

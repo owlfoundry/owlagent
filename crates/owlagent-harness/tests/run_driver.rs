@@ -1,5 +1,4 @@
 use std::{
-    num::NonZeroUsize,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -681,11 +680,38 @@ async fn cancellation_in_the_provider_poll_keeps_the_final_usage_update() {
     )));
 }
 
+// After consuming RunStarted, ModelRequest occupies one of the 16 queue slots.
+// The 16th text delta is pulled but cannot be enqueued without another consumer poll.
+fn backpressured_model() -> (FunctionModel, Arc<tokio::sync::Notify>, Arc<AtomicUsize>) {
+    let blocked = Arc::new(tokio::sync::Notify::new());
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let notify = blocked.clone();
+    let count = pulls.clone();
+    let model = FunctionModel::new(move |_, _| {
+        let notify = notify.clone();
+        let count = count.clone();
+        stream::iter(
+            std::iter::once(ModelStreamEvent::PartStart {
+                id: 1,
+                kind: PartKind::Text,
+            })
+            .chain((0..256).map(move |_| {
+                if count.fetch_add(1, Ordering::SeqCst) == 15 {
+                    notify.notify_one();
+                }
+                ModelStreamEvent::PartDelta {
+                    id: 1,
+                    delta: owlagent_model::PartDelta::Text("a".into()),
+                }
+            })),
+        )
+    });
+    (model, blocked, pulls)
+}
+
 #[tokio::test]
 async fn dropping_a_blocked_stream_detaches_usage_and_cleans_up_without_its_consumer() {
-    let model = TestModel::new()
-        .chunk_chars(NonZeroUsize::new(1).unwrap())
-        .custom_output(json!("x".repeat(100)));
+    let (model, blocked, pulls) = backpressured_model();
     let host = TestHost::new(Arc::new(model));
     let (bindings, parent) = host.bindings();
     let (builder, observer) = owners(None, true);
@@ -702,7 +728,8 @@ async fn dropping_a_blocked_stream_detaches_usage_and_cleans_up_without_its_cons
             ..
         })
     ));
-    tokio::task::yield_now().await;
+    blocked.notified().await;
+    assert_eq!(pulls.load(Ordering::SeqCst), 16);
     assert_eq!(host.evidence().offers.len(), 0);
     drop(stream);
     host.wait_for_reports(1).await;
@@ -1124,10 +1151,27 @@ async fn a_failed_or_mismatched_required_ack_cannot_advance_or_fund_a_retry() {
                 require_usage_reporting: true,
                 ..Default::default()
             });
-        let result = text_agent()
+        let calls = Arc::new(AtomicUsize::new(0));
+        let validator_calls = calls.clone();
+        let agent = HarnessBuilder::new("required-ack")
+            .max_output_retries(1)
+            .cost_policy(ModelCostPolicy::Disabled)
+            .output(OutputContract::new(
+                OutputSchema::Text,
+                |_| Ok(()),
+                move |()| {
+                    validator_calls.fetch_add(1, Ordering::SeqCst);
+                    Err(error("business", ErrorKind::OutputOrLimit))
+                },
+                |()| None,
+            ))
+            .build()
+            .unwrap();
+        let result = agent
             .run((), input(), bindings, RunOverrides::default())
             .await
             .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(failed(&result).code, "usage_report_failed");
         assert_eq!(result.pending.acknowledged_through, 0);
         assert_eq!(
@@ -1201,18 +1245,7 @@ async fn real_host_cancel_during_admission_preserves_unknown_hold_without_counti
 
 #[tokio::test]
 async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
-    let model = FunctionModel::new(|_, _| {
-        stream::iter(
-            std::iter::once(ModelStreamEvent::PartStart {
-                id: 1,
-                kind: PartKind::Text,
-            })
-            .chain((0..256).map(|_| ModelStreamEvent::PartDelta {
-                id: 1,
-                delta: owlagent_model::PartDelta::Text("a".into()),
-            })),
-        )
-    });
+    let (model, blocked, pulls) = backpressured_model();
     let host = TestHost::new(Arc::new(model));
     let (bindings, token) = host.bindings();
     let (builder, _) = owners(None, true);
@@ -1228,7 +1261,8 @@ async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
             ..
         })
     ));
-    tokio::task::yield_now().await;
+    blocked.notified().await;
+    assert_eq!(pulls.load(Ordering::SeqCst), 16);
     token.cancel();
     host.wait_for_reports(1).await;
     let mut last = 1;
@@ -1311,3 +1345,6 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
     );
     assert!(result.output.is_none());
 }
+
+#[path = "run_driver/review.rs"]
+mod review;

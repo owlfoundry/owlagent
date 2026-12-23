@@ -6,12 +6,9 @@ use owlagent_model::PreparedModelRequest;
 
 /// Measures the effective projection; private replay artifacts and media locations are not text.
 pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown> {
-    let mut occurrences = Vec::new();
-    let mut media = Vec::new();
+    let mut projection = Occurrences::default();
     for instruction in request.instructions() {
-        for item in &instruction.content {
-            occurrence(item, ContextGroup::System, &mut occurrences, &mut media);
-        }
+        projection.add(&instruction.content, ContextGroup::System)?;
     }
     for message in &request.history().messages {
         match message {
@@ -32,52 +29,72 @@ pub(crate) fn measure(request: &PreparedModelRequest) -> Option<ContextBreakdown
                             (&result.content, ContextGroup::ToolCalls)
                         }
                     };
-                    for item in items {
-                        occurrence(item, group, &mut occurrences, &mut media);
-                    }
+                    projection.add(items, group)?;
                 }
             }
             Message::Response(response) => {
                 for part in &response.parts {
                     if let ResponsePart::Content(item) = part {
-                        occurrence(
-                            item,
-                            ContextGroup::Conversation,
-                            &mut occurrences,
-                            &mut media,
-                        );
+                        projection.add(std::slice::from_ref(item), ContextGroup::Conversation)?;
                     }
                 }
             }
         }
     }
-    ContextBreakdown::measure(occurrences, 0, media).ok()
+    let structured = projection
+        .structured
+        .iter()
+        .map(|(group, text)| ContextOccurrence {
+            group: *group,
+            version: None,
+            text: ContextTextKind::Text(text),
+        });
+    ContextBreakdown::measure(
+        projection.borrowed.into_iter().chain(structured),
+        0,
+        projection.media,
+    )
+    .ok()
 }
 
-fn occurrence<'a>(
-    item: &'a Content,
-    group: ContextGroup,
-    out: &mut Vec<ContextOccurrence<'a>>,
-    media: &mut Vec<UnmeasuredMedia>,
-) {
-    let text = match item {
-        Content::Text(text)
-        | Content::Speech {
-            transcript: text, ..
-        } => ContextTextKind::Text(text),
-        Content::Structured { value, .. } => ContextTextKind::Result(value),
-        Content::Audio { .. } => {
-            media.push(UnmeasuredMedia::Audio);
-            return;
+#[derive(Default)]
+struct Occurrences<'a> {
+    borrowed: Vec<ContextOccurrence<'a>>,
+    structured: Vec<(ContextGroup, String)>,
+    media: Vec<UnmeasuredMedia>,
+}
+
+impl<'a> Occurrences<'a> {
+    fn add(&mut self, items: &'a [Content], group: ContextGroup) -> Option<()> {
+        for item in items {
+            let text = match item {
+                Content::Text(text)
+                | Content::Speech {
+                    transcript: text, ..
+                } => ContextTextKind::Text(text),
+                Content::Structured { value, .. } if group == ContextGroup::ToolCalls => {
+                    ContextTextKind::Result(value)
+                }
+                Content::Structured { value, .. } => {
+                    self.structured
+                        .push((group, serde_json::to_string(value).ok()?));
+                    continue;
+                }
+                Content::Audio { .. } => {
+                    self.media.push(UnmeasuredMedia::Audio);
+                    continue;
+                }
+                _ => {
+                    self.media.push(UnmeasuredMedia::Other);
+                    continue;
+                }
+            };
+            self.borrowed.push(ContextOccurrence {
+                group,
+                version: None,
+                text,
+            });
         }
-        _ => {
-            media.push(UnmeasuredMedia::Other);
-            return;
-        }
-    };
-    out.push(ContextOccurrence {
-        group,
-        version: None,
-        text,
-    });
+        Some(())
+    }
 }

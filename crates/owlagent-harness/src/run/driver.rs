@@ -183,6 +183,13 @@ impl RunDriver {
                 "Deferred tools are not available in this Run driver.",
             ));
         }
+        if run.live().model.model.recovery_plan().is_some() {
+            return Err(failure(
+                ErrorKind::InputOrBinding,
+                "model_recovery_unsupported",
+                "This Run driver requires one bound model route without recovery wrappers.",
+            ));
+        }
         let Message::Request(first) = &self.history.messages[0] else {
             unreachable!("fresh input")
         };
@@ -359,9 +366,8 @@ impl RunDriver {
             None,
         )
         .await?;
-        let candidate = self
-            .generate(run.live(), binding, reason, prepared, context)
-            .await?;
+        let (candidate, native_observed) =
+            Box::pin(self.generate(run.live(), binding, reason, prepared, context)).await?;
         let facts = ModelResponseFacts {
             attempt: candidate.metadata.attempt.clone(),
             response: candidate.id.clone(),
@@ -371,7 +377,7 @@ impl RunDriver {
             usage: candidate.usage.counts,
         };
         let observed = run.hooks(Entry::Response(&facts), None).await;
-        let decision = self.acceptance(&candidate, observed);
+        let decision = self.acceptance(&candidate, observed, native_observed);
         if decision.is_ok() {
             self.append_response(
                 candidate.id.clone(),
@@ -396,6 +402,7 @@ impl RunDriver {
         &self,
         candidate: &ResponseCandidate,
         observed: Result<(), SafeFailure>,
+        native_observed: bool,
     ) -> Result<(), SafeFailure> {
         // The call list is retained even if an observer also rejects the response.
         let calls: BTreeSet<_> = candidate
@@ -404,7 +411,9 @@ impl RunDriver {
             .filter_map(call_key)
             .map(|(key, _)| key)
             .collect();
-        let unsupported = !calls.is_empty() || candidate.finish_reason == FinishReason::ToolRequest;
+        let unsupported = native_observed
+            || !calls.is_empty()
+            || candidate.finish_reason == FinishReason::ToolRequest;
         if unsupported {
             let mut ledger = self.recovery.lock();
             for (key, effect) in candidate.parts.iter().filter_map(call_key) {
@@ -420,7 +429,6 @@ impl RunDriver {
                 "unsupported_tool_surface",
                 "The provider returned a call on a closed tool surface.",
             );
-            let pending = &self.recovery.lock().pending;
             for part in &candidate.parts {
                 if let ResponsePart::ToolCall(call) = part {
                     error.correlation =
@@ -433,7 +441,7 @@ impl RunDriver {
                     break;
                 }
             }
-            if pending.native_effects.is_empty() {
+            if !native_observed {
                 error.effect = Some(EffectDisposition::NotDispatched);
             }
             return Err(error);
@@ -673,36 +681,36 @@ fn public_history(mut history: CanonicalHistory) -> CanonicalHistory {
             Content::Text(_) | Content::Structured { .. } | Content::Speech { .. }
         )
     }
-    for message in &mut history.messages {
-        match message {
-            Message::Response(response) => {
-                response.provider_response_id = None;
-                response.annotations.clear();
-                response.parts.retain(
-                    |part| matches!(part, ResponsePart::Content(content) if public(content)),
-                );
-            }
-            Message::Request(request) => {
-                request.annotations.clear();
-                request.parts.retain_mut(|part| match part {
-                    RequestPart::UserInput {
-                        content,
-                        annotations,
-                        ..
-                    }
-                    | RequestPart::RetryPrompt {
-                        content,
-                        annotations,
-                        ..
-                    } => {
-                        annotations.clear();
-                        content.retain(public);
-                        true
-                    }
-                    _ => false,
-                });
-            }
+    history.messages.retain_mut(|message| match message {
+        Message::Response(response) => {
+            response.provider_response_id = None;
+            response.annotations.clear();
+            response
+                .parts
+                .retain(|part| matches!(part, ResponsePart::Content(content) if public(content)));
+            response.status != ResponseStatus::InterruptedPrefix || !response.parts.is_empty()
         }
-    }
+        Message::Request(request) => {
+            request.annotations.clear();
+            request.parts.retain_mut(|part| match part {
+                RequestPart::UserInput {
+                    content,
+                    annotations,
+                    ..
+                }
+                | RequestPart::RetryPrompt {
+                    content,
+                    annotations,
+                    ..
+                } => {
+                    annotations.clear();
+                    content.retain(public);
+                    true
+                }
+                _ => false,
+            });
+            true
+        }
+    });
     history
 }

@@ -40,6 +40,8 @@ pub struct TestHostEvidence {
     pub abandoned: Vec<PendingGeneration>,
     pub offers: Vec<UsageAck>,
     pub snapshots: BTreeMap<UsageId, UsageSnapshot>,
+    pub writers: BTreeMap<UsageId, RunId>,
+    confirmed: Vec<UsageAck>,
 }
 
 #[derive(Default)]
@@ -166,6 +168,16 @@ impl GenerationAdmission for TestHost {
             if self.state.reject.load(Ordering::SeqCst) {
                 return Err(host_failure("test_admission_denied"));
             }
+            {
+                let mut host = self.state.evidence.lock().expect("test Host state");
+                let writer = host
+                    .writers
+                    .entry(binding.contribution.usage_id.clone())
+                    .or_insert_with(|| binding.run.clone());
+                if writer != &binding.run {
+                    return Err(host_failure("test_usage_writer_conflict"));
+                }
+            }
             let call =
                 ModelCallId::new(binding.contribution.record_id.as_str()).expect("fixture call ID");
             let abandon = Arc::clone(&self.state);
@@ -281,35 +293,67 @@ impl HostState {
         }
         {
             let mut host = self.evidence.lock().expect("test Host state");
-            let mut snapshot = if full {
-                UsageSnapshot {
-                    scope: ack.scope.clone(),
-                    records,
-                }
-            } else {
-                let mut snapshot = host
-                    .snapshots
-                    .get(&ack.scope.usage_id)
-                    .cloned()
-                    .unwrap_or_else(|| UsageSnapshot {
-                        scope: UsageScope {
-                            usage_id: ack.scope.usage_id.clone(),
-                            sequence: 0,
-                        },
-                        records: Vec::new(),
-                    });
-                if snapshot.scope.sequence != ack.after_sequence {
-                    return Err(host_failure("test_usage_frontier_conflict"));
-                }
-                for record in records {
-                    snapshot
-                        .merge_record(record)
-                        .map_err(|_| host_failure("test_usage_record_conflict"))?;
+            if host.writers.get(&ack.scope.usage_id) != Some(&ack.writer) {
+                return Err(host_failure("test_usage_writer_conflict"));
+            }
+            let mut snapshot = host
+                .snapshots
+                .get(&ack.scope.usage_id)
+                .cloned()
+                .unwrap_or_else(|| UsageSnapshot {
+                    scope: UsageScope {
+                        usage_id: ack.scope.usage_id.clone(),
+                        sequence: 0,
+                    },
+                    records: Vec::new(),
+                });
+            let committed = snapshot.scope.sequence;
+            if ack.after_sequence > committed
+                || ack.after_sequence > ack.scope.sequence
+                || (full && ack.after_sequence != 0)
+            {
+                return Err(host_failure("test_usage_frontier_conflict"));
+            }
+            let offered: BTreeMap<_, _> =
+                records.iter().map(|record| (&record.key, record)).collect();
+            if offered.len() != records.len() {
+                return Err(host_failure("test_usage_record_conflict"));
+            }
+            if full
+                && ack.scope.sequence >= committed
+                && snapshot.records.iter().any(|prior| {
+                    offered
+                        .get(&prior.key)
+                        .is_none_or(|next| next.revision < prior.revision)
+                })
+            {
+                return Err(host_failure("test_usage_record_conflict"));
+            }
+            for record in records {
+                if snapshot
+                    .records
+                    .iter()
+                    .find(|prior| prior.key == record.key)
+                    .is_some_and(|prior| !same_attribution(prior, &record))
+                {
+                    return Err(host_failure("test_usage_record_conflict"));
                 }
                 snapshot
-            };
-            snapshot.scope.sequence = ack.scope.sequence;
-            host.snapshots.insert(ack.scope.usage_id.clone(), snapshot);
+                    .merge_record(record)
+                    .map_err(|_| host_failure("test_usage_record_conflict"))?;
+            }
+            if snapshot.scope.sequence > committed.max(ack.scope.sequence)
+                || (committed < ack.scope.sequence && snapshot.scope.sequence == committed)
+            {
+                return Err(host_failure("test_usage_frontier_conflict"));
+            }
+            if ack.scope.sequence > committed {
+                snapshot.scope.sequence = ack.scope.sequence;
+                host.snapshots.insert(ack.scope.usage_id.clone(), snapshot);
+            }
+            if !host.confirmed.contains(&ack) {
+                host.confirmed.push(ack.clone());
+            }
         }
         if self.lose_ack.swap(false, Ordering::SeqCst) {
             return Err(host_failure("test_usage_ack_lost"));
@@ -319,13 +363,32 @@ impl HostState {
 
     fn reconciled(&self, offer: UsageAck) -> Result<Option<UsageAck>, SafeFailure> {
         let host = self.evidence.lock().expect("test Host state");
-        match host.snapshots.get(&offer.scope.usage_id) {
-            Some(snapshot) if snapshot.scope == offer.scope => Ok(Some(offer)),
-            Some(snapshot) if snapshot.scope.sequence == offer.after_sequence => Ok(None),
-            None if offer.after_sequence == 0 => Ok(None),
-            _ => Err(host_failure("test_usage_frontier_conflict")),
+        if host.writers.get(&offer.scope.usage_id) != Some(&offer.writer) {
+            return Err(host_failure("test_usage_writer_conflict"));
+        }
+        if host.confirmed.contains(&offer) {
+            return Ok(Some(offer));
+        }
+        let frontier = host
+            .snapshots
+            .get(&offer.scope.usage_id)
+            .map_or(0, |snapshot| snapshot.scope.sequence);
+        if frontier == offer.after_sequence {
+            Ok(None)
+        } else {
+            Err(host_failure("test_usage_frontier_conflict"))
         }
     }
+}
+
+fn same_attribution(first: &ModelUsageRecord, next: &ModelUsageRecord) -> bool {
+    first.call_id == next.call_id
+        && first.provider == next.provider
+        && first.model == next.model
+        && first.selected_model_id == next.selected_model_id
+        && first.lineage_id == next.lineage_id
+        && first.source == next.source
+        && first.tool == next.tool
 }
 
 fn host_failure(code: &str) -> SafeFailure {
@@ -334,4 +397,115 @@ fn host_failure(code: &str) -> SafeFailure {
         code,
         "Injected test Host failure.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owlagent_core::{
+        ContributionKey, ModelAttemptId, ModelCostQuote, ModelUsageSource, RequestUsage,
+        ResponseId, UsageRecordId,
+    };
+    use owlagent_model::{
+        GenerationBinding, GenerationLimits, NewGenerationReason, testing::TestModel,
+    };
+
+    #[tokio::test]
+    async fn reporter_preserves_new_frontiers_with_overlap_replay_and_wrong_writers() {
+        let host = TestHost::new(Arc::new(TestModel::new()));
+        let writer = RunId::new("bound-writer");
+        let usage_id = UsageId::new("scope");
+        let scope = |sequence| UsageScope {
+            usage_id: usage_id.clone(),
+            sequence,
+        };
+        let route = host.model.profile().route.clone();
+        let contribution = ContributionKey {
+            usage_id: usage_id.clone(),
+            record_id: UsageRecordId::new("first"),
+            response_ordinal: 0,
+        };
+        let permit = host
+            .admit(GenerationAdmissionRequest {
+                binding: GenerationBinding {
+                    run: writer.clone(),
+                    attempt: ModelAttemptId::new("attempt"),
+                    response: ResponseId::new("response"),
+                    route: route.clone(),
+                    contribution: contribution.clone(),
+                },
+                requested_model_id: route.model_id,
+                reason: NewGenerationReason::Primary,
+                limits: GenerationLimits::default(),
+            })
+            .await
+            .unwrap();
+        let record = ModelUsageRecord {
+            key: contribution,
+            call_id: permit.call_id().clone(),
+            revision: 1,
+            provider: "p".into(),
+            model: "m".into(),
+            selected_model_id: None,
+            lineage_id: LineageId::new("lineage"),
+            source: ModelUsageSource::Primary,
+            tool: None,
+            usage: RequestUsage::default(),
+            valuation: ModelCostQuote::Disabled,
+            context: None,
+        };
+        let mut newer = record.clone();
+        newer.revision = 2;
+        newer.usage.counts.input_tokens = Some(8);
+        let reporter = &*host.state;
+        let first = reporter
+            .report_delta(writer.clone(), 0, scope(1), vec![record.clone()])
+            .await
+            .unwrap();
+        let overlap = reporter
+            .report_delta(writer.clone(), 0, scope(2), vec![newer.clone()])
+            .await
+            .unwrap();
+        assert_eq!(overlap.scope, scope(2));
+        assert_eq!(
+            UsageDeltaReporter::reconcile(reporter, first.clone())
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            reporter
+                .report(
+                    writer.clone(),
+                    UsageSnapshot {
+                        scope: scope(1),
+                        records: vec![record]
+                    }
+                )
+                .await
+                .unwrap()
+                .scope,
+            scope(1)
+        );
+        let rejected = reporter
+            .report_delta(RunId::new("other-writer"), 2, scope(2), vec![newer.clone()])
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, "test_usage_writer_conflict");
+        let mut conflict = newer.clone();
+        conflict.usage.counts.input_tokens = Some(9);
+        assert!(
+            reporter
+                .report_delta(writer, 0, scope(2), vec![conflict])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            host.evidence().snapshots[&usage_id],
+            UsageSnapshot {
+                scope: scope(2),
+                records: vec![newer]
+            }
+        );
+    }
 }

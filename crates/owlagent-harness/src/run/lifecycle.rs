@@ -135,7 +135,7 @@ pub(crate) struct BoundRun {
     participants: PostRunParticipants,
 }
 
-pub(crate) struct EnteredRun(BoundRun);
+pub(crate) struct EnteredRun(BoundRun, Option<SafeFailure>);
 
 impl BoundRun {
     pub(crate) fn bind(
@@ -261,7 +261,7 @@ impl BoundRun {
                 ));
             }
             let Some(bound) = self.owners.get_mut(entered) else {
-                return Ok(EnteredRun(self));
+                return Ok(EnteredRun(self, None));
             };
             let owner = &self.definition.0.capabilities[bound.index];
             let context = AgentContext {
@@ -375,7 +375,9 @@ impl EnteredRun {
         issues: Vec<CleanupIssue>,
     ) -> RunOutcome {
         let entered = self.0.owners.len();
-        self.0.finish(entered, disposition, issues).await
+        let mut outcome = self.0.finish(entered, disposition, issues).await;
+        outcome.cancelled_entry_failure = self.1;
+        outcome
     }
 
     pub(super) async fn hooks(
@@ -406,7 +408,14 @@ impl EnteredRun {
             };
             tokio::select! {
                 biased;
-                result = hook => result?,
+                result = hook => match result {
+                    Ok(()) => {},
+                    Err(error) if token.is_cancelled() => {
+                        self.1 = Some(error);
+                        return check_running(token, deadline);
+                    }
+                    Err(error) => return Err(error),
+                },
                 error = interrupted(token, deadline) => return Err(error),
             }
             if let Some(entered) = entered.as_deref_mut() {

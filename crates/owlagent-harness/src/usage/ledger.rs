@@ -25,7 +25,11 @@ pub struct PendingUsage {
     pub holds: Vec<GenerationEvidence>,
     pub native_effects: Vec<owlagent_model::NativeEffectEvidence>,
     pub rejected_calls: Vec<(owlagent_core::CallKey, owlagent_core::EffectDisposition)>,
-    pub accounting_gap: Option<(GenerationEvidence, Option<String>)>,
+    /// The latest publicly observable sample for an opened generation. Attribution and
+    /// counts remain provisional until the producer returns final evidence.
+    pub provisional: Option<GenerationEvidence>,
+    /// Metered work for which no definitive snapshot contribution could be written.
+    pub accounting_gap: Option<GenerationEvidence>,
     pub unfenced: Vec<(GenerationBinding, Option<ModelCallId>)>,
     pub cleanup: Vec<CleanupIssue>,
     pub(crate) suspension: Option<Box<ProviderSuspension>>,
@@ -192,11 +196,7 @@ impl Ledger {
     }
 
     pub(crate) fn totals(&self) -> BudgetUsage {
-        let gap = self
-            .pending
-            .accounting_gap
-            .as_ref()
-            .map(|(evidence, _)| evidence);
+        let gap = self.pending.accounting_gap.as_ref();
         let mut records = self
             .snapshot
             .records

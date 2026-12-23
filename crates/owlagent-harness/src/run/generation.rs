@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     future::Future,
     sync::Mutex,
     time::{Duration, Instant},
@@ -7,12 +7,13 @@ use std::{
 
 use owlagent_core::{
     ContextBreakdown, ErrorKind, ModelCostInput, ModelCostQuote, ModelUsageRecord,
-    ModelUsageSource, PricingProvenance, RequestUsage, SafeFailure, ServiceTier, UsageAccumulator,
+    ModelUsageSource, PricingProvenance, RequestUsage, SafeFailure, UsageAccumulator,
+    UsageAccumulatorState,
 };
 use owlagent_model::{
     CancellationToken, FinishReason, GenerationBinding, GenerationEvidence, GenerationLimits,
     GenerationPath, ModelStreamEvent, ModelStreamRequest, NewGenerationReason, PartDelta, PartKind,
-    PreparedModelRequest, ResponseCandidate, StreamDisposition, StreamMetadata,
+    PartValue, PreparedModelRequest, ResponseCandidate, StreamDisposition, StreamMetadata,
 };
 use time::OffsetDateTime;
 
@@ -31,7 +32,9 @@ use crate::{
 };
 
 const DRAIN_BUDGET: Duration = Duration::from_secs(5);
-const ID_BYTES: usize = 512;
+const BOUND_ID_BYTES: usize = 512;
+const SERVED_ID_BYTES: usize = 1024;
+const QUOTE_BYTES: usize = 16 * 1024;
 
 impl RunDriver {
     pub(super) async fn generate(
@@ -41,7 +44,7 @@ impl RunDriver {
         reason: NewGenerationReason,
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
-    ) -> Result<Box<ResponseCandidate>, SafeFailure> {
+    ) -> Result<(Box<ResponseCandidate>, bool), SafeFailure> {
         let totals = self.recovery.lock().totals();
         if run.configuration.limits().budget.exhausted(totals) {
             return Err(usage_limit());
@@ -67,7 +70,7 @@ impl RunDriver {
         reason: NewGenerationReason,
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
-    ) -> Result<Box<ResponseCandidate>, SafeFailure> {
+    ) -> Result<(Box<ResponseCandidate>, bool), SafeFailure> {
         let recovery = self.recovery.clone();
         let expected = GateExpectation {
             binding,
@@ -110,13 +113,15 @@ impl RunDriver {
                             true,
                         )
                         .await;
-                        self.record_evidence(
+                        if let Err(accounting) = self.record_evidence(
                             run,
                             evidence,
                             None,
                             context,
                             ModelCostQuote::NotReached,
-                        )?;
+                        ) {
+                            self.model_cleanup(accounting);
+                        }
                     }
                     self.retain_evidence(
                         evidence,
@@ -152,24 +157,29 @@ impl RunDriver {
                 return Err(error);
             }
         };
-        let metadata = model.metadata().clone();
-        let mut ledger_error = None;
-        if let Some(record) = attribution(run, binding, &metadata, context.clone())
-            && let Err(error) = recovery.lock().record(record)
-        {
-            ledger_error = Some(error);
-        }
+        let opened = model.metadata();
+        let mut provisional = GenerationEvidence {
+            call_id: opened.call_id.clone(),
+            binding: binding.clone(),
+            dispatch: owlagent_model::DispatchEvidence::Dispatched,
+            usage: UsageAccumulatorState::default(),
+            provider_response_id: opened.provider_response_id.clone(),
+            served_id: opened.served_id.clone(),
+            service_tier: opened.service_tier.clone(),
+            native_effects: Vec::new(),
+        };
+        recovery.lock().pending.provisional = Some(provisional.clone());
         self.emit(
             HarnessObservation::ModelRequest {
                 attempt: binding.attempt.clone(),
-                call_id: metadata.call_id.clone(),
-                transport: Some(metadata.transport),
+                call_id: opened.call_id.clone(),
+                transport: Some(opened.transport),
             },
             true,
         )
         .await;
         let mut accumulator = UsageAccumulator::default();
-        let mut public_parts = BTreeSet::new();
+        let mut public_parts = BTreeMap::new();
         loop {
             let event = match drain.drive(next_model(&mut model)).await {
                 Ok(Some(event)) => event,
@@ -177,71 +187,82 @@ impl RunDriver {
                 Err(error) => {
                     self.retain_unfenced(&expected);
                     self.model_cleanup(drain_failure());
-                    if let Err(accounting) = self.record_evidence(
-                        run,
-                        &GenerationEvidence {
-                            call_id: metadata.call_id.clone(),
-                            binding: binding.clone(),
-                            dispatch: owlagent_model::DispatchEvidence::Dispatched,
-                            usage: accumulator.export_state(),
-                            provider_response_id: metadata.provider_response_id.clone(),
-                            served_id: metadata.served_id.clone(),
-                            service_tier: metadata.service_tier.clone(),
-                            native_effects: Vec::new(),
-                        },
-                        Some(&metadata),
-                        context,
-                        ModelCostQuote::NotReached,
-                    ) {
-                        self.model_cleanup(accounting);
-                    }
+                    let mut ledger = recovery.lock();
+                    ledger.pending.accounting_gap = ledger.pending.provisional.take();
                     return Err(error);
                 }
             };
-            match event {
+            let (usage, metadata_changed) = match event {
                 ModelStreamEvent::PartStart {
                     id,
                     kind: PartKind::Text,
                 } => {
-                    public_parts.insert(id);
+                    public_parts.insert(id, false);
+                    (None, false)
                 }
                 ModelStreamEvent::PartDelta {
                     id,
                     delta: PartDelta::Text(text),
-                } if public_parts.contains(&id) => {
-                    self.emit(
-                        HarnessObservation::ModelTextDelta {
-                            attempt: binding.attempt.clone(),
-                            part: id,
-                            text,
-                        },
-                        false,
-                    )
-                    .await;
-                }
-                ModelStreamEvent::PartEnd { id, .. } => {
-                    public_parts.remove(&id);
-                }
-                ModelStreamEvent::Usage(update) => {
-                    let changed = accumulator.apply(update);
-                    if matches!(changed, Ok(true))
-                        && let Some(template) =
-                            attribution(run, binding, &metadata, context.clone())
-                    {
-                        let record = ModelUsageRecord {
-                            usage: accumulator.usage().clone(),
-                            ..template
-                        };
-                        if let Err(error) = recovery.lock().record(record) {
-                            ledger_error = Some(error);
-                        }
+                } => {
+                    if let Some(emitted) = public_parts.get_mut(&id) {
+                        *emitted = true;
+                        self.emit(
+                            HarnessObservation::ModelTextDelta {
+                                attempt: binding.attempt.clone(),
+                                part: id,
+                                text,
+                            },
+                            false,
+                        )
+                        .await;
                     }
+                    (None, false)
                 }
-                _ => {}
+                ModelStreamEvent::PartEnd { id, value } => {
+                    if public_parts.remove(&id) == Some(false)
+                        && let Some(PartValue::Text(text)) = value
+                    {
+                        self.emit(
+                            HarnessObservation::ModelTextDelta {
+                                attempt: binding.attempt.clone(),
+                                part: id,
+                                text,
+                            },
+                            false,
+                        )
+                        .await;
+                    }
+                    (None, false)
+                }
+                ModelStreamEvent::Usage(update) => (Some(update), false),
+                ModelStreamEvent::Metadata { update, usage, .. } => {
+                    // The Model has sanitized and applied this frame. Native effects remain
+                    // private in its guard until the authoritative outcome is available.
+                    if let Some(id) = update.served_id {
+                        provisional.served_id = Some(id);
+                    }
+                    if let Some(tier) = update.service_tier {
+                        provisional.service_tier = Some(tier);
+                    }
+                    if let Some(id) = update.provider_response_id {
+                        provisional.provider_response_id = Some(id);
+                    }
+                    (usage.map(|update| *update), true)
+                }
+                _ => (None, false),
+            };
+            let changed = usage.is_some_and(|update| matches!(accumulator.apply(update), Ok(true)));
+            if changed {
+                provisional.usage = accumulator.export_state();
+            }
+            if changed || metadata_changed {
+                recovery.lock().pending.provisional = Some(provisional.clone());
             }
         }
         let outcome = model.collect().await;
+        let metadata = &outcome.metadata;
         let suspended = matches!(outcome.disposition, StreamDisposition::Suspended(_));
+        let native_observed = !outcome.evidence.native_effects.is_empty();
         self.retain_evidence(
             &outcome.evidence,
             suspended || outcome.cleanup_failure.is_some(),
@@ -251,22 +272,19 @@ impl RunDriver {
         }
         let complete = matches!(&outcome.disposition, StreamDisposition::Completed(candidate) if candidate.finish_reason == FinishReason::Stop);
         let quote = if complete {
-            valuation(run, &metadata, started, &outcome.evidence.usage.usage)
+            valuation(run, metadata, started, &outcome.evidence.usage.usage)
         } else {
             ModelCostQuote::NotReached
         };
         let final_record =
-            self.record_evidence(run, &outcome.evidence, Some(&metadata), context, quote);
-        if let Some(error) = ledger_error {
-            self.model_cleanup(error);
-        }
+            self.record_evidence(run, &outcome.evidence, Some(metadata), context, quote);
         match outcome.disposition {
             StreamDisposition::Completed(candidate) => {
                 final_record?;
                 if let Some(error) = drain.interruption {
                     return Err(error);
                 }
-                Ok(candidate)
+                Ok((candidate, native_observed))
             }
             StreamDisposition::Interrupted {
                 failure, prefix, ..
@@ -308,13 +326,14 @@ impl RunDriver {
         if evidence.request_count() == 0 {
             return Ok(());
         }
-        let model = metadata.and_then(|metadata| metadata.served_id.as_deref());
+        let model = metadata
+            .and_then(|metadata| metadata.served_id.as_deref())
+            .or(evidence.served_id.as_deref());
         let attributed = model.unwrap_or(evidence.binding.route.model_id.as_str());
         let mut ledger = self.recovery.lock();
-        if attributed.is_empty() || attributed.len() > ID_BYTES {
-            // The legacy Model boundary allows arbitrary returned served IDs. Preserve the exact
-            // evidence for the Host without allowing an invalid value into the bounded snapshot.
-            ledger.pending.accounting_gap = Some((evidence.clone(), model.map(str::to_owned)));
+        ledger.pending.provisional = None;
+        if attributed.is_empty() || attributed.len() > SERVED_ID_BYTES {
+            ledger.pending.accounting_gap = Some(evidence.clone());
             return Err(model_failure(
                 "model_attribution_out_of_bounds",
                 "The observed model identity exceeds the accounting contract.",
@@ -333,7 +352,7 @@ impl RunDriver {
             ..record
         });
         if result.is_err() {
-            ledger.pending.accounting_gap = Some((evidence.clone(), model.map(str::to_owned)));
+            ledger.pending.accounting_gap = Some(evidence.clone());
         }
         result
     }
@@ -395,7 +414,7 @@ pub(super) fn validate_attribution(run: &LiveRun) -> Result<(), SafeFailure> {
     if fields
         .into_iter()
         .flatten()
-        .any(|field| field.len() > ID_BYTES)
+        .any(|field| field.len() > BOUND_ID_BYTES)
     {
         return Err(model_failure(
             "model_attribution_out_of_bounds",
@@ -403,27 +422,6 @@ pub(super) fn validate_attribution(run: &LiveRun) -> Result<(), SafeFailure> {
         ));
     }
     Ok(())
-}
-
-fn attribution(
-    run: &LiveRun,
-    binding: &GenerationBinding,
-    metadata: &StreamMetadata,
-    context: Option<ContextBreakdown>,
-) -> Option<ModelUsageRecord> {
-    let model = metadata
-        .served_id
-        .as_deref()
-        .unwrap_or(binding.route.model_id.as_str());
-    (!model.is_empty() && model.len() <= ID_BYTES).then(|| {
-        new_record(
-            run,
-            binding,
-            metadata.call_id.clone(),
-            model.to_owned(),
-            context,
-        )
-    })
 }
 
 fn new_record(
@@ -449,11 +447,6 @@ fn new_record(
     }
 }
 
-// The model crate starts propagating the explicit observed service tier in issue #8.
-const fn observed_service_tier(_metadata: &StreamMetadata) -> Option<ServiceTier> {
-    None
-}
-
 fn valuation(
     run: &LiveRun,
     metadata: &StreamMetadata,
@@ -471,9 +464,9 @@ fn valuation(
         request_start,
         response_at: OffsetDateTime::now_utc(),
         usage: usage.counts,
-        service_tier: observed_service_tier(metadata),
+        service_tier: metadata.service_tier.clone(),
     });
-    if compact_bytes(&quote, 16 * 1024).is_some() {
+    if compact_bytes(&quote, QUOTE_BYTES).is_some() {
         quote
     } else {
         ModelCostQuote::Failed {
@@ -549,5 +542,159 @@ impl<'a> Drain<'a> {
         tokio::time::timeout_at(self.end.expect("bounded drain"), future)
             .await
             .map_err(|_| self.interruption.clone().unwrap_or_else(drain_failure))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owlagent_core::{
+        ContextCounts, ContributionKey, LineageId, ModelCallId, RawUsageReport, SubsetInclusion,
+        Usage, UsageCounter, UsageId, UsageIssue, UsageIssueKind, UsageRecordId,
+    };
+
+    fn full_usage_evidence() -> RequestUsage {
+        use UsageCounter::{
+            CacheRead, CacheReadAudio, CacheReadOther, CacheWrite, CacheWriteAudio,
+            CacheWriteOther, Input, InputAudio, InputOther, Output, OutputAudio, OutputOther,
+            Reasoning, ReasoningAudio, ReasoningOther,
+        };
+        use UsageIssueKind::{
+            ConflictingCounts, MissingExcludedCount, MissingIntersection, Overflow,
+            UnknownInclusion, UnknownUpdateMode,
+        };
+        let counters = [
+            Input,
+            Output,
+            CacheRead,
+            CacheWrite,
+            Reasoning,
+            InputAudio,
+            InputOther,
+            OutputAudio,
+            OutputOther,
+            CacheReadAudio,
+            CacheReadOther,
+            CacheWriteAudio,
+            CacheWriteOther,
+            ReasoningAudio,
+            ReasoningOther,
+        ];
+        let kinds = [
+            UnknownInclusion,
+            MissingExcludedCount,
+            MissingIntersection,
+            ConflictingCounts,
+            Overflow,
+            UnknownUpdateMode,
+        ];
+        let max = Some(u64::MAX);
+        let counts = Usage {
+            input_tokens: max,
+            output_tokens: max,
+            cache_read_tokens: max,
+            cache_write_tokens: max,
+            reasoning_tokens: max,
+            input_modalities: owlagent_core::ModalityUsage {
+                audio_tokens: max,
+                other_tokens: max,
+            },
+            output_modalities: owlagent_core::ModalityUsage {
+                audio_tokens: max,
+                other_tokens: max,
+            },
+            intersections: owlagent_core::UsageIntersections {
+                cache_read_audio: max,
+                cache_read_other: max,
+                cache_write_audio: max,
+                cache_write_other: max,
+                reasoning_audio: max,
+                reasoning_other: max,
+            },
+        };
+        let report = RawUsageReport {
+            counts,
+            inclusion: counters
+                .into_iter()
+                .map(|counter| (counter, SubsetInclusion::Inclusive))
+                .collect(),
+        };
+        let issues = counters
+            .into_iter()
+            .flat_map(|counter| {
+                kinds.map(|kind| UsageIssue {
+                    counter,
+                    kind,
+                    evidence: Some(report.clone()),
+                })
+            })
+            .collect();
+        RequestUsage { counts, issues }
+    }
+
+    fn full_context() -> ContextBreakdown {
+        let stats = ContextCounts {
+            characters: u64::MAX,
+            occurrences: u32::MAX,
+            distinct_versions: u32::MAX,
+        };
+        ContextBreakdown {
+            system: stats,
+            tools: stats,
+            skills: stats,
+            memory: stats,
+            environment_context: stats,
+            runtime_state: stats,
+            conversation: stats,
+            tool_calls: stats,
+            other: stats,
+            calls: u32::MAX,
+            arguments: u32::MAX,
+            results: u32::MAX,
+            unmeasured_audio: u32::MAX,
+            unmeasured_other: u32::MAX,
+            ..ContextBreakdown::default()
+        }
+    }
+
+    #[test]
+    fn reservation_fits_maximum_escaped_identity_and_complete_usage_evidence() {
+        let make_quote = |id| ModelCostQuote::Failed {
+            failure: model_failure("pricing_failure", "fixture"),
+            provenance: PricingProvenance::Policy { id },
+            matched_rule_id: Some("quoted".into()),
+        };
+        let overhead = compact_bytes(&make_quote(String::new()), QUOTE_BYTES).unwrap();
+        let quote = make_quote(
+            "\\".repeat((QUOTE_BYTES - overhead) / 2) + &"x".repeat((QUOTE_BYTES - overhead) % 2),
+        );
+        assert_eq!(compact_bytes(&quote, QUOTE_BYTES), Some(QUOTE_BYTES));
+        let id = UsageId::new("u".repeat(36));
+        let key = ContributionKey {
+            usage_id: id.clone(),
+            record_id: UsageRecordId::new("r".repeat(36)),
+            response_ordinal: u32::MAX,
+        };
+        let record = ModelUsageRecord {
+            key: key.clone(),
+            call_id: ModelCallId::new("\\".repeat(128)).unwrap(),
+            revision: u64::MAX,
+            provider: "\u{1}".repeat(BOUND_ID_BYTES),
+            model: "\\".repeat(SERVED_ID_BYTES),
+            selected_model_id: Some("\u{1}".repeat(BOUND_ID_BYTES)),
+            lineage_id: LineageId::new("\u{1}".repeat(BOUND_ID_BYTES)),
+            source: ModelUsageSource::Primary,
+            tool: None,
+            usage: full_usage_evidence(),
+            valuation: quote,
+            context: Some(full_context()),
+        };
+        let recovery = crate::usage::UsageRecoveryHandle::new(id);
+        let mut ledger = recovery.lock();
+        ledger.reserve(key.clone(), RECORD_RESERVATION).unwrap();
+        ledger.record(record).unwrap();
+        ledger.settle(&key);
+        assert_eq!(ledger.snapshot.records[0].model.len(), SERVED_ID_BYTES);
+        assert!(ledger.snapshot.validate().is_ok());
     }
 }
