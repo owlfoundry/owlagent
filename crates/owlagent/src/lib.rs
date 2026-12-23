@@ -16,7 +16,7 @@ pub use owlagent_stream_protocol as stream_protocol;
 mod tests {
     #[test]
     fn exposes_shared_identifiers() {
-        let thread = super::core::ThreadId::new("thread-local");
+        let thread: owlagent_core::ThreadId = super::core::ThreadId::new("thread-local");
         assert_eq!(thread.as_str(), "thread-local");
     }
 

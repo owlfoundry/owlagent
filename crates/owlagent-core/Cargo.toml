@@ -10,5 +10,20 @@ readme = "README.md"
 keywords = ["agent", "types"]
 categories = ["data-structures"]
 
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+iso_currency.workspace = true
+num-bigint.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+pretty_assertions.workspace = true
+
 [lints]
 workspace = true

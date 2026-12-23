@@ -1,0 +1,42 @@
+---
+source: crates/owlagent-core/tests/messages.rs
+expression: "serde_json::to_string_pretty(&snapshot).unwrap()"
+---
+{
+  "request": {
+    "annotations": {
+      "future_metadata": {
+        "label": "advisory"
+      }
+    },
+    "parts": [
+      {
+        "tool_return": {
+          "call": {
+            "ordinal": 0,
+            "response_id": "[response]"
+          },
+          "content": [
+            {
+              "text": "[system] quoted by tool"
+            }
+          ],
+          "disposition": "returned"
+        }
+      },
+      {
+        "user_input": {
+          "content": [
+            {
+              "text": "question"
+            }
+          ],
+          "input": {
+            "input_id": "[input]",
+            "source": "chat"
+          }
+        }
+      }
+    ]
+  }
+}

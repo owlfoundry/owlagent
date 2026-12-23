@@ -18,6 +18,17 @@ repository = "https://github.com/owlfoundry/owlagent"
 homepage = "https://owlagent-docs.owlfoundry.org"
 
 [workspace.dependencies]
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+bytes = "1"
+insta = { version = "1", default-features = false, features = ["json", "redactions"] }
+iso_currency = "0.7"
+num-bigint = "0.5"
+pretty_assertions = "1"
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde-well-known"] }
 owlagent-core = { path = "crates/owlagent-core", version = "=0.0.0-dev" }
 owlagent-model = { path = "crates/owlagent-model", version = "=0.0.0-dev" }
 owlagent-storage = { path = "crates/owlagent-storage", version = "=0.0.0-dev" }
