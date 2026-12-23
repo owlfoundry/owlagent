@@ -8,8 +8,8 @@ use owlagent_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, OutputRequirement, PartDelta,
-    PartId, PartKind, PartValue, ProviderEvent, ReplayBytes, stream::protocol,
+    DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, PartDelta, PartId, PartKind,
+    PartValue, ProviderEvent, ReplayBytes, stream::protocol,
 };
 
 use super::super::{
@@ -17,7 +17,7 @@ use super::super::{
         Decoder, Events, JsonAnswer, Parts, count, identity, metadata, optional_text, terminal,
         text,
     },
-    history::call_kind,
+    output::OutputKinds,
 };
 use super::{PublicEncryptedBlock, lower::group_binding};
 
@@ -26,7 +26,7 @@ pub(super) struct MessagesDecoder {
     next_block: usize,
     active: Option<Block>,
     parts: Parts,
-    output: OutputRequirement,
+    output: OutputKinds,
     answer: Option<JsonAnswer>,
     unsigned_thinking: bool,
     private: Vec<PrivateBlock>,
@@ -88,7 +88,7 @@ impl MessagesDecoder {
             active: None,
             parts: Parts::default(),
             private: Vec::new(),
-            output: dispatch.prepared.output().clone(),
+            output: OutputKinds::new(dispatch.prepared.output()),
             answer: JsonAnswer::new(dispatch.prepared.output()),
             unsigned_thinking: false,
             public_encrypted,
@@ -232,11 +232,9 @@ impl MessagesDecoder {
                 if !input.is_object() {
                     return Err(protocol("anthropic_invalid_tool_input"));
                 }
-                let kind = call_kind(
-                    &self.output,
-                    identity(value, "name")?.into(),
-                    Some(identity(value, "id")?.into()),
-                );
+                let kind = self
+                    .output
+                    .call(identity(value, "name")?, Some(identity(value, "id")?));
                 let part = self.parts.start(kind, events);
                 Block::Tool {
                     part,

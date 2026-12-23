@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use owlagent_core::{
     ModalityUsage, RawUsageReport, SafeFailure, ServiceTier, SubsetInclusion, Usage, UsageCounter,
@@ -7,8 +7,8 @@ use owlagent_core::{
 use serde_json::Value;
 
 use crate::{
-    FinishReason, Metadata, OutputRequirement, PartDelta, PartId, PartKind, PartValue,
-    ProviderEvent, normalize_usage, stream::protocol,
+    FinishReason, Metadata, PartDelta, PartId, PartKind, PartValue, ProviderEvent, normalize_usage,
+    stream::protocol,
 };
 
 pub(super) type Events = VecDeque<ProviderEvent>;
@@ -172,49 +172,6 @@ fn usage_report(value: &Value, chat: bool) -> DecodeResult<RawUsageReport> {
     Ok(RawUsageReport { counts, inclusion })
 }
 
-pub(super) struct OutputKinds {
-    outputs: BTreeSet<String>,
-    structured: bool,
-}
-
-impl OutputKinds {
-    pub(super) fn new(requirement: &OutputRequirement) -> Self {
-        let outputs = match requirement {
-            OutputRequirement::OutputTool { declarations, .. } => declarations
-                .iter()
-                .map(|declaration| declaration.name.clone())
-                .collect(),
-            _ => BTreeSet::new(),
-        };
-        Self {
-            outputs,
-            structured: matches!(requirement, OutputRequirement::Native { .. }),
-        }
-    }
-    pub(super) fn call(&self, name: &str, id: &str) -> PartKind {
-        let name = name.to_owned();
-        let provider_call_id = Some(id.to_owned());
-        if self.outputs.contains(&name) {
-            PartKind::OutputCall {
-                name,
-                provider_call_id,
-            }
-        } else {
-            PartKind::FunctionCall {
-                name,
-                provider_call_id,
-            }
-        }
-    }
-    pub(super) const fn text(&self) -> FragmentKind {
-        if self.structured {
-            FragmentKind::Json
-        } else {
-            FragmentKind::Text
-        }
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum FragmentKind {
     Text,
@@ -222,6 +179,16 @@ pub(super) enum FragmentKind {
     Arguments,
     Summary,
     Refusal,
+}
+
+impl FragmentKind {
+    pub(super) const fn answer(kinds: &super::super::output::OutputKinds) -> Self {
+        if kinds.is_native() {
+            Self::Json
+        } else {
+            Self::Text
+        }
+    }
 }
 
 pub(super) struct Fragment {

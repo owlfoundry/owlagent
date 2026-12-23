@@ -12,6 +12,7 @@ categories = ["asynchronous"]
 
 [features]
 default = []
+testing = ["owlagent-model/testing"]
 envd = ["dep:owlagent-envd-client"]
 
 [dependencies]
@@ -32,6 +33,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+# Integration tests link the normal library with its fixture API enabled.
+owlagent-harness = { path = ".", features = ["testing"] }
+owlagent-model = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["rt", "macros", "sync", "test-util"] }
 
 [lints]

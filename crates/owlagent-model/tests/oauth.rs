@@ -15,13 +15,18 @@ use common::{
     Admission, BudgetLog, history, options, request, request_with,
     wire::{Action, HttpRequest, Observed, Segment, Wire, sse, ws},
 };
-use owlagent_core::{ProviderOrigin, RetryHint};
+use owlagent_core::{
+    Annotations, Content, InputId, InputKey, InputSource, Message, ModelRequest, ProviderOrigin,
+    RequestPart, RetryHint,
+};
 use owlagent_model::{
     BudgetDisposition, CancellationToken, DispatchEvidence, EstablishError, Model,
     ModelCapabilities, ModelFuture, ModelProfile, ModelRoute, ModelStreamOutcome,
     ModelStreamRequest, ProjectionOptions, RequestSettings, StreamDisposition, Support, Transport,
     adapters::{
         AuthSource, EndpointPolicy, StaticApiKey, TransportLimits,
+        anthropic::{AnthropicMessages, MessagesOptions},
+        google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent},
         openai::{
             ChatCompletionsOptions, OpenAiChatCompletions, OpenAiResponses, ResponsesOptions,
             ResponsesTransport,
@@ -45,6 +50,7 @@ const CLIENT_SECRET: &str = "client-secret-oauth-sentinel";
 const RAW_ERROR: &str = "raw-error-oauth-sentinel";
 const API: &str = "/gateway/model";
 const TOKEN: &str = "/oauth/token";
+const VERTEX_ROUTE: &str = "/v1/projects/project/locations/global/publishers/google/models/test-model:streamGenerateContent";
 const LIMIT: Duration = Duration::from_secs(3);
 
 fn scope() -> CredentialScope {
@@ -570,6 +576,306 @@ async fn http_and_chat_replay_exact_body_and_one_budget_per_admission() {
         sent(&traffic[0], ACCESS_OLD);
         sent(&traffic[1], ACCESS_NEW);
     }
+}
+
+fn vertex_oauth_model(wire: &Wire, token: &Wire) -> GoogleGenerateContent {
+    let bind = |auth| {
+        GoogleGenerateContent::bind(
+            profile(),
+            GoogleDeployment::Vertex {
+                project: "project".into(),
+                location: "global".into(),
+            },
+            Some(&wire.http("")),
+            GenerateContentOptions::default(),
+            &policy(),
+            TransportLimits::default(),
+            auth,
+        )
+        .unwrap()
+    };
+    let bound = bind(Arc::new(StaticApiKey::new(ACCESS_OLD).unwrap()));
+    bind(http_oauth(wire, token, &bound, VERTEX_ROUTE))
+}
+
+fn http_oauth(wire: &Wire, token: &Wire, bound: &dyn Model, route: &str) -> Arc<dyn AuthSource> {
+    let origin = bound.profile().route.origin.clone();
+    let scope = CredentialScope {
+        provider_family: origin.api_family.clone(),
+        ..scope()
+    };
+    let credentials = CredentialSet::new(
+        scope.clone(),
+        0,
+        fresh(),
+        ACCESS_OLD.into(),
+        Some(REFRESH_OLD.into()),
+    )
+    .unwrap();
+    let endpoint = TokenEndpoint::new(scope.clone(), &token.http(TOKEN), true).unwrap();
+    let owner = RotationOwner::sdk_managed(
+        scope,
+        Sdk::new(credentials),
+        endpoint,
+        Arc::new(BearerTokenExchange::new(None, 1024).unwrap()),
+        LIMIT,
+    )
+    .unwrap();
+    let target = OAuthTarget::new(origin, &wire.http(route), Transport::Http, true).unwrap();
+    Arc::new(OAuthAuthSource::bind(owner, vec![target]).unwrap())
+}
+
+fn refreshed_token() -> Action {
+    Action::json_error(
+        200,
+        &json!({
+            "access_token":ACCESS_NEW, "refresh_token":REFRESH_NEW, "token_type":"Bearer", "expires_in":3600
+        }),
+    )
+}
+
+fn request_with_prompt(model: &dyn Model) -> ModelStreamRequest {
+    let mut history = history();
+    history.messages.push(Message::Request(ModelRequest {
+        parts: vec![RequestPart::UserInput {
+            input: InputKey {
+                source: InputSource::new("host"),
+                input_id: InputId::new("prompt"),
+            },
+            content: vec![Content::Text("hello".into())],
+            annotations: Annotations::new(),
+        }],
+        annotations: Annotations::new(),
+    }));
+    let mut request = request_with(model.profile(), 1, &history, options());
+    request.authorize_reuse = Some(Box::new(|_| true));
+    request
+}
+
+#[tokio::test]
+async fn vertex_refreshes_once_before_streaming_and_never_replays_observed_usage() {
+    for observed in [false, true] {
+        let mut response =
+            json!({"error":{"code":401,"status":"UNAUTHENTICATED","message":ACCESS_OLD}});
+        if observed {
+            response["responseId"] = json!("vertex-started");
+            response["usageMetadata"] = json!({"promptTokenCount":3});
+        }
+        let deny = invalid_token_response(&response);
+        let success = Action::sse(vec![sse(&json!({
+            "responseId":"vertex-ok", "modelVersion":"model-served",
+            "candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]
+        }))]);
+        let wire = Wire::new([deny, success]).await;
+        let token = Wire::new([refreshed_token()]).await;
+        let model = vertex_oauth_model(&wire, &token);
+        let admission = Admission::default();
+        let request = request_with_prompt(&model);
+        let result = match model
+            .stream(request, &admission, CancellationToken::new())
+            .await
+        {
+            Ok(stream) => Ok(stream.collect().await),
+            Err(error) => Err(error),
+        };
+        let traffic = http(&wire);
+        if observed {
+            let error = result.unwrap_err();
+            assert_safe(&error);
+            let evidence = error.evidence.unwrap();
+            assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+            assert_eq!(
+                evidence.provider_response_id.as_deref(),
+                Some("vertex-started")
+            );
+            assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+            assert_eq!(traffic.len(), 1);
+            assert_eq!(token.accepts(), 0);
+        } else {
+            let outcome = result.unwrap();
+            assert_complete(&outcome, &admission, Transport::Http);
+            assert_eq!(
+                outcome.evidence.provider_response_id.as_deref(),
+                Some("vertex-ok")
+            );
+            assert_eq!(token.accepts(), 1);
+            assert_eq!(traffic.len(), 2);
+            assert_eq!(traffic[0].body, traffic[1].body);
+            sent(&traffic[1], ACCESS_NEW);
+        }
+        assert_eq!(admission.calls(), 1);
+        assert_eq!(
+            traffic[0].line,
+            format!("POST {VERTEX_ROUTE}?alt=sse HTTP/1.1")
+        );
+        sent(&traffic[0], ACCESS_OLD);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_only_replays_an_auth_error_without_generated_content() {
+    for observed in [false, true] {
+        let mut body = json!({
+            "type":"error", "error":{"type":"authentication_error", "message":"expired"}
+        });
+        if observed {
+            body["message"] = json!({"role":"assistant", "content":[{
+                "type":"web_search_tool_result", "tool_use_id":"search-one",
+                "content":[{"type":"web_search_result", "title":"Example"}]
+            }]});
+        }
+        let wire = Wire::new([
+            invalid_token_response(&body),
+            Action::sse(vec![
+                include_str!("fixtures/wire/anthropic/completed.sse").into(),
+            ]),
+        ])
+        .await;
+        let token = Wire::new([refreshed_token()]).await;
+        let bind = |auth| {
+            let mut profile = profile();
+            profile.capabilities.output_limit = Some(2048);
+            AnthropicMessages::bind(
+                profile,
+                Some(&wire.http("")),
+                MessagesOptions::default(),
+                &policy(),
+                TransportLimits::default(),
+                auth,
+            )
+            .unwrap()
+        };
+        let bound = bind(Arc::new(StaticApiKey::new(ACCESS_OLD).unwrap()));
+        let model = bind(http_oauth(&wire, &token, &bound, "/v1/messages"));
+        let admission = Admission::default();
+        let result = model
+            .stream(
+                request_with_prompt(&model),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await;
+        let traffic = http(&wire);
+        if observed {
+            assert_reconciled(&result.expect_err("uncertain rejection"), &admission);
+            assert_eq!(traffic.len(), 1);
+            assert_eq!(token.accepts(), 0);
+        } else {
+            let outcome = result.unwrap().collect().await;
+            assert_complete(&outcome, &admission, Transport::Http);
+            assert_eq!(traffic.len(), 2);
+            assert_eq!(token.accepts(), 1);
+            assert_eq!(traffic[0].body, traffic[1].body);
+            sent(&traffic[1], ACCESS_NEW);
+        }
+        sent(&traffic[0], ACCESS_OLD);
+        assert_eq!(admission.calls(), 1);
+    }
+}
+
+fn invalid_token_response(body: &Value) -> Action {
+    Action::Http {
+        status: 401,
+        headers: vec![(
+            "www-authenticate".into(),
+            ["Bearer", r#"error="invalid_token""#].join(" "),
+        )],
+        chunks: vec![Segment::Data(body.to_string().into_bytes())],
+    }
+}
+
+fn assert_reconciled(error: &EstablishError, admission: &Admission) {
+    assert_safe(error);
+    let evidence = error.evidence.as_deref().unwrap();
+    assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+    let log = admission.log();
+    let [BudgetLog::Finished(_, disposition)] = log.as_slice() else {
+        panic!("expected exactly one budget finalization");
+    };
+    assert_safe(disposition);
+    assert!(
+        matches!(&**disposition, BudgetDisposition::Reconcile(observed) if observed == evidence)
+    );
+}
+
+#[tokio::test]
+async fn vertex_replay_redacts_both_bearers_from_non_401_rejections() {
+    let wire = Wire::new([
+        invalid_token_response(&json!({"error":{"code":401,"status":"UNAUTHENTICATED"}})),
+        Action::json_error(
+            403,
+            &json!({
+                "responseId":ACCESS_OLD, "modelVersion":ACCESS_NEW,
+                "usageMetadata":{"promptTokenCount":3}
+            }),
+        ),
+    ])
+    .await;
+    let token = Wire::new([refreshed_token()]).await;
+    let model = vertex_oauth_model(&wire, &token);
+    let admission = Admission::default();
+    let error = model
+        .stream(
+            request_with_prompt(&model),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("uncertain rejection");
+    assert_reconciled(&error, &admission);
+    let evidence = error.evidence.unwrap();
+    assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+    assert_eq!(evidence.provider_response_id, None);
+    assert_eq!(evidence.served_id, None);
+    let traffic = http(&wire);
+    assert_eq!(traffic.len(), 2);
+    sent(&traffic[0], ACCESS_OLD);
+    sent(&traffic[1], ACCESS_NEW);
+    assert_eq!(token.accepts(), 1);
+    assert_eq!(admission.calls(), 1);
+}
+
+#[tokio::test]
+async fn generative_language_redacts_static_key_without_replaying_a_401() {
+    let wire = Wire::new([invalid_token_response(&json!({
+        "responseId":ACCESS_OLD, "usageMetadata":{"promptTokenCount":3},
+        "error":{"code":401,"status":"UNAUTHENTICATED"}
+    }))])
+    .await;
+    let key = StaticApiKey::header("x-goog-api-key", ACCESS_OLD)
+        .unwrap()
+        .with_account(scope().account);
+    let model = GoogleGenerateContent::bind(
+        profile(),
+        GoogleDeployment::GenerativeLanguage,
+        Some(&wire.http("")),
+        GenerateContentOptions::default(),
+        &policy(),
+        TransportLimits::default(),
+        Arc::new(key),
+    )
+    .unwrap();
+    let admission = Admission::default();
+    let error = model
+        .stream(
+            request_with_prompt(&model),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("uncertain rejection");
+    assert_reconciled(&error, &admission);
+    let evidence = error.evidence.unwrap();
+    assert_eq!(evidence.provider_response_id, None);
+    assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+    let traffic = http(&wire);
+    assert_eq!(traffic.len(), 1);
+    assert!(
+        traffic[0].headers["x-goog-api-key"] == [ACCESS_OLD],
+        "unexpected API key on the wire"
+    );
+    assert!(!traffic[0].headers.contains_key("authorization"));
+    assert_eq!(admission.calls(), 1);
 }
 
 #[tokio::test]

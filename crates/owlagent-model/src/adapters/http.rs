@@ -1,9 +1,14 @@
+use std::{collections::BTreeSet, sync::Arc};
+
 use bytes::{Bytes, BytesMut};
 use owlagent_core::SafeFailure;
 use reqwest::{
-    Client, Request, Response,
-    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    Client, Request, Response, StatusCode,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
+
+use serde::de;
+use serde_json::Value;
 
 use crate::{
     CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PreparedModelRequest,
@@ -13,8 +18,101 @@ use crate::{
 
 use super::{
     auth::{AuthSource, ScopedHeaders},
-    endpoint::{BoundEndpoint, IoScope},
+    endpoint::{BoundEndpoint, EndpointPolicy, IoScope, scoped_client},
+    replay::ReplayAttempt,
+    sse::SseReader,
 };
+
+#[cfg(feature = "oauth")]
+use super::unauthorized::Unauthorized;
+
+pub(super) struct SseConnection {
+    pub endpoint: BoundEndpoint,
+    pub auth: Arc<dyn AuthSource>,
+    client: Client,
+}
+
+pub(super) enum SseResponse {
+    Stream(Box<SseReader>),
+    Rejected(HttpRejection),
+    #[cfg(feature = "oauth")]
+    Unauthorized(Box<Unauthorized>),
+}
+
+impl SseConnection {
+    pub(super) fn new(
+        endpoint: BoundEndpoint,
+        auth: Arc<dyn AuthSource>,
+        policy: &EndpointPolicy,
+    ) -> Result<Self, SafeFailure> {
+        Ok(Self {
+            endpoint,
+            auth,
+            client: scoped_client(policy, crate::Transport::Http)?,
+        })
+    }
+
+    pub(super) async fn send(
+        &self,
+        dispatch: &DispatchRequest,
+        body: &Value,
+        owned: &HeaderMap,
+        attempt: &mut ReplayAttempt,
+        validate: impl FnOnce(&ScopedHeaders) -> Result<(), DispatchError>,
+        before_create: Option<impl FnOnce() -> Result<(), SafeFailure>>,
+    ) -> Result<SseResponse, DispatchError> {
+        let auth = attempt
+            .authorize(&self.endpoint, dispatch, self.auth.as_ref())
+            .await?;
+        validate(&auth)?;
+        let headers = headers(&dispatch.prepared, &auth, owned)?;
+        let body = serde_json::to_vec(body)
+            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
+        let request = sse_request(&self.client, &self.endpoint, headers, body)?;
+        #[cfg(feature = "oauth")]
+        let replayable_body = before_create.is_none();
+        let response = execute_create(&self.client, dispatch, request, &attempt.io, || {
+            before_create.map_or(Ok(()), |claim| claim())
+        })
+        .await?;
+        attempt.note_authorization(&auth);
+
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(after_send(protocol("provider_redirect_denied")));
+        }
+        if status != StatusCode::OK {
+            let rejection = HttpRejection {
+                response,
+                sent_headers: auth.headers,
+                limit: self.endpoint.limits.error_bytes,
+            };
+            #[cfg(feature = "oauth")]
+            if status == StatusCode::UNAUTHORIZED
+                && let Some(ticket) = auth.recovery
+            {
+                return Unauthorized::read(
+                    rejection,
+                    attempt,
+                    replayable_body,
+                    ticket,
+                    &self.endpoint.target.origin.api_family,
+                )
+                .await
+                .map(SseResponse::Unauthorized);
+            }
+            return Ok(SseResponse::Rejected(rejection));
+        }
+        if !is_sse(&response) {
+            return Err(after_send(protocol("provider_sse_content_type")));
+        }
+        Ok(SseResponse::Stream(Box::new(SseReader::new(
+            response,
+            attempt.io.clone(),
+            self.endpoint.limits,
+        ))))
+    }
+}
 
 pub(super) fn before_send(failure: SafeFailure) -> DispatchError {
     DispatchError {
@@ -133,7 +231,7 @@ fn is_framing(name: &str) -> bool {
         || name.starts_with("x-forwarded-")
 }
 
-pub(super) fn sse_request(
+fn sse_request(
     client: &Client,
     endpoint: &BoundEndpoint,
     headers: HeaderMap,
@@ -149,7 +247,7 @@ pub(super) fn sse_request(
         .map_err(|_| before_send(projection_failure("provider_request_invalid")))
 }
 
-pub(super) async fn execute_create(
+async fn execute_create(
     client: &Client,
     dispatch: &DispatchRequest,
     request: Request,
@@ -174,7 +272,7 @@ pub(super) async fn execute_create(
     })?
 }
 
-pub(super) fn is_sse(response: &Response) -> bool {
+fn is_sse(response: &Response) -> bool {
     let mut values = response.headers().get_all(CONTENT_TYPE).iter();
     values
         .next()
@@ -188,7 +286,83 @@ pub(super) fn is_sse(response: &Response) -> bool {
         && values.next().is_none()
 }
 
-pub(super) async fn read_error(
+pub(super) struct HttpRejection {
+    response: Response,
+    sent_headers: HeaderMap,
+    limit: usize,
+}
+
+impl HttpRejection {
+    pub(super) fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    pub(super) fn is_sse(&self) -> bool {
+        is_sse(&self.response)
+    }
+
+    #[cfg(feature = "oauth")]
+    pub(super) fn headers(&self) -> &HeaderMap {
+        self.response.headers()
+    }
+
+    /// Inspect the original envelope for rejection proofs; return only scrubbed evidence.
+    pub(super) async fn read<T>(
+        self,
+        attempt: &ReplayAttempt,
+        classify: impl FnOnce(Option<&Value>, &[u8]) -> T,
+    ) -> Result<(Option<Value>, T), DispatchError> {
+        let bytes = read_error(self.response, self.limit, &attempt.io)
+            .await
+            .map_err(after_send)?;
+        let mut body = serde_json::from_slice(&bytes).ok();
+        let classification = classify(body.as_ref(), &bytes);
+        if let Some(body) = &mut body {
+            #[cfg(feature = "oauth")]
+            let previous = attempt.previous_authorization();
+            #[cfg(not(feature = "oauth"))]
+            let previous = None;
+            let secrets = self
+                .sent_headers
+                .iter()
+                .filter(|(_, value)| value.is_sensitive())
+                .chain(previous.map(|value| (&AUTHORIZATION, value)))
+                .filter_map(|(name, value)| {
+                    if name == AUTHORIZATION
+                        && let Some(token) = bearer_token(value)
+                    {
+                        return Some(token.trim_start_matches(' '));
+                    }
+                    value.to_str().ok()
+                })
+                .filter(|secret| !secret.is_empty());
+            for secret in secrets {
+                redact_echo(body, secret);
+            }
+        }
+        Ok((body, classification))
+    }
+}
+
+pub(super) fn bearer_token(value: &HeaderValue) -> Option<&str> {
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+}
+
+fn redact_echo(value: &mut Value, secret: &str) {
+    match value {
+        Value::String(text) if text.contains(secret) => *value = Value::Null,
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_echo(value, secret)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| redact_echo(value, secret)),
+        _ => (),
+    }
+}
+
+async fn read_error(
     mut response: Response,
     limit: usize,
     io: &IoScope,
@@ -205,4 +379,144 @@ pub(super) async fn read_error(
         body.extend_from_slice(&chunk);
     }
     Ok(body.freeze())
+}
+
+/// A non-consumption proof must be a complete object without ambiguous keys or evidence.
+pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
+    #[derive(Default)]
+    struct EnvelopeValue {
+        event_type: bool,
+        content: bool,
+    }
+
+    impl<'de> de::DeserializeSeed<'de> for EnvelopeValue {
+        type Value = ();
+
+        fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+            decoder.deserialize_any(self)
+        }
+    }
+
+    impl<'de> de::Visitor<'de> for EnvelopeValue {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an unambiguous error envelope without consumption evidence")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            if self.content {
+                return Err(de::Error::custom("structured content in error envelope"));
+            }
+            let mut keys = BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if matches!(
+                    key.as_str(),
+                    "id" | "response_id"
+                        | "response"
+                        | "usage"
+                        | "output"
+                        | "output_index"
+                        | "item"
+                        | "item_id"
+                        | "choices"
+                        | "native_effects"
+                        | "tool_calls"
+                        | "responseId"
+                        | "usageMetadata"
+                        | "modelVersion"
+                        | "candidates"
+                        | "promptFeedback"
+                        | "content_block"
+                        | "tool_use_id"
+                        | "stop_reason"
+                ) {
+                    return Err(de::Error::custom("consumption evidence in error envelope"));
+                }
+                let message = key == "message";
+                let seed = Self {
+                    event_type: key == "type",
+                    content: key == "content",
+                };
+                if !keys.insert(key) {
+                    return Err(de::Error::custom("duplicate key in error envelope"));
+                }
+                if message {
+                    map.next_value::<String>()?;
+                } else {
+                    map.next_value_seed(seed)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            if self.content {
+                return Err(de::Error::custom("structured content in error envelope"));
+            }
+            while seq.next_element_seed(Self::default())?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+            if self.event_type
+                && (["response.", "message_", "content_block_"]
+                    .iter()
+                    .any(|prefix| value.starts_with(prefix))
+                    || ["_tool_result", "_tool_use"]
+                        .iter()
+                        .any(|suffix| value.ends_with(suffix)))
+            {
+                return Err(E::custom("provider event in error envelope"));
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    de::Deserializer::deserialize_map(&mut decoder, EnvelopeValue::default()).is_ok()
+        && decoder.end().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::non_consumption_envelope;
+
+    #[test]
+    fn error_envelope_rejects_structured_provider_evidence_at_any_depth() {
+        assert!(non_consumption_envelope(
+            br#"{"error":{"type":"authentication_error","message":"expired","content":"diagnostic"}}"#
+        ));
+        for evidence in [
+            r#""message":null"#,
+            r#""message":{"role":"assistant"}"#,
+            r#""content":[]"#,
+            r#""content":{}"#,
+            r#""tool_use_id":"tool-1""#,
+            r#""stop_reason":"end_turn""#,
+            r#""type":"web_search_tool_result""#,
+            r#""type":"server_tool_use""#,
+            r#""candidates":[]"#,
+            r#""usageMetadata":{}"#,
+        ] {
+            let body = format!(r#"{{"error":{{"details":[{{{evidence}}}]}}}}"#);
+            assert!(!non_consumption_envelope(body.as_bytes()), "{evidence}");
+        }
+    }
 }

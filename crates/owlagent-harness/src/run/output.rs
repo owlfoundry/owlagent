@@ -99,8 +99,8 @@ fn invalid_output() -> SafeFailure {
 }
 
 // Value's default decoder silently retains the last occurrence of a repeated object field.
-// Only check uniqueness. Deserialize the value separately so arbitrary-precision numbers
-// keep serde_json's native representation instead of surfacing as visitor maps.
+// Check uniqueness separately from parsing the candidate so it uses the same numeric
+// representation as native JSON, including if the host enables additional serde_json features.
 struct UniqueJson;
 
 impl<'de> Deserialize<'de> for UniqueJson {

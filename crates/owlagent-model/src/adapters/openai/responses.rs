@@ -9,11 +9,12 @@ use crate::{
     ProviderEvent, ReplayBytes, stream::protocol,
 };
 
+use super::super::output::OutputKinds;
 use super::{REASONING_REPLAY_ARTIFACT, rejection};
 
 use super::events::{
-    DecodeResult, EventState, Events, Fragment, FragmentKind, OutputKinds, field, finish, index,
-    invalid, nonempty,
+    DecodeResult, EventState, Events, Fragment, FragmentKind, field, finish, index, invalid,
+    nonempty,
 };
 
 pub(super) struct ResponsesDecoder {
@@ -131,7 +132,7 @@ impl ResponsesDecoder {
                     self.refusal = true;
                     FragmentKind::Refusal
                 } else {
-                    self.kinds.text()
+                    FragmentKind::answer(&self.kinds)
                 };
                 let closure = if action == Some("done") {
                     Closure::Explicit
@@ -340,7 +341,7 @@ impl ResponsesDecoder {
 
     fn text_kind(&mut self, raw: &str) -> DecodeResult<FragmentKind> {
         match raw {
-            "output_text" => Ok(self.kinds.text()),
+            "output_text" => Ok(FragmentKind::answer(&self.kinds)),
             "refusal" => {
                 self.refusal = true;
                 Ok(FragmentKind::Refusal)
@@ -593,7 +594,7 @@ impl ResponsesDecoder {
             if !self.call_ids.insert(id.to_owned()) {
                 return Err(protocol("openai_duplicate_call_id"));
             }
-            let part = self.state.start(self.kinds.call(name, id), events)?;
+            let part = self.state.start(self.kinds.call(name, Some(id)), events)?;
             item.call = Some(Function {
                 id: id.into(),
                 name: name.into(),

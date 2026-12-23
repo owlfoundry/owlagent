@@ -31,6 +31,4 @@ pub use lifecycle::{CleanupIssue, RunDisposition, RunOutcome};
 pub(crate) use configuration::valid_selector;
 pub(crate) use lifecycle::{BindPlan, BoundRun, EnteredRun};
 
-pub(crate) use bindings::GenerationGate;
-
 pub(crate) use stream::{RunStart, start, typed};

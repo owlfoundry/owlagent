@@ -10,15 +10,10 @@ use reqwest::header::{HeaderMap, HeaderValue};
 
 use crate::{
     CancellationToken, EstablishError, GenerationAdmission, Model, ModelFuture, ModelProfile,
-    ModelStream, ModelStreamRequest, Transport, interface::establish_trusted,
-    projection::projection_failure,
+    ModelStream, ModelStreamRequest, projection::projection_failure,
 };
 
-use super::{
-    AuthSource, EndpointPolicy, TransportLimits,
-    generate::{HttpModel, stateless},
-    http::before_send,
-};
+use super::{AuthSource, EndpointPolicy, TransportLimits, generate::HttpModel, http::before_send};
 
 /// Capabilities that must be explicitly bound for the selected deployment.
 #[derive(Clone)]
@@ -59,7 +54,8 @@ pub struct AnthropicMessages {
 impl AnthropicMessages {
     /// Binds `/v1/messages` at the given base URL (or `https://api.anthropic.com`).
     /// Use the bound profile to prepare requests. The profile's account must match the opaque
-    /// credential scope returned by `auth`, which supplies `x-api-key` for this exact target.
+    /// credential scope returned by `auth`, which supplies `x-api-key` or
+    /// `Authorization: Bearer ...` for this exact target.
     ///
     /// # Errors
     /// Rejects invalid options, account identity, endpoint or transport configuration.
@@ -133,29 +129,20 @@ impl Model for AnthropicMessages {
         admission: &'a dyn GenerationAdmission,
         cancel: CancellationToken,
     ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
-        Box::pin(establish_trusted(
-            self.profile(),
+        Box::pin(self.model.stream(
             request,
             admission,
             cancel,
-            Transport::Http,
-            move |dispatch| async move {
-                stateless(&dispatch)?;
+            &self.headers,
+            &["x-api-key", "authorization"],
+            |dispatch| {
                 let body =
                     lower::request(&dispatch.prepared, &self.options).map_err(before_send)?;
                 let decoder = decode::MessagesDecoder::new(
-                    &dispatch,
+                    dispatch,
                     self.options.public_encrypted_reasoning.clone(),
                 );
-                self.model
-                    .dispatch(
-                        dispatch,
-                        body,
-                        &self.headers,
-                        &["x-api-key", "authorization"],
-                        decoder,
-                    )
-                    .await
+                Ok((body, decoder))
             },
         ))
     }

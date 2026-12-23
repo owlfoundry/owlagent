@@ -8,7 +8,7 @@ use std::{
 };
 
 use owlagent_core::{
-    EffectDisposition, ErrorKind, ExecutionId, HistoryScope, ModelResponse, OperationId,
+    CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope, ModelResponse, OperationId,
     SafeFailure, ThreadId,
 };
 use owlagent_model::{CancellationToken, ModelFuture};
@@ -24,10 +24,46 @@ use crate::{
     tools::{
         Admission, AdmissionDecision, AdmissionKey, AdmissionStatus, CloseStatus, EffectEvidence,
         EffectGate, EffectIntent, EffectPermit, EffectTarget, ExecutionControl, ExecutionLease,
-        ExecutionStatus, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, RetainedResult,
-        ThreadOrdering, ToolExecutionRuntime, runtime::ForegroundRecord,
+        ExecutionStatus, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, ReleaseReceipt,
+        RetainedResult, ThreadOrdering, ToolExecutionRuntime,
     },
 };
+
+/// Implements the runtime record's non-awaiting ready/release transition. The Host owns the
+/// enclosing record and must serialize calls and check the lease before publishing completion.
+#[derive(Default)]
+struct ForegroundRecord {
+    receipt: Option<ReleaseReceipt>,
+    ready: Option<Arc<CallReply>>,
+}
+
+impl ForegroundRecord {
+    fn complete(&mut self, reply: Arc<CallReply>) {
+        self.ready.get_or_insert(reply);
+    }
+
+    fn ready(&self) -> Option<Arc<CallReply>> {
+        self.ready.clone()
+    }
+
+    fn release(&mut self, execution: &ExecutionId, status: ExecutionStatus) -> Foreground {
+        if let Some(receipt) = &self.receipt {
+            return Foreground::Released(receipt.clone());
+        }
+        if let Some(reply) = &self.ready {
+            return Foreground::Ready(reply.clone());
+        }
+        if !matches!(status, ExecutionStatus::Queued | ExecutionStatus::Running) {
+            return Foreground::Unavailable(status);
+        }
+        let receipt = ReleaseReceipt {
+            execution: execution.clone(),
+            status_at_release: status,
+        };
+        self.receipt = Some(receipt.clone());
+        Foreground::Released(receipt)
+    }
+}
 
 /// An already prepared fixture target. This does not expose a model tool surface.
 pub struct TestInvocation(PreparedInvocation);

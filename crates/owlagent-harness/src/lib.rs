@@ -1,9 +1,11 @@
 //! Process-local agent execution and host embedding boundaries for OwlAgent.
 
 pub mod capability;
+/// Boundary for `HarnessState` snapshots, resume, and compaction.
 pub mod checkpoint;
 pub mod composition;
 pub mod run;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod usage;
 
@@ -18,11 +20,6 @@ pub mod tools;
 
 /// Boundary for strict Immediate Steering and its `before_accept` guard.
 pub mod steering {}
-
-/// Boundary for `HarnessState` snapshots, resume, and compaction.
-pub mod state {
-    pub use crate::checkpoint::*;
-}
 
 /// Boundary for child runs and subagent snapshots.
 pub mod subagents {}

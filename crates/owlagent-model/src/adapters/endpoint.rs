@@ -81,6 +81,56 @@ pub(super) struct BoundEndpoint {
     via_proxy: bool,
 }
 
+pub(crate) fn exact_url(
+    raw: &str,
+    transport: Transport,
+    allow_loopback_cleartext: bool,
+) -> Result<Url, SafeFailure> {
+    let invalid = || projection_failure("invalid_provider_endpoint");
+    let rest = raw.split_once("://").ok_or_else(invalid)?.1;
+    let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
+    if path.is_empty()
+        || authority.contains('@')
+        || raw.contains(['\\', '#', '?'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.contains('%')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return Err(invalid());
+    }
+    let mut url = Url::parse(raw).map_err(|_| invalid())?;
+    if url.path().strip_prefix('/') != Some(path) {
+        return Err(invalid());
+    }
+    let scheme = match (transport, url.scheme()) {
+        (Transport::WebSocket, "ws") | (Transport::Http, "http") => "http",
+        (Transport::WebSocket, "wss") | (Transport::Http, "https") => "https",
+        _ => return Err(invalid()),
+    };
+    url.set_scheme(scheme).map_err(|()| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    let loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if scheme == "http" && !(allow_loopback_cleartext && loopback) {
+        return Err(projection_failure("provider_endpoint_denied"));
+    }
+    Ok(url)
+}
+
+pub(crate) fn append_sse_query(url: &mut Url) -> Result<(), SafeFailure> {
+    if url.query_pairs().any(|(key, _)| key == "alt") {
+        return Err(projection_failure("invalid_provider_endpoint"));
+    }
+    url.query_pairs_mut().append_pair("alt", "sse");
+    Ok(())
+}
+
 impl BoundEndpoint {
     pub(super) fn bind(
         raw: &str,
@@ -102,41 +152,11 @@ impl BoundEndpoint {
         {
             return Err(projection_failure("invalid_transport_limits"));
         }
-        let rest = raw.split_once("://").ok_or_else(invalid)?.1;
-        let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
-        if path.is_empty()
-            || authority.contains('@')
-            || raw.contains(['\\', '#', '?'])
-            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-            || path.contains('%')
-            || path
-                .split('/')
-                .any(|part| part.is_empty() || matches!(part, "." | ".."))
-        {
-            return Err(invalid());
-        }
-        let mut url = Url::parse(raw).map_err(|_| invalid())?;
-        if url.path().strip_prefix('/') != Some(path) {
-            return Err(invalid());
-        }
-        let scheme = match (transport, url.scheme()) {
-            (Transport::WebSocket, "ws") | (Transport::Http, "http") => "http",
-            (Transport::WebSocket, "wss") | (Transport::Http, "https") => "https",
-            _ => return Err(invalid()),
-        };
-        url.set_scheme(scheme).map_err(|()| invalid())?;
-        let host = url.host_str().ok_or_else(invalid)?;
-        let loopback = host == "localhost"
-            || host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-        if (scheme == "http" && !(policy.allow_loopback_cleartext && loopback))
-            || policy
-                .allowed_hosts
-                .as_ref()
-                .is_some_and(|hosts| !hosts.iter().any(|candidate| host_ceiling(candidate, &url)))
+        let mut url = exact_url(raw, transport, policy.allow_loopback_cleartext)?;
+        if policy
+            .allowed_hosts
+            .as_ref()
+            .is_some_and(|hosts| !hosts.iter().any(|candidate| host_ceiling(candidate, &url)))
         {
             return Err(projection_failure("provider_endpoint_denied"));
         }
@@ -155,14 +175,6 @@ impl BoundEndpoint {
             limits,
             via_proxy: policy.proxy.is_some(),
         })
-    }
-
-    pub(super) fn with_sse_query(mut self) -> Result<Self, SafeFailure> {
-        if self.target.url.query_pairs().any(|(key, _)| key == "alt") {
-            return Err(projection_failure("invalid_provider_endpoint"));
-        }
-        self.target.url.query_pairs_mut().append_pair("alt", "sse");
-        Ok(self)
     }
 
     #[cfg(feature = "realtime")]

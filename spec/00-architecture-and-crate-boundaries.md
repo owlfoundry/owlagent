@@ -126,6 +126,9 @@ Weak forwarding adds ACP and realtime projections only when the stream crate is 
 `--all-features` selects every feature of the selected packages, including future additions.
 
 A minimal Hosted Flow uses Host model, tool and persistence bindings with defaults disabled.
+Enable `testing` on the model, Harness, or facade for deterministic fixtures. The facade forwards
+it to both owning crates. The default and `full` feature sets exclude test fixtures.
+
 Feature unification cannot activate a binding or reinterpret a checkpoint. A missing required
 capability fails binding before dependent work; optional absence follows the definition.
 

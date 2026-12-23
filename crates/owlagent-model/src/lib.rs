@@ -9,6 +9,7 @@ mod projection;
 mod stream;
 
 /// In-memory Models and deterministic stream and schema fixtures.
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 pub use admission::{

@@ -28,9 +28,9 @@ iso_currency = "0.7"
 num-bigint = "0.5"
 pretty_assertions = "1"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "stream", "rustls-tls-webpki-roots"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde-well-known"] }

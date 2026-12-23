@@ -1,30 +1,28 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use owlagent_core::{RequestUsage, SafeFailure, UsageUpdate, UsageUpdateMode};
-use reqwest::{Client, StatusCode, header::HeaderMap};
+use reqwest::{StatusCode, header::HeaderMap};
 use serde_json::Value;
 
 use crate::{
-    DispatchError, DispatchFailure, DispatchObservation, DispatchRequest, DispatchStream,
-    FinishReason, Metadata, ModelProfile, OutputRequirement, PartDelta, PartId, PartKind,
-    PartValue, ProviderEvent, Transport, projection::projection_failure, stream::protocol,
+    CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
+    DispatchStream, EstablishError, FinishReason, GenerationAdmission, Metadata, ModelProfile,
+    ModelStream, ModelStreamRequest, OutputRequirement, PartDelta, PartId, PartKind, PartValue,
+    ProviderEvent, Transport, interface::establish_trusted, projection::projection_failure,
+    stream::protocol,
 };
 
 use super::{
-    AuthSource, EndpointPolicy, TransportLimits,
-    endpoint::{BoundEndpoint, IoScope, scoped_client},
-    http::{
-        after_send, authorize_headers, before_send, execute_create, headers, is_sse, read_error,
-        sse_request,
-    },
+    AuthSource, EndpointPolicy, ScopedHeaders, TransportLimits,
+    endpoint::{BoundEndpoint, IoScope, append_sse_query},
+    http::{SseConnection, SseResponse, after_send, bearer_token, before_send},
+    replay::{ReplayAttempt, establish_once},
     sse::SseReader,
 };
 
 pub(super) struct HttpModel {
     pub profile: ModelProfile,
-    endpoint: BoundEndpoint,
-    client: Client,
-    auth: Arc<dyn AuthSource>,
+    connection: SseConnection,
 }
 
 impl HttpModel {
@@ -57,27 +55,22 @@ impl HttpModel {
         }
         endpoint.target.origin = profile.route.origin.clone();
         if adapter == "google" {
-            endpoint = endpoint.with_sse_query()?;
+            append_sse_query(&mut endpoint.target.url)?;
         }
         Ok(Self {
             profile,
-            endpoint,
-            client: scoped_client(policy, Transport::Http)?,
-            auth,
+            connection: SseConnection::new(endpoint, auth, policy)?,
         })
     }
 
-    async fn request_headers(
+    fn validate_headers(
         &self,
-        request: &DispatchRequest,
-        owned: &HeaderMap,
+        auth: &ScopedHeaders,
         credentials: &[&str],
-        io: &IoScope,
-    ) -> Result<HeaderMap, DispatchError> {
-        let auth = authorize_headers(&self.endpoint, request, self.auth.as_ref(), io).await?;
+    ) -> Result<(), DispatchError> {
         let invalid_auth =
             || before_send(projection_failure("provider_credentials_scope_mismatch"));
-        if Some(auth.scope.as_str()) != self.profile.route.origin.account.as_deref() {
+        if Some(auth.account()) != self.profile.route.origin.account.as_deref() {
             return Err(invalid_auth());
         }
         let mut present = ["authorization", "x-api-key", "x-goog-api-key"]
@@ -86,15 +79,14 @@ impl HttpModel {
         let credential = present.next().filter(|name| credentials.contains(name));
         let value = credential.and_then(|name| {
             let mut values = auth.headers.get_all(name).iter();
-            let value = values.next()?.to_str().ok()?;
+            let value = values.next()?;
             if values.next().is_some() {
                 return None;
             }
             if name == "authorization" {
-                let (scheme, token) = value.split_once(' ')?;
-                scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+                bearer_token(value)
             } else {
-                Some(value)
+                value.to_str().ok()
             }
         });
         if present.next().is_some()
@@ -118,51 +110,80 @@ impl HttpModel {
         }) {
             return Err(before_send(projection_failure("protected_model_header")));
         }
-        headers(&request.prepared, &auth, owned)
+        Ok(())
     }
 
-    pub async fn dispatch(
+    pub async fn stream<D: Decoder>(
         &self,
-        request: DispatchRequest,
+        request: ModelStreamRequest,
+        admission: &dyn GenerationAdmission,
+        cancel: CancellationToken,
+        owned: &HeaderMap,
+        credentials: &[&str],
+        prepare: impl Fn(&DispatchRequest) -> Result<(Value, D), DispatchError> + Sync,
+    ) -> Result<ModelStream, EstablishError> {
+        let io = IoScope::new(self.connection.endpoint.limits, cancel.clone());
+        establish_once(
+            request,
+            cancel.clone(),
+            Transport::Http,
+            false,
+            io,
+            |request, transport, _, mut attempt| {
+                let prepare = &prepare;
+                establish_trusted(
+                    &self.profile,
+                    request,
+                    admission,
+                    cancel.clone(),
+                    transport,
+                    move |dispatch| async move {
+                        stateless(&dispatch)?;
+                        let (body, decoder) = prepare(&dispatch)?;
+                        self.dispatch(&dispatch, body, owned, credentials, decoder, &mut attempt)
+                            .await
+                    },
+                )
+            },
+        )
+        .await
+    }
+
+    async fn dispatch(
+        &self,
+        request: &DispatchRequest,
         body: Value,
         owned: &HeaderMap,
         credentials: &[&str],
         mut decoder: impl Decoder,
+        attempt: &mut ReplayAttempt,
     ) -> Result<DispatchStream, DispatchError> {
-        let io = IoScope::new(self.endpoint.limits, request.cancel.clone());
-        let headers = self
-            .request_headers(&request, owned, credentials, &io)
-            .await?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
-        let wire_request = sse_request(&self.client, &self.endpoint, headers, body)?;
-        let response = execute_create(&self.client, &request, wire_request, &io, || Ok(())).await?;
-        let status = response.status();
         let mut events = Events::new();
-        if status.is_redirection() {
-            return Err(after_send(protocol("provider_redirect_denied")));
-        }
-        if status != StatusCode::OK {
-            let bytes = read_error(response, self.endpoint.limits.error_bytes, &io)
-                .await
-                .map_err(after_send)?;
-            if let Ok(body) = serde_json::from_slice(&bytes) {
-                let _ = decoder.evidence(&body, &mut events);
+        let mut reader = match self
+            .connection
+            .send(
+                request,
+                &body,
+                owned,
+                attempt,
+                |auth| self.validate_headers(auth, credentials),
+                None::<fn() -> Result<(), SafeFailure>>,
+            )
+            .await?
+        {
+            SseResponse::Stream(reader) => reader,
+            SseResponse::Rejected(response) => {
+                let status = response.status();
+                let (body, ()) = response.read(attempt, |_, _| ()).await?;
+                return Err(rejected(status, body.as_ref(), &mut decoder));
             }
-            let code = if matches!(
-                status,
-                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
-            ) {
-                "provider_gateway_uncertain"
-            } else {
-                "provider_http_rejected"
-            };
-            return Err(observed_error(protocol(code), &events));
-        }
-        if !is_sse(&response) {
-            return Err(after_send(protocol("provider_sse_content_type")));
-        }
-        let mut reader = SseReader::new(response, io, self.endpoint.limits);
+            #[cfg(feature = "oauth")]
+            SseResponse::Unauthorized(error) => {
+                return Err(error.into_error(attempt, |body| {
+                    rejected(StatusCode::UNAUTHORIZED, body.as_ref(), &mut decoder)
+                }));
+            }
+        };
         // Skip control frames until there is something to report or a leading failure.
         while events.is_empty() {
             match read(&mut reader, &mut decoder, &mut events).await {
@@ -173,7 +194,7 @@ impl HttpModel {
                 Err(failure) => return Err(observed_error(failure, &events)),
             }
         }
-        let initial = observation(&events);
+        let initial = events.front().and_then(DispatchObservation::from_event);
         let source = futures_util::stream::unfold(
             (reader, decoder, events, false),
             |(mut reader, mut decoder, mut events, mut closed)| async move {
@@ -204,6 +225,22 @@ impl HttpModel {
         }
         Ok(opened)
     }
+}
+
+fn rejected(status: StatusCode, body: Option<&Value>, decoder: &mut impl Decoder) -> DispatchError {
+    let mut events = Events::new();
+    if let Some(body) = body {
+        let _ = decoder.evidence(body, &mut events);
+    }
+    let code = if matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        "provider_gateway_uncertain"
+    } else {
+        "provider_http_rejected"
+    };
+    observed_error(protocol(code), &events)
 }
 
 pub(super) type Events = VecDeque<ProviderEvent>;
@@ -239,26 +276,9 @@ async fn read(
     Ok(false)
 }
 
-fn observation(events: &Events) -> Option<DispatchObservation> {
-    if let Some(ProviderEvent::Metadata {
-        update,
-        usage,
-        native_effects,
-    }) = events.front()
-    {
-        Some(DispatchObservation {
-            metadata: update.clone(),
-            usage: usage.as_deref().cloned(),
-            native_effects: native_effects.clone(),
-        })
-    } else {
-        None
-    }
-}
-
 fn observed_error(failure: SafeFailure, events: &Events) -> DispatchError {
     let mut error = after_send(failure);
-    if let Some(evidence) = observation(events) {
+    if let Some(evidence) = events.front().and_then(DispatchObservation::from_event) {
         error.disposition = DispatchFailure::UncertainObserved(Box::new(evidence));
     }
     error

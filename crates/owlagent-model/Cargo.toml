@@ -12,6 +12,7 @@ categories = ["api-bindings"]
 
 [features]
 default = []
+testing = []
 oauth = []
 realtime = []
 
@@ -32,6 +33,8 @@ tokio-util.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
+# Integration tests link the normal library with its fixture API enabled.
+owlagent-model = { path = ".", features = ["testing"] }
 insta.workspace = true
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }

@@ -17,7 +17,11 @@ use reqwest::{
 
 use crate::{
     CancellationToken, ModelFuture, Transport,
-    adapters::{AuthSource, AuthorizedTarget, ScopedHeaders},
+    adapters::{
+        AuthSource, AuthorizedTarget, ScopedHeaders,
+        endpoint::{append_sse_query, exact_url},
+        google::VERTEX_DIALECT,
+    },
 };
 
 pub use rotation::{
@@ -219,6 +223,7 @@ pub struct OAuthTarget {
 impl OAuthTarget {
     /// # Errors
     /// Rejects missing account identity, unsupported transport, and unsafe URLs.
+    /// Pass the bare Vertex streaming URL; the binding adds its owned `alt=sse` query.
     pub fn new(
         origin: ProviderOrigin,
         url: &str,
@@ -230,9 +235,14 @@ impl OAuthTarget {
         {
             return Err(OAuthError::TargetDenied);
         }
+        let mut url = exact_url(url, transport, allow_loopback_cleartext)
+            .map_err(|_| OAuthError::TargetDenied)?;
+        if transport == Transport::Http && origin.api_family == VERTEX_DIALECT {
+            append_sse_query(&mut url).map_err(|_| OAuthError::TargetDenied)?;
+        }
         Ok(Self {
             origin,
-            url: exact_url(url, transport, allow_loopback_cleartext)?,
+            url,
             transport,
         })
     }
@@ -265,45 +275,6 @@ impl OAuthTarget {
             && self.origin.is_compatible_with(target.origin())
             && &self.url == target.url()
     }
-}
-
-fn exact_url(
-    raw: &str,
-    transport: Transport,
-    allow_loopback_cleartext: bool,
-) -> Result<Url, OAuthError> {
-    let denied = OAuthError::TargetDenied;
-    let (_, rest) = raw.split_once("://").ok_or(denied)?;
-    let (authority, path) = rest.split_once('/').ok_or(denied)?;
-    if authority.contains('@')
-        || raw.contains(['\\', '#', '?'])
-        || path.contains('%')
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | ".."))
-    {
-        return Err(denied);
-    }
-    let mut url = Url::parse(raw).map_err(|_| denied)?;
-    let scheme = match (transport, url.scheme()) {
-        (Transport::Http, "https") | (Transport::WebSocket, "wss") => "https",
-        (Transport::Http, "http") | (Transport::WebSocket, "ws") => "http",
-        _ => return Err(denied),
-    };
-    let host = url.host_str().ok_or(denied)?;
-    let loopback = host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if url.path().strip_prefix('/') != Some(path)
-        || (scheme == "http" && !(allow_loopback_cleartext && loopback))
-    {
-        return Err(denied);
-    }
-    url.set_scheme(scheme).map_err(|()| denied)?;
-    Ok(url)
 }
 
 /// The opt-in OAuth implementation of [`AuthSource`].
@@ -377,6 +348,10 @@ pub(crate) struct RecoveryTicket {
 }
 
 impl RecoveryTicket {
+    pub(crate) fn account(&self) -> &str {
+        &self.owner.scope().account
+    }
+
     pub(crate) fn note_rejection(&self) {
         self.owner.note_access_rejection(self.generation);
     }

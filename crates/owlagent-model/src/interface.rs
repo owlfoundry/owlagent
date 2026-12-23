@@ -251,6 +251,24 @@ pub struct DispatchObservation {
     pub native_effects: Vec<NativeEffectEvidence>,
 }
 
+impl DispatchObservation {
+    pub(crate) fn from_event(event: &ProviderEvent) -> Option<Self> {
+        let ProviderEvent::Metadata {
+            update,
+            usage,
+            native_effects,
+        } = event
+        else {
+            return None;
+        };
+        Some(Self {
+            metadata: update.clone(),
+            usage: usage.as_deref().cloned(),
+            native_effects: native_effects.clone(),
+        })
+    }
+}
+
 /// Positive evidence for establishment failure. A generic timeout or lost ACK is `Uncertain`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DispatchFailure {

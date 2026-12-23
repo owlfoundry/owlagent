@@ -501,8 +501,8 @@ fn validate_payload(name: &str, raw: &RawValue, mode: Mode) -> Result<Value, Pro
     Ok(value)
 }
 
-// Parse only after route and budget admission. Decode object fields through RawValue so
-// even arbitrary-precision numeric markers in user-supplied objects stay ordinary keys.
+// Parse only after route and budget admission. Retain raw fields until duplicate and
+// nesting checks have run, independently of the Host’s serde_json feature selection.
 fn checked_json(raw: &RawValue, depth: usize) -> Result<Value, ProtocolError> {
     if depth >= MAX_JSON_DEPTH {
         return Err(ProtocolError::Payload);

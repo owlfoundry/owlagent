@@ -3,9 +3,12 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
-use owlagent_core::{ModelCostInput, ModelCostQuote, PricingCatalog, evaluate_cost};
+use owlagent_core::{
+    Content, InputId, InputKey, InputSource, ModelCostInput, ModelCostQuote, PricingCatalog,
+    evaluate_cost,
+};
 use owlagent_harness::{
-    HarnessBuilder,
+    Agent, HarnessBuilder, RunInput,
     capability::{CapabilityId, CapabilityState, ResourceRequirement},
     composition::{
         BuildError, MODEL_COST_CAPABILITY_ID, ModelCostCapability, ModelCostPolicy,
@@ -201,12 +204,37 @@ async fn typed_and_erased_share_the_contract_and_dependency_boundary() {
     assert_eq!(validations.load(SeqCst), 4);
 }
 
+#[tokio::test]
+async fn string_output_defaults_to_text_and_runs() {
+    let agent = Agent::<(), String>::builder("default-text")
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    assert_eq!(agent.definition().output_schema(), &OutputSchema::Text);
+    let input = RunInput {
+        key: InputKey {
+            source: InputSource::new("test"),
+            input_id: InputId::new("input"),
+        },
+        content: vec![Content::Text("hello".into())],
+    };
+    let result = agent
+        .run((), input, bindings("default-text"), RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert!(result.output.is_some());
+}
+
 #[test]
 fn cost_and_output_slots_reject_absence_and_conflicts() {
     let builder = || HarnessBuilder::<(), String>::new("slot-test");
     let policy = || ModelCostPolicy::Disabled;
     assert_eq!(
-        builder().cost_policy(policy()).build().err(),
+        HarnessBuilder::<(), Value>::new("slot-test")
+            .cost_policy(policy())
+            .build()
+            .err(),
         Some(BuildError::OutputContracts(0))
     );
     assert_eq!(

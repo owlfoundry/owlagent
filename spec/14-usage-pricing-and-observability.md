@@ -280,7 +280,8 @@ usage intact and does not fail the Run. Host settlement is a separate decision.
 
 ## Context measurements
 
-`ContextBreakdown` uses `text_characters_v1` on the final model-neutral request projection.
+`ContextBreakdown` uses `TextCharacters` (`text_characters_v1` on the wire) on the final
+model-neutral request projection.
 Count Unicode scalar values in each delivered text occurrence, including whitespace, before
 provider-specific framing or escaping. For structured textual arguments and results count the
 compact projected JSON once. Assign each occurrence to one group by provenance:

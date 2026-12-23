@@ -75,8 +75,7 @@ fn schema_fixtures_are_deterministic_valid_and_bounded() {
         generate_schema_value(&json!({"oneOf":[{"const":2},{"const":2.0}]}), 0),
         Err(SchemaFixtureError::NoFixture)
     );
-    let exact: Value =
-        serde_json::from_str(r#"{"minimum":0.1000000000000000000001,"const":0.1}"#).unwrap();
+    let exact = json!({"minimum": 0.1_f64.next_up(), "const": 0.1});
     assert_eq!(
         generate_schema_value(&exact, 0),
         Err(SchemaFixtureError::NoFixture)

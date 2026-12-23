@@ -582,6 +582,20 @@ pub struct ModelUsageRecord {
     pub context: Option<ContextBreakdown>,
 }
 
+impl ModelUsageRecord {
+    /// Compare generation attribution once the contribution key matches.
+    #[must_use]
+    pub fn same_attribution(&self, other: &Self) -> bool {
+        self.call_id == other.call_id
+            && self.provider == other.provider
+            && self.model == other.model
+            && self.selected_model_id == other.selected_model_id
+            && self.lineage_id == other.lineage_id
+            && self.source == other.source
+            && self.tool == other.tool
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageScope {
@@ -661,14 +675,7 @@ impl UsageSnapshot {
                 std::cmp::Ordering::Equal if &record == prior => return Ok(false),
                 std::cmp::Ordering::Equal => return Err(UsageMergeError::ConflictingRevision),
                 std::cmp::Ordering::Greater => {
-                    if record.call_id != prior.call_id
-                        || record.lineage_id != prior.lineage_id
-                        || record.source != prior.source
-                        || record.tool != prior.tool
-                        || record.provider != prior.provider
-                        || record.model != prior.model
-                        || record.selected_model_id != prior.selected_model_id
-                    {
+                    if !record.same_attribution(prior) {
                         return Err(UsageMergeError::ConflictingAttribution);
                     }
                 }
@@ -736,7 +743,8 @@ impl io::Write for SnapshotBytes {
 #[serde(rename_all = "snake_case")]
 pub enum ContextMeasurementMethod {
     #[default]
-    TextCharactersV1,
+    #[serde(rename = "text_characters_v1")]
+    TextCharacters,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

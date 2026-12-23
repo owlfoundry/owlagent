@@ -10,15 +10,12 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::{
     CancellationToken, EstablishError, GenerationAdmission, Model, ModelFuture, ModelProfile,
-    ModelStream, ModelStreamRequest, Transport, interface::establish_trusted,
-    projection::projection_failure,
+    ModelStream, ModelStreamRequest, projection::projection_failure,
 };
 
-use super::{
-    AuthSource, EndpointPolicy, TransportLimits,
-    generate::{HttpModel, stateless},
-    http::before_send,
-};
+use super::{AuthSource, EndpointPolicy, TransportLimits, generate::HttpModel, http::before_send};
+
+pub(crate) const VERTEX_DIALECT: &str = "google-vertex";
 
 #[derive(Clone)]
 pub enum GoogleDeployment {
@@ -106,7 +103,7 @@ impl GoogleGenerateContent {
                     format!(
                         "v1/projects/{project}/locations/{location}/publishers/google/models/{model}"
                     ),
-                    "google-vertex",
+                    VERTEX_DIALECT,
                 )
             }
         };
@@ -170,25 +167,22 @@ impl Model for GoogleGenerateContent {
         admission: &'a dyn GenerationAdmission,
         cancel: CancellationToken,
     ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
-        Box::pin(establish_trusted(
-            self.profile(),
+        let credentials = if self.deployment.is_vertex() {
+            &["authorization"]
+        } else {
+            &["x-goog-api-key"]
+        };
+        Box::pin(self.model.stream(
             request,
             admission,
             cancel,
-            Transport::Http,
-            move |dispatch| async move {
-                stateless(&dispatch)?;
+            &self.headers,
+            credentials,
+            |dispatch| {
                 let body = lower::request(&dispatch.prepared, &self.deployment, &self.options)
                     .map_err(before_send)?;
-                let decoder = decode::GoogleDecoder::new(&dispatch, self.deployment.is_vertex());
-                let credential = if self.deployment.is_vertex() {
-                    &["authorization"]
-                } else {
-                    &["x-goog-api-key"]
-                };
-                self.model
-                    .dispatch(dispatch, body, &self.headers, credential, decoder)
-                    .await
+                let decoder = decode::GoogleDecoder::new(dispatch, self.deployment.is_vertex());
+                Ok((body, decoder))
             },
         ))
     }

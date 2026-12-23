@@ -1,19 +1,19 @@
 use std::collections::BTreeSet;
 
-use reqwest::{
-    Response, StatusCode,
-    header::{AUTHORIZATION, HeaderMap, WWW_AUTHENTICATE},
-};
+use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{
     DispatchError, DispatchFailure,
     oauth::{OAuthError, RecoveryTicket},
 };
 
-use super::super::http::{after_send, read_error};
-use super::{Decoder, Frame, events::Events, rejection, replay::ReplayAttempt};
+use super::{
+    google::VERTEX_DIALECT,
+    http::{HttpRejection, non_consumption_envelope},
+    replay::ReplayAttempt,
+};
 
 /// One bounded OAuth API rejection. It never becomes a stream frame or public error body.
 pub(super) struct Unauthorized {
@@ -25,32 +25,22 @@ pub(super) struct Unauthorized {
 
 impl Unauthorized {
     pub(super) async fn read(
-        response: Response,
-        limit: usize,
+        response: HttpRejection,
         attempt: &ReplayAttempt,
         replayable_body: bool,
         ticket: RecoveryTicket,
-        sent_headers: &HeaderMap,
+        dialect: &str,
     ) -> Result<Box<Self>, DispatchError> {
         let challenged = invalid_token_challenge(response.headers());
-        let bytes = read_error(response, limit, &attempt.io)
-            .await
-            .map_err(after_send)?;
-        let mut body: Option<Value> = serde_json::from_slice(&bytes).ok();
-        let invalid_token = challenged
-            && (bytes.is_empty()
-                || body
-                    .as_ref()
-                    .is_some_and(|value| authentication_envelope(value, &bytes)));
-        if invalid_token {
-            body = None;
-        } else if let Some(body) = &mut body {
-            for token in attempt.presented_tokens(sent_headers.get(AUTHORIZATION)) {
-                redact_echo(body, token);
-            }
-        }
+        let (body, invalid_token) = response
+            .read(attempt, |body, bytes| {
+                challenged
+                    && (bytes.is_empty()
+                        || body.is_some_and(|value| authentication_envelope(value, bytes, dialect)))
+            })
+            .await?;
         Ok(Box::new(Self {
-            body,
+            body: if invalid_token { None } else { body },
             invalid_token,
             replayable_body,
             ticket,
@@ -59,8 +49,8 @@ impl Unauthorized {
 
     pub(super) fn into_error(
         self,
-        decoder: &mut Decoder,
         attempt: &ReplayAttempt,
+        rejected: impl FnOnce(Option<Value>) -> DispatchError,
     ) -> DispatchError {
         if self.invalid_token {
             self.ticket.note_rejection();
@@ -74,45 +64,7 @@ impl Unauthorized {
             }
             return error;
         }
-        let mut error = rejection::error(Some(StatusCode::UNAUTHORIZED), None, None);
-        if let Some(Value::Object(mut body)) = self.body {
-            preserve_observation_fields(&mut body, matches!(decoder, Decoder::Chat(_)));
-            body.insert("type".into(), Value::String("error".into()));
-            let mut events = Events::new();
-            decoder.decode(Frame::Json(Value::Object(body)), &mut events);
-            if let Some(observed) = super::observation(&events) {
-                error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
-            }
-        }
-        error
-    }
-}
-
-fn preserve_observation_fields(body: &mut Map<String, Value>, chat: bool) {
-    if body.get("id").is_none_or(Value::is_null)
-        && let Some(id) = body.remove("response_id")
-    {
-        body.insert("id".into(), id);
-    }
-    let Some(Value::Object(mut nested)) = body.remove("response") else {
-        return;
-    };
-    // Responses decodes a nested response; Chat decodes the outer envelope.
-    // A gateway can report usage beside a nested ID, or vice versa.
-    let (target, source) = if chat {
-        (&mut *body, &mut nested)
-    } else {
-        (&mut nested, &mut *body)
-    };
-    for field in ["id", "usage", "model", "service_tier", "output"] {
-        if target.get(field).is_none_or(Value::is_null)
-            && let Some(value) = source.remove(field)
-        {
-            target.insert(field.into(), value);
-        }
-    }
-    if !chat {
-        body.insert("response".into(), Value::Object(nested));
+        rejected(self.body)
     }
 }
 
@@ -243,7 +195,8 @@ enum AuthenticationRejection {
 
 #[derive(Deserialize)]
 struct AuthenticationDetails {
-    code: Option<String>,
+    code: Option<Value>,
+    status: Option<String>,
     #[serde(rename = "type")]
     _kind: Option<String>,
     #[serde(rename = "message")]
@@ -256,12 +209,12 @@ struct AuthenticationDetails {
     _uri: Option<String>,
 }
 
-fn authentication_envelope(value: &Value, bytes: &[u8]) -> bool {
+fn authentication_envelope(value: &Value, bytes: &[u8], dialect: &str) -> bool {
     // Serde also accepts positional arrays for structs; these are not OAuth error objects.
     if !matches!(
         value.get("error"),
         Some(Value::String(_) | Value::Object(_))
-    ) || !rejection::non_consumption_envelope(bytes)
+    ) || !non_consumption_envelope(bytes)
     {
         return false;
     }
@@ -270,21 +223,16 @@ fn authentication_envelope(value: &Value, bytes: &[u8]) -> bool {
     };
     match envelope.error {
         AuthenticationRejection::Code(code) => code == "invalid_token",
-        AuthenticationRejection::Details(details) => details.code.as_deref().is_none_or(|code| {
-            matches!(code, "invalid_token" | "invalid_api_key" | "token_expired")
-        }),
-    }
-}
-
-fn redact_echo(value: &mut Value, token: &str) {
-    match value {
-        Value::String(text) if text.contains(token) => *value = Value::Null,
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|value| redact_echo(value, token)),
-        Value::Object(fields) => fields
-            .values_mut()
-            .for_each(|value| redact_echo(value, token)),
-        _ => (),
+        AuthenticationRejection::Details(details) => match details.code {
+            None => true,
+            Some(Value::String(code)) => matches!(
+                code.as_str(),
+                "invalid_token" | "invalid_api_key" | "token_expired"
+            ),
+            Some(Value::Number(code)) if dialect == VERTEX_DIALECT => {
+                code.as_u64() == Some(401) && details.status.as_deref() == Some("UNAUTHENTICATED")
+            }
+            _ => false,
+        },
     }
 }
