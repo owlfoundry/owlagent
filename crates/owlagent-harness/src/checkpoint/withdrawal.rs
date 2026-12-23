@@ -151,7 +151,8 @@ impl WithdrawalCandidate {
     }
 
     /// Pin the successor's references, attempt one atomic claim, and reconcile only the
-    /// original cut if its ACK is missing. Unknown retains the pin and requires Host fencing.
+    /// original cut when it cannot prove the outcome locally. A duplicate can share the
+    /// pin with a committed or in-flight claim, so only a definite rejection releases it.
     pub async fn claim(
         self,
         sink: &dyn BoundarySink,
@@ -161,7 +162,9 @@ impl WithdrawalCandidate {
         const BUDGET: Duration = Duration::from_secs(5);
         let deadline = TokioInstant::from_std(deadline).min(TokioInstant::now() + BUDGET);
         let pin = blobs::pin_id(self.cut.cut_id());
-        if !self.cut.refs().is_empty() {
+        let verified = if self.cut.refs().is_empty() {
+            true
+        } else {
             let Some(store) = store else {
                 return Publication::Rejected(invalid());
             };
@@ -172,27 +175,32 @@ impl WithdrawalCandidate {
                 // No CAS is issued, even if the store did not report the pin's outcome.
                 return Publication::Rejected(invalid());
             }
-            if !matches!(
+            matches!(
                 timeout_at(deadline, blobs::verify_refs(Some(store), self.cut.refs())).await,
                 Ok(Ok(()))
-            ) {
-                let _ = timeout_at(TokioInstant::now() + BUDGET, store.release_pin(&pin)).await;
-                return Publication::Rejected(state_failure("checkpoint_blob_failed"));
-            }
-        }
-        let result = checked(
-            timeout_at(deadline, sink.claim_withdrawal(&self))
-                .await
-                .ok(),
-            &self.cut,
-        );
-        let result = if matches!(result, Publication::Unknown(_)) {
+            )
+        };
+        let result = if verified {
             checked(
-                timeout_at(deadline, sink.reconcile(self.cut.clone()))
+                timeout_at(deadline, sink.claim_withdrawal(&self))
                     .await
                     .ok(),
                 &self.cut,
             )
+        } else {
+            // Local verification cannot authorize a write or rule out another exact claim.
+            Publication::Unknown(state_failure("checkpoint_blob_failed"))
+        };
+        let result = if matches!(result, Publication::Unknown(_)) {
+            match checked(
+                timeout_at(deadline, sink.reconcile(self.cut.clone()))
+                    .await
+                    .ok(),
+                &self.cut,
+            ) {
+                Publication::Unknown(_) => result,
+                resolved => resolved,
+            }
         } else {
             result
         };

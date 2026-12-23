@@ -693,7 +693,10 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
         testing::BlobFault,
     };
     use owlagent_model::{DispatchError, DispatchFailure, Support, testing::Turn};
-    use owlagent_storage::StoreError;
+    use owlagent_storage::{
+        StoreError,
+        state::{PinId, StateBlobStore},
+    };
 
     let (mut barrier, waiter) = StepBarrier::pair();
     let mut first = argument_turn("work", &json!({}));
@@ -799,22 +802,26 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
     let store = checkpoints.blobs();
     let offer_count = checkpoints.offers().len();
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    for (id, fault) in [
-        ("neighbor-corrupt", BlobFault::Corrupt),
-        ("neighbor-denied", BlobFault::Load(StoreError::Denied)),
-    ] {
-        let (proof, selection) = checkpoints
-            .prove_withdrawal(&cut, &target.input, &successor)
-            .unwrap();
-        let candidate = cut
-            .without_input(&target.input, proof, &selection, CutId::new(id), 1)
-            .unwrap();
-        store.fault_next(fault);
-        let publication = candidate
+    let contender = || {
+        withdrawal
+            .clone()
             .claim(checkpoints.as_ref(), Some(store.as_ref()), deadline)
-            .await;
+    };
+    let pin = |cut: &CutId| PinId::new(format!("owlagent.checkpoint:{}", cut.as_str()));
+    let successor_pin = pin(withdrawal.cut().cut_id());
+    let pin_is_live = || {
         assert!(
-            matches!(&publication, Publication::Rejected(failure) if failure.code == "checkpoint_blob_failed"),
+            !store
+                .retired()
+                .iter()
+                .any(|retired| retired == successor_pin.as_str())
+        );
+    };
+    for fault in [BlobFault::Corrupt, BlobFault::Load(StoreError::Denied)] {
+        store.fault_next(fault);
+        let publication = contender().await;
+        assert!(
+            matches!(&publication, Publication::Unknown(failure) if failure.code == "checkpoint_blob_failed"),
             "{fault:?}: {publication:?}"
         );
         assert_eq!(checkpoints.offers().len(), offer_count);
@@ -827,16 +834,40 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
                 .prove_withdrawal(&cut, &target.input, &successor)
                 .is_ok()
         );
-        assert!(store.retired().iter().any(|pin| pin.ends_with(id)));
+        pin_is_live();
     }
     let cold: CheckpointCandidate =
         serde_json::from_slice(&serde_json::to_vec(withdrawal.cut()).unwrap()).unwrap();
-    assert!(matches!(
-        withdrawal
-            .claim(checkpoints.as_ref(), Some(store.as_ref()), deadline)
-            .await,
-        Publication::Committed(_)
-    ));
+    checkpoints.fault_next(BoundaryKind::ReadyForModel, CutFault::Pause);
+    let (committed, ()) = tokio::join!(contender(), async {
+        timeout(Duration::from_secs(2), checkpoints.wait_for_pause())
+            .await
+            .unwrap();
+        store.fault_next(BlobFault::Load(StoreError::Denied));
+        assert!(
+            matches!(contender().await, Publication::Unknown(failure) if failure.code == "checkpoint_blob_failed")
+        );
+        assert_eq!(checkpoints.offers().len(), offer_count + 1);
+        pin_is_live();
+        checkpoints.resume_publish();
+    });
+    assert!(matches!(committed, Publication::Committed(_)));
+    store.fault_next(BlobFault::Load(StoreError::Denied));
+    assert_eq!(contender().await, committed);
+    assert_eq!(checkpoints.offers().len(), offer_count + 1);
+    pin_is_live();
+    store.release_pin(&pin(cut.cut_id())).await.unwrap();
+    store.sweep_unreferenced().await.unwrap();
+    let removed = cut
+        .refs()
+        .iter()
+        .find(|reference| !cold.refs().contains(reference))
+        .unwrap();
+    assert_eq!(store.load(removed).await, Err(StoreError::Unavailable));
+    assert_eq!(
+        store.load(&cold.refs()[0]).await.unwrap().as_ref(),
+        b"different retained bytes"
+    );
     let (mut opened, waiter) = StepBarrier::pair();
     let next = std::iter::once(Step::Pause(waiter))
         .chain(text("restored"))
