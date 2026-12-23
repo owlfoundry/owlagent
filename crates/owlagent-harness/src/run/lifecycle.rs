@@ -50,6 +50,7 @@ pub struct CleanupIssue {
 pub struct RunOutcome {
     identity: RunIdentity,
     disposition: RunDisposition,
+    cancelled_entry_failure: Option<SafeFailure>,
     cleanup_issues: Vec<CleanupIssue>,
     state: CapabilityState,
     participants: PostRunParticipants,
@@ -64,6 +65,12 @@ impl RunOutcome {
     pub fn disposition(&self) -> &RunDisposition {
         &self.disposition
     }
+    /// Additional failure reported by an entry hook while the Run was cancelling.
+    #[must_use]
+    pub fn cancelled_entry_failure(&self) -> Option<&SafeFailure> {
+        self.cancelled_entry_failure.as_ref()
+    }
+
     #[must_use]
     pub fn cleanup_issues(&self) -> &[CleanupIssue] {
         &self.cleanup_issues
@@ -152,16 +159,14 @@ impl BoundRun {
             &mut bindings.resources,
             configuration.limits().allowed_hosts.as_ref(),
         )?;
-        // Work on a detached candidate. No binding callback can see a partially staged view.
-        let mut state = previous.clone();
-        for (index, _) in &selected {
-            check()?;
+        let codecs = selected.iter().filter_map(|(index, _)| {
             let capability = &core.capabilities[*index];
-            if let Some(codec) = &capability.codec {
-                state.stage_owner(&capability.id, codec)?;
-            }
-        }
-        check()?;
+            capability
+                .codec
+                .as_ref()
+                .map(|codec| (&capability.id, codec))
+        });
+        let state = previous.stage(codecs, check)?;
         let dependencies = bindings.dependencies.take().unwrap_or_else(|| {
             core.default_dependencies
                 .as_ref()
@@ -210,6 +215,7 @@ impl BoundRun {
         let deadline = self.live.configuration.limits().deadline;
         let token = &self.live.cancellation;
         let mut entered = 0;
+        let mut cancelled_entry_failure = None;
         let disposition = loop {
             if let Err(error) = check_running(token, deadline) {
                 break setup_interrupted(token, error);
@@ -237,12 +243,18 @@ impl BoundRun {
                 biased;
                 result = owner.hooks.on_run_enter(context) => match result {
                     Ok(()) => entered += 1,
+                    Err(error) if token.is_cancelled() => {
+                        cancelled_entry_failure = Some(error);
+                        break RunDisposition::Cancelled;
+                    }
                     Err(error) => break RunDisposition::Failed(error),
                 },
                 error = interrupted(token, deadline) => break setup_interrupted(token, error),
             }
         };
-        Err(Box::new(self.finish(entered, disposition).await))
+        let mut outcome = self.finish(entered, disposition).await;
+        outcome.cancelled_entry_failure = cancelled_entry_failure;
+        Err(Box::new(outcome))
     }
 
     async fn finish(mut self, entered: usize, mut disposition: RunDisposition) -> RunOutcome {
@@ -300,6 +312,7 @@ impl BoundRun {
         RunOutcome {
             identity: self.live.identity,
             disposition,
+            cancelled_entry_failure: None,
             cleanup_issues,
             state: self.state,
             participants: self.participants,

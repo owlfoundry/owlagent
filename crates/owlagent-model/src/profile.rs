@@ -72,7 +72,9 @@ macro_rules! capabilities {
         }
 
         impl ModelCapabilities {
-            pub(crate) fn is_narrower_than(&self, other: &Self) -> bool {
+            /// Checks whether this profile claims only support and limits allowed by `other`.
+            #[must_use]
+            pub fn is_narrower_than(&self, other: &Self) -> bool {
                 true $(&& (self.$flag != Support::Yes || other.$flag == Support::Yes))+
                     $(&& self.$set.as_ref().is_none_or(|selected| selected.is_empty() || other.$set.as_ref().is_some_and(|bound| selected.is_subset(bound))))+
                     $(&& other.$bound.is_none_or(|bound| self.$bound.is_some_and(|selected| selected <= bound)))+

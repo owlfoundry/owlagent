@@ -123,9 +123,19 @@ impl<'a> ModelBinding<'a> {
                 "The bound model adapter does not serve the selected route.",
             ));
         }
+        let profile = profile.narrowed(profile_limits);
+        if !profile
+            .capabilities
+            .is_narrower_than(&concrete.capabilities)
+        {
+            return Err(binding_failure(
+                "model_adapter_profile_mismatch",
+                "The selected profile exceeds the bound model adapter's capabilities.",
+            ));
+        }
         Ok(BoundModel {
             model: self.model,
-            profile: profile.narrowed(profile_limits),
+            profile,
         })
     }
 }

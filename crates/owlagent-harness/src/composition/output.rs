@@ -90,9 +90,18 @@ impl ErasedOutputContract {
 }
 
 /// One schema, decoder and validator for both typed and erased callers.
+///
+/// The erased decoder returns the exact registered type.
+///
+/// ```compile_fail
+/// use owlagent_harness::composition::OutputContract;
+/// fn widen_output(value: OutputContract<for<'a> fn(&'a str)>) -> OutputContract<fn(&'static str)> {
+///     value
+/// }
+/// ```
 pub struct OutputContract<O> {
     pub(crate) erased: ErasedOutputContract,
-    marker: PhantomData<fn() -> O>,
+    marker: PhantomData<fn(O) -> O>,
 }
 
 impl<O: Any + Send + Sync> OutputContract<O> {

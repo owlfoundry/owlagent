@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use owlagent_core::{BlobIntegrity, BlobRef, BytesValue, SafeFailure};
 use owlagent_harness::{
@@ -288,7 +288,7 @@ impl PostRunParticipant for RecordedPostRun {
     }
 }
 
-fn participant(id: &'static str, action: PostAction, events: &Events) -> Arc<TestCapability> {
+fn post_run_owner(id: &'static str, action: PostAction, events: &Events) -> TestCapability {
     let mut owner = TestCapability::new(id, events);
     let events = events.clone();
     owner.bind = Some(Box::new(move |_| {
@@ -298,7 +298,86 @@ fn participant(id: &'static str, action: PostAction, events: &Events) -> Arc<Tes
             events: events.clone(),
         }))
     }));
-    Arc::new(owner)
+    owner
+}
+
+fn participant(id: &'static str, action: PostAction, events: &Events) -> Arc<TestCapability> {
+    Arc::new(post_run_owner(id, action, events))
+}
+
+#[tokio::test]
+async fn cooperative_entry_cancellation_unwinds_without_a_post_run_session() {
+    let events = Events::default();
+    let token = CancellationToken::new();
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let mut a = post_run_owner("a", PostAction::Ok, &events);
+    a.exit = Some(Box::new(|cx, disposition| {
+        Box::pin(async move {
+            assert_eq!(disposition, &RunDisposition::Cancelled);
+            assert!(!cx.cancellation().is_cancelled());
+            Ok(())
+        })
+    }));
+    let mut b = TestCapability::new("b", &events);
+    b.enter = Some(Box::new({
+        let waiting = waiting.clone();
+        let events = events.clone();
+        move |cx| {
+            let (waiting, events) = (waiting.clone(), events.clone());
+            Box::pin(async move {
+                waiting.notify_one();
+                cx.cancellation().cancelled().await;
+                events.push("b:partial_cleanup");
+                Err(failure("entry_interrupted"))
+            })
+        }
+    }));
+    let agent = text_builder()
+        .capability(Arc::new(a))
+        .capability(Arc::new(b))
+        .capability(Arc::new(TestCapability::new("c", &events)))
+        .build()
+        .unwrap();
+    let run = RunBindings::new(
+        identity("cooperative-cancel"),
+        ModelBinding::new(Arc::new(TestModel::new()), EgressPolicy::LocalOnly),
+        Arc::new(|_, _| true),
+        token.clone(),
+    );
+    let staged = TestRunContext::bind(
+        agent.definition(),
+        run,
+        RunOverrides::default(),
+        &CapabilityState::default(),
+    )
+    .unwrap();
+    let (entered, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(staged.enter(), async {
+            waiting.notified().await;
+            token.cancel();
+        })
+    })
+    .await
+    .unwrap();
+    let (outcome, session) = entered.err().unwrap().settle(true);
+    assert_eq!(outcome.disposition(), &RunDisposition::Cancelled);
+    assert_eq!(
+        outcome.cancelled_entry_failure(),
+        Some(&failure("entry_interrupted"))
+    );
+    assert!(session.is_none());
+    assert_eq!(
+        events.get(),
+        [
+            "bind:a",
+            "bind:b",
+            "bind:c",
+            "enter:a",
+            "enter:b",
+            "b:partial_cleanup",
+            "exit:a"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -448,4 +527,144 @@ fn successful_migration_is_validated_before_a_binding_sees_it() {
         events.get(),
         ["migrate:migrated", "validate:migrated", "bind:migrated"]
     );
+}
+
+fn shared_reference() -> BlobRef {
+    BlobRef {
+        locator: "private/shared".into(),
+        expected_len: 4,
+        integrity: BlobIntegrity::Sha256("a".repeat(64)),
+    }
+}
+
+#[test]
+fn envelope_requires_consistent_references_across_owners() {
+    let reference = shared_reference();
+    let mut a = namespace("a", 1, "");
+    a.payload = BytesValue::Ref(reference.clone());
+    let mut b = namespace("b", 2, "");
+    b.refs.push(reference);
+    let consistent = CapabilityState::new([a.clone(), b.clone()]).unwrap();
+    assert_eq!(consistent.get(&a.id), Some(&a));
+    assert_eq!(consistent.get(&b.id), Some(&b));
+
+    b.refs[0].expected_len += 1;
+    assert!(matches!(
+        CapabilityState::new([a.clone(), b.clone()]),
+        Err(owlagent_harness::capability::StateEnvelopeError::InvalidReferences),
+    ));
+    let encoded = serde_json::to_value([a, b]).unwrap();
+    assert!(serde_json::from_value::<CapabilityState>(encoded).is_err());
+}
+
+struct MigrateReference(BlobRef);
+
+impl StateCodec for MigrateReference {
+    fn version(&self) -> u32 {
+        2
+    }
+
+    fn validate(&self, _: &Namespace) -> Result<(), SafeFailure> {
+        Ok(())
+    }
+
+    fn migrate(&self, original: &Namespace) -> Result<Namespace, SafeFailure> {
+        let mut replacement = original.clone();
+        replacement.version = 2;
+        replacement.payload = BytesValue::Ref(self.0.clone());
+        Ok(replacement)
+    }
+}
+
+#[test]
+fn migrated_references_must_match_the_complete_staged_snapshot() {
+    let events = Events::default();
+    let reference = shared_reference();
+    let changed = BlobRef {
+        integrity: BlobIntegrity::Sha256("b".repeat(64)),
+        ..reference.clone()
+    };
+    let mut a = namespace("a", 1, "");
+    a.payload = BytesValue::Ref(reference.clone());
+    let mut b = namespace("b", 1, "");
+    b.payload = BytesValue::Ref(reference);
+    let previous = CapabilityState::new([a.clone(), b.clone()]).unwrap();
+    let migrator = |id| {
+        let mut owner = TestCapability::new(id, &events);
+        owner.codec = Some(Arc::new(MigrateReference(changed.clone())));
+        Arc::new(owner)
+    };
+    let bind = |agent: &owlagent_harness::Agent| {
+        TestRunContext::bind(
+            agent.definition(),
+            bindings("ref-staging"),
+            RunOverrides::default(),
+            &previous,
+        )
+    };
+    let only_a = text_builder().capability(migrator("a")).build().unwrap();
+    assert_eq!(
+        bind(&only_a).err().unwrap().code,
+        "invalid_state_references"
+    );
+    assert_eq!(events.get(), Vec::<String>::new()); // No binding observes the conflicting candidate.
+    assert_eq!(previous.get(&a.id), Some(&a));
+    assert_eq!(previous.get(&b.id), Some(&b));
+
+    let both = text_builder()
+        .capability(migrator("a"))
+        .capability(migrator("b"))
+        .build()
+        .unwrap();
+    let staged = bind(&both).unwrap();
+    for value in staged.state().namespaces() {
+        assert_eq!(value.version, 2);
+        assert_eq!(value.payload, BytesValue::Ref(changed.clone()));
+    }
+    assert_eq!(events.get(), ["bind:a", "bind:b"]);
+}
+
+#[tokio::test]
+async fn a_conflicting_single_write_keeps_the_previous_namespace() {
+    let events = Events::default();
+    let reference = shared_reference();
+    let mut inactive = namespace("inactive", 44, "");
+    inactive.payload = BytesValue::Ref(reference.clone());
+    let mut active = namespace("active", 2, "original");
+    active.refs.push(reference);
+    let mut owner = TestCapability::new("active", &events);
+    owner.codec = Some(Arc::new(Codec::new(&events)));
+    owner.enter = Some(Box::new(|mut cx| {
+        Box::pin(async move {
+            let original = cx.state().unwrap().clone();
+            let mut conflict = original.clone();
+            conflict.refs[0].integrity = BlobIntegrity::Sha256("b".repeat(64));
+            assert_eq!(
+                cx.write_state(conflict).unwrap_err().code,
+                "invalid_state_references"
+            );
+            assert_eq!(cx.state(), Some(&original));
+            let mut valid = original;
+            valid.payload = BytesValue::Inline("updated".into());
+            cx.write_state(valid)
+        })
+    }));
+    let previous = CapabilityState::new([inactive.clone(), active.clone()]).unwrap();
+    let agent = text_builder().capability(Arc::new(owner)).build().unwrap();
+    let result = TestRunContext::bind(
+        agent.definition(),
+        bindings("ref-write"),
+        RunOverrides::default(),
+        &previous,
+    )
+    .unwrap()
+    .enter()
+    .await
+    .unwrap()
+    .exit(RunDisposition::Completed)
+    .await;
+    assert_eq!(result.outcome().state().get(&inactive.id), Some(&inactive));
+    assert_eq!(previous.get(&active.id), Some(&active));
+    active.payload = BytesValue::Inline("updated".into());
+    assert_eq!(result.outcome().state().get(&active.id), Some(&active));
 }

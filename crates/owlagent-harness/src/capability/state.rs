@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
+    iter::once,
     sync::Arc,
 };
 
@@ -29,7 +30,7 @@ pub enum StateEnvelopeError {
     EmptyOwner,
     #[error("duplicate capability state namespace {0:?}")]
     Duplicate(CapabilityId),
-    #[error("a namespace declares an empty blob locator or conflicting references to one locator")]
+    #[error("state declares an empty blob locator or conflicting references to one locator")]
     InvalidReferences,
 }
 
@@ -41,24 +42,23 @@ impl Namespace {
         };
         payload.into_iter().chain(&self.refs)
     }
+}
 
-    fn check_structure(&self) -> Result<(), StateEnvelopeError> {
-        if self.id.as_str().is_empty() {
-            return Err(StateEnvelopeError::EmptyOwner);
+fn check_references<'a>(
+    namespaces: impl IntoIterator<Item = &'a Namespace>,
+) -> Result<(), StateEnvelopeError> {
+    let mut locators = BTreeMap::new();
+    for reference in namespaces.into_iter().flat_map(Namespace::blob_refs) {
+        if reference.locator.is_empty() {
+            return Err(StateEnvelopeError::InvalidReferences);
         }
-        let mut locators = BTreeMap::new();
-        for reference in self.blob_refs() {
-            if reference.locator.is_empty() {
-                return Err(StateEnvelopeError::InvalidReferences);
-            }
-            if let Some(previous) = locators.insert(reference.locator.as_str(), reference)
-                && previous != reference
-            {
-                return Err(StateEnvelopeError::InvalidReferences);
-            }
+        if let Some(previous) = locators.insert(reference.locator.as_str(), reference)
+            && previous != reference
+        {
+            return Err(StateEnvelopeError::InvalidReferences);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 impl CapabilityState {
@@ -67,7 +67,9 @@ impl CapabilityState {
     pub fn new(entries: impl IntoIterator<Item = Namespace>) -> Result<Self, StateEnvelopeError> {
         let mut namespaces = BTreeMap::new();
         for namespace in entries {
-            namespace.check_structure()?;
+            if namespace.id.as_str().is_empty() {
+                return Err(StateEnvelopeError::EmptyOwner);
+            }
             match namespaces.entry(namespace.id.clone()) {
                 Entry::Vacant(entry) => {
                     entry.insert(namespace);
@@ -77,6 +79,7 @@ impl CapabilityState {
                 }
             }
         }
+        check_references(namespaces.values())?;
         Ok(Self(namespaces))
     }
 
@@ -89,30 +92,42 @@ impl CapabilityState {
         self.0.values()
     }
 
-    pub(crate) fn stage_owner(
-        &mut self,
-        owner: &CapabilityId,
-        codec: &FrozenCodec,
-    ) -> Result<(), SafeFailure> {
-        match self.0.get(owner) {
-            Some(existing) if existing.version == codec.version => codec.hooks.validate(existing),
-            Some(existing) => self.write(owner, codec, codec.hooks.migrate(existing)?),
-            None => {
-                if let Some(initial) = codec.hooks.initialize(owner)? {
-                    self.write(owner, codec, initial)?;
-                }
-                Ok(())
-            }
+    /// Validate the whole detached snapshot after every active owner has staged its state.
+    pub(crate) fn stage<'a>(
+        &self,
+        owners: impl IntoIterator<Item = (&'a CapabilityId, &'a FrozenCodec)>,
+        check_running: impl Fn() -> Result<(), SafeFailure>,
+    ) -> Result<Self, SafeFailure> {
+        let mut staged = self.clone();
+        for (owner, codec) in owners {
+            check_running()?;
+            staged.stage_owner(owner, codec)?;
         }
+        check_running()?;
+        check_references(staged.namespaces()).map_err(reference_failure)?;
+        check_running()?;
+        Ok(staged)
     }
 
-    pub(crate) fn write(
+    fn stage_owner(
         &mut self,
         owner: &CapabilityId,
         codec: &FrozenCodec,
-        value: Namespace,
     ) -> Result<(), SafeFailure> {
-        self.write_checked(owner, codec, value, || Ok(()))
+        let replacement = match self.get(owner) {
+            Some(existing) if existing.version == codec.version => {
+                return codec.hooks.validate(existing);
+            }
+            Some(existing) => Some(codec.hooks.migrate(existing)?),
+            None => codec.hooks.initialize(owner)?,
+        };
+        if let Some(value) = replacement {
+            check_owner(owner, codec, &value)?;
+            check_references(once(&value)).map_err(reference_failure)?;
+            codec.hooks.validate(&value)?;
+            self.0.insert(value.id.clone(), value);
+        }
+        Ok(())
     }
 
     pub(crate) fn write_checked(
@@ -122,18 +137,38 @@ impl CapabilityState {
         value: Namespace,
         check: impl FnOnce() -> Result<(), SafeFailure>,
     ) -> Result<(), SafeFailure> {
-        if &value.id != owner || value.version != codec.version || value.check_structure().is_err()
-        {
-            return Err(state_failure(
-                "invalid_state_namespace",
-                "The replacement does not match its state owner, version or reference contract.",
-            ));
-        }
+        check_owner(owner, codec, &value)?;
+        let candidate = self
+            .namespaces()
+            .filter(|namespace| &namespace.id != owner)
+            .chain(once(&value));
+        check_references(candidate).map_err(reference_failure)?;
         codec.hooks.validate(&value)?;
         check()?;
         self.0.insert(value.id.clone(), value);
         Ok(())
     }
+}
+
+fn check_owner(
+    owner: &CapabilityId,
+    codec: &FrozenCodec,
+    value: &Namespace,
+) -> Result<(), SafeFailure> {
+    if &value.id != owner || value.version != codec.version {
+        return Err(state_failure(
+            "invalid_state_namespace",
+            "The replacement does not match its state owner or version.",
+        ));
+    }
+    Ok(())
+}
+
+fn reference_failure(_: StateEnvelopeError) -> SafeFailure {
+    state_failure(
+        "invalid_state_references",
+        "Capability state declares an empty blob locator or conflicting references to one locator.",
+    )
 }
 
 impl Serialize for CapabilityState {

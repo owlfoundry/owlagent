@@ -21,8 +21,8 @@ use owlagent_harness::{
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
-    GenerationBinding, GenerationLimits, Model, ModelFuture, ModelRoute, ModelSelector,
-    NewGenerationReason, ProviderCatalog, testing::TestModel,
+    GenerationBinding, GenerationLimits, Model, ModelFuture, ModelProfileOverride, ModelRoute,
+    ModelSelector, NewGenerationReason, ProviderCatalog, Support, testing::TestModel,
 };
 use owlagent_storage::{
     StoreError,
@@ -326,6 +326,56 @@ fn selected_routes_must_resolve_and_match_the_concrete_adapter_on_each_bind() {
     assert_eq!(mismatch.err().unwrap().code, "model_adapter_route_mismatch");
     assert_eq!(resolutions.get(), 1);
     assert_eq!(first.configuration().model(), &preferred);
+}
+
+#[test]
+fn resolved_profile_cannot_expand_the_concrete_adapter() {
+    let definition = text_builder().build().unwrap();
+    let state = CapabilityState::default();
+    let model = Arc::new(TestModel::new().profile_override(&ModelProfileOverride {
+        media_bytes: Some(Support::Unknown),
+        context_limit: Some(400),
+        ..ModelProfileOverride::default()
+    }));
+    let model_binding = || ModelBinding::new(model.clone(), EgressPolicy::LocalOnly);
+    let bind = |model| {
+        TestRunContext::bind(
+            definition.definition(),
+            with_model("profile", model),
+            RunOverrides::default(),
+            &state,
+        )
+    };
+
+    let widened_resolver = |_: &ModelSelector| {
+        let mut profile = model.profile().clone();
+        profile.capabilities.media_bytes = Support::Yes;
+        Ok(profile)
+    };
+    let widened = bind(model_binding().with_resolver(&widened_resolver));
+    assert_eq!(
+        widened.err().unwrap().code,
+        "model_adapter_profile_mismatch"
+    );
+
+    let mut oversized = model.profile().clone();
+    oversized.capabilities.context_limit = Some(401);
+    let mut catalog = ProviderCatalog::default();
+    catalog.insert(&oversized, []).unwrap();
+    let widened = bind(model_binding().with_catalog(&catalog));
+    assert_eq!(
+        widened.err().unwrap().code,
+        "model_adapter_profile_mismatch"
+    );
+
+    let narrower = model.profile().clone().narrowed(&ModelProfileOverride {
+        media_bytes: Some(Support::No),
+        context_limit: Some(200),
+        ..ModelProfileOverride::default()
+    });
+    let resolver = |_: &ModelSelector| Ok(narrower.clone());
+    let bound = bind(model_binding().with_resolver(&resolver)).unwrap();
+    assert_eq!(bound.model_profile(), &narrower);
 }
 
 #[tokio::test]

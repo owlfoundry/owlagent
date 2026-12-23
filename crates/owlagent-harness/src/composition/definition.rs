@@ -17,6 +17,8 @@ use crate::{
 
 pub(crate) type DependencyValue = Arc<dyn Any + Send + Sync>;
 type DefaultDependencies = dyn Fn() -> DependencyValue + Send + Sync;
+// Erased registrations use exact TypeIds, including for function pointer types.
+type Invariant<D, O> = PhantomData<fn(D, O) -> (D, O)>;
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum BuildError {
@@ -53,9 +55,24 @@ pub enum BuildError {
 }
 
 /// A typed view over the same reusable, erased definition used by a Host.
+///
+/// Dependency and output types must match their registrations exactly.
+///
+/// ```compile_fail
+/// use owlagent_harness::Agent;
+/// fn widen_output(value: Agent<(), for<'a> fn(&'a str)>) -> Agent<(), fn(&'static str)> {
+///     value
+/// }
+/// ```
+/// ```compile_fail
+/// use owlagent_harness::Agent;
+/// fn change_dependencies(value: Agent<fn(&'static str), String>) -> Agent<for<'a> fn(&'a str), String> {
+///     value
+/// }
+/// ```
 pub struct Agent<D = (), O = String> {
     definition: AgentDefinition,
-    marker: PhantomData<fn(D) -> O>,
+    marker: Invariant<D, O>,
 }
 
 impl<D, O> Clone for Agent<D, O> {
@@ -167,6 +184,21 @@ impl AgentDefinition {
 }
 
 /// Collects declarations; `build` freezes them or rejects the complete composition.
+///
+/// Dependency and output types must match their registrations exactly.
+///
+/// ```compile_fail
+/// use owlagent_harness::HarnessBuilder;
+/// fn widen_output(value: HarnessBuilder<(), for<'a> fn(&'a str)>) -> HarnessBuilder<(), fn(&'static str)> {
+///     value
+/// }
+/// ```
+/// ```compile_fail
+/// use owlagent_harness::HarnessBuilder;
+/// fn change_dependencies(value: HarnessBuilder<fn(&'static str), String>) -> HarnessBuilder<for<'a> fn(&'a str), String> {
+///     value
+/// }
+/// ```
 #[must_use]
 pub struct HarnessBuilder<D = (), O = String> {
     id: String,
@@ -177,7 +209,7 @@ pub struct HarnessBuilder<D = (), O = String> {
     limits: RunLimits,
     capabilities: Vec<Arc<dyn Capability>>,
     policies: Vec<ModelCostPolicy>,
-    marker: PhantomData<fn(D) -> O>,
+    marker: Invariant<D, O>,
 }
 
 impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
