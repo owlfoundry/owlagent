@@ -5,8 +5,9 @@
 /// Reviewed EIP protocol generation targeted by this crate.
 pub const EIP_VERSION: u8 = 1;
 
-/// Boundary for EIP request and response types.
-pub mod protocol {}
-
-/// Boundaries for HTTP, reverse WebSocket, and stdio client bindings.
-pub mod transport {}
+pub mod eipd;
+pub mod esf1;
+pub mod inventory;
+pub mod protocol;
+mod schema;
+pub mod transport;
