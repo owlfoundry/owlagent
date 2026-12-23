@@ -19,6 +19,21 @@ pub(super) fn requirements(
 ) -> (OutputRequirement, Option<OutputRequirement>) {
     match definition.output_schema() {
         OutputSchema::Text => (OutputRequirement::Text, None),
+        OutputSchema::Tools {
+            declarations,
+            forced_choice,
+        } => (
+            OutputRequirement::OutputTool {
+                declarations: declarations.clone(),
+                forced_choice: forced_choice.clone(),
+            },
+            (forced_choice.is_some() && definition.0.output.allow_auto_output_tool).then(|| {
+                OutputRequirement::OutputTool {
+                    declarations: declarations.clone(),
+                    forced_choice: None,
+                }
+            }),
+        ),
         OutputSchema::Json(schema) => {
             let native = || OutputRequirement::Native {
                 schema: Some(schema.clone()),
@@ -76,9 +91,7 @@ pub(super) fn candidate(
                 .map(|value| Some(OutputCandidate::Json(value)))
                 .map_err(|_| invalid_output())
         }
-        OutputRequirement::OutputTool { .. } => {
-            unreachable!("the driver never projects output tools")
-        }
+        OutputRequirement::OutputTool { .. } => Ok(None),
     }
 }
 
@@ -90,7 +103,7 @@ pub(super) fn correctable(error: &SafeFailure) -> bool {
         && matches!(error.retry_hint, None | Some(RetryHint::Retry))
 }
 
-fn invalid_output() -> SafeFailure {
+pub(super) fn invalid_output() -> SafeFailure {
     failure(
         ErrorKind::OutputOrLimit,
         "invalid_output_representation",

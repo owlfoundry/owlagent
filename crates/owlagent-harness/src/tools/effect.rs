@@ -233,6 +233,15 @@ impl EffectPermit {
         current: impl FnOnce() -> bool,
         send: impl FnOnce() -> T,
     ) -> Result<T, EffectDisposition> {
+        self.check(intent, current)?;
+        Ok(send())
+    }
+
+    pub(crate) fn check(
+        &self,
+        intent: &EffectIntent,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), EffectDisposition> {
         if self.intent.run != intent.run
             || !(Arc::ptr_eq(&self.intent.effect, &intent.effect)
                 || self.intent.effect == intent.effect)
@@ -243,6 +252,6 @@ impl EffectPermit {
         {
             return Err(EffectDisposition::NotDispatched);
         }
-        Ok(send())
+        Ok(())
     }
 }

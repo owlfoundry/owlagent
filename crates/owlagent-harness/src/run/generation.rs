@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     future::Future,
     sync::Mutex,
     time::{Duration, Instant},
@@ -6,8 +7,8 @@ use std::{
 
 use owlagent_core::{
     ContextBreakdown, ErrorKind, ModelCostInput, ModelCostQuote, ModelUsageRecord,
-    ModelUsageSource, PricingProvenance, RequestUsage, SafeFailure, UsageAccumulator,
-    UsageAccumulatorState,
+    ModelUsageSource, PricingProvenance, RequestUsage, SafeFailure, TargetOccurrence,
+    UsageAccumulator, UsageAccumulatorState,
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
@@ -42,6 +43,15 @@ pub(super) enum GenerationEnd {
     Suspended(Box<owlagent_model::ProviderSuspension>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum GenerationPurpose<'a> {
+    Primary,
+    Review {
+        occurrence: &'a TargetOccurrence,
+        deadline: Instant,
+    },
+}
+
 struct ContinuationAdmission;
 
 impl GenerationAdmission for ContinuationAdmission {
@@ -54,6 +64,10 @@ impl GenerationAdmission for ContinuationAdmission {
 }
 
 impl RunDriver {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one shared primary and review generation path"
+    )]
     pub(super) async fn generate(
         &mut self,
         run: &LiveRun,
@@ -62,6 +76,7 @@ impl RunDriver {
         path: GenerationPath,
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
+        purpose: GenerationPurpose<'_>,
     ) -> Result<GenerationEnd, SafeFailure> {
         let continued = matches!(path, GenerationPath::ProviderContinuation(_));
         let totals = self.recovery.lock().totals();
@@ -76,7 +91,7 @@ impl RunDriver {
             return Err(crate::usage::usage_resume_required());
         }
         let result = self
-            .dispatch(run, &binding, reason, path, prepared, context)
+            .dispatch(run, &binding, reason, path, prepared, context, purpose)
             .await;
         if !matches!(result, Ok(GenerationEnd::Suspended(_))) {
             let mut ledger = self.recovery.lock();
@@ -95,6 +110,7 @@ impl RunDriver {
 
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "own one admitted stream and its settlement in one scope"
     )]
     async fn dispatch(
@@ -105,6 +121,7 @@ impl RunDriver {
         path: GenerationPath,
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
+        purpose: GenerationPurpose<'_>,
     ) -> Result<GenerationEnd, SafeFailure> {
         let recovery = self.recovery.clone();
         let expected = GateExpectation {
@@ -126,7 +143,11 @@ impl RunDriver {
             authorize_reuse: None,
         };
         let cancellation = run.cancellation.child_token();
-        let deadline = run.configuration.limits().deadline;
+        let primary = matches!(purpose, GenerationPurpose::Primary);
+        let deadline = match purpose {
+            GenerationPurpose::Primary => run.configuration.limits().deadline,
+            GenerationPurpose::Review { deadline, .. } => Some(deadline),
+        };
         let continued = matches!(&request.path, GenerationPath::ProviderContinuation(_));
         let mut initial_usage = UsageAccumulatorState::default();
         let started = {
@@ -183,7 +204,7 @@ impl RunDriver {
                     if changed {
                         self.continuation_accounting = true;
                         if let Err(accounting) =
-                            self.record_evidence(run, evidence, None, context, |_| {
+                            self.record_evidence(run, evidence, None, context, purpose, |_| {
                                 ModelCostQuote::NotReached
                             })
                         {
@@ -212,7 +233,7 @@ impl RunDriver {
                         )
                         .await;
                         if let Err(accounting) =
-                            self.record_evidence(run, evidence, None, context, |_| {
+                            self.record_evidence(run, evidence, None, context, purpose, |_| {
                                 ModelCostQuote::NotReached
                             })
                         {
@@ -295,7 +316,11 @@ impl RunDriver {
         .await;
         let mut accumulator = UsageAccumulator::from_state(initial_usage)
             .map_err(|_| crate::usage::usage_resume_required())?;
-        let mut public_parts = std::mem::take(&mut self.public_parts);
+        let mut public_parts = if primary {
+            std::mem::take(&mut self.public_parts)
+        } else {
+            BTreeMap::new()
+        };
         loop {
             let event = match drain.drive(next_model(&mut model)).await {
                 Ok(Some(event)) => event,
@@ -312,14 +337,14 @@ impl RunDriver {
                 ModelStreamEvent::PartStart {
                     id,
                     kind: PartKind::Text,
-                } => {
+                } if primary => {
                     public_parts.insert(id, false);
                     (None, false)
                 }
                 ModelStreamEvent::PartDelta {
                     id,
                     delta: PartDelta::Text(text),
-                } => {
+                } if primary => {
                     if let Some(emitted) = public_parts.get_mut(&id) {
                         *emitted = true;
                         self.emit(
@@ -334,7 +359,7 @@ impl RunDriver {
                     }
                     (None, false)
                 }
-                ModelStreamEvent::PartEnd { id, value } => {
+                ModelStreamEvent::PartEnd { id, value } if primary => {
                     if public_parts.remove(&id) == Some(false)
                         && let Some(PartValue::Text(text)) = value
                     {
@@ -393,22 +418,29 @@ impl RunDriver {
         if let Some(cleanup) = outcome.cleanup_failure {
             self.model_cleanup(cleanup);
         }
-        let complete = matches!(&outcome.disposition, StreamDisposition::Completed(candidate) if candidate.finish_reason == FinishReason::Stop);
+        let complete = matches!(&outcome.disposition, StreamDisposition::Completed(candidate) if matches!(candidate.finish_reason, FinishReason::Stop | FinishReason::ToolRequest));
         let final_record = if let Some(conflict) = conflicting_model {
             let mut evidence = outcome.evidence.clone();
             evidence.served_id = Some(conflict);
             // The retained gap carries the first conflicting identity with final counters and effects.
-            self.record_evidence(run, &evidence, None, context, |_| {
+            self.record_evidence(run, &evidence, None, context, purpose, |_| {
                 ModelCostQuote::NotReached
             })
         } else {
-            self.record_evidence(run, &outcome.evidence, Some(metadata), context, |model| {
-                if complete {
-                    valuation(run, metadata, model, started, &outcome.evidence.usage.usage)
-                } else {
-                    ModelCostQuote::NotReached
-                }
-            })
+            self.record_evidence(
+                run,
+                &outcome.evidence,
+                Some(metadata),
+                context,
+                purpose,
+                |model| {
+                    if complete {
+                        valuation(run, metadata, model, started, &outcome.evidence.usage.usage)
+                    } else {
+                        ModelCostQuote::NotReached
+                    }
+                },
+            )
         };
         match outcome.disposition {
             StreamDisposition::Completed(candidate) => {
@@ -421,7 +453,7 @@ impl RunDriver {
             StreamDisposition::Interrupted {
                 failure, prefix, ..
             } => {
-                if !prefix.is_empty() {
+                if primary && !prefix.is_empty() {
                     self.append_response(
                         binding.response.clone(),
                         prefix,
@@ -435,7 +467,9 @@ impl RunDriver {
                 Err(drain.interruption.unwrap_or(failure))
             }
             StreamDisposition::Suspended(suspension) => {
-                self.public_parts = public_parts;
+                if primary {
+                    self.public_parts = public_parts;
+                }
                 if let Err(error) = final_record {
                     self.model_cleanup(error);
                 }
@@ -450,6 +484,7 @@ impl RunDriver {
         evidence: &GenerationEvidence,
         metadata: Option<&StreamMetadata>,
         context: Option<ContextBreakdown>,
+        purpose: GenerationPurpose<'_>,
         quote: impl FnOnce(&str) -> ModelCostQuote,
     ) -> Result<(), SafeFailure> {
         if evidence.request_count() == 0 {
@@ -489,6 +524,7 @@ impl RunDriver {
                 evidence.call_id.clone(),
                 attributed.to_owned(),
                 context,
+                purpose,
             )
         });
         let valuation = quote(&record.model);
@@ -589,6 +625,7 @@ fn new_record(
     call_id: owlagent_core::ModelCallId,
     model: String,
     context: Option<ContextBreakdown>,
+    purpose: GenerationPurpose<'_>,
 ) -> ModelUsageRecord {
     ModelUsageRecord {
         key: binding.contribution.clone(),
@@ -598,8 +635,14 @@ fn new_record(
         model,
         selected_model_id: Some(binding.route.model_id.clone()),
         lineage_id: run.identity.history.lineage_id.clone(),
-        source: ModelUsageSource::Primary,
-        tool: None,
+        source: match purpose {
+            GenerationPurpose::Primary => ModelUsageSource::Primary,
+            GenerationPurpose::Review { .. } => ModelUsageSource::Review,
+        },
+        tool: match purpose {
+            GenerationPurpose::Primary => None,
+            GenerationPurpose::Review { occurrence, .. } => Some(occurrence.clone()),
+        },
         usage: RequestUsage::default(),
         valuation: ModelCostQuote::NotReached,
         context,

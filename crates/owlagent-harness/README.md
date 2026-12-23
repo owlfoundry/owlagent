@@ -73,6 +73,35 @@ original completion. `HarnessRunResult::execution_obligations` distinguishes ret
 uncertain admission, and unowned effects. The Host can resolve or explicitly release a blocked
 dependency without granting replay permission.
 
-These execution contracts do not register model tools. Use `testing::TestHost` with
-`testing::prepared_execution` to exercise the same driver and checkpoint path with controlled
-prepared targets.
+## Model tools and structured output
+
+Register a static `Tool<D>` with `HarnessBuilder::tool`, or contribute a fresh set from a
+Capability's `prepare_tools` callback using its scoped bindings and immutable step facts. Register
+the provider schema with a typed local decoder and a handler. The decoder returns typed operands
+and their effective JSON, including defaults, for authorization and checkpoint evidence. Tool
+identity comes from the original source and name (or the managed ID); presentation can rename or
+group a tool without changing its identity.
+
+Each model request freezes the applicable targets, instructions, and output declarations. Direct
+tools appear in that request. Grouped tools are exposed through five fixed controls to list,
+discover, describe, or call a member. A directory cursor can cross requests while its directory
+and query stay unchanged. The `call_tool` envelope stays in model history; the resolved member
+owns permission, retry accounting, and effect evidence.
+
+`ToolPermissions` chooses the target's permission before decoding. A Host can bind a
+`ToolReviewer` for inline `Review` decisions using the authorized model route. Review runs on
+isolated input with its own generation and normal usage limits and reporting. If decoding changes
+the approved semantics, the driver checks effective coverage again before dispatch. Deferred
+execution is not yet supported: a Run override that enables it is rejected, declarative deferrals
+are pruned, and unresolved approval or external waits settle as safe results.
+
+Object export is opt-in per target and restricted to declared string slots and the owner's
+`ObjectExport` binding. The driver checks catalog identity, export authorization, and the compact
+argument byte budget before requesting a permit. It reads and verifies each referenced object at
+most once per call, after a valid permit and before dispatch. Base64 is substituted only at the
+handler boundary; history and checkpoints retain references and effect evidence.
+
+Use `OutputRequirement::OutputTool` for a structured answer. The driver settles function calls
+in the same response before judging the first emitted output call, then closes each slot in
+emission order. A function correction or blocking failure suppresses the output. A selected
+output gets an acknowledgement in history; the typed value is delivered as the Run result.

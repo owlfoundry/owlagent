@@ -22,7 +22,10 @@ use super::{
 use crate::checkpoint::{
     BoundarySink, CheckpointCompatibility, PublicationSelection, RestoreAuthority,
 };
-use crate::tools::{AdmissionKey, EffectGate, EffectTarget, ThreadOrdering, ToolExecutionRuntime};
+use crate::tools::{
+    AdmissionKey, EffectGate, EffectTarget, ObjectExport, ThreadOrdering, ToolExecutionRuntime,
+    ToolReviewer,
+};
 use crate::usage::{Reporters, UsageDeltaReporter, UsageReporter};
 use crate::{capability::CapabilityId, composition::DependencyValue, failure};
 
@@ -201,6 +204,8 @@ pub struct RunBindings<'a> {
     pub(crate) parent: Option<&'a RunConfiguration>,
     pub(crate) resources: BTreeMap<CapabilityId, OwnerResources>,
     pub(crate) prepared_fixture: Option<PreparedBatch>,
+    pub(crate) reviewer: Option<ToolReviewer>,
+    pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
 }
 
 impl<'a> RunBindings<'a> {
@@ -220,11 +225,38 @@ impl<'a> RunBindings<'a> {
             checkpoint: BoundaryBindings::default(),
             execution: ExecutionBindings::default(),
             prepared_fixture: None,
+            reviewer: None,
+            object_exports: BTreeMap::new(),
             dependencies: None,
             host: HostConfiguration::default(),
             parent: None,
             resources: BTreeMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_tool_reviewer(mut self, reviewer: ToolReviewer) -> Self {
+        self.reviewer = Some(reviewer);
+        self
+    }
+
+    /// Bind the agent's static tools to an object export catalog.
+    #[must_use]
+    pub fn with_tool_object_export(self, export: ObjectExport) -> Self {
+        self.with_owner_object_export(
+            CapabilityId::new(crate::tools::surface::NATIVE_OWNER),
+            export,
+        )
+    }
+
+    #[must_use]
+    pub fn with_owner_object_export(mut self, owner: CapabilityId, export: ObjectExport) -> Self {
+        self.resources
+            .entry(owner.clone())
+            .or_default()
+            .object_store = Some(export.store.clone());
+        self.object_exports.insert(owner, Arc::new(export));
+        self
     }
 
     #[must_use]
@@ -348,6 +380,8 @@ pub(crate) struct LiveRun {
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
     pub(crate) execution: ExecutionBindings,
+    pub(crate) reviewer: Option<ToolReviewer>,
+    pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
 }
 
 impl LiveRun {

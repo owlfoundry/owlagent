@@ -4,10 +4,10 @@ use std::{
 };
 
 use owlagent_core::{
-    BlobRef, CallKey, CanonicalHistory, Content, ContributionKey, EffectDisposition, ErrorKind,
-    FrontierEvidence, InputKey, Message, ModelAttemptId, ModelRequest, ModelResponse, RequestPart,
-    ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, SafeFailure, Usage, UsageRecordId,
-    validate_history,
+    BlobRef, CallBatch, CallKey, CanonicalHistory, Content, ContributionKey, EffectDisposition,
+    ErrorKind, FrontierEvidence, InputKey, Message, ModelAttemptId, ModelRequest, ModelResponse,
+    RequestPart, ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, SafeFailure,
+    UnansweredCall, Usage, UsageRecordId, validate_history,
 };
 use owlagent_model::{
     CancellationToken, FinishReason, GenerationBinding, GenerationPath, NewGenerationReason,
@@ -23,7 +23,7 @@ use super::{
     RunIdentity, RunInput, RunOutcome, StepFacts,
     bindings::{LiveRun, check_running, interrupted},
     boundary::BoundaryDelivery,
-    generation::{GenerationEnd, usage_limit, validate_attribution},
+    generation::{GenerationEnd, GenerationPurpose, usage_limit, validate_attribution},
     output,
     step::{Entry, Exit},
     stream::{Finished, Launch},
@@ -36,14 +36,14 @@ use crate::{
     },
     composition::{AcceptedOutput, AgentDefinition},
     failure,
-    tools::ThreadOrdering,
+    tools::{ThreadOrdering, surface::PreparedSurface},
     usage::{Reporters, Reporting, UsageRecoveryHandle, display_chunks, measure},
 };
 
 type Observed = (EventHeader, HarnessObservation);
 
 pub(super) struct RunDriver {
-    definition: AgentDefinition,
+    pub(super) definition: AgentDefinition,
     pub(super) identity: RunIdentity,
     ordering: Option<std::sync::Arc<ThreadOrdering>>,
     launch: Option<Result<Launch, SafeFailure>>,
@@ -59,19 +59,21 @@ pub(super) struct RunDriver {
     sequence: u64,
     tail: VecDeque<Observed>,
     delivery_interrupted: bool,
-    reporting: Reporting,
+    pub(super) reporting: Reporting,
     displayed: u64,
     boundary: BoundaryDelivery,
     incorporated: Vec<InputKey>,
-    retries: u32,
+    pub(super) retries: u32,
+    step_ordinal: u32,
+    next_reason: NewGenerationReason,
+    pub(super) tool_corrections: BTreeMap<String, u32>,
     pub(super) history_evidence: Option<FrontierEvidence>,
     retired: BTreeSet<ResponseId>,
-    pending_inputs: Vec<PendingInput>,
+    pub(super) pending_inputs: Vec<PendingInput>,
     withdrawn_inputs: Vec<InputKey>,
     companions: Vec<BlobRef>,
     extensions: BTreeMap<String, serde_json::Value>,
     continuation: Option<(GenerationBinding, GenerationPath)>,
-    prepared_restore: Option<Box<PreparedModelRequest>>,
     usage_start: u64,
     continuation_usage: Option<(ContributionKey, Usage)>,
     pub(super) continuation_accounting: bool,
@@ -121,6 +123,9 @@ impl RunDriver {
             boundary: BoundaryDelivery::new(checkpoint),
             incorporated: Vec::new(),
             retries: 0,
+            step_ordinal: 0,
+            next_reason: NewGenerationReason::Primary,
+            tool_corrections: BTreeMap::new(),
             history_evidence: None,
             retired: BTreeSet::new(),
             pending_inputs: Vec::new(),
@@ -128,7 +133,6 @@ impl RunDriver {
             companions: Vec::new(),
             extensions: BTreeMap::new(),
             continuation: None,
-            prepared_restore: None,
             usage_start: 0,
             continuation_usage: None,
             continuation_accounting: false,
@@ -289,6 +293,10 @@ impl RunDriver {
         Ok(bound)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "restore one canonical and accounting frontier before owner entry"
+    )]
     async fn start_restore(
         &mut self,
         plan: BindPlan,
@@ -316,6 +324,18 @@ impl RunDriver {
             return Err(state_failure("checkpoint_retry_invalid"));
         };
         self.retries = saved;
+        self.step_ordinal = state.step_ordinal.unwrap_or(saved);
+        self.tool_corrections = state.tool_corrections;
+        self.next_reason = if matches!(
+            state.frontier,
+            Frontier::ReadyForModel {
+                reason: NextModel::OutputRetry
+            }
+        ) {
+            NewGenerationReason::OutputRetry
+        } else {
+            NewGenerationReason::Primary
+        };
         self.history = state.history;
         self.retired = state.retired.into_iter().collect();
         self.history_evidence = state.history_evidence;
@@ -339,7 +359,16 @@ impl RunDriver {
             self.public_parts = public_parts;
         }
         if suspension.is_none() && !matches!(state.frontier, Frontier::ReadyForModel { .. }) {
-            self.retries = 0;
+            if matches!(state.frontier, Frontier::Terminal { .. }) {
+                self.retries = 0;
+                self.tool_corrections.clear();
+                self.step_ordinal = 0;
+            } else if matches!(state.frontier, Frontier::BeforeEffect { .. }) {
+                self.step_ordinal = self
+                    .step_ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| state_failure("step_ordinal_exhausted"))?;
+            }
             if self.pending_inputs.is_empty() {
                 if !matches!(
                     state.frontier,
@@ -361,7 +390,6 @@ impl RunDriver {
             }
         }
         self.preflight(&plan.live)?;
-        self.prepared_restore = Some(Box::new(self.prepare(&plan.live)?));
         if let Some(suspension) = suspension {
             let mut binding = self.generation_binding(&plan.live);
             binding.response = suspension.assembler().response_id().clone();
@@ -419,7 +447,7 @@ impl RunDriver {
             .collect()
     }
 
-    fn incorporate(&mut self) {
+    pub(super) fn incorporate(&mut self) {
         let parts = self.take_inputs();
         self.history.messages.push(Message::Request(ModelRequest {
             parts,
@@ -459,6 +487,8 @@ impl RunDriver {
             .clone_from(&live.checkpoint.compatibility);
         state.history_evidence.clone_from(&self.history_evidence);
         state.retries = self.retries;
+        state.step_ordinal = Some(self.step_ordinal);
+        state.tool_corrections.clone_from(&self.tool_corrections);
         state.retired = self.retired.iter().cloned().collect();
         state.pending_inputs.clone_from(&self.pending_inputs);
         state.withdrawn_inputs.clone_from(&self.withdrawn_inputs);
@@ -511,52 +541,36 @@ impl RunDriver {
 
     async fn steps(&mut self, run: &mut EnteredRun) -> Result<Option<AcceptedOutput>, SafeFailure> {
         let limit = self.definition.0.max_output_retries;
-        let mut retries = self.retries;
         loop {
             check_running(&self.cancellation, self.deadline)?;
-            let reason = if retries == 0 {
-                NewGenerationReason::Primary
-            } else {
-                NewGenerationReason::OutputRetry
-            };
             let mut step = StepFacts {
-                ordinal: retries,
-                reason,
+                ordinal: self.step_ordinal,
+                reason: self.next_reason,
                 disposition: None,
             };
             let mut entered = 0;
             let issue_base = self.issues.len();
             let result = match run.hooks(Entry::Step(&step), Some(&mut entered)).await {
-                Ok(()) => self.step(run, &step).await,
+                Ok(()) => Box::pin(self.step(run, &step)).await,
                 Err(error) => Err(StepFailure::Run(error)),
             };
             step.disposition =
                 Some(self.disposition(result.as_ref().err().map(StepFailure::failure)));
             run.unwind(Exit::Step(&step), entered, &mut self.issues)
                 .await;
-            match result {
+            let reason = match result {
                 Err(StepFailure::Run(error)) => return Err(error),
-                Ok(value) => return Ok(value),
+                Ok(StepEnd::Suspended) => return Ok(None),
+                Ok(StepEnd::Completed(value)) => return Ok(value),
+                Ok(StepEnd::Continue(reason)) => reason,
                 Err(StepFailure::Output(error)) => {
                     if self.has_required_cleanup(issue_base)
                         || !output::correctable(&error)
-                        || retries == limit
+                        || self.retries >= limit
                     {
                         return Err(error);
                     }
-                    check_running(&self.cancellation, self.deadline)?;
-                    if run
-                        .live()
-                        .configuration
-                        .limits()
-                        .budget
-                        .exhausted(self.recovery.lock().totals())
-                    {
-                        return Err(usage_limit());
-                    }
-                    self.reporting.resume();
-                    retries += 1;
-                    self.retries = retries;
+                    self.retries += 1;
                     let mut parts = vec![RequestPart::RetryPrompt {
                         call: None,
                         source: RetryPromptSource::Validator,
@@ -568,16 +582,38 @@ impl RunDriver {
                         parts,
                         annotations: BTreeMap::new(),
                     }));
-                    self.emit(
-                        HarnessObservation::Recovery {
-                            retry: retries,
-                            limit,
-                            reason: NewGenerationReason::OutputRetry,
-                        },
-                        true,
-                    )
-                    .await;
+                    NewGenerationReason::OutputRetry
                 }
+            };
+            if self.has_required_cleanup(issue_base) {
+                return Ok(None);
+            }
+            check_running(&self.cancellation, self.deadline)?;
+            if run
+                .live()
+                .configuration
+                .limits()
+                .budget
+                .exhausted(self.recovery.lock().totals())
+            {
+                return Err(usage_limit());
+            }
+            self.step_ordinal = self
+                .step_ordinal
+                .checked_add(1)
+                .ok_or_else(|| state_failure("step_ordinal_exhausted"))?;
+            self.next_reason = reason;
+            self.reporting.resume();
+            if reason == NewGenerationReason::OutputRetry {
+                self.emit(
+                    HarnessObservation::Recovery {
+                        retry: self.retries,
+                        limit,
+                        reason,
+                    },
+                    true,
+                )
+                .await;
             }
         }
     }
@@ -586,12 +622,13 @@ impl RunDriver {
         &mut self,
         run: &mut EnteredRun,
         step: &StepFacts,
-    ) -> Result<Option<AcceptedOutput>, StepFailure> {
-        let prepared = match self.prepared_restore.take() {
-            Some(prepared) => *prepared,
-            None => self.prepare(run.live())?,
-        };
+    ) -> Result<StepEnd, StepFailure> {
+        let PreparedStep {
+            surface,
+            request: prepared,
+        } = self.prepare(run, step).await?;
         self.protect_request(run.live(), run.state(), step).await?;
+        let continued = self.continuation.is_some();
         let (binding, path) = self.continuation.take().unwrap_or_else(|| {
             (
                 self.generation_binding(run.live()),
@@ -613,8 +650,17 @@ impl RunDriver {
             .await
         {
             Ok(()) => {
-                self.attempt(run, binding, step.reason, path, prepared)
-                    .await
+                self.attempt(
+                    run,
+                    binding,
+                    step.reason,
+                    path,
+                    PreparedStep {
+                        surface: &surface,
+                        request: prepared,
+                    },
+                )
+                .await
             }
             Err(error) => Err(error),
         };
@@ -638,7 +684,27 @@ impl RunDriver {
             )
             .await;
         }
-        let candidate = match accepted? {
+        self.finish_step(
+            run,
+            &surface,
+            &requirement,
+            accepted?,
+            continued,
+            issue_base,
+        )
+        .await
+    }
+
+    async fn finish_step(
+        &mut self,
+        run: &mut EnteredRun,
+        surface: &PreparedSurface,
+        requirement: &OutputRequirement,
+        generation: GenerationEnd,
+        continued: bool,
+        issue_base: usize,
+    ) -> Result<StepEnd, StepFailure> {
+        let candidate = match generation {
             GenerationEnd::Complete(candidate, _) => candidate,
             GenerationEnd::Suspended(suspension) => {
                 self.history_evidence = Some(restore::suspension_tail(
@@ -658,12 +724,36 @@ impl RunDriver {
                 {
                     return Err(usage_limit().into());
                 }
-                return Ok(None);
+                return Ok(StepEnd::Suspended);
             }
         };
+        let live = run.live();
+        let blocked = check_running(&self.cancellation, self.deadline)
+            .err()
+            .or_else(|| {
+                live.configuration
+                    .limits()
+                    .budget
+                    .exceeded(self.recovery.lock().totals())
+                    .then(usage_limit)
+            })
+            .or_else(|| {
+                self.issues[issue_base..]
+                    .iter()
+                    .find(|issue| issue.required)
+                    .map(|issue| issue.failure.clone())
+            });
+        if matches!(
+            self.history_evidence,
+            Some(FrontierEvidence::Interrupted { .. })
+        ) {
+            return self
+                .settle_batch(run, surface, &candidate.parts, blocked)
+                .await
+                .map_err(StepFailure::Run);
+        }
         check_running(&self.cancellation, self.deadline)?;
-        if run
-            .live()
+        if live
             .configuration
             .limits()
             .budget
@@ -671,17 +761,20 @@ impl RunDriver {
         {
             return Err(usage_limit().into());
         }
-        // Keep cleanup separate from the primary cause. The Run classifier upgrades
-        // a clean candidate, but cancellation still wins if it arrives during later exits.
         if self.has_required_cleanup(issue_base) {
-            return Ok(None);
+            return Ok(StepEnd::Completed(None));
         }
+        if !continued && !self.pending_inputs.is_empty() {
+            self.incorporate();
+            return Ok(StepEnd::Continue(NewGenerationReason::Primary));
+        }
+
         let candidate =
-            output::candidate(&requirement, &candidate.parts).map_err(StepFailure::Output)?;
+            output::candidate(requirement, &candidate.parts).map_err(StepFailure::Output)?;
         tokio::select! {
             biased;
             error = interrupted(&self.cancellation, self.deadline) => Err(StepFailure::Run(error)),
-            result = self.definition.validate_output(candidate) => result.map(Some).map_err(StepFailure::Output),
+            result = self.definition.validate_output(candidate) => result.map(|value| StepEnd::Completed(Some(value))).map_err(StepFailure::Output),
         }
     }
 
@@ -696,10 +789,10 @@ impl RunDriver {
                 live,
                 state,
                 Frontier::ReadyForModel {
-                    reason: if step.ordinal == 0 {
-                        NextModel::Primary
-                    } else {
+                    reason: if step.reason == NewGenerationReason::OutputRetry {
                         NextModel::OutputRetry
+                    } else {
+                        NextModel::Primary
                     },
                 },
             )
@@ -723,9 +816,9 @@ impl RunDriver {
         binding: GenerationBinding,
         reason: NewGenerationReason,
         path: GenerationPath,
-        prepared: PreparedModelRequest,
+        PreparedStep { surface, request }: PreparedStep<&PreparedSurface>,
     ) -> Result<GenerationEnd, SafeFailure> {
-        let context = measure(&prepared);
+        let context = measure(&request);
         run.hooks(
             Entry::Request(&ModelRequestFacts {
                 attempt: binding.attempt.clone(),
@@ -736,8 +829,16 @@ impl RunDriver {
             None,
         )
         .await?;
-        let end =
-            Box::pin(self.generate(run.live(), binding, reason, path, prepared, context)).await?;
+        let end = Box::pin(self.generate(
+            run.live(),
+            binding,
+            reason,
+            path,
+            request,
+            context,
+            GenerationPurpose::Primary,
+        ))
+        .await?;
         let GenerationEnd::Complete(candidate, native_observed) = end else {
             return Ok(end);
         };
@@ -750,14 +851,30 @@ impl RunDriver {
             usage: candidate.usage.counts,
         };
         let observed = run.hooks(Entry::Response(&facts), None).await;
-        let decision = self.acceptance(&candidate, observed, native_observed);
-        if decision.is_ok() {
+        let decision = self.acceptance(&candidate, surface, observed, native_observed);
+        if let Ok(batch) = &decision {
             self.append_response(
                 candidate.id.clone(),
                 candidate.parts.clone(),
                 candidate.metadata.provider_response_id.clone(),
                 ResponseStatus::Accepted,
             );
+            if !batch.slots().is_empty() {
+                self.history_evidence = Some(FrontierEvidence::Interrupted {
+                    scope: self.identity.history.clone(),
+                    response_id: candidate.id.clone(),
+                    completed_replies: Vec::new(),
+                    unanswered: batch
+                        .slots()
+                        .iter()
+                        .map(|slot| UnansweredCall {
+                            key: slot.key.clone(),
+                            effect: None,
+                            operations: Vec::new(),
+                        })
+                        .collect(),
+                });
+            }
         }
         self.emit(
             HarnessObservation::ModelResponse {
@@ -774,19 +891,27 @@ impl RunDriver {
     fn acceptance(
         &self,
         candidate: &ResponseCandidate,
+        surface: &PreparedSurface,
         observed: Result<(), SafeFailure>,
         native_observed: bool,
-    ) -> Result<(), SafeFailure> {
-        // The call list is retained even if an observer also rejects the response.
-        let calls: BTreeSet<_> = candidate
-            .parts
-            .iter()
-            .filter_map(call_key)
-            .map(|(key, _)| key)
-            .collect();
+    ) -> Result<CallBatch, SafeFailure> {
+        let has_slots = candidate.parts.iter().any(|part| {
+            matches!(
+                part,
+                ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_)
+            )
+        });
+        let invalid_name = candidate.parts.iter().any(|part| match part {
+            ResponsePart::ToolCall(call) => {
+                surface.direct(&call.tool_name).is_none()
+                    && surface.control(&call.tool_name).is_none()
+            }
+            ResponsePart::OutputCall(call) => !surface.output(&call.output_name),
+            _ => false,
+        });
         let unsupported = native_observed
-            || !calls.is_empty()
-            || candidate.finish_reason == FinishReason::ToolRequest;
+            || invalid_name
+            || candidate.finish_reason == FinishReason::ToolRequest && !has_slots;
         if unsupported {
             let mut ledger = self.recovery.lock();
             for (key, effect) in candidate.parts.iter().filter_map(call_key) {
@@ -821,7 +946,17 @@ impl RunDriver {
         }
         observed?;
         match candidate.finish_reason {
-            FinishReason::Stop => Ok(()),
+            FinishReason::Stop | FinishReason::ToolRequest => CallBatch::from_response(
+                self.identity.history.clone(),
+                &ModelResponse {
+                    id: candidate.id.clone(),
+                    parts: candidate.parts.clone(),
+                    status: ResponseStatus::Accepted,
+                    provider_response_id: candidate.metadata.provider_response_id.clone(),
+                    annotations: BTreeMap::new(),
+                },
+            )
+            .map_err(|_| state_failure("model_call_batch_invalid")),
             FinishReason::OutputLimit => Err(failure(
                 ErrorKind::OutputOrLimit,
                 "model_output_limit",
@@ -842,11 +977,15 @@ impl RunDriver {
                 "model_generation_failed",
                 "The provider did not complete this generation.",
             )),
-            FinishReason::ToolRequest => unreachable!("closed tool surface"),
         }
     }
 
-    async fn report_usage(&mut self, reporters: &Reporters, required: bool, shield: bool) {
+    pub(super) async fn report_usage(
+        &mut self,
+        reporters: &Reporters,
+        required: bool,
+        shield: bool,
+    ) {
         let result = self
             .reporting
             .report(
@@ -886,7 +1025,7 @@ impl RunDriver {
         }
     }
 
-    fn generation_binding(&self, run: &LiveRun) -> GenerationBinding {
+    pub(super) fn generation_binding(&self, run: &LiveRun) -> GenerationBinding {
         let fresh = || uuid::Uuid::new_v4().to_string();
         GenerationBinding {
             run: self.identity.run_id.clone(),
@@ -901,14 +1040,33 @@ impl RunDriver {
         }
     }
 
-    fn prepare(&self, live: &LiveRun) -> Result<PreparedModelRequest, SafeFailure> {
-        // Preflight validates the starting frontier; later steps append driver-owned parts.
+    async fn prepare(
+        &mut self,
+        run: &mut EnteredRun,
+        step: &StepFacts,
+    ) -> Result<PreparedStep, SafeFailure> {
+        let candidates = run.tool_candidates(step).await?;
+        let live = run.live();
         let (output, fallback) = output::requirements(&self.definition);
-        let instructions = if self.definition.instructions().is_empty() {
+        let declarations = match &output {
+            OutputRequirement::OutputTool { declarations, .. } => declarations.as_slice(),
+            _ => &[],
+        };
+        let core = &self.definition.0;
+        let surface = PreparedSurface::freeze(
+            candidates,
+            &core.tool_overrides,
+            &core.permissions,
+            core.dependency_type,
+            declarations,
+            live.execution.ordering.is_some() && live.execution.gate.is_some(),
+        )?;
+        let mut instructions = if self.definition.instructions().is_empty() {
             Vec::new()
         } else {
             vec![TransientInstruction::text(self.definition.instructions())]
         };
+        instructions.extend_from_slice(surface.instructions());
         let project = |output: OutputRequirement| {
             prepare(
                 &self.history,
@@ -917,21 +1075,25 @@ impl RunDriver {
                     requested_id: live.configuration.model().id.clone(),
                     output,
                     instructions: instructions.clone(),
+                    tools: surface.tools().to_vec(),
                     ..ProjectionOptions::default()
                 },
             )
         };
-        match project(output) {
+        let request = match project(output) {
             Err(error)
                 if matches!(
                     error.code.as_str(),
-                    "unsupported_native_json_schema" | "unsupported_schema_dialect"
+                    "unsupported_native_json_schema"
+                        | "unsupported_schema_dialect"
+                        | "unsupported_forced_output_choice"
                 ) =>
             {
                 fallback.map_or(Err(error), project)
             }
             result => result,
-        }
+        }?;
+        Ok(PreparedStep { surface, request })
     }
 
     fn check_history(&self) -> Result<(), SafeFailure> {
@@ -1023,6 +1185,17 @@ fn header(identity: &RunIdentity, sequence: &mut u64, occurred_at: OffsetDateTim
         sequence: *sequence,
         occurred_at,
     }
+}
+
+struct PreparedStep<S = PreparedSurface> {
+    surface: S,
+    request: PreparedModelRequest,
+}
+
+pub(super) enum StepEnd {
+    Completed(Option<AcceptedOutput>),
+    Continue(NewGenerationReason),
+    Suspended,
 }
 
 enum StepFailure {

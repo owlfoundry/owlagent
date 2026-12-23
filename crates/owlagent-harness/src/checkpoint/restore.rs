@@ -142,6 +142,8 @@ fn ordinary_slots(state: &HarnessState) -> bool {
         return false;
     };
     unanswered.iter().all(|slot| {
+        let output = response.parts.iter().any(|part| matches!(part, owlagent_core::ResponsePart::OutputCall(call) if call.key == slot.key));
+        if output { return slot.effect.is_none() && slot.operations.is_empty(); }
         response.parts.iter().any(|part| matches!(part, owlagent_core::ResponsePart::ToolCall(call) if call.key == slot.key))
             && slot.operations.iter().all(|operation| state.execution.entries.iter().any(|entry| {
                 entry.admission.scope == state.history.scope && entry.admission.owner.call() == Some(&slot.key)

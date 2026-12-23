@@ -1,5 +1,6 @@
 use std::{
     any::{Any, TypeId},
+    collections::BTreeMap,
     marker::PhantomData,
     sync::Arc,
 };
@@ -16,6 +17,7 @@ use crate::{
         BoundRun, HarnessRunResult, HarnessRunStream, ModelRequirements, RunBindings, RunInput,
         RunLimits, RunOverrides, StreamTruncated,
     },
+    tools::{ReviewPolicy, Tool, ToolOverride, ToolPermissions, registration::RegisteredTool},
 };
 
 pub(crate) type DependencyValue = Arc<dyn Any + Send + Sync>;
@@ -31,8 +33,10 @@ pub enum BuildError {
     InvalidModelSelector,
     #[error("expected one output contract, found {0}")]
     OutputContracts(usize),
-    #[error("structured output requires a JSON Schema object or boolean")]
+    #[error("invalid structured output declaration")]
     InvalidOutputSchema,
+    #[error("invalid static tool registration")]
+    InvalidToolRegistration,
     #[error("expected one cost policy, found {0}")]
     CostPolicies(usize),
     #[error("capability identity is empty")]
@@ -184,6 +188,10 @@ pub(crate) struct AgentCore {
     pub(crate) limits: RunLimits,
     pub(crate) capabilities: Vec<FrozenCapability>,
     pub(crate) cost: ModelCostPolicy,
+    pub(crate) tools: Vec<RegisteredTool>,
+    pub(crate) tool_overrides: BTreeMap<String, ToolOverride>,
+    pub(crate) permissions: ToolPermissions,
+    pub(crate) review_policy: ReviewPolicy,
 }
 
 impl AgentDefinition {
@@ -330,6 +338,10 @@ pub struct HarnessBuilder<D = (), O = String> {
     limits: RunLimits,
     capabilities: Vec<Arc<dyn Capability>>,
     policies: Vec<ModelCostPolicy>,
+    tools: Vec<RegisteredTool>,
+    tool_overrides: BTreeMap<String, ToolOverride>,
+    permissions: ToolPermissions,
+    review_policy: ReviewPolicy,
     marker: Invariant<D, O>,
 }
 
@@ -345,6 +357,10 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             limits: RunLimits::default(),
             capabilities: Vec::new(),
             policies: Vec::new(),
+            tools: Vec::new(),
+            tool_overrides: BTreeMap::new(),
+            permissions: ToolPermissions::default(),
+            review_policy: ReviewPolicy::default(),
             marker: PhantomData,
         }
     }
@@ -389,6 +405,26 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         self
     }
 
+    pub fn tool(mut self, tool: Tool<D>) -> Self {
+        self.tools.push(tool.erased);
+        self
+    }
+
+    pub fn tool_override(mut self, identity: impl Into<String>, rule: ToolOverride) -> Self {
+        self.tool_overrides.insert(identity.into(), rule);
+        self
+    }
+
+    pub fn tool_permissions(mut self, permissions: ToolPermissions) -> Self {
+        self.permissions = permissions;
+        self
+    }
+
+    pub fn tool_review_policy(mut self, policy: ReviewPolicy) -> Self {
+        self.review_policy = policy;
+        self
+    }
+
     /// # Errors
     /// Rejects invalid identities, selections, dependency graphs, schemas and exclusive slots.
     pub fn build(self) -> Result<Agent<D, O>, BuildError> {
@@ -418,6 +454,25 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         {
             return Err(BuildError::InvalidOutputSchema);
         }
+        if let OutputSchema::Tools {
+            declarations,
+            forced_choice,
+        } = &output.schema
+            && (declarations.is_empty()
+                || declarations.iter().any(|tool| !tool.schema.is_object())
+                || forced_choice
+                    .as_ref()
+                    .is_some_and(|name| !declarations.iter().any(|tool| &tool.name == name)))
+        {
+            return Err(BuildError::InvalidOutputSchema);
+        }
+        if self
+            .tools
+            .iter()
+            .any(|tool| tool.declaration.supports_object_refs && !tool.fields)
+        {
+            return Err(BuildError::InvalidToolRegistration);
+        }
         let mut policies = self.policies;
         let mut capabilities = Vec::with_capacity(self.capabilities.len());
         for hooks in self.capabilities {
@@ -425,7 +480,10 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             if id.as_str().is_empty() {
                 return Err(BuildError::EmptyCapabilityId);
             }
-            if id.as_str() == "owlagent.usage" {
+            if matches!(
+                id.as_str(),
+                "owlagent.usage" | crate::tools::surface::NATIVE_OWNER
+            ) {
                 return Err(BuildError::ReservedCapability(id));
             }
             match hooks.model_cost_policy() {
@@ -459,6 +517,10 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             output,
             capabilities,
             cost,
+            tools: self.tools,
+            tool_overrides: self.tool_overrides,
+            permissions: self.permissions,
+            review_policy: self.review_policy,
         }));
         Ok(Agent {
             definition,
