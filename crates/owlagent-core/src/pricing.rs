@@ -494,16 +494,17 @@ fn partition(
             usage.count(counter).map(Some).ok_or(Decline::UnknownCount)
         }
     };
-    let mut rows = direction
-        .rows
-        .iter()
-        .map(|&counter| detached(counter))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut columns = direction
-        .columns
-        .iter()
-        .map(|&counter| detached(counter))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut rows = [None; 2];
+    let mut columns = [None; 2];
+    for (slot, &counter) in rows[..direction.rows.len()].iter_mut().zip(direction.rows) {
+        *slot = detached(counter)?;
+    }
+    for (slot, &counter) in columns[..direction.columns.len()]
+        .iter_mut()
+        .zip(direction.columns)
+    {
+        *slot = detached(counter)?;
+    }
     let mut removed = 0_u128;
     for (row, cells) in direction.intersections.iter().enumerate() {
         for (col, cell) in cells.iter().enumerate() {

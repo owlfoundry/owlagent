@@ -87,6 +87,8 @@ pub(crate) struct Ledger {
     pub(crate) pending: PendingUsage,
     pub(crate) generation: Option<GenerationAccounting>,
     last_changed: BTreeMap<ContributionKey, (u64, usize, usize)>,
+    changed_order: BTreeMap<u64, usize>,
+    settled_totals: BudgetUsage,
     open: BTreeMap<ContributionKey, usize>,
     call_ids: BTreeSet<ModelCallId>,
     // Excludes open records, which consume their full reservation even after a sampled revision.
@@ -101,7 +103,7 @@ pub(crate) struct Ledger {
 pub(crate) const RECORD_RESERVATION: usize = 256 * 1024;
 
 impl Ledger {
-    fn new(usage_id: UsageId) -> Self {
+    pub(crate) fn new(usage_id: UsageId) -> Self {
         Self::try_new(usage_id).expect("bounded fresh usage scope")
     }
 
@@ -120,6 +122,8 @@ impl Ledger {
             pending: PendingUsage::default(),
             generation: None,
             last_changed: BTreeMap::new(),
+            changed_order: BTreeMap::new(),
+            settled_totals: BudgetUsage::default(),
             open: BTreeMap::new(),
             call_ids: BTreeSet::new(),
             settled_bytes,
@@ -157,8 +161,12 @@ impl Ledger {
     pub(crate) fn settle(&mut self, key: &ContributionKey) {
         if let Some(reserved) = self.open.remove(key) {
             self.reserved_bytes -= reserved;
-            if let Some((_, _, bytes)) = self.last_changed.get(key) {
+            if let Some(&(.., index, bytes)) = self.last_changed.get(key) {
                 self.settled_bytes += bytes;
+                add_usage(
+                    &mut self.settled_totals,
+                    self.snapshot.records[index].usage.counts,
+                );
                 self.open_with_records -= 1;
             }
         }
@@ -209,13 +217,13 @@ impl Ledger {
         } else {
             self.snapshot.records[index] = record;
         }
-        if self
-            .last_changed
-            .insert(key, (self.snapshot.scope.sequence, index, bytes))
-            .is_none()
-        {
+        let sequence = self.snapshot.scope.sequence;
+        if let Some((previous, ..)) = self.last_changed.insert(key, (sequence, index, bytes)) {
+            self.changed_order.remove(&previous);
+        } else {
             self.open_with_records += 1;
         }
+        self.changed_order.insert(sequence, index);
         Ok(())
     }
 
@@ -234,20 +242,26 @@ impl Ledger {
     }
 
     pub(crate) fn changed_after(&self, after: u64) -> Vec<ModelUsageRecord> {
-        let mut changed: Vec<_> = self
-            .last_changed
-            .values()
-            .filter(|(sequence, _, _)| *sequence > after)
-            .collect();
-        changed.sort_unstable_by_key(|(sequence, _, _)| *sequence);
-        changed
-            .into_iter()
-            .map(|&(_, index, _)| self.snapshot.records[index].clone())
+        if after >= self.snapshot.scope.sequence {
+            return Vec::new();
+        }
+        self.changed_order
+            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+            .map(|(_, &index)| self.snapshot.records[index].clone())
             .collect()
     }
 
     pub(crate) fn totals(&self) -> BudgetUsage {
-        self.totals_since(0, None)
+        if self.pending.accounting_gap.is_some() {
+            return self.totals_since(0, None);
+        }
+        let mut totals = self.settled_totals;
+        for key in self.open.keys() {
+            if let Some(record) = self.record_for(key) {
+                add_usage(&mut totals, record.usage.counts);
+            }
+        }
+        totals
     }
 
     pub(crate) fn totals_since(
@@ -257,11 +271,11 @@ impl Ledger {
     ) -> BudgetUsage {
         let gap = self.pending.accounting_gap.as_ref();
         let records = self
-            .last_changed
-            .values()
-            .filter_map(|&(position, index, _)| {
+            .changed_order
+            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+            .filter_map(|(_, &index)| {
                 let record = &self.snapshot.records[index];
-                (position > after && gap.is_none_or(|gap| record.key != gap.binding.contribution))
+                gap.is_none_or(|gap| record.key != gap.binding.contribution)
                     .then_some((&record.key, record.usage.counts))
             });
         let mut usage = BudgetUsage::default();
@@ -270,12 +284,12 @@ impl Ledger {
             records.chain(gap.map(|gap| (&gap.binding.contribution, gap.usage.usage.counts)))
         {
             let delta = run_counts(key, counts, resumed);
-            usage.requests += u64::from(resumed.is_none_or(|(resumed, _)| resumed != key));
             usage.tokens = if counted {
                 sum(usage.tokens, delta)
             } else {
                 delta
             };
+            usage.requests += u64::from(resumed.is_none_or(|(resumed, _)| resumed != key));
             counted = true;
         }
         usage
@@ -291,6 +305,15 @@ pub(crate) fn run_counts(
         Some((original, baseline)) if original == key => counts.since(baseline),
         _ => counts,
     }
+}
+
+fn add_usage(total: &mut BudgetUsage, counts: Usage) {
+    total.tokens = if total.requests == 0 {
+        counts
+    } else {
+        sum(total.tokens, counts)
+    };
+    total.requests += 1;
 }
 
 fn sum(a: Usage, b: Usage) -> Usage {
@@ -350,8 +373,8 @@ pub(crate) fn usage_capacity_failure() -> SafeFailure {
     )
 }
 
-#[cfg(test)]
-pub(super) fn fixture_record(key: ContributionKey) -> ModelUsageRecord {
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn fixture_record(key: ContributionKey) -> ModelUsageRecord {
     use owlagent_core::{LineageId, ModelCostQuote, ModelUsageSource, RequestUsage};
     ModelUsageRecord {
         key,
@@ -418,6 +441,37 @@ mod tests {
         ledger.record(other).unwrap();
         assert_eq!(ledger.totals().tokens.input_tokens, Some(17));
         assert_eq!(ledger.changed_after(2).len(), 1);
+    }
+
+    #[test]
+    fn changed_tail_skips_superseded_positions_and_cached_totals_follow_settlement() {
+        let mut ledger = Ledger::new(UsageId::new("scope"));
+        let record = |key, input_tokens| {
+            let mut record = fixture_record(key);
+            record.usage.counts.input_tokens = input_tokens;
+            record
+        };
+        for index in 0..3 {
+            ledger.reserve(key(index), 1024).unwrap();
+            ledger.record(record(key(index), Some(1))).unwrap();
+        }
+        ledger.settle(&key(2));
+        ledger.record(record(key(0), Some(u64::MAX))).unwrap();
+        ledger.settle(&key(0));
+        assert_eq!(ledger.totals().tokens.input_tokens, None);
+        ledger.record(record(key(1), None)).unwrap();
+        ledger.settle(&key(1));
+        assert_eq!(ledger.totals(), ledger.totals_since(0, None));
+        assert_eq!(
+            ledger
+                .changed_after(0)
+                .into_iter()
+                .map(|record| record.key)
+                .collect::<Vec<_>>(),
+            [key(2), key(0), key(1)]
+        );
+        assert_eq!(ledger.changed_after(4)[0].key, key(1));
+        assert_eq!(ledger.changed_after(u64::MAX), []);
     }
 
     #[test]
@@ -640,12 +694,18 @@ impl Ledger {
             ledger
                 .last_changed
                 .insert(record.key.clone(), (last, index, bytes));
+            ledger.changed_order.insert(last, index);
             ledger.settled_bytes += bytes;
         }
         if ledger.settled_bytes > MAX_USAGE_SNAPSHOT_BYTES {
             return Err(invalid());
         }
         ledger.restore_hold(&saved, suspension)?;
+        for record in &saved.snapshot.records {
+            if !ledger.open.contains_key(&record.key) {
+                add_usage(&mut ledger.settled_totals, record.usage.counts);
+            }
+        }
         ledger.snapshot = saved.snapshot;
         ledger.acknowledged = saved.acknowledged;
         ledger.generation = saved.generation;

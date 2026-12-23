@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use bytes::{Buf as _, Bytes, BytesMut};
+use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
 
 pub const HEADER_LEN: usize = 32;
 pub const MAX_PAYLOAD: usize = 4_194_304;
@@ -77,52 +77,74 @@ impl Parser {
     /// # Errors
     /// Rejects invalid length, geometry, magic or sequence and poisons this stream.
     pub fn push(&mut self, input: &mut &[u8]) -> Result<Option<ScreenFrame>, ScreenError> {
+        self.push_buf(input)
+    }
+
+    /// Parse an owned carrier chunk, sharing its allocation for a complete JPEG.
+    ///
+    /// # Errors
+    /// Rejects the same malformed records as [`Self::push`].
+    pub fn push_bytes(&mut self, input: &mut Bytes) -> Result<Option<ScreenFrame>, ScreenError> {
+        self.push_buf(input)
+    }
+
+    fn push_buf(
+        &mut self,
+        input: &mut impl bytes::Buf,
+    ) -> Result<Option<ScreenFrame>, ScreenError> {
         if self.failed {
             return Err(ScreenError::Invalid);
         }
-        if self.pending.is_none() {
-            let take = input.len().min(HEADER_LEN - self.header_used);
-            self.header_bytes[self.header_used..self.header_used + take]
-                .copy_from_slice(&input[..take]);
-            input.advance(take);
-            self.header_used += take;
-            if self.header_used != HEADER_LEN {
-                return Ok(None);
-            }
-            let Ok(header) = self.validate_header() else {
+        let (header, mut payload) = if let Some((header, payload)) = self.pending.take() {
+            (header, payload)
+        } else {
+            let header = if self.header_used == 0 && input.chunk().len() >= HEADER_LEN {
+                let header = self.validate_header(&input.chunk()[..HEADER_LEN]);
+                input.advance(HEADER_LEN);
+                header
+            } else {
+                let take = input.remaining().min(HEADER_LEN - self.header_used);
+                input.copy_to_slice(
+                    &mut self.header_bytes[self.header_used..self.header_used + take],
+                );
+                self.header_used += take;
+                if self.header_used != HEADER_LEN {
+                    return Ok(None);
+                }
+                self.validate_header(&self.header_bytes)
+            };
+            let Ok(header) = header else {
                 self.failed = true;
                 return Err(ScreenError::Invalid);
             };
-            self.pending = Some((header, BytesMut::with_capacity(header.length)));
             self.header_used = 0;
-        }
-        let Some((header, payload)) = self.pending.as_mut() else {
-            return Err(ScreenError::Invalid);
+            if input.remaining() >= header.length {
+                return Ok(Some(self.frame(header, input.copy_to_bytes(header.length))));
+            }
+            (header, BytesMut::with_capacity(header.length))
         };
-        let take = input.len().min(header.length - payload.len());
-        payload.extend_from_slice(&input[..take]);
-        input.advance(take);
+        let take = input.remaining().min(header.length - payload.len());
+        payload.put(input.take(take));
         if payload.len() != header.length {
+            self.pending = Some((header, payload));
             return Ok(None);
         }
-        let Some((header, jpeg)) = self.pending.take() else {
-            return Err(ScreenError::Invalid);
-        };
+        Ok(Some(self.frame(header, payload.freeze())))
+    }
+
+    fn frame(&mut self, header: Header, jpeg: Bytes) -> ScreenFrame {
         self.last_sequence = header.sequence;
-        Ok(Some(ScreenFrame {
+        ScreenFrame {
             sequence: header.sequence,
             captured_at_ms: header.captured_at_ms,
             width: header.width,
             height: header.height,
-            jpeg: jpeg.freeze(),
-        }))
+            jpeg,
+        }
     }
 
-    fn validate_header(&self) -> Result<Header, ScreenError> {
-        let mut fields = self
-            .header_bytes
-            .strip_prefix(b"ESF1")
-            .ok_or(ScreenError::Invalid)?;
+    fn validate_header(&self, bytes: &[u8]) -> Result<Header, ScreenError> {
+        let mut fields = bytes.strip_prefix(b"ESF1").ok_or(ScreenError::Invalid)?;
         let header = Header {
             sequence: fields.get_u64(),
             captured_at_ms: fields.get_i64(),

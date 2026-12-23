@@ -467,3 +467,24 @@ fn interrupted_prefix_removes_private_group_when_associated_local_call_is_exclud
     assert_eq!(evidence[0].key.ordinal, 1);
     assert!(evidence[0].result_observed);
 }
+
+#[test]
+fn conflicting_close_retains_buffer_and_consuming_completion_moves_the_parts() {
+    let mut fold = assembler();
+    fold.push(&start(1, PartKind::Text)).unwrap();
+    fold.push(&delta(
+        1,
+        PartDelta::Text("a long streamed value".repeat(200)),
+    ))
+    .unwrap();
+    let before = fold.export_state();
+    assert!(
+        fold.push(&end(1, Some(PartValue::Text("conflict".into()))))
+            .is_err()
+    );
+    assert_eq!(fold.export_state(), before);
+    fold.push(&end(1, None)).unwrap();
+    fold.push(&finish()).unwrap();
+    let copied = fold.complete_parts().unwrap();
+    assert_eq!(fold.into_complete_parts().unwrap(), copied);
+}

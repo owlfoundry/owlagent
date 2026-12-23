@@ -1139,10 +1139,7 @@ impl Reader {
                 };
                 self.pending = next;
             }
-            let mut input = self.pending.as_ref();
-            let next = parser.push(&mut input);
-            let consumed = self.pending.len() - input.len();
-            self.pending = self.pending.slice(consumed..);
+            let next = parser.push_bytes(&mut self.pending);
             if let Ok(next) = next {
                 if self.pending.is_empty() {
                     self.data.consumed()?;

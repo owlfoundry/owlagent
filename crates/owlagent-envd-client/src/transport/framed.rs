@@ -89,10 +89,10 @@ impl Entry {
         }
     }
 
-    fn receive(&mut self, frame: Frame) {
+    fn receive(&mut self, frame: &Frame) {
         if self.reset != Cleanup::Open {
             if frame.kind == Kind::Reset {
-                self.reset = cleanup_status(&frame);
+                self.reset = cleanup_status(frame);
                 self.outgoing.clear();
                 if self.reset == Cleanup::Unconfirmed {
                     self.failure = Some(Error::CleanupUnconfirmed);
@@ -102,20 +102,22 @@ impl Entry {
         }
         if frame.payload.len() + frame.selectors.overhead() > self.limit
             || frame.kind == Kind::Credit && frame.offset > self.published
-            || self.wire.receive(&frame).is_err()
+            || self.wire.receive(frame).is_err()
         {
             self.failure = Some(Error::Transfer);
             self.reset(ResetStatus::Protocol);
             return;
         }
         match frame.kind {
-            Kind::Chunk => self.incoming.push_back((frame.payload, self.wire.total())),
+            Kind::Chunk => self
+                .incoming
+                .push_back((frame.payload.clone(), self.wire.total())),
             Kind::Reset => {
                 self.active.store(false, Ordering::Release);
                 self.incoming.clear();
                 self.outgoing.clear();
                 self.failure = Some(Error::Transfer);
-                self.reset = cleanup_status(&frame);
+                self.reset = cleanup_status(frame);
             }
             _ => (),
         }
@@ -330,42 +332,9 @@ impl Shared {
             Wire::Control(body) => {
                 let routed = RoutedResponse::route(&body, limits.response)
                     .map_err(Error::InvalidResponse)?;
-                let mut state = self.state.lock().expect("EIP pump state");
-                if state
-                    .pending
-                    .get(&routed.route)
-                    .is_some_and(|pending| !pending.dispatched)
-                {
-                    state.retire_request(&routed.route, Error::NotAdmitted);
-                    if let Some(session) = &routed.route.session {
-                        state.retire_session(session);
-                    }
-                    self.changed.notify_waiters();
-                    return Ok(());
-                }
-                let Some(pending) = state.pending.remove(&routed.route) else {
-                    if !state.retired_requests.contains(&routed.route)
-                        && let Some(session) = &routed.route.session
-                        && state.sessions.contains_key(session)
-                    {
-                        state.retire_session(session);
-                    }
-                    self.changed.notify_waiters();
-                    return Ok(());
-                };
-                let session = routed.route.session.clone();
-                if session.is_some() {
-                    remember(&mut state.completed_requests, routed.route.clone());
-                }
-                let response = routed
-                    .decode(pending.method, pending.limit)
-                    .map_err(Error::InvalidResponse);
-                if response.is_err()
-                    && let Some(session) = &session
-                {
-                    state.retire_session(session);
-                }
-                let _ = pending.response.send(response);
+                self.receive_control(routed.route.clone(), |method, limit| {
+                    routed.decode(method, limit).map_err(Error::InvalidResponse)
+                });
             }
             Wire::Binary(body) => {
                 let decoded = Frame::decode(&body, limits.frame);
@@ -377,7 +346,7 @@ impl Shared {
                 };
                 if let Some(entry) = state.transfers.get_mut(selectors) {
                     if let Ok(frame) = &decoded {
-                        entry.receive(frame.clone());
+                        entry.receive(frame);
                     } else {
                         entry.failure = Some(Error::Transfer);
                         entry.reset(ResetStatus::Protocol);
@@ -400,6 +369,53 @@ impl Shared {
         }
         self.changed.notify_waiters();
         Ok(())
+    }
+
+    fn receive_control(
+        &self,
+        route: Route,
+        decode: impl FnOnce(&'static MethodSpec, usize) -> Result<Response, Error>,
+    ) {
+        let (method, limit) = {
+            let mut state = self.state.lock().expect("EIP pump state");
+            match state.pending.get(&route) {
+                Some(pending) if pending.dispatched => (pending.method, pending.limit),
+                Some(_) => {
+                    state.retire_request(&route, Error::NotAdmitted);
+                    if let Some(session) = &route.session {
+                        state.retire_session(session);
+                    }
+                    return;
+                }
+                None => {
+                    if !state.retired_requests.contains(&route)
+                        && let Some(session) = &route.session
+                        && state.sessions.contains_key(session)
+                    {
+                        state.retire_session(session);
+                    }
+                    return;
+                }
+            }
+        };
+        let response = decode(method, limit);
+        let mut state = self.state.lock().expect("EIP pump state");
+        // A takeover or timeout can retire this exact request during decoding.
+        let Some(pending) = state.pending.remove(&route) else {
+            return;
+        };
+        let failed_session = route
+            .session
+            .as_ref()
+            .filter(|_| response.is_err())
+            .cloned();
+        if route.session.is_some() {
+            remember(&mut state.completed_requests, route);
+        }
+        if let Some(session) = failed_session {
+            state.retire_session(&session);
+        }
+        let _ = pending.response.send(response);
     }
 }
 
@@ -816,5 +832,123 @@ impl Drop for FramedData {
                 state.remove(&self.selectors);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, thread};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        inventory::{Direction, method},
+        protocol::{ProtocolError, RequestId},
+    };
+
+    fn pending_keepalive(
+        shared: &Shared,
+        session: &SessionId,
+        id: i64,
+        limit: usize,
+    ) -> oneshot::Receiver<Result<Response, Error>> {
+        let (response, receiver) = oneshot::channel();
+        let route = Route {
+            id: RequestId::Integer(id),
+            session: Some(session.clone()),
+        };
+        shared.state.lock().unwrap().pending.insert(
+            route,
+            Pending {
+                method: method("session.keepalive").unwrap(),
+                limit,
+                response,
+                dispatched: true,
+            },
+        );
+        receiver
+    }
+
+    fn reply(session: &SessionId, id: i64, result: &Value) -> Bytes {
+        Bytes::from(
+            json!({"jsonrpc":"2.0", "id":id, "eip_session":session.as_str(), "result":result})
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn invalid_response_retires_only_the_attachment_that_still_owns_its_request() {
+        let config = Config::default();
+        let limits = config.limits;
+        let framed = Framed {
+            shared: Arc::new(Shared::default()),
+            deadline: config.deadline,
+        };
+        let session = SessionId::new("session").unwrap();
+        let previous = Arc::new(AtomicBool::new(true));
+        framed.register_session(session.clone(), previous.clone());
+        let old_request = pending_keepalive(&framed.shared, &session, 1, limits.response);
+        let barrier = Barrier::new(2);
+        let (current, current_request, transfer) = thread::scope(|scope| {
+            scope.spawn(|| {
+                let body = reply(&session, 1, &json!({}));
+                let routed = RoutedResponse::route(&body, limits.response).unwrap();
+                framed
+                    .shared
+                    .receive_control(routed.route.clone(), |method, limit| {
+                        barrier.wait();
+                        barrier.wait();
+                        routed.decode(method, limit).map_err(Error::InvalidResponse)
+                    });
+            });
+            barrier.wait();
+            // Successful session.attach settlement detaches the previous token, then registers the new one.
+            framed.detach(&session);
+            let current = Arc::new(AtomicBool::new(true));
+            framed.register_session(session.clone(), current.clone());
+            let current_request = pending_keepalive(&framed.shared, &session, 2, limits.response);
+            let transfer = framed.install(
+                TransferOptions {
+                    selectors: Selectors::new(session.as_str(), "current-reader").unwrap(),
+                    session_active: current.clone(),
+                    direction: Direction::ServerToClient,
+                    live: false,
+                    limit: limits.frame,
+                },
+                false,
+            );
+            barrier.wait();
+            (current, current_request, transfer.unwrap())
+        });
+        assert!(!previous.load(Ordering::Acquire));
+        assert!(matches!(
+            old_request.blocking_recv().unwrap(),
+            Err(Error::Disconnected)
+        ));
+        assert!(current.load(Ordering::Acquire));
+        assert!(transfer.active());
+        framed
+            .shared
+            .receive(
+                Wire::Control(reply(&session, 2, &json!({"alive":true}))),
+                limits,
+            )
+            .unwrap();
+        assert!(
+            matches!(current_request.blocking_recv().unwrap(), Ok(Response::Result(value)) if value == json!({"alive":true}))
+        );
+
+        let current_bad = pending_keepalive(&framed.shared, &session, 3, limits.response);
+        framed
+            .shared
+            .receive(Wire::Control(reply(&session, 3, &json!({}))), limits)
+            .unwrap();
+        assert!(matches!(
+            current_bad.blocking_recv().unwrap(),
+            Err(Error::InvalidResponse(ProtocolError::Payload))
+        ));
+        assert!(!current.load(Ordering::Acquire));
+        assert!(!transfer.active());
     }
 }

@@ -1130,8 +1130,36 @@ fn item_limit(param: &str, max: Option<usize>) -> Value {
 
 #[tokio::test]
 async fn exact_http_item_count_trims_only_emitted_stale_overlays_in_wire_order() {
+    for (max, expected) in [
+        (
+            6,
+            &[
+                "keep-required",
+                "old-first",
+                "high",
+                "not-stale",
+                "keep-first",
+                "keep-second",
+            ][..],
+        ),
+        (
+            5,
+            &[
+                "keep-required",
+                "high",
+                "not-stale",
+                "keep-first",
+                "keep-second",
+            ][..],
+        ),
+    ] {
+        assert_item_trim(max, expected).await;
+    }
+}
+
+async fn assert_item_trim(max: usize, expected: &[&str]) {
     let wire = Wire::new([
-        Action::json_error(400, &item_limit("input", Some(6))),
+        Action::json_error(400, &item_limit("input", Some(max))),
         simple(),
     ])
     .await;
@@ -1187,17 +1215,8 @@ async fn exact_http_item_count_trims_only_emitted_stale_overlays_in_wire_order()
             "keep-second"
         ]
     );
-    assert_eq!(
-        text(&repaired),
-        [
-            "keep-required",
-            "old-first",
-            "high",
-            "not-stale",
-            "keep-first",
-            "keep-second"
-        ]
-    );
+    assert_eq!(text(&repaired), expected);
+    assert_eq!(sent.len(), 2);
 }
 
 #[tokio::test]

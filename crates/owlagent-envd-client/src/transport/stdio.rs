@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
 
 use super::{
     Client, Config, Error,
@@ -29,6 +31,7 @@ pub fn bind(
     let reader = Reader {
         input: BufReader::new(stdout),
         limits: config.checked()?,
+        header: Vec::new(),
     };
     Client::new(Framed::start(reader, Writer(stdin), config)?, config)
 }
@@ -36,36 +39,44 @@ pub fn bind(
 struct Reader<R> {
     input: BufReader<R>,
     limits: Limits,
+    header: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
     async fn read(&mut self) -> Result<Wire, Error> {
-        let mut header = Vec::new();
-        let mut line_bytes = 0;
+        self.header.clear();
+        let mut line_start = 0;
         let mut lines = 0;
         loop {
-            let byte = self
+            let available = self
                 .input
-                .read_u8()
+                .fill_buf()
                 .await
                 .map_err(|_| Error::Disconnected)?;
-            header.push(byte);
-            line_bytes += 1;
-            if !byte.is_ascii() || header.len() > HEADER_LIMIT || line_bytes > LINE_LIMIT {
+            let remaining = (HEADER_LIMIT - self.header.len())
+                .min(LINE_LIMIT - (self.header.len() - line_start));
+            let bounded = &available[..available.len().min(remaining)];
+            let count = bounded
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bounded.len(), |end| end + 1);
+            if count == 0 || !bounded[..count].is_ascii() {
                 return Err(Error::Disconnected);
             }
-            if header.ends_with(b"\r\n\r\n") {
+            self.header.extend_from_slice(&bounded[..count]);
+            self.input.consume(count);
+            if self.header.ends_with(b"\r\n\r\n") {
                 break;
             }
-            if header.ends_with(b"\r\n") {
+            if self.header.ends_with(b"\r\n") {
                 lines += 1;
                 if lines > HEADER_COUNT {
                     return Err(Error::Disconnected);
                 }
-                line_bytes = 0;
+                line_start = self.header.len();
             }
         }
-        let (length, binary) = headers(&header[..header.len() - 4], self.limits)?;
+        let (length, binary) = headers(&self.header[..self.header.len() - 4], self.limits)?;
         let mut body = vec![0; length];
         self.input
             .read_exact(&mut body)
@@ -215,6 +226,7 @@ async fn rejects_oversized_header_without_waiting_for_terminator_or_eof() {
         let mut reader = Reader {
             input: BufReader::new(input),
             limits: Config::default().limits,
+            header: Vec::new(),
         };
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(1), reader.read()).await,

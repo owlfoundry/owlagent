@@ -1,4 +1,6 @@
 //! Drive the real composition and execution lifecycle with controlled Host bindings.
+#[doc(hidden)]
+pub mod benchmarks;
 mod checkpoint;
 mod execution;
 mod host;

@@ -41,3 +41,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "model_hotpaths"
+harness = false

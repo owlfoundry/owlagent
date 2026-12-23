@@ -172,11 +172,10 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     }
     authority.verify(&run.identity, selection, request).await?;
     let store = run.checkpoint.store.as_deref();
-    let loaded = blobs::load_refs(store, cut.refs())
+    let mut state = cut.state().clone();
+    blobs::hydrate(&mut state, store, cut.refs(), &run.checkpoint.active_codecs)
         .await
         .map_err(|_| invalid())?;
-    let mut state = cut.state().clone();
-    blobs::hydrate(&mut state, &loaded, &run.checkpoint.active_codecs);
     state.validate(cut.incorporated_inputs())?;
     if !state.children.is_empty()
         || !state.environments.is_empty()
@@ -227,7 +226,7 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
             dependencies.push(reference);
         }
     }
-    blobs::load_refs(store, &dependencies)
+    blobs::verify_refs(store, &dependencies)
         .await
         .map_err(|_| invalid())?;
     let (suspension, public_parts) = suspension.map_or_else(Default::default, |envelope| {

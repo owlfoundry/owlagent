@@ -40,3 +40,8 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "test-util"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "harness_hotpaths"
+harness = false
+required-features = ["testing"]

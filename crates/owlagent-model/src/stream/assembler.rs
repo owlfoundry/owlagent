@@ -46,17 +46,30 @@ impl MediaBuffer {
         Self { content, bytes }
     }
 
-    fn value(&self, origin: &ProviderOrigin) -> Result<Content, SafeFailure> {
-        let mut value = self.content.clone();
-        match (inline_media(&mut value), &self.bytes) {
-            (Some(target), Some(bytes)) if target.is_empty() => {
-                *target = Bytes::copy_from_slice(bytes);
-            }
-            (None, None) => (),
+    fn take_value(
+        &mut self,
+        origin: &ProviderOrigin,
+        final_value: Option<&Content>,
+    ) -> Result<Content, SafeFailure> {
+        validate_media(&self.content, origin)?;
+        let has_bytes = self.bytes.is_some();
+        match inline_media(&mut self.content) {
+            Some(target) if target.is_empty() && has_bytes => (),
+            None if !has_bytes => (),
             _ => return Err(protocol("invalid_media_buffer")),
         }
-        validate_media(&value, origin)?;
-        Ok(value)
+        if let Some(final_value) = final_value {
+            let mut metadata = final_value.clone();
+            let bytes = inline_media(&mut metadata).map(std::mem::take);
+            if self.content != metadata || bytes.as_deref() != self.bytes.as_deref() {
+                return Err(protocol("conflicting_part_final"));
+            }
+        }
+        let mut content = std::mem::replace(&mut self.content, Content::Text(String::new()));
+        if let Some(bytes) = self.bytes.take() {
+            *inline_media(&mut content).expect("validated inline buffer") = Bytes::from(bytes);
+        }
+        Ok(content)
     }
 }
 
@@ -112,12 +125,24 @@ pub struct NativeEffectEvidence {
 }
 
 /// Folds parts in first-start order. No provider I/O, polling or output validation occurs here.
-#[derive(Debug)]
 pub struct StreamAssembler {
     state: DetachedAssemblerState,
     index: BTreeMap<PartId, usize>,
+    native_effects: Vec<NativeEffectEvidence>,
+    native_calls: BTreeMap<PartId, usize>,
+    native_provider_ids: BTreeSet<String>,
+    native_results: BTreeSet<PartId>,
     next_ordinal: u64,
     terminal: bool,
+}
+
+impl fmt::Debug for StreamAssembler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamAssembler")
+            .field("state", &self.state)
+            .field("terminal", &self.terminal)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamAssembler {
@@ -130,6 +155,10 @@ impl StreamAssembler {
                 slots: Vec::new(),
             },
             index: BTreeMap::new(),
+            native_effects: Vec::new(),
+            native_calls: BTreeMap::new(),
+            native_provider_ids: BTreeSet::new(),
+            native_results: BTreeSet::new(),
             next_ordinal: 0,
             terminal: false,
         }
@@ -152,13 +181,16 @@ impl StreamAssembler {
                 SlotValue::Closed(part) => {
                     let value = checkpoint_value(part)?;
                     assembler
-                        .normalize(fresh, &Buffer::Empty, value.as_ref())
+                        .normalize(fresh, &mut Buffer::Empty, value.as_ref())
                         .as_ref()
                         == Ok(part.as_ref())
                 }
             };
             if fresh.ordinal != slot.ordinal || !compatible {
                 return Err(protocol("invalid_assembler_state"));
+            }
+            if matches!(slot.value, SlotValue::Closed(_)) {
+                assembler.observe_native_result(index);
             }
             assembler.state.slots[index].value = slot.value;
         }
@@ -210,6 +242,28 @@ impl StreamAssembler {
         } else {
             None
         };
+        match &kind {
+            PartKind::NativeCall {
+                kind,
+                provider_call_id,
+            } => {
+                self.native_provider_ids.insert(provider_call_id.clone());
+                self.native_calls.insert(id, self.native_effects.len());
+                self.native_effects.push(NativeEffectEvidence {
+                    key: CallKey {
+                        response_id: self.state.response_id.clone(),
+                        ordinal: ordinal.expect("call slot has an ordinal"),
+                    },
+                    kind: kind.clone(),
+                    provider_call_id: provider_call_id.clone(),
+                    result_observed: false,
+                });
+            }
+            PartKind::NativeResult { call, .. } => {
+                self.native_results.insert(*call);
+            }
+            _ => (),
+        }
         self.index.insert(id, self.state.slots.len());
         self.state.slots.push(Slot {
             id,
@@ -222,18 +276,40 @@ impl StreamAssembler {
 
     fn validate_start(&self, kind: &PartKind) -> Result<(), SafeFailure> {
         match kind {
-            PartKind::NativeCall { kind, provider_call_id } if kind.is_empty() || provider_call_id.is_empty()
-                || self.state.slots.iter().any(|slot| matches!(&slot.kind, PartKind::NativeCall { provider_call_id: prior, .. } if prior == provider_call_id)) => return Err(protocol("invalid_native_call")),
-            PartKind::NativeResult { call, provider_call_id } => {
+            PartKind::NativeCall {
+                kind,
+                provider_call_id,
+            } if kind.is_empty()
+                || provider_call_id.is_empty()
+                || self.native_provider_ids.contains(provider_call_id) =>
+            {
+                return Err(protocol("invalid_native_call"));
+            }
+            PartKind::NativeResult {
+                call,
+                provider_call_id,
+            } => {
                 let slot = &self.state.slots[self.lookup(*call)?];
                 if !matches!(&slot.kind, PartKind::NativeCall { provider_call_id: expected, .. } if expected == provider_call_id)
-                    || self.state.slots.iter().any(|slot| matches!(&slot.kind, PartKind::NativeResult { call: prior, .. } if prior == call)) {
+                    || self.native_results.contains(call)
+                {
                     return Err(protocol("invalid_native_result"));
                 }
             }
-            PartKind::PublicEncryptedReasoning { disclosure_designation, .. } if disclosure_designation.is_empty() => return Err(protocol("missing_disclosure_designation")),
-            PartKind::ReasoningSummary { provenance, .. } if provenance.is_empty() => return Err(protocol("missing_reasoning_provenance")),
-            PartKind::FunctionCall { name, .. } | PartKind::OutputCall { name, .. } if name.is_empty() => return Err(protocol("missing_call_name")),
+            PartKind::PublicEncryptedReasoning {
+                disclosure_designation,
+                ..
+            } if disclosure_designation.is_empty() => {
+                return Err(protocol("missing_disclosure_designation"));
+            }
+            PartKind::ReasoningSummary { provenance, .. } if provenance.is_empty() => {
+                return Err(protocol("missing_reasoning_provenance"));
+            }
+            PartKind::FunctionCall { name, .. } | PartKind::OutputCall { name, .. }
+                if name.is_empty() =>
+            {
+                return Err(protocol("missing_call_name"));
+            }
             _ => (),
         }
         Ok(())
@@ -311,13 +387,32 @@ impl StreamAssembler {
 
     fn end(&mut self, id: PartId, value: Option<&PartValue>) -> Result<(), SafeFailure> {
         let index = self.lookup(id)?;
-        let slot = &self.state.slots[index];
-        let SlotValue::Open(buffer) = &slot.value else {
+        let slot = &mut self.state.slots[index];
+        if !matches!(slot.value, SlotValue::Open(_)) {
             return Err(protocol("closed_part"));
+        }
+        let SlotValue::Open(mut buffer) =
+            std::mem::replace(&mut slot.value, SlotValue::Open(Buffer::Empty))
+        else {
+            unreachable!("checked open slot");
         };
-        let part = self.normalize(slot, buffer, value)?;
-        self.state.slots[index].value = SlotValue::Closed(Box::new(part));
-        Ok(())
+        match self.normalize(&self.state.slots[index], &mut buffer, value) {
+            Ok(part) => {
+                self.state.slots[index].value = SlotValue::Closed(Box::new(part));
+                self.observe_native_result(index);
+                Ok(())
+            }
+            Err(error) => {
+                self.state.slots[index].value = SlotValue::Open(buffer);
+                Err(error)
+            }
+        }
+    }
+
+    fn observe_native_result(&mut self, index: usize) {
+        if let PartKind::NativeResult { call, .. } = self.state.slots[index].kind {
+            self.native_effects[self.native_calls[&call]].result_observed = true;
+        }
     }
 
     fn key(&self, slot: &Slot) -> CallKey {
@@ -334,7 +429,7 @@ impl StreamAssembler {
     fn normalize(
         &self,
         slot: &Slot,
-        buffer: &Buffer,
+        buffer: &mut Buffer,
         value: Option<&PartValue>,
     ) -> Result<ResponsePart, SafeFailure> {
         let annotations = Annotations::new;
@@ -350,23 +445,24 @@ impl StreamAssembler {
                 value: read_json(buffer, value)?,
             }),
             PartKind::Media => {
-                let streamed = if let Buffer::Media(media) = buffer {
-                    Some(media.value(&self.state.origin)?)
-                } else {
-                    None
-                };
                 let final_value = match value {
                     Some(PartValue::Content(content)) => {
                         validate_media(content, &self.state.origin)?;
-                        Some(content.clone())
+                        Some(content)
                     }
                     None => None,
                     _ => return Err(protocol("mismatched_part_final")),
                 };
-                ResponsePart::Content(
-                    agree(streamed, final_value)?.ok_or_else(|| protocol("missing_media_value"))?,
-                )
+                let content = if let Buffer::Media(media) = buffer {
+                    media.take_value(&self.state.origin, final_value)?
+                } else {
+                    final_value
+                        .cloned()
+                        .ok_or_else(|| protocol("missing_media_value"))?
+                };
+                ResponsePart::Content(content)
             }
+
             PartKind::PrivateReasoning | PartKind::PrivateReasoningItem { .. } => {
                 ResponsePart::PrivateReasoning(PrivateReasoningPart {
                     origin: origin(),
@@ -464,7 +560,6 @@ impl StreamAssembler {
     }
 
     fn validate_complete(&self) -> Result<(), SafeFailure> {
-        let calls = self.native_effects();
         if self
             .state
             .slots
@@ -473,7 +568,7 @@ impl StreamAssembler {
         {
             return Err(protocol("unclosed_parts"));
         }
-        if calls.iter().any(|call| !call.result_observed) {
+        if self.native_effects.iter().any(|call| !call.result_observed) {
             return Err(protocol("dangling_native_call"));
         }
         for (index, slot) in self.state.slots.iter().enumerate() {
@@ -504,37 +599,40 @@ impl StreamAssembler {
             .collect())
     }
 
+    /// Consumes complete canonical parts without copying their payloads.
+    ///
+    /// # Errors
+    /// Rejects the same incomplete groups as [`Self::complete_parts`].
+    pub fn into_complete_parts(mut self) -> Result<Vec<ResponsePart>, SafeFailure> {
+        self.take_complete_parts()
+    }
+
+    pub(crate) fn take_complete_parts(&mut self) -> Result<Vec<ResponsePart>, SafeFailure> {
+        self.validate_complete()?;
+        Ok(std::mem::take(&mut self.state.slots)
+            .into_iter()
+            .filter_map(|slot| match slot.value {
+                SlotValue::Closed(part) => Some(*part),
+                SlotValue::Open(_) => None,
+            })
+            .collect())
+    }
+
     #[must_use]
     pub fn native_effects(&self) -> Vec<NativeEffectEvidence> {
-        let results: BTreeSet<_> = self
-            .state
-            .slots
-            .iter()
-            .filter_map(|slot| match (&slot.kind, &slot.value) {
-                (PartKind::NativeResult { call, .. }, SlotValue::Closed(_)) => Some(*call),
-                _ => None,
-            })
-            .collect();
-        self.state
-            .slots
-            .iter()
-            .filter_map(|slot| {
-                if let PartKind::NativeCall {
-                    kind,
-                    provider_call_id,
-                } = &slot.kind
-                {
-                    Some(NativeEffectEvidence {
-                        key: self.key(slot),
-                        kind: kind.clone(),
-                        provider_call_id: provider_call_id.clone(),
-                        result_observed: results.contains(&slot.id),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.native_effects.clone()
+    }
+
+    pub(crate) fn native_effect_for(&self, id: PartId) -> Option<&NativeEffectEvidence> {
+        let slot = &self.state.slots[*self.index.get(&id)?];
+        let call = match &slot.kind {
+            PartKind::NativeCall { .. } => id,
+            PartKind::NativeResult { call, .. } if matches!(slot.value, SlotValue::Closed(_)) => {
+                *call
+            }
+            _ => return None,
+        };
+        Some(&self.native_effects[self.native_calls[&call]])
     }
 
     pub(crate) fn is_native_part(&self, id: PartId) -> bool {
@@ -565,7 +663,7 @@ impl StreamAssembler {
                 SlotValue::Open(buffer @ Buffer::Text(_))
                     if matches!(slot.kind, PartKind::Text | PartKind::Speech { .. }) =>
                 {
-                    self.normalize(slot, buffer, None).ok()
+                    self.normalize(slot, &mut buffer.clone(), None).ok()
                 }
                 _ => None,
             })
@@ -657,7 +755,9 @@ fn compatible_buffer(kind: &PartKind, buffer: &Buffer, origin: &ProviderOrigin) 
         Buffer::Json(_) => json_kind(kind),
         Buffer::Arguments(_) => args_kind(kind),
         Buffer::Private(_) => private_kind(kind),
-        Buffer::Media(media) => matches!(kind, PartKind::Media) && media.value(origin).is_ok(),
+        Buffer::Media(media) => {
+            matches!(kind, PartKind::Media) && media.clone().take_value(origin, None).is_ok()
+        }
     }
 }
 
@@ -778,18 +878,18 @@ fn agree<T: PartialEq>(
     Ok(final_value.or(streamed))
 }
 
-fn read_text(buffer: &Buffer, value: Option<&PartValue>) -> Result<String, SafeFailure> {
-    let streamed = if let Buffer::Text(value) = buffer {
-        Some(value.as_str())
-    } else {
-        None
-    };
+fn read_text(buffer: &mut Buffer, value: Option<&PartValue>) -> Result<String, SafeFailure> {
     let final_value = match value {
         Some(PartValue::Text(value)) => Some(value.as_str()),
         None => None,
         _ => return Err(protocol("mismatched_part_final")),
     };
-    Ok(agree(streamed, final_value)?.unwrap_or_default().to_owned())
+    if let Buffer::Text(streamed) = buffer {
+        agree(Some(streamed.as_str()), final_value)?;
+        Ok(std::mem::take(streamed))
+    } else {
+        Ok(final_value.unwrap_or_default().to_owned())
+    }
 }
 
 fn read_json(buffer: &Buffer, value: Option<&PartValue>) -> Result<Value, SafeFailure> {
@@ -807,25 +907,25 @@ fn read_json(buffer: &Buffer, value: Option<&PartValue>) -> Result<Value, SafeFa
 }
 
 fn read_arguments(
-    buffer: &Buffer,
+    buffer: &mut Buffer,
     value: Option<&PartValue>,
 ) -> Result<Option<CallArguments>, SafeFailure> {
-    let streamed = if let Buffer::Arguments(value) = buffer {
-        Some(value.as_str())
-    } else {
-        None
-    };
     let final_value = match value {
         Some(PartValue::Arguments(value)) => Some(value.as_str()),
         None => None,
         _ => return Err(protocol("mismatched_part_final")),
     };
-    Ok(agree(streamed, final_value)?.map(|raw| {
-        serde_json::from_str(raw).map_or_else(
-            |_| CallArguments::InvalidRaw(raw.to_owned()),
-            CallArguments::Json,
+    let parsed = |raw: &str| serde_json::from_str(raw).map(CallArguments::Json);
+    Ok(if let Buffer::Arguments(streamed) = buffer {
+        agree(Some(streamed.as_str()), final_value)?;
+        Some(
+            parsed(streamed)
+                .unwrap_or_else(|_| CallArguments::InvalidRaw(std::mem::take(streamed))),
         )
-    }))
+    } else {
+        final_value
+            .map(|raw| parsed(raw).unwrap_or_else(|_| CallArguments::InvalidRaw(raw.to_owned())))
+    })
 }
 
 fn replay_annotations(value: Option<&PartValue>, mut annotations: Annotations) -> Annotations {
@@ -835,20 +935,19 @@ fn replay_annotations(value: Option<&PartValue>, mut annotations: Annotations) -
     annotations
 }
 
-fn read_private(buffer: &Buffer, value: Option<&PartValue>) -> Result<BytesValue, SafeFailure> {
-    let streamed = if let Buffer::Private(value) = buffer {
-        Some(value.as_slice())
-    } else {
-        None
-    };
+fn read_private(buffer: &mut Buffer, value: Option<&PartValue>) -> Result<BytesValue, SafeFailure> {
     let final_value = match value {
-        Some(PartValue::Private(ReplayBytes(Some(value), _))) => Some(value.as_ref()),
+        Some(PartValue::Private(ReplayBytes(Some(value), _))) => Some(value),
         None => None,
         _ => return Err(protocol("mismatched_part_final")),
     };
-    Ok(BytesValue::Inline(Bytes::copy_from_slice(
-        agree(streamed, final_value)?.unwrap_or_default(),
-    )))
+    let bytes = if let Buffer::Private(streamed) = buffer {
+        agree(Some(streamed.as_slice()), final_value.map(AsRef::as_ref))?;
+        Bytes::from(std::mem::take(streamed))
+    } else {
+        final_value.cloned().unwrap_or_default()
+    };
+    Ok(BytesValue::Inline(bytes))
 }
 
 fn inline_media(value: &mut Content) -> Option<&mut Bytes> {

@@ -15,3 +15,6 @@ pub(crate) use ledger::{
     run_counts, usage_resume_required,
 };
 pub(crate) use reporting::{Reporters, Reporting, display_chunks};
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use ledger::{Ledger, fixture_record};

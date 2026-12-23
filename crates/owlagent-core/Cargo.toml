@@ -27,3 +27,7 @@ pretty_assertions.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "usage_and_pricing"
+harness = false
