@@ -146,6 +146,8 @@ pub struct DispatchRequest {
     pub binding: GenerationBinding,
     pub call_id: ModelCallId,
     pub cancel: CancellationToken,
+    /// On resume, the verified provider predecessor comes from these continuation requirements.
+    /// The original request can still select a conversation without setting a predecessor.
     pub continuation: Option<Box<ProviderSuspension>>,
 }
 
@@ -303,8 +305,11 @@ where
         GenerationPath::ProviderContinuation(proof) => {
             let (guard, suspension) = proof.into_parts();
             if guard.evidence().binding != binding
-                || prepared.settings().predecessor.as_deref()
-                    != Some(&suspension.requirements().predecessor)
+                || prepared
+                    .settings()
+                    .predecessor
+                    .as_deref()
+                    .is_some_and(|value| value != suspension.requirements().predecessor)
                 || prepared.continuation_projection(transport).ok().as_ref()
                     != Some(&suspension.projection)
                 || !suspension

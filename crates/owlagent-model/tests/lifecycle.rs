@@ -11,12 +11,13 @@ use owlagent_core::{
 };
 use owlagent_model::{
     AdmittedGeneration, BudgetDisposition, CancellationToken, ContinuationRebindProof,
-    DispatchError, DispatchEvidence, DispatchFailure, FinishReason, GenerationAdmission,
-    GenerationAdmissionRequest, GenerationPath, HeaderPolicy, Model, ModelFuture, ModelProfile,
-    ModelStreamEvent, ModelStreamRequest, NewGenerationReason, OutputRequirement, PartDelta,
-    PartKind, PartValue, ProjectionOptions, ProviderEvent, ProviderSuspension, ReplayBytes,
-    StreamDisposition, SuspensionRequirements, UsageWriterFence, normalize_usage,
-    testing::{FunctionModel, ScriptedModel, Step, StepBarrier, Turn},
+    DispatchError, DispatchEvidence, DispatchFailure, DispatchStream, FinishReason,
+    GenerationAdmission, GenerationAdmissionRequest, GenerationPath, HeaderPolicy, Model,
+    ModelFuture, ModelProfile, ModelStreamEvent, ModelStreamRequest, NewGenerationReason,
+    OutputRequirement, PartDelta, PartKind, PartValue, ProjectionOptions, ProviderEvent,
+    ProviderSuspension, ReplayBytes, RequestSettings, StreamDisposition, Support,
+    SuspensionRequirements, Transport, UsageWriterFence, establish, normalize_usage,
+    testing::{FunctionModel, ScriptedModel, Step, StepBarrier, Turn, fixture_profile},
 };
 
 use common::{Admission, BudgetLog, failure, history, options, request, request_with};
@@ -340,7 +341,10 @@ fn continuation_request(
     mut options: ProjectionOptions,
 ) -> ModelStreamRequest {
     options.settings.predecessor = Some("p1".into());
-    let mut req = request_with(profile, 0, history, options);
+    rebound_request(request_with(profile, 0, history, options))
+}
+
+fn rebound_request(mut req: ModelStreamRequest) -> ModelStreamRequest {
     req.binding.attempt = ModelAttemptId::new("resumed");
     req.binding.run = RunId::new("run-2");
     req
@@ -463,20 +467,28 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
         &history(),
         with_credentials("credential-after"),
     );
-    let fence = UsageWriterFence::verified_by_host(
-        RunId::new("run"),
-        req.binding.run.clone(),
-        req.binding.contribution.usage_id.clone(),
-    );
-    let rejected = ContinuationRebindProof::verify(
+    let mut explicit_wrong = rebound_request(request_with(
+        model.profile(),
+        0,
+        &history(),
+        ProjectionOptions {
+            settings: RequestSettings {
+                predecessor: Some("wrong".into()),
+                ..RequestSettings::default()
+            },
+            ..with_credentials("credential-after")
+        },
+    ));
+    explicit_wrong.path = GenerationPath::ProviderContinuation(rebind(
+        &explicit_wrong,
         suspended.clone(),
-        admission.permit(req.binding.clone(), outcome.metadata.call_id.clone()),
-        &fence,
-        "wrong",
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(rejected.code, "usage_resume_required");
+        &admission,
+    ));
+    let rejected = model
+        .stream(explicit_wrong, &admission, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.failure.code, "usage_resume_required");
     assert_eq!(model.received().len(), 1);
     req.path = GenerationPath::ProviderContinuation(rebind(&req, suspended, &admission));
     let mut stream = model
@@ -515,6 +527,101 @@ async fn suspension_rebinds_open_assembler_and_usage_to_same_generation() {
         private.payload,
         BytesValue::Inline(Bytes::from_static(b"private-prefix"))
     );
+}
+
+#[tokio::test]
+async fn continuation_preserves_original_conversation_and_passes_verified_predecessor() {
+    let mut profile = fixture_profile();
+    profile.capabilities.conversation = Support::Yes;
+    let model = ScriptedModel::from_steps([vec![suspended()]]).with_profile(profile);
+    let admission = Admission::default();
+    let with_conversation = |conversation: &str| {
+        request_with(
+            model.profile(),
+            0,
+            &history(),
+            ProjectionOptions {
+                settings: RequestSettings {
+                    conversation: Some(conversation.into()),
+                    ..RequestSettings::default()
+                },
+                ..options()
+            },
+        )
+    };
+    let outcome = model
+        .stream(
+            with_conversation("c1"),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Suspended(checkpoint) = outcome.disposition else {
+        panic!("expected a conversation suspension");
+    };
+    let mut req = rebound_request(with_conversation("c1"));
+    let fence = UsageWriterFence::verified_by_host(
+        checkpoint.run().clone(),
+        req.binding.run.clone(),
+        req.binding.contribution.usage_id.clone(),
+    );
+    let rejected = ContinuationRebindProof::verify(
+        checkpoint.clone(),
+        admission.permit(req.binding.clone(), checkpoint.call_id().clone()),
+        &fence,
+        "wrong",
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(rejected.code, "usage_resume_required");
+
+    let mut changed = rebound_request(with_conversation("c2"));
+    changed.path =
+        GenerationPath::ProviderContinuation(rebind(&changed, checkpoint.clone(), &admission));
+    let rejected = model
+        .stream(changed, &admission, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.failure.code, "usage_resume_required");
+    assert_eq!(model.received().len(), 1);
+
+    let call_id = checkpoint.call_id().clone();
+    req.path = GenerationPath::ProviderContinuation(rebind(&req, checkpoint, &admission));
+    let resumed = establish(
+        model.profile(),
+        req,
+        &admission,
+        CancellationToken::new(),
+        Transport::InMemory,
+        |dispatch| async move {
+            assert_eq!(
+                dispatch.prepared.settings().conversation.as_deref(),
+                Some("c1")
+            );
+            assert!(dispatch.prepared.settings().predecessor.is_none());
+            let requirements = dispatch.continuation.as_ref().unwrap().requirements();
+            assert_eq!(requirements.predecessor, "p1");
+            assert_eq!(requirements.continuation, "private-provider-cursor");
+            let source = futures_util::stream::iter([ProviderEvent::Finished {
+                reason: FinishReason::Stop,
+                safe_detail: None,
+            }]);
+            Ok(DispatchStream::new(source, Transport::InMemory))
+        },
+    )
+    .await
+    .unwrap()
+    .collect()
+    .await;
+    assert!(matches!(
+        resumed.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    assert_eq!(resumed.metadata.call_id, call_id);
+    assert_eq!(admission.calls(), 1);
 }
 
 #[tokio::test]
