@@ -140,6 +140,7 @@ pub enum StreamDisposition {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelStreamOutcome {
+    pub cause: Option<PrimaryFailureCause>,
     pub metadata: StreamMetadata,
     pub disposition: StreamDisposition,
     pub evidence: GenerationEvidence,
@@ -148,6 +149,7 @@ pub struct ModelStreamOutcome {
 
 #[derive(Debug)]
 pub struct EstablishError {
+    pub cause: Option<PrimaryFailureCause>,
     pub failure: Box<SafeFailure>,
     pub evidence: Option<Box<GenerationEvidence>>,
     pub cleanup_failure: Option<Box<SafeFailure>>,
@@ -239,8 +241,101 @@ impl DispatchStream {
 
 #[derive(Clone, Debug)]
 pub struct DispatchError {
+    pub cause: Option<PrimaryFailureCause>,
     pub failure: Box<SafeFailure>,
     pub disposition: DispatchFailure,
+}
+
+/// Adapter evidence about the primary failure. This carries no provider text and does not
+/// establish whether a request or effect was observed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrimaryFailureCause {
+    pub http_status: Option<u16>,
+    pub kind: PrimaryFailureKind,
+}
+
+impl PrimaryFailureCause {
+    #[must_use]
+    pub const fn new(kind: PrimaryFailureKind) -> Self {
+        Self {
+            http_status: None,
+            kind,
+        }
+    }
+
+    #[must_use]
+    pub const fn http(status: u16, kind: PrimaryFailureKind) -> Self {
+        Self {
+            http_status: Some(status),
+            kind,
+        }
+    }
+
+    pub(crate) fn from_safe_code(failure: &SafeFailure) -> Option<Self> {
+        let kind = match failure.code.as_str() {
+            "missing_terminal_frame"
+            | "empty_model_stream"
+            | "anthropic_missing_message_stop"
+            | "google_missing_finish_reason"
+            | "openai_chat_missing_finish_reason" => {
+                PrimaryFailureKind::EmptyOrMissingTerminalFrame
+            }
+            "provider_deadline_exceeded" => PrimaryFailureKind::Timeout,
+            "model_context_exhausted" => PrimaryFailureKind::ContextLength,
+            _ => return None,
+        };
+        Some(Self::new(kind))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrimaryFailureKind {
+    Unknown,
+    Auth,
+    Quota,
+    Billing,
+    ContentFilter,
+    InvalidRequest,
+    ContextLength,
+    Timeout,
+    Connect,
+    Tls,
+    ReadWrite,
+    Closed,
+    EmptyOrMissingTerminalFrame,
+    Availability,
+}
+
+impl PrimaryFailureKind {
+    pub(crate) const fn is_permanent(self) -> bool {
+        matches!(
+            self,
+            Self::Auth
+                | Self::Quota
+                | Self::Billing
+                | Self::ContentFilter
+                | Self::InvalidRequest
+                | Self::ContextLength
+                | Self::Tls
+        )
+    }
+}
+
+impl DispatchError {
+    #[must_use]
+    pub fn new(failure: SafeFailure, disposition: DispatchFailure) -> Self {
+        Self {
+            cause: PrimaryFailureCause::from_safe_code(&failure),
+            failure: Box::new(failure),
+            disposition,
+        }
+    }
+
+    #[must_use]
+    pub fn with_cause(mut self, cause: impl Into<Option<PrimaryFailureCause>>) -> Self {
+        self.cause = cause.into().or(self.cause);
+        self
+    }
 }
 
 /// Valid provider observations from an unsuccessful dispatch, independent of retry eligibility.
@@ -526,6 +621,9 @@ where
                 DispatchFailure::ReplayableUnavailable => Some(Rejection::Availability),
                 _ => None,
             };
+            let cause = error
+                .cause
+                .or_else(|| PrimaryFailureCause::from_safe_code(&error.failure));
             if first_dispatch
                 && matches!(
                     error.disposition,
@@ -536,6 +634,7 @@ where
                 && !cancel.is_cancelled()
             {
                 return Err(EstablishError {
+                    cause,
                     failure: Box::new(correlate(*error.failure, &call_id)),
                     evidence: Some(Box::new(guard.evidence().clone())),
                     cleanup_failure: None,
@@ -559,6 +658,7 @@ where
             }
             let mut result = finalize_error(guard, *error.failure, &cancel).await;
             result.rejection = rejection;
+            result.cause = cause;
             return Err(result);
         }
     };
@@ -673,6 +773,7 @@ pub(crate) fn sanitized_metadata(mut metadata: Metadata) -> Metadata {
 
 pub(crate) fn establishment(failure: SafeFailure) -> EstablishError {
     EstablishError {
+        cause: PrimaryFailureCause::from_safe_code(&failure),
         failure: Box::new(failure),
         evidence: None,
         cleanup_failure: None,
@@ -690,6 +791,7 @@ async fn finalize_error(
     let disposition = guard.unresolved_disposition();
     let cleanup_failure = guard.finish(disposition, cancel).await.err().map(Box::new);
     EstablishError {
+        cause: PrimaryFailureCause::from_safe_code(&failure),
         failure: Box::new(correlate(failure, &evidence.call_id)),
         cleanup_failure,
         evidence: Some(Box::new(evidence)),
@@ -769,6 +871,15 @@ impl ModelStream {
     }
 
     fn finish(&mut self, event: ModelStreamEvent, disposition: StreamDisposition) {
+        self.finish_with_cause(event, disposition, None);
+    }
+
+    fn finish_with_cause(
+        &mut self,
+        event: ModelStreamEvent,
+        disposition: StreamDisposition,
+        cause: Option<PrimaryFailureCause>,
+    ) {
         if matches!(disposition, StreamDisposition::Completed(_))
             && let Some(ack) = self.on_complete.take()
         {
@@ -791,6 +902,7 @@ impl ModelStream {
             let cleanup_failure = guard.finish(budget, &cancel).await.err();
             (
                 ModelStreamOutcome {
+                    cause,
                     metadata,
                     disposition,
                     evidence,
@@ -802,6 +914,11 @@ impl ModelStream {
     }
 
     fn interrupt(&mut self, failure: SafeFailure) {
+        let cause = PrimaryFailureCause::from_safe_code(&failure);
+        self.interrupt_with_cause(failure, cause);
+    }
+
+    fn interrupt_with_cause(&mut self, failure: SafeFailure, cause: Option<PrimaryFailureCause>) {
         let failure = correlate(failure, &self.metadata.call_id);
         let prefix = self.assembler.interrupted_parts();
         let native_effects = self
@@ -811,13 +928,14 @@ impl ModelStream {
             .evidence()
             .native_effects
             .clone();
-        self.finish(
+        self.finish_with_cause(
             ModelStreamEvent::Interrupted(failure.clone()),
             StreamDisposition::Interrupted {
                 failure,
                 prefix,
                 native_effects,
             },
+            cause,
         );
     }
 
@@ -851,6 +969,11 @@ impl ModelStream {
                 usage: self.usage.usage().clone(),
             })),
         );
+    }
+
+    fn interrupt_and_stop(&mut self, failure: SafeFailure) -> Option<ModelStreamEvent> {
+        self.interrupt(failure);
+        None
     }
 
     fn apply(&mut self, event: ProviderEvent) -> Option<ModelStreamEvent> {
@@ -913,8 +1036,9 @@ impl ModelStream {
                 self.completed(reason, safe_detail);
                 None
             }
-            ProviderEvent::Interrupted(failure) => {
-                self.interrupt(failure);
+            ProviderEvent::Interrupted(failure) => self.interrupt_and_stop(failure),
+            ProviderEvent::InterruptedWithCause { failure, cause } => {
+                self.interrupt_with_cause(failure, Some(cause));
                 None
             }
             ProviderEvent::Suspended(requirements) => {

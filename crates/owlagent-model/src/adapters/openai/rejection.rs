@@ -2,9 +2,12 @@ use owlagent_core::{ErrorKind, SafeFailure};
 use reqwest::StatusCode;
 use serde_json::Value;
 
-use crate::{DispatchError, DispatchFailure, LocatorTarget, Rejection, stream::protocol};
+use crate::{
+    DispatchError, DispatchFailure, LocatorTarget, PrimaryFailureCause, PrimaryFailureKind,
+    Rejection, stream::protocol,
+};
 
-use super::super::http::non_consumption_envelope;
+use super::super::http::{extract_http_cause, non_consumption_envelope, stream_error_cause};
 
 use super::lower::{InputSource, ResponsesRequest};
 
@@ -61,6 +64,7 @@ pub(super) fn classify(
         return Some(Rejection::InputCount { max });
     }
     if status.is_none()
+        && !stream_error_cause(frame).is_some_and(|cause| cause.kind.is_permanent())
         && matches!(
             code,
             "rate_limit_exceeded" | "server_overloaded" | "service_unavailable"
@@ -165,6 +169,12 @@ pub(super) fn error(
     rejection: Option<Rejection>,
 ) -> DispatchError {
     DispatchError {
+        cause: status
+            .map(|status| extract_http_cause(status, None))
+            .or_else(|| {
+                (rejection == Some(Rejection::Availability))
+                    .then_some(PrimaryFailureCause::new(PrimaryFailureKind::Availability))
+            }),
         failure: Box::new(failure(
             status,
             code,

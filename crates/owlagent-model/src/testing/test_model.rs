@@ -107,6 +107,7 @@ impl TestModel {
     fn generate(&self, request: &PreparedModelRequest) -> Result<Vec<Step>, DispatchError> {
         if let Some(TestFault::Refuse(failure)) = &self.fault {
             return Err(DispatchError {
+                cause: None,
                 failure: Box::new(failure.clone()),
                 disposition: DispatchFailure::NeverStarted,
             });

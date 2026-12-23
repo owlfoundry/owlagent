@@ -18,7 +18,7 @@ use owlagent_harness::{
     testing::{BlobFault, CutFault, TestHost},
 };
 use owlagent_model::{
-    BudgetDisposition, FinishReason, ModelStreamEvent, PartDelta, PartKind, SuspensionRequirements,
+    BudgetDisposition, FinishReason, PartDelta, PartKind, ProviderEvent, SuspensionRequirements,
     testing::{ScriptedModel, Step, TestModel},
 };
 use owlagent_storage::{StoreError, state::StateBlobStore};
@@ -51,7 +51,7 @@ fn required(kinds: impl IntoIterator<Item = BoundaryKind>) -> HostConfiguration 
 
 fn usage(position: u64, input: u64) -> Step {
     use owlagent_core::{RequestUsage, Usage};
-    Step::Emit(ModelStreamEvent::Usage(UsageUpdate {
+    Step::Emit(ProviderEvent::Usage(UsageUpdate {
         position,
         mode: UsageUpdateMode::Cumulative,
         usage: RequestUsage {
@@ -67,11 +67,11 @@ fn usage(position: u64, input: u64) -> Step {
 
 fn left_open() -> Vec<Step> {
     vec![
-        Step::Emit(ModelStreamEvent::PartStart {
+        Step::Emit(ProviderEvent::PartStart {
             id: 1,
             kind: PartKind::Text,
         }),
-        Step::Emit(ModelStreamEvent::PartDelta {
+        Step::Emit(ProviderEvent::PartDelta {
             id: 1,
             delta: PartDelta::Text("open ".into()),
         }),
@@ -81,7 +81,7 @@ fn left_open() -> Vec<Step> {
 }
 
 fn suspend(predecessor: &str) -> Step {
-    Step::Emit(ModelStreamEvent::Suspended(SuspensionRequirements {
+    Step::Emit(ProviderEvent::Suspended(SuspensionRequirements {
         predecessor: predecessor.into(),
         continuation: "private-token".into(),
     }))
@@ -89,13 +89,13 @@ fn suspend(predecessor: &str) -> Step {
 
 fn close(position: u64, tokens: u64) -> Vec<Step> {
     vec![
-        Step::Emit(ModelStreamEvent::PartDelta {
+        Step::Emit(ProviderEvent::PartDelta {
             id: 1,
             delta: PartDelta::Text("part".into()),
         }),
-        Step::Emit(ModelStreamEvent::PartEnd { id: 1, value: None }),
+        Step::Emit(ProviderEvent::PartEnd { id: 1, value: None }),
         usage(position, tokens),
-        Step::Emit(ModelStreamEvent::Finished {
+        Step::Emit(ProviderEvent::Finished {
             reason: FinishReason::Stop,
             safe_detail: None,
         }),
@@ -106,7 +106,7 @@ fn continued_text_and_reasoning() -> ScriptedModel {
     let mut first = left_open();
     first.insert(
         0,
-        Step::Emit(ModelStreamEvent::PartStart {
+        Step::Emit(ProviderEvent::PartStart {
             id: 2,
             kind: PartKind::ReasoningSummary {
                 provenance: "fixture".into(),
@@ -119,11 +119,11 @@ fn continued_text_and_reasoning() -> ScriptedModel {
     second.splice(
         0..0,
         [
-            Step::Emit(ModelStreamEvent::PartDelta {
+            Step::Emit(ProviderEvent::PartDelta {
                 id: 2,
                 delta: PartDelta::Text("not a public text part".into()),
             }),
-            Step::Emit(ModelStreamEvent::PartEnd { id: 2, value: None }),
+            Step::Emit(ProviderEvent::PartEnd { id: 2, value: None }),
         ],
     );
     ScriptedModel::from_steps([first, second])
@@ -261,6 +261,7 @@ async fn continuation_can_resuspend_and_requires_explicit_usage_transfer() {
     assert_eq!(model.received().len(), 1);
     let next = |cut: Arc<CheckpointCandidate>| RestoreRequest {
         cut,
+        pending: Vec::new(),
         deferred: None,
         resume_usage: true,
         input: None,
@@ -291,16 +292,20 @@ async fn continuation_can_resuspend_and_requires_explicit_usage_transfer() {
     assert_eq!(host.evidence().admissions.len(), 1);
 }
 
-struct WrongProviderPredecessor(TestHost);
+struct RebindFixture {
+    host: TestHost,
+    wrong_predecessor: bool,
+    latch: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+}
 
-impl owlagent_harness::checkpoint::RestoreAuthority for WrongProviderPredecessor {
+impl owlagent_harness::checkpoint::RestoreAuthority for RebindFixture {
     fn verify<'a>(
         &'a self,
         identity: &'a owlagent_harness::run::RunIdentity,
         selection: &'a owlagent_harness::checkpoint::PublicationSelection,
         request: &'a RestoreRequest,
     ) -> owlagent_model::ModelFuture<'a, Result<(), owlagent_core::SafeFailure>> {
-        self.0.verify(identity, selection, request)
+        self.host.verify(identity, selection, request)
     }
 
     fn rebind<'a>(
@@ -311,9 +316,15 @@ impl owlagent_harness::checkpoint::RestoreAuthority for WrongProviderPredecessor
         Result<owlagent_harness::checkpoint::ReattachedGeneration, owlagent_core::SafeFailure>,
     > {
         Box::pin(async move {
-            let wrong_predecessor = request.cut.cut_id().as_str().to_owned();
-            let mut reattached = self.0.rebind(request).await?;
-            reattached.provider_predecessor = wrong_predecessor;
+            if let Some((arrived, release)) = self.latch.as_deref() {
+                arrived.notify_one();
+                release.notified().await;
+            }
+            let predecessor = request.cut.cut_id().as_str().to_owned();
+            let mut reattached = self.host.rebind(request).await?;
+            if self.wrong_predecessor {
+                reattached.provider_predecessor = predecessor;
+            }
             Ok(reattached)
         })
     }
@@ -402,8 +413,11 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
                 output: "different-output".into(),
             });
         } else if case == "predecessor" {
-            bindings =
-                bindings.with_restore_authority(Arc::new(WrongProviderPredecessor(host.clone())));
+            bindings = bindings.with_restore_authority(Arc::new(RebindFixture {
+                host: host.clone(),
+                wrong_predecessor: true,
+                latch: None,
+            }));
         }
         let definition = HarnessBuilder::new("fixture")
             .instructions(if case == "projection" {
@@ -530,14 +544,14 @@ async fn usage_cursor_rejects_an_impossible_revision_prefix() {
 #[tokio::test]
 async fn late_served_identity_cannot_change_a_published_usage_attribution() {
     for at_establishment in [false, true] {
-        let stop = Step::Emit(ModelStreamEvent::Finished {
+        let stop = Step::Emit(ProviderEvent::Finished {
             reason: FinishReason::Stop,
             safe_detail: None,
         });
         for (terminal, code, cleanup) in [
             (stop, "model_attribution_conflict", false),
             (
-                Step::Emit(ModelStreamEvent::Interrupted(continued_failure())),
+                Step::Emit(ProviderEvent::Interrupted(continued_failure())),
                 "fixture_continuation_failed",
                 true,
             ),
@@ -561,7 +575,7 @@ async fn late_served_identity_cannot_change_a_published_usage_attribution() {
 async fn assert_served_conflict(terminal: Step, code: &str, cleanup: bool, at_establishment: bool) {
     use owlagent_model::Metadata;
     let served = |name: &str| {
-        Step::Emit(ModelStreamEvent::Metadata {
+        Step::Emit(ProviderEvent::Metadata {
             update: Metadata {
                 served_id: Some(name.into()),
                 ..Metadata::default()
@@ -578,7 +592,7 @@ async fn assert_served_conflict(terminal: Step, code: &str, cleanup: bool, at_es
         second.insert(2, served("served-b"));
     }
     second.insert(2 + usize::from(!at_establishment), served("served-a"));
-    second.push(Step::Emit(ModelStreamEvent::Metadata {
+    second.push(Step::Emit(ProviderEvent::Metadata {
         update: Metadata::default(),
         usage: None,
         native_effects: vec![owlagent_model::NativeEffectEvidence {
@@ -958,6 +972,7 @@ async fn suspended_cut(host: &TestHost) -> Arc<CheckpointCandidate> {
 fn resume(cut: Arc<CheckpointCandidate>) -> RestoreRequest {
     RestoreRequest {
         cut,
+        pending: Vec::new(),
         deferred: None,
         resume_usage: true,
         input: None,
@@ -984,10 +999,11 @@ async fn failed_continuation_establishment_reports_new_usage_and_native_evidence
     let host = TestHost::new(Arc::new(ScriptedModel::new([
         left_open().into(),
         Turn::Reject(DispatchError {
+            cause: None,
             failure: Box::new(continued_failure()),
             disposition: DispatchFailure::UncertainObserved(Box::new(DispatchObservation {
                 usage: match usage(2, 110) {
-                    Step::Emit(ModelStreamEvent::Usage(update)) => Some(update),
+                    Step::Emit(ProviderEvent::Usage(update)) => Some(update),
                     _ => unreachable!(),
                 },
                 native_effects: vec![NativeEffectEvidence {
@@ -1366,12 +1382,12 @@ fn answer_with_usage(output_tokens: Option<u64>) -> Vec<Step> {
     let mut steps = close(1, 80);
     steps.insert(
         0,
-        Step::Emit(ModelStreamEvent::PartStart {
+        Step::Emit(ProviderEvent::PartStart {
             id: 1,
             kind: PartKind::Text,
         }),
     );
-    let Step::Emit(ModelStreamEvent::Usage(update)) = &mut steps[3] else {
+    let Step::Emit(ProviderEvent::Usage(update)) = &mut steps[3] else {
         unreachable!()
     };
     update.usage.counts.output_tokens = output_tokens;
@@ -1489,4 +1505,646 @@ async fn oversized_empty_usage_scope_fails_restore_without_truncating_the_stream
     assert_eq!(event.result.history.messages.as_slice(), []);
     assert!(stream.next().await.is_none());
     assert_eq!(host.evidence().admissions.len(), 1);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks the original and cold Runs together"
+)]
+async fn provider_waiting_cold_restore_retains_pending_blob_and_original_receipt() {
+    use owlagent_core::{Message, RequestPart, SubmissionId};
+    use owlagent_harness::steering::{
+        DeliveryEvidence, HandoffMode, SteeringAdmission, SteeringOptions,
+    };
+    use owlagent_model::testing::StepBarrier;
+
+    let (mut barrier, waiter) = StepBarrier::pair();
+    let mut first = left_open();
+    first.insert(first.len() - 1, Step::Pause(waiter));
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.capabilities.media_bytes = owlagent_model::Support::Yes;
+    profile.capabilities.image_mime = Some(BTreeSet::from(["image/png".into()]));
+    let model = Arc::new(
+        ScriptedModel::from_steps([
+            first,
+            close(2, 110),
+            vec![
+                Step::Emit(ProviderEvent::PartStart {
+                    id: 1,
+                    kind: PartKind::Text,
+                }),
+                Step::Emit(ProviderEvent::PartDelta {
+                    id: 1,
+                    delta: PartDelta::Text("restored".into()),
+                }),
+                Step::Emit(ProviderEvent::PartEnd { id: 1, value: None }),
+                Step::Emit(ProviderEvent::Finished {
+                    reason: FinishReason::Stop,
+                    safe_detail: None,
+                }),
+            ],
+        ])
+        .with_profile(profile),
+    );
+    let host = TestHost::new(model.clone());
+    let checkpoints = host.checkpoints();
+    checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Reject);
+    let (bindings, _) = host.checkpoint_bindings();
+    let identity = bindings.identity().clone();
+    let agent = agent();
+    let stream = agent.stream((), input("first"), bindings, RunOverrides::default());
+    let steering = stream.steering();
+    let task = tokio::spawn(stream.collect());
+    barrier.arrived().await.unwrap();
+    let offer = SteeringAdmission {
+        input: media_input(),
+        submission_id: SubmissionId::new("waiting-media"),
+        mode: HandoffMode::Queued,
+    };
+    let receipt = steering
+        .submit(offer.clone(), SteeringOptions::default(), |record| {
+            checkpoints.accept_steering(&identity, record)
+        })
+        .await
+        .unwrap();
+    barrier.release();
+    let first = task.await.unwrap().unwrap();
+    assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
+    assert_eq!(
+        steering.delivery(&receipt.input.source, &receipt.submission_id),
+        DeliveryEvidence::Pending(receipt.clone())
+    );
+    let cut = checkpoints.head(&identity.history).unwrap();
+    assert_eq!(cut.kind(), BoundaryKind::Waiting);
+    assert_ne!(cut.refs(), []);
+    assert_eq!(
+        steering
+            .submit(offer.clone(), SteeringOptions::default(), |_| panic!(
+                "already accepted"
+            ))
+            .await
+            .unwrap(),
+        receipt
+    );
+    let after_seal = SteeringAdmission {
+        input: input("late"),
+        submission_id: SubmissionId::new("late"),
+        mode: HandoffMode::Queued,
+    };
+    assert_eq!(
+        steering
+            .submit(after_seal, SteeringOptions::default(), |_| panic!(
+                "sealed guard"
+            ))
+            .await
+            .unwrap_err()
+            .code,
+        "run_not_active"
+    );
+
+    let cold = Arc::new(
+        serde_json::from_slice::<CheckpointCandidate>(&serde_json::to_vec(&*cut).unwrap()).unwrap(),
+    );
+    let mut request = RestoreRequest::new(cold.clone());
+    request.resume_usage = true;
+    request.input = Some(input("new"));
+    let stream = agent.stream_from(
+        (),
+        request,
+        host.successor_bindings(&cold).unwrap().0,
+        RunOverrides::default(),
+    );
+    let handle = stream.steering();
+    let restored = stream.collect().await.unwrap();
+    assert_eq!(restored.output.as_deref(), Some("restored"));
+    assert_eq!(
+        handle.delivery(&receipt.input.source, &receipt.submission_id),
+        DeliveryEvidence::Incorporated(receipt)
+    );
+    let inputs: Vec<_> = restored
+        .history
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Request(request) => Some(request.parts.iter()),
+            Message::Response(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            RequestPart::UserInput { input, .. } => Some(input.input_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, ["first", "media", "new"]);
+    let dispatched = model.received();
+    assert_eq!(dispatched[0].1.call_id, dispatched[1].1.call_id);
+    assert_ne!(dispatched[1].1.call_id, dispatched[2].1.call_id);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks both CAS orders and cold restore of the winner"
+)]
+async fn withdrawal_cas_fences_observation_and_reconciles_the_same_cut() {
+    use owlagent_core::{CutId, SubmissionId};
+    use owlagent_harness::steering::{
+        DeliveryEvidence, HandoffMode, SteeringAdmission, SteeringOptions,
+    };
+    use owlagent_model::testing::StepBarrier;
+
+    for competing_fact in [
+        Some("accept"),
+        Some("incorporate"),
+        Some("disclose"),
+        Some("unknown"),
+        None,
+    ] {
+        let unknown = competing_fact == Some("unknown");
+        let (mut barrier, waiter) = StepBarrier::pair();
+        let mut model = ScriptedModel::from_steps([vec![Step::Pause(waiter)]]);
+        if unknown {
+            let mut profile = owlagent_model::testing::fixture_profile();
+            profile.capabilities.media_bytes = owlagent_model::Support::Yes;
+            profile.capabilities.image_mime = Some(["image/png".into()].into());
+            model = model.with_profile(profile);
+        }
+        let host = TestHost::new(Arc::new(model));
+        let checkpoints = host.checkpoints();
+        let (bindings, cancellation) = host.checkpoint_bindings();
+        let writer = bindings.identity().clone();
+        let initial = if unknown {
+            RunInput {
+                key: input("retained-media").key,
+                ..media_input()
+            }
+        } else {
+            input("first")
+        };
+        let stream = agent().stream((), initial, bindings, RunOverrides::default());
+        let handle = stream.steering();
+        let task = tokio::spawn(stream.collect());
+        barrier.arrived().await.unwrap();
+        let offer = SteeringAdmission {
+            input: media_input(),
+            submission_id: SubmissionId::new("withdraw"),
+            mode: HandoffMode::Queued,
+        };
+        let receipt = handle
+            .submit(offer.clone(), SteeringOptions::default(), |record| {
+                checkpoints.accept_steering(&writer, record)
+            })
+            .await
+            .unwrap();
+        cancellation.cancel();
+        let terminal = task.await.unwrap().unwrap();
+        assert_eq!(terminal.outcome.disposition(), &RunDisposition::Cancelled);
+        let cut = checkpoints.head(&writer.history).unwrap();
+        assert_eq!(cut.kind(), BoundaryKind::Terminal);
+        assert_ne!(cut.refs(), []);
+        let next = host.thread_bindings(&writer.history).0.identity().clone();
+        let (proof, selection) = checkpoints
+            .prove_withdrawal(&cut, &receipt.input, &next)
+            .unwrap();
+        assert!(
+            cut.without_input(
+                &input("absent").key,
+                proof.clone(),
+                &selection,
+                CutId::new("wrong-key"),
+                1
+            )
+            .is_err()
+        );
+        let successor = cut
+            .without_input(
+                &receipt.input,
+                proof,
+                &selection,
+                CutId::new("without-media"),
+                1,
+            )
+            .unwrap();
+        assert_eq!(successor.cut().refs().is_empty(), !unknown);
+        assert_eq!(successor.cut().state().pending_inputs, []);
+        assert_eq!(
+            successor.cut().state().withdrawn_inputs.as_slice(),
+            std::slice::from_ref(&receipt.input)
+        );
+        assert_eq!(
+            handle.delivery(&receipt.input.source, &receipt.submission_id),
+            DeliveryEvidence::Pending(receipt.clone())
+        );
+        let deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(2)).into_std();
+        let store = checkpoints.blobs();
+        if unknown {
+            checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Unknown);
+            let count = checkpoints.offers().len();
+            let successor_id = successor.cut().cut_id().clone();
+            assert!(matches!(
+                successor
+                    .claim(checkpoints.as_ref(), Some(store.as_ref()), deadline)
+                    .await,
+                Publication::Unknown(_)
+            ));
+            assert_eq!(checkpoints.offers().len(), count + 1);
+            assert_eq!(
+                checkpoints.head(&writer.history).unwrap().cut_id(),
+                cut.cut_id()
+            );
+            assert!(host.successor_bindings(&cut).is_err());
+            assert!(
+                checkpoints
+                    .record_input(&writer, &receipt.input, true)
+                    .is_err()
+            );
+            assert!(
+                checkpoints
+                    .record_input(&next, &receipt.input, true)
+                    .is_err()
+            );
+            assert!(
+                !store
+                    .retired()
+                    .iter()
+                    .any(|pin| pin.ends_with(successor_id.as_str()))
+            );
+        } else if let Some(competing_fact) = competing_fact {
+            checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Pause);
+            let attempt = successor.claim(checkpoints.as_ref(), Some(store.as_ref()), deadline);
+            let observe = async {
+                checkpoints.wait_for_pause().await;
+                if competing_fact == "accept" {
+                    let mut newer = cut.state().admissions.as_ref().unwrap()[0].clone();
+                    newer.receipt.input = input("newly-accepted").key;
+                    newer.receipt.submission_id = SubmissionId::new("newly-accepted");
+                    newer.receipt.position += 1;
+                    checkpoints.accept_steering(&writer, &newer).unwrap();
+                } else {
+                    checkpoints
+                        .record_input(&writer, &receipt.input, competing_fact == "disclose")
+                        .unwrap();
+                }
+                checkpoints.resume_publish();
+            };
+            let (publication, ()) = tokio::join!(attempt, observe);
+            assert!(matches!(publication, Publication::Rejected(_)));
+            assert_eq!(
+                checkpoints.head(&writer.history).unwrap().cut_id(),
+                cut.cut_id()
+            );
+        } else {
+            checkpoints.fault_next(BoundaryKind::Terminal, CutFault::LoseAck);
+            let count = checkpoints.offers().len();
+            let successor_cut = successor.cut().clone();
+            assert!(matches!(
+                successor
+                    .claim(checkpoints.as_ref(), Some(store.as_ref()), deadline)
+                    .await,
+                Publication::Committed(_)
+            ));
+            assert_eq!(checkpoints.offers().len(), count + 1);
+            assert!(
+                checkpoints
+                    .record_input(&writer, &receipt.input, true)
+                    .is_err()
+            );
+            assert!(
+                checkpoints
+                    .prove_withdrawal(&cut, &receipt.input, &writer)
+                    .is_err()
+            );
+            let mut resubmission = cut.state().admissions.as_ref().unwrap()[0].clone();
+            resubmission.receipt.submission_id = SubmissionId::new("withdrawn-new-id");
+            assert!(checkpoints.accept_steering(&next, &resubmission).is_err());
+            let cold = Arc::new(
+                serde_json::from_slice::<CheckpointCandidate>(
+                    &serde_json::to_vec(&*successor_cut).unwrap(),
+                )
+                .unwrap(),
+            );
+            let mut restore = RestoreRequest::new(cold.clone());
+            restore.input = Some(input("new"));
+            let evidence = cold.state().unresolved_primary.clone().unwrap();
+            let host = host.with_model(Arc::new(TestModel::new()));
+            let bindings = host
+                .successor_bindings(&cold)
+                .unwrap()
+                .0
+                .with_model_recovery(owlagent_harness::run::ModelRecoveryPolicy {
+                    verify_effects: Some(Arc::new(move |_, observed| {
+                        assert_eq!(observed, evidence.as_ref());
+                        Box::pin(std::future::ready(Ok(())))
+                    })),
+                    ..Default::default()
+                });
+            let stream = agent().stream_from((), restore, bindings, RunOverrides::default());
+            let handle = stream.steering();
+            let restored = stream.collect().await.unwrap();
+            assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+            assert_eq!(
+                handle.delivery(&receipt.input.source, &receipt.submission_id),
+                DeliveryEvidence::ConfirmedNotDelivered(Some(receipt.clone()))
+            );
+            assert_eq!(
+                handle
+                    .submit(offer, SteeringOptions::default(), |_| panic!(
+                        "withdrawn guard"
+                    ))
+                    .await
+                    .unwrap(),
+                receipt
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_requires_all_newer_accepted_facts_and_folds_exact_delta_duplicates() {
+    use owlagent_core::{Message, RequestPart, SubmissionId};
+    use owlagent_harness::{
+        checkpoint::{PendingInput, RestorePendingInput},
+        steering::{
+            AdmissionRecord, DeliveryEvidence, HandoffAction, HandoffMode, SteeringReceipt,
+        },
+    };
+    use sha2::{Digest, Sha256};
+
+    for include_delta in [false, true] {
+        let host = TestHost::new(Arc::new(TestModel::new()));
+        let checkpoints = host.checkpoints();
+        let bindings = host.checkpoint_bindings().0;
+        let identity = bindings.identity().clone();
+        let agent = agent();
+        let first = agent
+            .run((), input("first"), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(first.outcome.disposition(), &RunDisposition::Completed);
+        let cut = checkpoints.head(&identity.history).unwrap();
+        let mut delta_input = input("before-new");
+        let record = AdmissionRecord {
+            receipt: SteeringReceipt {
+                input: delta_input.key.clone(),
+                submission_id: SubmissionId::new("after-cut"),
+                mode: HandoffMode::Queued,
+                action: HandoffAction::Queue,
+                position: 1,
+            },
+            fingerprint: hex::encode(Sha256::digest(
+                serde_json::to_vec(&delta_input.content).unwrap(),
+            )),
+        };
+        checkpoints.accept_steering(&identity, &record).unwrap();
+        let mut request = RestoreRequest::new(cut.clone());
+        if include_delta {
+            let delta = RestorePendingInput {
+                record: record.clone(),
+                input: PendingInput {
+                    key: delta_input.key,
+                    content: std::mem::take(&mut delta_input.content),
+                },
+            };
+            request.pending = vec![delta.clone(), delta];
+        }
+        request.input = Some(input("new"));
+        let stream = agent.stream_from(
+            (),
+            request,
+            host.successor_bindings(&cut).unwrap().0,
+            RunOverrides::default(),
+        );
+        let handle = stream.steering();
+        let result = stream.collect().await.unwrap();
+        if include_delta {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+            assert_eq!(
+                handle.delivery(&record.receipt.input.source, &record.receipt.submission_id),
+                DeliveryEvidence::Incorporated(record.receipt.clone())
+            );
+            let seen: Vec<_> = result
+                .history
+                .messages
+                .iter()
+                .filter_map(|event| match event {
+                    Message::Request(request) => Some(request.parts.iter()),
+                    Message::Response(_) => None,
+                })
+                .flatten()
+                .filter_map(|part| match part {
+                    RequestPart::UserInput { input, .. } => Some(input.input_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(seen, ["first", "before-new", "new"]);
+        } else {
+            assert!(matches!(
+                result.outcome.disposition(),
+                RunDisposition::Failed(_)
+            ));
+            assert_eq!(host.evidence().admissions.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one authoritative checkpoint drives the latch, steering, and both cold successors"
+)]
+async fn provider_rebind_keeps_steering_closed_until_started_and_open_failures_need_verification() {
+    use owlagent_core::{Message, RequestPart, SubmissionId};
+    use owlagent_harness::{
+        run::ModelRecoveryPolicy,
+        steering::{HandoffMode, SteeringAdmission, SteeringOptions},
+    };
+    use owlagent_model::{DispatchEvidence, PartValue, testing::StepBarrier};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::{sync::Notify, time::timeout};
+
+    for (wrong_predecessor, interrupt) in [(true, false), (false, false), (false, true)] {
+        let (mut opened, waiter) = StepBarrier::pair();
+        let mut second = vec![Step::Pause(waiter)];
+        if interrupt {
+            second.push(Step::Emit(ProviderEvent::Interrupted(continued_failure())));
+        } else {
+            second.extend(close(2, 110));
+        }
+        let replacement = vec![
+            Step::Emit(ProviderEvent::PartStart {
+                id: 1,
+                kind: PartKind::Text,
+            }),
+            Step::Emit(ProviderEvent::PartEnd {
+                id: 1,
+                value: Some(PartValue::Text("replacement".into())),
+            }),
+            Step::Emit(ProviderEvent::Finished {
+                reason: FinishReason::Stop,
+                safe_detail: None,
+            }),
+        ];
+        let model = Arc::new(ScriptedModel::from_steps([
+            left_open(),
+            second,
+            replacement,
+        ]));
+        let host = TestHost::new(model.clone());
+        let waiting = suspended_cut(&host).await;
+        let checkpoints = host.checkpoints();
+        let prior_offers = checkpoints.offers();
+        let latch = Arc::new((Notify::new(), Notify::new()));
+        let bindings = host
+            .successor_bindings(&waiting)
+            .unwrap()
+            .0
+            .with_restore_authority(Arc::new(RebindFixture {
+                host: host.clone(),
+                wrong_predecessor,
+                latch: Some(latch.clone()),
+            }));
+        let writer = bindings.identity().clone();
+        let mut stream = agent().stream_from(
+            (),
+            resume(waiting.clone()),
+            bindings,
+            RunOverrides::default(),
+        );
+        let handle = stream.steering();
+        let runner = tokio::spawn(async move {
+            let mut observations = Vec::new();
+            loop {
+                match stream.next().await.unwrap() {
+                    HarnessRunEvent::Observation { observation, .. } => {
+                        observations.push(observation);
+                    }
+                    HarnessRunEvent::Result(event) => break (observations, event.result),
+                }
+            }
+        });
+        timeout(Duration::from_secs(2), latch.0.notified())
+            .await
+            .unwrap();
+        let guards = AtomicUsize::new(0);
+        let next = input("queued-after-rebind");
+        let submitting = handle.submit(
+            SteeringAdmission {
+                input: next.clone(),
+                submission_id: SubmissionId::new("rebind-race"),
+                mode: HandoffMode::Queued,
+            },
+            SteeringOptions::default(),
+            |record| {
+                guards.fetch_add(1, Ordering::SeqCst);
+                checkpoints.accept_steering(&writer, record)
+            },
+        );
+        tokio::pin!(submitting);
+        assert!(futures_util::poll!(&mut submitting).is_pending());
+        assert_eq!(guards.load(Ordering::SeqCst), 0);
+        latch.1.notify_one();
+        if !wrong_predecessor {
+            timeout(Duration::from_secs(2), opened.arrived())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let receipt = timeout(Duration::from_secs(2), &mut submitting)
+            .await
+            .unwrap();
+        if !wrong_predecessor {
+            opened.release();
+        }
+        let (observations, result) = timeout(Duration::from_secs(2), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        if wrong_predecessor {
+            assert!(receipt.is_err());
+            assert_eq!(guards.load(Ordering::SeqCst), 0);
+            assert!(
+                observations.is_empty(),
+                "unexpected prestart observations: {observations:?}"
+            );
+            assert!(result.checkpoint.latest_candidate().is_none());
+            assert_eq!(checkpoints.offers(), prior_offers);
+            assert_eq!(
+                checkpoints.head(&writer.history).unwrap().cut_id(),
+                waiting.cut_id()
+            );
+            assert_eq!(model.received().len(), 1);
+            continue;
+        }
+        let receipt = receipt.unwrap();
+        assert_eq!(guards.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            observations.first(),
+            Some(HarnessObservation::RunStarted)
+        ));
+        assert!(observations.iter().skip(1).any(|event| matches!(event, HarnessObservation::SteeringAccepted(accepted) if accepted == &receipt)));
+        if !interrupt {
+            continue;
+        }
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "fixture_continuation_failed")
+        );
+        let terminal = checkpoints.head(&writer.history).unwrap();
+        assert_eq!(terminal.kind(), BoundaryKind::Terminal);
+        let expected = *terminal.state().unresolved_primary.clone().unwrap();
+        assert_eq!(expected.dispatch, DispatchEvidence::Dispatched);
+        let cold: CheckpointCandidate =
+            serde_json::from_slice(&serde_json::to_vec(&*terminal).unwrap()).unwrap();
+        let cold = Arc::new(cold);
+        let refused = agent()
+            .run_from(
+                (),
+                RestoreRequest::new(cold.clone()),
+                host.successor_bindings(&cold).unwrap().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "model_recovery_unresolved")
+        );
+        assert_eq!(model.received().len(), 2);
+        let binding = host
+            .successor_bindings(&cold)
+            .unwrap()
+            .0
+            .with_model_recovery(ModelRecoveryPolicy {
+                verify_effects: Some(Arc::new(move |_, evidence| {
+                    assert_eq!(evidence, &expected);
+                    Box::pin(std::future::ready(Ok(())))
+                })),
+                ..Default::default()
+            });
+        let restored = agent()
+            .run_from((), resume(cold), binding, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(restored.output.as_deref(), Some("replacement"));
+        let requests = model.received();
+        assert_eq!(requests.len(), 3);
+        let sent = requests[2]
+            .0
+            .history()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Request(request) => Some(request.parts.iter()),
+                Message::Response(_) => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                RequestPart::UserInput { input, .. } => Some(input),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent, [&next.key]);
+    }
 }

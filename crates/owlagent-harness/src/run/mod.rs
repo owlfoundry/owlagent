@@ -13,12 +13,17 @@ mod generation;
 mod lifecycle;
 mod output;
 mod pipeline;
+pub(crate) mod recovery;
 mod step;
 mod stream;
 
 pub use event::{
     EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent,
     RunInput,
+};
+pub use recovery::{
+    ModelContinuation, ModelContinuationFactory, ModelRecoveryContext, ModelRecoveryPolicy,
+    ModelRecoveryReason, VerifyModelRecovery,
 };
 pub use step::{AttemptFacts, ModelRequestFacts, ModelResponseFacts, StepFacts};
 pub use stream::{HarnessRunStream, StreamTruncated};

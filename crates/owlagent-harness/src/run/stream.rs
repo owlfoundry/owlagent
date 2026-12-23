@@ -22,6 +22,7 @@ use crate::{
     capability::CapabilityState,
     checkpoint::{CheckpointHandle, RestoreRequest},
     composition::{AcceptedOutput, AgentDefinition},
+    steering::{AdmissionOwner, SteeringHandle},
     usage::UsageRecoveryHandle,
 };
 
@@ -46,6 +47,7 @@ pub struct HarnessRunStream<O> {
     cancellation: CancellationToken,
     recovery: UsageRecoveryHandle,
     checkpoint: CheckpointHandle,
+    steering: SteeringHandle,
     project: fn(AcceptedOutput) -> O,
     done: bool,
 }
@@ -83,6 +85,8 @@ pub(crate) fn start<O>(
     bindings.cancellation = cancellation.clone();
     let recovery = UsageRecoveryHandle::new(UsageId::new(uuid::Uuid::new_v4().to_string()));
     let checkpoint = CheckpointHandle::default();
+    let runtime = bindings.execution.runtime.is_some();
+    let store = bindings.checkpoint.store.clone();
     let launch = match start {
         RunStart::Fresh(input) => definition
             .bind(bindings, overrides, &CapabilityState::default())
@@ -90,6 +94,16 @@ pub(crate) fn start<O>(
         RunStart::Restore(request) => BindPlan::resolve(definition.clone(), bindings, overrides)
             .map(|plan| Launch::Restore(Box::new(plan), request)),
     };
+    let steering = AdmissionOwner::new(
+        runtime,
+        cancellation.clone(),
+        launch.as_ref().ok().and_then(Launch::deadline),
+        store,
+    );
+    let handle = steering.0.clone();
+    if launch.is_err() {
+        steering.close();
+    }
     let (tx, events) = mpsc::channel(QUEUE_CAPACITY);
     let (finish, terminal) = oneshot::channel();
     let launch = Some(RunDriver::new(
@@ -100,6 +114,7 @@ pub(crate) fn start<O>(
         cancellation.clone(),
         recovery.clone(),
         checkpoint.clone(),
+        steering,
         tx,
         finish,
     ));
@@ -111,6 +126,7 @@ pub(crate) fn start<O>(
         cancellation,
         recovery,
         checkpoint,
+        steering: handle,
         project,
         done: false,
     }
@@ -125,6 +141,11 @@ impl<O> HarnessRunStream<O> {
     #[must_use]
     pub fn checkpoint(&self) -> CheckpointHandle {
         self.checkpoint.clone()
+    }
+
+    #[must_use]
+    pub fn steering(&self) -> SteeringHandle {
+        self.steering.clone()
     }
 
     /// # Errors
@@ -187,6 +208,8 @@ impl<O> Stream for HarnessRunStream<O> {
             usage_snapshot,
             pending,
             execution_obligations,
+            steering,
+            unresolved_primary,
             checkpoint,
             deferred,
             ..
@@ -204,6 +227,8 @@ impl<O> Stream for HarnessRunStream<O> {
                     usage_snapshot,
                     pending,
                     execution_obligations,
+                    steering,
+                    unresolved_primary,
                     checkpoint,
                     post_run,
                     deferred,

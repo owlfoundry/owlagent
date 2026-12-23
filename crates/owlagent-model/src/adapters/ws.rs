@@ -15,17 +15,18 @@ use reqwest::{
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Message, Utf8Bytes,
+        Error as WsError, Message, Utf8Bytes,
+        error::ProtocolError,
         handshake::{client::generate_key, derive_accept_key},
         protocol::{Role, WebSocketConfig},
     },
 };
 
 use super::endpoint::{BoundEndpoint, IoScope};
-use super::http::{after_send, before_send};
+use super::http::{ReadFailure, after_send, before_send, extract_http_cause, transport_cause};
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchRequest,
-    projection::projection_failure, stream::protocol,
+    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PrimaryFailureCause,
+    PrimaryFailureKind, projection::projection_failure, stream::protocol,
 };
 
 pub(super) type Socket = WebSocketStream<Upgraded>;
@@ -144,7 +145,9 @@ impl WsLease {
             socket
                 .send(Message::Text(body.into()))
                 .await
-                .map_err(|_| after_send(protocol("provider_websocket_send_io")))
+                .map_err(|error| {
+                    after_send(protocol("provider_websocket_send_io")).with_cause(ws_cause(&error))
+                })
         })
         .await
         .map_err(|failure| {
@@ -159,14 +162,20 @@ impl WsLease {
     pub(super) async fn next_text(
         &mut self,
         io: &IoScope,
-    ) -> Result<Option<Utf8Bytes>, SafeFailure> {
+    ) -> Result<Option<Utf8Bytes>, ReadFailure> {
         let socket = self.socket.as_mut().expect("connected before read");
         loop {
             match io.run(socket.next()).await? {
                 Some(Ok(Message::Text(value))) => return Ok(Some(value)),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
                 Some(Ok(Message::Close(_))) | None => return Ok(None),
-                _ => return Err(protocol("provider_websocket_read_io")),
+                Some(Err(error)) => {
+                    return Err(ReadFailure {
+                        failure: protocol("provider_websocket_read_io"),
+                        cause: ws_cause(&error),
+                    });
+                }
+                Some(Ok(_)) => return Err(protocol("provider_websocket_read_io").into()),
             }
         }
     }
@@ -183,6 +192,24 @@ impl WsLease {
     pub(super) fn completed(&mut self, id: &str) {
         self.completed_response = Some(id.into());
     }
+}
+
+fn ws_cause(error: &WsError) -> Option<PrimaryFailureCause> {
+    use PrimaryFailureKind as Kind;
+    use std::io::ErrorKind as Io;
+    Some(PrimaryFailureCause::new(match error {
+        WsError::ConnectionClosed
+        | WsError::AlreadyClosed
+        | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Kind::Closed,
+        WsError::Io(error) => match error.kind() {
+            Io::ConnectionAborted | Io::ConnectionReset | Io::NotConnected | Io::UnexpectedEof => {
+                Kind::Closed
+            }
+            Io::TimedOut => Kind::Timeout,
+            _ => Kind::ReadWrite,
+        },
+        _ => return None,
+    }))
 }
 
 pub(super) async fn upgrade_socket(
@@ -207,27 +234,30 @@ pub(super) async fn upgrade_socket(
         .await
         .map_err(before_send)?
         .map_err(|err| {
-            if !endpoint.via_proxy() && connection_refused(&err) {
+            let failure = if !endpoint.via_proxy() && connection_refused(&err) {
                 handshake_unavailable()
             } else {
                 before_send(protocol("provider_websocket_handshake_io"))
-            }
+            };
+            failure.with_cause(transport_cause(&err))
         })?;
+    let status = response.status();
     if matches!(
-        response.status(),
+        status,
         StatusCode::BAD_GATEWAY
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
             | StatusCode::UPGRADE_REQUIRED
             | StatusCode::NOT_IMPLEMENTED
     ) {
-        return Err(handshake_unavailable());
+        return Err(handshake_unavailable().with_cause(Some(extract_http_cause(status, None))));
     }
     #[cfg(feature = "oauth")]
-    if response.status() == StatusCode::UNAUTHORIZED
+    if status == StatusCode::UNAUTHORIZED
         && let Some(replayable) = oauth_replay
     {
         return Err(DispatchError {
+            cause: Some(extract_http_cause(status, None)),
             failure: Box::new(crate::oauth::OAuthError::Reauthenticate.into()),
             disposition: if replayable {
                 DispatchFailure::ReplayableNeverStarted
@@ -237,15 +267,19 @@ pub(super) async fn upgrade_socket(
         });
     }
     if !valid_handshake(&response, &key) {
-        return Err(before_send(protocol(
-            "provider_websocket_handshake_rejected",
-        )));
+        return Err(
+            before_send(protocol("provider_websocket_handshake_rejected"))
+                .with_cause(Some(extract_http_cause(status, None))),
+        );
     }
     let upgraded = io
         .run(response.upgrade())
         .await
         .map_err(before_send)?
-        .map_err(|_| before_send(protocol("provider_websocket_upgrade_io")))?;
+        .map_err(|error| {
+            before_send(protocol("provider_websocket_upgrade_io"))
+                .with_cause(transport_cause(&error))
+        })?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(endpoint.limits.event_bytes))
         .max_frame_size(Some(endpoint.limits.event_bytes));
@@ -254,6 +288,7 @@ pub(super) async fn upgrade_socket(
 
 fn handshake_unavailable() -> DispatchError {
     DispatchError {
+        cause: None,
         failure: Box::new(protocol("provider_websocket_unavailable")),
         disposition: DispatchFailure::ReplayableUnavailable,
     }

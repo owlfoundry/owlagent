@@ -271,7 +271,38 @@ pub enum ModelStreamEvent<S = ()> {
     Interrupted(SafeFailure),
 }
 
-pub type ProviderEvent = ModelStreamEvent<SuspensionRequirements>;
+/// Events emitted by an adapter before stream validation and redaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProviderEvent {
+    PartStart {
+        id: PartId,
+        kind: PartKind,
+    },
+    PartDelta {
+        id: PartId,
+        delta: PartDelta,
+    },
+    PartEnd {
+        id: PartId,
+        value: Option<PartValue>,
+    },
+    Usage(UsageUpdate),
+    Metadata {
+        update: Metadata,
+        usage: Option<Box<UsageUpdate>>,
+        native_effects: Vec<NativeEffectEvidence>,
+    },
+    Finished {
+        reason: FinishReason,
+        safe_detail: Option<String>,
+    },
+    Suspended(SuspensionRequirements),
+    Interrupted(SafeFailure),
+    InterruptedWithCause {
+        failure: SafeFailure,
+        cause: crate::PrimaryFailureCause,
+    },
+}
 
 /// Normalizes provider counter semantics once, before aggregation.
 #[must_use]

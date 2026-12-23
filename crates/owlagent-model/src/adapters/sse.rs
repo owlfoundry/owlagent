@@ -4,7 +4,10 @@ use reqwest::Response;
 
 use crate::stream::protocol;
 
-use super::endpoint::{IoScope, TransportLimits};
+use super::{
+    endpoint::{IoScope, TransportLimits},
+    http::ReadFailure,
+};
 
 pub(super) struct SseFrame {
     pub(super) event: Option<String>,
@@ -30,7 +33,7 @@ impl SseReader {
         }
     }
 
-    pub(super) async fn next_frame(&mut self) -> Result<Option<SseFrame>, SafeFailure> {
+    pub(super) async fn next_frame(&mut self) -> Result<Option<SseFrame>, ReadFailure> {
         loop {
             // Check deadlines even when the previous read buffered several complete frames.
             self.io.run(std::future::ready(())).await?;
@@ -44,9 +47,9 @@ impl SseReader {
                 .io
                 .run(self.response.chunk())
                 .await?
-                .map_err(|_| protocol("provider_http_io"))?
+                .map_err(|error| ReadFailure::transport(&error))?
             else {
-                return self.parser.eof();
+                return Ok(self.parser.eof()?);
             };
             self.chunk = next;
             self.offset = 0;

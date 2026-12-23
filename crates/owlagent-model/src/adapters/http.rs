@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::{
     CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PreparedModelRequest,
+    PrimaryFailureCause, PrimaryFailureKind, ProviderEvent,
     projection::{is_protected_header, projection_failure},
     stream::protocol,
 };
@@ -114,18 +115,175 @@ impl SseConnection {
     }
 }
 
-pub(super) fn before_send(failure: SafeFailure) -> DispatchError {
-    DispatchError {
-        failure: Box::new(failure),
-        disposition: DispatchFailure::NeverStarted,
+// Keep the safe failure and optional typed evidence together until the adapter crosses
+// either the establishment or the stream boundary.
+pub(super) struct ReadFailure {
+    pub failure: SafeFailure,
+    pub cause: Option<PrimaryFailureCause>,
+}
+
+impl ReadFailure {
+    pub(super) fn transport(error: &reqwest::Error) -> Self {
+        Self {
+            failure: protocol("provider_http_io"),
+            cause: transport_cause(error),
+        }
+    }
+
+    pub(super) fn for_frame(failure: SafeFailure, body: &Value) -> Self {
+        let mut error = Self::from(failure);
+        if matches!(
+            error.failure.code.as_str(),
+            "anthropic_stream_error"
+                | "google_stream_error"
+                | "openai_provider_error"
+                | "openai_provider_failed"
+        ) {
+            error.cause = stream_error_cause(body).or(error.cause);
+        }
+        error
+    }
+
+    pub(super) fn after_send(self) -> DispatchError {
+        after_send(self.failure).with_cause(self.cause)
+    }
+
+    pub(super) fn into_event(self) -> ProviderEvent {
+        match self.cause {
+            Some(cause) => ProviderEvent::InterruptedWithCause {
+                failure: self.failure,
+                cause,
+            },
+            None => ProviderEvent::Interrupted(self.failure),
+        }
     }
 }
 
-pub(super) fn after_send(failure: SafeFailure) -> DispatchError {
-    DispatchError {
-        failure: Box::new(failure),
-        disposition: DispatchFailure::Uncertain,
+impl From<SafeFailure> for ReadFailure {
+    fn from(failure: SafeFailure) -> Self {
+        let cause = PrimaryFailureCause::from_safe_code(&failure);
+        Self { failure, cause }
     }
+}
+
+pub(super) fn transport_cause(error: &reqwest::Error) -> Option<PrimaryFailureCause> {
+    use std::{error::Error, io::ErrorKind};
+    let kind = if error.is_timeout() {
+        PrimaryFailureKind::Timeout
+    } else {
+        // `is_connect` alone also covers TLS and other unidentified connect failures.
+        let io = std::iter::successors(error.source(), |source| (*source).source())
+            .find_map(|source| source.downcast_ref::<std::io::Error>())?;
+        match io.kind() {
+            ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+                if error.is_connect() =>
+            {
+                PrimaryFailureKind::Connect
+            }
+            ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::UnexpectedEof => PrimaryFailureKind::Closed,
+            ErrorKind::BrokenPipe => PrimaryFailureKind::ReadWrite,
+            _ => return None,
+        }
+    };
+    Some(PrimaryFailureCause::new(kind))
+}
+
+pub(super) fn extract_http_cause(status: StatusCode, body: Option<&Value>) -> PrimaryFailureCause {
+    use PrimaryFailureKind as Kind;
+    let kind = body
+        .and_then(error_kind)
+        .filter(|kind| kind.is_permanent())
+        .unwrap_or_else(|| match status.as_u16() {
+            400 | 422 => Kind::InvalidRequest,
+            401 | 403 => Kind::Auth,
+            402 => Kind::Billing,
+            _ => Kind::Unknown,
+        });
+    PrimaryFailureCause::http(status.as_u16(), kind)
+}
+
+pub(super) fn stream_error_cause(body: &Value) -> Option<PrimaryFailureCause> {
+    error_kind(body).map(PrimaryFailureCause::new)
+}
+
+fn error_kind(value: &Value) -> Option<PrimaryFailureKind> {
+    use PrimaryFailureKind as Kind;
+    let envelope = match value.as_array().map(Vec::as_slice) {
+        Some([envelope]) => envelope,
+        _ => value,
+    };
+    let error = envelope
+        .pointer("/response/error")
+        .filter(|error| error.is_object())
+        .or_else(|| envelope.get("error").filter(|error| error.is_object()))
+        .unwrap_or(envelope);
+    let kinds = ["code", "type", "status"]
+        .into_iter()
+        .filter_map(|key| error[key].as_str())
+        .chain(
+            error["details"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|detail| detail["reason"].as_str()),
+        )
+        .filter_map(error_code_kind);
+    // Examine every recognized field before treating an error as availability.
+    let mut eligible = None;
+    for kind in kinds {
+        if kind.is_permanent() {
+            return Some(kind);
+        }
+        eligible.get_or_insert(kind);
+    }
+    eligible.or_else(|| match error["code"].as_u64() {
+        Some(408 | 504) => Some(Kind::Timeout),
+        Some(429 | 500 | 502 | 503 | 529) => Some(Kind::Availability),
+        _ => None,
+    })
+}
+
+fn error_code_kind(code: &str) -> Option<PrimaryFailureKind> {
+    use PrimaryFailureKind as Kind;
+    Some(match code {
+        "invalid_api_key"
+        | "authentication_error"
+        | "permission_error"
+        | "UNAUTHENTICATED"
+        | "PERMISSION_DENIED"
+        | "API_KEY_INVALID" => Kind::Auth,
+        "insufficient_quota" | "quota_exceeded" | "QUOTA_EXCEEDED" => Kind::Quota,
+        "billing_hard_limit_reached"
+        | "billing_not_active"
+        | "billing_error"
+        | "BILLING_DISABLED" => Kind::Billing,
+        "content_filter" | "content_policy_violation" => Kind::ContentFilter,
+        "invalid_request_error" | "INVALID_ARGUMENT" => Kind::InvalidRequest,
+        "context_length_exceeded" | "context_window_exceeded" => Kind::ContextLength,
+        "DEADLINE_EXCEEDED" => Kind::Timeout,
+        "overloaded_error"
+        | "rate_limit_error"
+        | "api_error"
+        | "server_error"
+        | "server_overloaded"
+        | "rate_limit_exceeded"
+        | "service_unavailable"
+        | "UNAVAILABLE"
+        | "RESOURCE_EXHAUSTED" => Kind::Availability,
+        _ => return None,
+    })
+}
+
+pub(super) fn before_send(failure: SafeFailure) -> DispatchError {
+    DispatchError::new(failure, DispatchFailure::NeverStarted)
+}
+
+pub(super) fn after_send(failure: SafeFailure) -> DispatchError {
+    DispatchError::new(failure, DispatchFailure::Uncertain)
 }
 
 pub(super) async fn authorize_headers(
@@ -260,7 +418,7 @@ async fn execute_create(
         client
             .execute(request)
             .await
-            .map_err(|_| after_send(protocol("provider_http_io")))
+            .map_err(|error| ReadFailure::transport(&error).after_send())
     })
     .await
     .map_err(|failure| {
@@ -312,9 +470,14 @@ impl HttpRejection {
         attempt: &ReplayAttempt,
         classify: impl FnOnce(Option<&Value>, &[u8]) -> T,
     ) -> Result<(Option<Value>, T), DispatchError> {
+        let status = self.status();
         let bytes = read_error(self.response, self.limit, &attempt.io)
             .await
-            .map_err(after_send)?;
+            .map_err(|failure| {
+                failure
+                    .after_send()
+                    .with_cause(Some(extract_http_cause(status, None)))
+            })?;
         let mut body = serde_json::from_slice(&bytes).ok();
         let classification = classify(body.as_ref(), &bytes);
         if let Some(body) = &mut body {
@@ -366,15 +529,15 @@ async fn read_error(
     mut response: Response,
     limit: usize,
     io: &IoScope,
-) -> Result<Bytes, SafeFailure> {
+) -> Result<Bytes, ReadFailure> {
     let mut body = BytesMut::new();
     while let Some(chunk) = io
         .run(response.chunk())
         .await?
-        .map_err(|_| protocol("provider_http_io"))?
+        .map_err(|error| ReadFailure::transport(&error))?
     {
         if chunk.len() > limit.saturating_sub(body.len()) {
-            return Err(protocol("provider_error_limit"));
+            return Err(protocol("provider_error_limit").into());
         }
         body.extend_from_slice(&chunk);
     }
@@ -496,7 +659,51 @@ pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::non_consumption_envelope;
+    use super::{StatusCode, extract_http_cause, non_consumption_envelope, stream_error_cause};
+    use crate::{PrimaryFailureCause, PrimaryFailureKind as Kind};
+
+    #[test]
+    fn typed_primary_http_cause_preserves_status_and_permanent_detail() {
+        for status in [408, 429, 500, 502, 503, 504, 529, 501] {
+            let wire = StatusCode::from_u16(status).unwrap();
+            assert_eq!(
+                extract_http_cause(wire, None),
+                PrimaryFailureCause::http(status, Kind::Unknown)
+            );
+            for (code, kind) in [
+                ("invalid_api_key", Kind::Auth),
+                ("insufficient_quota", Kind::Quota),
+                ("billing_not_active", Kind::Billing),
+                ("content_policy_violation", Kind::ContentFilter),
+                ("invalid_request_error", Kind::InvalidRequest),
+                ("context_length_exceeded", Kind::ContextLength),
+            ] {
+                assert_eq!(
+                    extract_http_cause(wire, Some(&serde_json::json!({"error": {"code": code}}))),
+                    PrimaryFailureCause::http(status, kind)
+                );
+            }
+        }
+        assert_eq!(
+            extract_http_cause(
+                StatusCode::UNAUTHORIZED,
+                Some(&serde_json::json!({"error": {"code": "nonportable-provider-detail"}}))
+            ),
+            PrimaryFailureCause::http(401, Kind::Auth)
+        );
+    }
+
+    #[test]
+    fn stream_reason_checks_every_field_without_inventing_an_http_status() {
+        let body = serde_json::json!({"error": {
+            "status": "RESOURCE_EXHAUSTED", "code": 429,
+            "details": [{"reason": "API_KEY_INVALID"}]
+        }});
+        assert_eq!(
+            stream_error_cause(&body),
+            Some(PrimaryFailureCause::new(Kind::Auth))
+        );
+    }
 
     #[test]
     fn error_envelope_rejects_structured_provider_evidence_at_any_depth() {

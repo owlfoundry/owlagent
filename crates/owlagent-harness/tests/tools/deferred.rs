@@ -2325,3 +2325,77 @@ fn unknown_sibling_operation(cut: &CheckpointCandidate) -> owlagent_core::Operat
     );
     operation.clone()
 }
+
+#[tokio::test]
+async fn deferred_waiting_cold_claim_keeps_pending_receipt_and_closes_replies_first() {
+    use owlagent_core::SubmissionId;
+    use owlagent_harness::steering::{
+        DeliveryEvidence, HandoffMode, SteeringAdmission, SteeringOptions,
+    };
+    use owlagent_model::testing::StepBarrier;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = mutate_agent(&calls);
+    let (mut barrier, waiter) = StepBarrier::pair();
+    let mut proposed = turn(&[("write", json!({}))], true);
+    proposed.insert(proposed.len() - 1, Step::Pause(waiter));
+    let host = TestHost::new(model([proposed, output_turn("after feedback")]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let checkpoints = host.checkpoints();
+    checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Reject);
+    let bindings = fresh(&host);
+    let writer = bindings.identity().clone();
+    let stream = agent.stream((), input(), bindings, overrides());
+    let handle = stream.steering();
+    let task = tokio::spawn(stream.collect());
+    barrier.arrived().await.unwrap();
+    let mut pending = input();
+    pending.key.input_id = InputId::new("old-pending");
+    let receipt = handle
+        .submit(
+            SteeringAdmission {
+                input: pending,
+                submission_id: SubmissionId::new("old-submission"),
+                mode: HandoffMode::Queued,
+            },
+            SteeringOptions::default(),
+            |record| checkpoints.accept_steering(&writer, record),
+        )
+        .await
+        .unwrap();
+    barrier.release();
+    let original = task.await.unwrap().unwrap();
+    assert_eq!(original.outcome.disposition(), &RunDisposition::Suspended);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let head = head(&host, &original);
+    assert_eq!(head.kind(), BoundaryKind::Waiting);
+    let cold = Arc::new(
+        serde_json::from_slice::<CheckpointCandidate>(&serde_json::to_vec(&*head).unwrap())
+            .unwrap(),
+    );
+    let mut restored_request = request(&cold, |_| approving());
+    let mut new_input = input();
+    new_input.key.input_id = InputId::new("new-input");
+    restored_request.input = Some(new_input);
+    let restored_stream =
+        agent.stream_from((), restored_request, successor(&host, &cold), overrides());
+    let handle = restored_stream.steering();
+    let result = restored_stream.collect().await.unwrap();
+    assert_eq!(result.output.as_deref(), Some("after feedback"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        handle.delivery(&receipt.input.source, &receipt.submission_id),
+        DeliveryEvidence::Incorporated(receipt)
+    );
+    let group = reply_group(&result, 0);
+    assert_eq!(
+        group[..3]
+            .iter()
+            .filter(|part| matches!(part, RequestPart::ToolReturn(_)))
+            .count(),
+        3
+    );
+    assert!(
+        matches!(&group[3..], [RequestPart::UserInput { input: old, .. }, RequestPart::UserInput { input: new, .. }] if old.input_id.as_str() == "old-pending" && new.input_id.as_str() == "new-input")
+    );
+}

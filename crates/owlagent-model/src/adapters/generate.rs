@@ -8,14 +8,17 @@ use crate::{
     CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
     DispatchStream, EstablishError, FinishReason, GenerationAdmission, Metadata, ModelProfile,
     ModelStream, ModelStreamRequest, OutputRequirement, PartDelta, PartId, PartKind, PartValue,
-    ProviderEvent, Transport, interface::establish_trusted, projection::projection_failure,
-    stream::protocol,
+    PrimaryFailureCause, ProviderEvent, Transport, interface::establish_trusted,
+    projection::projection_failure, stream::protocol,
 };
 
 use super::{
     AuthSource, EndpointPolicy, ScopedHeaders, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, append_sse_query},
-    http::{SseConnection, SseResponse, after_send, bearer_token, before_send},
+    http::{
+        ReadFailure, SseConnection, SseResponse, after_send, bearer_token, before_send,
+        extract_http_cause,
+    },
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
 };
@@ -174,13 +177,21 @@ impl HttpModel {
             SseResponse::Stream(reader) => reader,
             SseResponse::Rejected(response) => {
                 let status = response.status();
-                let (body, ()) = response.read(attempt, |_, _| ()).await?;
-                return Err(rejected(status, body.as_ref(), &mut decoder));
+                let (body, cause) = response
+                    .read(attempt, |body, _| extract_http_cause(status, body))
+                    .await?;
+                return Err(rejected(status, body.as_ref(), &mut decoder, cause));
             }
             #[cfg(feature = "oauth")]
             SseResponse::Unauthorized(error) => {
                 return Err(error.into_error(attempt, |body| {
-                    rejected(StatusCode::UNAUTHORIZED, body.as_ref(), &mut decoder)
+                    let status = StatusCode::UNAUTHORIZED;
+                    rejected(
+                        status,
+                        body.as_ref(),
+                        &mut decoder,
+                        extract_http_cause(status, body.as_ref()),
+                    )
                 }));
             }
         };
@@ -210,7 +221,7 @@ impl HttpModel {
                         Err(failure) => {
                             // Preserve frame evidence, but never emit content from a failed frame.
                             events.retain(|event| matches!(event, ProviderEvent::Metadata { .. }));
-                            events.push_back(ProviderEvent::Interrupted(failure));
+                            events.push_back(failure.into_event());
                             closed = true;
                         }
                     }
@@ -227,7 +238,12 @@ impl HttpModel {
     }
 }
 
-fn rejected(status: StatusCode, body: Option<&Value>, decoder: &mut impl Decoder) -> DispatchError {
+fn rejected(
+    status: StatusCode,
+    body: Option<&Value>,
+    decoder: &mut impl Decoder,
+    cause: PrimaryFailureCause,
+) -> DispatchError {
     let mut events = Events::new();
     if let Some(body) = body {
         let _ = decoder.evidence(body, &mut events);
@@ -240,7 +256,13 @@ fn rejected(status: StatusCode, body: Option<&Value>, decoder: &mut impl Decoder
     } else {
         "provider_http_rejected"
     };
-    observed_error(protocol(code), &events)
+    observed_error(
+        ReadFailure {
+            failure: protocol(code),
+            cause: Some(cause),
+        },
+        &events,
+    )
 }
 
 pub(super) type Events = VecDeque<ProviderEvent>;
@@ -261,7 +283,7 @@ async fn read(
     reader: &mut SseReader,
     decoder: &mut impl Decoder,
     events: &mut Events,
-) -> Result<bool, SafeFailure> {
+) -> Result<bool, ReadFailure> {
     let Some(frame) = reader.next_frame().await? else {
         decoder.eof(events)?;
         return Ok(true);
@@ -269,15 +291,17 @@ async fn read(
     let value: Value =
         serde_json::from_str(&frame.data).map_err(|_| protocol("provider_invalid_json"))?;
     if !value.is_object() {
-        return Err(protocol("provider_invalid_json"));
+        return Err(protocol("provider_invalid_json").into());
     }
     decoder.evidence(&value, events)?;
-    decoder.frame(frame.event.as_deref(), &value, events)?;
+    decoder
+        .frame(frame.event.as_deref(), &value, events)
+        .map_err(|failure| ReadFailure::for_frame(failure, &value))?;
     Ok(false)
 }
 
-fn observed_error(failure: SafeFailure, events: &Events) -> DispatchError {
-    let mut error = after_send(failure);
+fn observed_error(failure: ReadFailure, events: &Events) -> DispatchError {
+    let mut error = failure.after_send();
     if let Some(evidence) = events.front().and_then(DispatchObservation::from_event) {
         error.disposition = DispatchFailure::UncertainObserved(Box::new(evidence));
     }

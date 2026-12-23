@@ -22,7 +22,7 @@ use crate::{
     CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
     DispatchStream, EstablishError, FinishReason, GenerationAdmission, LocatorTarget, Model,
     ModelFuture, ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest,
-    ProviderEvent, Rejection, Support, Transport,
+    PrimaryFailureCause, ProviderEvent, Rejection, Support, Transport,
     interface::establish_trusted,
     projection::{is_protected_header, projection_digest, projection_failure},
     stream::protocol,
@@ -31,7 +31,10 @@ use crate::{
 use super::{
     AuthSource, EndpointPolicy, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, scoped_client},
-    http::{SseConnection, SseResponse, after_send, before_send, headers},
+    http::{
+        ReadFailure, SseConnection, SseResponse, after_send, before_send, extract_http_cause,
+        headers, stream_error_cause,
+    },
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
     ws::{SocketKey, WsLane, WsLease},
@@ -153,13 +156,18 @@ impl Connection {
             StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
         );
         let streaming = response.is_sse();
-        let (mut body, rejection) = response
+        let (mut body, (rejection, cause)) = response
             .read(attempt, |body, bytes| {
-                if !streaming && rejection::http_availability(status, body, bytes) {
+                let cause = extract_http_cause(status, body);
+                let rejection = if !streaming
+                    && !cause.kind.is_permanent()
+                    && rejection::http_availability(status, body, bytes)
+                {
                     Some(Rejection::Availability)
                 } else {
                     body.and_then(|body| rejection::classify(Some(status), body, lowered))
-                }
+                };
+                (rejection, cause)
             })
             .await?;
         if matches!(rejection, Some(Rejection::InputCount { .. }))
@@ -176,16 +184,16 @@ impl Connection {
             body.insert("type".into(), Value::String("error".into()));
             return Ok(Wire::Single {
                 frame: Some(Frame::Json(Value::Object(std::mem::take(body)))),
-                gateway,
+                cause,
             });
-        }
-        if gateway {
-            return Err(after_send(protocol("openai_gateway_uncertain")));
         }
         let code = body
             .as_ref()
             .and_then(|body| body["error"]["code"].as_str());
-        Err(rejection::error(Some(status), code, rejection))
+        if gateway {
+            return Err(after_send(protocol("openai_gateway_uncertain")).with_cause(cause));
+        }
+        Err(rejection::error(Some(status), code, rejection).with_cause(cause))
     }
 }
 
@@ -721,7 +729,7 @@ enum Wire {
     Unauthorized(Box<Unauthorized>),
     Single {
         frame: Option<Frame>,
-        gateway: bool,
+        cause: PrimaryFailureCause,
     },
     Sse(Box<SseReader>),
     WebSocket {
@@ -737,7 +745,7 @@ enum Frame {
 }
 
 impl Wire {
-    async fn next(&mut self) -> Result<Option<Frame>, SafeFailure> {
+    async fn next(&mut self) -> Result<Option<Frame>, ReadFailure> {
         let (event, text) = match self {
             Self::Single { frame, .. } => return Ok(frame.take()),
             #[cfg(feature = "oauth")]
@@ -759,10 +767,10 @@ impl Wire {
                 *remaining = remaining
                     .checked_sub(data.len())
                     .ok_or_else(|| protocol("provider_response_limit"))?;
-                return parse_wire_frame(data.as_str(), None).map(Some);
+                return Ok(Some(parse_wire_frame(data.as_str(), None)?));
             }
         };
-        parse_wire_frame(&text, event).map(Some)
+        Ok(Some(parse_wire_frame(&text, event)?))
     }
 }
 
@@ -790,10 +798,10 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn decode(&mut self, frame: Frame, events: &mut events::Events) {
+    fn decode(&mut self, frame: &Frame, events: &mut events::Events) {
         let result = match (self, frame) {
             (Self::Responses(decoder), Frame::Json(value)) => {
-                let result = decoder.step(&value, events);
+                let result = decoder.step(value, events);
                 let observed = decoder.take_native_evidence();
                 if !observed.is_empty() {
                     if let Some(ProviderEvent::Metadata { native_effects, .. }) = events.front_mut()
@@ -809,12 +817,16 @@ impl Decoder {
                 }
                 result
             }
-            (Self::Chat(decoder), Frame::Json(value)) => decoder.step(&value, events),
+            (Self::Chat(decoder), Frame::Json(value)) => decoder.step(value, events),
             (Self::Chat(decoder), Frame::ChatDone) => decoder.done(events),
             (Self::Responses(_), Frame::ChatDone) => Err(protocol("openai_unexpected_done_marker")),
         };
         if let Err(error) = result {
-            events.push_back(ProviderEvent::Interrupted(error));
+            let failure = match frame {
+                Frame::Json(value) => ReadFailure::for_frame(error, value),
+                Frame::ChatDone => error.into(),
+            };
+            events.push_back(failure.into_event());
         }
     }
 }
@@ -839,7 +851,7 @@ async fn open(
     let first = wire
         .next()
         .await
-        .map_err(after_send)?
+        .map_err(ReadFailure::after_send)?
         .ok_or_else(|| after_send(protocol("missing_terminal_frame")))?;
     if let Wire::WebSocket { socket, .. } = &wire
         && let Some(previous) = socket.previous_response()
@@ -859,23 +871,31 @@ async fn open(
             return Err(after_send(protocol("openai_websocket_stale_lane")));
         }
     }
-    let gateway = matches!(wire, Wire::Single { gateway: true, .. });
-    if !gateway
+    let cause = match &wire {
+        Wire::Single { cause, .. } => Some(*cause),
+        _ => None,
+    };
+    if cause.is_none()
         && let Frame::Json(value) = &first
         && leading_rejection(value)
         && let Some(rejection) = rejection::classify(None, value, lowered)
     {
-        return Err(rejection::error(None, None, Some(rejection)));
+        return Err(
+            rejection::error(None, None, Some(rejection)).with_cause(stream_error_cause(value))
+        );
     }
     let mut events = events::Events::new();
-    decoder.decode(first, &mut events);
+    decoder.decode(&first, &mut events);
     let initial = events.front().and_then(DispatchObservation::from_event);
-    if gateway {
-        let mut error = after_send(protocol("openai_gateway_uncertain"));
+    if cause.is_some_and(|cause| matches!(cause.http_status, Some(502 | 504))) {
+        let mut error = after_send(protocol("openai_gateway_uncertain")).with_cause(cause);
         if let Some(observed) = initial {
             error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
         }
         return Err(error);
+    }
+    if let Some(cause) = cause {
+        annotate_interruption(&mut events, cause);
     }
     let on_complete = match &wire {
         Wire::WebSocket { socket, .. } => {
@@ -891,30 +911,7 @@ async fn open(
             decoder,
             events,
         },
-        |mut state| async move {
-            loop {
-                if let Some(event) = state.events.pop_front() {
-                    if let (
-                        ProviderEvent::Finished {
-                            reason: FinishReason::Stop | FinishReason::ToolRequest,
-                            ..
-                        },
-                        Wire::WebSocket { socket, .. },
-                        Decoder::Responses(decoder),
-                    ) = (&event, &mut state.wire, &state.decoder)
-                        && let Some(id) = decoder.response_id()
-                    {
-                        socket.completed(id);
-                    }
-                    return Some((event, state));
-                }
-                match state.wire.next().await {
-                    Ok(Some(frame)) => state.decoder.decode(frame, &mut state.events),
-                    Ok(None) => return None,
-                    Err(failure) => return Some((ProviderEvent::Interrupted(failure), state)),
-                }
-            }
-        },
+        StreamState::next,
     );
     let mut opened = DispatchStream::new(source, transport);
     if let Some(observed) = initial {
@@ -926,14 +923,61 @@ async fn open(
     Ok(opened)
 }
 
+fn annotate_interruption(events: &mut events::Events, cause: crate::PrimaryFailureCause) {
+    for event in events {
+        match event {
+            ProviderEvent::Interrupted(failure) => {
+                *event = ProviderEvent::InterruptedWithCause {
+                    failure: failure.clone(),
+                    cause,
+                };
+            }
+            ProviderEvent::InterruptedWithCause {
+                cause: stream_cause,
+                ..
+            } => *stream_cause = cause,
+            _ => (),
+        }
+    }
+}
+
+impl StreamState {
+    async fn next(mut self) -> Option<(ProviderEvent, Self)> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                if let (
+                    ProviderEvent::Finished {
+                        reason: FinishReason::Stop | FinishReason::ToolRequest,
+                        ..
+                    },
+                    Wire::WebSocket { socket, .. },
+                    Decoder::Responses(decoder),
+                ) = (&event, &mut self.wire, &self.decoder)
+                    && let Some(id) = decoder.response_id()
+                {
+                    socket.completed(id);
+                }
+                return Some((event, self));
+            }
+            match self.wire.next().await {
+                Ok(Some(frame)) => self.decoder.decode(&frame, &mut self.events),
+                Ok(None) => return None,
+                Err(failure) => return Some((failure.into_event(), self)),
+            }
+        }
+    }
+}
+
 #[cfg(feature = "oauth")]
 fn unauthorized_error(body: Option<Value>, decoder: &mut Decoder) -> DispatchError {
-    let mut error = rejection::error(Some(StatusCode::UNAUTHORIZED), None, None);
+    let status = StatusCode::UNAUTHORIZED;
+    let mut error = rejection::error(Some(status), None, None)
+        .with_cause(extract_http_cause(status, body.as_ref()));
     if let Some(Value::Object(mut body)) = body {
         preserve_observation_fields(&mut body, matches!(decoder, Decoder::Chat(_)));
         body.insert("type".into(), Value::String("error".into()));
         let mut events = events::Events::new();
-        decoder.decode(Frame::Json(Value::Object(body)), &mut events);
+        decoder.decode(&Frame::Json(Value::Object(body)), &mut events);
         if let Some(observed) = events.front().and_then(DispatchObservation::from_event) {
             error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
         }

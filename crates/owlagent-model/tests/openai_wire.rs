@@ -21,8 +21,9 @@ use owlagent_model::{
     FinishReason, FreshPlan, GenerationBinding, GenerationProjector, HeaderPolicy,
     InstructionOverlay, MediaTarget, Model, ModelCapabilities, ModelFallback, ModelProfile,
     ModelRoute, ModelStreamEvent, NewGenerationReason, OutputRequirement, PartTarget,
-    ProjectionOptions, Rejection, ReplayRequirements, RequestSettings, SelfHealingModel,
-    StreamDisposition, Support, ToolKind, ToolSchemaSpec, TransientInstruction, Transport,
+    PrimaryFailureCause, PrimaryFailureKind as FailureKind, ProjectionOptions, Rejection,
+    ReplayRequirements, RequestSettings, SelfHealingModel, StreamDisposition, Support, ToolKind,
+    ToolSchemaSpec, TransientInstruction, Transport,
     adapters::{
         CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         openai::{
@@ -693,6 +694,10 @@ async fn websocket_lost_ack_is_uncertain_and_never_opens_http_or_another_socket(
         .await
         .unwrap_err();
     assert_eq!(error.evidence.unwrap().dispatch, DispatchEvidence::Possible);
+    assert_eq!(
+        error.cause,
+        Some(PrimaryFailureCause::new(FailureKind::Closed))
+    );
     assert!(error.reuse.is_none());
     assert!(
         matches!(admission.log().as_slice(),[BudgetLog::Finished(_,budget)] if matches!(**budget,BudgetDisposition::Reconcile(_)))
@@ -947,6 +952,49 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
         StreamDisposition::Interrupted { .. }
     ));
     assert_eq!(eof.evidence.usage.usage.counts.input_tokens, Some(30));
+}
+
+#[tokio::test]
+async fn chat_missing_finish_and_error_frames_expose_typed_interruption() {
+    let prefix = json!({"id":"chat_1","choices":[{"index":0,"delta":{"content":"prefix"},"finish_reason":null}]});
+    let wire = Wire::new([
+        Action::sse(vec![sse(&prefix)]),
+        Action::sse(vec![
+            sse(&prefix),
+            sse(&json!({"type":"error","code":"server_error"})),
+        ]),
+    ])
+    .await;
+    let model = OpenAiChatCompletions::bind(
+        profile("requested"),
+        &wire.http("/v1/chat/completions"),
+        ChatCompletionsOptions::default(),
+        &policy(),
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    let admission = Admission::default();
+    for kind in [
+        FailureKind::EmptyOrMissingTerminalFrame,
+        FailureKind::Availability,
+    ] {
+        let result = model
+            .stream(
+                request(model.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            result.disposition,
+            StreamDisposition::Interrupted { .. }
+        ));
+        assert_eq!(result.cause, Some(PrimaryFailureCause::new(kind)));
+    }
 }
 
 fn projector(
@@ -1786,6 +1834,7 @@ async fn fallback_preserves_uncertain_post_and_keeps_auth_reuse_same_generation(
     }
 
     let primary = ScriptedModel::new([Turn::Reject(DispatchError {
+        cause: None,
         failure: Box::new(common::failure("credentials_rejected")),
         disposition: DispatchFailure::ReplayableNeverStarted,
     })]);
@@ -2913,4 +2962,103 @@ async fn mislabeled_sse_and_bom_json_never_allow_availability_fallback() {
         assert_eq!(http_requests(&primary).len(), attempt);
         assert_eq!(alternate.accepts(), 0);
     }
+}
+
+#[tokio::test]
+async fn permanent_openai_error_types_never_trigger_availability_fallback() {
+    let primary = Wire::new([
+        Action::json_error(429, &json!({"error":{"type":"insufficient_quota","code":null}})),
+        Action::json_error(429, &json!({"error":{"type":"billing_not_active","code":"unknown-vendor-code"}})),
+        Action::sse(vec![sse(&json!({"type":"error","error":{"type":"insufficient_quota","code":"rate_limit_exceeded"}}))]),
+        Action::json_error(429, &json!({"error":{"type":"rate_limit_error","code":null}})),
+    ]).await;
+    let alternate = Wire::new([simple()]).await;
+    let fallback = ModelFallback::new(
+        Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
+        [Arc::new(responses(
+            &alternate,
+            "alternate",
+            ResponsesOptions::default(),
+        )) as Arc<dyn Model>],
+        &projector(history(), options()),
+    )
+    .unwrap();
+    for (index, expected) in [
+        PrimaryFailureCause::http(429, FailureKind::Quota),
+        PrimaryFailureCause::http(429, FailureKind::Billing),
+        PrimaryFailureCause::new(FailureKind::Quota),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let admission = Admission::default();
+        let result = fallback
+            .stream(
+                request(fallback.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await;
+        let cause = match result {
+            Err(error) => error.cause,
+            Ok(stream) => {
+                assert_eq!(index, 2);
+                let outcome = stream.collect().await;
+                assert!(matches!(
+                    outcome.disposition,
+                    StreamDisposition::Interrupted { .. }
+                ));
+                outcome.cause
+            }
+        };
+        assert_eq!(cause, Some(expected));
+        assert_eq!(admission.calls(), 1);
+        assert_eq!(primary.accepts(), index + 1);
+        assert_eq!(alternate.accepts(), 0);
+    }
+    let admission = Admission::default();
+    let outcome = fallback
+        .stream(
+            request(fallback.profile(), 1),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        outcome.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    assert_eq!(admission.calls(), 2);
+    assert_eq!(primary.accepts(), 4);
+    assert_eq!(alternate.accepts(), 1);
+}
+
+#[tokio::test]
+async fn responses_failed_frame_exposes_only_safe_interruption_to_the_consumer() {
+    let wire = Wire::new([Action::sse(vec![sse(&created()), sse(&json!({"type":"response.failed","response":{"id":"resp_1","error":{"code":"server_error","message":"private provider diagnosis"}}}))])]).await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    let admission = Admission::default();
+    let mut stream = model
+        .stream(
+            request(model.profile(), 1),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut interrupted = false;
+    while let Some(event) = stream.next().await {
+        if let ModelStreamEvent::Interrupted(failure) = event {
+            assert!(!format!("{failure:?}").contains("private provider diagnosis"));
+            interrupted = true;
+        }
+    }
+    assert!(interrupted);
+    assert_eq!(
+        stream.collect().await.cause,
+        Some(PrimaryFailureCause::new(FailureKind::Availability))
+    );
 }

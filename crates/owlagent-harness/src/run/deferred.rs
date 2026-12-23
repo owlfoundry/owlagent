@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use time::Duration;
 
 use super::{
-    EnteredRun, HarnessObservation, RunIdentity, StepFacts,
+    EnteredRun, RunIdentity, StepFacts,
     batch::{FunctionState, reply_policy, resolved_tool, skipped},
     bindings::{LiveRun, check_running, interrupted},
     driver::{RunDriver, StepEnd, checkpoint_reason},
@@ -349,6 +349,7 @@ impl RunDriver {
             pending_slots,
         });
         // A required cut can fail definitively; publication must precede any actionable result.
+        self.steering.close();
         self.save(run.live(), run.state(), Frontier::Waiting)
             .await?;
         self.deferred_confirmed = true;
@@ -386,8 +387,9 @@ impl RunDriver {
             plan.iter().map(|entry| entry.accepted.clone()).collect(),
         )
         .await?;
-        self.emit(HarnessObservation::RunStarted, true).await;
+        self.emit_started().await;
         self.open_deferred_frontier()?;
+        self.steering.phase(crate::steering::Phase::Batch);
         self.reconcile_execution(&live, &restore.frontier, restore.execution)
             .await?;
         Box::pin(self.apply_deferred(run, &surface, &response, plan)).await
@@ -641,7 +643,7 @@ impl RunDriver {
                 },
             )
         };
-        let mut state = self.cut_state(live, run.state(), frontier);
+        let (mut state, incorporated) = self.cut_state(live, run.state(), frontier);
         if batch.accepted.is_none() {
             state.deferred.as_mut().expect("deferred cut").accepted = Some(feedback);
         }
@@ -652,13 +654,7 @@ impl RunDriver {
         let batch = state.deferred.clone();
         let receipt = self
             .boundary
-            .deliver(
-                live,
-                state,
-                self.incorporated.clone(),
-                self.sequence,
-                Some(claim),
-            )
+            .deliver(live, state, incorporated, self.sequence, Some(claim))
             .await
             .map_err(|issue| issue.failure)?;
         if receipt.is_none() {

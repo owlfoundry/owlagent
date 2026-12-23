@@ -80,6 +80,7 @@ impl RunDriver {
             stopped: blocked,
             ..Default::default()
         };
+        let mut deferred_wait = None;
         for call in functions {
             self.fold_ready(live, &mut state)?;
             if state.stopped.is_none() {
@@ -107,9 +108,14 @@ impl RunDriver {
                 continue;
             }
             let blocked = state.deferred_fence || (boundary && self.deferred.is_some());
+            let guard = self.steering.wait(crate::steering::WaitKind::Blocker);
             let result = self
                 .admit_call(run, surface, call, control, &mut state, blocked)
                 .await;
+            if self.deferred.is_some() && deferred_wait.is_none() {
+                deferred_wait = Some(self.steering.wait(crate::steering::WaitKind::Blocker));
+            }
+            drop(guard);
             if let Err(error) = result {
                 state.stopped.get_or_insert(error);
                 self.settle_reply(skipped(&call.key))?;
@@ -171,12 +177,13 @@ impl RunDriver {
         outputs: &[&OutputCallPart],
         state: &mut FunctionState,
     ) -> Result<StepEnd, SafeFailure> {
-        let steered = !self.pending_inputs.is_empty();
-        let end = self.settle_outputs(live, outputs, state, steered).await?;
+        let end = self.settle_outputs(live, outputs, state).await?;
         self.complete_reply_group(live)?;
         self.deferred = None;
-        if steered {
-            self.incorporate();
+        if matches!(end, StepEnd::Continue(_)) && state.stopped.is_none() {
+            self.steering.phase(crate::steering::Phase::BetweenSteps);
+        } else if state.stopped.is_some() {
+            self.steering.close();
         }
         match state.stopped.clone() {
             Some(error) => Err(error),
@@ -189,11 +196,10 @@ impl RunDriver {
         live: &LiveRun,
         outputs: &[&OutputCallPart],
         state: &mut FunctionState,
-        steered: bool,
     ) -> Result<StepEnd, SafeFailure> {
         let mut end = StepEnd::Continue(NewGenerationReason::Primary);
         state.recheck_receipts(live);
-        if state.stopped.is_some() || state.correction || steered {
+        if state.stopped.is_some() || state.correction {
             for call in outputs {
                 self.settle_reply(ack(&call.key, OutputSettlement::Suppressed))?;
             }
@@ -213,7 +219,13 @@ impl RunDriver {
                 result = self.definition.validate_output(candidate) => result,
             };
             state.recheck_receipts(live);
-            let suppressed = state.stopped.is_some();
+            let may_continue = !live
+                .configuration
+                .limits()
+                .budget
+                .exhausted(self.recovery.lock().totals());
+            let suppressed = state.stopped.is_some()
+                || (result.is_ok() && self.steering.close_or_continue(may_continue));
             let reply = match result {
                 _ if suppressed => ack(&selected.key, OutputSettlement::Suppressed),
                 Ok(accepted) => {

@@ -55,6 +55,7 @@ impl Unauthorized {
         if self.invalid_token {
             self.ticket.note_rejection();
             let mut error = DispatchError {
+                cause: None,
                 failure: Box::new(OAuthError::Reauthenticate.into()),
                 disposition: DispatchFailure::NeverStarted,
             };

@@ -51,7 +51,8 @@ use owlagent_model::{
     UsageWriterFence,
 };
 
-use super::{CheckpointCandidate, HarnessState, PublicationSelection, blobs};
+use super::{CheckpointCandidate, HarnessState, PendingInput, PublicationSelection, blobs};
+use crate::steering::{AdmissionRecord, fingerprint};
 use crate::{
     run::{
         BindPlan, RunIdentity, RunInput, RunUse,
@@ -68,6 +69,7 @@ pub struct RestoreRequest {
     pub cut: Arc<CheckpointCandidate>,
     pub resume_usage: bool,
     pub input: Option<RunInput>,
+    pub pending: Vec<RestorePendingInput>,
     pub deferred: Option<crate::tools::DeferredToolResume>,
 }
 
@@ -78,9 +80,17 @@ impl RestoreRequest {
             cut,
             resume_usage: false,
             input: None,
+            pending: Vec::new(),
             deferred: None,
         }
     }
+}
+
+/// Host-authenticated accepted input evidence newer than or already present in the cut.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestorePendingInput {
+    pub record: AdmissionRecord,
+    pub input: PendingInput,
 }
 
 pub struct ContinuationBinding<'a> {
@@ -100,7 +110,9 @@ pub struct ReattachedGeneration {
 /// evidence and the live accounting obligation. A lookup must never issue a new generation.
 pub trait RestoreAuthority: Send + Sync {
     /// Verify the exact retained cut and authorize this scope, principal, revision, writer
-    /// and epoch. When resuming usage, fence the prior writer and verify the existing usage state.
+    /// and epoch. Verify the exact pending delta against the current admission and effect
+    /// facts, including the absence of any newer conflicting incorporation, disclosure or
+    /// withdrawal. When resuming usage, fence the prior writer and verify the usage state.
     fn verify<'a>(
         &'a self,
         identity: &'a RunIdentity,
@@ -227,6 +239,8 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
         .await
         .map_err(|_| invalid())?;
     state.validate(cut.incorporated_inputs())?;
+    merge_pending(run, &mut state, request).await?;
+    state.validate(cut.incorporated_inputs())?;
     if !state.children.is_empty()
         || !state.environments.is_empty()
         || !ordinary_slots(&state)
@@ -236,6 +250,10 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
             "checkpoint_obligation_unsupported",
             "The selected checkpoint has obligations this Run cannot reconcile.",
         ));
+    }
+    if let Some(evidence) = &state.unresolved_primary {
+        crate::run::recovery::verify(run, evidence).await?;
+        state.usage.verified_generation(evidence);
     }
     let suspension = decode_suspension(&state)?;
     if let Some(envelope) = suspension.as_ref() {
@@ -288,6 +306,65 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
         routes,
         public_parts,
     })
+}
+
+async fn merge_pending(
+    run: &LiveRun,
+    state: &mut HarnessState,
+    request: &RestoreRequest,
+) -> Result<(), SafeFailure> {
+    if request.pending.is_empty() {
+        return Ok(());
+    }
+    let invalid = || state_failure("checkpoint_admission_conflict");
+    let mut records = state.admissions.take().unwrap_or_default();
+    let mut last = 0;
+    for addition in &request.pending {
+        let receipt = &addition.record.receipt;
+        if receipt.position < last || receipt.input != addition.input.key {
+            return Err(invalid());
+        }
+        last = receipt.position;
+        let mut input = RunInput {
+            key: addition.input.key.clone(),
+            content: addition.input.content.clone(),
+        };
+        hydrate_input(run, &mut input).await?;
+        if addition.record.fingerprint != fingerprint(&input.content)? {
+            return Err(invalid());
+        }
+        if let Some(prior) = records
+            .iter()
+            .find(|prior| prior.receipt.position == receipt.position)
+        {
+            if prior != &addition.record
+                || !state
+                    .pending_inputs
+                    .iter()
+                    .any(|prior| prior.key == input.key && prior.content == input.content)
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if records
+            .last()
+            .is_some_and(|prior| prior.receipt.position >= receipt.position)
+            || state
+                .pending_inputs
+                .iter()
+                .any(|prior| prior.key == input.key)
+        {
+            return Err(invalid());
+        }
+        state.pending_inputs.push(PendingInput {
+            key: input.key,
+            content: input.content,
+        });
+        records.push(addition.record.clone());
+    }
+    state.admissions = Some(records);
+    Ok(())
 }
 
 fn decode_suspension(

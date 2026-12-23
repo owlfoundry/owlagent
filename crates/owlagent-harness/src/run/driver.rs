@@ -26,17 +26,19 @@ use super::{
     deferred::DeferredRestore,
     generation::{GenerationEnd, GenerationPurpose, usage_limit, validate_attribution},
     output,
+    recovery::{self, ModelFailure, PrimaryWork},
     step::{Entry, Exit},
     stream::{Finished, Launch},
 };
 use crate::{
     capability::{CapabilityId, CapabilityState},
     checkpoint::{
-        CheckpointHandle, Frontier, HarnessState, NextModel, PendingInput, PublicationReceipt,
-        RestoreRequest, restore, state_failure,
+        CheckpointHandle, Frontier, HarnessState, NextModel, PublicationReceipt, RestoreRequest,
+        restore, state_failure,
     },
     composition::{AcceptedOutput, AgentDefinition},
     failure,
+    steering::{AdmissionOwner, Phase, Snapshot},
     tools::{
         DeferredBatch, ThreadOrdering,
         surface::{PreparedSurface, SurfaceExecution},
@@ -62,12 +64,16 @@ pub(super) struct RunDriver {
     finish: oneshot::Sender<Finished>,
     pub(super) sequence: u64,
     tail: VecDeque<Observed>,
-    delivery_interrupted: bool,
+    started: bool,
+    attempt_delivery: Option<CancellationToken>,
     pub(super) reporting: Reporting,
     pub(super) displayed: u64,
     pub(super) boundary: BoundaryDelivery,
-    pub(super) incorporated: Vec<InputKey>,
+    pub(super) steering: AdmissionOwner,
     pub(super) retries: u32,
+    recovery_streak: u32,
+    pub(super) primary_work: PrimaryWork,
+    unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub(super) step_ordinal: u32,
     pub(super) next_reason: NewGenerationReason,
     pub(super) tool_corrections: BTreeMap<String, u32>,
@@ -76,8 +82,6 @@ pub(super) struct RunDriver {
     pub(super) deferred_restore: Option<DeferredRestore>,
     pub(super) deferred_confirmed: bool,
     retired: BTreeSet<ResponseId>,
-    pub(super) pending_inputs: Vec<PendingInput>,
-    withdrawn_inputs: Vec<InputKey>,
     companions: Vec<BlobRef>,
     extensions: BTreeMap<String, serde_json::Value>,
     continuation: Option<RestoringGeneration>,
@@ -100,6 +104,7 @@ impl RunDriver {
         cancellation: CancellationToken,
         recovery: UsageRecoveryHandle,
         checkpoint: CheckpointHandle,
+        steering: AdmissionOwner,
         tx: mpsc::Sender<Observed>,
         finish: oneshot::Sender<Finished>,
     ) -> Self {
@@ -124,12 +129,16 @@ impl RunDriver {
             finish,
             sequence: 0,
             tail: VecDeque::new(),
-            delivery_interrupted: false,
+            started: false,
+            attempt_delivery: None,
             reporting: Reporting::default(),
             displayed: 0,
             boundary: BoundaryDelivery::new(checkpoint),
-            incorporated: Vec::new(),
+            steering,
             retries: 0,
+            recovery_streak: 0,
+            primary_work: PrimaryWork::default(),
+            unresolved_primary: None,
             step_ordinal: 0,
             next_reason: NewGenerationReason::Primary,
             tool_corrections: BTreeMap::new(),
@@ -138,8 +147,6 @@ impl RunDriver {
             deferred_restore: None,
             deferred_confirmed: false,
             retired: BTreeSet::new(),
-            pending_inputs: Vec::new(),
-            withdrawn_inputs: Vec::new(),
             companions: Vec::new(),
             extensions: BTreeMap::new(),
             continuation: None,
@@ -152,6 +159,8 @@ impl RunDriver {
 
     pub(super) async fn drive(mut self) {
         let (outcome, output) = Box::pin(self.execute()).await;
+        self.steering.close();
+        self.emit_steering().await;
         let output = matches!(outcome.disposition(), RunDisposition::Completed)
             .then_some(output)
             .flatten();
@@ -193,6 +202,8 @@ impl RunDriver {
                     .as_ref()
                     .map_or_else(Vec::new, |ordering| ordering.obligations()),
                 checkpoint: self.boundary.handle.clone(),
+                steering: self.steering.0.clone(),
+                unresolved_primary: self.unresolved_primary.take(),
                 post_run: None,
                 deferred,
             },
@@ -215,6 +226,7 @@ impl RunDriver {
         let bound = match launched {
             Ok(bound) => bound,
             Err(error) => {
+                self.steering.close();
                 self.history.messages.clear();
                 let disposition = if self.cancellation.is_cancelled() {
                     RunDisposition::Cancelled
@@ -243,7 +255,8 @@ impl RunDriver {
             );
         }
         if self.continuation.is_none() && self.deferred_restore.is_none() {
-            self.emit(HarnessObservation::RunStarted, true).await;
+            self.emit_started().await;
+            self.steering.phase(Phase::Preparing);
         }
         let result = if let Some(fixture) = fixture {
             Box::pin(self.prepared_fixture(&mut entered, fixture))
@@ -252,7 +265,9 @@ impl RunDriver {
         } else {
             self.steps(&mut entered).await
         };
-        let started = self.sequence != 0;
+        self.steering.close();
+        self.emit_steering().await;
+        let started = self.started;
         // A required unknown cut fences subsequent publication by this Run.
         if started && result.is_err() && !self.suspended() && !self.boundary.blocked {
             let _ = self
@@ -335,9 +350,16 @@ impl RunDriver {
                 suspension.usage().usage.counts,
             )
         });
-        self.incorporated = request.cut.incorporated_inputs().to_vec();
-        self.pending_inputs = state.pending_inputs;
-        self.withdrawn_inputs = state.withdrawn_inputs;
+        self.steering.restore(
+            Snapshot {
+                incorporated: request.cut.incorporated_inputs().to_vec(),
+                pending: std::mem::take(&mut state.pending_inputs),
+                withdrawn: std::mem::take(&mut state.withdrawn_inputs),
+                incorporated_withdrawals: std::mem::take(&mut state.incorporated_withdrawals),
+                records: state.admissions.take().unwrap_or_default(),
+            },
+            &state.history,
+        )?;
         let Some(saved) =
             (state.retries <= self.definition.0.max_output_retries).then_some(state.retries)
         else {
@@ -346,19 +368,16 @@ impl RunDriver {
         self.retries = saved;
         self.step_ordinal = state.step_ordinal.unwrap_or(saved);
         self.tool_corrections = state.tool_corrections;
-        self.next_reason = if matches!(
-            state.frontier,
-            Frontier::ReadyForModel {
-                reason: NextModel::OutputRetry
-            }
-        ) || routes
+        self.next_reason = routes
             .as_ref()
-            .is_some_and(|routes| routes.reason == NextModel::OutputRetry)
-        {
-            NewGenerationReason::OutputRetry
-        } else {
-            NewGenerationReason::Primary
-        };
+            .map_or_else(
+                || match state.frontier {
+                    Frontier::ReadyForModel { reason } => reason,
+                    _ => NextModel::Primary,
+                },
+                |routes| routes.reason,
+            )
+            .into();
         self.history = state.history;
         self.retired = state.retired.into_iter().collect();
         self.history_evidence = state.history_evidence;
@@ -366,10 +385,7 @@ impl RunDriver {
         self.companions = state.companions;
         if let Some(deferred) = state.deferred {
             self.step_ordinal = deferred.ordinal;
-            self.next_reason = match deferred.reason {
-                NextModel::Primary => NewGenerationReason::Primary,
-                NextModel::OutputRetry => NewGenerationReason::OutputRetry,
-            };
+            self.next_reason = deferred.reason.into();
             self.deferred = Some(deferred);
             if let Some(mut input) = request.input.take() {
                 restore::hydrate_input(&plan.live, &mut input).await?;
@@ -403,6 +419,13 @@ impl RunDriver {
             self.public_parts = public_parts;
         }
         if suspension.is_none() && !matches!(state.frontier, Frontier::ReadyForModel { .. }) {
+            let verified = state.unresolved_primary.is_some();
+            if verified {
+                self.history.messages.push(Message::Request(ModelRequest {
+                    parts: vec![recovery::prompt(recovery::Replacement::Fresh, vec![Content::Text("Resume after verifying the previous model work. Do not repeat completed operations.".into())])],
+                    annotations: BTreeMap::new(),
+                }));
+            }
             if matches!(state.frontier, Frontier::Terminal { .. }) {
                 self.retries = 0;
                 self.tool_corrections.clear();
@@ -413,24 +436,26 @@ impl RunDriver {
                     .checked_add(1)
                     .ok_or_else(|| state_failure("step_ordinal_exhausted"))?;
             }
-            if self.pending_inputs.is_empty() {
+            if self.steering.has_pending() {
+                self.incorporate();
+            } else {
                 if !matches!(
                     state.frontier,
                     Frontier::Interrupted | Frontier::BeforeEffect { .. }
                 ) {
                     return Err(state_failure("checkpoint_new_input_required"));
                 }
-                self.history.messages.push(Message::Request(ModelRequest {
-                    parts: vec![RequestPart::Continuation {
-                        source: owlagent_core::ContinuationSource::Driver,
-                        reason: "interrupted".into(),
-                        context: Vec::new(),
+                if !verified {
+                    self.history.messages.push(Message::Request(ModelRequest {
+                        parts: vec![RequestPart::Continuation {
+                            source: owlagent_core::ContinuationSource::Driver,
+                            reason: "interrupted".into(),
+                            context: Vec::new(),
+                            annotations: BTreeMap::new(),
+                        }],
                         annotations: BTreeMap::new(),
-                    }],
-                    annotations: BTreeMap::new(),
-                }));
-            } else {
-                self.incorporate();
+                    }));
+                }
             }
         }
         self.preflight(&plan.live)?;
@@ -453,50 +478,31 @@ impl RunDriver {
         plan.bind(capabilities)
     }
 
-    fn queue(&mut self, input: RunInput) -> Result<(), SafeFailure> {
-        if input.key.source.as_str().is_empty()
-            || input.key.input_id.as_str().is_empty()
-            || input.content.is_empty()
-            || self.incorporated.contains(&input.key)
-            || self.withdrawn_inputs.contains(&input.key)
-            || self
-                .pending_inputs
-                .iter()
-                .any(|pending| pending.key == input.key)
-        {
-            return Err(failure(
-                ErrorKind::InputOrBinding,
-                "invalid_run_input",
-                "Run input requires a new semantic identity and content.",
-            ));
-        }
-        self.pending_inputs.push(PendingInput {
-            key: input.key,
-            content: input.content,
-        });
-        Ok(())
+    fn queue(&self, input: RunInput) -> Result<(), SafeFailure> {
+        self.steering.seed(input)
     }
 
-    fn take_inputs(&mut self) -> Vec<RequestPart> {
-        self.pending_inputs
-            .drain(..)
-            .map(|input| {
-                self.incorporated.push(input.key.clone());
-                RequestPart::UserInput {
-                    input: input.key,
-                    content: input.content,
-                    annotations: BTreeMap::new(),
-                }
-            })
-            .collect()
+    fn take_inputs(&self) -> Vec<RequestPart> {
+        input_parts(self.steering.take_inputs())
     }
 
     pub(super) fn incorporate(&mut self) {
         let parts = self.take_inputs();
-        self.history.messages.push(Message::Request(ModelRequest {
-            parts,
-            annotations: BTreeMap::new(),
-        }));
+        self.append_inputs(parts);
+    }
+
+    fn append_inputs(&mut self, parts: Vec<RequestPart>) {
+        if parts.is_empty() {
+            return;
+        }
+        if let Some(Message::Request(request)) = self.history.messages.last_mut() {
+            request.parts.extend(parts);
+        } else {
+            self.history.messages.push(Message::Request(ModelRequest {
+                parts,
+                annotations: BTreeMap::new(),
+            }));
+        }
     }
 
     pub(super) async fn save(
@@ -514,7 +520,8 @@ impl RunDriver {
         live: &LiveRun,
         capabilities: &CapabilityState,
         frontier: Frontier,
-    ) -> HarnessState {
+    ) -> (Box<HarnessState>, Vec<InputKey>) {
+        let inputs = self.steering.snapshot();
         let usage = self
             .recovery
             .lock()
@@ -545,21 +552,26 @@ impl RunDriver {
         state.step_ordinal = Some(self.step_ordinal);
         state.tool_corrections.clone_from(&self.tool_corrections);
         state.retired = self.retired.iter().cloned().collect();
-        state.pending_inputs.clone_from(&self.pending_inputs);
-        state.withdrawn_inputs.clone_from(&self.withdrawn_inputs);
+        state.pending_inputs = inputs.pending;
+        state.withdrawn_inputs = inputs.withdrawn;
+        state.incorporated_withdrawals = inputs.incorporated_withdrawals;
+        state.admissions = (!inputs.records.is_empty()).then_some(inputs.records);
+        state
+            .unresolved_primary
+            .clone_from(&self.unresolved_primary);
         state.extensions.clone_from(&self.extensions);
         state.companions.clone_from(&self.companions);
-        state
+        (Box::new(state), inputs.incorporated)
     }
 
     pub(super) async fn publish_cut(
         &mut self,
         live: &LiveRun,
-        state: HarnessState,
+        (state, incorporated): (Box<HarnessState>, Vec<InputKey>),
     ) -> Result<Option<PublicationReceipt>, SafeFailure> {
         match self
             .boundary
-            .deliver(live, state, self.incorporated.clone(), self.sequence, None)
+            .deliver(live, state, incorporated, self.sequence, None)
             .await
         {
             Ok(receipt) => Ok(receipt),
@@ -599,6 +611,7 @@ impl RunDriver {
         let limit = self.definition.0.max_output_retries;
         loop {
             check_running(&self.cancellation, self.deadline)?;
+            self.primary_work = PrimaryWork::default();
             let mut step = StepFacts {
                 ordinal: self.step_ordinal,
                 reason: self.next_reason,
@@ -610,12 +623,26 @@ impl RunDriver {
                 Ok(()) => Box::pin(self.step(run, &step)).await,
                 Err(error) => Err(StepFailure::Run(error)),
             };
+            if matches!(
+                &result,
+                Err(StepFailure::Run(_)) | Ok(StepEnd::Completed(_) | StepEnd::Suspended)
+            ) {
+                self.steering.close();
+            }
             step.disposition =
                 Some(self.disposition(result.as_ref().err().map(StepFailure::failure)));
             run.unwind(Exit::Step(&step), entered, &mut self.issues)
                 .await;
             let reason = match result {
                 Err(StepFailure::Run(error)) => return Err(error),
+                Err(StepFailure::Model(failed)) => {
+                    self.replace_model(run.live(), *failed, issue_base, false)
+                        .await?
+                }
+                Err(StepFailure::Preempted(failed)) => {
+                    self.replace_model(run.live(), *failed, issue_base, true)
+                        .await?
+                }
                 Ok(StepEnd::Suspended) => return Ok(None),
                 Ok(StepEnd::Completed(value)) => return Ok(value),
                 Ok(StepEnd::Continue(reason)) => reason,
@@ -666,6 +693,7 @@ impl RunDriver {
                         retry: self.retries,
                         limit,
                         reason,
+                        delay: std::time::Duration::ZERO,
                     },
                     true,
                 )
@@ -674,6 +702,8 @@ impl RunDriver {
         }
     }
 
+    // The attempt hook, response fence, and shielded exit must remain in one scope.
+    #[allow(clippy::too_many_lines)]
     async fn step(
         &mut self,
         run: &mut EnteredRun,
@@ -684,12 +714,13 @@ impl RunDriver {
                 .await
                 .map_err(StepFailure::Run);
         }
+        let inputs = input_parts(self.steering.take_between_steps());
+        self.append_inputs(inputs);
         let PreparedStep {
             surface,
             request: prepared,
         } = self.prepare(run, step).await?;
         self.protect_request(run.live(), run.state(), step).await?;
-        let continued = self.continuation.is_some();
         let mut binding = self.generation_binding(run.live());
         let path = if let Some(restore) = self.continuation.take() {
             if restore.routes.as_ref().map_or_else(
@@ -716,8 +747,21 @@ impl RunDriver {
         let requirement = prepared.output().clone();
         let mut entered = 0;
         let issue_base = self.issues.len();
+        let attempt_cancel = self.cancellation.child_token();
+        self.attempt_delivery = Some(attempt_cancel.clone());
+        // A continuation is not active until the provider opens it with the rebound proof.
+        if !matches!(path, GenerationPath::ProviderContinuation(_)) {
+            self.steering.phase(Phase::Attempt {
+                id: binding.attempt.clone(),
+                cancel: attempt_cancel.clone(),
+            });
+        }
         let accepted = match run
-            .hooks(Entry::Attempt(&attempt), Some(&mut entered))
+            .hooks_with(
+                Entry::Attempt(&attempt),
+                Some(&mut entered),
+                Some(&attempt_cancel),
+            )
             .await
         {
             Ok(()) => {
@@ -730,11 +774,30 @@ impl RunDriver {
                         surface: &surface,
                         request: prepared,
                     },
+                    &attempt_cancel,
                 )
                 .await
             }
             Err(error) => Err(error),
         };
+        let preempted = accepted.is_err()
+            && !self.steering.commit_attempt(&attempt.attempt, false)
+            && self.steering.attempt_preempted();
+        if accepted.is_err() {
+            self.unresolved_primary = self
+                .primary_work
+                .evidence
+                .as_ref()
+                .filter(|evidence| {
+                    matches!(
+                        evidence.dispatch,
+                        owlagent_model::DispatchEvidence::Possible
+                            | owlagent_model::DispatchEvidence::Dispatched
+                    )
+                })
+                .cloned()
+                .map(Box::new);
+        }
         attempt.disposition = Some(
             if matches!(&accepted, Ok(GenerationEnd::Suspended(_)))
                 && !self.cancellation.is_cancelled()
@@ -747,7 +810,7 @@ impl RunDriver {
         run.unwind(Exit::Attempt(&attempt), entered, &mut self.issues)
             .await;
         let shield = accepted.is_err() || self.issues.len() > issue_base;
-        if self.sequence != 0 {
+        if self.started {
             self.report_usage(
                 &run.live().reporters,
                 run.live().configuration.requires_usage_reporting(),
@@ -755,15 +818,144 @@ impl RunDriver {
             )
             .await;
         }
-        self.finish_step(
-            run,
-            &surface,
-            &requirement,
-            accepted?,
-            continued,
-            issue_base,
-        )
-        .await
+        self.attempt_delivery = None;
+        let accepted = match accepted {
+            Err(_)
+                if preempted && !self.cancellation.is_cancelled() && !self.primary_work.failed =>
+            {
+                return Err(StepFailure::Preempted(Box::new(ModelFailure {
+                    failure: preempted_attempt(),
+                    work: std::mem::take(&mut self.primary_work),
+                })));
+            }
+            Err(failure) if self.primary_work.failed || self.primary_work.output_limit => {
+                return Err(StepFailure::Model(Box::new(ModelFailure {
+                    failure,
+                    work: std::mem::take(&mut self.primary_work),
+                })));
+            }
+            outcome => outcome?,
+        };
+        self.finish_step(run, &surface, &requirement, accepted, issue_base)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one recovery transaction checks evidence before scheduling"
+    )]
+    async fn replace_model(
+        &mut self,
+        live: &LiveRun,
+        failed: ModelFailure,
+        issue_base: usize,
+        preempted: bool,
+    ) -> Result<NewGenerationReason, SafeFailure> {
+        let ModelFailure { failure, work } = &failed;
+        check_running(&self.cancellation, self.deadline)?;
+        if !preempted && live.model_recovery.is_none() {
+            return Err(failure.clone());
+        }
+        if let Some(issue) = self.issues[issue_base..]
+            .iter()
+            .find(|issue| issue.required)
+        {
+            return Err(issue.failure.clone());
+        }
+        {
+            let ledger = self.recovery.lock();
+            if live
+                .configuration
+                .limits()
+                .budget
+                .exhausted(ledger.totals())
+            {
+                return Err(usage_limit());
+            }
+            if ledger.pending.accounting_gap.is_some()
+                || !ledger.pending.unfenced.is_empty()
+                || !ledger.pending.holds.is_empty()
+            {
+                return Err(failure.clone());
+            }
+        }
+        let policy = if preempted {
+            None
+        } else {
+            let Some(policy) = &live.model_recovery else {
+                return Err(failure.clone());
+            };
+            let Some(cause) = recovery::classify(&failed) else {
+                return Err(failure.clone());
+            };
+            if cause == super::ModelRecoveryReason::OutputLimit && !policy.retry_output_limit {
+                return Err(failure.clone());
+            }
+            self.recovery_streak = self.recovery_streak.saturating_add(1);
+            if self.recovery_streak >= policy.max_attempts {
+                return Err(failure.clone());
+            }
+            Some((policy, cause))
+        };
+        self.steering.phase(Phase::Preparing);
+        let replacement = work
+            .replacement(live, preempted || work.output_limit)
+            .await?;
+        if replacement == recovery::Replacement::Fresh {
+            let evidence = work.evidence.as_ref().expect("verified generation");
+            crate::usage::resolve_native_effects(
+                &mut self.recovery.lock().pending.native_effects,
+                evidence,
+            );
+        }
+        if !live.model_authorized() {
+            return Err(failure.clone());
+        }
+        let context = match policy {
+            Some((policy, cause)) => {
+                let retry = super::ModelRecoveryContext {
+                    retry: self.recovery_streak,
+                    cause,
+                };
+                let delay = recovery::sample_delay(policy, retry);
+                self.emit(
+                    HarnessObservation::Recovery {
+                        retry: self.recovery_streak,
+                        limit: policy.max_attempts,
+                        reason: NewGenerationReason::Recovery,
+                        delay,
+                    },
+                    true,
+                )
+                .await;
+                recovery::continuation(live, policy, retry, delay).await?
+            }
+            None => vec![Content::Text(
+                "Continue from the adjusted conversation and attend to the new input.".into(),
+            )],
+        };
+        if !live.model_authorized() {
+            return Err(failure.clone());
+        }
+        let part = recovery::prompt(replacement, context);
+        match replacement {
+            recovery::Replacement::Fresh => {
+                self.history.messages.push(Message::Request(ModelRequest {
+                    parts: vec![part],
+                    annotations: BTreeMap::new(),
+                }));
+            }
+            recovery::Replacement::Continue => self.append_inputs(vec![part]),
+            recovery::Replacement::Undispatched if !preempted => self.append_inputs(vec![part]),
+            recovery::Replacement::Undispatched => (),
+        }
+        self.unresolved_primary = None;
+        self.steering.phase(Phase::BetweenSteps);
+        Ok(if preempted {
+            NewGenerationReason::Primary
+        } else {
+            NewGenerationReason::Recovery
+        })
     }
 
     async fn finish_step(
@@ -772,7 +964,6 @@ impl RunDriver {
         surface: &PreparedSurface,
         requirement: &OutputRequirement,
         generation: GenerationEnd,
-        continued: bool,
         issue_base: usize,
     ) -> Result<StepEnd, StepFailure> {
         let candidate = match generation {
@@ -839,17 +1030,23 @@ impl RunDriver {
         if self.has_required_cleanup(issue_base) {
             return Ok(StepEnd::Completed(None));
         }
-        if !continued && !self.pending_inputs.is_empty() {
-            self.incorporate();
-            return Ok(StepEnd::Continue(NewGenerationReason::Primary));
-        }
-
+        let may_continue = !live
+            .configuration
+            .limits()
+            .budget
+            .exhausted(self.recovery.lock().totals());
         let candidate =
             output::candidate(requirement, &candidate.parts).map_err(StepFailure::Output)?;
         tokio::select! {
             biased;
             error = interrupted(&self.cancellation, self.deadline) => Err(StepFailure::Run(error)),
-            result = self.definition.validate_output(candidate) => result.map(|value| StepEnd::Completed(Some(value))).map_err(StepFailure::Output),
+            result = self.definition.validate_output(candidate) => {
+                if result.is_ok() && self.steering.close_or_continue(may_continue) {
+                    Ok(StepEnd::Continue(NewGenerationReason::Primary))
+                } else {
+                    result.map(|value| StepEnd::Completed(Some(value))).map_err(StepFailure::Output)
+                }
+            },
         }
     }
 
@@ -888,9 +1085,10 @@ impl RunDriver {
         reason: NewGenerationReason,
         path: GenerationPath,
         PreparedStep { surface, request }: PreparedStep<&PreparedSurface>,
+        cancel: &CancellationToken,
     ) -> Result<GenerationEnd, SafeFailure> {
         let context = measure(&request);
-        run.hooks(
+        run.hooks_with(
             Entry::Request(&ModelRequestFacts {
                 attempt: binding.attempt.clone(),
                 response: binding.response.clone(),
@@ -898,19 +1096,26 @@ impl RunDriver {
                 selected_model_id: run.live().model.profile.route.model_id.clone(),
             }),
             None,
+            Some(cancel),
         )
         .await?;
+        self.primary_work.entered = true;
+        self.primary_work.has_native_tools = request
+            .tools()
+            .iter()
+            .any(|tool| matches!(tool.kind, owlagent_model::ToolKind::Native { .. }));
         let end = Box::pin(self.generate(
             run.live(),
-            binding,
+            binding.clone(),
             reason,
             path,
             request,
             context,
-            GenerationPurpose::Primary,
+            GenerationPurpose::Primary(cancel),
         ))
         .await?;
         let GenerationEnd::Complete(candidate, native_observed) = end else {
+            self.steering.commit_attempt(&binding.attempt, true);
             return Ok(end);
         };
         let facts = ModelResponseFacts {
@@ -921,9 +1126,25 @@ impl RunDriver {
             finish: candidate.finish_reason,
             usage: candidate.usage.counts,
         };
-        let observed = run.hooks(Entry::Response(&facts), None).await;
+        let observed = run
+            .hooks_with(Entry::Response(&facts), None, Some(cancel))
+            .await;
+        if observed.is_ok() {
+            self.primary_work.failed = matches!(
+                candidate.finish_reason,
+                FinishReason::ContextExhausted | FinishReason::Filtered | FinishReason::Failure
+            );
+            if candidate.finish_reason == FinishReason::OutputLimit {
+                self.primary_work.output_limit = true;
+                self.append_interrupted_candidate(&candidate);
+            }
+        }
         let decision = self.acceptance(&candidate, surface, observed, native_observed);
-        let decision = decision.map(|(response, batch)| {
+        let decision = decision.and_then(|(response, batch)| {
+            if !self.steering.commit_attempt(&binding.attempt, false) {
+                return Err(preempted_attempt());
+            }
+            self.recovery_streak = 0;
             self.history.messages.push(Message::Response(response));
             if !batch.slots().is_empty() {
                 self.history_evidence = Some(FrontierEvidence::Interrupted {
@@ -941,7 +1162,15 @@ impl RunDriver {
                         .collect(),
                 });
             }
+            Ok(())
         });
+        if decision.is_err() {
+            let preempted = !self.steering.commit_attempt(&binding.attempt, false)
+                && self.steering.attempt_preempted();
+            if preempted && !self.primary_work.output_limit {
+                self.append_interrupted_candidate(&candidate);
+            }
+        }
         self.emit(
             HarnessObservation::ModelResponse {
                 response: candidate.id.clone(),
@@ -952,6 +1181,28 @@ impl RunDriver {
         .await;
         decision?;
         Ok(GenerationEnd::Complete(candidate, native_observed))
+    }
+
+    fn append_interrupted_candidate(&mut self, candidate: &ResponseCandidate) {
+        let parts: Vec<_> = candidate
+            .parts
+            .iter()
+            .filter(|part| {
+                !matches!(
+                    part,
+                    ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_)
+                )
+            })
+            .cloned()
+            .collect();
+        if !parts.is_empty() {
+            self.append_response(
+                candidate.id.clone(),
+                parts,
+                candidate.metadata.provider_response_id.clone(),
+                ResponseStatus::InterruptedPrefix,
+            );
+        }
     }
 
     fn acceptance(
@@ -975,9 +1226,12 @@ impl RunDriver {
             ResponsePart::OutputCall(call) => !surface.output(&call.output_name),
             _ => false,
         });
-        let unsupported = native_observed
+        let unsupported = matches!(
+            candidate.finish_reason,
+            FinishReason::Stop | FinishReason::ToolRequest
+        ) && (native_observed
             || invalid_name
-            || candidate.finish_reason == FinishReason::ToolRequest && !has_slots;
+            || candidate.finish_reason == FinishReason::ToolRequest && !has_slots);
         if unsupported {
             let mut ledger = self.recovery.lock();
             for (key, effect) in candidate.parts.iter().filter_map(call_key) {
@@ -1161,9 +1415,10 @@ impl RunDriver {
             vec![TransientInstruction::text(self.definition.instructions())]
         };
         instructions.extend_from_slice(surface.instructions());
+        let projected = recovery::projected(&self.history);
         let project = |output: OutputRequirement| {
             prepare(
-                &self.history,
+                projected.as_ref().unwrap_or(&self.history),
                 &live.model.profile,
                 ProjectionOptions {
                     requested_id: live.configuration.model().id.clone(),
@@ -1243,25 +1498,51 @@ impl RunDriver {
         self.issues[from..].iter().any(|issue| issue.required)
     }
 
+    async fn emit_steering(&mut self) {
+        for receipt in self.steering.drain_observations() {
+            self.emit_raw(HarnessObservation::SteeringAccepted(receipt), true)
+                .await;
+        }
+    }
+
     pub(super) async fn emit(&mut self, observation: HarnessObservation, required: bool) {
+        self.emit_steering().await;
+        self.emit_raw(observation, required).await;
+    }
+
+    pub(super) async fn emit_started(&mut self) {
+        self.emit_raw(HarnessObservation::RunStarted, true).await;
+        self.started = true;
+    }
+
+    async fn emit_raw(&mut self, observation: HarnessObservation, required: bool) {
         let occurred_at = OffsetDateTime::now_utc();
-        // Reserve first: lossy deltas interrupted by shutdown consume no sequence position.
-        if !self.delivery_interrupted {
+        loop {
+            // A full observer queue must not prevent an already committed attempt handoff.
+            // The old attempt retains required observations until its producer has drained.
             let reserved = tokio::select! {
                 biased;
-                permit = self.tx.reserve() => permit.ok(),
                 _ = interrupted(&self.cancellation, self.deadline) => None,
+                () = async {
+                    if let Some(attempt) = &self.attempt_delivery {
+                        attempt.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => None,
+                permit = self.tx.reserve() => permit.ok(),
             };
-            if let Some(permit) = reserved {
-                permit.send((
-                    header(&self.identity, &mut self.sequence, occurred_at),
-                    observation,
-                ));
-                return;
+            let Some(permit) = reserved else { break };
+            if let Some(buffered) = self.tail.pop_front() {
+                permit.send(buffered);
+                continue;
             }
-            self.delivery_interrupted = true;
+            permit.send((
+                header(&self.identity, &mut self.sequence, occurred_at),
+                observation,
+            ));
+            return;
         }
-        // This tail contains only required observations of the current bounded shutdown.
         if required {
             self.tail.push_back((
                 header(&self.identity, &mut self.sequence, occurred_at),
@@ -1269,6 +1550,30 @@ impl RunDriver {
             ));
         }
     }
+}
+
+fn input_parts(
+    inputs: VecDeque<std::sync::Arc<crate::checkpoint::PendingInput>>,
+) -> Vec<RequestPart> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            let input = std::sync::Arc::unwrap_or_clone(input);
+            RequestPart::UserInput {
+                input: input.key,
+                content: input.content,
+                annotations: BTreeMap::new(),
+            }
+        })
+        .collect()
+}
+
+fn preempted_attempt() -> SafeFailure {
+    failure(
+        ErrorKind::ModelOrTransport,
+        "attempt_preempted",
+        "Steering preempted the model attempt before response acceptance.",
+    )
 }
 
 fn header(identity: &RunIdentity, sequence: &mut u64, occurred_at: OffsetDateTime) -> EventHeader {
@@ -1282,10 +1587,10 @@ fn header(identity: &RunIdentity, sequence: &mut u64, occurred_at: OffsetDateTim
 }
 
 pub(super) fn checkpoint_reason(reason: NewGenerationReason) -> NextModel {
-    if reason == NewGenerationReason::OutputRetry {
-        NextModel::OutputRetry
-    } else {
-        NextModel::Primary
+    match reason {
+        NewGenerationReason::OutputRetry => NextModel::OutputRetry,
+        NewGenerationReason::Recovery => NextModel::Recovery,
+        _ => NextModel::Primary,
     }
 }
 
@@ -1308,12 +1613,15 @@ pub(super) enum StepEnd {
 
 enum StepFailure {
     Run(SafeFailure),
+    Model(Box<ModelFailure>),
+    Preempted(Box<ModelFailure>),
     Output(SafeFailure),
 }
 impl StepFailure {
     const fn failure(&self) -> &SafeFailure {
         match self {
             Self::Run(err) | Self::Output(err) => err,
+            Self::Model(failed) | Self::Preempted(failed) => &failed.failure,
         }
     }
 }

@@ -322,6 +322,13 @@ impl BoundarySink for TestHost {
         self.checkpoints.reconcile(cut)
     }
 
+    fn claim_withdrawal(
+        &self,
+        withdrawal: &crate::checkpoint::WithdrawalCandidate,
+    ) -> ModelFuture<'_, Publication> {
+        self.checkpoints.claim_withdrawal(withdrawal)
+    }
+
     fn supports_deferred_claim(&self) -> bool {
         true
     }
@@ -368,7 +375,8 @@ impl RestoreAuthority for TestHost {
         request: &'a RestoreRequest,
     ) -> ModelFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
-            self.checkpoints.verify(identity, selection, &request.cut)?;
+            self.checkpoints
+                .verify(identity, selection, &request.cut, &request.pending)?;
             if request.resume_usage {
                 let snapshot = request.cut.usage_snapshot();
                 let usage = &snapshot.scope.usage_id;

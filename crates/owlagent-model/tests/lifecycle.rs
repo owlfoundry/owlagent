@@ -132,6 +132,7 @@ async fn cancellation_wakes_pending_admission() {
 async fn auth_replay_keeps_admission_while_repair_and_fallback_allocate_fresh_calls() {
     let model = ScriptedModel::new([
         Turn::Reject(DispatchError {
+            cause: None,
             failure: Box::new(failure("credentials_rejected")),
             disposition: DispatchFailure::ReplayableNeverStarted,
         }),
@@ -193,6 +194,7 @@ async fn lost_ack_and_early_drop_preserve_original_obligation_and_unknown_counts
     };
     let model = ScriptedModel::new([
         Turn::Reject(DispatchError {
+            cause: None,
             failure: Box::new(failure("timeout")),
             disposition: DispatchFailure::Uncertain,
         }),
@@ -835,6 +837,7 @@ async fn replay_rejects_changed_projection_without_another_check_or_dispatch() {
         [(&original, changed_alias), (&changed_number, options())]
     {
         let model = ScriptedModel::new([Turn::Reject(DispatchError {
+            cause: None,
             failure: Box::new(failure("auth")),
             disposition: DispatchFailure::ReplayableNeverStarted,
         })]);

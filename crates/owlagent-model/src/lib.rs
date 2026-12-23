@@ -21,8 +21,9 @@ pub use admission::{
 pub use interface::{
     CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
     DispatchStream, EstablishError, LocatorTarget, MediaTarget, Model, ModelFuture, ModelStream,
-    ModelStreamOutcome, ModelStreamRequest, PartTarget, ProviderEventStream, Rejection,
-    ResponseCandidate, ReuseAuthorization, StreamDisposition, StreamMetadata, Transport, establish,
+    ModelStreamOutcome, ModelStreamRequest, PartTarget, PrimaryFailureCause, PrimaryFailureKind,
+    ProviderEventStream, Rejection, ResponseCandidate, ReuseAuthorization, StreamDisposition,
+    StreamMetadata, Transport, establish,
 };
 pub use profile::{
     ModelCapabilities, ModelProfile, ModelProfileOverride, ModelRoute, ModelSelector, Provider,

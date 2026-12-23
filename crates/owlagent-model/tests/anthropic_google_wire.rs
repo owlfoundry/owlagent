@@ -15,8 +15,9 @@ use owlagent_core::{
 use owlagent_model::{
     BudgetDisposition, CacheTtl, CancellationToken, EstablishError, FinishReason, HeaderPolicy,
     Model, ModelCapabilities, ModelProfile, ModelStreamEvent, ModelStreamOutcome,
-    OutputRequirement, PromptCacheConfig, ReplayRequirements, ResponseCandidate, StreamDisposition,
-    Support, ToolKind, ToolSchemaSpec, TransientInstruction,
+    OutputRequirement, PrimaryFailureCause, PrimaryFailureKind as FailureKind, PromptCacheConfig,
+    ReplayRequirements, ResponseCandidate, StreamDisposition, Support, ToolKind, ToolSchemaSpec,
+    TransientInstruction,
     adapters::{
         AuthSource, CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions, PublicEncryptedBlock},
@@ -1115,6 +1116,13 @@ async fn vertex_service_tiers_and_google_filtered_or_malformed_streams() {
         assert_eq!(failure.code, code);
         if code == "google_invalid_function_call" {
             assert_eq!(outcome.evidence.usage.usage.counts.output_tokens, Some(6));
+        } else {
+            assert_eq!(
+                outcome.cause,
+                Some(PrimaryFailureCause::new(
+                    FailureKind::EmptyOrMissingTerminalFrame
+                ))
+            );
         }
         assert!(
             !prefix
@@ -1140,8 +1148,8 @@ async fn vertex_service_tiers_and_google_filtered_or_malformed_streams() {
 async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
     let mut first = anth_start(json!({"input_tokens":10,"service_tier":"priority"}));
     first["message"]["content"] = json!([{"type":"server_tool_use","id":"server-one","name":"web_search","input":{"query":"test"}}]);
-    let late_error = json!({"type":"error","usage":{"output_tokens":7},"error":{"message":"sensitive raw error body"}});
-    let first_error = json!({"type":"error","message":first["message"],"error":{"message":"sensitive raw error body"}});
+    let late_error = json!({"type":"error","usage":{"output_tokens":7},"error":{"message":"sensitive raw error body","type":"authentication_error"}});
+    let first_error = json!({"type":"error","message":first["message"],"error":{"message":"sensitive raw error body","type":"overloaded_error"}});
     let wire = Wire::new([
         Action::sse(vec![sse(&first_error)]),
         Action::json_error(502, &first_error),
@@ -1164,6 +1172,14 @@ async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
     for expected in ["anthropic_stream_error", "provider_gateway_uncertain"] {
         let error = run(&model, &dialog(), options()).await.unwrap_err();
         assert_eq!(error.failure.code, expected);
+        assert_eq!(
+            error.cause,
+            Some(if expected == "anthropic_stream_error" {
+                PrimaryFailureCause::new(FailureKind::Availability)
+            } else {
+                PrimaryFailureCause::http(502, FailureKind::Unknown)
+            })
+        );
         assert!(!format!("{error:?}").contains("sensitive raw error body"));
         let evidence = error.evidence.unwrap();
         assert_eq!(evidence.usage.usage.counts.input_tokens, Some(10));
@@ -1171,6 +1187,10 @@ async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
     }
     let outcome = run(&model, &dialog(), options()).await.unwrap();
     assert_eq!(outcome.evidence.usage.usage.counts.output_tokens, Some(7));
+    assert_eq!(
+        outcome.cause,
+        Some(PrimaryFailureCause::new(FailureKind::Auth))
+    );
     assert!(
         matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == "anthropic_stream_error")
     );
@@ -1200,17 +1220,63 @@ async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
         pending.evidence.native_effects[0].provider_call_id,
         "server-one"
     );
-    for code in [
-        "anthropic_stream_error",
-        "anthropic_block_out_of_order",
-        "anthropic_missing_message_stop",
-        "anthropic_pause_without_continuation",
+    for (code, cause) in [
+        ("anthropic_stream_error", Some(FailureKind::Auth)),
+        ("anthropic_block_out_of_order", None),
+        (
+            "anthropic_missing_message_stop",
+            Some(FailureKind::EmptyOrMissingTerminalFrame),
+        ),
+        ("anthropic_pause_without_continuation", None),
     ] {
         let outcome = run(&model, &dialog(), options()).await.unwrap();
+        assert_eq!(outcome.cause, cause.map(PrimaryFailureCause::new));
         assert!(
             matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == code)
         );
     }
+}
+
+#[tokio::test]
+async fn google_stream_and_array_http_errors_retain_typed_causes() {
+    let stream = [
+        (503, "UNAVAILABLE", FailureKind::Availability),
+        (429, "RESOURCE_EXHAUSTED", FailureKind::Availability),
+        (504, "DEADLINE_EXCEEDED", FailureKind::Timeout),
+        (403, "PERMISSION_DENIED", FailureKind::Auth),
+    ];
+    let billing = json!([{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"BILLING_DISABLED"}]}}]);
+    let wire = Wire::new(
+        stream
+            .map(|(code, status, _)| {
+                Action::sse(vec![
+                    sse(&g_frame(
+                        json!([{"text":"prefix"}]),
+                        Value::Null,
+                        Value::Null,
+                    )),
+                    sse(&json!({"error":{"code":code,"status":status}})),
+                ])
+            })
+            .into_iter()
+            .chain([Action::json_error(429, &billing)]),
+    )
+    .await;
+    let model = google(&wire, vertex("global"), GenerateContentOptions::default());
+    for (_, _, kind) in stream {
+        let result = run(&model, &dialog(), options()).await.unwrap();
+        assert!(matches!(
+            result.disposition,
+            StreamDisposition::Interrupted { .. }
+        ));
+        assert_eq!(result.cause, Some(PrimaryFailureCause::new(kind)));
+    }
+    let error = run(&model, &dialog(), options()).await.unwrap_err();
+    assert_eq!(
+        error.cause,
+        Some(PrimaryFailureCause::http(429, FailureKind::Billing))
+    );
+    assert_eq!(wire.accepts(), stream.len() + 1);
 }
 
 #[tokio::test]

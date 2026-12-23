@@ -14,6 +14,7 @@ use crate::{
     capability::CapabilityState,
     failure,
     run::{CleanupIssue, RunDisposition},
+    steering::AdmissionRecord,
     tools::{
         ApprovalDecision, DeferredBatch, DeferredFeedback, DeferredRequestKind, EffectOwner,
         ExecutionState,
@@ -64,6 +65,17 @@ pub use crate::tools::effect::EffectFrontier;
 pub enum NextModel {
     Primary,
     OutputRetry,
+    Recovery,
+}
+
+impl From<NextModel> for owlagent_model::NewGenerationReason {
+    fn from(reason: NextModel) -> Self {
+        match reason {
+            NextModel::Primary => Self::Primary,
+            NextModel::OutputRetry => Self::OutputRetry,
+            NextModel::Recovery => Self::Recovery,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -114,6 +126,10 @@ pub struct HarnessState {
     pub deferred: Option<DeferredBatch>,
     pub pending_inputs: Vec<PendingInput>,
     pub withdrawn_inputs: Vec<InputKey>,
+    /// Tombstones that preserve an earlier canonical delivery.
+    pub incorporated_withdrawals: Vec<InputKey>,
+    pub admissions: Option<Vec<AdmissionRecord>>,
+    pub unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub execution: ExecutionState,
     pub environments: BTreeMap<String, PortableState>,
     pub children: Vec<PortableState>,
@@ -142,6 +158,12 @@ struct HarnessStateRef<'a> {
     deferred: &'a Option<DeferredBatch>,
     pending_inputs: &'a [PendingInput],
     withdrawn_inputs: &'a [InputKey],
+    #[serde(skip_serializing_if = "<[InputKey]>::is_empty")]
+    incorporated_withdrawals: &'a [InputKey],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admissions: &'a Option<Vec<AdmissionRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unresolved_primary: &'a Option<Box<owlagent_model::GenerationEvidence>>,
     execution: &'a ExecutionState,
     environments: &'a BTreeMap<String, PortableState>,
     children: &'a [PortableState],
@@ -168,6 +190,9 @@ impl Serialize for HarnessState {
             deferred: &self.deferred,
             pending_inputs: &self.pending_inputs,
             withdrawn_inputs: &self.withdrawn_inputs,
+            incorporated_withdrawals: &self.incorporated_withdrawals,
+            admissions: &self.admissions,
+            unresolved_primary: &self.unresolved_primary,
             execution: &self.execution,
             environments: &self.environments,
             children: &self.children,
@@ -202,6 +227,12 @@ struct HarnessStateFields {
     deferred: Option<DeferredBatch>,
     pending_inputs: Vec<PendingInput>,
     withdrawn_inputs: Vec<InputKey>,
+    #[serde(default)]
+    incorporated_withdrawals: Vec<InputKey>,
+    #[serde(default)]
+    admissions: Option<Vec<AdmissionRecord>>,
+    #[serde(default)]
+    unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     #[serde(default, deserialize_with = "present_execution")]
     execution: Option<ExecutionState>,
     #[serde(
@@ -241,6 +272,9 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             deferred: fields.deferred,
             pending_inputs: fields.pending_inputs,
             withdrawn_inputs: fields.withdrawn_inputs,
+            incorporated_withdrawals: fields.incorporated_withdrawals,
+            admissions: fields.admissions,
+            unresolved_primary: fields.unresolved_primary,
             environments: fields.environments,
             children: fields.children,
             companions: fields.companions,
@@ -282,6 +316,9 @@ impl HarnessState {
             deferred: None,
             pending_inputs: Vec::new(),
             withdrawn_inputs: Vec::new(),
+            incorporated_withdrawals: Vec::new(),
+            admissions: None,
+            unresolved_primary: None,
             execution: ExecutionState::default(),
             environments: BTreeMap::new(),
             children: Vec::new(),
@@ -308,6 +345,39 @@ impl HarnessState {
         {
             return Err(invalid());
         }
+        if self.unresolved_primary.is_some()
+            && !matches!(
+                self.frontier,
+                Frontier::Interrupted | Frontier::Terminal { .. }
+            )
+        {
+            return Err(invalid());
+        }
+        self.validate_inputs(incorporated)?;
+        let history = validate_history(
+            &self.history.scope,
+            &self.history,
+            &retired,
+            self.history_evidence.as_ref(),
+        )
+        .map_err(|_| invalid())?;
+        if self.matches_deferred() && self.matches_frontier(history) {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+
+    fn validate_inputs(&self, incorporated: &[InputKey]) -> Result<(), SafeFailure> {
+        let invalid = || state_failure("checkpoint_frontier_invalid");
+        let mut withdrawn_incorporated = BTreeSet::new();
+        if self
+            .incorporated_withdrawals
+            .iter()
+            .any(|key| !self.withdrawn_inputs.contains(key) || !withdrawn_incorporated.insert(key))
+        {
+            return Err(invalid());
+        }
         let mut inputs = BTreeSet::new();
         for input in incorporated
             .iter()
@@ -327,6 +397,26 @@ impl HarnessState {
             .any(|input| input.content.is_empty())
         {
             return Err(invalid());
+        }
+        let mut position = 0;
+        let mut submissions = BTreeSet::new();
+        let mut admitted = BTreeSet::new();
+        for record in self.admissions.as_deref().unwrap_or_default() {
+            let receipt = &record.receipt;
+            if receipt.position <= position
+                || receipt.submission_id.as_str().is_empty()
+                || !inputs.contains(&receipt.input)
+                || !admitted.insert(&receipt.input)
+                || !submissions.insert((&receipt.input.source, &receipt.submission_id))
+                || record.fingerprint.len() != 64
+                || !record
+                    .fingerprint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(invalid());
+            }
+            position = receipt.position;
         }
         let incorporated: BTreeSet<_> = incorporated.iter().collect();
         let canonical_inputs = self
@@ -348,18 +438,7 @@ impl HarnessState {
         {
             return Err(invalid());
         }
-        let history = validate_history(
-            &self.history.scope,
-            &self.history,
-            &retired,
-            self.history_evidence.as_ref(),
-        )
-        .map_err(|_| invalid())?;
-        if self.matches_deferred() && self.matches_frontier(history) {
-            Ok(())
-        } else {
-            Err(invalid())
-        }
+        Ok(())
     }
 
     fn matches_deferred(&self) -> bool {
@@ -491,7 +570,8 @@ impl HarnessState {
                 sealed_request
                     && matches!(
                         (self.retries, reason),
-                        (_, NextModel::Primary) | (1.., NextModel::OutputRetry)
+                        (_, NextModel::Primary | NextModel::Recovery)
+                            | (1.., NextModel::OutputRetry)
                     )
             }
             (Frontier::BeforeEffect { effect }, history) => {

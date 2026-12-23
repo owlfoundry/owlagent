@@ -94,7 +94,7 @@ impl BoundaryDelivery {
     pub(super) async fn deliver(
         &mut self,
         run: &LiveRun,
-        state: HarnessState,
+        state: Box<HarnessState>,
         incorporated: Vec<InputKey>,
         observation_through: u64,
         claim: Option<DeferredClaim>,
@@ -139,7 +139,7 @@ impl BoundaryDelivery {
     async fn offer(
         &self,
         run: &LiveRun,
-        mut state: HarnessState,
+        mut state: Box<HarnessState>,
         incorporated: Vec<InputKey>,
         observation_through: u64,
         required: bool,
@@ -194,7 +194,7 @@ impl BoundaryDelivery {
                 selection,
                 self.sequence,
                 observation_through,
-                state,
+                *state,
                 incorporated,
                 refs,
             )
@@ -477,7 +477,7 @@ mod tests {
         let mut delivery = BoundaryDelivery::new(CheckpointHandle::default());
         assert!(
             delivery
-                .deliver(&plan.live, state, Vec::new(), 8, None)
+                .deliver(&plan.live, Box::new(state), Vec::new(), 8, None)
                 .await
                 .unwrap()
                 .is_some()

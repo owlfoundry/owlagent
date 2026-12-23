@@ -81,6 +81,7 @@ pub fn fixture_profile() -> ModelProfile {
 
 fn fixture_dispatch_error(code: &str) -> DispatchError {
     DispatchError {
+        cause: None,
         failure: Box::new(failure(
             ErrorKind::ModelOrTransport,
             code,
