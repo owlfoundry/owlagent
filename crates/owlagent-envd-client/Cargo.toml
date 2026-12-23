@@ -11,7 +11,23 @@ keywords = ["agent", "envd", "eip"]
 categories = ["network-programming"]
 
 [dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
 owlagent-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tokio = { workspace = true, features = ["net", "process", "rt-multi-thread"] }
 
 [lints]
 workspace = true
