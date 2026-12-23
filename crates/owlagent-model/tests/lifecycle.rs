@@ -16,7 +16,8 @@ use owlagent_model::{
     ModelFuture, ModelProfile, ModelStreamEvent, ModelStreamRequest, NewGenerationReason,
     OutputRequirement, PartDelta, PartKind, PartValue, ProjectionOptions, ProviderEvent,
     ProviderSuspension, ReplayBytes, RequestSettings, StreamDisposition, Support,
-    SuspensionRequirements, Transport, UsageWriterFence, establish, normalize_usage,
+    SuspensionRequirements, TransientInstruction, Transport, UsageWriterFence, establish,
+    normalize_usage,
     testing::{FunctionModel, ScriptedModel, Step, StepBarrier, Turn, fixture_profile},
 };
 
@@ -513,7 +514,7 @@ async fn continuation_preserves_original_conversation_and_passes_verified_predec
     profile.capabilities.conversation = Support::Yes;
     let model = ScriptedModel::from_steps([vec![suspended()]]).with_profile(profile);
     let admission = Admission::default();
-    let with_conversation = |conversation: &str| {
+    let with_conversation = |conversation: &str, dynamic: &str| {
         request_with(
             model.profile(),
             0,
@@ -523,13 +524,14 @@ async fn continuation_preserves_original_conversation_and_passes_verified_predec
                     conversation: Some(conversation.into()),
                     ..RequestSettings::default()
                 },
+                instructions: vec![TransientInstruction::dynamic(dynamic)],
                 ..options()
             },
         )
     };
     let outcome = model
         .stream(
-            with_conversation("c1"),
+            with_conversation("c1", "before"),
             &admission,
             CancellationToken::new(),
         )
@@ -540,7 +542,7 @@ async fn continuation_preserves_original_conversation_and_passes_verified_predec
     let StreamDisposition::Suspended(checkpoint) = outcome.disposition else {
         panic!("expected a conversation suspension");
     };
-    let mut req = rebound_request(with_conversation("c1"));
+    let mut req = rebound_request(with_conversation("c1", "before"));
     let fence = UsageWriterFence::verified_by_host(
         checkpoint.run().clone(),
         req.binding.run.clone(),
@@ -556,15 +558,17 @@ async fn continuation_preserves_original_conversation_and_passes_verified_predec
     .unwrap_err();
     assert_eq!(rejected.code, "usage_resume_required");
 
-    let mut changed = rebound_request(with_conversation("c2"));
-    changed.path =
-        GenerationPath::ProviderContinuation(rebind(&changed, checkpoint.clone(), &admission));
-    let rejected = model
-        .stream(changed, &admission, CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert_eq!(rejected.failure.code, "usage_resume_required");
-    assert_eq!(model.received().len(), 1);
+    for (conversation, dynamic) in [("c2", "before"), ("c1", "after")] {
+        let mut changed = rebound_request(with_conversation(conversation, dynamic));
+        changed.path =
+            GenerationPath::ProviderContinuation(rebind(&changed, checkpoint.clone(), &admission));
+        let rejected = model
+            .stream(changed, &admission, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.failure.code, "usage_resume_required");
+        assert_eq!(model.received().len(), 1);
+    }
 
     let call_id = checkpoint.call_id().clone();
     req.path = GenerationPath::ProviderContinuation(rebind(&req, checkpoint, &admission));

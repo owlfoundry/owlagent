@@ -28,9 +28,10 @@ pub use profile::{
     ProviderCatalog, RouteAuthorization, RunModelResolver, Support,
 };
 pub use projection::{
-    Deferral, HeaderPolicy, InstructionOverlay, OutputRequirement, PreparedModelRequest,
-    ProjectionOptions, ReplayRequirements, RequestSettings, ToolAddition, ToolChoice, ToolKind,
-    ToolSchemaSpec, ToolSearch, TransientInstruction, prepare,
+    CacheTtl, Deferral, HeaderPolicy, InstructionOverlay, InstructionStability, OutputRequirement,
+    PreparedModelRequest, ProjectionOptions, PromptCacheConfig, PromptCacheRetention,
+    ReplayRequirements, RequestSettings, ToolAddition, ToolChoice, ToolKind, ToolSchemaSpec,
+    ToolSearch, TransientInstruction, prepare,
 };
 pub use recovery::{FreshPlan, GenerationProjector, ModelFallback, SelfHealingModel};
 pub use stream::{

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -135,6 +136,37 @@ fn text(value: &str) -> [Step; 2] {
             value: Some(PartValue::Text(value.into())),
         }),
     ]
+}
+
+#[tokio::test]
+async fn driver_projects_definition_instructions_for_a_developer_only_route() {
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.route.origin.adapter = "openai".into();
+    profile.capabilities.instruction_roles = Some(BTreeSet::from(["developer".into()]));
+    let model = Arc::new(
+        ScriptedModel::from_steps([Vec::from(text("answer"))
+            .into_iter()
+            .chain([finish(FinishReason::Stop)])
+            .collect()])
+        .with_profile(profile),
+    );
+    let (_, result) = drain(text_agent().stream(
+        (),
+        input(),
+        TestHost::new(model.clone()).bindings().0,
+        RunOverrides::default(),
+    ))
+    .await;
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    let received = model.received();
+    assert_eq!(received.len(), 1);
+    let instruction = &received[0].0.instructions()[0];
+    assert_eq!(instruction.role.as_deref(), Some("developer"));
+    assert_eq!(instruction.content, [Content::Text("文".into())]);
+    assert_eq!(
+        instruction.stability,
+        owlagent_model::InstructionStability::Static
+    );
 }
 
 #[tokio::test]

@@ -13,10 +13,10 @@ use owlagent_core::{
     ResponseStatus, ServiceTier, ToolReturnPart,
 };
 use owlagent_model::{
-    BudgetDisposition, CancellationToken, EstablishError, FinishReason, HeaderPolicy, Model,
-    ModelCapabilities, ModelProfile, ModelStreamEvent, ModelStreamOutcome, OutputRequirement,
-    ReplayRequirements, ResponseCandidate, StreamDisposition, Support, ToolKind, ToolSchemaSpec,
-    TransientInstruction,
+    BudgetDisposition, CacheTtl, CancellationToken, EstablishError, FinishReason, HeaderPolicy,
+    Model, ModelCapabilities, ModelProfile, ModelStreamEvent, ModelStreamOutcome,
+    OutputRequirement, PromptCacheConfig, ReplayRequirements, ResponseCandidate, StreamDisposition,
+    Support, ToolKind, ToolSchemaSpec, TransientInstruction,
     adapters::{
         AuthSource, CallbackAuth, EndpointPolicy, ScopedHeaders, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions, PublicEncryptedBlock},
@@ -302,6 +302,7 @@ async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() 
         MessagesOptions {
             beta: Some("fixture-beta".into()),
             strict_tools: true,
+            prompt_cache: PromptCacheConfig::all(CacheTtl::FiveMinutes),
             ..MessagesOptions::default()
         },
     );
@@ -323,15 +324,12 @@ async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() 
         ],
     )]));
     let mut plan = options();
-    plan.instructions.push(TransientInstruction {
-        role: "system".into(),
-        content: vec![Content::Text("instructions".into())],
-    });
+    plan.instructions
+        .push(TransientInstruction::text("instructions").with_role("system"));
     plan.tools.push(tool("lookup"));
     plan.output = OutputRequirement::Native {
         schema: Some(json!({"type":"object"})),
     };
-    plan.settings.cache_breakpoints = Some(3);
     let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
     assert_eq!(
         candidate.parts,
@@ -363,24 +361,16 @@ async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() 
             "output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}
         })
     );
-    plan.settings.cache_breakpoints = Some(0);
+    plan.settings.anthropic_cache = Some(PromptCacheConfig::OFF);
     run(&model, &h, plan.clone()).await.unwrap();
     assert!(!http(&wire, 1).json().to_string().contains("cache_control"));
-    plan.settings.cache_breakpoints = Some(5);
+    plan.settings.anthropic_cache = Some(PromptCacheConfig::all(CacheTtl::OneHour));
+    run(&model, &h, plan).await.unwrap();
     assert_eq!(
-        run(&model, &h, plan.clone())
-            .await
-            .unwrap_err()
-            .failure
-            .code,
-        "cache_breakpoint_limit_exceeded"
+        http(&wire, 2).json()["system"][0]["cache_control"]["ttl"],
+        "1h"
     );
-    plan.settings.cache_breakpoints = Some(4);
-    assert_eq!(
-        run(&model, &h, plan).await.unwrap_err().failure.code,
-        "anthropic_cache_boundaries_unavailable"
-    );
-    assert_eq!(wire.accepts(), 2);
+    assert_eq!(wire.accepts(), 3);
 }
 
 #[tokio::test]
@@ -523,7 +513,10 @@ async fn anthropic_private_group_round_trip_scope_integrity_and_tool_reply_order
         },
         user(2, vec![Content::Text("continue".into())]),
     ]));
-    plan.settings.cache_breakpoints = Some(1);
+    plan.settings.anthropic_cache = Some(PromptCacheConfig {
+        messages: Some(CacheTtl::FiveMinutes),
+        ..PromptCacheConfig::OFF
+    });
     run(&model, &h, plan.clone()).await.unwrap();
     let body = http(&wire, 1).json();
     let assistant = &body["messages"][1]["content"];
@@ -647,10 +640,8 @@ async fn google_dialects_paths_keys_media_schema_and_served_usage() {
         ],
     )]));
     let mut plan = options();
-    plan.instructions.push(TransientInstruction {
-        role: "system".into(),
-        content: vec![Content::Text("instructions".into())],
-    });
+    plan.instructions
+        .push(TransientInstruction::text("instructions").with_role("system"));
     let schema = json!({"type":"object"});
     plan.output = OutputRequirement::Native {
         schema: Some(schema.clone()),
@@ -1540,7 +1531,7 @@ async fn dispatch_refuses_admission_redirects_unbound_ports_and_protected_header
 }
 
 #[tokio::test]
-async fn anthropic_marks_four_latest_legal_boundaries_and_never_marks_redacted_thinking() {
+async fn anthropic_short_history_leaves_old_tails_and_redacted_thinking_unmarked() {
     let mut chunks = vec![
         sse(&anth_start(json!({}))),
         anth_block(0, json!({"type":"text","text":"answer"})),
@@ -1564,26 +1555,26 @@ async fn anthropic_marks_four_latest_legal_boundaries_and_never_marks_redacted_t
         vec![Content::Text("continue".into())],
     )]));
     plan.tools.push(tool("lookup"));
-    plan.instructions.push(TransientInstruction {
-        role: "system".into(),
-        content: vec![Content::Text("instructions".into())],
-    });
-    plan.settings.cache_breakpoints = Some(4);
+    plan.instructions
+        .push(TransientInstruction::text("instructions").with_role("system"));
+    plan.settings.anthropic_cache = Some(PromptCacheConfig::all(CacheTtl::FiveMinutes));
     run(&model, &h, plan).await.unwrap();
     let body = http(&wire, 1).json();
     let marker = json!({"type":"ephemeral"});
     assert_eq!(body["system"][0]["cache_control"], marker);
-    for index in 0..3 {
-        assert_eq!(
-            body["messages"][index]["content"][0]["cache_control"],
-            marker
+    for index in 0..2 {
+        assert!(
+            body["messages"][index]["content"][0]
+                .get("cache_control")
+                .is_none()
         );
     }
+    assert_eq!(body["messages"][2]["content"][0]["cache_control"], marker);
     assert_eq!(
         body["messages"][1]["content"][1],
         json!({"type":"redacted_thinking","data":"standalone"})
     );
-    assert!(body["tools"][0].get("cache_control").is_none());
+    assert_eq!(body["tools"][0]["cache_control"], marker);
 }
 
 #[tokio::test]

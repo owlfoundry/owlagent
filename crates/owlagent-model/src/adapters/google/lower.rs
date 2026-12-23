@@ -26,7 +26,7 @@ pub(super) fn request(
     configure(prepared, options, &mut body)?;
     let mut system = Vec::new();
     for instruction in prepared.instructions() {
-        if instruction.role != "system" {
+        if instruction.role.as_deref() != Some("system") {
             return Err(unsupported());
         }
         system.extend(
@@ -98,9 +98,7 @@ fn configure(
     body: &mut Value,
 ) -> Result<(), SafeFailure> {
     let settings = prepared.settings();
-    if settings.cache_breakpoints.is_some_and(|count| count != 0)
-        || settings.parallel_tools == Some(false)
-    {
+    if settings.parallel_tools == Some(false) {
         return Err(unsupported());
     }
     let mut config = Map::new();

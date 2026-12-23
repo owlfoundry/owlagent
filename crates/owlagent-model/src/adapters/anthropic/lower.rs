@@ -4,7 +4,8 @@ use owlagent_core::{Content, MediaSource, Message, ModelResponse, ResponsePart, 
 use serde_json::{Value, json};
 
 use crate::{
-    OutputRequirement, PreparedModelRequest, ToolChoice, ToolKind,
+    CacheTtl, InstructionStability, OutputRequirement, PreparedModelRequest, PromptCacheConfig,
+    Support, ToolChoice, ToolKind,
     projection::{projection_digest, projection_failure, validate_content},
     stream::REPLAY_BINDING,
 };
@@ -20,6 +21,12 @@ pub(super) fn request(
     options: &MessagesOptions,
 ) -> Result<Value, SafeFailure> {
     let settings = prepared.settings();
+    let cache = settings.anthropic_cache.unwrap_or(options.prompt_cache);
+    let capabilities = &prepared.profile().capabilities;
+    if cache != PromptCacheConfig::OFF && capabilities.cache_breakpoints != Support::Yes {
+        return Err(projection_failure("unsupported_anthropic_cache"));
+    }
+    let limit = capabilities.max_cache_breakpoints.unwrap_or(4).min(4) as usize;
     let output = output_limit(prepared)?
         .ok_or_else(|| projection_failure("anthropic_max_tokens_required"))?;
     let mut body =
@@ -47,17 +54,20 @@ pub(super) fn request(
         }
     }
     let mut system = Vec::new();
+    let mut static_tail = None;
     for instruction in prepared.instructions() {
-        if instruction.role != "system" {
+        if instruction.role.as_deref() != Some("system") {
             return Err(unsupported());
         }
-        system.extend(
-            instruction
-                .content
-                .iter()
-                .map(system_block)
-                .collect::<Result<Vec<_>, _>>()?,
-        );
+        let start = system.len();
+        for content in &instruction.content {
+            if !matches!(content, Content::Text(text) if text.is_empty()) {
+                system.push(system_block(content)?);
+            }
+        }
+        if instruction.stability == InstructionStability::Static && system.len() > start {
+            static_tail = Some(system.len() - 1);
+        }
     }
     let mut turns = Vec::new();
     let mut pending = Vec::new();
@@ -102,7 +112,9 @@ pub(super) fn request(
         body["system"] = Value::Array(system);
     }
     body["messages"] = Value::Array(turns);
-    mark_cache(prepared, &mut body)?;
+    if cache != PromptCacheConfig::OFF && limit > 0 {
+        mark_cache(&mut body, cache, limit, static_tail);
+    }
     Ok(body)
 }
 
@@ -227,53 +239,98 @@ fn block(content: &Content) -> Result<Value, SafeFailure> {
     Ok(item)
 }
 
-fn mark_cache(prepared: &PreparedModelRequest, body: &mut Value) -> Result<(), SafeFailure> {
-    let count = prepared.settings().cache_breakpoints.unwrap_or(0);
-    let limit = prepared
-        .profile()
-        .capabilities
-        .max_cache_breakpoints
-        .unwrap_or(0)
-        .min(4);
-    if count > limit {
-        return Err(projection_failure("cache_breakpoint_limit_exceeded"));
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum CacheSite {
+    Tool(usize),
+    System(usize),
+    Message(usize, usize),
+}
+
+fn mark_cache(
+    body: &mut Value,
+    cache: PromptCacheConfig,
+    limit: usize,
+    static_tail: Option<usize>,
+) {
+    let tool = cache.tools.and_then(|ttl| {
+        let index = body["tools"]
+            .as_array()?
+            .iter()
+            .rposition(|tool| tool["defer_loading"] != true)?;
+        Some((CacheSite::Tool(index), ttl))
+    });
+    let system = cache
+        .system
+        .zip(static_tail)
+        .map(|(ttl, index)| (CacheSite::System(index), ttl));
+    let messages = body["messages"].as_array().expect("built messages");
+    let (latest, previous) = cache.messages.map_or((None, None), |ttl| {
+        let (latest, previous) = message_tails(messages);
+        (
+            latest.map(|site| (site, ttl)),
+            previous.map(|site| (site, ttl)),
+        )
+    });
+    // First select by priority, then lift TTLs in actual provider evaluation order.
+    let mut selected = [tool, system, latest, previous];
+    let count = selected.iter().flatten().count().min(limit);
+    selected.sort_by_key(Option::is_none); // Compact in priority order.
+    selected[..count].sort_unstable_by_key(|entry| entry.map(|(site, _)| site));
+    let mut ttl = CacheTtl::FiveMinutes;
+    for (site, configured) in selected[..count].iter().rev().flatten().copied() {
+        ttl = ttl.max(configured);
+        let block = match site {
+            CacheSite::Tool(index) => &mut body["tools"][index],
+            CacheSite::System(index) => &mut body["system"][index],
+            CacheSite::Message(message, block) => &mut body["messages"][message]["content"][block],
+        };
+        block["cache_control"] = match ttl {
+            CacheTtl::FiveMinutes => json!({"type":"ephemeral"}),
+            CacheTtl::OneHour => json!({"type":"ephemeral", "ttl":"1h"}),
+        };
     }
-    if count == 0 {
-        return Ok(());
+}
+
+fn message_tails(messages: &[Value]) -> (Option<CacheSite>, Option<CacheSite>) {
+    fn blocks(message: &Value) -> &[Value] {
+        message["content"].as_array().expect("built message blocks")
     }
-    let mut remaining = count;
-    let mut mark = |part: &mut Value| {
-        if remaining > 0 {
-            part["cache_control"] = json!({"type":"ephemeral"});
-            remaining -= 1;
-        }
-    };
-    for message in body["messages"]
-        .as_array_mut()
-        .expect("built messages")
-        .iter_mut()
-        .rev()
-    {
-        if let Some(tail) = message["content"].as_array_mut().and_then(|blocks| {
-            blocks.iter_mut().rev().find(|block| {
-                matches!(
-                    block["type"].as_str(),
-                    Some("text" | "image" | "document" | "tool_use" | "tool_result")
-                )
+    fn tail(message: &Value) -> Option<usize> {
+        blocks(message)
+            .iter()
+            .rposition(|block| match block["type"].as_str() {
+                Some("text") => block["text"].as_str().is_some_and(|text| !text.is_empty()),
+                Some("image" | "document" | "tool_use" | "tool_result") => true,
+                _ => false,
             })
-        }) {
-            mark(tail);
+    }
+    let Some((last, prior)) = messages.split_last() else {
+        return (None, None);
+    };
+    let Some(new_tail) = tail(last) else {
+        return (None, None);
+    };
+    let old_tail = (|| {
+        if last["role"] != "user" {
+            return None;
         }
-    }
-    for key in ["system", "tools"] {
-        if let Some(tail) = body[key].as_array_mut().and_then(|parts| parts.last_mut()) {
-            mark(tail);
-        }
-    }
-    if remaining != 0 {
-        return Err(projection_failure("anthropic_cache_boundaries_unavailable"));
-    }
-    Ok(())
+        let assistant = prior
+            .iter()
+            .rposition(|message| message["role"] == "assistant")?;
+        let old = prior[..assistant]
+            .iter()
+            .rposition(|message| message["role"] == "user")?;
+        let tail = tail(&prior[old])?;
+        let gap = blocks(&prior[old]).len() - tail - 1
+            + prior[old + 1..]
+                .iter()
+                .map(|message| blocks(message).len())
+                .sum::<usize>()
+            + new_tail
+            + 1;
+        (gap >= 18).then_some(CacheSite::Message(old, tail))
+    })();
+    (Some(CacheSite::Message(prior.len(), new_tail)), old_tail)
 }
 
 fn call_id(call: &Call<'_>) -> String {

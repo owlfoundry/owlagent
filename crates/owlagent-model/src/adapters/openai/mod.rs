@@ -465,18 +465,7 @@ impl OpenAiResponses {
         #[cfg(not(feature = "oauth"))]
         let auth = authorize_headers(endpoint, dispatch, self.common.auth.as_ref(), io).await?;
         let headers = headers(&dispatch.prepared, &auth, owned)?;
-        let session = projection_digest(
-            b"owlagent:openai-websocket-lane:v1\0",
-            &(
-                dispatch.prepared.history().scope.clone(),
-                dispatch.prepared.settings(),
-                dispatch.prepared.instructions(),
-                dispatch.prepared.tools(),
-                dispatch.prepared.output(),
-                dispatch.prepared.headers(),
-            ),
-        )
-        .map_err(before_send)?;
+        let session = lower::websocket_session(&dispatch.prepared).map_err(before_send)?;
         #[cfg(feature = "oauth")]
         attempt.note_authorization(&auth);
         let key = SocketKey {

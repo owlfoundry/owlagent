@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
@@ -8,12 +9,13 @@ use owlagent_core::{
     BytesValue, CallArguments, CallKey, Content, HistoryScope, MediaSource, Message,
     ProviderOrigin, RequestPart, ResponsePart, ResponseStatus, SafeFailure,
 };
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    MediaTarget, OutputRequirement, PartTarget, PreparedModelRequest, ToolChoice, ToolKind,
-    ToolSchemaSpec, Transport,
-    projection::{projection_digest, projection_failure},
+    InstructionStability, MediaTarget, OutputRequirement, PartTarget, PreparedModelRequest,
+    Support, ToolChoice, ToolKind, ToolSchemaSpec, TransientInstruction, Transport,
+    projection::{instruction_role, projection_digest, projection_failure},
     stream::{REASONING_ITEM, REASONING_SUMMARY_INDEX},
 };
 
@@ -162,6 +164,7 @@ fn prefix_digest(prepared: &PreparedModelRequest, through: usize) -> Result<[u8;
     let mut settings = prepared.settings().clone();
     settings.predecessor = None;
     settings.conversation = None;
+    settings.input_tokens = None;
     projection_digest(
         b"owlagent:openai-responses-prefix:v1\0",
         &(
@@ -175,10 +178,78 @@ fn prefix_digest(prepared: &PreparedModelRequest, through: usize) -> Result<[u8;
                 .canonical_digests()
                 .get(..through)
                 .ok_or_else(invalid)?,
-            prepared.instructions(),
+            ResponsesInstructions(prepared.instructions()),
             prepared.tools(),
             prepared.output(),
             settings,
+            prepared.headers(),
+        ),
+    )
+}
+
+/// Shared retained/request-local split for the wire projection and both reuse identities.
+struct ResponsesInstructions<'a>(&'a [TransientInstruction]);
+
+impl<'a> ResponsesInstructions<'a> {
+    fn retained(&self) -> impl Iterator<Item = (usize, &'a TransientInstruction)> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.stability != InstructionStability::Dynamic)
+    }
+
+    fn local(&self, prepared: &PreparedModelRequest) -> Result<Option<String>, SafeFailure> {
+        let mut text = String::new();
+        for item in self
+            .0
+            .iter()
+            .filter(|item| item.stability == InstructionStability::Dynamic)
+        {
+            let profile = prepared.profile();
+            if profile.capabilities.request_local_instructions != Support::Yes {
+                return Err(projection_failure("unsupported_request_local_instructions"));
+            }
+            if item.role.as_deref() != Some(instruction_role(profile, None)?) {
+                return Err(projection_failure(
+                    "unsupported_request_local_instruction_role",
+                ));
+            }
+            for part in &item.content {
+                let Some(part) = text_content(part) else {
+                    return Err(projection_failure(
+                        "unsupported_request_local_instruction_content",
+                    ));
+                };
+                if !part.is_empty() {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&part);
+                }
+            }
+        }
+        Ok((!text.is_empty()).then_some(text))
+    }
+}
+
+impl Serialize for ResponsesInstructions<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.retained().map(|(_, instruction)| instruction))
+    }
+}
+
+pub(super) fn websocket_session(prepared: &PreparedModelRequest) -> Result<[u8; 32], SafeFailure> {
+    let mut settings = prepared.settings().clone();
+    settings.input_tokens = None;
+    projection_digest(
+        b"owlagent:openai-websocket-lane:v1\0",
+        &(
+            prepared.profile(),
+            &prepared.history().scope,
+            settings,
+            ResponsesInstructions(prepared.instructions()),
+            prepared.tools(),
+            prepared.output(),
             prepared.headers(),
         ),
     )
@@ -230,7 +301,6 @@ pub(super) fn responses(
     if settings.thinking.is_some()
         || settings.duplex
         || settings.deferral.is_some()
-        || settings.cache_breakpoints.is_some_and(|count| count != 0)
         || settings.addition.is_some()
         || settings.search.is_some()
     {
@@ -263,13 +333,15 @@ pub(super) fn responses(
     }
     let through = prefix.map_or(0, |prefix| prefix.through);
     let mut input = HistoryLower::new(Dialect::Responses);
-    // These roles are input items, not the Responses API's request-local `instructions` field.
-    // Nonempty retained prefixes attest the identical instruction items already on the provider.
+    let instructions = ResponsesInstructions(prepared.instructions());
     if through == 0 {
-        input.instructions(prepared)?;
+        input.instructions(instructions.retained())?;
     }
     input.history(prepared, through)?;
     let mut body = json!({"model": prepared.profile().route.model_id, "input": input.items});
+    if let Some(local) = instructions.local(prepared)? {
+        body["instructions"] = local.into();
+    }
     match transport {
         Transport::Http => body["stream"] = Value::Bool(true),
         Transport::WebSocket => body["type"] = json!("response.create"),
@@ -292,6 +364,9 @@ pub(super) fn responses(
             .then(|| ModelAffinity::from_thread(&prepared.history().scope.thread_id).to_string())
     }) {
         body["prompt_cache_key"] = json!(value);
+    }
+    if let Some(retention) = settings.prompt_cache_retention {
+        body["prompt_cache_retention"] = retention.as_str().into();
     }
     if let Some(value) = settings.max_output_tokens {
         body["max_output_tokens"] = value.into();
@@ -326,14 +401,13 @@ pub(super) fn chat(
         || settings.thinking.is_some()
         || settings.duplex
         || settings.deferral.is_some()
-        || settings.cache_breakpoints.is_some_and(|count| count != 0)
         || settings.addition.is_some()
         || settings.search.is_some()
     {
         return Err(unsupported());
     }
     let mut history = HistoryLower::new(Dialect::Chat);
-    history.instructions(prepared)?;
+    history.instructions(prepared.instructions().iter().enumerate())?;
     history.history(prepared, 0)?;
     let mut body = json!({"model": prepared.profile().route.model_id, "messages": history.items, "n": 1, "stream": true});
     if include_usage {
@@ -347,6 +421,9 @@ pub(super) fn chat(
     }
     if let Some(value) = settings.prompt_cache_key.as_deref() {
         body["prompt_cache_key"] = json!(value);
+    }
+    if let Some(retention) = settings.prompt_cache_retention {
+        body["prompt_cache_retention"] = retention.as_str().into();
     }
     lower_tools_output(prepared, &mut body, Dialect::Chat)?;
     Ok(body)
@@ -639,13 +716,26 @@ impl HistoryLower {
         self.sources.push(source);
     }
 
-    fn instructions(&mut self, prepared: &PreparedModelRequest) -> Result<(), SafeFailure> {
-        for (index, overlay) in prepared.instructions().iter().enumerate() {
-            self.message(&overlay.role, &overlay.content, InputSource::Overlay(index))?;
-        }
-        if let OutputRequirement::Prompted { schema } = prepared.output() {
-            let text = format!("Return JSON matching this schema: {schema}");
-            self.message("developer", &[Content::Text(text)], InputSource::Generated)?;
+    fn instructions<'a>(
+        &mut self,
+        instructions: impl Iterator<Item = (usize, &'a TransientInstruction)>,
+    ) -> Result<(), SafeFailure> {
+        for (index, instruction) in instructions {
+            if instruction
+                .content
+                .iter()
+                .all(|part| matches!(part, Content::Text(text) if text.is_empty()))
+            {
+                continue;
+            }
+            let role = instruction
+                .role
+                .as_deref()
+                .expect("prepared instruction role");
+            if !matches!(role, "system" | "developer") {
+                return Err(unsupported());
+            }
+            self.message(role, &instruction.content, InputSource::Overlay(index))?;
         }
         Ok(())
     }
@@ -659,7 +749,10 @@ impl HistoryLower {
                         let source = InputSource::Request(PartTarget { message, part });
                         match entry {
                             RequestPart::Instructions { content, .. } => {
-                                self.message("system", content, source)?;
+                                let role = prepared
+                                    .history_instruction_role()
+                                    .expect("prepared history instruction role");
+                                self.message(role, content, source)?;
                             }
                             RequestPart::UserInput { content, .. }
                             | RequestPart::Continuation {
@@ -947,13 +1040,13 @@ impl HistoryLower {
     }
 }
 
-fn text_content(value: &Content) -> Option<String> {
+fn text_content(value: &Content) -> Option<Cow<'_, str>> {
     match value {
         Content::Text(text)
         | Content::Speech {
             transcript: text, ..
-        } => Some(text.clone()),
-        Content::Structured { value, .. } => Some(value.to_string()),
+        } => Some(Cow::Borrowed(text)),
+        Content::Structured { value, .. } => Some(Cow::Owned(value.to_string())),
         _ => None,
     }
 }

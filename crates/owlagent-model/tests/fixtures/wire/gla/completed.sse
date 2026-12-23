@@ -1,0 +1,3 @@
+data: {"responseId":"gemini_fixture","modelVersion":"gemini-2.5-flash","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"café"}]},"finishReason":"STOP"}]}
+
+: end of fixture
