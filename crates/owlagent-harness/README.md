@@ -51,5 +51,27 @@ Use `Agent::stream_from` or `Agent::run_from` (or the erased equivalents) with a
 cut, a successor writer, and a live `RestoreAuthority`. Completed cuts require a new input.
 Provider suspension requires `RestoreRequest::resume_usage` and authoritative reattachment
 of the original hold. Any queued input waits until the next legal request; the continued
-generation does not admit a new call. Live tools and deferred batch/effect recovery are not
-available in this driver.
+generation does not admit a new call. Ordinary interrupted calls close in original reply order
+after reconciliation. Previously stored replies and retained receipts take priority, and an
+unrecoverable result becomes an interrupted reply without replaying the operation. Deferred
+batches, child continuations, and Environment restoration remain outside this driver.
+
+## Execution ownership
+
+A Host binds one `ThreadOrdering` for the Thread and an `EffectGate` for prepared operations.
+The driver selects the exact `BeforeEffect` cut before asking the gate for a single-use
+permission. A required cut must have a confirmed Host receipt. The target checks the live
+permission, ownership lease, and cancellation at dispatch. A lost acknowledgement triggers
+lookup of the original correlation, not a fresh dispatch.
+
+Without a `ToolExecutionRuntime`, the Run owns the target scope and drains it on cancellation.
+A bound runtime can accept transferable work, with an execution lease independent of the Run's
+checkpoint writer. Its `release_or_result` operation selects one foreground reply. A retained
+receipt satisfies the foreground wait; the Thread's explicit barriers still wait for the
+original completion. `HarnessRunResult::execution_obligations` distinguishes retained work,
+uncertain admission, and unowned effects. The Host can resolve or explicitly release a blocked
+dependency without granting replay permission.
+
+These execution contracts do not register model tools. Use `testing::TestHost` with
+`testing::prepared_execution` to exercise the same driver and checkpoint path with controlled
+prepared targets.

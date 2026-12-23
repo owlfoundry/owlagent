@@ -11,7 +11,8 @@ use crate::{
     capability::CapabilityId,
     checkpoint::{
         BoundarySink, CheckpointCandidate, CheckpointCompatibility, CheckpointHandle,
-        CheckpointStatus, HarnessState, Publication, PublicationSelection, RestoreAuthority,
+        CheckpointStatus, HarnessState, Publication, PublicationReceipt, PublicationSelection,
+        RestoreAuthority,
         blobs::{self, SealError},
         state_failure,
     },
@@ -96,20 +97,23 @@ impl BoundaryDelivery {
         state: HarnessState,
         incorporated: Vec<InputKey>,
         observation_through: u64,
-    ) -> Option<CleanupIssue> {
+    ) -> Result<Option<PublicationReceipt>, Box<CleanupIssue>> {
         let required = run.configuration.requires_boundary(state.frontier.kind());
         self.sequence += 1;
         let result =
             Box::pin(self.offer(run, state, incorporated, observation_through, required)).await;
         match result {
-            Publication::Committed(_) => None,
+            Publication::Committed(receipt) => Ok(Some(receipt)),
             Publication::Unknown(failure) => {
                 self.blocked |= required;
-                Some(issue(required, failure))
+                Err(Box::new(issue(required, failure)))
             }
-            Publication::Rejected(failure) => Some(issue(required, failure)),
-            Publication::Declined if run.checkpoint.sink.is_none() => None,
-            Publication::Declined => Some(issue(required, state_failure("checkpoint_declined"))),
+            Publication::Rejected(failure) => Err(Box::new(issue(required, failure))),
+            Publication::Declined if run.checkpoint.sink.is_none() && !required => Ok(None),
+            Publication::Declined => Err(Box::new(issue(
+                required,
+                state_failure("checkpoint_declined"),
+            ))),
         }
     }
 
@@ -308,15 +312,23 @@ mod tests {
         composition::{ModelCostPolicy, OutputContract},
         run::{BindPlan, HostConfiguration, RunOverrides},
         testing::TestHost,
+        tools::{
+            AdmissionKey, EffectOwner, EffectTarget, ExecutionEntry, OperationEvidence,
+            OrderingPolicy, ordering::ExecutionOwner,
+        },
     };
     use owlagent_core::{
         CallKey, CanonicalHistory, FrontierEvidence, Message, ModelResponse, OccurrenceId,
-        OperationId, PendingSlot, PendingSlotKind, ResponseId, ResponsePart, ResponseStatus,
-        TargetOccurrence, ToolCallPart,
+        OperationId, ResponseId, ResponsePart, ResponseStatus, TargetOccurrence, ToolCallPart,
+        UnansweredCall,
     };
     use owlagent_model::testing::TestModel;
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the single cut fixture spells out its complete history and ordering evidence"
+    )]
     async fn effect_fixture_seals_exact_tool_occurrence_without_enabling_dispatch() {
         let host = TestHost::new(Arc::new(TestModel::new()));
         let definition = HarnessBuilder::<(), String>::new("fixture")
@@ -360,48 +372,85 @@ mod tests {
                 annotations: std::collections::BTreeMap::new(),
             })],
         };
+        let owner = EffectOwner::Tool {
+            occurrence: TargetOccurrence {
+                call: key.clone(),
+                path: vec![OccurrenceId::new("leaf")],
+            },
+            execution: None,
+        };
+        let target = EffectTarget {
+            surface: "fixture".into(),
+            provider: None,
+            device: None,
+            generation: None,
+            session: None,
+        };
+        let operation = OperationId::new("operation");
         let mut state = HarnessState::new(
             history,
             plan.live.model.profile.clone(),
             Frontier::BeforeEffect {
                 effect: Box::new(EffectFrontier {
-                    occurrence: TargetOccurrence {
-                        call: key.clone(),
-                        path: vec![OccurrenceId::new("leaf")],
-                    },
-                    target: "fixture".into(),
-                    operands: serde_json::json!({"operand": 1}),
-                    proposal: serde_json::json!("run"),
-                    decision: serde_json::json!("allow"),
-                    execution: None,
-                    operation: OperationId::new("operation"),
+                    owner: owner.clone(),
+                    target: target.clone(),
+                    method: "operate".into(),
+                    operands: serde_json::json!({"operand": 1}).into(),
+                    proposal: serde_json::json!("run").into(),
+                    decision: serde_json::json!("allow").into(),
+                    operation: operation.clone(),
                 }),
             },
         );
-        state.history_evidence = Some(FrontierEvidence::PendingBatch {
+        state.execution.high_water = 1;
+        state.execution.entries.push(ExecutionEntry {
+            admission: AdmissionKey {
+                scope: scope.clone(),
+                owner,
+            },
+            position: 1,
+            producing_run: plan.live.identity.run_id.clone(),
+            principal: plan.live.identity.principal.clone(),
+            policy: OrderingPolicy::Independent,
+            predecessors: Vec::new(),
+            parent: None,
+            execution: None,
+            owner: ExecutionOwner::Foreground,
+            foreground_done: false,
+            receipt: None,
+            operations: vec![OperationEvidence {
+                target,
+                operation: operation.clone(),
+                disposition: None,
+            }],
+            resolution: None,
+        });
+        state.history_evidence = Some(FrontierEvidence::Interrupted {
             scope,
             response_id,
-            batch_id: owlagent_core::BatchId::new("batch"),
             completed_replies: Vec::new(),
-            pending_slots: vec![PendingSlot {
+            unanswered: vec![UnansweredCall {
                 key,
-                kind: PendingSlotKind::Approval {
-                    request_id: "approval".into(),
-                },
+                effect: None,
+                operations: vec![operation],
             }],
         });
         let mut malformed = state.clone();
         let Frontier::BeforeEffect { effect } = &mut malformed.frontier else {
             unreachable!()
         };
-        effect.occurrence.call.ordinal = 1;
+        let EffectOwner::Tool { occurrence, .. } = &mut effect.owner else {
+            unreachable!()
+        };
+        occurrence.call.ordinal = 1;
         assert!(malformed.validate(&[]).is_err());
         let mut delivery = BoundaryDelivery::new(CheckpointHandle::default());
         assert!(
             delivery
                 .deliver(&plan.live, state, Vec::new(), 8)
                 .await
-                .is_none()
+                .unwrap()
+                .is_some()
         );
         let cut = delivery.handle.latest_candidate().unwrap();
         assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);

@@ -73,6 +73,7 @@ pub struct HarnessRunResult<O> {
     pub usage: BudgetUsage,
     pub usage_snapshot: UsageSnapshot,
     pub pending: PendingUsage,
+    pub execution_obligations: Vec<crate::tools::ExecutionObligation>,
     pub checkpoint: crate::checkpoint::CheckpointHandle,
     pub post_run: Option<PostRunSession>,
 }

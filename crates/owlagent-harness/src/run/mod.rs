@@ -6,6 +6,7 @@ pub(crate) mod configuration;
 mod context;
 mod driver;
 mod event;
+pub(crate) mod execution;
 mod generation;
 mod lifecycle;
 mod output;

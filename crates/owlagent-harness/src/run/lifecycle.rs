@@ -219,6 +219,17 @@ impl BindPlan {
                 .as_ref()
                 .expect("checked default dependency factory")()
         });
+        if bindings
+            .execution
+            .ordering
+            .as_ref()
+            .is_some_and(|ordering| ordering.thread() != &bindings.identity.history.thread_id)
+        {
+            return Err(binding_failure(
+                "execution_thread_mismatch",
+                "The ordering authority belongs to a different Thread.",
+            ));
+        }
         let live = LiveRun {
             identity: bindings.identity,
             cancellation: bindings.cancellation,
@@ -229,6 +240,7 @@ impl BindPlan {
             model_call_check: bindings.model_call_check,
             reporters: bindings.reporters,
             checkpoint: bindings.checkpoint,
+            execution: bindings.execution,
         };
         Ok(Self {
             definition,

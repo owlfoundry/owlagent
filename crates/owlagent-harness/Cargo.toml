@@ -26,7 +26,7 @@ owlagent-core.workspace = true
 owlagent-model.workspace = true
 owlagent-storage.workspace = true
 owlagent-envd-client = { workspace = true, optional = true }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }

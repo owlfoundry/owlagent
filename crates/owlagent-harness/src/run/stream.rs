@@ -78,6 +78,7 @@ pub(crate) fn start<O>(
     project: fn(AcceptedOutput) -> O,
 ) -> HarnessRunStream<O> {
     let identity = bindings.identity.clone();
+    let prepared_fixture = bindings.prepared_fixture.take();
     let cancellation = bindings.cancellation.child_token();
     bindings.cancellation = cancellation.clone();
     let recovery = UsageRecoveryHandle::new(UsageId::new(uuid::Uuid::new_v4().to_string()));
@@ -95,6 +96,7 @@ pub(crate) fn start<O>(
         definition.clone(),
         identity,
         launch,
+        prepared_fixture,
         cancellation.clone(),
         recovery.clone(),
         checkpoint.clone(),
@@ -184,6 +186,7 @@ impl<O> Stream for HarnessRunStream<O> {
             usage,
             usage_snapshot,
             pending,
+            execution_obligations,
             checkpoint,
             ..
         } = result;
@@ -199,6 +202,7 @@ impl<O> Stream for HarnessRunStream<O> {
                     usage,
                     usage_snapshot,
                     pending,
+                    execution_obligations,
                     checkpoint,
                     post_run,
                 },

@@ -14,7 +14,7 @@ pub use run::{
 };
 
 /// Boundary for structured output, deferred tools, approval, and `ToolExecutionRuntime`.
-pub mod tools {}
+pub mod tools;
 
 /// Boundary for strict Immediate Steering and its `before_accept` guard.
 pub mod steering {}

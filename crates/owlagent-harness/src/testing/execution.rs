@@ -1,0 +1,709 @@
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use owlagent_core::{
+    EffectDisposition, ErrorKind, ExecutionId, HistoryScope, ModelResponse, OperationId,
+    SafeFailure, ThreadId,
+};
+use owlagent_model::{CancellationToken, ModelFuture};
+use tokio::sync::{Notify, watch};
+
+use crate::{
+    checkpoint::EffectFrontier,
+    failure,
+    run::{
+        RunBindings, RunIdentity,
+        execution::{PreparedBatch, PreparedInvocation},
+    },
+    tools::{
+        Admission, AdmissionDecision, AdmissionKey, AdmissionStatus, CloseStatus, EffectEvidence,
+        EffectGate, EffectIntent, EffectPermit, EffectTarget, ExecutionControl, ExecutionLease,
+        ExecutionStatus, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, RetainedResult,
+        ThreadOrdering, ToolExecutionRuntime, runtime::ForegroundRecord,
+    },
+};
+
+/// An already prepared fixture target. This does not expose a model tool surface.
+pub struct TestInvocation(PreparedInvocation);
+
+impl TestInvocation {
+    #[must_use]
+    pub fn new(
+        effect: EffectFrontier,
+        ordering: OrderingPolicy,
+        dispatch: impl FnOnce(
+            Arc<EffectFrontier>,
+            CancellationToken,
+        ) -> ModelFuture<'static, EffectEvidence>
+        + Send
+        + 'static,
+        cleanup: impl FnOnce() -> ModelFuture<'static, ()> + Send + 'static,
+    ) -> Self {
+        Self(PreparedInvocation {
+            effect,
+            ordering,
+            transferable: false,
+            release_at: None,
+            enclosing: None,
+            dispatch: Box::new(dispatch),
+            cleanup: Box::new(cleanup),
+        })
+    }
+
+    /// Reuse a verified enclosing execution's original lease without another admission.
+    #[must_use]
+    pub fn nested(mut self, lease: Arc<ExecutionLease>) -> Self {
+        if let crate::tools::EffectOwner::Tool { execution, .. } = &mut self.0.effect.owner {
+            *execution = lease.execution().cloned();
+        }
+        self.0.enclosing = Some(lease);
+        self
+    }
+
+    /// Let the bound runtime take the invocation and release its foreground wait at this time.
+    #[must_use]
+    pub const fn retain(mut self, release_at: Instant) -> Self {
+        self.0.transferable = true;
+        self.0.release_at = Some(release_at);
+        self
+    }
+}
+
+/// Attach a prepared, possibly non-tool batch to the normal lazy Run driver.
+#[must_use]
+pub fn prepared_execution(
+    mut bindings: RunBindings<'_>,
+    response: Option<ModelResponse>,
+    invocations: Vec<TestInvocation>,
+) -> RunBindings<'_> {
+    bindings.prepared_fixture = Some(PreparedBatch {
+        response,
+        invocations: invocations.into_iter().map(|fixture| fixture.0).collect(),
+    });
+    bindings
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GateFault {
+    Refuse,
+    LoseAcknowledgement,
+    ExpiredPermit,
+    PauseBeforeClaim,
+    Pause,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmitFault {
+    Refuse,
+    LoseAcknowledgement,
+    Unresolved,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExecutionEvent {
+    Gate(OperationId),
+    Record(OperationId),
+    GateReconcile(OperationId),
+    Admit,
+    AdmitReconcile,
+    Complete(ExecutionId),
+    Cancel(ExecutionId),
+    Close,
+}
+
+#[derive(Default)]
+struct GateState {
+    fault: Option<GateFault>,
+    cancel_on_permit: Option<CancellationToken>,
+    claims: BTreeMap<(HistoryScope, EffectTarget, OperationId), GateClaim>,
+}
+
+struct GateClaim {
+    intent: EffectIntent,
+    evidence: EffectEvidence,
+}
+
+struct RuntimeEntry {
+    admission: Admission,
+    execution: ExecutionId,
+    cancellation: CancellationToken,
+    cancelled: bool,
+    lease: Arc<AtomicBool>,
+    owner_lease: Arc<ExecutionLease>,
+    status: ExecutionStatus,
+    foreground: ForegroundRecord,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    records: BTreeMap<AdmissionKey, RuntimeEntry>,
+    fault: Option<AdmitFault>,
+    unavailable_result: Option<bool>,
+    conceal_admission: bool,
+    closed: bool,
+}
+
+/// Process-local conformance Host with controllable acknowledgement and lease failures.
+#[derive(Clone)]
+pub struct TestExecution {
+    gates: Arc<Mutex<GateState>>,
+    runtime: Arc<Mutex<RuntimeState>>,
+    ordering: Arc<Mutex<BTreeMap<ThreadId, Arc<ThreadOrdering>>>>,
+    events: Arc<Mutex<Vec<ExecutionEvent>>>,
+    changed: watch::Sender<()>,
+    gate_paused: Arc<Notify>,
+    gate_resume: Arc<Notify>,
+}
+
+impl Default for TestExecution {
+    fn default() -> Self {
+        Self {
+            gates: Arc::default(),
+            runtime: Arc::default(),
+            ordering: Arc::default(),
+            events: Arc::default(),
+            changed: watch::channel(()).0,
+            gate_paused: Arc::default(),
+            gate_resume: Arc::default(),
+        }
+    }
+}
+
+impl TestExecution {
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    #[must_use]
+    pub fn ordering(&self, thread: &ThreadId) -> Arc<ThreadOrdering> {
+        self.ordering
+            .lock()
+            .expect("test threads")
+            .entry(thread.clone())
+            .or_insert_with(|| Arc::new(ThreadOrdering::new(thread.clone(), Arc::new(|_, _| true))))
+            .clone()
+    }
+
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn fault_gate(&self, fault: GateFault) {
+        self.gates.lock().expect("test gate").fault = Some(fault);
+    }
+
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn fault_admit(&self, fault: AdmitFault) {
+        self.runtime.lock().expect("test runtime").fault = Some(fault);
+    }
+
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn reveal_admissions(&self) {
+        self.runtime.lock().expect("test runtime").conceal_admission = false;
+    }
+
+    /// Cancel in the same poll that issues the next valid permit.
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn cancel_on_permit(&self, token: CancellationToken) {
+        self.gates.lock().expect("test gate").cancel_on_permit = Some(token);
+    }
+
+    /// Make the next retained result lookup unknown or stall it until the caller stops observing.
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn miss_next_result(&self, stall: bool) {
+        self.runtime
+            .lock()
+            .expect("test runtime")
+            .unavailable_result = Some(stall);
+    }
+
+    pub async fn wait_for_gate(&self) {
+        self.gate_paused.notified().await;
+    }
+    pub fn resume_gate(&self) {
+        self.gate_resume.notify_one();
+    }
+
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    #[must_use]
+    pub fn events(&self) -> Vec<ExecutionEvent> {
+        self.events.lock().expect("test events").clone()
+    }
+
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn lose_leases(&self) {
+        for entry in self.runtime.lock().expect("test runtime").records.values() {
+            entry.lease.store(false, Ordering::Release);
+        }
+    }
+
+    /// Lose supervision while the original scope may still have crossed its send boundary.
+    ///
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn lose_supervision(&self) {
+        for entry in self
+            .runtime
+            .lock()
+            .expect("test runtime")
+            .records
+            .values_mut()
+        {
+            if pending(entry.status) {
+                entry.lease.store(false, Ordering::Release);
+                entry.status = ExecutionStatus::Lost;
+            }
+        }
+        self.changed.send_replace(());
+    }
+
+    /// Get the fixture's exact enclosing lease for a prepared nested target.
+    ///
+    /// # Errors
+    /// If the caller cannot control the original execution.
+    pub fn original_lease(
+        &self,
+        control: &ExecutionControl,
+    ) -> Result<Arc<ExecutionLease>, SafeFailure> {
+        self.control(control, |entry| entry.owner_lease.clone())
+    }
+
+    fn event(&self, event: ExecutionEvent) {
+        self.events.lock().expect("test events").push(event);
+    }
+
+    pub(crate) fn attach<'a>(
+        self: &Arc<Self>,
+        bindings: RunBindings<'a>,
+        retained: bool,
+    ) -> RunBindings<'a> {
+        let ordering = self.ordering(&bindings.identity.history.thread_id);
+        let bindings = bindings
+            .with_thread_ordering(ordering)
+            .with_effect_gate(self.clone());
+        if retained {
+            bindings.with_tool_execution_runtime(self.clone())
+        } else {
+            bindings
+        }
+    }
+}
+
+impl EffectGate for TestExecution {
+    fn before_effect<'a>(
+        &'a self,
+        intent: &'a EffectIntent,
+    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+        Box::pin(async move {
+            let key = gate_key(intent);
+            self.event(ExecutionEvent::Gate(intent.effect.operation.clone()));
+            let pause_before_claim = {
+                let mut gate = self.gates.lock().expect("test gate");
+                if gate.fault == Some(GateFault::PauseBeforeClaim) {
+                    gate.fault.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if pause_before_claim {
+                self.gate_paused.notify_one();
+                self.gate_resume.notified().await;
+            }
+            let (fault, cancel) = {
+                let mut gate = self.gates.lock().expect("test gate");
+                if let Some(claim) = gate.claims.get(&key) {
+                    if claim.intent.effect != intent.effect {
+                        return Err(test_conflict());
+                    }
+                    return Ok(GateDecision::Existing(claim.evidence.clone()));
+                }
+                let fault = gate.fault.take();
+                let refused = fault == Some(GateFault::Refuse);
+                gate.claims.insert(
+                    key,
+                    GateClaim {
+                        intent: intent.clone(),
+                        evidence: EffectEvidence::operation(if refused {
+                            EffectDisposition::NotDispatched
+                        } else {
+                            EffectDisposition::UnknownEffect
+                        }),
+                    },
+                );
+                (fault, gate.cancel_on_permit.take())
+            };
+            match fault {
+                Some(GateFault::Refuse) => return Ok(GateDecision::Refused),
+                Some(GateFault::LoseAcknowledgement) => return Ok(GateDecision::Unknown),
+                Some(GateFault::Pause) => {
+                    self.gate_paused.notify_one();
+                    self.gate_resume.notified().await;
+                }
+                _ => (),
+            }
+            let now = tokio::time::Instant::now().into_std();
+            let expires = if fault == Some(GateFault::ExpiredPermit) {
+                now
+            } else {
+                now + Duration::from_secs(30)
+            };
+            if let Some(token) = cancel {
+                token.cancel();
+            }
+            Ok(GateDecision::Permit(EffectPermit::issue(
+                intent.clone(),
+                expires,
+                || true,
+            )))
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        intent: &'a EffectIntent,
+        evidence: EffectEvidence,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async move {
+            self.event(ExecutionEvent::Record(intent.effect.operation.clone()));
+            let mut gate = self.gates.lock().expect("test gate");
+            let claim = gate
+                .claims
+                .get_mut(&gate_key(intent))
+                .ok_or_else(test_conflict)?;
+            if claim.intent != *intent {
+                return Err(test_conflict());
+            }
+            if let Some(id) = intent.effect.owner.execution() {
+                let runtime = self.runtime.lock().expect("test runtime");
+                if runtime
+                    .records
+                    .values()
+                    .find(|record| &record.execution == id)
+                    .is_none_or(|entry| !entry.lease.load(Ordering::Acquire))
+                {
+                    return Err(test_conflict());
+                }
+            }
+            claim.evidence = evidence;
+            Ok(())
+        })
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        caller: &'a RunIdentity,
+        intent: &'a EffectIntent,
+    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+        Box::pin(async move {
+            if caller.history != intent.run.history {
+                return Err(test_conflict());
+            }
+            self.event(ExecutionEvent::GateReconcile(
+                intent.effect.operation.clone(),
+            ));
+            match self
+                .gates
+                .lock()
+                .expect("test gate")
+                .claims
+                .get(&gate_key(intent))
+            {
+                Some(claim) if claim.intent == *intent => Ok(claim.evidence.clone()),
+                Some(_) => Err(test_conflict()),
+                // This fixture has its original complete in-memory gate records.
+                None => Ok(EffectEvidence::operation(EffectDisposition::NotDispatched)),
+            }
+        })
+    }
+}
+
+impl ToolExecutionRuntime for TestExecution {
+    fn admit<'a>(
+        &'a self,
+        admission: &'a Admission,
+        invocation: OwnedInvocation,
+    ) -> ModelFuture<'a, AdmissionDecision> {
+        Box::pin(async move {
+            self.event(ExecutionEvent::Admit);
+            let (execution, fault, lease) = {
+                let mut runtime = self.runtime.lock().expect("test runtime");
+                let fault = runtime.fault.take();
+                if runtime.closed
+                    || fault == Some(AdmitFault::Refuse)
+                    || runtime.records.contains_key(&admission.key)
+                {
+                    return AdmissionDecision::Refused(invocation);
+                }
+                let execution = ExecutionId::new(format!("exec-{}", uuid::Uuid::new_v4()));
+                let cancellation = CancellationToken::new();
+                let live = Arc::new(AtomicBool::new(true));
+                let lease = Arc::new(ExecutionLease::new(
+                    execution.clone(),
+                    cancellation.clone(),
+                    None,
+                    {
+                        let live = live.clone();
+                        move || live.load(Ordering::Acquire)
+                    },
+                ));
+                runtime.records.insert(
+                    admission.key.clone(),
+                    RuntimeEntry {
+                        admission: admission.clone(),
+                        execution: execution.clone(),
+                        cancellation,
+                        cancelled: false,
+                        lease: live,
+                        owner_lease: lease.clone(),
+                        status: ExecutionStatus::Queued,
+                        foreground: ForegroundRecord::default(),
+                    },
+                );
+                runtime.conceal_admission |= fault == Some(AdmitFault::Unresolved);
+                (execution, fault, lease)
+            };
+            let host = self.clone();
+            let key = admission.key.clone();
+            tokio::spawn(async move {
+                host.runtime
+                    .lock()
+                    .expect("test runtime")
+                    .records
+                    .get_mut(&key)
+                    .expect("accepted")
+                    .status = ExecutionStatus::Running;
+                let evidence = invocation.execute(lease).await;
+                {
+                    let mut runtime = host.runtime.lock().expect("test runtime");
+                    let entry = runtime.records.get_mut(&key).expect("accepted");
+                    entry.status = if entry.lease.load(Ordering::Acquire) {
+                        if let Some(reply) = evidence.reply {
+                            entry.foreground.complete(reply);
+                        }
+                        match evidence.disposition {
+                            EffectDisposition::Terminal {
+                                outcome: owlagent_core::TerminalEffectOutcome::Succeeded,
+                            } => ExecutionStatus::Succeeded,
+                            EffectDisposition::Terminal {
+                                outcome: owlagent_core::TerminalEffectOutcome::Cancelled,
+                            } => ExecutionStatus::Cancelled,
+                            EffectDisposition::NotDispatched if entry.cancelled => {
+                                ExecutionStatus::Cancelled
+                            }
+                            EffectDisposition::Terminal { .. }
+                            | EffectDisposition::NotDispatched => ExecutionStatus::Failed,
+                            _ => ExecutionStatus::Lost,
+                        }
+                    } else {
+                        ExecutionStatus::Lost
+                    };
+                    host.event(ExecutionEvent::Complete(entry.execution.clone()));
+                }
+                host.changed.send_replace(());
+            });
+            if fault.is_some() {
+                AdmissionDecision::Uncertain
+            } else {
+                AdmissionDecision::Accepted(execution)
+            }
+        })
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        caller: &'a RunIdentity,
+        admission: &'a Admission,
+    ) -> ModelFuture<'a, Result<AdmissionStatus, SafeFailure>> {
+        Box::pin(async move {
+            self.event(ExecutionEvent::AdmitReconcile);
+            let runtime = self.runtime.lock().expect("test runtime");
+            if caller.history != admission.key.scope {
+                return Err(test_conflict());
+            }
+            if runtime.conceal_admission {
+                return Ok(AdmissionStatus::Unknown);
+            }
+            match runtime.records.get(&admission.key) {
+                Some(entry) if entry.admission.effect == admission.effect => {
+                    Ok(AdmissionStatus::Accepted(entry.execution.clone()))
+                }
+                Some(_) => Err(test_conflict()),
+                None => Ok(AdmissionStatus::Refused),
+            }
+        })
+    }
+
+    fn inspect<'a>(
+        &'a self,
+        control: &'a ExecutionControl,
+    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+        Box::pin(async move { self.control(control, |entry| entry.status) })
+    }
+
+    fn wait<'a>(
+        &'a self,
+        control: &'a ExecutionControl,
+        deadline: Instant,
+    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+        Box::pin(async move {
+            let mut changed = self.changed.subscribe();
+            loop {
+                let status = self.inspect(control).await?;
+                if !pending(status) {
+                    return Ok(status);
+                }
+                if tokio::time::timeout_at(deadline.into(), changed.changed())
+                    .await
+                    .is_err()
+                {
+                    return self.inspect(control).await;
+                }
+            }
+        })
+    }
+
+    fn result<'a>(
+        &'a self,
+        control: &'a ExecutionControl,
+    ) -> ModelFuture<'a, Result<RetainedResult, SafeFailure>> {
+        Box::pin(async move {
+            let fault = self
+                .runtime
+                .lock()
+                .expect("test runtime")
+                .unavailable_result
+                .take();
+            match fault {
+                Some(true) => return std::future::pending().await,
+                Some(false) => return Ok(RetainedResult::Unknown),
+                None => (),
+            }
+            self.control(control, |entry| {
+                if let Some(reply) = entry.foreground.ready() {
+                    return RetainedResult::Ready(reply);
+                }
+                match entry.status {
+                    ExecutionStatus::Queued | ExecutionStatus::Running => {
+                        RetainedResult::Pending(entry.status)
+                    }
+                    ExecutionStatus::Expired => RetainedResult::Expired,
+                    ExecutionStatus::Unknown => RetainedResult::Unknown,
+                    _ => RetainedResult::Lost,
+                }
+            })
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        control: &'a ExecutionControl,
+    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+        Box::pin(async move {
+            self.control(control, |entry| {
+                self.signal(entry);
+                entry.status
+            })
+        })
+    }
+
+    fn release_or_result<'a>(
+        &'a self,
+        control: &'a ExecutionControl,
+    ) -> ModelFuture<'a, Result<Foreground, SafeFailure>> {
+        Box::pin(async move {
+            self.control(control, |entry| {
+                entry.foreground.release(&entry.execution, entry.status)
+            })
+        })
+    }
+
+    fn close(&self, deadline: Instant) -> ModelFuture<'_, CloseStatus> {
+        Box::pin(async move {
+            let mut changed = self.changed.subscribe();
+            loop {
+                let draining = {
+                    let mut runtime = self.runtime.lock().expect("test runtime");
+                    if !runtime.closed {
+                        runtime.closed = true;
+                        self.event(ExecutionEvent::Close);
+                        for entry in runtime.records.values_mut() {
+                            self.signal(entry);
+                        }
+                    }
+                    runtime
+                        .records
+                        .values()
+                        .filter(|entry| pending(entry.status))
+                        .map(|entry| entry.execution.clone())
+                        .collect::<Vec<_>>()
+                };
+                if draining.is_empty() {
+                    return CloseStatus::Closed;
+                }
+                if tokio::time::timeout_at(deadline.into(), changed.changed())
+                    .await
+                    .is_err()
+                {
+                    return CloseStatus::Draining(draining);
+                }
+            }
+        })
+    }
+}
+
+impl TestExecution {
+    fn control<T>(
+        &self,
+        control: &ExecutionControl,
+        f: impl FnOnce(&mut RuntimeEntry) -> T,
+    ) -> Result<T, SafeFailure> {
+        let mut runtime = self.runtime.lock().expect("test runtime");
+        let entry = runtime
+            .records
+            .values_mut()
+            .find(|entry| {
+                entry.execution == control.execution
+                    && entry.admission.key.scope == control.caller.history
+                    && entry.admission.origin.principal == control.caller.principal
+            })
+            .ok_or_else(test_conflict)?;
+        Ok(f(entry))
+    }
+
+    fn signal(&self, entry: &mut RuntimeEntry) {
+        if pending(entry.status) && !entry.cancelled {
+            entry.cancelled = true;
+            self.event(ExecutionEvent::Cancel(entry.execution.clone()));
+            entry.cancellation.cancel();
+        }
+    }
+}
+
+fn pending(status: ExecutionStatus) -> bool {
+    matches!(status, ExecutionStatus::Queued | ExecutionStatus::Running)
+}
+
+fn gate_key(intent: &EffectIntent) -> (HistoryScope, EffectTarget, OperationId) {
+    (
+        intent.run.history.clone(),
+        intent.effect.target.clone(),
+        intent.effect.operation.clone(),
+    )
+}
+
+fn test_conflict() -> SafeFailure {
+    failure(
+        ErrorKind::ToolOrExecution,
+        "test_execution_conflict",
+        "The test Host could not verify the execution correlation.",
+    )
+}
