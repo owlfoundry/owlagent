@@ -495,52 +495,95 @@ async fn late_served_identity_cannot_change_a_published_usage_attribution() {
             native_effects: Vec::new(),
         })
     };
-    let mut first = left_open();
-    first.insert(0, served("served-a"));
-    let mut second = close(2, 110);
-    second.insert(3, served("served-b"));
-    let model = Arc::new(ScriptedModel::from_steps([first, second]));
-    let host = TestHost::new(model);
-    let agent = HarnessBuilder::new("fixture")
-        .instructions("system")
-        .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::VersionedCustom {
-            revision: "fixture".into(),
-            evaluate: Arc::new(|_| panic!("conflicting attribution must not be priced")),
-        })
-        .build()
-        .unwrap();
-    let first = agent
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(first.usage_snapshot.records[0].model, "served-a");
-    let cut = first.checkpoint.latest_candidate().unwrap();
-    let mut request = RestoreRequest::new(cut.clone());
-    request.resume_usage = true;
-    let result = agent
-        .run_from(
-            (),
-            request,
-            host.successor_bindings(&cut).unwrap().0,
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "model_attribution_conflict")
-    );
-    assert_eq!(result.usage_snapshot.records, first.usage_snapshot.records);
-    let cut = result.checkpoint.latest_candidate().unwrap();
-    let state = serde_json::to_value(&*cut).unwrap();
-    let gap = &state["state"]["owlagent.usage"]["accounting_gap"];
-    assert_eq!(gap["served_id"], "served-b");
-    assert_eq!(gap["usage"]["usage"]["counts"]["input_tokens"], 110);
+    let stop = Step::Emit(ModelStreamEvent::Finished {
+        reason: FinishReason::Stop,
+        safe_detail: None,
+    });
+    for (terminal, code, cleanup) in [
+        (stop, "model_attribution_conflict", false),
+        (
+            Step::Emit(ModelStreamEvent::Interrupted(continued_failure())),
+            "fixture_continuation_failed",
+            true,
+        ),
+        (
+            suspend("provider-prior"),
+            "model_attribution_conflict",
+            true,
+        ),
+    ] {
+        let mut first = left_open();
+        first.insert(0, served("served-a"));
+        let mut second = close(2, 110);
+        second.pop();
+        second.insert(2, served("served-b"));
+        second.insert(3, served("served-a"));
+        second.push(Step::Emit(ModelStreamEvent::Metadata {
+            update: Metadata::default(),
+            usage: None,
+            native_effects: vec![owlagent_model::NativeEffectEvidence {
+                key: owlagent_core::CallKey {
+                    response_id: owlagent_core::ResponseId::new("native-response"),
+                    ordinal: 0,
+                },
+                kind: "fixture".into(),
+                provider_call_id: "late-native".into(),
+                result_observed: true,
+            }],
+        }));
+        second.push(terminal);
+        let model = Arc::new(ScriptedModel::from_steps([first, second]));
+        let host = TestHost::new(model);
+        let agent = HarnessBuilder::new("fixture")
+            .instructions("system")
+            .output(OutputContract::text())
+            .cost_policy(ModelCostPolicy::VersionedCustom {
+                revision: "fixture".into(),
+                evaluate: Arc::new(|_| panic!("conflicting attribution must not be priced")),
+            })
+            .build()
+            .unwrap();
+        let first = agent
+            .run(
+                (),
+                input("first"),
+                host.checkpoint_bindings().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.usage_snapshot.records[0].model, "served-a");
+        let cut = first.checkpoint.latest_candidate().unwrap();
+        let result = agent
+            .run_from(
+                (),
+                resume(cut.clone()),
+                host.successor_bindings(&cut).unwrap().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == code),
+            "{:?}",
+            result.outcome.disposition()
+        );
+        assert_eq!(
+            result
+                .outcome
+                .cleanup_issues()
+                .iter()
+                .any(|issue| issue.failure.code == "model_attribution_conflict"),
+            cleanup
+        );
+        assert_eq!(result.usage_snapshot.records, first.usage_snapshot.records);
+        let cut = result.checkpoint.latest_candidate().unwrap();
+        let state = serde_json::to_value(&*cut).unwrap();
+        let gap = &state["state"]["owlagent.usage"]["accounting_gap"];
+        assert_eq!(gap["served_id"], "served-b");
+        assert_eq!(gap["usage"]["usage"]["counts"]["input_tokens"], 110);
+        assert_eq!(gap["native_effects"][0]["provider_call_id"], "late-native");
+    }
 }
 
 #[tokio::test]

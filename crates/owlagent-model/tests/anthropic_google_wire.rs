@@ -1868,38 +1868,121 @@ async fn anthropic_cache_tail_skips_a_thinking_only_assistant_message() {
 }
 
 #[tokio::test]
-async fn google_prompted_document_spans_frames_and_retains_signature_association() {
-    let wire = Wire::new([Action::sse(vec![
-        sse(&g_frame(
-            json!([{"thought":true,"text":"private","thoughtSignature":"thought-sig"}]),
-            Value::Null,
-            Value::Null,
-        )),
-        sse(&g_frame(
-            json!([{"text":"{\"answer\":"}]),
-            Value::Null,
-            Value::Null,
-        )),
-        sse(&g_frame(
-            json!([{"text":"42}","thoughtSignature":"answer-sig"}]),
-            json!("STOP"),
-            Value::Null,
-        )),
-    ])])
-    .await;
-    let model = google(
-        &wire,
-        GoogleDeployment::GenerativeLanguage,
-        GenerateContentOptions::default(),
-    );
-    let mut plan = options();
-    plan.output = OutputRequirement::Prompted {
-        schema: json!({"type":"object"}),
-    };
-    let candidate = completed(run(&model, &dialog(), plan).await.unwrap());
-    assert!(
-        matches!(&candidate.parts[..], [ResponsePart::PrivateReasoning(_), ResponsePart::ThoughtSignature(_), ResponsePart::Content(Content::Text(text)), ResponsePart::ThoughtSignature(sig)] if text == r#"{"answer":42}"# && sig.associated_parts.start == 2 && sig.associated_parts.end == 3)
-    );
+async fn google_prompted_and_native_documents_replay_exact_signed_fragments() {
+    let thought = json!({"thought":true,"text":"private","thoughtSignature":"thought-sig"});
+    for (output, first_signature, last_signature_only) in [
+        (
+            OutputRequirement::Prompted {
+                schema: json!({"type":"object"}),
+            },
+            false,
+            false,
+        ),
+        (
+            OutputRequirement::Native {
+                schema: Some(json!({"type":"object"})),
+            },
+            true,
+            true,
+        ),
+    ] {
+        let mut first = json!({"text":"{ \"answer\": ","thought":false});
+        if first_signature {
+            first["thoughtSignature"] = json!("first-answer-signature");
+        }
+        let last = json!({"text":"42 }","thoughtSignature":"last-answer-signature"});
+        let mut frames = vec![
+            sse(&g_frame(json!([thought]), Value::Null, Value::Null)),
+            sse(&g_frame(json!([first]), Value::Null, Value::Null)),
+        ];
+        let mut tail = vec![last];
+        if last_signature_only {
+            tail.push(json!({"thoughtSignature":"standalone-answer-signature"}));
+        }
+        frames.extend(
+            tail.iter()
+                .map(|part| sse(&g_frame(json!([part]), Value::Null, Value::Null))),
+        );
+        frames.push(sse(&g_frame(json!([]), json!("STOP"), Value::Null)));
+        let wire = Wire::new([Action::sse(frames), g_ok(), g_ok()]).await;
+        let model = google(
+            &wire,
+            GoogleDeployment::GenerativeLanguage,
+            GenerateContentOptions::default(),
+        );
+        let mut plan = options();
+        plan.output = output.clone();
+        let mut h = dialog();
+        let candidate = completed(run(&model, &h, plan).await.unwrap());
+        let [
+            ResponsePart::PrivateReasoning(_),
+            ResponsePart::ThoughtSignature(_),
+            ResponsePart::Content(content),
+            ResponsePart::ThoughtSignature(sig),
+        ] = &candidate.parts[..]
+        else {
+            panic!("{candidate:?}");
+        };
+        assert_eq!(
+            sig.associated_parts,
+            owlagent_core::PartRange { start: 2, end: 3 }
+        );
+        let editing = edit_grouped_google_answer(content);
+        let binding = &sig.annotations["owlagent.provider_replay_binding"];
+        assert_eq!(binding.as_object().unwrap().len(), 3);
+        assert_eq!(binding["wire_start"], 1);
+        assert_eq!(binding["part_count"], 1 + tail.len());
+        assert_eq!(binding["digest"].as_array().unwrap().len(), 32);
+
+        let mut plan = options();
+        plan.replay = retain(&mut h, &candidate);
+        h.messages.push(message(vec![user(
+            2,
+            vec![Content::Text("continue".into())],
+        )]));
+        run(&model, &h, plan.clone()).await.unwrap();
+        let replayed = http(&wire, 1).json()["contents"][1]["parts"].clone();
+        let expected: Vec<_> = [thought.clone(), first].into_iter().chain(tail).collect();
+        assert_eq!(replayed, json!(expected));
+
+        response_mut(&mut h).parts[2] = ResponsePart::Content(editing);
+        run(&model, &h, plan.clone()).await.unwrap();
+        let edited = if matches!(output, OutputRequirement::Prompted { .. }) {
+            "edited"
+        } else {
+            r#"{"answer":43}"#
+        };
+        assert_eq!(
+            http(&wire, 2).json()["contents"][1]["parts"],
+            json!([thought, {"text":edited}])
+        );
+        for required in [2, 3] {
+            plan.replay
+                .required_parts
+                .insert(candidate.id.clone(), BTreeSet::from([required]));
+            let error = run(&model, &h, plan.clone()).await.unwrap_err();
+            assert_eq!(error.failure.code, "required_replay_unavailable");
+        }
+        assert_eq!(wire.accepts(), 3);
+    }
+}
+
+fn edit_grouped_google_answer(content: &Content) -> Content {
+    match content {
+        Content::Text(text) => {
+            assert_eq!(text, r#"{ "answer": 42 }"#);
+            Content::Text("edited".into())
+        }
+        Content::Structured { role, value } => {
+            assert_eq!(role, "output");
+            assert_eq!(value, &json!({"answer":42}));
+            Content::Structured {
+                role: role.clone(),
+                value: json!({"answer":43}),
+            }
+        }
+        _ => panic!("{content:?}"),
+    }
 }
 
 #[tokio::test]
@@ -2015,5 +2098,171 @@ async fn gla_preserves_actual_service_tier_from_a_trailing_usage_frame() {
             expected
         );
         assert_eq!(candidate.usage.counts.output_tokens, Some(2));
+    }
+}
+
+#[tokio::test]
+async fn anthropic_and_google_cut_answer_text_on_both_sides_of_tool_calls() {
+    let call = json!({"functionCall":{"name":"lookup","id":"lookup-1","args":{}},"thoughtSignature":"signed-lookup"});
+    let google_tool = || {
+        Action::sse(vec![sse(&g_frame(
+            json!([{"text":"A"},{"text":"1"},call,{"text":"B"}]),
+            json!("STOP"),
+            json!({"promptTokenCount":4,"candidatesTokenCount":7}),
+        ))])
+    };
+    let anthropic_tool = || {
+        Action::sse(
+            [
+                sse(&anth_start(json!({"input_tokens":4}))),
+                anth_block(0, json!({"type":"text","text":"A1"})),
+                anth_stop(0),
+                anth_block(
+                    1,
+                    json!({"type":"tool_use","name":"lookup","id":"lookup-1","input":{}}),
+                ),
+                anth_stop(1),
+                anth_block(2, json!({"type":"text","text":"B"})),
+                anth_stop(2),
+            ]
+            .into_iter()
+            .chain(anth_end("tool_use", json!({"output_tokens":7})))
+            .collect(),
+        )
+    };
+    let wire = Wire::new([
+        anthropic_tool(),
+        google_tool(),
+        g_ok(),
+        anthropic_tool(),
+        google_tool(),
+        g_ok(),
+    ])
+    .await;
+    let a = anthropic(&wire, MessagesOptions::default());
+    let g = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let schema = json!({"type":"object"});
+    for output in [
+        OutputRequirement::Native {
+            schema: Some(schema.clone()),
+        },
+        OutputRequirement::Prompted { schema },
+    ] {
+        let mut plan = options();
+        plan.output = output;
+        plan.tools = vec![tool("lookup")];
+        for (model, google) in [(&a as &dyn Model, false), (&g as &dyn Model, true)] {
+            let mut h = dialog();
+            let c = completed(run(model, &h, plan.clone()).await.unwrap());
+            assert_eq!(c.finish_reason, FinishReason::ToolRequest);
+            assert_eq!(c.usage.counts.input_tokens, Some(4));
+            assert_eq!(c.usage.counts.output_tokens, Some(7));
+            let [
+                ResponsePart::Content(Content::Text(before)),
+                ResponsePart::ToolCall(tool),
+                middle @ ..,
+                ResponsePart::Content(Content::Text(after)),
+            ] = &c.parts[..]
+            else {
+                panic!("{c:?}");
+            };
+            assert_eq!((before.as_str(), after.as_str()), ("A1", "B"));
+            if google {
+                assert!(
+                    matches!(middle, [ResponsePart::ThoughtSignature(sig)] if sig.associated_parts.start == 1 && sig.associated_parts.end == 2)
+                );
+                let mut next = options();
+                next.tools = plan.tools.clone();
+                next.replay = retain(&mut h, &c);
+                next.replay
+                    .required_parts
+                    .insert(c.id.clone(), BTreeSet::from([2]));
+                h.messages
+                    .push(message(vec![RequestPart::ToolReturn(ToolReturnPart {
+                        call: tool.key.clone(),
+                        disposition: CallDisposition::Returned,
+                        content: vec![Content::Text("result".into())],
+                        annotations: Annotations::new(),
+                    })]));
+                run(model, &h, next).await.unwrap();
+                let request = http(&wire, wire.accepts() - 1).json();
+                assert_eq!(
+                    request["contents"][1]["parts"],
+                    json!([{"text":"A1"}, call, {"text":"B"}])
+                );
+            } else {
+                assert_eq!(middle, []);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn google_total_excludes_individually_impossible_counts_without_dropping_answer() {
+    use owlagent_core::{UsageCounter, UsageIssueKind};
+    for (raw, input, output, conflicts) in [
+        (
+            json!({"promptTokenCount":100,"cachedContentTokenCount":101,"candidatesTokenCount":9,"totalTokenCount":8}),
+            None,
+            None,
+            vec![UsageCounter::Output],
+        ),
+        (
+            json!({"promptTokenCount":100,"totalTokenCount":8}),
+            None,
+            None,
+            vec![UsageCounter::Input],
+        ),
+        (
+            json!({"candidatesTokenCount":100,"totalTokenCount":8}),
+            None,
+            None,
+            vec![UsageCounter::Output],
+        ),
+        (
+            json!({"promptTokenCount":3,"candidatesTokenCount":100,"totalTokenCount":8}),
+            Some(3),
+            None,
+            vec![UsageCounter::Output],
+        ),
+        (
+            json!({"promptTokenCount":100,"candidatesTokenCount":3,"totalTokenCount":8}),
+            None,
+            Some(3),
+            vec![UsageCounter::Input],
+        ),
+    ] {
+        let wire = Wire::new([Action::sse(vec![sse(&g_frame(
+            json!([{"text":"kept"}]),
+            json!("STOP"),
+            raw,
+        ))])])
+        .await;
+        let model = google(
+            &wire,
+            GoogleDeployment::GenerativeLanguage,
+            GenerateContentOptions::default(),
+        );
+        let c = completed(run(&model, &dialog(), options()).await.unwrap());
+        assert_eq!(
+            c.parts,
+            [ResponsePart::Content(Content::Text("kept".into()))]
+        );
+        assert_eq!(
+            (c.usage.counts.input_tokens, c.usage.counts.output_tokens),
+            (input, output)
+        );
+        for counter in conflicts {
+            assert!(
+                c.usage.issues.iter().any(|issue| issue.counter == counter
+                    && issue.kind == UsageIssueKind::ConflictingCounts),
+                "{:?}",
+                c.usage.issues
+            );
+        }
     }
 }

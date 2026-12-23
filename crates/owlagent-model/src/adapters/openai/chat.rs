@@ -184,18 +184,18 @@ impl ChatDecoder {
             position
         });
         let tool = &mut self.tools[slot];
-        if wire.get("id").is_some_and(|value| !value.is_null()) {
-            let id = field(wire, "id")?;
-            if tool.id != id {
-                tool.id.push_str(id);
-            }
-        }
         let function = &wire["function"];
-        if function.get("name").is_some_and(|value| !value.is_null()) {
-            let name = field(function, "name")?;
-            if tool.name != name {
-                tool.name.push_str(name);
-            }
+        let id = (!wire["id"].is_null())
+            .then(|| field(wire, "id"))
+            .transpose()?;
+        let name = (!function["name"].is_null())
+            .then(|| field(function, "name"))
+            .transpose()?;
+        let repeated_pair = matches!((id, name), (Some(id), Some(name))
+            if !id.is_empty() && !name.is_empty() && tool.id == id && tool.name == name);
+        if !repeated_pair {
+            tool.id.push_str(id.unwrap_or_default());
+            tool.name.push_str(name.unwrap_or_default());
         }
         if function
             .get("arguments")

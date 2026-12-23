@@ -1,55 +1,94 @@
+use std::collections::BTreeSet;
+
 use owlagent_core::{ErrorKind, SafeFailure};
 use reqwest::StatusCode;
 use serde::de;
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 
 use crate::{DispatchError, DispatchFailure, LocatorTarget, Rejection, stream::protocol};
 
 use super::lower::{InputSource, ResponsesRequest};
 
-pub(super) fn consumption_fields(value: &Value) -> bool {
-    [
-        "id",
-        "response_id",
-        "response",
-        "usage",
-        "output",
-        "item",
-        "choices",
-        "native_effects",
-        "tool_calls",
-    ]
-    .into_iter()
-    .any(|key| value.get(key).is_some())
-}
+/// A non-consumption proof must be a complete object without ambiguous keys or evidence.
+pub(super) fn non_consumption_envelope(bytes: &[u8]) -> bool {
+    struct EnvelopeValue {
+        event_type: bool,
+    }
 
-/// Error envelopes used to prove non-consumption must be unambiguous objects.
-pub(super) fn unique_object(bytes: &[u8]) -> bool {
-    struct UniqueObject;
-    impl<'de> de::Visitor<'de> for UniqueObject {
+    impl<'de> de::DeserializeSeed<'de> for EnvelopeValue {
         type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an object with unique keys and no arrays")
+
+        fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+            decoder.deserialize_any(self)
         }
+    }
+
+    impl<'de> de::Visitor<'de> for EnvelopeValue {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an unambiguous error envelope without consumption evidence")
+        }
+
         fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
-            let mut keys = std::collections::BTreeSet::new();
-            while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
-                if !keys.insert(key) || !unique_value(value.get()) {
-                    return Err(de::Error::custom("ambiguous error envelope"));
+            let mut keys = BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if matches!(
+                    key.as_str(),
+                    "id" | "response_id"
+                        | "response"
+                        | "usage"
+                        | "output"
+                        | "output_index"
+                        | "item"
+                        | "item_id"
+                        | "choices"
+                        | "native_effects"
+                        | "tool_calls"
+                ) {
+                    return Err(de::Error::custom("consumption evidence in error envelope"));
                 }
+                let event_type = key == "type";
+                if !keys.insert(key) {
+                    return Err(de::Error::custom("duplicate key in error envelope"));
+                }
+                map.next_value_seed(Self { event_type })?;
             }
             Ok(())
         }
-    }
-    fn unique_value(raw: &str) -> bool {
-        match raw.trim_start().as_bytes().first() {
-            Some(b'{') => unique_object(raw.as_bytes()),
-            Some(b'[') => false,
-            _ => true,
+
+        fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            while seq.next_element_seed(Self { event_type: false })?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+            if self.event_type && value.starts_with("response.") {
+                return Err(E::custom("response event in error envelope"));
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
         }
     }
+
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    de::Deserializer::deserialize_map(&mut decoder, UniqueObject).is_ok() && decoder.end().is_ok()
+    de::Deserializer::deserialize_map(&mut decoder, EnvelopeValue { event_type: false }).is_ok()
+        && decoder.end().is_ok()
 }
 
 pub(super) fn http_availability(status: StatusCode, body: Option<&Value>, bytes: &[u8]) -> bool {
@@ -59,21 +98,10 @@ pub(super) fn http_availability(status: StatusCode, body: Option<&Value>, bytes:
     ) {
         return false;
     }
-    if let Some(body) = body {
-        return unique_object(bytes)
-            && !consumption_fields(body)
-            && !consumption_fields(&body["error"]);
+    if body.is_some() {
+        return non_consumption_envelope(bytes);
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let text = text.trim_start();
-    text.is_empty()
-        || (status == StatusCode::SERVICE_UNAVAILABLE
-            && ["<!doctype html", "<html"].into_iter().any(|prefix| {
-                text.get(..prefix.len())
-                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-            }))
+    std::str::from_utf8(bytes).is_ok_and(|text| !text.trim_start().starts_with(['{', '[']))
 }
 
 pub(super) fn classify(

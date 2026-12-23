@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use reqwest::{
     Response, StatusCode,
     header::{AUTHORIZATION, HeaderMap, WWW_AUTHENTICATE},
@@ -35,11 +37,7 @@ impl Unauthorized {
             .await
             .map_err(after_send)?;
         let mut body: Option<Value> = serde_json::from_slice(&bytes).ok();
-        let invalid_token = challenged
-            && (bytes.is_empty()
-                || body
-                    .as_ref()
-                    .is_some_and(|value| authentication_envelope(value, &bytes)));
+        let invalid_token = challenged && (bytes.is_empty() || authentication_envelope(&bytes));
         if invalid_token {
             body = None;
         } else if let Some(body) = &mut body {
@@ -114,51 +112,95 @@ fn preserve_observation_fields(body: &mut Map<String, Value>, chat: bool) {
     }
 }
 
-/// Accept one unambiguous Bearer challenge naming `invalid_token`.
+/// Require agreement among every Bearer challenge, without interpreting other schemes.
 fn invalid_token_challenge(headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(WWW_AUTHENTICATE).iter();
-    let Some((scheme, mut params)) = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
+    let Ok(values) = headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .map(|value| value.to_str())
+        .collect::<Result<Vec<_>, _>>()
     else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("Bearer") || values.next().is_some() {
+    // Repeated list fields are equivalent to one comma-separated value (RFC 9110).
+    let values = values.join(",");
+    let mut found = false;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut members = values
+        .split(|ch| {
+            if escaped {
+                escaped = false;
+            } else if quoted && ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else if ch == ',' && !quoted {
+                return true;
+            }
+            false
+        })
+        .map(str::trim)
+        .filter(|member| !member.is_empty())
+        .peekable();
+    while let Some(member) = members.next() {
+        let scheme_end = member
+            .bytes()
+            .position(|byte| !token_char(byte))
+            .unwrap_or(member.len());
+        let (scheme, rest) = member.split_at(scheme_end);
+        let bearer = scheme.eq_ignore_ascii_case("Bearer");
+        let mut seen = BTreeSet::new();
+        let mut invalid_token = false;
+        if bearer
+            && (!rest.starts_with(' ')
+                || !bearer_param(rest.trim_start_matches(' '), &mut seen, &mut invalid_token))
+        {
+            return false;
+        }
+        // A token followed by '=' is another auth-param, not a new scheme.
+        while let Some(param) = members.next_if(|member| {
+            member
+                .split_once('=')
+                .is_some_and(|(key, _)| http_token(key.trim_end()))
+        }) {
+            if bearer && !bearer_param(param, &mut seen, &mut invalid_token) {
+                return false;
+            }
+        }
+        if bearer {
+            if !invalid_token {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found && !quoted
+}
+
+fn bearer_param(param: &str, seen: &mut BTreeSet<String>, invalid_token: &mut bool) -> bool {
+    let Some((key, value)) = param.split_once('=') else {
+        return false;
+    };
+    let key = key.trim_end().to_ascii_lowercase();
+    if !http_token(&key) || !seen.insert(key.clone()) {
         return false;
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let mut invalid_token = false;
-    loop {
-        let Some((key, value)) = params.split_once('=') else {
-            return false;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        if !http_token(&key) || !seen.insert(key.clone()) {
-            return false;
-        }
-        let Some((value, rest)) = auth_param(value.trim_start()) else {
-            return false;
-        };
-        if key == "error" {
-            invalid_token = value == "invalid_token";
-        }
-        let rest = rest.trim_start();
-        if rest.is_empty() {
-            return invalid_token;
-        }
-        let Some(next) = rest.strip_prefix(',') else {
-            return false;
-        };
-        params = next;
+    let Some((value, rest)) = auth_param(value.trim_start()) else {
+        return false;
+    };
+    if key == "error" {
+        *invalid_token = value == "invalid_token";
     }
+    rest.trim().is_empty()
 }
 
 fn http_token(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    !value.is_empty() && value.bytes().all(token_char)
+}
+
+fn token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 fn auth_param(input: &str) -> Option<(String, &str)> {
@@ -179,9 +221,7 @@ fn auth_param(input: &str) -> Option<(String, &str)> {
         }
         None
     } else {
-        let (value, rest) = input.split_at(input.find(',').unwrap_or(input.len()));
-        let value = value.trim_end();
-        http_token(value).then(|| (value.to_owned(), rest))
+        http_token(input).then(|| (input.to_owned(), ""))
     }
 }
 
@@ -212,12 +252,8 @@ struct AuthenticationDetails {
     _uri: Option<String>,
 }
 
-fn authentication_envelope(value: &Value, bytes: &[u8]) -> bool {
-    // Explicit zero usage is still evidence, not an authentication-only rejection.
-    if rejection::consumption_fields(value)
-        || rejection::consumption_fields(&value["error"])
-        || !rejection::unique_object(bytes)
-    {
+fn authentication_envelope(bytes: &[u8]) -> bool {
+    if !rejection::non_consumption_envelope(bytes) {
         return false;
     }
     let Ok(envelope) = serde_json::from_slice::<AuthenticationEnvelope>(bytes) else {

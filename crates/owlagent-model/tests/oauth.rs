@@ -1801,3 +1801,72 @@ async fn bearer_401_allows_quoted_commas_unknown_params_and_gateway_fields() {
     assert_eq!(exchange.calls(), 1);
     assert_eq!(wire.accepts(), 2);
 }
+
+#[tokio::test]
+async fn oauth_selects_all_bearer_challenges_and_rejects_nested_consumption_evidence() {
+    let invalid = r#"Bearer error="invalid_token""#;
+    let nested = r#"{"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}}"#;
+    let safe = r#"{"error":{"code":"invalid_token","details":[]}}"#;
+    for (headers, body, refreshes, attributable) in [
+        (vec!["DPoP", invalid], safe, true, false),
+        (
+            vec![r#"DPoP algs="ES256", Bearer error="invalid_token""#],
+            safe,
+            true,
+            false,
+        ),
+        (
+            vec![invalid, r#"Bearer error="insufficient_scope""#],
+            safe,
+            false,
+            false,
+        ),
+        (vec![invalid, "Bearer error="], safe, false, false),
+        (vec![invalid, invalid], safe, true, false),
+        (vec![invalid], nested, false, false),
+        (
+            vec![invalid],
+            r#"{"response_id":"resp_401","usage":{"input_tokens":3},"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}}"#,
+            false,
+            true,
+        ),
+    ] {
+        let mut actions = vec![Action::Http {
+            status: 401,
+            headers: headers
+                .into_iter()
+                .map(|value| ("www-authenticate".into(), value.into()))
+                .collect(),
+            chunks: vec![body.into()],
+        }];
+        if refreshes {
+            actions.push(success());
+        }
+        let wire = Wire::new(actions).await;
+        let exchange = Exchanger::new(Behavior::Replace, false);
+        let model = responses(
+            &wire,
+            auth(
+                &wire,
+                sdk(Sdk::new(credentials(0, false)), exchange.clone()),
+            ),
+            false,
+        );
+        let result = run(&model, &Admission::default(), Some(true)).await;
+        if refreshes {
+            assert!(matches!(
+                result.unwrap().disposition,
+                StreamDisposition::Completed(_)
+            ));
+        } else {
+            let evidence = result.unwrap_err().evidence.unwrap();
+            assert_ne!(evidence.dispatch, DispatchEvidence::NotDispatched);
+            if attributable {
+                assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+                assert_eq!(evidence.provider_response_id.as_deref(), Some("resp_401"));
+            }
+        }
+        assert_eq!(exchange.calls(), usize::from(refreshes));
+        assert_eq!(wire.accepts(), 1 + usize::from(refreshes));
+    }
+}

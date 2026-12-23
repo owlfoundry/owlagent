@@ -403,6 +403,18 @@ impl JsonAnswer {
         }
     }
 
+    /// Close the current segment as ordinary text before emitting a non-answer part.
+    pub fn cut(&mut self, parts: &mut Parts, events: &mut Events) -> Option<PartId> {
+        match self {
+            Self::Native(buffer) => buffer
+                .take()
+                .map(|text| parts.complete(PartKind::Text, PartValue::Text(text), events)),
+            Self::Prompted(id) => id.take().inspect(|&id| {
+                events.push_back(ProviderEvent::PartEnd { id, value: None });
+            }),
+        }
+    }
+
     pub fn finish(
         &mut self,
         reason: FinishReason,
@@ -424,10 +436,11 @@ impl JsonAnswer {
                     ))
                 })
                 .transpose(),
-            Self::Native(_) => Ok(None),
-            Self::Prompted(id) => Ok(id.take().inspect(|&id| {
-                events.push_back(ProviderEvent::PartEnd { id, value: None });
-            })),
+            Self::Native(buffer) if reason != FinishReason::ToolRequest => {
+                *buffer = None;
+                Ok(None)
+            }
+            _ => Ok(self.cut(parts, events)),
         }
     }
 }

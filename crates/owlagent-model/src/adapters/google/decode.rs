@@ -24,15 +24,15 @@ use super::super::{
     },
     history::call_kind,
 };
-use super::lower::{media_class, signature_binding};
+use super::lower::{AnswerFragment, answer_binding, media_class, signature_binding};
 
 pub(super) struct GoogleDecoder {
     parts: Parts,
     wire_part: usize,
+    replay_slot: usize,
     output: OutputRequirement,
     answer: Option<JsonAnswer>,
-    answer_index: Option<usize>,
-    answer_signatures: Vec<ReplayBytes>,
+    answer_fragments: Vec<AnswerFragment>,
     vertex: bool,
     finish: Option<Result<FinishReason, &'static str>>,
     local_call: bool,
@@ -54,10 +54,10 @@ impl GoogleDecoder {
         Self {
             parts: Parts::default(),
             wire_part: 0,
+            replay_slot: 0,
             output: dispatch.prepared.output().clone(),
             answer: JsonAnswer::new(dispatch.prepared.output()),
-            answer_index: None,
-            answer_signatures: Vec::new(),
+            answer_fragments: Vec::new(),
             vertex,
             finish: None,
             local_call: false,
@@ -101,6 +101,11 @@ impl GoogleDecoder {
         {
             return self.answer_text(part, signature, events);
         }
+        let id = self
+            .answer
+            .as_mut()
+            .and_then(|answer| answer.cut(&mut self.parts, events));
+        self.close_answer(id, events)?;
         let mut native_call_id = None;
         let (kind, value) = if !part["functionCall"].is_null() {
             if thought {
@@ -167,6 +172,7 @@ impl GoogleDecoder {
         }
         self.signature(id, signature, part, events)?;
         self.wire_part += 1;
+        self.replay_slot += 1;
         Ok(())
     }
 
@@ -176,19 +182,59 @@ impl GoogleDecoder {
         signature: Option<&str>,
         events: &mut Events,
     ) -> Result<(), SafeFailure> {
-        let index = *self.answer_index.get_or_insert_with(|| {
-            let index = self.wire_part;
-            self.wire_part += 1;
-            index
+        let content = optional_text(part, "text")?;
+        if signature == Some("") {
+            return Err(protocol("google_empty_thought_signature"));
+        }
+        self.answer_fragments.push(AnswerFragment {
+            text: content.map(str::to_owned),
+            thought: (part["thought"] == false).then_some(false),
+            signature: signature.map(str::to_owned),
         });
+        self.wire_part += 1;
         self.answer.as_mut().expect("answer mode").push(
-            optional_text(part, "text")?.unwrap_or_default(),
+            content.unwrap_or_default(),
             &mut self.parts,
             events,
         );
-        if let Some(signature) = signature {
-            self.answer_signatures.push(signed(index, signature, part)?);
+        Ok(())
+    }
+
+    fn close_answer(&mut self, id: Option<PartId>, events: &mut Events) -> Result<(), SafeFailure> {
+        let fragments = &mut self.answer_fragments;
+        let signed = fragments
+            .iter()
+            .any(|fragment| fragment.signature.is_some());
+        if let Some(id) = id {
+            if signed {
+                let content = match events.back() {
+                    Some(ProviderEvent::PartEnd {
+                        value: Some(PartValue::Json(value)),
+                        ..
+                    }) => Content::Structured {
+                        role: "output".into(),
+                        value: value.clone(),
+                    },
+                    _ => Content::Text(AnswerFragment::text(fragments)),
+                };
+                let count = fragments.len();
+                let binding =
+                    answer_binding(self.wire_part - count, self.replay_slot, count, &content)?;
+                let raw = serde_json::to_vec(fragments)
+                    .map_err(|_| protocol("google_invalid_answer_replay"))?;
+                attach_signature(
+                    &mut self.parts,
+                    id,
+                    ReplayBytes::with_binding(Bytes::from(raw), binding),
+                    events,
+                );
+                self.replay_slot += count;
+            } else {
+                // Unsigned groups need no replay artifact and lower to one ordinary part.
+                self.replay_slot += 1;
+            }
         }
+        fragments.clear();
         Ok(())
     }
 
@@ -223,7 +269,7 @@ impl GoogleDecoder {
             attach_signature(
                 &mut self.parts,
                 id,
-                signed(self.wire_part, signature, part)?,
+                signed(self.wire_part, self.replay_slot, signature, part)?,
                 events,
             );
         }
@@ -416,25 +462,28 @@ impl Decoder for GoogleDecoder {
             .finish
             .ok_or_else(|| protocol("google_missing_finish_reason"))?
             .map_err(protocol)?;
-        if let Some(answer) = &mut self.answer
-            && let Some(id) = answer.finish(reason, &mut self.parts, events)?
-        {
-            for signature in self.answer_signatures.drain(..) {
-                attach_signature(&mut self.parts, id, signature, events);
-            }
-        }
+        let id = match &mut self.answer {
+            Some(answer) => answer.finish(reason, &mut self.parts, events)?,
+            None => None,
+        };
+        self.close_answer(id, events)?;
         terminal(events, reason);
         Ok(())
     }
 }
 
-fn signed(index: usize, signature: &str, part: &Value) -> Result<ReplayBytes, SafeFailure> {
+fn signed(
+    wire: usize,
+    slot: usize,
+    signature: &str,
+    part: &Value,
+) -> Result<ReplayBytes, SafeFailure> {
     if signature.is_empty() {
         return Err(protocol("google_empty_thought_signature"));
     }
     Ok(ReplayBytes::with_binding(
         Bytes::copy_from_slice(signature.as_bytes()),
-        signature_binding(index, part)?,
+        signature_binding(wire, slot, part)?,
     ))
 }
 
@@ -685,10 +734,23 @@ impl GoogleUsage {
     }
 
     fn check_total(&self, report: &RawUsageReport, normalized: &mut RequestUsage) {
-        let (Some(input), Some(output), Some(total)) = (
+        let Some(total) = self.total else { return };
+        for (counter, count) in [
+            (UsageCounter::Input, &mut normalized.counts.input_tokens),
+            (UsageCounter::Output, &mut normalized.counts.output_tokens),
+        ] {
+            if count.is_some_and(|count| count > total) {
+                *count = None;
+                normalized.issues.push(UsageIssue {
+                    counter,
+                    kind: UsageIssueKind::ConflictingCounts,
+                    evidence: Some(report.clone()),
+                });
+            }
+        }
+        let (Some(input), Some(output)) = (
             normalized.counts.input_tokens,
             normalized.counts.output_tokens,
-            self.total,
         ) else {
             return;
         };

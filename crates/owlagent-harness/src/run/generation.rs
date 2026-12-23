@@ -259,6 +259,20 @@ impl RunDriver {
             self.emit(HarnessObservation::RunStarted, true).await;
         }
         let opened = model.metadata();
+        let published_model = continued
+            .then(|| {
+                recovery
+                    .lock()
+                    .record_for(&binding.contribution)
+                    .map(|record| record.model.clone())
+            })
+            .flatten();
+        let conflicts = |id: &str| {
+            published_model
+                .as_deref()
+                .is_some_and(|published| published != id)
+        };
+        let mut conflicting_model = None;
         let mut provisional = GenerationEvidence {
             call_id: opened.call_id.clone(),
             binding: binding.clone(),
@@ -341,7 +355,10 @@ impl RunDriver {
                     // The Model has sanitized and applied this frame. Native effects remain
                     // private in its guard until the authoritative outcome is available.
                     if let Some(id) = update.served_id {
-                        provisional.served_id = Some(id);
+                        if conflicting_model.is_none() && conflicts(&id) {
+                            conflicting_model = Some(id.clone());
+                        }
+                        provisional.served_id = conflicting_model.clone().or(Some(id));
                     }
                     if let Some(tier) = update.service_tier {
                         provisional.service_tier = Some(tier);
@@ -377,14 +394,22 @@ impl RunDriver {
             self.model_cleanup(cleanup);
         }
         let complete = matches!(&outcome.disposition, StreamDisposition::Completed(candidate) if candidate.finish_reason == FinishReason::Stop);
-        let final_record =
+        let final_record = if let Some(conflict) = conflicting_model {
+            let mut evidence = outcome.evidence.clone();
+            evidence.served_id = Some(conflict);
+            // The retained gap carries the first conflicting identity with final counters and effects.
+            self.record_evidence(run, &evidence, None, context, |_| {
+                ModelCostQuote::NotReached
+            })
+        } else {
             self.record_evidence(run, &outcome.evidence, Some(metadata), context, |model| {
                 if complete {
                     valuation(run, metadata, model, started, &outcome.evidence.usage.usage)
                 } else {
                     ModelCostQuote::NotReached
                 }
-            });
+            })
+        };
         match outcome.disposition {
             StreamDisposition::Completed(candidate) => {
                 final_record?;
@@ -445,7 +470,10 @@ impl RunDriver {
         }
         let existing = ledger.record_for(&evidence.binding.contribution).cloned();
         if let Some(record) = &existing
-            && model.is_some_and(|served| served != record.model)
+            && [model, evidence.served_id.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|served| served != record.model)
         {
             ledger.pending.accounting_gap = Some(evidence.clone());
             return Err(model_failure(

@@ -90,7 +90,7 @@ impl ResponsesDecoder {
             self.state.observe(wire, false, events)?;
         }
         match kind {
-            "response.created" | "response.in_progress" => {
+            "response.created" | "response.in_progress" | "response.queued" => {
                 if let Some(output) = wire["response"]["output"].as_array() {
                     for (index, item) in output.iter().enumerate() {
                         self.item(index, item, Closure::Added, events)?;
@@ -253,13 +253,13 @@ impl ResponsesDecoder {
                 };
                 self.ensure_item(index, id, expected, events)?;
             }
-            "response.queued"
-            | "response.output_text.annotation.added"
-            | "response.image_generation_call.in_progress"
-            | "response.image_generation_call.generating"
-            | "response.mcp_list_tools.in_progress"
-            | "response.mcp_call.in_progress" => (),
-            _ => return Err(protocol("openai_unknown_stream_event")),
+            _ if ["response", "item", "part", "delta", "error", "output"]
+                .iter()
+                .any(|key| wire.get(key).is_some()) =>
+            {
+                return Err(protocol("openai_unknown_stream_event"));
+            }
+            _ => (),
         }
         Ok(())
     }
@@ -697,19 +697,22 @@ fn same_snapshot(left: &Value, right: &Value) -> bool {
     {
         return false;
     }
-    ["content", "summary"].into_iter().all(|key| {
-        match (left[key].as_array(), right[key].as_array()) {
-            (Some(a), Some(b)) => {
-                a.len() == b.len()
-                    && a.iter().zip(b).all(|(a, b)| {
-                        ["type", "text", "refusal"]
-                            .into_iter()
-                            .all(|field| a[field] == b[field])
-                    })
-            }
-            _ => left[key] == right[key],
+    let key = match left["type"].as_str() {
+        Some("message") => "content",
+        Some("reasoning") => "summary",
+        _ => return true,
+    };
+    match (left[key].as_array(), right[key].as_array()) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    ["type", "text", "refusal"]
+                        .into_iter()
+                        .all(|field| a[field] == b[field])
+                })
         }
-    })
+        _ => left[key] == right[key],
+    }
 }
 
 fn is_native(kind: &str) -> bool {

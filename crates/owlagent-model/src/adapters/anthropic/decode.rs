@@ -176,12 +176,12 @@ impl MessagesDecoder {
         }
     }
 
-    fn start(
+    fn begin_block<'a>(
         &mut self,
         index: usize,
-        value: &Value,
+        value: &'a Value,
         events: &mut Events,
-    ) -> Result<(), SafeFailure> {
+    ) -> Result<&'a str, SafeFailure> {
         if !matches!(self.phase, Phase::Content)
             || index != self.next_block
             || self.active.is_some()
@@ -192,9 +192,24 @@ impl MessagesDecoder {
             return Err(protocol("anthropic_thinking_missing_signature"));
         }
         let kind = identity(value, "type")?;
+        if kind != "text"
+            && let Some(answer) = &mut self.answer
+        {
+            answer.cut(&mut self.parts, events);
+        }
         if !matches!(kind, "thinking" | "redacted_thinking") {
             self.flush_private(events)?;
         }
+        Ok(kind)
+    }
+
+    fn start(
+        &mut self,
+        index: usize,
+        value: &Value,
+        events: &mut Events,
+    ) -> Result<(), SafeFailure> {
+        let kind = self.begin_block(index, value, events)?;
         let block = match kind {
             "text" if self.answer.is_some() => {
                 self.answer.as_mut().expect("answer mode").push(
