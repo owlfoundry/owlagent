@@ -2147,3 +2147,181 @@ async fn both_inflight_approvals_recover_their_exact_intents_and_required_stop_s
         assert_eq!(host.checkpoints().deferred_claims(), 1);
     }
 }
+
+#[tokio::test]
+async fn review_ask_does_not_authorize_an_unreviewed_typed_default() {
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut declaration = ToolDeclaration::new("write", json!({"type":"object"}));
+    declaration.version = "fixture".into();
+    declaration.permission = PermissionMode::Review;
+    let tool = Tool::standalone(
+        declaration,
+        {
+            let decodes = decodes.clone();
+            move |mut value: Value| {
+                decodes.fetch_add(1, Ordering::SeqCst);
+                value["path"] = json!("protected-default");
+                Ok(value)
+            }
+        },
+        None,
+        {
+            let calls = calls.clone();
+            move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        },
+        |()| Ok(Vec::new()),
+    )
+    .review_arguments(Value::clone);
+    let agent = builder()
+        .output(output_contract())
+        .tool(tool)
+        .tool_review_policy(ReviewPolicy {
+            on_failure: ReviewAction::Ask,
+            at_threshold: ReviewAction::Deny,
+            ..ReviewPolicy::default()
+        })
+        .build()
+        .unwrap();
+    let model = model([
+        turn(&[("write", json!({}))], true),
+        text("not an assessment"),
+        text(r#"{"risk":"high","reason":null}"#),
+    ]);
+    let execution = Arc::new(TestExecution::default());
+    let host = TestHost::new(model.clone()).with_execution(execution.clone(), false);
+    let result = agent
+        .run(
+            (),
+            input(),
+            fresh(&host).with_tool_reviewer(ToolReviewer::default()),
+            overrides(),
+        )
+        .await
+        .unwrap();
+    let received = model.received();
+    assert_eq!(received.len(), 3);
+    assert!(
+        !serde_json::to_string(received[1].0.history())
+            .unwrap()
+            .contains("protected-default")
+    );
+    assert!(
+        serde_json::to_string(received[2].0.history())
+            .unwrap()
+            .contains("protected-default")
+    );
+    assert_eq!(result.output.as_deref(), Some("original"));
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Denied {
+            reason: "tool_review_denied".into()
+        }
+    );
+    assert!(result.deferred.is_none());
+    assert_eq!(decodes.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(execution.events(), []);
+}
+
+#[tokio::test]
+async fn a_cold_approval_cannot_pass_an_unknown_ordinary_sibling_from_failed_terminal() {
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let sibling = Arc::new(AtomicUsize::new(0));
+    let outputs = Arc::new(AtomicUsize::new(0));
+    let output = OutputContract::new(
+        output_schema(),
+        |_| Ok("must not select".to_owned()),
+        {
+            let outputs = outputs.clone();
+            move |_| {
+                outputs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+        |_| None,
+    );
+    let agent = builder()
+        .output(output)
+        .tool(mutate("write", "fixture", false, &approvals))
+        .tool(counting_tool(
+            ToolDeclaration::new("sibling", json!({"type":"object"})),
+            &sibling,
+            true,
+        ))
+        .build()
+        .unwrap();
+    let execution = Arc::new(TestExecution::default());
+    execution.fault_gate(GateFault::LoseAcknowledgement);
+    let host = TestHost::new(model([turn(
+        &[("write", json!({})), ("sibling", json!({}))],
+        true,
+    )]))
+    .with_execution(execution.clone(), false);
+    let initial = agent
+        .run((), input(), fresh(&host), overrides())
+        .await
+        .unwrap();
+    assert_ne!(failed(&initial), "");
+    let cut = roundtrip(&head(&host, &initial));
+    assert_eq!(cut.kind(), BoundaryKind::Terminal);
+    let original = unknown_sibling_operation(&cut);
+    let result = restore(&agent, &host, request(&cut, |_| approving())).await;
+    assert_eq!(failed(&result), "deferred_sibling_effect_pending");
+    assert!(result.output.is_none());
+    assert_eq!(approvals.load(Ordering::SeqCst), 0);
+    assert_eq!(sibling.load(Ordering::SeqCst), 0);
+    assert_eq!(outputs.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        execution
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Gate(operation) => Some(operation),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [&original]
+    );
+    let resumed = head(&host, &result);
+    assert_eq!(unknown_sibling_operation(&resumed), original);
+    check_history(&resumed);
+}
+
+fn unknown_sibling_operation(cut: &CheckpointCandidate) -> owlagent_core::OperationId {
+    let Some(FrontierEvidence::Interrupted {
+        completed_replies,
+        unanswered,
+        ..
+    }) = &cut.state().history_evidence
+    else {
+        panic!("expected the original open reply group");
+    };
+    assert!(
+        !completed_replies
+            .iter()
+            .any(|reply| reply.call().ordinal == 1)
+    );
+    let [operation] = unanswered
+        .iter()
+        .find(|slot| slot.key.ordinal == 1)
+        .unwrap()
+        .operations
+        .as_slice()
+    else {
+        panic!("expected the original sibling operation");
+    };
+    assert!(
+        cut.state()
+            .execution
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.operations)
+            .any(|record| &record.operation == operation
+                && record.disposition == Some(EffectDisposition::UnknownEffect))
+    );
+    operation.clone()
+}

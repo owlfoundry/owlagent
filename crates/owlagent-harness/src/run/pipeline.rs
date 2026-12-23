@@ -87,37 +87,31 @@ impl RunDriver {
             };
         }
         let mut risk = None;
+        let mut approval = None;
         if target.permission == PermissionMode::Review {
             match self
                 .review_arguments(live, target, &occurrence, &requested, None)
                 .await?
             {
                 ReviewDecision::Allow(value) => risk = value,
-                ReviewDecision::Stop(ReviewAction::Ask) => {
-                    return self
-                        .prepare_approval(
-                            live,
-                            target,
-                            occurrence,
-                            requested,
-                            None,
-                            ApprovalReason::Review,
-                        )
-                        .await;
+                ReviewDecision::Stop(ReviewAction::Ask) if live.configuration.deferred_tools() => {
+                    approval = Some(ApprovalReason::Review);
                 }
                 ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
             }
         }
-        let asks = match candidate.tool.classify(&requested) {
-            DeferWhen::Continue => false,
-            DeferWhen::Ask if !live.configuration.deferred_tools() => {
-                return Ok(denied(call, "approval_unsupported"));
+        if approval.is_none() {
+            match candidate.tool.classify(&requested) {
+                DeferWhen::Continue => (),
+                DeferWhen::Ask if !live.configuration.deferred_tools() => {
+                    return Ok(denied(call, "approval_unsupported"));
+                }
+                DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
+                DeferWhen::External(contract) => {
+                    return self.prepare_external(live, target, occurrence, requested, &contract);
+                }
             }
-            DeferWhen::Ask => true,
-            DeferWhen::External(contract) => {
-                return self.prepare_external(live, target, occurrence, requested, &contract);
-            }
-        };
+        }
         // The only call to the local schema/typed decoder. `bind` carries that instance of A.
         let Ok(validated) = validate_local(live, target, requested.clone()) else {
             return Ok(PreparedCall::Correct);
@@ -132,32 +126,18 @@ impl RunDriver {
                     .await?
                 {
                     ReviewDecision::Allow(value) => risk = value,
-                    ReviewDecision::Stop(ReviewAction::Ask) => {
-                        return self
-                            .prepare_approval(
-                                live,
-                                target,
-                                occurrence,
-                                requested,
-                                Some(validated),
-                                ApprovalReason::Review,
-                            )
-                            .await;
+                    ReviewDecision::Stop(ReviewAction::Ask)
+                        if live.configuration.deferred_tools() =>
+                    {
+                        approval = Some(ApprovalReason::Review);
                     }
                     ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
                 }
             }
         }
-        if asks {
+        if let Some(reason) = approval {
             return self
-                .prepare_approval(
-                    live,
-                    target,
-                    occurrence,
-                    requested,
-                    Some(validated),
-                    ApprovalReason::Tool,
-                )
+                .prepare_approval(live, target, occurrence, requested, Some(validated), reason)
                 .await;
         }
         let operation = new_operation();

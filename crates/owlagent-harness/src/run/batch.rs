@@ -40,7 +40,6 @@ struct Completion {
     policy: ReplyPolicy,
     position: u64,
     evidence: EffectEvidence,
-    deferred: bool,
 }
 type Pending = FuturesUnordered<ModelFuture<'static, Completion>>;
 
@@ -50,7 +49,7 @@ pub(super) struct FunctionState {
     // An exhausted correction fences new sends, without cancelling any owner or in-flight effect.
     pub(super) stop_dispatch: Arc<AtomicBool>,
     receipts: Vec<u64>,
-    replies: Vec<CallReply>,
+    replies: Vec<(CallReply, bool)>,
     correction: bool,
     stopped: Option<SafeFailure>,
     policy_stop: Option<SafeFailure>,
@@ -331,9 +330,6 @@ impl RunDriver {
                     .await?;
                 let slot = self.unanswered_slot(&call.key)?.clone();
                 let policy = reply_policy(target);
-                let deferred = self.deferred.as_ref().is_some_and(|batch| {
-                    batch.accepted.is_some() && batch.target(&call.key).is_some()
-                });
                 state.pending.push(Box::pin(async move {
                     let (position, evidence) = wait.await;
                     Completion {
@@ -341,7 +337,6 @@ impl RunDriver {
                         policy,
                         position,
                         evidence,
-                        deferred,
                     }
                 }));
                 Ok(())
@@ -395,8 +390,11 @@ impl RunDriver {
         batch: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
         self.persist_policy_stop(batch);
-        for reply in batch.replies.drain(..) {
-            self.settle_reply(reply)?;
+        for (reply, unknown) in batch.replies.drain(..) {
+            // A deferred continuation must reconcile an unknown effect against its original slot.
+            if !unknown || self.deferred.is_none() {
+                self.settle_reply(reply)?;
+            }
         }
         Ok(())
     }
@@ -446,6 +444,9 @@ impl FunctionState {
         {
             for reply in completed_replies {
                 state.correction |= matches!(reply, CallReply::Retry { .. });
+                if super::deferred::unresolved_reply(reply) {
+                    state.stop(unresolved_effect());
+                }
                 state.track_receipt(live, reply);
             }
         }
@@ -545,7 +546,6 @@ impl FunctionState {
             policy,
             position,
             evidence,
-            deferred,
         } = completed;
         let reply = slot_reply(live, slot, Some(&[position]));
         let owner = live
@@ -567,15 +567,13 @@ impl FunctionState {
                 evidence.disposition,
                 EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
             ));
-        if unknown {
+        let reply = if unknown {
             self.stop(unresolved_effect());
-            if !deferred {
-                self.replies.push(reply);
-            }
+            reply
         } else {
-            let reply = self.fold_reply(corrections, &policy, reply);
-            self.replies.push(reply);
-        }
+            self.fold_reply(corrections, &policy, reply)
+        };
+        self.replies.push((reply, unknown));
     }
 
     pub(super) fn stop(&mut self, error: SafeFailure) {

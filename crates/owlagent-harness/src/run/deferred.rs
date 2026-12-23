@@ -900,7 +900,7 @@ impl RunDriver {
     }
 }
 
-fn unresolved_reply(reply: &CallReply) -> bool {
+pub(super) fn unresolved_reply(reply: &CallReply) -> bool {
     matches!(reply, CallReply::Return(part) if matches!(part.disposition,
         CallDisposition::Interrupted { effect: EffectDisposition::Dispatched | EffectDisposition::UnknownEffect, .. }))
 }
