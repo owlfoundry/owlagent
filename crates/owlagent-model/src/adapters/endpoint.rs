@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use owlagent_core::{ProviderOrigin, SafeFailure};
 use reqwest::{Proxy, Url};
@@ -16,6 +16,8 @@ pub struct EndpointPolicy {
     pub allow_loopback_cleartext: bool,
     /// An explicit HTTP(S) proxy. The environment and system proxy settings are ignored.
     pub proxy: Option<String>,
+    /// Host-bound non-secret parameters, e.g. Azure `api-version`. The URL itself cannot contain a query.
+    pub fixed_query: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for EndpointPolicy {
@@ -138,6 +140,12 @@ impl BoundEndpoint {
         {
             return Err(projection_failure("provider_endpoint_denied"));
         }
+        if policy.fixed_query.keys().any(String::is_empty) {
+            return Err(invalid());
+        }
+        if !policy.fixed_query.is_empty() {
+            url.query_pairs_mut().extend_pairs(&policy.fixed_query);
+        }
         Ok(Self {
             target: AuthorizedTarget {
                 url,
@@ -149,10 +157,12 @@ impl BoundEndpoint {
         })
     }
 
-    /// `GenerateContent` requires this fixed protocol query. Endpoint input still cannot supply one.
-    pub(super) fn with_sse_query(mut self) -> Self {
-        self.target.url.set_query(Some("alt=sse"));
-        self
+    pub(super) fn with_sse_query(mut self) -> Result<Self, SafeFailure> {
+        if self.target.url.query_pairs().any(|(key, _)| key == "alt") {
+            return Err(projection_failure("invalid_provider_endpoint"));
+        }
+        self.target.url.query_pairs_mut().append_pair("alt", "sse");
+        Ok(self)
     }
 
     #[cfg(feature = "realtime")]
@@ -163,6 +173,9 @@ impl BoundEndpoint {
         limits: TransportLimits,
     ) -> Result<Self, SafeFailure> {
         let mut endpoint = Self::bind(raw, &route.origin, Transport::WebSocket, policy, limits)?;
+        if policy.fixed_query.contains_key("model") {
+            return Err(projection_failure("invalid_provider_endpoint"));
+        }
         set_live_model(&mut endpoint.target.url, &route.model_id);
         Ok(endpoint)
     }
@@ -193,13 +206,18 @@ fn host_ceiling(candidate: &str, target: &Url) -> bool {
     })
 }
 
-pub(super) fn scoped_client(policy: &EndpointPolicy) -> Result<reqwest::Client, SafeFailure> {
+pub(super) fn scoped_client(
+    policy: &EndpointPolicy,
+    transport: Transport,
+) -> Result<reqwest::Client, SafeFailure> {
     let invalid = || projection_failure("unsupported_transport_policy");
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .no_proxy()
-        .http1_only();
+        .no_proxy();
+    if transport == Transport::WebSocket {
+        builder = builder.http1_only();
+    }
     if let Some(proxy) = &policy.proxy {
         let url = Url::parse(proxy).map_err(|_| invalid())?;
         if !matches!(url.scheme(), "http" | "https")

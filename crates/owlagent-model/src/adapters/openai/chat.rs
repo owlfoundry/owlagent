@@ -23,7 +23,6 @@ pub(super) struct ChatDecoder {
     tools_by_index: BTreeMap<usize, usize>,
     tools: Vec<Tool>,
     finish: Option<FinishReason>,
-    tail_usage: bool,
 }
 
 #[derive(Default)]
@@ -46,7 +45,6 @@ impl ChatDecoder {
             tools_by_index: BTreeMap::new(),
             tools: Vec::new(),
             finish: None,
-            tail_usage: false,
         }
     }
 
@@ -57,10 +55,6 @@ impl ChatDecoder {
         }
         let choices = list(value, "choices")?;
         if choices.is_empty() {
-            if self.finish.is_none() || self.tail_usage || value["usage"].is_null() {
-                return Err(protocol("openai_unexpected_chat_usage_frame"));
-            }
-            self.tail_usage = true;
             return Ok(());
         }
         if choices.len() != 1 || index(&choices[0], "index")? != 0 || self.finish.is_some() {
@@ -79,7 +73,9 @@ impl ChatDecoder {
                         FinishReason::Stop
                     }
                 }
-                Some("tool_calls") if !self.tools.is_empty() => FinishReason::ToolRequest,
+                Some("stop" | "tool_calls" | "function_call") if !self.tools.is_empty() => {
+                    FinishReason::ToolRequest
+                }
                 Some("length") => FinishReason::OutputLimit,
                 Some("context_length_exceeded" | "context_window_exceeded") => {
                     FinishReason::ContextExhausted
@@ -188,12 +184,18 @@ impl ChatDecoder {
             position
         });
         let tool = &mut self.tools[slot];
-        if wire.get("id").is_some_and(|value| !value.is_null()) {
-            tool.id.push_str(field(wire, "id")?);
-        }
         let function = &wire["function"];
-        if function.get("name").is_some_and(|value| !value.is_null()) {
-            tool.name.push_str(field(function, "name")?);
+        let id = (!wire["id"].is_null())
+            .then(|| field(wire, "id"))
+            .transpose()?;
+        let name = (!function["name"].is_null())
+            .then(|| field(function, "name"))
+            .transpose()?;
+        let repeated_pair = matches!((id, name), (Some(id), Some(name))
+            if !id.is_empty() && !name.is_empty() && tool.id == id && tool.name == name);
+        if !repeated_pair {
+            tool.id.push_str(id.unwrap_or_default());
+            tool.name.push_str(name.unwrap_or_default());
         }
         if function
             .get("arguments")

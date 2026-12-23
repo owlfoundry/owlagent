@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use reqwest::{
     Response, StatusCode,
     header::{AUTHORIZATION, HeaderMap, WWW_AUTHENTICATE},
@@ -114,55 +116,120 @@ fn preserve_observation_fields(body: &mut Map<String, Value>, chat: bool) {
     }
 }
 
-/// RFC 6750 §3: accept one unambiguous Bearer challenge naming `invalid_token`.
-/// Unsupported or ambiguous challenge syntax leaves dispatch unresolved.
+/// Require agreement among every Bearer challenge, without interpreting other schemes.
 fn invalid_token_challenge(headers: &HeaderMap) -> bool {
-    const ERROR: u8 = 1;
-    let mut values = headers.get_all(WWW_AUTHENTICATE).iter();
-    let Some((scheme, params)) = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
+    let Ok(values) = headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .map(|value| value.to_str())
+        .collect::<Result<Vec<_>, _>>()
     else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("Bearer") || values.next().is_some() {
-        return false;
-    }
-    let mut seen = 0_u8;
-    for param in params.split(',') {
-        let Some((key, value)) = param.trim().split_once('=') else {
-            return false;
-        };
-        let Some(value) = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-        else {
-            return false;
-        };
-        if value.contains(['"', '\\']) {
+    // Repeated list fields are equivalent to one comma-separated value (RFC 9110).
+    let values = values.join(",");
+    let mut found = false;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut members = values
+        .split(|ch| {
+            if escaped {
+                escaped = false;
+            } else if quoted && ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else if ch == ',' && !quoted {
+                return true;
+            }
+            false
+        })
+        .map(str::trim)
+        .filter(|member| !member.is_empty())
+        .peekable();
+    while let Some(member) = members.next() {
+        let scheme_end = member
+            .bytes()
+            .position(|byte| !token_char(byte))
+            .unwrap_or(member.len());
+        let (scheme, rest) = member.split_at(scheme_end);
+        let bearer = scheme.eq_ignore_ascii_case("Bearer");
+        let mut seen = BTreeSet::new();
+        let mut invalid_token = false;
+        if bearer
+            && (!rest.starts_with(' ')
+                || !bearer_param(rest.trim_start_matches(' '), &mut seen, &mut invalid_token))
+        {
             return false;
         }
-        let flag = match key.to_ascii_lowercase().as_str() {
-            "error" if value == "invalid_token" => ERROR,
-            "realm" => 1 << 1,
-            "error_description" => 1 << 2,
-            "error_uri" => 1 << 3,
-            "scope" => 1 << 4,
-            _ => return false,
-        };
-        if seen & flag != 0 {
-            return false;
+        // A token followed by '=' is another auth-param, not a new scheme.
+        while let Some(param) = members.next_if(|member| {
+            member
+                .split_once('=')
+                .is_some_and(|(key, _)| http_token(key.trim_end()))
+        }) {
+            if bearer && !bearer_param(param, &mut seen, &mut invalid_token) {
+                return false;
+            }
         }
-        seen |= flag;
+        if bearer {
+            if !invalid_token {
+                return false;
+            }
+            found = true;
+        }
     }
-    seen & ERROR != 0
+    found && !quoted
 }
 
-// Typed decoding rejects duplicate and unrecognized fields. In particular, even
-// explicit zero usage prevents an authentication-only proof.
+fn bearer_param(param: &str, seen: &mut BTreeSet<String>, invalid_token: &mut bool) -> bool {
+    let Some((key, value)) = param.split_once('=') else {
+        return false;
+    };
+    let key = key.trim_end().to_ascii_lowercase();
+    if !http_token(&key) || !seen.insert(key.clone()) {
+        return false;
+    }
+    let Some((value, rest)) = auth_param(value.trim_start()) else {
+        return false;
+    };
+    if key == "error" {
+        *invalid_token = value == "invalid_token";
+    }
+    rest.trim().is_empty()
+}
+
+fn http_token(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(token_char)
+}
+
+fn token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+fn auth_param(input: &str) -> Option<(String, &str)> {
+    if let Some(quoted) = input.strip_prefix('"') {
+        let mut escaped = false;
+        let mut value = String::new();
+        for (i, ch) in quoted.char_indices() {
+            match ch {
+                '\\' if !escaped => {
+                    escaped = true;
+                    continue;
+                }
+                '"' if !escaped => return Some((value, &quoted[i + 1..])),
+                ch if ch.is_ascii_control() && ch != '\t' => return None,
+                ch => value.push(ch),
+            }
+            escaped = false;
+        }
+        None
+    } else {
+        http_token(input).then(|| (input.to_owned(), ""))
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AuthenticationEnvelope {
     error: AuthenticationRejection,
 }
@@ -175,7 +242,6 @@ enum AuthenticationRejection {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AuthenticationDetails {
     code: Option<String>,
     #[serde(rename = "type")]
@@ -191,9 +257,11 @@ struct AuthenticationDetails {
 }
 
 fn authentication_envelope(value: &Value, bytes: &[u8]) -> bool {
-    if !value
-        .get("error")
-        .is_some_and(|error| error.is_string() || error.is_object())
+    // Serde also accepts positional arrays for structs; these are not OAuth error objects.
+    if !matches!(
+        value.get("error"),
+        Some(Value::String(_) | Value::Object(_))
+    ) || !rejection::non_consumption_envelope(bytes)
     {
         return false;
     }

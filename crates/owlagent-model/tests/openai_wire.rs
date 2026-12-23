@@ -849,16 +849,20 @@ async fn reused_websocket_rejects_late_frames_from_the_previous_generation() {
 async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
     let delta = |message| json!({"id":"chat_1","model":"served-chat","choices":[{"index":0,"delta":message,"finish_reason":null}]});
     let fragments = [
+        json!({"choices":[],"prompt_filter_results":[{"prompt_index":0}]}),
         delta(
-            json!({"tool_calls":[{"index":9,"id":"call_","function":{"name":"fir","arguments":"{\"a\":"}}],"reasoning_content":"private"}),
+            json!({"tool_calls":[{"index":9,"id":"call_","function":{"name":"re","arguments":"{\"a\":"}}],"reasoning_content":"private"}),
         ),
         delta(
             json!({"tool_calls":[{"index":1,"id":"call_second","function":{"name":"second","arguments":"?"}}]}),
         ),
         delta(
-            json!({"tool_calls":[{"index":9,"id":"first","function":{"name":"st","arguments":"1}"}}]}),
+            json!({"tool_calls":[{"index":9,"id":"first","function":{"name":"re","arguments":"1}"}}]}),
         ),
-        json!({"id":"chat_1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        delta(json!({"tool_calls":[{"index":9,"function":{"name":"ad"}}]})),
+        delta(json!({"tool_calls":[{"index":9,"id":"call_first","function":{"name":"reread"}}]})),
+        json!({"choices":[]}),
+        json!({"id":"chat_1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
         json!({"id":"chat_1","choices":[],"service_tier":"priority","usage":{"prompt_tokens":30,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}}),
     ];
     let wire = Wire::new([
@@ -874,12 +878,15 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
     .await;
     let model = OpenAiChatCompletions::bind(
         profile("requested"),
-        &wire.http("/v1/chat/completions"),
+        &wire.http("/openai/deployments/work/chat/completions"),
         ChatCompletionsOptions {
             private_reasoning_field: Some("reasoning_content".into()),
             ..ChatCompletionsOptions::default()
         },
-        &policy(),
+        &EndpointPolicy {
+            fixed_query: [("api-version".into(), "2024-10-21".into())].into(),
+            ..policy()
+        },
         TransportLimits::default(),
         auth(),
     )
@@ -891,7 +898,7 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
             1,
             &history(),
             ProjectionOptions {
-                tools: vec![tool("first"), tool("second")],
+                tools: vec![tool("reread"), tool("second")],
                 ..options()
             },
         )
@@ -910,19 +917,24 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
         "priority"
     );
     assert_eq!(candidate.usage.counts.cache_read_tokens, Some(3));
+    assert_eq!(candidate.finish_reason, FinishReason::ToolRequest);
+    assert_eq!(
+        http_requests(&wire)[0].line,
+        "POST /openai/deployments/work/chat/completions?api-version=2024-10-21 HTTP/1.1"
+    );
     assert!(matches!(
         &candidate.parts[0],
         ResponsePart::PrivateReasoning(_)
     ));
     assert!(
-        matches!(&candidate.parts[1],ResponsePart::ToolCall(call) if call.key.ordinal==0 && call.tool_name=="first" && call.provider_call_id.as_deref()==Some("call_first") && call.arguments==Some(CallArguments::Json(json!({"a":1}))))
+        matches!(&candidate.parts[1],ResponsePart::ToolCall(call) if call.key.ordinal==0 && call.tool_name=="reread" && call.provider_call_id.as_deref()==Some("call_first") && call.arguments==Some(CallArguments::Json(json!({"a":1}))))
     );
     assert!(
         matches!(&candidate.parts[2],ResponsePart::ToolCall(call) if call.key.ordinal==1 && call.tool_name=="second" && call.arguments==Some(CallArguments::InvalidRaw("?".into())))
     );
     let sent = http_requests(&wire)[0].json();
     assert_eq!(sent["n"], 1);
-    assert_eq!(sent["tools"][0]["function"]["name"], "first");
+    assert_eq!(sent["tools"][0]["function"]["name"], "reread");
     assert_eq!(sent["stream_options"]["include_usage"], true);
     let eof = model
         .stream(req(), &admission, CancellationToken::new())
@@ -2643,4 +2655,190 @@ async fn gateway_error_keeps_structured_native_usage_without_exposing_a_stream()
     assert!(
         matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(observed) if observed == evidence.as_ref()))
     );
+}
+
+#[tokio::test]
+async fn responses_ignores_progress_and_accepts_terminal_snapshot_extensions() {
+    let item = json!({"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"kept"}]});
+    let mut final_item = item.clone();
+    final_item["content"][0]["annotations"] = json!([]);
+    final_item["content"][0]["logprobs"] = json!([]);
+    let reasoning = json!({"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"summary"}]});
+    let mut final_reasoning = reasoning.clone();
+    final_reasoning["content"] = json!([]);
+    let mut queued = created();
+    queued["type"] = json!("response.queued");
+    queued["response"]["status"] = json!("queued");
+    let mut end = completed();
+    end["response"]["output"] = json!([final_item, final_reasoning]);
+    let wire = Wire::new([Action::sse(vec![
+        sse(&json!({"type":"response.queued"})),
+        sse(&queued),
+        sse(&created()),
+        sse(&json!({"type":"keepalive"})),
+        sse(&json!({"type":"response.output_text.annotation.added","annotation":{"type":"url_citation"}})),
+        sse(&json!({"type":"response.image_generation_call.completed","output_index":2,"item_id":"img_1"})),
+        sse(&json!({"type":"response.mcp_call.completed"})),
+        sse(&json!({"type":"response.mcp_list_tools.completed"})),
+        sse(&json!({"type":"response.code_interpreter_call.interpreting"})),
+        sse(&json!({"type":"response.image_generation_call.generating"})),
+        sse(&json!({"type":"response.output_item.done","output_index":0,"item":item})),
+        sse(&json!({"type":"response.output_item.done","output_index":1,"item":reasoning})),
+        sse(&end),
+    ]), Action::sse(vec![sse(&created()), sse(&json!({"type":"future_delta","delta":"uninterpreted"}))])])
+    .await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    let result = model
+        .stream(
+            request(model.profile(), 1),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(candidate) = result.disposition else {
+        panic!("{result:?}");
+    };
+    assert!(
+        matches!(&candidate.parts[..], [ResponsePart::Content(Content::Text(text)), ResponsePart::ReasoningSummary { text: summary, .. }] if text == "kept" && summary == "summary")
+    );
+    assert_eq!(result.evidence.native_effects, []);
+    let outcome = model
+        .stream(
+            request(model.profile(), 1),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(outcome.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == "openai_unknown_stream_event")
+    );
+}
+
+#[tokio::test]
+async fn only_unconsumed_http_429_and_503_qualify_as_availability_rejections() {
+    let html = |status| Action::Http {
+        status,
+        headers: vec![("content-type".into(), "text/html".into())],
+        chunks: vec!["<!DOCTYPE html><html>Unavailable</html>".into()],
+    };
+    let text = |status, body: &'static str| Action::Http {
+        status,
+        headers: vec![("content-type".into(), "text/plain".into())],
+        chunks: vec![body.into()],
+    };
+    let quota = json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}});
+    let wire = Wire::new([
+        Action::json_error(429, &json!({"error":{"code":null,"type":"rate_limit_error"}})),
+        html(503),
+        html(429),
+        text(503, "no healthy upstream"),
+        text(429, "Too Many Requests"),
+        Action::json_error(429, &quota),
+        Action::json_error(503, &quota),
+        html(502),
+        html(504),
+        Action::json_error(503, &json!({"error":{"code":null},"usage":{"input_tokens":3}})),
+        Action::json_error(429, &json!({"error":{"code":null},"output":[{"type":"web_search_call","id":"search","status":"completed"}]})),
+        text(503, "{"),
+        Action::json_error(503, &json!({"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}})),
+        Action::json_error(503, &json!({"type":"response.web_search_call.completed","output_index":0,"item_id":"ws_1"})),
+        text(503, r#"{"error":{"details":[{"code":1,"code":2}]}}"#),
+        Action::json_error(429, &json!({"error":{"details":[{"type":"response.in_progress"}]}})),
+    ]).await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    for index in 0..16 {
+        let admission = Admission::default();
+        let result = model
+            .stream(
+                request(model.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await;
+        if index < 7 {
+            let error = result.unwrap_err();
+            assert_eq!(error.failure.code, "openai_unavailable");
+            assert_eq!(
+                error.evidence.unwrap().dispatch,
+                DispatchEvidence::NotDispatched
+            );
+        } else {
+            let evidence = match result {
+                Err(error) => *error.evidence.unwrap(),
+                Ok(stream) => {
+                    let outcome = stream.collect().await;
+                    assert!(matches!(
+                        outcome.disposition,
+                        StreamDisposition::Interrupted { .. }
+                    ));
+                    outcome.evidence
+                }
+            };
+            assert_ne!(evidence.dispatch, DispatchEvidence::NotDispatched);
+            if index == 9 {
+                assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+            }
+            if index == 10 {
+                assert_eq!(evidence.native_effects.len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mislabeled_sse_and_bom_json_never_allow_availability_fallback() {
+    let sse = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":3}}}\n\n";
+    let bom = "\u{feff} {\"usage\":{\"input_tokens\":3}}";
+    let cases = [
+        (429, sse),
+        (503, sse),
+        (429, bom),
+        (503, bom),
+        (503, "\u{feff}[{"),
+        (503, "unavailable\n  event: response.created"),
+        (503, "unavailable\n  id: r"),
+        (503, "unavailable\nretry: 1"),
+        (503, "unavailable\n  : heartbeat"),
+    ];
+    let primary = Wire::new(cases.map(|(status, body)| Action::Http {
+        status,
+        headers: vec![("content-type".into(), "text/plain".into())],
+        chunks: vec![body.into()],
+    }))
+    .await;
+    let alternate = Wire::new([simple()]).await;
+    let fallback = ModelFallback::new(
+        Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
+        [Arc::new(responses(
+            &alternate,
+            "alternate",
+            ResponsesOptions::default(),
+        )) as Arc<dyn Model>],
+        &projector(history(), options()),
+    )
+    .unwrap();
+    for attempt in 1..=cases.len() {
+        let admission = Admission::default();
+        let error = fallback
+            .stream(
+                request(fallback.profile(), 1),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_ne!(
+            error.evidence.unwrap().dispatch,
+            DispatchEvidence::NotDispatched
+        );
+        assert_eq!(admission.calls(), 1);
+        assert_eq!(http_requests(&primary).len(), attempt);
+        assert_eq!(alternate.accepts(), 0);
+    }
 }

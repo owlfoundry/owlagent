@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use owlagent_core::{
     Content, MediaSource, Message, ModelResponse, ResponsePart, SafeFailure, ThoughtSignaturePart,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -367,7 +368,19 @@ fn assistant<'a>(
         let original_index = historical_wire_index;
         historical_wire_index += 1;
         if let Some(&(signature_index, signature)) = signature {
-            if let Some(signed) = signed_part(original_index, &value, signature)? {
+            let signed = if let Some((binding, count)) = answer_group(signature, original_index) {
+                historical_wire_index = original_index + count;
+                if let Some(fragments) =
+                    signed_answer(original_index, count, part, binding, signature)?
+                {
+                    result.extend(fragments);
+                    continue;
+                }
+                None
+            } else {
+                signed_part(original_index, &value, signature)?
+            };
+            if let Some(signed) = signed {
                 value = signed;
             } else if required(prepared, message, signature_index)
                 || required(prepared, message, index)
@@ -378,26 +391,36 @@ fn assistant<'a>(
             }
         }
         if let Some(call) = call {
-            let mut id = call.id.map(str::to_owned);
-            if options.require_function_ids && id.is_none() {
-                if value["thoughtSignature"].is_string() {
-                    return Err(projection_failure("google_signed_call_without_required_id"));
-                }
-                let generated = call.generated_id();
-                value["functionCall"]["id"] = json!(generated);
-                id = Some(generated);
-            }
-            if id
-                .as_ref()
-                .is_some_and(|id| id.is_empty() || !ids.insert(id.clone()))
-            {
-                return Err(projection_failure("ambiguous_tool_call_id"));
-            }
+            let id = function_id(options, &call, &mut value, &mut ids)?;
             pending.push((call, id));
         }
         result.push(value);
     }
     Ok(result)
+}
+
+fn function_id(
+    options: &GenerateContentOptions,
+    call: &Call<'_>,
+    value: &mut Value,
+    ids: &mut BTreeSet<String>,
+) -> Result<Option<String>, SafeFailure> {
+    let mut id = call.id.map(str::to_owned);
+    if options.require_function_ids && id.is_none() {
+        if value["thoughtSignature"].is_string() {
+            return Err(projection_failure("google_signed_call_without_required_id"));
+        }
+        let generated = call.generated_id();
+        value["functionCall"]["id"] = json!(generated);
+        id = Some(generated);
+    }
+    if id
+        .as_ref()
+        .is_some_and(|id| id.is_empty() || !ids.insert(id.clone()))
+    {
+        return Err(projection_failure("ambiguous_tool_call_id"));
+    }
+    Ok(id)
 }
 
 fn signed_part(
@@ -422,7 +445,11 @@ fn signed_part(
         signed["thought"] = json!(false);
     }
     signed["thoughtSignature"] = json!(signature);
-    Ok((*binding == signature_binding(original_index, &signed)?).then_some(signed))
+    let wire = binding["wire_start"]
+        .as_u64()
+        .and_then(|wire| usize::try_from(wire).ok())
+        .unwrap_or(original_index);
+    Ok((*binding == signature_binding(wire, original_index, &signed)?).then_some(signed))
 }
 
 fn signatures<'a>(
@@ -444,9 +471,119 @@ fn signatures<'a>(
     Ok(signatures)
 }
 
-pub(super) fn signature_binding(index: usize, value: &Value) -> Result<Value, SafeFailure> {
-    let digest = projection_digest(b"owlagent:google-thought-signature:v1\0", &(index, value))?;
-    Ok(
-        json!({"digest":digest, "omit_text":value.get("text").is_none(), "explicit_false":value["thought"] == false}),
-    )
+pub(super) fn signature_binding(
+    wire: usize,
+    slot: usize,
+    value: &Value,
+) -> Result<Value, SafeFailure> {
+    if wire == slot {
+        let digest = projection_digest(b"owlagent:google-thought-signature:v1\0", &(slot, value))?;
+        Ok(
+            json!({"digest":digest, "omit_text":value.get("text").is_none(), "explicit_false":value["thought"] == false}),
+        )
+    } else {
+        // An unsigned text group before this part was compacted in public history.
+        let digest = projection_digest(
+            b"owlagent:google-thought-signature:slot:v1\0",
+            &(wire, slot, value),
+        )?;
+        Ok(
+            json!({"digest":digest, "wire_start":wire, "omit_text":value.get("text").is_none(), "explicit_false":value["thought"] == false}),
+        )
+    }
+}
+
+pub(super) fn answer_binding(
+    wire: usize,
+    slot: usize,
+    count: usize,
+    content: &Content,
+    raw: &[u8],
+) -> Result<Value, SafeFailure> {
+    let digest = projection_digest(
+        b"owlagent:google-signed-answer:v2\0",
+        &(wire, slot, count, content, raw),
+    )?;
+    Ok(json!({"digest":digest, "wire_start":wire, "part_count":count}))
+}
+
+/// Only these wire fields belong to a grouped public answer replay artifact.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AnswerFragment {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought: Option<bool>,
+    #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl AnswerFragment {
+    pub(super) fn text(fragments: &[Self]) -> String {
+        fragments
+            .iter()
+            .filter_map(|part| part.text.as_deref())
+            .collect()
+    }
+}
+
+fn answer_group(signature: &ThoughtSignaturePart, slot: usize) -> Option<(&Value, usize)> {
+    let binding = signature.annotations.get(REPLAY_BINDING)?;
+    let count = usize::try_from(binding["part_count"].as_u64()?).ok()?;
+    // The annotations can be edited. Leave room to advance subsequent slots.
+    (count > 0 && slot.checked_add(count)? < usize::MAX / 2).then_some((binding, count))
+}
+
+fn signed_answer(
+    slot: usize,
+    count: usize,
+    part: &ResponsePart,
+    binding: &Value,
+    signature: &ThoughtSignaturePart,
+) -> Result<Option<Vec<Value>>, SafeFailure> {
+    let ResponsePart::Content(content) = part else {
+        return Ok(None);
+    };
+    let Some(wire) = binding["wire_start"]
+        .as_u64()
+        .and_then(|wire| usize::try_from(wire).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(raw) = private(&signature.signature) else {
+        return Ok(None);
+    };
+    if *binding != answer_binding(wire, slot, count, content, raw.as_bytes())? {
+        return Ok(None);
+    }
+    let Some(fragments) = serde_json::from_str::<Vec<AnswerFragment>>(raw)
+        .ok()
+        .filter(|fragments| fragments.len() == count)
+    else {
+        return Ok(None);
+    };
+    let text = AnswerFragment::text(&fragments);
+    let matches_content = match content {
+        Content::Text(public) => *public == text,
+        Content::Structured { value, .. } => {
+            serde_json::from_str::<Value>(&text).is_ok_and(|raw| raw == *value)
+        }
+        _ => false,
+    };
+    if !matches_content
+        || fragments
+            .iter()
+            .any(|part| part.thought == Some(true) || part.signature.as_deref() == Some(""))
+    {
+        return Ok(None);
+    }
+    fragments
+        .into_iter()
+        .map(|fragment| {
+            serde_json::to_value(fragment)
+                .map_err(|_| projection_failure("required_replay_unavailable"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }

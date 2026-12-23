@@ -13,7 +13,10 @@ use crate::{
 };
 
 use super::super::{
-    generate::{Decoder, Events, Parts, count, identity, metadata, optional_text, terminal, text},
+    generate::{
+        Decoder, Events, JsonAnswer, Parts, count, identity, metadata, optional_text, terminal,
+        text,
+    },
     history::call_kind,
 };
 use super::{PublicEncryptedBlock, lower::group_binding};
@@ -24,6 +27,8 @@ pub(super) struct MessagesDecoder {
     active: Option<Block>,
     parts: Parts,
     output: OutputRequirement,
+    answer: Option<JsonAnswer>,
+    unsigned_thinking: bool,
     private: Vec<PrivateBlock>,
     public_encrypted: Option<PublicEncryptedBlock>,
     response: ResponseId,
@@ -52,6 +57,7 @@ struct PrivateBlock {
 
 enum Block {
     Text(PartId),
+    Answer,
     Tool {
         part: PartId,
         input: Value,
@@ -83,6 +89,8 @@ impl MessagesDecoder {
             parts: Parts::default(),
             private: Vec::new(),
             output: dispatch.prepared.output().clone(),
+            answer: JsonAnswer::new(dispatch.prepared.output()),
+            unsigned_thinking: false,
             public_encrypted,
             response: dispatch.binding.response.clone(),
             call_ordinal: 0,
@@ -168,23 +176,49 @@ impl MessagesDecoder {
         }
     }
 
-    fn start(
+    fn begin_block<'a>(
         &mut self,
         index: usize,
-        value: &Value,
+        value: &'a Value,
         events: &mut Events,
-    ) -> Result<(), SafeFailure> {
+    ) -> Result<&'a str, SafeFailure> {
         if !matches!(self.phase, Phase::Content)
             || index != self.next_block
             || self.active.is_some()
         {
             return Err(protocol("anthropic_block_out_of_order"));
         }
+        if self.unsigned_thinking {
+            return Err(protocol("anthropic_thinking_missing_signature"));
+        }
         let kind = identity(value, "type")?;
+        if kind != "text"
+            && let Some(answer) = &mut self.answer
+        {
+            answer.cut(&mut self.parts, events);
+        }
         if !matches!(kind, "thinking" | "redacted_thinking") {
             self.flush_private(events)?;
         }
+        Ok(kind)
+    }
+
+    fn start(
+        &mut self,
+        index: usize,
+        value: &Value,
+        events: &mut Events,
+    ) -> Result<(), SafeFailure> {
+        let kind = self.begin_block(index, value, events)?;
         let block = match kind {
+            "text" if self.answer.is_some() => {
+                self.answer.as_mut().expect("answer mode").push(
+                    text(value, "text")?,
+                    &mut self.parts,
+                    events,
+                );
+                Block::Answer
+            }
             "text" => {
                 let initial = text(value, "text")?;
                 let id = self.parts.start(PartKind::Text, events);
@@ -282,6 +316,14 @@ impl MessagesDecoder {
             (Block::Text(id), "text_delta") => {
                 delta(events, *id, PartDelta::Text(text(value, "text")?.into()));
             }
+            (Block::Answer, "text_delta") => {
+                self.answer.as_mut().expect("answer mode").push(
+                    text(value, "text")?,
+                    &mut self.parts,
+                    events,
+                );
+            }
+            (Block::Text(_) | Block::Answer, "citations_delta") => (),
             (
                 Block::Tool {
                     part,
@@ -356,7 +398,8 @@ impl MessagesDecoder {
                 signature,
             } => {
                 if signature.is_empty() {
-                    return Err(protocol("anthropic_thinking_missing_signature"));
+                    self.unsigned_thinking = true;
+                    return Ok(());
                 }
                 let thinking = std::iter::once(initial.as_str())
                     .chain(deltas.iter().map(String::as_str))
@@ -387,7 +430,7 @@ impl MessagesDecoder {
                 }
                 end(events, part, Some(PartValue::Json(value)));
             }
-            Block::ClosedValue => (),
+            Block::Answer | Block::ClosedValue => (),
         }
         Ok(())
     }
@@ -462,6 +505,20 @@ impl MessagesDecoder {
 
 impl Decoder for MessagesDecoder {
     fn evidence(&mut self, value: &Value, events: &mut Events) -> Result<(), SafeFailure> {
+        if !matches!(
+            value["type"].as_str(),
+            Some(
+                "message_start"
+                    | "message_delta"
+                    | "message_stop"
+                    | "content_block_start"
+                    | "content_block_delta"
+                    | "content_block_stop"
+                    | "error"
+            )
+        ) {
+            return Ok(());
+        }
         let mut native = Vec::new();
         if let Some(blocks) = value["message"]["content"].as_array() {
             for block in blocks {
@@ -489,7 +546,13 @@ impl Decoder for MessagesDecoder {
                 .or_else(|| value["message"]["usage"]["service_tier"].as_str())
                 .map(ServiceTier::new),
         };
-        metadata(events, update, usage, &mut self.usage_position, native);
+        metadata(
+            events,
+            update,
+            usage.map(|report| report.normalize()),
+            &mut self.usage_position,
+            native,
+        );
         invalid.map_or(Ok(()), Err)
     }
 
@@ -525,13 +588,24 @@ impl Decoder for MessagesDecoder {
             "content_block_start" => self.start(index(value)?, &value["content_block"], events)?,
             "content_block_delta" => self.delta(index(value)?, &value["delta"], events)?,
             "content_block_stop" => self.stop(index(value)?, events)?,
-            "message_delta"
-                if self.active.is_none()
-                    && matches!(self.phase, Phase::Content | Phase::Delta(_)) =>
-            {
+            "message_delta" if matches!(self.phase, Phase::Content | Phase::Delta(_)) => {
+                let reason = optional_text(&value["delta"], "stop_reason")?
+                    .map(finish)
+                    .transpose()?;
+                if self.active.is_some() {
+                    if reason == Some(FinishReason::OutputLimit)
+                        && matches!(&self.active, Some(Block::Thinking { signature, .. }) if signature.is_empty())
+                    {
+                        self.stop(self.next_block, events)?;
+                    } else {
+                        return Err(protocol("anthropic_event_out_of_order"));
+                    }
+                }
                 self.flush_private(events)?;
-                if let Some(reason) = optional_text(&value["delta"], "stop_reason")? {
-                    let reason = finish(reason)?;
+                if let Some(reason) = reason {
+                    if self.unsigned_thinking && reason != FinishReason::OutputLimit {
+                        return Err(protocol("anthropic_thinking_missing_signature"));
+                    }
                     if matches!(self.phase, Phase::Delta(previous) if previous != reason) {
                         return Err(protocol("anthropic_conflicting_stop_reason"));
                     }
@@ -542,15 +616,27 @@ impl Decoder for MessagesDecoder {
                 let Phase::Delta(reason) = self.phase else {
                     return Err(protocol("anthropic_missing_stop_reason"));
                 };
+                if let Some(answer) = &mut self.answer {
+                    answer.finish(reason, &mut self.parts, events)?;
+                }
                 self.phase = Phase::Done;
                 terminal(events, reason);
             }
-            _ => return Err(protocol("anthropic_event_out_of_order")),
+            "message_start" | "message_delta" => {
+                return Err(protocol("anthropic_event_out_of_order"));
+            }
+            _ if ["message", "content_block", "delta", "usage", "error"]
+                .into_iter()
+                .any(|field| !value[field].is_null()) =>
+            {
+                return Err(protocol("anthropic_event_out_of_order"));
+            }
+            _ => (),
         }
         Ok(())
     }
 
-    fn eof(&self, _: &mut Events) -> Result<(), SafeFailure> {
+    fn eof(&mut self, _: &mut Events) -> Result<(), SafeFailure> {
         Err(protocol("anthropic_missing_message_stop"))
     }
 }

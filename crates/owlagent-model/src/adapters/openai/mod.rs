@@ -90,7 +90,7 @@ pub struct ResponsesOptions {
 
 pub struct OpenAiResponses {
     common: Connection,
-    websocket: Option<BoundEndpoint>,
+    websocket: Option<(BoundEndpoint, Client)>,
     lane: Arc<WsLane>,
     options: ResponsesOptions,
 }
@@ -122,7 +122,7 @@ impl Connection {
         )?;
         Ok(Self {
             profile,
-            client: scoped_client(policy)?,
+            client: scoped_client(policy, Transport::Http)?,
             http,
             auth,
         })
@@ -179,13 +179,18 @@ impl Connection {
                 status,
                 StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
             );
+            let streaming = is_sse(&response);
             let data = read_error(response, self.http.limits.error_bytes, io)
                 .await
                 .map_err(after_send)?;
             let mut body = serde_json::from_slice::<Value>(&data).ok();
-            let rejection = body
-                .as_ref()
-                .and_then(|body| rejection::classify(Some(status), body, lowered));
+            let rejection =
+                if !streaming && rejection::http_availability(status, body.as_ref(), &data) {
+                    Some(Rejection::Availability)
+                } else {
+                    body.as_ref()
+                        .and_then(|body| rejection::classify(Some(status), body, lowered))
+                };
             if matches!(rejection, Some(Rejection::InputCount { .. }))
                 && let Some(conversation) = conversation
             {
@@ -252,13 +257,16 @@ impl OpenAiResponses {
             .take()
             .as_deref()
             .map(|url| {
-                BoundEndpoint::bind(
-                    url,
-                    &common.profile.route.origin,
-                    Transport::WebSocket,
-                    policy,
-                    limits,
-                )
+                Ok::<_, SafeFailure>((
+                    BoundEndpoint::bind(
+                        url,
+                        &common.profile.route.origin,
+                        Transport::WebSocket,
+                        policy,
+                        limits,
+                    )?,
+                    scoped_client(policy, Transport::WebSocket)?,
+                ))
             })
             .transpose()?;
         if options.transport == ResponsesTransport::PreferWsAllowHttp
@@ -266,7 +274,7 @@ impl OpenAiResponses {
                 || common.profile.capabilities.websocket != Support::Yes
                 || websocket
                     .as_ref()
-                    .is_none_or(|ws| ws.target.url != common.http.target.url))
+                    .is_none_or(|(ws, _)| ws.target.url != common.http.target.url))
         {
             return Err(projection_failure("invalid_transport_fallback_binding"));
         }
@@ -334,6 +342,7 @@ impl OpenAiResponses {
                     .websocket
                     .as_ref()
                     .ok_or_else(|| projection_failure("unsupported_transport"))?
+                    .0
                     .target
             }
             Transport::InMemory => return Err(projection_failure("unsupported_transport")),
@@ -453,7 +462,7 @@ impl OpenAiResponses {
         owned: &HeaderMap,
         attempt: &mut ReplayAttempt,
     ) -> Result<Wire, DispatchError> {
-        let endpoint = self
+        let (endpoint, client) = self
             .websocket
             .as_ref()
             .ok_or_else(|| before_send(projection_failure("unsupported_transport")))?;
@@ -478,7 +487,7 @@ impl OpenAiResponses {
             .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
         let connected = socket
             .connect(
-                &self.common.client,
+                client,
                 endpoint,
                 headers,
                 io,

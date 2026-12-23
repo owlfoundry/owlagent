@@ -1,13 +1,13 @@
 use std::{collections::VecDeque, sync::Arc};
 
-use owlagent_core::{RawUsageReport, SafeFailure, UsageUpdateMode};
+use owlagent_core::{RequestUsage, SafeFailure, UsageUpdate, UsageUpdateMode};
 use reqwest::{Client, StatusCode, header::HeaderMap};
 use serde_json::Value;
 
 use crate::{
     DispatchError, DispatchFailure, DispatchObservation, DispatchRequest, DispatchStream,
-    FinishReason, Metadata, ModelProfile, PartId, PartKind, PartValue, ProviderEvent, Transport,
-    normalize_usage, projection::projection_failure, stream::protocol,
+    FinishReason, Metadata, ModelProfile, OutputRequirement, PartDelta, PartId, PartKind,
+    PartValue, ProviderEvent, Transport, projection::projection_failure, stream::protocol,
 };
 
 use super::{
@@ -57,12 +57,12 @@ impl HttpModel {
         }
         endpoint.target.origin = profile.route.origin.clone();
         if adapter == "google" {
-            endpoint = endpoint.with_sse_query();
+            endpoint = endpoint.with_sse_query()?;
         }
         Ok(Self {
             profile,
             endpoint,
-            client: scoped_client(policy)?,
+            client: scoped_client(policy, Transport::Http)?,
             auth,
         })
     }
@@ -71,7 +71,7 @@ impl HttpModel {
         &self,
         request: &DispatchRequest,
         owned: &HeaderMap,
-        credential: &str,
+        credentials: &[&str],
         io: &IoScope,
     ) -> Result<HeaderMap, DispatchError> {
         let auth = authorize_headers(&self.endpoint, request, self.auth.as_ref(), io).await?;
@@ -80,20 +80,27 @@ impl HttpModel {
         if Some(auth.scope.as_str()) != self.profile.route.origin.account.as_deref() {
             return Err(invalid_auth());
         }
-        let credential_value = auth
-            .headers
-            .get(credential)
-            .and_then(|value| value.to_str().ok());
-        let credential_value = if credential == "authorization" {
-            credential_value.and_then(|value| value.strip_prefix("Bearer "))
-        } else {
-            credential_value
-        };
-        if credential_value
-            .is_none_or(|value| value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()))
-            || ["authorization", "x-api-key", "x-goog-api-key"]
-                .into_iter()
-                .any(|name| name != credential && auth.headers.contains_key(name))
+        let mut present = ["authorization", "x-api-key", "x-goog-api-key"]
+            .into_iter()
+            .filter(|name| auth.headers.contains_key(*name));
+        let credential = present.next().filter(|name| credentials.contains(name));
+        let value = credential.and_then(|name| {
+            let mut values = auth.headers.get_all(name).iter();
+            let value = values.next()?.to_str().ok()?;
+            if values.next().is_some() {
+                return None;
+            }
+            if name == "authorization" {
+                let (scheme, token) = value.split_once(' ')?;
+                scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+            } else {
+                Some(value)
+            }
+        });
+        if present.next().is_some()
+            || value.is_none_or(|value| {
+                value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic())
+            })
         {
             return Err(invalid_auth());
         }
@@ -119,12 +126,12 @@ impl HttpModel {
         request: DispatchRequest,
         body: Value,
         owned: &HeaderMap,
-        credential: &str,
+        credentials: &[&str],
         mut decoder: impl Decoder,
     ) -> Result<DispatchStream, DispatchError> {
         let io = IoScope::new(self.endpoint.limits, request.cancel.clone());
         let headers = self
-            .request_headers(&request, owned, credential, &io)
+            .request_headers(&request, owned, credentials, &io)
             .await?;
         let body = serde_json::to_vec(&body)
             .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
@@ -210,7 +217,7 @@ pub(super) trait Decoder: Send + 'static {
         value: &Value,
         events: &mut Events,
     ) -> Result<(), SafeFailure>;
-    fn eof(&self, events: &mut Events) -> Result<(), SafeFailure>;
+    fn eof(&mut self, events: &mut Events) -> Result<(), SafeFailure>;
 }
 
 async fn read(
@@ -319,18 +326,18 @@ pub(super) fn count(value: &Value, field: &str) -> Result<Option<u64>, SafeFailu
 pub(super) fn metadata(
     events: &mut Events,
     update: Metadata,
-    usage: Option<RawUsageReport>,
+    usage: Option<RequestUsage>,
     position: &mut u64,
     native_effects: Vec<crate::NativeEffectEvidence>,
 ) {
     if update != Metadata::default() || usage.is_some() || !native_effects.is_empty() {
-        let usage = usage.map(|report| {
+        let usage = usage.map(|usage| {
             *position += 1;
-            Box::new(normalize_usage(
-                *position,
-                UsageUpdateMode::Cumulative,
-                &report,
-            ))
+            Box::new(UsageUpdate {
+                position: *position,
+                mode: UsageUpdateMode::Cumulative,
+                usage,
+            })
         });
         events.push_back(ProviderEvent::Metadata {
             update,
@@ -365,5 +372,75 @@ impl Parts {
             value: Some(value),
         });
         id
+    }
+}
+
+/// One public answer assembled by a provider that transports JSON as text fragments.
+pub(super) enum JsonAnswer {
+    Native(Option<String>),
+    Prompted(Option<PartId>),
+}
+
+impl JsonAnswer {
+    pub fn new(output: &OutputRequirement) -> Option<Self> {
+        match output {
+            OutputRequirement::Native { .. } => Some(Self::Native(None)),
+            OutputRequirement::Prompted { .. } => Some(Self::Prompted(None)),
+            _ => None,
+        }
+    }
+
+    pub fn push(&mut self, text: &str, parts: &mut Parts, events: &mut Events) {
+        match self {
+            Self::Native(buffer) => buffer.get_or_insert_default().push_str(text),
+            Self::Prompted(id) => {
+                let id = *id.get_or_insert_with(|| parts.start(PartKind::Text, events));
+                events.push_back(ProviderEvent::PartDelta {
+                    id,
+                    delta: PartDelta::Text(text.into()),
+                });
+            }
+        }
+    }
+
+    /// Close the current segment as ordinary text before emitting a non-answer part.
+    pub fn cut(&mut self, parts: &mut Parts, events: &mut Events) -> Option<PartId> {
+        match self {
+            Self::Native(buffer) => buffer
+                .take()
+                .map(|text| parts.complete(PartKind::Text, PartValue::Text(text), events)),
+            Self::Prompted(id) => id.take().inspect(|&id| {
+                events.push_back(ProviderEvent::PartEnd { id, value: None });
+            }),
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        reason: FinishReason,
+        parts: &mut Parts,
+        events: &mut Events,
+    ) -> Result<Option<PartId>, SafeFailure> {
+        match self {
+            Self::Native(buffer) if reason == FinishReason::Stop => buffer
+                .take()
+                .map(|buffer| {
+                    let value = serde_json::from_str(&buffer)
+                        .map_err(|_| protocol("invalid_structured_part"))?;
+                    Ok(parts.complete(
+                        PartKind::Structured {
+                            role: "output".into(),
+                        },
+                        PartValue::Json(value),
+                        events,
+                    ))
+                })
+                .transpose(),
+            Self::Native(buffer) if reason != FinishReason::ToolRequest => {
+                *buffer = None;
+                Ok(None)
+            }
+            _ => Ok(self.cut(parts, events)),
+        }
     }
 }

@@ -300,7 +300,7 @@ impl CodexLiveModel {
         Ok(Self {
             profile,
             endpoint,
-            client: scoped_client(policy)?,
+            client: scoped_client(policy, crate::Transport::WebSocket)?,
             auth,
         })
     }

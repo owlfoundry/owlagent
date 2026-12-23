@@ -1,9 +1,9 @@
 use std::{collections::VecDeque, sync::Mutex};
 
 use crate::{
-    CancellationToken, DispatchError, DispatchStream, EstablishError, GenerationAdmission, Model,
-    ModelFuture, ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest, Transport,
-    establish,
+    CancellationToken, DispatchError, DispatchStream, EstablishError, GenerationAdmission,
+    Metadata, Model, ModelFuture, ModelProfile, ModelStream, ModelStreamRequest,
+    PreparedModelRequest, Transport, establish,
 };
 
 use super::{RequestInfo, fixture_dispatch_error, fixture_profile};
@@ -37,6 +37,7 @@ struct State {
 #[derive(Debug)]
 pub struct ScriptedModel {
     profile: ModelProfile,
+    continuation_metadata: Metadata,
     state: Mutex<State>,
 }
 
@@ -44,6 +45,7 @@ impl ScriptedModel {
     pub fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
         Self {
             profile: fixture_profile(),
+            continuation_metadata: Metadata::default(),
             state: Mutex::new(State {
                 turns: turns.into_iter().collect(),
                 received: Vec::new(),
@@ -58,6 +60,13 @@ impl ScriptedModel {
     #[must_use]
     pub fn with_profile(mut self, profile: ModelProfile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Supply explicit observations at establishment of each resumed stream.
+    #[must_use]
+    pub fn with_continuation_metadata(mut self, metadata: Metadata) -> Self {
+        self.continuation_metadata = metadata;
         self
     }
 
@@ -93,7 +102,9 @@ impl Model for ScriptedModel {
             cancel,
             Transport::InMemory,
             move |dispatch| async move {
-                let served = dispatch.prepared.profile().route.model_id.clone();
+                let continued = dispatch.continuation.is_some();
+                let served =
+                    (!continued).then(|| dispatch.prepared.profile().route.model_id.clone());
                 let cancel = dispatch.cancel.clone();
                 let turn = {
                     let mut state = self
@@ -116,7 +127,10 @@ impl Model for ScriptedModel {
                     } => {
                         let mut stream =
                             DispatchStream::new(super::steps(steps, cancel), Transport::InMemory);
-                        stream.served_id = Some(served);
+                        stream.served_id = served;
+                        if continued {
+                            stream.initial_metadata = self.continuation_metadata.clone();
+                        }
                         stream.eof_is_success = eof_is_success;
                         Ok(stream)
                     }

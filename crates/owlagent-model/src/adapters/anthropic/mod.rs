@@ -148,7 +148,13 @@ impl Model for AnthropicMessages {
                     self.options.public_encrypted_reasoning.clone(),
                 );
                 self.model
-                    .dispatch(dispatch, body, &self.headers, "x-api-key", decoder)
+                    .dispatch(
+                        dispatch,
+                        body,
+                        &self.headers,
+                        &["x-api-key", "authorization"],
+                        decoder,
+                    )
                     .await
             },
         ))

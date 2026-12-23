@@ -38,7 +38,7 @@ Generative Language (GLA) and Vertex AI share a family but have separate account
 | OpenAI Responses                   | HTTP or WebSocket | API key or Codex / ChatGPT OAuth   | Predecessors, native tools, schemas; Codex live via `realtime`         |
 | OpenAI Chat Completions-compatible | HTTP streaming    | Host or Copilot / Grok via `oauth` | Function calls and structured output                                   |
 | Anthropic Messages                 | HTTP streaming    | Scoped provider credentials        | Cache breakpoints, reasoning, redacted groups, tools and native output |
-| Google GLA / Vertex AI             | HTTP streaming    | API or deployment credentials      | Multimodal parts, thought signatures and served Vertex `traffic_type`  |
+| Google GLA / Vertex AI             | HTTP streaming    | API or deployment credentials      | Multimodal parts, thought signatures and served service tiers          |
 
 Anthropic Messages also supports tool-based output where the profile permits it. Other vendors
 and internal gateways implement the public `Model` and `ModelProfile` contracts.
@@ -240,6 +240,8 @@ Transport choice changes connection behavior, not the meaning of output or tool 
 
 WebSocket policy evaluation maps `ws` and `wss` to their corresponding HTTP origins.
 The adapter rejects redirect-based endpoint changes and applies the Host's proxy and TLS policy.
+The Host may bind fixed, non-secret query parameters, such as Azure `api-version`. The raw
+endpoint URL and per-request options cannot introduce arbitrary query parameters.
 A shared connection cannot mix response lanes or route one request's metadata to another caller.
 
 Explicit conversation and predecessor settings are mutually exclusive. Either setting needs Host
@@ -267,7 +269,9 @@ transport unset and the Host reauthorizes the one-time reuse of the original adm
 A busy connection can use an independently authorized HTTP request before sending the response command.
 After possible dispatch the adapter preserves uncertainty and follows the protocol's actual replay guarantees.
 An unassociated first frame on a reused socket does not prove rejection of the current request.
-HTTP gateway errors after the create is sent do not prove that the upstream generation was unused.
+OpenAI HTTP `429` or `503` before stream establishment may establish unavailability when the
+response carries no consumption evidence. HTTP `502` and `504` after the create is sent leave
+upstream execution uncertain.
 It never treats a lost response as proof that provider-native effects did not occur.
 
 Provider transport retries require a replayable request and a bounded policy.
@@ -335,6 +339,10 @@ A compatible newer record wins without a second exchange.
 Otherwise the source fences reuse of the old rotating token before sending the exchange.
 It installs the complete replacement, including any rotated refresh token, as one publication.
 A stale writer cannot overwrite a newer account or credential generation.
+The standard token exchange ignores unrelated response extensions and checks known identity
+claims against the bound scope. An omitted or null refresh token retains the current refresh
+token. An omitted lifetime leaves expiry to the issuer; a reported lifetime is a positive
+integer in seconds.
 
 `RefreshNotDispatched` means the token request provably did not leave the client.
 Only this proof permits releasing the reservation without a replacement and reusing the old token.
@@ -414,6 +422,11 @@ An output declaration cannot collide with an ordinary function, proxy control, o
 
 A declarative object contract validates against its supplied JSON Schema, including nested requirements,
 without coercing strings into numbers or retrieving remote schemas.
+Adapters normalize wire fragments of one answer before local acceptance. A text-encoded native
+JSON answer becomes structured output only on a successful finish; truncation keeps the provider
+finish reason and usage without parsing a partial document. Prompted output exposes incremental
+text for the same logical answer.
+
 Run synchronous or asynchronous typed validators inside the loop before terminal selection.
 A correctable failure supplies a safe retry prompt within the correction limit. It never enters
 transport recovery.

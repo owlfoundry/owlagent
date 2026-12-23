@@ -177,17 +177,16 @@ impl RunDriver {
                     let changed = self.recovery.lock().pending.holds.iter().any(|prior| {
                         prior.binding.contribution == binding.contribution
                             && (evidence.usage != prior.usage
-                                || evidence.native_effects != prior.native_effects)
+                                || evidence.native_effects != prior.native_effects
+                                || evidence.served_id != prior.served_id)
                     });
                     if changed {
                         self.continuation_accounting = true;
-                        if let Err(accounting) = self.record_evidence(
-                            run,
-                            evidence,
-                            None,
-                            context,
-                            ModelCostQuote::NotReached,
-                        ) {
+                        if let Err(accounting) =
+                            self.record_evidence(run, evidence, None, context, |_| {
+                                ModelCostQuote::NotReached
+                            })
+                        {
                             self.model_cleanup(accounting);
                         }
                         self.retain_evidence(evidence, true);
@@ -212,13 +211,11 @@ impl RunDriver {
                             true,
                         )
                         .await;
-                        if let Err(accounting) = self.record_evidence(
-                            run,
-                            evidence,
-                            None,
-                            context,
-                            ModelCostQuote::NotReached,
-                        ) {
+                        if let Err(accounting) =
+                            self.record_evidence(run, evidence, None, context, |_| {
+                                ModelCostQuote::NotReached
+                            })
+                        {
                             self.model_cleanup(accounting);
                         }
                     }
@@ -262,6 +259,20 @@ impl RunDriver {
             self.emit(HarnessObservation::RunStarted, true).await;
         }
         let opened = model.metadata();
+        let published_model = continued
+            .then(|| {
+                recovery
+                    .lock()
+                    .record_for(&binding.contribution)
+                    .map(|record| record.model.clone())
+            })
+            .flatten();
+        let conflicts = |id: &str| {
+            published_model
+                .as_deref()
+                .is_some_and(|published| published != id)
+        };
+        let mut conflicting_model = opened.served_id.clone().filter(|id| conflicts(id));
         let mut provisional = GenerationEvidence {
             call_id: opened.call_id.clone(),
             binding: binding.clone(),
@@ -344,7 +355,10 @@ impl RunDriver {
                     // The Model has sanitized and applied this frame. Native effects remain
                     // private in its guard until the authoritative outcome is available.
                     if let Some(id) = update.served_id {
-                        provisional.served_id = Some(id);
+                        if conflicting_model.is_none() && conflicts(&id) {
+                            conflicting_model = Some(id.clone());
+                        }
+                        provisional.served_id = conflicting_model.clone().or(Some(id));
                     }
                     if let Some(tier) = update.service_tier {
                         provisional.service_tier = Some(tier);
@@ -380,13 +394,22 @@ impl RunDriver {
             self.model_cleanup(cleanup);
         }
         let complete = matches!(&outcome.disposition, StreamDisposition::Completed(candidate) if candidate.finish_reason == FinishReason::Stop);
-        let quote = if complete {
-            valuation(run, metadata, started, &outcome.evidence.usage.usage)
+        let final_record = if let Some(conflict) = conflicting_model {
+            let mut evidence = outcome.evidence.clone();
+            evidence.served_id = Some(conflict);
+            // The retained gap carries the first conflicting identity with final counters and effects.
+            self.record_evidence(run, &evidence, None, context, |_| {
+                ModelCostQuote::NotReached
+            })
         } else {
-            ModelCostQuote::NotReached
+            self.record_evidence(run, &outcome.evidence, Some(metadata), context, |model| {
+                if complete {
+                    valuation(run, metadata, model, started, &outcome.evidence.usage.usage)
+                } else {
+                    ModelCostQuote::NotReached
+                }
+            })
         };
-        let final_record =
-            self.record_evidence(run, &outcome.evidence, Some(metadata), context, quote);
         match outcome.disposition {
             StreamDisposition::Completed(candidate) => {
                 final_record?;
@@ -427,7 +450,7 @@ impl RunDriver {
         evidence: &GenerationEvidence,
         metadata: Option<&StreamMetadata>,
         context: Option<ContextBreakdown>,
-        valuation: ModelCostQuote,
+        quote: impl FnOnce(&str) -> ModelCostQuote,
     ) -> Result<(), SafeFailure> {
         if evidence.request_count() == 0 {
             return Ok(());
@@ -445,8 +468,21 @@ impl RunDriver {
                 "The observed model identity exceeds the accounting contract.",
             ));
         }
-        let existing = ledger.record_for(&evidence.binding.contribution);
-        let record = existing.cloned().unwrap_or_else(|| {
+        let existing = ledger.record_for(&evidence.binding.contribution).cloned();
+        if let Some(record) = &existing
+            && [model, evidence.served_id.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|served| served != record.model)
+        {
+            ledger.pending.accounting_gap = Some(evidence.clone());
+            return Err(model_failure(
+                "model_attribution_conflict",
+                "The served model conflicts with the published usage attribution.",
+            ));
+        }
+        drop(ledger);
+        let record = existing.unwrap_or_else(|| {
             new_record(
                 run,
                 &evidence.binding,
@@ -455,6 +491,8 @@ impl RunDriver {
                 context,
             )
         });
+        let valuation = quote(&record.model);
+        let mut ledger = self.recovery.lock();
         let result = ledger.record(ModelUsageRecord {
             usage: evidence.usage.usage.clone(),
             valuation,
@@ -571,16 +609,14 @@ fn new_record(
 fn valuation(
     run: &LiveRun,
     metadata: &StreamMetadata,
+    model: &str,
     request_start: OffsetDateTime,
     usage: &RequestUsage,
 ) -> ModelCostQuote {
     let quote = run.configuration.evaluate_cost(&ModelCostInput {
         selected_model_id: Some(metadata.selected_id.clone()),
         provider: metadata.origin.adapter.clone(),
-        model: metadata
-            .served_id
-            .clone()
-            .unwrap_or_else(|| metadata.selected_id.clone()),
+        model: model.to_owned(),
         origin: metadata.origin.clone(),
         request_start,
         response_at: OffsetDateTime::now_utc(),

@@ -6,8 +6,8 @@ use base64::{
 };
 use bytes::Bytes;
 use owlagent_core::{
-    BytesValue, CallKey, Content, MediaSource, PartRange, RawUsageReport, ResponseId, SafeFailure,
-    ServiceTier, SubsetInclusion, Usage, UsageCounter,
+    BytesValue, CallKey, Content, MediaSource, PartRange, RawUsageReport, RequestUsage, ResponseId,
+    SafeFailure, ServiceTier, SubsetInclusion, Usage, UsageCounter, UsageIssue, UsageIssueKind,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,15 +18,21 @@ use crate::{
 };
 
 use super::super::{
-    generate::{Decoder, Events, Parts, count, identity, metadata, optional_text, terminal, text},
+    generate::{
+        Decoder, Events, JsonAnswer, Parts, count, identity, metadata, optional_text, terminal,
+        text,
+    },
     history::call_kind,
 };
-use super::lower::{media_class, signature_binding};
+use super::lower::{AnswerFragment, answer_binding, media_class, signature_binding};
 
 pub(super) struct GoogleDecoder {
     parts: Parts,
     wire_part: usize,
+    replay_slot: usize,
     output: OutputRequirement,
+    answer: Option<JsonAnswer>,
+    answer_fragments: Vec<AnswerFragment>,
     vertex: bool,
     finish: Option<Result<FinishReason, &'static str>>,
     local_call: bool,
@@ -48,7 +54,10 @@ impl GoogleDecoder {
         Self {
             parts: Parts::default(),
             wire_part: 0,
+            replay_slot: 0,
             output: dispatch.prepared.output().clone(),
+            answer: JsonAnswer::new(dispatch.prepared.output()),
+            answer_fragments: Vec::new(),
             vertex,
             finish: None,
             local_call: false,
@@ -79,18 +88,24 @@ impl GoogleDecoder {
             "inlineData",
             "executableCode",
             "codeExecutionResult",
+            "fileData",
+            "functionResponse",
         ];
         let data_fields = keys.into_iter().filter(|key| !part[key].is_null()).count();
-        if data_fields > 1
-            || part.as_object().is_none_or(|part| {
-                part.keys().any(|key| {
-                    !keys.contains(&key.as_str())
-                        && !matches!(key.as_str(), "thought" | "thoughtSignature")
-                })
-            })
-        {
+        if data_fields > 1 || !part.is_object() {
             return Err(protocol("google_unsupported_part"));
         }
+        if self.answer.is_some()
+            && !thought
+            && (part["text"].is_string() || (data_fields == 0 && signature.is_some()))
+        {
+            return self.answer_text(part, signature, events);
+        }
+        let id = self
+            .answer
+            .as_mut()
+            .and_then(|answer| answer.cut(&mut self.parts, events));
+        self.close_answer(id, events)?;
         let mut native_call_id = None;
         let (kind, value) = if !part["functionCall"].is_null() {
             if thought {
@@ -157,6 +172,74 @@ impl GoogleDecoder {
         }
         self.signature(id, signature, part, events)?;
         self.wire_part += 1;
+        self.replay_slot += 1;
+        Ok(())
+    }
+
+    fn answer_text(
+        &mut self,
+        part: &Value,
+        signature: Option<&str>,
+        events: &mut Events,
+    ) -> Result<(), SafeFailure> {
+        let content = optional_text(part, "text")?;
+        if signature == Some("") {
+            return Err(protocol("google_empty_thought_signature"));
+        }
+        self.answer_fragments.push(AnswerFragment {
+            text: content.map(str::to_owned),
+            thought: (part["thought"] == false).then_some(false),
+            signature: signature.map(str::to_owned),
+        });
+        self.wire_part += 1;
+        self.answer.as_mut().expect("answer mode").push(
+            content.unwrap_or_default(),
+            &mut self.parts,
+            events,
+        );
+        Ok(())
+    }
+
+    fn close_answer(&mut self, id: Option<PartId>, events: &mut Events) -> Result<(), SafeFailure> {
+        let fragments = &mut self.answer_fragments;
+        let signed = fragments
+            .iter()
+            .any(|fragment| fragment.signature.is_some());
+        if let Some(id) = id {
+            if signed {
+                let content = match events.back() {
+                    Some(ProviderEvent::PartEnd {
+                        value: Some(PartValue::Json(value)),
+                        ..
+                    }) => Content::Structured {
+                        role: "output".into(),
+                        value: value.clone(),
+                    },
+                    _ => Content::Text(AnswerFragment::text(fragments)),
+                };
+                let count = fragments.len();
+                let raw = serde_json::to_vec(fragments)
+                    .map_err(|_| protocol("google_invalid_answer_replay"))?;
+                let binding = answer_binding(
+                    self.wire_part - count,
+                    self.replay_slot,
+                    count,
+                    &content,
+                    &raw,
+                )?;
+                attach_signature(
+                    &mut self.parts,
+                    id,
+                    ReplayBytes::with_binding(Bytes::from(raw), binding),
+                    events,
+                );
+                self.replay_slot += count;
+            } else {
+                // Unsigned groups need no replay artifact and lower to one ordinary part.
+                self.replay_slot += 1;
+            }
+        }
+        fragments.clear();
         Ok(())
     }
 
@@ -169,10 +252,7 @@ impl GoogleDecoder {
         let args = call.get("args");
         if id.is_some_and(|id| id.is_empty() || !self.function_ids.insert(id.to_owned()))
             || args.is_some_and(|args| !args.is_object())
-            || call.as_object().is_none_or(|call| {
-                call.keys()
-                    .any(|key| !matches!(key.as_str(), "name" | "id" | "args"))
-            })
+            || !call.is_object()
         {
             return Err(protocol("google_invalid_function_call"));
         }
@@ -191,20 +271,10 @@ impl GoogleDecoder {
         events: &mut Events,
     ) -> Result<(), SafeFailure> {
         if let Some(signature) = signature {
-            if signature.is_empty() {
-                return Err(protocol("google_empty_thought_signature"));
-            }
-            self.parts.complete(
-                PartKind::ThoughtSignature {
-                    associated_parts: PartRange {
-                        start: id,
-                        end: id + 1,
-                    },
-                },
-                PartValue::Private(ReplayBytes::with_binding(
-                    Bytes::copy_from_slice(signature.as_bytes()),
-                    signature_binding(self.wire_part, part)?,
-                )),
+            attach_signature(
+                &mut self.parts,
+                id,
+                signed(self.wire_part, self.replay_slot, signature, part)?,
                 events,
             );
         }
@@ -326,7 +396,7 @@ impl Decoder for GoogleDecoder {
             && self.usage.candidates.is_some()
             && self.usage.thoughts.is_none()
         {
-            self.usage.report(true).map(Some)
+            Ok(Some(self.usage.report(true)))
         } else {
             Ok(None)
         };
@@ -336,7 +406,10 @@ impl Decoder for GoogleDecoder {
                 .or_else(|| raw["traffic_type"].as_str())
                 .and_then(service_tier)
         } else {
-            None
+            raw["serviceTier"]
+                .as_str()
+                .or_else(|| raw["service_tier"].as_str())
+                .and_then(gla_service_tier)
         };
         let update = Metadata {
             served_id: value["modelVersion"].as_str().map(str::to_owned),
@@ -389,14 +462,47 @@ impl Decoder for GoogleDecoder {
         Ok(())
     }
 
-    fn eof(&self, events: &mut Events) -> Result<(), SafeFailure> {
+    fn eof(&mut self, events: &mut Events) -> Result<(), SafeFailure> {
         let reason = self
             .finish
             .ok_or_else(|| protocol("google_missing_finish_reason"))?
             .map_err(protocol)?;
+        let id = match &mut self.answer {
+            Some(answer) => answer.finish(reason, &mut self.parts, events)?,
+            None => None,
+        };
+        self.close_answer(id, events)?;
         terminal(events, reason);
         Ok(())
     }
+}
+
+fn signed(
+    wire: usize,
+    slot: usize,
+    signature: &str,
+    part: &Value,
+) -> Result<ReplayBytes, SafeFailure> {
+    if signature.is_empty() {
+        return Err(protocol("google_empty_thought_signature"));
+    }
+    Ok(ReplayBytes::with_binding(
+        Bytes::copy_from_slice(signature.as_bytes()),
+        signature_binding(wire, slot, part)?,
+    ))
+}
+
+fn attach_signature(parts: &mut Parts, id: PartId, signature: ReplayBytes, events: &mut Events) {
+    parts.complete(
+        PartKind::ThoughtSignature {
+            associated_parts: PartRange {
+                start: id,
+                end: id + 1,
+            },
+        },
+        PartValue::Private(signature),
+        events,
+    );
 }
 
 fn native_value(part: &Value) -> Result<Value, SafeFailure> {
@@ -486,6 +592,19 @@ fn service_tier(traffic: &str) -> Option<ServiceTier> {
     Some(ServiceTier::new(tier))
 }
 
+fn gla_service_tier(label: &str) -> Option<ServiceTier> {
+    let normalized = label.to_ascii_lowercase();
+    let tier = match normalized
+        .strip_prefix("service_tier_")
+        .unwrap_or(&normalized)
+    {
+        "" | "unspecified" => return None,
+        tier @ ("standard" | "flex" | "priority") => tier,
+        _ => return Some(ServiceTier::new(label)),
+    };
+    Some(ServiceTier::new(tier))
+}
+
 #[derive(Clone, Default)]
 struct GoogleUsage {
     prompt: Option<u64>,
@@ -501,7 +620,7 @@ struct GoogleUsage {
 }
 
 impl GoogleUsage {
-    fn update(&mut self, value: &Value, thought: bool) -> Result<RawUsageReport, SafeFailure> {
+    fn update(&mut self, value: &Value, thought: bool) -> Result<RequestUsage, SafeFailure> {
         if !value.is_object() {
             return Err(protocol("provider_invalid_usage"));
         }
@@ -541,12 +660,12 @@ impl GoogleUsage {
                 return Err(protocol("provider_invalid_usage"));
             }
         }
-        let report = next.report(thought)?;
+        let report = next.report(thought);
         *self = next;
         Ok(report)
     }
 
-    fn report(&self, thought: bool) -> Result<RawUsageReport, SafeFailure> {
+    fn report(&self, thought: bool) -> RequestUsage {
         let mut input = add_observed(self.prompt, self.tool);
         let mut candidates = self.candidates;
         if self.tool.is_none() && self.tool_modalities.values().any(|&n| n > 0) {
@@ -554,25 +673,6 @@ impl GoogleUsage {
         }
         if self.thoughts.is_none() && thought {
             candidates = None;
-        }
-        let output = add_observed(candidates, self.thoughts);
-        if let (Some(input_count), Some(output_count), Some(total)) = (input, output, self.total)
-            && input_count.checked_add(output_count) != Some(total)
-        {
-            // The provider's aggregate is a consistency check, not a way to infer a missing count.
-            if input_count
-                .checked_add(output_count)
-                .is_none_or(|sum| sum > total)
-                || (self.tool.is_some() && self.thoughts.is_some())
-            {
-                return Err(protocol("google_conflicting_token_counts"));
-            }
-            if self.tool.is_none() {
-                input = None;
-            }
-            if self.thoughts.is_none() {
-                candidates = None;
-            }
         }
         let audio = |modalities: &BTreeMap<String, u64>| modalities.get("AUDIO").copied();
         let other = |modalities: &BTreeMap<String, u64>| {
@@ -633,7 +733,60 @@ impl GoogleUsage {
                 report.inclusion.insert(counter, inclusion);
             }
         }
-        Ok(report)
+        let mut normalized = report.normalize();
+        self.check_total(&report, &mut normalized);
+        normalized
+    }
+
+    fn check_total(&self, report: &RawUsageReport, normalized: &mut RequestUsage) {
+        let Some(total) = self.total else { return };
+        for (counter, count) in [
+            (UsageCounter::Input, &mut normalized.counts.input_tokens),
+            (UsageCounter::Output, &mut normalized.counts.output_tokens),
+        ] {
+            if count.is_some_and(|count| count > total) {
+                *count = None;
+                normalized.issues.push(UsageIssue {
+                    counter,
+                    kind: UsageIssueKind::ConflictingCounts,
+                    evidence: Some(report.clone()),
+                });
+            }
+        }
+        let (Some(input), Some(output)) = (
+            normalized.counts.input_tokens,
+            normalized.counts.output_tokens,
+        ) else {
+            return;
+        };
+        let sum = input.checked_add(output);
+        if sum == Some(total) {
+            return;
+        }
+        // A short sum may be missing an additive count. Never infer either from the aggregate.
+        let definite =
+            sum.is_none_or(|sum| sum > total) || (self.tool.is_some() && self.thoughts.is_some());
+        for (conflicting, counter, count) in [
+            (
+                definite || self.tool.is_none(),
+                UsageCounter::Input,
+                &mut normalized.counts.input_tokens,
+            ),
+            (
+                definite || self.thoughts.is_none(),
+                UsageCounter::Output,
+                &mut normalized.counts.output_tokens,
+            ),
+        ] {
+            if conflicting {
+                *count = None;
+                normalized.issues.push(UsageIssue {
+                    counter,
+                    kind: UsageIssueKind::ConflictingCounts,
+                    evidence: Some(report.clone()),
+                });
+            }
+        }
     }
 }
 

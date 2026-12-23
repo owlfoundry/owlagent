@@ -182,9 +182,9 @@ impl Model for GoogleGenerateContent {
                     .map_err(before_send)?;
                 let decoder = decode::GoogleDecoder::new(&dispatch, self.deployment.is_vertex());
                 let credential = if self.deployment.is_vertex() {
-                    "authorization"
+                    &["authorization"]
                 } else {
-                    "x-goog-api-key"
+                    &["x-goog-api-key"]
                 };
                 self.model
                     .dispatch(dispatch, body, &self.headers, credential, decoder)

@@ -1463,12 +1463,12 @@ fn dropping_executor_drops_leader_but_not_its_committed_fence() {
 }
 
 #[tokio::test]
-async fn token_reply_rejects_foreign_or_uninterpreted_identity_without_resolving_the_fence() {
+async fn token_reply_rejects_foreign_or_conflicting_identity_without_resolving_the_fence() {
     for claims in [
         json!({"account_id":"foreign","client_id":"other-app"}),
         json!({"issuer":"foreign"}),
         json!({"tenant":null}),
-        json!({"provider_identity":{"account":"bound-account"}}),
+        json!({"issuer":"trusted-issuer","iss":"different-issuer"}),
     ] {
         let mut reply = json!({"access_token":ACCESS_NEW,"refresh_token":REFRESH_NEW,"expires_in":60,"token_type":"Bearer"});
         reply
@@ -1657,6 +1657,10 @@ async fn ambiguous_bearer_challenges_and_error_envelopes_never_prove_pre_dispatc
         (CHALLENGE, r#"{"error":["invalid_token"]}"#),
         (
             CHALLENGE,
+            r#"{"error":["invalid_token",null,null,null,null,null]}"#,
+        ),
+        (
+            CHALLENGE,
             r#"{"error":"invalid_token","error":"invalid_token"}"#,
         ),
     ] {
@@ -1717,5 +1721,156 @@ async fn malformed_token_error_never_retires_the_reserved_grant() {
         assert_eq!(store.resolves.load(Ordering::SeqCst), 0);
         assert_eq!(wire.accepts(), 0);
         assert_eq!(token.accepts(), 1);
+    }
+}
+
+#[tokio::test]
+async fn token_reply_accepts_github_google_and_oidc_extensions() {
+    for (extension, refresh) in [
+        (
+            json!({"refresh_token_expires_in":15_897_600,"expires_in":28_800,"refresh_token":REFRESH_NEW}),
+            REFRESH_NEW,
+        ),
+        (
+            json!({"id_token":"opaque-oidc-id-token","expires_in":3600,"refresh_token":null}),
+            REFRESH_OLD,
+        ),
+        (
+            json!({"ext_expires_in":3600,"foci":"1","session_state":"session"}),
+            REFRESH_OLD,
+        ),
+    ] {
+        let mut reply = json!({"access_token": ACCESS_NEW, "token_type":"bearer"});
+        reply
+            .as_object_mut()
+            .unwrap()
+            .extend(extension.as_object().unwrap().clone());
+        let token = Wire::new([Action::json_error(200, &reply)]).await;
+        let wire = Wire::new([success()]).await;
+        let store = Store::new(credentials(0, true), Ack::Normal);
+        let target = TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap();
+        let exchange = Arc::new(BearerTokenExchange::new(None, 1024).unwrap());
+        let owner = RotationOwner::atomic(scope(), store.clone(), target, exchange, LIMIT).unwrap();
+        let model = responses(&wire, auth(&wire, owner), false);
+        assert!(matches!(
+            run(&model, &Admission::default(), None)
+                .await
+                .unwrap()
+                .disposition,
+            StreamDisposition::Completed(_)
+        ));
+        sent(&http(&wire)[0], ACCESS_NEW);
+        let AtomicRecord::Current {
+            credentials: saved, ..
+        } = store.record()
+        else {
+            panic!("replacement was not published");
+        };
+        assert_eq!(saved.refresh_token(), Some(refresh));
+    }
+}
+
+#[tokio::test]
+async fn bearer_401_allows_quoted_commas_unknown_params_and_gateway_fields() {
+    let challenge = concat!(
+        "Bearer",
+        r#" realm="model, east", error=invalid_token, charset="UTF-8", error_description="quoted \"token\", expired""#
+    );
+    let body = json!({"status":401,"request_id":"gateway-1","detail":"expired","error":{"code":"invalid_token","gateway":"edge"}});
+    let wire = Wire::new([
+        Action::Http {
+            status: 401,
+            headers: vec![("www-authenticate".into(), challenge.into())],
+            chunks: vec![Segment::Data(body.to_string().into_bytes())],
+        },
+        success(),
+    ])
+    .await;
+    let exchange = Exchanger::new(Behavior::Replace, false);
+    let model = responses(
+        &wire,
+        auth(
+            &wire,
+            sdk(Sdk::new(credentials(0, false)), exchange.clone()),
+        ),
+        false,
+    );
+    let result = run(&model, &Admission::default(), Some(true))
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    assert_eq!(exchange.calls(), 1);
+    assert_eq!(wire.accepts(), 2);
+}
+
+#[tokio::test]
+async fn oauth_selects_all_bearer_challenges_and_rejects_nested_consumption_evidence() {
+    let invalid = r#"Bearer error="invalid_token""#;
+    let nested = r#"{"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}}"#;
+    let safe = r#"{"error":{"code":"invalid_token","details":[]}}"#;
+    for (headers, body, refreshes, attributable) in [
+        (vec!["DPoP", invalid], safe, true, false),
+        (
+            vec![r#"DPoP algs="ES256", Bearer error="invalid_token""#],
+            safe,
+            true,
+            false,
+        ),
+        (
+            vec![invalid, r#"Bearer error="insufficient_scope""#],
+            safe,
+            false,
+            false,
+        ),
+        (vec![invalid, "Bearer error="], safe, false, false),
+        (vec![invalid, invalid], safe, true, false),
+        (vec![invalid], nested, false, false),
+        (
+            vec![invalid],
+            r#"{"response_id":"resp_401","usage":{"input_tokens":3},"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}}"#,
+            false,
+            true,
+        ),
+    ] {
+        let mut actions = vec![Action::Http {
+            status: 401,
+            headers: headers
+                .into_iter()
+                .map(|value| ("www-authenticate".into(), value.into()))
+                .collect(),
+            chunks: vec![body.into()],
+        }];
+        if refreshes {
+            actions.push(success());
+        }
+        let wire = Wire::new(actions).await;
+        let exchange = Exchanger::new(Behavior::Replace, false);
+        let model = responses(
+            &wire,
+            auth(
+                &wire,
+                sdk(Sdk::new(credentials(0, false)), exchange.clone()),
+            ),
+            false,
+        );
+        let result = run(&model, &Admission::default(), Some(true)).await;
+        if refreshes {
+            assert!(matches!(
+                result.unwrap().disposition,
+                StreamDisposition::Completed(_)
+            ));
+        } else {
+            let evidence = result.unwrap_err().evidence.unwrap();
+            assert_ne!(evidence.dispatch, DispatchEvidence::NotDispatched);
+            if attributable {
+                assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+                assert_eq!(evidence.provider_response_id.as_deref(), Some("resp_401"));
+            }
+        }
+        assert_eq!(exchange.calls(), usize::from(refreshes));
+        assert_eq!(wire.accepts(), 1 + usize::from(refreshes));
     }
 }
