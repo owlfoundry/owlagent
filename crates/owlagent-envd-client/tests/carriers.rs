@@ -1314,6 +1314,222 @@ async fn unclaimed_sessions_and_screen_reader_cleanup_the_exact_resource() {
     keepalive(&client, &mut peer, &b).await;
 }
 
+fn writer_open_params() -> Value {
+    json!({"context":{"operation_id":"open-writer"},"path":{"path":"/target"},"mode":"create"})
+}
+
+fn writer_opened(handle: &str) -> Value {
+    json!({"writer":handle,"max_transfer_bytes":1024,"expires_at":"2026-08-20T00:00:00Z"})
+}
+
+async fn attach_session(client: &Client, peer: &mut Peer, scope: &Session) {
+    let (attached, ()) = tokio::join!(
+        client.call(Some(scope), "session.attach", json!({})),
+        async {
+            let request = peer.control().await;
+            assert_eq!(request["method"], "session.attach");
+            assert_eq!(request["eip_session"], scope.id.as_str());
+            assert_eq!(request["eip_owner_epoch"], scope.owner_epoch.get());
+            let mut descriptor = descriptor(Some(scope.id.as_str()));
+            descriptor["owner_epoch"] = json!(scope.owner_epoch);
+            peer.answer(&request, json!({"descriptor":descriptor}))
+                .await;
+        }
+    );
+    attached.unwrap();
+}
+
+#[tokio::test]
+async fn writer_open_settles_during_a_takeover_that_is_rejected() {
+    for cancelled in [false, true] {
+        let (client, mut peer, a, b) = ws_ready(DEADLINE).await;
+        let owner = client.clone();
+        let original = a.clone();
+        let open = tokio::spawn(async move {
+            owner
+                .call(Some(&original), "file.open_writer", writer_open_params())
+                .await
+        });
+        let writer = peer.control().await;
+        assert_eq!(writer["method"], "file.open_writer");
+        assert_eq!(writer["eip_owner_epoch"], 1);
+
+        let owner = client.clone();
+        let next = Session {
+            id: a.id.clone(),
+            owner_epoch: NonZeroU64::new(2).unwrap(),
+        };
+        let proposal = next.clone();
+        let attach = tokio::spawn(async move {
+            owner
+                .call(Some(&proposal), "session.attach", json!({}))
+                .await
+        });
+        let takeover = peer.control().await;
+        assert_eq!(takeover["method"], "session.attach");
+        assert_eq!(takeover["eip_owner_epoch"], 2);
+
+        let open = if cancelled {
+            open.abort();
+            assert!(open.await.unwrap_err().is_cancelled());
+            None
+        } else {
+            Some(open)
+        };
+        peer.answer(&writer, writer_opened("writer-during-attach"))
+            .await;
+
+        if let Some(open) = open {
+            assert_eq!(
+                open.await.unwrap().unwrap()["writer"],
+                "writer-during-attach"
+            );
+        } else {
+            let reset = peer.data(Kind::Reset).await;
+            assert_eq!(
+                reset.selectors,
+                Selectors::new("A", "writer-during-attach").unwrap()
+            );
+            assert_eq!(reset.reset, Some(ResetStatus::Cancelled));
+            peer.frame(&reset.selectors, Kind::Reset, 0, Bytes::new(), reset.reset)
+                .await;
+        }
+        let rejected = json!({"jsonrpc":"2.0", "id":takeover["id"], "eip_session":"A",
+            "error":{"code":-32060,"message":"conflict","data":{"error_type":"conflict",
+                "retry_hint":"never","dispatch_stage":"pre_dispatch"}}});
+        peer.send(rejected.to_string().into(), false).await;
+        let error = attach.await.unwrap().unwrap_err();
+        assert!(matches!(error, Error::Remote(_)));
+        assert_eq!(error.effect(), Effect::NotDispatched);
+
+        if !cancelled {
+            let (data, selectors) = tokio::join!(
+                client.open_writer(&a, "writer-during-attach"),
+                peer.attach("writer-during-attach")
+            );
+            let (cleanup, ()) = tokio::join!(data.unwrap().abandon(), async {
+                let reset = peer.data(Kind::Reset).await;
+                assert_eq!(reset.selectors, selectors);
+                peer.frame(&selectors, Kind::Reset, 0, Bytes::new(), reset.reset)
+                    .await;
+            });
+            cleanup.unwrap();
+        }
+        keepalive(&client, &mut peer, &a).await;
+        attach_session(&client, &mut peer, &next).await;
+        keepalive(&client, &mut peer, &next).await;
+        keepalive(&client, &mut peer, &b).await;
+    }
+}
+
+#[tokio::test]
+async fn writer_open_with_no_payload_budget_reports_unknown_effect_and_resets() {
+    let (client, mut peer) = reverse_socket().await;
+    let selectors = Selectors::new("A", "writer-without-payload-budget").unwrap();
+    let ((a, _), ()) = tokio::join!(boot(&client), async {
+        peer.handle_control("initialize").await;
+        let opened = peer.control().await;
+        let mut result = control_result(&opened);
+        result["descriptor"]["limits"]["max_transfer_frame_bytes"] = json!(selectors.overhead());
+        peer.answer(&opened, result).await;
+        peer.handle_control("session.open").await;
+    });
+    let (result, ()) = tokio::join!(
+        client.call(Some(&a), "file.open_writer", writer_open_params()),
+        async {
+            let request = peer.control().await;
+            assert_eq!(request["method"], "file.open_writer");
+            peer.answer(&request, writer_opened(selectors.handle()))
+                .await;
+        }
+    );
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::InvalidResponse(_)));
+    assert_eq!(error.effect(), Effect::UnknownEffect);
+    let reset = peer.data(Kind::Reset).await;
+    assert_eq!(reset.selectors, selectors);
+    assert_eq!(reset.reset, Some(ResetStatus::Cancelled));
+    peer.frame(&selectors, Kind::Reset, 0, Bytes::new(), reset.reset)
+        .await;
+    keepalive(&client, &mut peer, &a).await;
+}
+
+#[tokio::test]
+async fn fenced_sessions_release_slots_without_confirming_remote_cleanup() {
+    let (client, mut peer) = reverse_socket().await;
+    let (initialized, ()) = tokio::join!(
+        client.call(None, "initialize", initialize()),
+        peer.handle_control("initialize")
+    );
+    initialized.unwrap();
+
+    for index in 0..64 {
+        let id = format!("fenced-{index}");
+        let (session, ()) = tokio::join!(open_session(&client, &id), async {
+            let request = peer.control().await;
+            assert_eq!(request["method"], "session.open");
+            let mut result = control_result(&request);
+            result["descriptor"]["limits"]["max_response_bytes"] = json!(7800);
+            peer.answer(&request, result).await;
+        });
+        let (invalid, ()) = tokio::join!(
+            client.call(Some(&session), "session.keepalive", json!({})),
+            async {
+                let request = peer.control().await;
+                assert_eq!(request["eip_session"], id);
+                assert_eq!(request["method"], "session.keepalive");
+                peer.answer(&request, json!({"alive":"invalid"})).await;
+            }
+        );
+        assert!(matches!(invalid, Err(Error::InvalidResponse(_))));
+        assert!(matches!(
+            client
+                .call(Some(&session), "session.close", json!({}))
+                .await,
+            Err(Error::Attachment)
+        ));
+        assert!(matches!(
+            client
+                .call(Some(&session), "session.attach", json!({}))
+                .await,
+            Err(Error::Attachment)
+        ));
+    }
+
+    // Any spurious close or detach would be the next packet instead of the healthy open.
+    let (healthy, ()) = tokio::join!(
+        open_session(&client, "healthy"),
+        peer.handle_control("session.open")
+    );
+    keepalive(&client, &mut peer, &healthy).await;
+
+    // An uncertain takeover of an already pruned selector must still advance its epoch fence.
+    let mut next = Session {
+        id: SessionId::new("fenced-0").unwrap(),
+        owner_epoch: NonZeroU64::new(2).unwrap(),
+    };
+    let (invalid, ()) = tokio::join!(
+        client.call(Some(&next), "session.attach", json!({})),
+        async {
+            let request = peer.control().await;
+            assert_eq!(request["method"], "session.attach");
+            assert_eq!(request["eip_session"], "fenced-0");
+            assert_eq!(request["eip_owner_epoch"], 2);
+            assert_eq!(request["eip_max_response_bytes"], 7800);
+            peer.answer(&request, json!({})).await;
+        }
+    );
+    assert_eq!(invalid.unwrap_err().effect(), Effect::UnknownEffect);
+    assert!(matches!(
+        client.call(Some(&next), "session.attach", json!({})).await,
+        Err(Error::Attachment)
+    ));
+    next.owner_epoch = NonZeroU64::new(3).unwrap();
+    attach_session(&client, &mut peer, &next).await;
+    keepalive(&client, &mut peer, &next).await;
+    keepalive(&client, &mut peer, &healthy).await;
+}
+
 #[tokio::test]
 async fn failed_sealed_writer_and_finite_reader_cannot_publish_or_accept() {
     let (client, mut peer, a, b) = ws_ready(DEADLINE).await;

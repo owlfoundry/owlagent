@@ -191,12 +191,43 @@ fn acquisition(method: &MethodSpec) -> bool {
             .is_some_and(|(action, _)| action == TransferAction::Open)
 }
 
+struct TransferContext {
+    active: Arc<AtomicBool>,
+    frame_limit: usize,
+}
+
+impl TransferContext {
+    fn options(
+        self,
+        session: &SessionId,
+        handle: &str,
+        direction: Direction,
+        live: bool,
+    ) -> Result<TransferOptions, ProtocolError> {
+        let selectors =
+            Selectors::new(session.as_str(), handle).map_err(|_| ProtocolError::Payload)?;
+        Ok(TransferOptions {
+            selectors,
+            session_active: self.active,
+            direction,
+            live,
+            limit: self.frame_limit,
+        })
+    }
+}
+
 struct TransferOptions {
     selectors: Selectors,
     session_active: Arc<AtomicBool>,
     direction: Direction,
     live: bool,
     limit: usize,
+}
+
+impl TransferOptions {
+    fn fits_data(&self) -> bool {
+        self.selectors.overhead() < self.limit
+    }
 }
 
 struct Descriptor {
@@ -235,6 +266,12 @@ struct SessionDescriptor {
     descriptor: Descriptor,
 }
 
+struct FencedSession {
+    id: SessionId,
+    epoch: NonZeroU64,
+    limits: Option<Limits>,
+}
+
 #[derive(Default)]
 struct Binding {
     initializing: bool,
@@ -244,6 +281,44 @@ struct Binding {
     switching: HashSet<SessionId>,
     issued_handles: VecDeque<Selectors>,
     issued_sessions: VecDeque<Session>,
+    fenced_sessions: VecDeque<FencedSession>,
+}
+
+impl Binding {
+    fn prune_fenced(&mut self) {
+        self.sessions.retain(|id, bound| {
+            if bound.active.load(Ordering::Acquire) {
+                return true;
+            }
+            Self::remember_fence(
+                &mut self.fenced_sessions,
+                id,
+                bound.epoch,
+                Some(bound.descriptor.limits),
+            );
+            false
+        });
+    }
+
+    fn remember_fence(
+        history: &mut VecDeque<FencedSession>,
+        id: &SessionId,
+        epoch: NonZeroU64,
+        limits: Option<Limits>,
+    ) {
+        let previous = history
+            .iter()
+            .position(|fenced| fenced.id == *id)
+            .and_then(|index| history.remove(index));
+        if history.len() == RESOURCE_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(FencedSession {
+            id: id.clone(),
+            epoch,
+            limits: limits.or_else(|| previous.and_then(|fenced| fenced.limits)),
+        });
+    }
 }
 
 struct Lanes {
@@ -409,9 +484,9 @@ impl Client {
         } else {
             None
         };
-        let (outbound, mut dispatch) = self.prepare(session, name, params, self.request_id()?)?;
+        let (outbound, mut dispatch, context) =
+            self.prepare(session, name, params, self.request_id()?)?;
         dispatch.transfer = transfer;
-        let context = Lifecycle::new(&outbound, session);
         let owner = reserve.is_some().then(|| self.clone());
         let inner = Arc::downgrade(&self.0);
         let call = self.0.carrier.control(outbound, dispatch);
@@ -442,20 +517,35 @@ impl Client {
     fn deliver(
         &self,
         method: &MethodSpec,
-        context: Lifecycle,
+        mut context: Lifecycle,
         result: Result<Response, Error>,
         reserve: Option<OwnedSemaphorePermit>,
         runtime: tokio::runtime::Handle,
     ) -> Result<Delivery, Error> {
         let session = context.session.clone();
+        let transfer = context.transfer.take();
         let value = self.settle(context, result)?;
         let cleanup = if let Some(permit) = reserve {
-            let resource = self.acquired(method, session, &value)?;
-            Some(Unclaimed {
+            let resource = self.acquired(method, session, transfer, &value)?;
+            let failure = match &resource {
+                Acquired::Transfer(options) if !options.session_active.load(Ordering::Acquire) => {
+                    Some(Error::Disconnected)
+                }
+                Acquired::Transfer(options) if !options.fits_data() => {
+                    // Cleanup may still fit (RESET has no payload; HTTP uses DELETE).
+                    Some(Error::InvalidResponse(ProtocolError::Budget))
+                }
+                _ => None,
+            };
+            let guard = Unclaimed {
                 client: self.clone(),
                 runtime,
                 resource: Some((resource, permit)),
-            })
+            };
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            Some(guard)
         } else {
             None
         };
@@ -466,6 +556,7 @@ impl Client {
         &self,
         method: &MethodSpec,
         session: Option<Session>,
+        transfer: Option<TransferContext>,
         value: &Value,
     ) -> Result<Acquired, Error> {
         match method.name {
@@ -474,14 +565,14 @@ impl Client {
                 close: "session.close",
             }),
             "session.attach" => Ok(Acquired::Scope {
-                session: session.ok_or(Error::Attachment)?,
+                session: session.ok_or(Error::Disconnected)?,
                 close: "session.detach",
             }),
             _ => {
                 let Some((TransferAction::Open, direction)) = method.transfer else {
-                    return Err(Error::Attachment);
+                    return Err(Error::Disconnected);
                 };
-                let session = session.ok_or(Error::Attachment)?;
+                let session = session.ok_or(Error::Disconnected)?;
                 let field = match direction {
                     Direction::ClientToServer => "writer",
                     Direction::ServerToClient => "reader",
@@ -489,12 +580,16 @@ impl Client {
                 let handle = value[field]
                     .as_str()
                     .ok_or(Error::InvalidResponse(ProtocolError::Payload))?;
-                let options = self.transfer_options(
-                    &session,
-                    handle,
-                    direction,
-                    method.name == "computer.open_screen_stream",
-                )?;
+                // The reply belongs to the original admission, even during a pending takeover.
+                let options = transfer
+                    .ok_or(Error::Disconnected)?
+                    .options(
+                        &session.id,
+                        handle,
+                        direction,
+                        method.name == "computer.open_screen_stream",
+                    )
+                    .map_err(Error::InvalidResponse)?;
                 let mut binding = self.0.binding.lock().expect("EIP binding lock");
                 record_resource(&mut binding.issued_handles, options.selectors.clone())?;
                 Ok(Acquired::Transfer(options))
@@ -509,11 +604,11 @@ impl Client {
                 let Ok(id) = self.request_id() else {
                     return;
                 };
-                let Ok((outbound, dispatch)) = self.prepare(Some(&session), close, json!({}), id)
+                let Ok((outbound, dispatch, context)) =
+                    self.prepare(Some(&session), close, json!({}), id)
                 else {
                     return;
                 };
-                let context = Lifecycle::new(&outbound, Some(&session));
                 let reply = self.0.carrier.control(outbound, dispatch).await;
                 let _ = self.settle(context, reply);
             }
@@ -529,10 +624,12 @@ impl Client {
 
     fn control_limits(
         &self,
-        binding: &Binding,
+        binding: &mut Binding,
         session: Option<&Session>,
         name: &str,
     ) -> Result<Limits, Error> {
+        // Carrier fencing releases the local slot without confirming any remote cleanup.
+        binding.prune_fenced();
         if name == "initialize" {
             return if binding.initializing {
                 Err(Error::Attachment)
@@ -559,14 +656,34 @@ impl Client {
                     bound.descriptor.methods.require(name)?;
                     limits = limits.intersect(bound.descriptor.limits);
                 }
-                None if name == "session.attach" => (),
+                None if name == "session.attach" => {
+                    if let Some(fenced) = binding
+                        .fenced_sessions
+                        .iter()
+                        .find(|fenced| fenced.id == session.id)
+                    {
+                        if fenced.epoch >= session.owner_epoch {
+                            return Err(Error::Attachment);
+                        }
+                        if let Some(previous_limits) = fenced.limits {
+                            limits = limits.intersect(previous_limits);
+                        }
+                    }
+                }
                 _ => return Err(Error::Attachment),
             }
         }
         if (name == "session.open"
             || name == "session.attach"
                 && session.is_some_and(|s| !binding.sessions.contains_key(&s.id)))
-            && binding.opening + binding.switching.len() + binding.sessions.len() >= SESSION_SLOTS
+            && binding.opening
+                + binding.sessions.len()
+                + binding
+                    .switching
+                    .iter()
+                    .filter(|id| !binding.sessions.contains_key(*id))
+                    .count()
+                >= SESSION_SLOTS
         {
             return Err(Error::Busy);
         }
@@ -579,10 +696,10 @@ impl Client {
         name: &str,
         params: P,
         id: i64,
-    ) -> Result<(Outbound, Dispatch), Error> {
+    ) -> Result<(Outbound, Dispatch, Lifecycle), Error> {
         let limits = {
-            let binding = self.0.binding.lock().expect("EIP binding lock");
-            self.control_limits(&binding, session, name)?
+            let mut binding = self.0.binding.lock().expect("EIP binding lock");
+            self.control_limits(&mut binding, session, name)?
         };
         // A user-supplied serializer must not run under the carrier binding lock.
         let outbound = Request {
@@ -593,7 +710,7 @@ impl Client {
         }
         .outbound(limits)?;
         let mut binding = self.0.binding.lock().expect("EIP binding lock");
-        if self.control_limits(&binding, session, name)? != limits {
+        if self.control_limits(&mut binding, session, name)? != limits {
             return Err(Error::Attachment);
         }
         match name {
@@ -620,12 +737,24 @@ impl Client {
             .filter(|_| name != "session.attach")
             .and_then(|session| binding.sessions.get(&session.id))
             .map(|scope| scope.active.clone());
+        let transfer = active.as_ref().and_then(|active| {
+            outbound
+                .method
+                .transfer
+                .is_some_and(|(action, _)| action == TransferAction::Open)
+                .then(|| TransferContext {
+                    active: active.clone(),
+                    frame_limit: limits.frame,
+                })
+        });
+        let context = Lifecycle::new(&outbound, session, transfer);
         Ok((
             outbound,
             Dispatch {
                 session: active,
                 transfer: None,
             },
+            context,
         ))
     }
 
@@ -639,6 +768,7 @@ impl Client {
             session,
             expected_device,
             required_methods,
+            ..
         } = context;
         let session = session.as_ref();
         if !matches!(
@@ -655,16 +785,23 @@ impl Client {
             && let Some(session) = session
         {
             binding.switching.remove(&session.id);
-            if let Some(previous) = binding.sessions.get_mut(&session.id)
-                && !response
-                    .as_ref()
-                    .is_err_and(|error| error.effect() == Effect::NotDispatched)
+            if !response
+                .as_ref()
+                .is_err_and(|error| error.effect() == Effect::NotDispatched)
                 && !matches!(response, Ok(Response::Error(ref error)) if error.effect() == Effect::NotDispatched)
             {
-                // A possibly accepted takeover fences local I/O under the prior epoch.
-                previous.active.store(false, Ordering::Release);
-                previous.epoch = session.owner_epoch;
-                self.0.carrier.detach(&session.id);
+                // Preserve the reserved epoch even if the prior token was already pruned.
+                let previous_limits = binding.sessions.remove(&session.id).map(|previous| {
+                    previous.active.store(false, Ordering::Release);
+                    self.0.carrier.detach(&session.id);
+                    previous.descriptor.limits
+                });
+                Binding::remember_fence(
+                    &mut binding.fenced_sessions,
+                    &session.id,
+                    session.owner_epoch,
+                    previous_limits,
+                );
             }
         }
         let value = result(response)?;
@@ -720,7 +857,9 @@ impl Client {
         if descriptor.device != device.device
             || descriptor.generation != device.generation
             || session.is_some_and(|expected| expected.id != id || expected.owner_epoch != epoch)
-            || session.is_none() && binding.sessions.contains_key(&id)
+            || session.is_none()
+                && (binding.sessions.contains_key(&id)
+                    || binding.fenced_sessions.iter().any(|fenced| fenced.id == id))
         {
             return Err(Error::Disconnected);
         }
@@ -737,6 +876,7 @@ impl Client {
                 owner_epoch: epoch,
             },
         )?;
+        binding.fenced_sessions.retain(|fenced| fenced.id != id);
         let active = Arc::new(AtomicBool::new(true));
         self.0.carrier.register_session(id.clone(), active.clone());
         binding.sessions.insert(
@@ -774,18 +914,16 @@ impl Client {
             .limits
             .intersect(device.limits)
             .intersect(bound.descriptor.limits);
-        let selectors =
-            Selectors::new(session.id.as_str(), handle).map_err(|_| Error::Attachment)?;
-        if selectors.overhead() >= limits.frame {
+        let options = TransferContext {
+            active: bound.active.clone(),
+            frame_limit: limits.frame,
+        }
+        .options(&session.id, handle, direction, live)
+        .map_err(|_| Error::Attachment)?;
+        if !options.fits_data() {
             return Err(Error::Attachment);
         }
-        Ok(TransferOptions {
-            selectors,
-            session_active: bound.active.clone(),
-            direction,
-            live,
-            limit: limits.frame,
-        })
+        Ok(options)
     }
 
     /// # Errors
@@ -845,15 +983,21 @@ struct Lifecycle {
     session: Option<Session>,
     expected_device: Option<String>,
     required_methods: Vec<String>,
+    transfer: Option<TransferContext>,
 }
 
 impl Lifecycle {
-    fn new(outbound: &Outbound, session: Option<&Session>) -> Self {
+    fn new(
+        outbound: &Outbound,
+        session: Option<&Session>,
+        transfer: Option<TransferContext>,
+    ) -> Self {
         Self {
             name: outbound.method.name,
             session: session.cloned(),
             expected_device: outbound.expected_device.clone(),
             required_methods: outbound.required_methods.clone(),
+            transfer,
         }
     }
 }
