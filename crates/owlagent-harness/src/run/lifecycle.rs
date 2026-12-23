@@ -6,6 +6,7 @@ use std::{
 
 use owlagent_core::{ErrorKind, SafeFailure};
 use owlagent_model::CancellationToken;
+use serde::{Deserialize, Serialize};
 
 use super::{
     AgentContext, BindContext, RunBindings, RunConfiguration, RunIdentity, RunOverrides, RunUse,
@@ -24,7 +25,8 @@ use crate::{
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunDisposition {
     Completed,
     Suspended,
@@ -40,7 +42,8 @@ impl RunDisposition {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CleanupIssue {
     pub owner: CapabilityId,
     pub required: bool,
@@ -92,6 +95,10 @@ impl RunOutcome {
         }
     }
 
+    pub(super) fn cancel_if_clean(&mut self, cancellation: &CancellationToken) {
+        self.disposition.cancel_if_clean(cancellation);
+    }
+
     pub(super) fn add_cleanup(&mut self, issues: Vec<CleanupIssue>) {
         if matches!(
             self.disposition,
@@ -137,12 +144,17 @@ pub(crate) struct BoundRun {
 
 pub(crate) struct EnteredRun(BoundRun, Option<SafeFailure>);
 
-impl BoundRun {
-    pub(crate) fn bind(
+pub(crate) struct BindPlan {
+    definition: AgentDefinition,
+    pub(crate) live: LiveRun,
+    selected: Vec<(usize, OwnerResources)>,
+}
+
+impl BindPlan {
+    pub(crate) fn resolve(
         definition: AgentDefinition,
         mut bindings: RunBindings<'_>,
         overrides: RunOverrides,
-        previous: &CapabilityState,
     ) -> Result<Self, SafeFailure> {
         let core = &definition.0;
         bindings.identity.validate()?;
@@ -155,6 +167,9 @@ impl BoundRun {
             bindings.model.default_selector(),
             &core.cost,
         )?;
+        bindings
+            .checkpoint
+            .preflight(&bindings.identity, &configuration)?;
         let deadline = configuration.limits().deadline;
         let check = || check_running(&bindings.cancellation, deadline);
         check()?;
@@ -192,14 +207,13 @@ impl BoundRun {
             &mut bindings.resources,
             configuration.limits().allowed_hosts.as_ref(),
         )?;
-        let codecs = selected.iter().filter_map(|(index, _)| {
-            let capability = &core.capabilities[*index];
-            capability
-                .codec
-                .as_ref()
-                .map(|codec| (&capability.id, codec))
-        });
-        let state = previous.stage(codecs, check)?;
+        bindings.checkpoint.active_codecs = selected
+            .iter()
+            .filter_map(|(index, _)| {
+                let owner = &core.capabilities[*index];
+                owner.codec.as_ref().map(|_| owner.id.clone())
+            })
+            .collect();
         let dependencies = bindings.dependencies.take().unwrap_or_else(|| {
             core.default_dependencies
                 .as_ref()
@@ -214,7 +228,39 @@ impl BoundRun {
             model,
             model_call_check: bindings.model_call_check,
             reporters: bindings.reporters,
+            checkpoint: bindings.checkpoint,
         };
+        Ok(Self {
+            definition,
+            live,
+            selected,
+        })
+    }
+
+    pub(crate) fn stage(&self, previous: &CapabilityState) -> Result<CapabilityState, SafeFailure> {
+        let codecs = self.selected.iter().filter_map(|(index, _)| {
+            let capability = &self.definition.0.capabilities[*index];
+            capability
+                .codec
+                .as_ref()
+                .map(|codec| (&capability.id, codec))
+        });
+        previous.stage(codecs, || {
+            check_running(
+                &self.live.cancellation,
+                self.live.configuration.limits().deadline,
+            )
+        })
+    }
+
+    pub(crate) fn bind(self, state: CapabilityState) -> Result<BoundRun, SafeFailure> {
+        let Self {
+            definition,
+            live,
+            selected,
+        } = self;
+        let core = &definition.0;
+        let deadline = live.configuration.limits().deadline;
         let mut owners = Vec::with_capacity(selected.len());
         let mut participants = Vec::new();
         for (index, resources) in selected {
@@ -236,13 +282,26 @@ impl BoundRun {
             });
         }
         check_running(&live.cancellation, deadline)?;
-        Ok(Self {
+        Ok(BoundRun {
             definition,
             live,
             owners,
             state,
             participants,
         })
+    }
+}
+
+impl BoundRun {
+    pub(crate) fn bind(
+        definition: AgentDefinition,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+        previous: &CapabilityState,
+    ) -> Result<Self, SafeFailure> {
+        let plan = BindPlan::resolve(definition, bindings, overrides)?;
+        let state = plan.stage(previous)?;
+        plan.bind(state)
     }
 
     pub(crate) async fn enter(mut self) -> Result<EnteredRun, Box<RunOutcome>> {

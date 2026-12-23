@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, time::Instant};
 use owlagent_core::{ErrorKind, ModelCostInput, ModelCostQuote, SafeFailure, Usage};
 use owlagent_model::{ModelProfileOverride, ModelSelector};
 
-use crate::{composition::ModelCostPolicy, failure};
+use crate::{checkpoint::BoundaryKind, composition::ModelCostPolicy, failure};
 
 /// Limits are independent ceilings. `None` inherits; a zero budget denies the corresponding use.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -139,6 +139,14 @@ pub enum RunMode {
     InlineChild,
 }
 
+/// Host policy for private binary checkpoint values.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CheckpointBlobs {
+    #[default]
+    InlineAllowed,
+    RequireStore,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HostConfiguration {
     pub limits: RunLimits,
@@ -146,6 +154,8 @@ pub struct HostConfiguration {
     pub deferred_tools_supported: bool,
     pub require_model_call_check: bool,
     pub require_usage_reporting: bool,
+    pub required_boundaries: BTreeSet<BoundaryKind>,
+    pub checkpoint_blobs: CheckpointBlobs,
 }
 
 /// Sparse input. Use `Some(empty_set)` for a deny-all set.
@@ -165,6 +175,8 @@ pub struct RunConfiguration {
     deferred_tools: bool,
     require_model_call_check: bool,
     require_usage_reporting: bool,
+    required_boundaries: BTreeSet<BoundaryKind>,
+    pub(crate) checkpoint_blobs: CheckpointBlobs,
     cost: ModelCostPolicy,
 }
 
@@ -197,6 +209,19 @@ impl RunConfiguration {
     #[must_use]
     pub fn requires_usage_reporting(&self) -> bool {
         self.require_usage_reporting
+    }
+
+    #[must_use]
+    pub fn requires_boundary(&self, kind: BoundaryKind) -> bool {
+        self.required_boundaries.contains(&kind)
+    }
+
+    pub(crate) fn has_required_boundaries(&self) -> bool {
+        !self.required_boundaries.is_empty()
+    }
+
+    pub(crate) fn checkpoint_pricing(&self) -> Option<crate::usage::PricingBasis> {
+        self.cost.checkpoint_basis()
     }
 
     /// Valuation uses the root's frozen policy for an inline child.
@@ -265,6 +290,19 @@ impl RunConfiguration {
             model,
             require_usage_reporting: host.require_usage_reporting
                 || parent.is_some_and(Self::requires_usage_reporting),
+            required_boundaries: host
+                .required_boundaries
+                .iter()
+                .copied()
+                .chain(
+                    parent
+                        .into_iter()
+                        .flat_map(|parent| parent.required_boundaries.iter().copied()),
+                )
+                .collect(),
+            checkpoint_blobs: parent.map_or(host.checkpoint_blobs, |parent| {
+                parent.checkpoint_blobs.max(host.checkpoint_blobs)
+            }),
             cost,
             limits,
             mode: host.mode,

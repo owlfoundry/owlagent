@@ -14,6 +14,10 @@ pub type CostEvaluator = dyn Fn(&ModelCostInput) -> ModelCostQuote + Send + Sync
 pub enum ModelCostPolicy {
     Catalog(Arc<PricingCatalog>),
     Custom(Arc<CostEvaluator>),
+    VersionedCustom {
+        revision: String,
+        evaluate: Arc<CostEvaluator>,
+    },
     Disabled,
 }
 
@@ -21,18 +25,30 @@ impl std::fmt::Debug for ModelCostPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Catalog(catalog) => f.debug_tuple("Catalog").field(&catalog.revision()).finish(),
-            Self::Custom(_) => f.write_str("Custom"),
+            Self::Custom(_) | Self::VersionedCustom { .. } => f.write_str("Custom"),
             Self::Disabled => f.write_str("Disabled"),
         }
     }
 }
 
 impl ModelCostPolicy {
+    pub(crate) fn checkpoint_basis(&self) -> Option<crate::usage::PricingBasis> {
+        use crate::usage::PricingBasis;
+        match self {
+            Self::Catalog(catalog) => Some(PricingBasis::Catalog(catalog.revision().into())),
+            Self::VersionedCustom { revision, .. } if !revision.is_empty() => {
+                Some(PricingBasis::Custom(revision.clone()))
+            }
+            Self::Disabled => Some(PricingBasis::Disabled),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn evaluate(&self, input: &ModelCostInput) -> ModelCostQuote {
         match self {
             Self::Catalog(catalog) => evaluate_cost(catalog, input),
-            Self::Custom(evaluate) => evaluate(input),
+            Self::Custom(evaluate) | Self::VersionedCustom { evaluate, .. } => evaluate(input),
             Self::Disabled => ModelCostQuote::Disabled,
         }
     }

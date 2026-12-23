@@ -1,5 +1,7 @@
 //! Drive the real composition lifecycle with test bindings, without starting model or tool work.
+mod checkpoint;
 mod host;
+pub use checkpoint::{BlobFault, CutFault, TestCheckpointStore, TestCheckpoints};
 pub use host::{TestHost, TestHostEvidence, TestReporting};
 
 use std::any::Any;

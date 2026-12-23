@@ -7,7 +7,7 @@ use owlagent_core::{
     ContributionKey, ErrorKind, ModelUsageRecord, RunId, SafeFailure, UsageScope, UsageSnapshot,
 };
 use owlagent_model::{CancellationToken, ModelFuture};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{UsageRecoveryHandle, compact_bytes};
 use crate::{failure, run::bindings::interrupted};
@@ -17,7 +17,8 @@ const DISPLAY_BYTES: usize = 56 * 1024;
 const DISPLAY_RECORDS: usize = 64;
 
 /// The exact durably acknowledged interval; `after_sequence` is exclusive.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageAck {
     pub writer: RunId,
     pub after_sequence: u64,
@@ -146,7 +147,7 @@ pub(crate) fn display_chunks(
 
 #[derive(Default)]
 pub(crate) struct Reporting {
-    uncertain: Option<UsageAck>,
+    pub(crate) uncertain: Option<UsageAck>,
     flush_deadline: Option<tokio::time::Instant>,
 }
 

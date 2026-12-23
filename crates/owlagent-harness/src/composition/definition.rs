@@ -118,11 +118,39 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
     ) -> HarnessRunStream<O> {
         crate::run::start(
             &self.definition,
-            input,
+            crate::run::RunStart::Fresh(input),
             bindings.with_dependencies(deps),
             overrides,
             crate::run::typed::<O>,
         )
+    }
+
+    #[must_use]
+    pub fn stream_from(
+        &self,
+        deps: D,
+        request: crate::checkpoint::RestoreRequest,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> HarnessRunStream<O> {
+        crate::run::start(
+            &self.definition,
+            crate::run::RunStart::Restore(request),
+            bindings.with_dependencies(deps),
+            overrides,
+            crate::run::typed::<O>,
+        )
+    }
+
+    pub fn run_from(
+        &self,
+        deps: D,
+        request: crate::checkpoint::RestoreRequest,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> impl Future<Output = Result<HarnessRunResult<O>, StreamTruncated>> + Send + 'static {
+        self.stream_from(deps, request, bindings, overrides)
+            .collect()
     }
 
     /// The returned future owns its stream; borrowed Model resolution ends before it is created.
@@ -214,7 +242,13 @@ impl AgentDefinition {
         bindings: RunBindings<'_>,
         overrides: RunOverrides,
     ) -> HarnessRunStream<AcceptedOutput> {
-        crate::run::start(self, input, bindings, overrides, std::convert::identity)
+        crate::run::start(
+            self,
+            crate::run::RunStart::Fresh(input),
+            bindings,
+            overrides,
+            std::convert::identity,
+        )
     }
 
     pub fn run_erased(
@@ -225,6 +259,33 @@ impl AgentDefinition {
     ) -> impl Future<Output = Result<HarnessRunResult<AcceptedOutput>, StreamTruncated>> + Send + 'static
     {
         self.stream_erased(input, bindings, overrides).collect()
+    }
+
+    #[must_use]
+    pub fn stream_erased_from(
+        &self,
+        request: crate::checkpoint::RestoreRequest,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> HarnessRunStream<AcceptedOutput> {
+        crate::run::start(
+            self,
+            crate::run::RunStart::Restore(request),
+            bindings,
+            overrides,
+            std::convert::identity,
+        )
+    }
+
+    pub fn run_erased_from(
+        &self,
+        request: crate::checkpoint::RestoreRequest,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+    ) -> impl Future<Output = Result<HarnessRunResult<AcceptedOutput>, StreamTruncated>> + Send + 'static
+    {
+        self.stream_erased_from(request, bindings, overrides)
+            .collect()
     }
 
     pub(crate) fn bind(
@@ -353,6 +414,9 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             let id = hooks.id().clone();
             if id.as_str().is_empty() {
                 return Err(BuildError::EmptyCapabilityId);
+            }
+            if id.as_str() == "owlagent.usage" {
+                return Err(BuildError::ReservedCapability(id));
             }
             match hooks.model_cost_policy() {
                 Some(policy) => policies.push(policy),

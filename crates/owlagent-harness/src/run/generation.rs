@@ -11,9 +11,11 @@ use owlagent_core::{
     UsageAccumulatorState,
 };
 use owlagent_model::{
-    CancellationToken, FinishReason, GenerationBinding, GenerationEvidence, GenerationLimits,
-    GenerationPath, ModelStreamEvent, ModelStreamRequest, NewGenerationReason, PartDelta, PartKind,
-    PartValue, PreparedModelRequest, ResponseCandidate, StreamDisposition, StreamMetadata,
+    AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
+    GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
+    GenerationPath, ModelFuture, ModelStreamEvent, ModelStreamRequest, NewGenerationReason,
+    PartDelta, PartKind, PartValue, PreparedModelRequest, ResponseCandidate, StreamDisposition,
+    StreamMetadata,
 };
 use time::OffsetDateTime;
 
@@ -28,7 +30,7 @@ use super::{
 use crate::{
     capability::CapabilityId,
     failure,
-    usage::{RECORD_RESERVATION, compact_bytes},
+    usage::{GenerationAccounting, RECORD_RESERVATION, compact_bytes},
 };
 
 const DRAIN_BUDGET: Duration = Duration::from_secs(5);
@@ -36,26 +38,62 @@ const BOUND_ID_BYTES: usize = 512;
 const SERVED_ID_BYTES: usize = 1024;
 const QUOTE_BYTES: usize = 16 * 1024;
 
+pub(super) enum GenerationEnd {
+    Complete(Box<ResponseCandidate>, bool),
+    Suspended(Box<owlagent_model::ProviderSuspension>),
+}
+
+struct ContinuationAdmission;
+
+impl GenerationAdmission for ContinuationAdmission {
+    fn admit(
+        &self,
+        _: GenerationAdmissionRequest,
+    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+        Box::pin(async { Err(crate::usage::usage_resume_required()) })
+    }
+}
+
 impl RunDriver {
     pub(super) async fn generate(
         &mut self,
         run: &LiveRun,
         binding: GenerationBinding,
         reason: NewGenerationReason,
+        path: GenerationPath,
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
-    ) -> Result<(Box<ResponseCandidate>, bool), SafeFailure> {
+    ) -> Result<GenerationEnd, SafeFailure> {
+        let continued = matches!(path, GenerationPath::ProviderContinuation(_));
         let totals = self.recovery.lock().totals();
-        if run.configuration.limits().budget.exhausted(totals) {
+        if !continued && run.configuration.limits().budget.exhausted(totals) {
             return Err(usage_limit());
         }
-        self.recovery
-            .lock()
-            .reserve(binding.contribution.clone(), RECORD_RESERVATION)?;
+        if !continued {
+            self.recovery
+                .lock()
+                .reserve(binding.contribution.clone(), RECORD_RESERVATION)?;
+        } else if !run.model_authorized() {
+            return Err(crate::usage::usage_resume_required());
+        }
         let result = self
-            .dispatch(run, &binding, reason, prepared, context)
+            .dispatch(run, &binding, reason, path, prepared, context)
             .await;
-        self.recovery.lock().settle(&binding.contribution);
+        if !matches!(result, Ok(GenerationEnd::Suspended(_))) {
+            let mut ledger = self.recovery.lock();
+            let unresolved = ledger
+                .pending
+                .holds
+                .iter()
+                .any(|hold| hold.binding.contribution == binding.contribution);
+            if !unresolved {
+                ledger.settle(&binding.contribution);
+                ledger.generation = None;
+                if continued {
+                    self.history_evidence = None;
+                }
+            }
+        }
         result
     }
 
@@ -68,9 +106,10 @@ impl RunDriver {
         run: &LiveRun,
         binding: &GenerationBinding,
         reason: NewGenerationReason,
+        path: GenerationPath,
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
-    ) -> Result<(Box<ResponseCandidate>, bool), SafeFailure> {
+    ) -> Result<GenerationEnd, SafeFailure> {
         let recovery = self.recovery.clone();
         let expected = GateExpectation {
             binding,
@@ -86,19 +125,63 @@ impl RunDriver {
         let request = ModelStreamRequest {
             prepared,
             binding: binding.clone(),
-            path: GenerationPath::NewGeneration(reason),
+            path,
             limits: GenerationLimits::default(),
             authorize_reuse: None,
         };
         let cancellation = run.cancellation.child_token();
         let deadline = run.configuration.limits().deadline;
-        let started = OffsetDateTime::now_utc();
+        let continued = matches!(&request.path, GenerationPath::ProviderContinuation(_));
+        let mut initial_usage = UsageAccumulatorState::default();
+        let started = {
+            let mut ledger = recovery.lock();
+            if continued {
+                if let Some(hold) = ledger
+                    .pending
+                    .holds
+                    .iter()
+                    .find(|hold| hold.binding.contribution == binding.contribution)
+                {
+                    initial_usage = hold.usage.clone();
+                }
+                ledger
+                    .generation
+                    .as_ref()
+                    .ok_or_else(crate::usage::usage_resume_required)?
+                    .request_start
+            } else {
+                let started = OffsetDateTime::now_utc();
+                ledger.generation = Some(GenerationAccounting {
+                    contribution: binding.contribution.clone(),
+                    request_start: started,
+                    pricing: run.configuration.checkpoint_pricing(),
+                });
+                started
+            }
+        };
         let mut drain = Drain::new(&run.cancellation, &cancellation, deadline);
+        let admission: &dyn GenerationAdmission = if continued {
+            &ContinuationAdmission
+        } else {
+            &gate
+        };
         let established = drain
-            .drive(run.model.model.stream(request, &gate, cancellation.clone()))
+            .drive(
+                run.model
+                    .model
+                    .stream(request, admission, cancellation.clone()),
+            )
             .await;
         let mut model = match established {
             Ok(Ok(stream)) => stream,
+            Ok(Err(error)) if continued => {
+                // Establishment never yielded a continued stream. The original usage and
+                // suspension remain the recovery evidence until the Host reconciles the hold.
+                if let Some(cleanup) = error.cleanup_failure {
+                    self.model_cleanup(*cleanup);
+                }
+                return Err(drain.interruption.unwrap_or(*error.failure));
+            }
             Ok(Err(error)) => {
                 let had_evidence = error.evidence.is_some();
                 let evidence = error.evidence.as_deref();
@@ -157,12 +240,17 @@ impl RunDriver {
                 return Err(error);
             }
         };
+        // Model owns continuation projection and transport verification. Until it opens
+        // the stream, this successor has not crossed the observable startup boundary.
+        if continued {
+            self.emit(HarnessObservation::RunStarted, true).await;
+        }
         let opened = model.metadata();
         let mut provisional = GenerationEvidence {
             call_id: opened.call_id.clone(),
             binding: binding.clone(),
             dispatch: owlagent_model::DispatchEvidence::Dispatched,
-            usage: UsageAccumulatorState::default(),
+            usage: initial_usage.clone(),
             provider_response_id: opened.provider_response_id.clone(),
             served_id: opened.served_id.clone(),
             service_tier: opened.service_tier.clone(),
@@ -178,7 +266,8 @@ impl RunDriver {
             true,
         )
         .await;
-        let mut accumulator = UsageAccumulator::default();
+        let mut accumulator = UsageAccumulator::from_state(initial_usage)
+            .map_err(|_| crate::usage::usage_resume_required())?;
         let mut public_parts = BTreeMap::new();
         loop {
             let event = match drain.drive(next_model(&mut model)).await {
@@ -261,6 +350,13 @@ impl RunDriver {
         }
         let outcome = model.collect().await;
         let metadata = &outcome.metadata;
+        if continued {
+            recovery
+                .lock()
+                .pending
+                .holds
+                .retain(|hold| hold.binding.contribution != binding.contribution);
+        }
         let suspended = matches!(outcome.disposition, StreamDisposition::Suspended(_));
         let native_observed = !outcome.evidence.native_effects.is_empty();
         self.retain_evidence(
@@ -284,7 +380,7 @@ impl RunDriver {
                 if let Some(error) = drain.interruption {
                     return Err(error);
                 }
-                Ok((candidate, native_observed))
+                Ok(GenerationEnd::Complete(candidate, native_observed))
             }
             StreamDisposition::Interrupted {
                 failure, prefix, ..
@@ -303,14 +399,10 @@ impl RunDriver {
                 Err(drain.interruption.unwrap_or(failure))
             }
             StreamDisposition::Suspended(suspension) => {
-                recovery.lock().pending.suspension = Some(suspension);
                 if let Err(error) = final_record {
                     self.model_cleanup(error);
                 }
-                Err(model_failure(
-                    "unsupported_provider_suspension",
-                    "Provider suspension is not enabled for fresh Runs.",
-                ))
+                Ok(GenerationEnd::Suspended(suspension))
             }
         }
     }
@@ -339,13 +431,16 @@ impl RunDriver {
                 "The observed model identity exceeds the accounting contract.",
             ));
         }
-        let record = new_record(
-            run,
-            &evidence.binding,
-            evidence.call_id.clone(),
-            attributed.to_owned(),
-            context,
-        );
+        let existing = ledger.record_for(&evidence.binding.contribution);
+        let record = existing.cloned().unwrap_or_else(|| {
+            new_record(
+                run,
+                &evidence.binding,
+                evidence.call_id.clone(),
+                attributed.to_owned(),
+                context,
+            )
+        });
         let result = ledger.record(ModelUsageRecord {
             usage: evidence.usage.usage.clone(),
             valuation,

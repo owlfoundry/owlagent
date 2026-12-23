@@ -1,7 +1,8 @@
 //! Per-Run effective settings, live bindings, and owner-scoped contexts.
 
 pub(crate) mod bindings;
-mod configuration;
+mod boundary;
+pub(crate) mod configuration;
 mod context;
 mod driver;
 mod event;
@@ -20,15 +21,15 @@ pub use stream::{HarnessRunStream, StreamTruncated};
 
 pub use bindings::{ModelBinding, RunAuthority, RunBindings, RunIdentity, RunUse};
 pub use configuration::{
-    BudgetLimits, BudgetUsage, EgressPolicy, HostConfiguration, ModelRequirements,
+    BudgetLimits, BudgetUsage, CheckpointBlobs, EgressPolicy, HostConfiguration, ModelRequirements,
     RunConfiguration, RunLimits, RunMode, RunOverrides,
 };
 pub use context::{AgentContext, BindContext};
 pub use lifecycle::{CleanupIssue, RunDisposition, RunOutcome};
 
 pub(crate) use configuration::valid_selector;
-pub(crate) use lifecycle::{BoundRun, EnteredRun};
+pub(crate) use lifecycle::{BindPlan, BoundRun, EnteredRun};
 
 pub(crate) use bindings::GenerationGate;
 
-pub(crate) use stream::{start, typed};
+pub(crate) use stream::{RunStart, start, typed};

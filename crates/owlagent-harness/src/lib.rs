@@ -1,6 +1,7 @@
 //! Process-local agent execution and host embedding boundaries for OwlAgent.
 
 pub mod capability;
+pub mod checkpoint;
 pub mod composition;
 pub mod run;
 pub mod testing;
@@ -19,7 +20,9 @@ pub mod tools {}
 pub mod steering {}
 
 /// Boundary for `HarnessState` snapshots, resume, and compaction.
-pub mod state {}
+pub mod state {
+    pub use crate::checkpoint::*;
+}
 
 /// Boundary for child runs and subagent snapshots.
 pub mod subagents {}

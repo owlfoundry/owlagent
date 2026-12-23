@@ -1,0 +1,300 @@
+use owlagent_core::{BytesValue, FrontierEvidence, HistoryScope, SafeFailure};
+use owlagent_model::ProviderSuspension;
+use serde::{Deserialize, Serialize};
+
+use super::{Format, state_failure};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuspensionEnvelope<T> {
+    version: Format,
+    suspension: T,
+}
+
+pub(crate) fn suspension_tail(
+    scope: &HistoryScope,
+    suspension: &ProviderSuspension,
+) -> Result<FrontierEvidence, SafeFailure> {
+    let bytes = serde_json::to_vec(&SuspensionEnvelope {
+        version: Format,
+        suspension,
+    })
+    .map_err(|_| state_failure("checkpoint_suspension_invalid"))?;
+    Ok(FrontierEvidence::ProviderSuspended {
+        scope: scope.clone(),
+        call_id: suspension.call_id().clone(),
+        origin: suspension.origin().clone(),
+        continuation_token_or_ref: BytesValue::Inline(bytes.into()),
+        usage_id: suspension.contribution().usage_id.clone(),
+    })
+}
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use owlagent_model::{
+    AdmittedGeneration, ContinuationRebindProof, GenerationBinding, ModelFuture, StreamAssembler,
+    UsageWriterFence,
+};
+
+use super::{CheckpointCandidate, Frontier, HarnessState, PublicationSelection, blobs};
+use crate::{
+    run::{
+        BindPlan, RunIdentity, RunInput, RunUse,
+        bindings::{LiveRun, interrupted},
+        configuration::binding_failure,
+    },
+    usage::{UsageAck, usage_resume_required},
+};
+
+/// A Host-selected immutable cut and optional new semantic input. Provider continuation
+/// retains the input in order until a following legal request.
+#[derive(Clone)]
+pub struct RestoreRequest {
+    pub cut: Arc<CheckpointCandidate>,
+    pub resume_usage: bool,
+    pub input: Option<RunInput>,
+}
+
+impl RestoreRequest {
+    #[must_use]
+    pub fn new(cut: Arc<CheckpointCandidate>) -> Self {
+        Self {
+            cut,
+            resume_usage: false,
+            input: None,
+        }
+    }
+}
+
+pub struct ContinuationBinding<'a> {
+    pub cut: &'a Arc<CheckpointCandidate>,
+    pub suspension: &'a ProviderSuspension,
+    pub binding: &'a GenerationBinding,
+}
+
+pub struct ReattachedGeneration {
+    pub permit: AdmittedGeneration,
+    pub fence: UsageWriterFence,
+    /// Provider correlation, independent of the checkpoint predecessor ID.
+    pub provider_predecessor: String,
+}
+
+/// Only the Host can verify stored cut bytes, current publication authority, acknowledgement
+/// evidence and the live accounting obligation. A lookup must never issue a new generation.
+pub trait RestoreAuthority: Send + Sync {
+    /// Verify the exact retained cut and authorize this scope, principal, revision, writer
+    /// and epoch. When resuming usage, fence the prior writer and verify the existing usage state.
+    fn verify<'a>(
+        &'a self,
+        identity: &'a RunIdentity,
+        selection: &'a PublicationSelection,
+        request: &'a RestoreRequest,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>>;
+
+    /// Reattach the original hold after fencing its prior writer.
+    fn rebind<'a>(
+        &'a self,
+        _request: ContinuationBinding<'a>,
+    ) -> ModelFuture<'a, Result<ReattachedGeneration, SafeFailure>> {
+        Box::pin(async { Err(usage_resume_required()) })
+    }
+}
+
+pub(crate) async fn hydrate_input(run: &LiveRun, input: &mut RunInput) -> Result<(), SafeFailure> {
+    tokio::select! {
+        biased;
+        error = interrupted(&run.cancellation, run.configuration.limits().deadline) => Err(error),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), blobs::hydrate_input(input, run.checkpoint.store.as_deref())) => {
+            result.map_err(|_| state_failure("checkpoint_blob_failed"))?
+        }
+    }
+}
+
+pub(crate) struct DetachedRestore {
+    pub(crate) state: HarnessState,
+    pub(crate) suspension: Option<Box<ProviderSuspension>>,
+}
+
+pub(crate) async fn prepare(
+    plan: &BindPlan,
+    request: &RestoreRequest,
+) -> Result<DetachedRestore, SafeFailure> {
+    let run = &plan.live;
+    tokio::select! {
+        biased;
+        error = interrupted(&run.cancellation, run.configuration.limits().deadline) => Err(error),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), load(plan, request)) => {
+            result.map_err(|_| state_failure("checkpoint_restore_timeout"))?
+        }
+    }
+}
+
+async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedRestore, SafeFailure> {
+    let run = &plan.live;
+    let cut = &request.cut;
+    let invalid = || state_failure("checkpoint_restore_invalid");
+    let selection = run.checkpoint.selection.as_ref().ok_or_else(invalid)?;
+    let authority = run.checkpoint.restore.as_ref().ok_or_else(invalid)?;
+    if run.identity.history != cut.state().history.scope
+        || &run.identity.run_id == cut.run_id()
+        || selection.predecessor_cut_id.as_ref() != Some(cut.cut_id())
+        || selection.base_revision <= cut.base_revision()
+        || selection.writer_epoch <= cut.writer_epoch()
+        || cut.state().compatibility.is_none()
+        || cut.state().compatibility != run.checkpoint.compatibility
+        || cut.state().model_profile != run.model.profile
+        || cut.state().frontier.kind() != cut.kind()
+        || !(run.authority)(&run.identity, RunUse::Restore(cut.cut_id()))
+        || !run.model_authorized()
+    {
+        return Err(invalid());
+    }
+    authority.verify(&run.identity, selection, request).await?;
+    let store = run.checkpoint.store.as_deref();
+    let loaded = blobs::load_refs(store, cut.refs())
+        .await
+        .map_err(|_| invalid())?;
+    let mut state = cut.state().clone();
+    blobs::hydrate(&mut state, &loaded, &run.checkpoint.active_codecs);
+    state.validate(cut.incorporated_inputs())?;
+    if !state.obligations.is_empty()
+        || !state.children.is_empty()
+        || !state.environments.is_empty()
+        || matches!(state.frontier, Frontier::BeforeEffect { .. })
+        || matches!(
+            state.history_evidence,
+            Some(FrontierEvidence::PendingBatch { .. } | FrontierEvidence::Interrupted { .. })
+        )
+    {
+        return Err(binding_failure(
+            "checkpoint_obligation_unsupported",
+            "The selected checkpoint has obligations this Run cannot reconcile.",
+        ));
+    }
+    let suspension = decode_suspension(&state)?;
+    if let Some(suspension) = suspension.as_ref() {
+        if !request.resume_usage
+            || state.usage.generation.as_ref().is_none_or(|saved| {
+                saved.pricing.is_none() || saved.pricing != run.configuration.checkpoint_pricing()
+            })
+            || !run
+                .model
+                .profile
+                .route
+                .origin
+                .is_compatible_with(suspension.origin())
+        {
+            return Err(usage_resume_required());
+        }
+    } else if state.usage.unresolved() && !request.resume_usage {
+        return Err(usage_resume_required());
+    }
+    state.capabilities = plan.stage(&state.capabilities)?;
+    let original: BTreeMap<_, _> = cut
+        .refs()
+        .iter()
+        .map(|reference| (&reference.locator, reference))
+        .collect();
+    let mut dependencies = Vec::new();
+    for reference in blobs::closure(&state)? {
+        if let Some(previous) = original.get(&reference.locator) {
+            if *previous != &reference {
+                return Err(invalid());
+            }
+        } else {
+            dependencies.push(reference);
+        }
+    }
+    blobs::load_refs(store, &dependencies)
+        .await
+        .map_err(|_| invalid())?;
+    Ok(DetachedRestore { state, suspension })
+}
+
+fn decode_suspension(state: &HarnessState) -> Result<Option<Box<ProviderSuspension>>, SafeFailure> {
+    let Some(FrontierEvidence::ProviderSuspended {
+        call_id,
+        origin,
+        continuation_token_or_ref: BytesValue::Inline(bytes),
+        usage_id,
+        ..
+    }) = &state.history_evidence
+    else {
+        return Ok(None);
+    };
+    let invalid = || state_failure("checkpoint_suspension_invalid");
+    let SuspensionEnvelope { suspension, .. } =
+        serde_json::from_slice::<SuspensionEnvelope<Box<ProviderSuspension>>>(bytes)
+            .map_err(|_| invalid())?;
+    if suspension.call_id() != call_id
+        || suspension.origin() != origin
+        || &suspension.contribution().usage_id != usage_id
+        || suspension.requirements().continuation.is_empty()
+        || suspension.requirements().predecessor.is_empty()
+        || !suspension.assembler().origin().is_compatible_with(origin)
+        || state.retired.contains(suspension.assembler().response_id())
+    {
+        return Err(invalid());
+    }
+    // The Model's decoder rejects noncanonical open parts, including embedded blob references.
+    StreamAssembler::from_state(suspension.assembler().clone()).map_err(|_| invalid())?;
+    Ok(Some(suspension))
+}
+
+pub(crate) async fn rebind(
+    run: &LiveRun,
+    cut: &Arc<CheckpointCandidate>,
+    suspension: Box<ProviderSuspension>,
+    binding: &GenerationBinding,
+) -> Result<ContinuationRebindProof, SafeFailure> {
+    let restore = run
+        .checkpoint
+        .restore
+        .as_ref()
+        .ok_or_else(usage_resume_required)?;
+    if !run.model_authorized() {
+        return Err(usage_resume_required());
+    }
+    let request = ContinuationBinding {
+        cut,
+        suspension: &suspension,
+        binding,
+    };
+    let ReattachedGeneration {
+        permit,
+        fence,
+        provider_predecessor,
+    } = tokio::select! {
+        biased;
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), restore.rebind(request)) => {
+            result.map_err(|_| usage_resume_required())??
+        }
+        error = interrupted(&run.cancellation, run.configuration.limits().deadline) => return Err(error),
+    };
+    let matches = permit.binding() == binding;
+    let proof =
+        ContinuationRebindProof::verify(suspension, permit, &fence, &provider_predecessor, true)?;
+    if matches {
+        Ok(proof)
+    } else {
+        Err(usage_resume_required())
+    }
+}
+
+impl CheckpointCandidate {
+    /// Host lookup input for durable accounting acknowledgement verification.
+    #[must_use]
+    pub fn usage_snapshot(&self) -> &owlagent_core::UsageSnapshot {
+        self.state().usage.snapshot()
+    }
+
+    #[must_use]
+    pub fn acknowledged_usage_through(&self) -> u64 {
+        self.state().usage.acknowledged()
+    }
+
+    #[must_use]
+    pub fn uncertain_usage(&self) -> Option<&UsageAck> {
+        self.state().usage.uncertain.as_ref()
+    }
+}

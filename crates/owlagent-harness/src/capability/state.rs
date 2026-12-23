@@ -92,6 +92,10 @@ impl CapabilityState {
         self.0.values()
     }
 
+    pub(crate) fn namespaces_mut(&mut self) -> impl Iterator<Item = &mut Namespace> {
+        self.0.values_mut()
+    }
+
     /// Validate the whole detached snapshot after every active owner has staged its state.
     pub(crate) fn stage<'a>(
         &self,

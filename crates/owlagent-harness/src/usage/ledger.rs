@@ -5,12 +5,19 @@ use std::{
 };
 
 use owlagent_core::{
-    ContributionKey, ErrorKind, MAX_USAGE_RECORDS, MAX_USAGE_SNAPSHOT_BYTES, ModalityUsage,
-    ModelCallId, ModelUsageRecord, SafeFailure, Usage, UsageId, UsageIntersections, UsageScope,
-    UsageSnapshot,
+    CallKey, ContributionKey, EffectDisposition, ErrorKind, LineageId, MAX_USAGE_RECORDS,
+    MAX_USAGE_SNAPSHOT_BYTES, ModalityUsage, ModelCallId, ModelUsageRecord, SafeFailure,
+    ServiceTier, Usage, UsageAccumulator, UsageAccumulatorState, UsageId, UsageIntersections,
+    UsageScope, UsageSnapshot,
 };
-use owlagent_model::{GenerationBinding, GenerationEvidence, ProviderSuspension};
-use serde::Serialize;
+use owlagent_model::{
+    DispatchEvidence, GenerationBinding, GenerationEvidence, NativeEffectEvidence,
+    ProviderSuspension,
+};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use super::UsageAck;
 
 use crate::{
     failure,
@@ -52,6 +59,18 @@ impl UsageRecoveryHandle {
         Self(Arc::new(Mutex::new(Ledger::new(usage_id))))
     }
 
+    pub(crate) fn restore(
+        &self,
+        saved: UsageCheckpoint,
+        lineage: &LineageId,
+        suspension: Option<&ProviderSuspension>,
+    ) -> Result<BudgetUsage, SafeFailure> {
+        let ledger = Ledger::restore(saved, lineage, suspension)?;
+        let baseline = ledger.totals();
+        *self.lock() = ledger;
+        Ok(baseline)
+    }
+
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.0
             .lock()
@@ -69,6 +88,7 @@ pub(crate) struct Ledger {
     pub(crate) snapshot: UsageSnapshot,
     pub(crate) acknowledged: u64,
     pub(crate) pending: PendingUsage,
+    pub(crate) generation: Option<GenerationAccounting>,
     last_changed: BTreeMap<ContributionKey, (u64, usize, usize)>,
     open: BTreeMap<ContributionKey, usize>,
     call_ids: BTreeSet<ModelCallId>,
@@ -98,6 +118,7 @@ impl Ledger {
             snapshot,
             acknowledged: 0,
             pending: PendingUsage::default(),
+            generation: None,
             last_changed: BTreeMap::new(),
             open: BTreeMap::new(),
             call_ids: BTreeSet::new(),
@@ -154,16 +175,40 @@ impl Ledger {
             if &record == prior {
                 return Ok(());
             }
-            record.revision += 1;
+            record.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or_else(usage_capacity_failure)?;
             index
         } else {
             self.snapshot.records.len()
         };
         // Count one separator even for the first record; reserve full sequence digit growth.
         let bytes = compact_bytes(&record, reserved - 1).ok_or_else(usage_capacity_failure)? + 1;
-        self.snapshot
-            .merge_record(record)
-            .map_err(|_| usage_capacity_failure())?;
+        // The detached snapshot reserves the full record bound up front. An indexed
+        // replacement only needs the new record's size, not an entire snapshot encode.
+        if let Some(prior) = self.snapshot.records.get(index)
+            && (prior.call_id != record.call_id
+                || prior.lineage_id != record.lineage_id
+                || prior.provider != record.provider
+                || prior.model != record.model
+                || prior.selected_model_id != record.selected_model_id
+                || prior.source != record.source
+                || prior.tool != record.tool)
+        {
+            return Err(usage_capacity_failure());
+        }
+        self.snapshot.scope.sequence = self
+            .snapshot
+            .scope
+            .sequence
+            .checked_add(1)
+            .ok_or_else(usage_capacity_failure)?;
+        if index == self.snapshot.records.len() {
+            self.snapshot.records.push(record);
+        } else {
+            self.snapshot.records[index] = record;
+        }
         if self
             .last_changed
             .insert(key, (self.snapshot.scope.sequence, index, bytes))
@@ -172,6 +217,12 @@ impl Ledger {
             self.open_with_records += 1;
         }
         Ok(())
+    }
+
+    pub(crate) fn record_for(&self, key: &ContributionKey) -> Option<&ModelUsageRecord> {
+        self.last_changed
+            .get(key)
+            .map(|&(_, index, _)| &self.snapshot.records[index])
     }
 
     pub(crate) fn pending(&self) -> PendingUsage {
@@ -394,4 +445,304 @@ mod tests {
             }
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PricingBasis {
+    Disabled,
+    Catalog(String),
+    Custom(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GenerationAccounting {
+    pub(crate) contribution: ContributionKey,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(crate) request_start: OffsetDateTime,
+    pub(crate) pricing: Option<PricingBasis>,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UsageCheckpoint {
+    snapshot: UsageSnapshot,
+    acknowledged: u64,
+    pub(crate) uncertain: Option<UsageAck>,
+    last_changed: Vec<(ContributionKey, u64)>,
+    calls: Vec<ModelCallId>,
+    holds: Vec<DetachedEvidence>,
+    native_effects: Vec<NativeEffectEvidence>,
+    rejected_calls: Vec<(CallKey, EffectDisposition)>,
+    provisional: Option<DetachedEvidence>,
+    accounting_gap: Option<DetachedEvidence>,
+    unfenced: Vec<(GenerationBinding, Option<ModelCallId>)>,
+    pub(crate) generation: Option<GenerationAccounting>,
+}
+
+impl UsageCheckpoint {
+    pub(crate) fn snapshot(&self) -> &UsageSnapshot {
+        &self.snapshot
+    }
+    pub(crate) fn acknowledged(&self) -> u64 {
+        self.acknowledged
+    }
+
+    pub(crate) fn empty() -> Self {
+        Ledger::new(UsageId::new(uuid::Uuid::new_v4().to_string())).checkpoint(None)
+    }
+
+    pub(crate) fn positions(&self, lineage: &LineageId) -> Option<Vec<u64>> {
+        let scope = &self.snapshot.scope;
+        if scope.usage_id.as_str().is_empty()
+            || self.acknowledged > scope.sequence
+            || self.snapshot.records.len() > MAX_USAGE_RECORDS
+            || self.uncertain.as_ref().is_some_and(|offer| {
+                offer.scope.usage_id != scope.usage_id
+                    || offer.scope.sequence > scope.sequence
+                    || offer.scope.sequence <= self.acknowledged
+                    || offer.after_sequence >= offer.scope.sequence
+                    || (offer.after_sequence != 0 && offer.after_sequence != self.acknowledged)
+                    || offer.writer.as_str().is_empty()
+            })
+        {
+            return None;
+        }
+        let known_calls: BTreeSet<_> = self.calls.iter().collect();
+        let mut positions: BTreeMap<_, _> = self
+            .last_changed
+            .iter()
+            .map(|(key, seq)| (key, *seq))
+            .collect();
+        if known_calls.len() != self.calls.len()
+            || known_calls.iter().any(|call| call.as_str().is_empty())
+            || positions.len() != self.last_changed.len()
+            || positions.len() != self.snapshot.records.len()
+        {
+            return None;
+        }
+        let mut calls = BTreeSet::new();
+        let mut cursors = BTreeSet::new();
+        let mut revisions = 0u64;
+        let mut ordered = Vec::with_capacity(positions.len());
+        for record in &self.snapshot.records {
+            let last = positions.remove(&record.key)?;
+            if &record.lineage_id != lineage
+                || record.key.usage_id != scope.usage_id
+                || record.revision == 0
+                || record.revision > last
+                || last > scope.sequence
+                || !known_calls.contains(&record.call_id)
+                || !calls.insert(&record.call_id)
+                || !cursors.insert(last)
+            {
+                return None;
+            }
+            revisions = revisions.checked_add(record.revision)?;
+            ordered.push(last);
+        }
+        if self.holds.iter().any(|hold| {
+            !known_calls.contains(&hold.call_id)
+                || hold.binding.contribution.usage_id != scope.usage_id
+        }) || self
+            .holds
+            .iter()
+            .map(|hold| &hold.call_id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != self.holds.len()
+        {
+            return None;
+        }
+        (revisions == scope.sequence && cursors.last().copied().unwrap_or(0) == scope.sequence)
+            .then_some(ordered)
+    }
+
+    pub(crate) fn unresolved(&self) -> bool {
+        !(self.holds.is_empty() && self.native_effects.is_empty() && self.unfenced.is_empty())
+            || self.accounting_gap.is_some()
+            || self.provisional.is_some()
+            || self.uncertain.is_some()
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetachedEvidence {
+    call_id: ModelCallId,
+    binding: GenerationBinding,
+    dispatch: Dispatch,
+    usage: UsageAccumulatorState,
+    provider_response_id: Option<String>,
+    served_id: Option<String>,
+    service_tier: Option<ServiceTier>,
+    native_effects: Vec<NativeEffectEvidence>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Dispatch {
+    NotDispatched,
+    Possible,
+    Dispatched,
+}
+
+impl From<&GenerationEvidence> for DetachedEvidence {
+    fn from(value: &GenerationEvidence) -> Self {
+        Self {
+            call_id: value.call_id.clone(),
+            binding: value.binding.clone(),
+            dispatch: match value.dispatch {
+                DispatchEvidence::NotDispatched => Dispatch::NotDispatched,
+                DispatchEvidence::Possible => Dispatch::Possible,
+                DispatchEvidence::Dispatched => Dispatch::Dispatched,
+            },
+            usage: value.usage.clone(),
+            provider_response_id: value.provider_response_id.clone(),
+            served_id: value.served_id.clone(),
+            service_tier: value.service_tier.clone(),
+            native_effects: value.native_effects.clone(),
+        }
+    }
+}
+
+impl From<DetachedEvidence> for GenerationEvidence {
+    fn from(value: DetachedEvidence) -> Self {
+        Self {
+            call_id: value.call_id,
+            binding: value.binding,
+            dispatch: match value.dispatch {
+                Dispatch::NotDispatched => DispatchEvidence::NotDispatched,
+                Dispatch::Possible => DispatchEvidence::Possible,
+                Dispatch::Dispatched => DispatchEvidence::Dispatched,
+            },
+            usage: value.usage,
+            provider_response_id: value.provider_response_id,
+            served_id: value.served_id,
+            service_tier: value.service_tier,
+            native_effects: value.native_effects,
+        }
+    }
+}
+
+impl Ledger {
+    pub(crate) fn checkpoint(&self, uncertain: Option<&UsageAck>) -> UsageCheckpoint {
+        UsageCheckpoint {
+            snapshot: self.snapshot.clone(),
+            acknowledged: self.acknowledged,
+            uncertain: uncertain.cloned(),
+            last_changed: self
+                .last_changed
+                .iter()
+                .map(|(key, (sequence, ..))| (key.clone(), *sequence))
+                .collect(),
+            calls: self.call_ids.iter().cloned().collect(),
+            holds: self.pending.holds.iter().map(Into::into).collect(),
+            native_effects: self.pending.native_effects.clone(),
+            rejected_calls: self.pending.rejected_calls.clone(),
+            provisional: self.pending.provisional.as_ref().map(Into::into),
+            accounting_gap: self.pending.accounting_gap.as_ref().map(Into::into),
+            unfenced: self.pending.unfenced.clone(),
+            generation: self.generation.clone(),
+        }
+    }
+
+    fn restore(
+        mut saved: UsageCheckpoint,
+        lineage: &LineageId,
+        suspension: Option<&ProviderSuspension>,
+    ) -> Result<Self, SafeFailure> {
+        let invalid = usage_resume_required;
+        let positions = saved.positions(lineage).ok_or_else(invalid)?;
+        if saved.provisional.is_some()
+            || saved.accounting_gap.is_some()
+            || !saved.unfenced.is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut ledger = Self::new(saved.snapshot.scope.usage_id.clone());
+        ledger.call_ids = std::mem::take(&mut saved.calls).into_iter().collect();
+        for (index, (record, last)) in saved.snapshot.records.iter().zip(positions).enumerate() {
+            let bytes = compact_bytes(record, RECORD_RESERVATION - 1).ok_or_else(invalid)? + 1;
+            ledger
+                .last_changed
+                .insert(record.key.clone(), (last, index, bytes));
+            ledger.settled_bytes += bytes;
+        }
+        if ledger.settled_bytes > MAX_USAGE_SNAPSHOT_BYTES {
+            return Err(invalid());
+        }
+        ledger.restore_hold(&saved, suspension)?;
+        ledger.snapshot = saved.snapshot;
+        ledger.acknowledged = saved.acknowledged;
+        ledger.generation = saved.generation;
+        ledger.pending.holds = saved.holds.into_iter().map(Into::into).collect();
+        ledger.pending.native_effects = saved.native_effects;
+        ledger.pending.rejected_calls = saved.rejected_calls;
+        Ok(ledger)
+    }
+
+    fn restore_hold(
+        &mut self,
+        saved: &UsageCheckpoint,
+        suspension: Option<&ProviderSuspension>,
+    ) -> Result<(), SafeFailure> {
+        let invalid = usage_resume_required;
+        match suspension {
+            Some(suspension) => {
+                let [hold] = &saved.holds[..] else {
+                    return Err(invalid());
+                };
+                let key = suspension.contribution();
+                let (_, index, bytes) = *self.last_changed.get(key).ok_or_else(invalid)?;
+                let record = &saved.snapshot.records[index];
+                if hold.call_id != *suspension.call_id()
+                    || record.call_id != hold.call_id
+                    || hold.binding.contribution != *key
+                    || hold.dispatch != Dispatch::Dispatched
+                    || hold.binding.run != *suspension.run()
+                    || hold.binding.attempt != *suspension.attempt()
+                    || hold.binding.response != *suspension.assembler().response_id()
+                    || !hold
+                        .binding
+                        .route
+                        .origin
+                        .is_compatible_with(suspension.origin())
+                    || hold.usage != *suspension.usage()
+                    || record.usage != hold.usage.usage
+                    || saved
+                        .generation
+                        .as_ref()
+                        .is_none_or(|generation| generation.contribution != *key)
+                    || UsageAccumulator::from_state(hold.usage.clone()).is_err()
+                {
+                    return Err(invalid());
+                }
+                self.settled_bytes -= bytes;
+                if self.settled_bytes + RECORD_RESERVATION > MAX_USAGE_SNAPSHOT_BYTES {
+                    return Err(invalid());
+                }
+                self.open.insert(key.clone(), RECORD_RESERVATION);
+                self.reserved_bytes = RECORD_RESERVATION;
+                self.open_with_records = 1;
+            }
+            None if !saved.holds.is_empty()
+                || saved.generation.is_some()
+                || !saved.native_effects.is_empty() =>
+            {
+                return Err(invalid());
+            }
+            None => {}
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn usage_resume_required() -> SafeFailure {
+    failure(
+        ErrorKind::InputOrBinding,
+        "usage_resume_required",
+        "Continuation requires the exact accounted generation and a current usage writer fence.",
+    )
 }
