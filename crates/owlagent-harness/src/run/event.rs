@@ -61,6 +61,8 @@ pub enum HarnessObservation {
         retired_responses: usize,
     },
     UsageReport(UsageDisplay),
+    #[cfg(feature = "realtime")]
+    LiveOutput(crate::realtime::LiveOutput),
     BrowserHumanControl {
         browser_key: String,
         tool_call_id: String,

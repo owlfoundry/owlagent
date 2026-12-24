@@ -1765,3 +1765,51 @@ mod oauth {
         );
     }
 }
+
+#[tokio::test]
+async fn guarded_image_rejection_is_not_written_or_recorded_as_pending_input() {
+    let listener = listen().await;
+    let model = model(&listener, limits());
+    let server = tokio::spawn(async move {
+        let mut peer = accept(&listener).await;
+        ready(&mut peer).await;
+        let image = recv(&mut peer, "conversation.item.create").await;
+        assert_eq!(
+            image["item"]["content"][0]["image_url"],
+            "data:image/jpeg;base64,AgM="
+        );
+        emit(
+            &mut peer,
+            json!({"type":"conversation.item.added","item":image["item"]}),
+        )
+        .await;
+        assert!(next_text(&mut peer).await.is_none());
+    });
+    let mut session = connect(
+        &model,
+        config(),
+        Arc::new(Admission::default()),
+        CancellationToken::new(),
+    )
+    .await;
+    let handle = session.handle();
+    let rejected = handle
+        .send_guarded_image("image/jpeg".into(), Bytes::from_static(&[1]), |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(rejected, None);
+    let receipt = handle
+        .send_guarded_image(
+            "image/jpeg".into(),
+            Bytes::from_static(&[2, 3]),
+            |_, write| assert!(write()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event(&mut session).await, RealtimeEvent::InputAcknowledged(ack) if ack == receipt)
+    );
+    assert_eq!(session.close().await.unresolved_inputs, []);
+    server.await.unwrap();
+}

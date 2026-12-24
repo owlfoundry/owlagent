@@ -54,6 +54,8 @@ pub struct HarnessRunStream<O> {
 
 pub(crate) enum RunStart {
     Fresh(RunInput),
+    #[cfg(feature = "realtime")]
+    Realtime(RunInput, super::realtime::LiveStart),
     Restore(RestoreRequest),
 }
 
@@ -88,7 +90,16 @@ pub(crate) fn start<O>(
     let checkpoint = CheckpointHandle::default();
     let runtime = bindings.execution.runtime.is_some();
     let store = bindings.checkpoint.store.clone();
+    #[cfg(feature = "realtime")]
+    let mut realtime = None;
     let launch = match start {
+        #[cfg(feature = "realtime")]
+        RunStart::Realtime(input, live) => {
+            realtime = Some(live);
+            definition
+                .bind(bindings, overrides, &CapabilityState::default())
+                .map(|bound| Launch::Fresh(Box::new(bound), input))
+        }
         RunStart::Fresh(input) => definition
             .bind(bindings, overrides, &CapabilityState::default())
             .map(|bound| Launch::Fresh(Box::new(bound), input)),
@@ -107,7 +118,7 @@ pub(crate) fn start<O>(
     }
     let (tx, events) = mpsc::channel(QUEUE_CAPACITY);
     let (finish, terminal) = oneshot::channel();
-    let launch = Some(RunDriver::new(
+    let launch = RunDriver::new(
         definition.clone(),
         identity,
         launch,
@@ -119,9 +130,15 @@ pub(crate) fn start<O>(
         steering,
         tx,
         finish,
-    ));
+    );
+    #[cfg(feature = "realtime")]
+    let launch = {
+        let mut launch = launch;
+        launch.live_start = realtime;
+        launch
+    };
     HarnessRunStream {
-        launch,
+        launch: Some(launch),
         events,
         terminal,
         finished: None,

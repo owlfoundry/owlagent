@@ -4,6 +4,8 @@
 pub mod envd;
 
 mod catalog;
+#[cfg(feature = "realtime")]
+pub mod desktop;
 pub mod direct_local;
 #[cfg(feature = "docker")]
 pub mod docker;
@@ -38,6 +40,8 @@ pub use shell::{
 pub use tools::EnvironmentTools;
 
 pub(crate) use catalog::EnvironmentOwner;
+#[cfg(feature = "realtime")]
+pub(crate) use catalog::{DesktopExecution, DesktopLease};
 pub(crate) use tools::{EnvironmentCall, ReviewedOperation, ShellReviewProjection};
 // Public opaque type used by DeferredBinding; only the Harness produces it.
 pub use tools::{DurableEnvironmentEvidence, DurableRole};

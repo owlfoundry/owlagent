@@ -17,6 +17,8 @@ mod lifecycle;
 mod output;
 mod pipeline;
 pub(crate) mod projection;
+#[cfg(feature = "realtime")]
+pub(crate) mod realtime;
 pub(crate) mod recovery;
 mod skills;
 mod step;

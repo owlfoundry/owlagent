@@ -31,22 +31,44 @@ test-scripts: ## Run repository tooling and release script tests
 rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-	cargo clippy --lib --no-default-features --locked -p owlagent-model -p owlagent-harness -p owlagent -- -D warnings
-	cargo check --lib --no-default-features --locked -p owlagent-model --features oauth
-	cargo check --lib --no-default-features --locked -p owlagent-model --features realtime
-	cargo check --lib --no-default-features --locked -p owlagent-harness --features envd
-	cargo check --lib --no-default-features --locked -p owlagent-harness --features docker
-	cargo check --lib --no-default-features --locked -p owlagent-harness --features e2b
-	cargo check --lib --no-default-features --locked -p owlagent --features docker
-	cargo check --lib --no-default-features --locked -p owlagent --features e2b
-	cargo check --lib --no-default-features --locked -p owlagent-harness --features browser
-	cargo check --lib --no-default-features --locked -p owlagent --features browser
-	cargo check --lib --no-default-features --locked -p owlagent --features full
+	cargo clippy --workspace --lib --no-default-features --locked -- -D warnings
+	cargo check --lib --locked --no-default-features -p owlagent-model --features oauth
+	cargo check --lib --locked --no-default-features -p owlagent-model --features realtime
+	cargo check --lib --locked --no-default-features -p owlagent-harness
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features envd
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features realtime
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,envd
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features docker
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features e2b
+	cargo check --lib --locked --no-default-features -p owlagent
+	cargo check --lib --locked --no-default-features -p owlagent --features browser
+	cargo check --lib --locked --no-default-features -p owlagent --features envd-client
+	cargo check --lib --locked --no-default-features -p owlagent --features realtime
+	cargo check --lib --locked --no-default-features -p owlagent --features browser,envd-client
+	cargo check --lib --locked --no-default-features -p owlagent --features realtime,stream-protocol
+	cargo check --lib --locked --no-default-features -p owlagent --features full
+	cargo check --lib --locked --no-default-features -p owlagent --features docker
+	cargo check --lib --locked --no-default-features -p owlagent --features e2b
 
-rust-test: ## Test both the base and full workspace feature graphs
+rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --workspace --no-default-features --locked
-	cargo test --no-default-features --locked -p owlagent-harness --features browser
 	cargo test --workspace --all-features --locked
+	cargo test --locked --no-default-features -p owlagent-model --features realtime
+	cargo test --locked --no-default-features -p owlagent-harness
+	cargo test --locked --no-default-features -p owlagent-harness --features browser
+	cargo test --locked --no-default-features -p owlagent-harness --features envd
+	cargo test --locked --no-default-features -p owlagent-harness --features realtime
+	cargo test --locked --no-default-features -p owlagent-harness --features browser,envd
+	cargo test --locked --no-default-features -p owlagent-harness --features docker
+	cargo test --locked --no-default-features -p owlagent-harness --features e2b
+	cargo test --locked --no-default-features -p owlagent
+	cargo test --locked --no-default-features -p owlagent --features browser
+	cargo test --locked --no-default-features -p owlagent --features envd-client
+	cargo test --locked --no-default-features -p owlagent --features realtime
+	cargo test --locked --no-default-features -p owlagent --features browser,envd-client
+	cargo test --locked --no-default-features -p owlagent --features realtime,stream-protocol
+	cargo test --locked --no-default-features -p owlagent --features full
 
 bench: ## Run the lightweight workspace performance benchmarks
 	cargo bench --workspace --all-features --locked

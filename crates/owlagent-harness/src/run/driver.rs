@@ -52,10 +52,12 @@ pub(super) struct RunDriver {
     pub(super) identity: RunIdentity,
     ordering: Option<std::sync::Arc<ThreadOrdering>>,
     launch: Option<Result<Launch, SafeFailure>>,
+    #[cfg(feature = "realtime")]
+    pub(super) live_start: Option<super::realtime::LiveStart>,
     #[cfg(any(test, feature = "testing"))]
     prepared_fixture: Option<super::execution::PreparedBatch>,
-    cancellation: CancellationToken,
-    deadline: Option<Instant>,
+    pub(super) cancellation: CancellationToken,
+    pub(super) deadline: Option<Instant>,
     pub(super) recovery: UsageRecoveryHandle,
     pub(super) issues: Vec<CleanupIssue>,
     pub(super) history: CanonicalHistory,
@@ -128,6 +130,8 @@ impl RunDriver {
             definition,
             identity,
             launch: Some(launch),
+            #[cfg(feature = "realtime")]
+            live_start: None,
             #[cfg(any(test, feature = "testing"))]
             prepared_fixture,
             ordering: None,
@@ -283,10 +287,10 @@ impl RunDriver {
                 .await
                 .map(|()| None)
         } else {
-            self.steps(&mut entered).await
+            self.drive_steps(&mut entered).await
         };
         #[cfg(not(any(test, feature = "testing")))]
-        let result = self.steps(&mut entered).await;
+        let result = self.drive_steps(&mut entered).await;
         self.steering.close();
         self.emit_steering().await;
         let started = self.started;
@@ -327,6 +331,17 @@ impl RunDriver {
             outcome.add_cleanup(std::mem::take(&mut self.issues));
         }
         (outcome, output)
+    }
+
+    async fn drive_steps(
+        &mut self,
+        entered: &mut EnteredRun,
+    ) -> Result<Option<AcceptedOutput>, SafeFailure> {
+        #[cfg(feature = "realtime")]
+        if let Some(start) = self.live_start.take() {
+            return self.live_steps(entered, start).await;
+        }
+        self.steps(entered).await
     }
 
     async fn start_fresh(
@@ -1319,7 +1334,7 @@ impl RunDriver {
         }
     }
 
-    fn acceptance(
+    pub(super) fn acceptance(
         &self,
         candidate: &ResponseCandidate,
         surface: &PreparedSurface,
@@ -1487,9 +1502,38 @@ impl RunDriver {
         ),
         SafeFailure,
     > {
-        let candidates = run.tool_candidates(step).await?;
+        self.prepare_surface_with(run, step, Vec::new(), false)
+            .await
+    }
+
+    pub(super) async fn prepare_surface_with(
+        &mut self,
+        run: &mut EnteredRun,
+        step: &StepFacts,
+        extra: Vec<crate::tools::surface::Candidate>,
+        realtime: bool,
+    ) -> Result<
+        (
+            PreparedSurface,
+            OutputRequirement,
+            Option<OutputRequirement>,
+        ),
+        SafeFailure,
+    > {
+        let mut candidates = run.tool_candidates(step).await?;
+        candidates.extend(extra);
+        if realtime {
+            candidates.retain(|candidate| {
+                candidate.tool.declaration.release_after.is_none()
+                    && candidate.tool.external_contract().is_none()
+            });
+        }
         let live = run.live();
-        let (output, fallback) = output::requirements(&self.definition);
+        let (output, fallback) = if realtime {
+            (OutputRequirement::Text, None)
+        } else {
+            output::requirements(&self.definition)
+        };
         let declarations = match &output {
             OutputRequirement::OutputTool { declarations, .. } => declarations.as_slice(),
             _ => &[],
@@ -1516,20 +1560,74 @@ impl RunDriver {
         Ok((surface, output, fallback))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "capture one request snapshot and reuse it after compaction"
-    )]
     async fn prepare(
         &mut self,
         run: &mut EnteredRun,
         step: &StepFacts,
     ) -> Result<PreparedStep, SafeFailure> {
+        use super::projection::ProjectionMode;
+        let (surface, output, fallback) = self.prepare_surface(run, step).await?;
+        let snapshot = self.request_snapshot(run, step, &surface).await?;
+        let live = run.live();
+        let options = ProjectionOptions {
+            requested_id: live.configuration.model().id.clone(),
+            output,
+            tools: surface.tools().to_vec(),
+            ..Default::default()
+        };
+        let suspended = self.continuation.as_ref().map(|restore| {
+            restore
+                .routes
+                .as_ref()
+                .and_then(|routes| routes.projection.clone())
+        });
+        let render = |history: &CanonicalHistory, live: &LiveRun| {
+            let projected = recovery::projected(history);
+            snapshot.render(
+                projected.as_ref().unwrap_or(history),
+                &live.model.profile,
+                options.clone(),
+                fallback.as_ref(),
+                live.request_context.as_deref(),
+                suspended
+                    .as_ref()
+                    .map_or(ProjectionMode::Fresh, |selection| {
+                        ProjectionMode::Resume(selection.as_ref())
+                    }),
+            )
+        };
+        let projection = match render(&self.history, live) {
+            Err(error)
+                if error.code == "request_context_budget_exceeded" && suspended.is_none() =>
+            {
+                let Some(timeout) = live
+                    .compaction
+                    .as_ref()
+                    .and_then(|compaction| compaction.summary_timeout)
+                else {
+                    return Err(error);
+                };
+                self.compact(run, timeout, None).await?;
+                render(&self.history, run.live())?
+            }
+            result => result?,
+        };
+        Ok(PreparedStep {
+            surface,
+            projection,
+        })
+    }
+
+    pub(super) async fn request_snapshot(
+        &mut self,
+        run: &mut EnteredRun,
+        step: &StepFacts,
+        surface: &PreparedSurface,
+    ) -> Result<super::projection::Snapshot, SafeFailure> {
         use super::{
             ContextRetention, InstructionBlock, InstructionPlacement, RunUse,
-            projection::{InstructionAuthority, ProjectionMode, Snapshot},
+            projection::{InstructionAuthority, Snapshot},
         };
-        let (surface, output, fallback) = self.prepare_surface(run, step).await?;
         let live = run.live();
         if live.request_context.is_some()
             && !(live.authority)(&live.identity, RunUse::RequestContext)
@@ -1605,56 +1703,9 @@ impl RunDriver {
             return Err(super::projection::invalid("required_skill_unavailable"));
         }
         instructions.extend(contribution.instructions);
-        let snapshot = Snapshot {
+        Ok(Snapshot {
             instructions,
             data: contribution.data,
-        };
-        let options = ProjectionOptions {
-            requested_id: live.configuration.model().id.clone(),
-            output,
-            tools: surface.tools().to_vec(),
-            ..Default::default()
-        };
-        let suspended = self.continuation.as_ref().map(|restore| {
-            restore
-                .routes
-                .as_ref()
-                .and_then(|routes| routes.projection.clone())
-        });
-        let render = |history: &CanonicalHistory, live: &LiveRun| {
-            let projected = recovery::projected(history);
-            snapshot.render(
-                projected.as_ref().unwrap_or(history),
-                &live.model.profile,
-                options.clone(),
-                fallback.as_ref(),
-                live.request_context.as_deref(),
-                suspended
-                    .as_ref()
-                    .map_or(ProjectionMode::Fresh, |selection| {
-                        ProjectionMode::Resume(selection.as_ref())
-                    }),
-            )
-        };
-        let projection = match render(&self.history, live) {
-            Err(error)
-                if error.code == "request_context_budget_exceeded" && suspended.is_none() =>
-            {
-                let Some(timeout) = live
-                    .compaction
-                    .as_ref()
-                    .and_then(|compaction| compaction.summary_timeout)
-                else {
-                    return Err(error);
-                };
-                self.compact(run, timeout, None).await?;
-                render(&self.history, run.live())?
-            }
-            result => result?,
-        };
-        Ok(PreparedStep {
-            surface,
-            projection,
         })
     }
 
@@ -1691,7 +1742,7 @@ impl RunDriver {
         }));
     }
 
-    fn disposition(&self, error: Option<&SafeFailure>) -> RunDisposition {
+    pub(super) fn disposition(&self, error: Option<&SafeFailure>) -> RunDisposition {
         if self.cancellation.is_cancelled()
             && error.is_none_or(|error| {
                 matches!(error.code.as_str(), "run_cancelled" | "model_cancelled")

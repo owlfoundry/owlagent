@@ -55,9 +55,25 @@ impl RunDriver {
         let browser = candidate.tool.is_browser();
         let call = &outer.key;
         let scope = target_scope(target);
+        #[cfg(feature = "realtime")]
+        let scope = if candidate.tool.is_desktop_batch() {
+            let Some(desktop) = &live.realtime_desktop else {
+                return Ok(PreparedCall::Reply(failed_error(
+                    call,
+                    super::realtime::desktop_failure(crate::realtime::DesktopError::FrameRequired),
+                )));
+            };
+            desktop.basis.effect_target(scope.surface)
+        } else {
+            scope
+        };
         let passive = || passive_authority(live, target, &scope);
         if target.permission == PermissionMode::Deny || !passive() {
             return Ok(denied(call, "tool_permission_denied"));
+        }
+        #[cfg(feature = "realtime")]
+        if candidate.tool.is_desktop_batch() && target.permission == PermissionMode::Ask {
+            return Ok(denied(call, "approval_unsupported"));
         }
         if target.permission == PermissionMode::Ask
             && !browser
@@ -185,6 +201,10 @@ impl RunDriver {
             }
         }
         if let Some(reason) = approval.filter(|_| !browser) {
+            #[cfg(feature = "realtime")]
+            if candidate.tool.is_desktop_batch() {
+                return Ok(denied(call, "approval_unsupported"));
+            }
             return self
                 .prepare_approval(
                     live,
@@ -457,20 +477,32 @@ pub(super) fn target_scope(target: &Target) -> EffectTarget {
 }
 
 pub(super) fn passive_authority(live: &LiveRun, target: &Target, scope: &EffectTarget) -> bool {
+    passive_grant(live, target)
+        && (live.authority)(
+            &live.identity,
+            RunUse::Effect {
+                target: scope,
+                method: &target.candidate.tool.declaration.name,
+                execution: None,
+            },
+        )
+}
+
+pub(super) fn passive_grant(live: &LiveRun, target: &Target) -> bool {
+    #[cfg(feature = "realtime")]
+    if live
+        .realtime_fence
+        .as_ref()
+        .is_some_and(owlagent_model::CancellationToken::is_cancelled)
+    {
+        return false;
+    }
     let candidate = &target.candidate;
     let declaration = &candidate.tool.declaration;
     declaration
         .grant
         .as_deref()
         .is_none_or(|grant| live.check_grant(&candidate.owner, grant))
-        && (live.authority)(
-            &live.identity,
-            RunUse::Effect {
-                target: scope,
-                method: &declaration.name,
-                execution: None,
-            },
-        )
 }
 
 pub(super) fn new_operation() -> OperationId {
@@ -512,8 +544,11 @@ pub(super) fn validate_local(
     arguments: Value,
 ) -> Result<ValidatedInvocation, SafeFailure> {
     let tool = &target.candidate.tool;
-    if tool.environment_action().is_some() {
-        // The trusted adapter decodes exactly once when it prepares its checked routes.
+    let dispatch_validates = tool.environment_action().is_some();
+    #[cfg(feature = "realtime")]
+    let dispatch_validates = dispatch_validates || tool.is_desktop_batch();
+    if dispatch_validates {
+        // The trusted adapter decodes exactly once when it prepares its checked target.
         return Ok(ValidatedInvocation {
             effective: arguments,
             references: Vec::new(),
@@ -590,6 +625,29 @@ pub(super) fn bind_invocation(
     let candidate = &target.candidate;
     let d = &candidate.tool.declaration;
     let call = &outer.key;
+    #[cfg(feature = "realtime")]
+    let desktop = if candidate.tool.is_desktop_batch() {
+        let Some(desktop) = live.realtime_desktop.clone() else {
+            return denied(call, "desktop_frame_required");
+        };
+        let Ok(batch) =
+            serde_json::from_value::<crate::realtime::InputBatch>(validated.effective.clone())
+        else {
+            return PreparedCall::Correct;
+        };
+        Some((desktop, batch))
+    } else {
+        None
+    };
+    let operands = match &environment {
+        Some(environment) => json!(environment.evidence),
+        None => validated.effective,
+    };
+    #[cfg(feature = "realtime")]
+    let operands = match &desktop {
+        Some((desktop, _)) => desktop.basis.effect_operands(&operands),
+        None => operands,
+    };
     let effect = EffectFrontier {
         owner: EffectOwner::Tool {
             occurrence,
@@ -599,10 +657,7 @@ pub(super) fn bind_invocation(
             environment.target(target.identity.clone())
         }),
         method: d.name.clone(),
-        operands: Arc::new(match &environment {
-            Some(environment) => json!(environment.evidence),
-            None => validated.effective,
-        }),
+        operands: Arc::new(operands),
         proposal: Arc::new(json!({ "outer": outer, "requested": requested })),
         decision: Arc::new(
             json!({ "owner": candidate.owner.as_str(), "grant": d.grant, "permission": target.permission, "risk": risk, "objects": plan.evidence(),
@@ -620,7 +675,16 @@ pub(super) fn bind_invocation(
     let owner = candidate.owner.clone();
     let authority = live.authority.clone();
     let identity = live.identity.clone();
+    #[cfg(feature = "realtime")]
+    let realtime_fence = live.realtime_fence.clone();
     let authorize = Arc::new(move || {
+        #[cfg(feature = "realtime")]
+        if realtime_fence
+            .as_ref()
+            .is_some_and(owlagent_model::CancellationToken::is_cancelled)
+        {
+            return false;
+        }
         approval
             .as_ref()
             .is_none_or(super::deferred::AcceptedApproval::current)
@@ -728,6 +792,36 @@ pub(super) fn bind_invocation(
                                         .await,
                                     max_result_bytes,
                                 ),
+                                &encoded,
+                            )
+                        })
+                            as owlagent_model::ModelFuture<'static, EffectEvidence>
+                    },
+                ) as Dispatch);
+            }
+            #[cfg(feature = "realtime")]
+            if let Some((desktop, batch)) = desktop {
+                return Ok(Box::new(
+                    move |DispatchContext {
+                              cancellation,
+                              effect,
+                              ..
+                          }| {
+                        let authorize = Arc::new(move || {
+                            current_authorization()
+                                && environment_authority(
+                                    &environment_caller,
+                                    RunUse::Effect {
+                                        target: &effect.target,
+                                        method: &effect.method,
+                                        execution: effect.owner.execution(),
+                                    },
+                                )
+                        });
+                        Box::pin(async move {
+                            result(
+                                call,
+                                desktop.invoke(batch, cancellation, authorize).await,
                                 &encoded,
                             )
                         })

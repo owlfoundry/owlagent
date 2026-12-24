@@ -7,6 +7,8 @@ pub mod capability;
 /// Boundary for `HarnessState` snapshots, resume, and compaction.
 pub mod checkpoint;
 pub mod composition;
+#[cfg(feature = "realtime")]
+pub mod realtime;
 pub mod run;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

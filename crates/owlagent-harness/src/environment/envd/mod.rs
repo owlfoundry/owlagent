@@ -712,6 +712,8 @@ fn requirements(action: Action) -> Option<&'static [&'static str]> {
         Action::PortInspect => &["port.inspect"],
         Action::PortWait => &["port.wait", "port.inspect"],
         Action::Patch | Action::Discover => return None,
+        #[cfg(feature = "realtime")]
+        Action::DesktopObserve | Action::DesktopPointer | Action::DesktopKeyboard => return None,
     })
 }
 

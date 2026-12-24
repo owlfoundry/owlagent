@@ -15,7 +15,16 @@ macro_rules! actions {
     ($($variant:ident => $name:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
         pub enum Action {
-            $(#[serde(rename = $name)] $variant),+
+            $(#[serde(rename = $name)] $variant),+,
+            #[cfg(feature = "realtime")]
+            #[serde(rename = "desktop_observe")]
+            DesktopObserve,
+            #[cfg(feature = "realtime")]
+            #[serde(rename = "desktop_pointer")]
+            DesktopPointer,
+            #[cfg(feature = "realtime")]
+            #[serde(rename = "desktop_keyboard")]
+            DesktopKeyboard,
         }
 
         impl Action {
@@ -23,7 +32,15 @@ macro_rules! actions {
 
             #[must_use]
             pub const fn name(self) -> &'static str {
-                match self { $(Self::$variant => $name),+ }
+                match self {
+                    $(Self::$variant => $name),+,
+                    #[cfg(feature = "realtime")]
+                    Self::DesktopObserve => "desktop_observe",
+                    #[cfg(feature = "realtime")]
+                    Self::DesktopPointer => "desktop_pointer",
+                    #[cfg(feature = "realtime")]
+                    Self::DesktopKeyboard => "desktop_keyboard",
+                }
             }
         }
     };
@@ -217,6 +234,46 @@ pub trait EnvironmentExecution: Send + Sync {
         _request: PortRequest,
         _cancel: CancellationToken,
     ) -> ModelFuture<'_, Result<PortObservation>> {
+        unsupported()
+    }
+
+    #[cfg(feature = "realtime")]
+    fn open_screen_stream<'a>(
+        &'a self,
+        _display: &'a str,
+        _capture: super::desktop::ScreenCapture,
+        _cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<Box<dyn super::desktop::ScreenStream>>> {
+        unsupported()
+    }
+
+    #[cfg(feature = "realtime")]
+    fn computer_observe<'a>(
+        &'a self,
+        _display: &'a str,
+        _cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<super::desktop::ComputerObservation>> {
+        unsupported()
+    }
+
+    /// Recheck the provider's native observation and dispatch exactly one input via `permit`.
+    #[cfg(feature = "realtime")]
+    fn computer_step<'a>(
+        &'a self,
+        _observation: &'a super::desktop::ComputerObservation,
+        _input: &'a super::desktop::NativeInput,
+        _permit: super::desktop::InputPermit<'a>,
+        _cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<()>> {
+        unsupported()
+    }
+
+    /// Release inputs owned by the captured batch, even after its authority was revoked.
+    #[cfg(feature = "realtime")]
+    fn computer_cleanup<'a>(
+        &'a self,
+        _observation: &'a super::desktop::ComputerObservation,
+    ) -> ModelFuture<'a, Result<()>> {
         unsupported()
     }
 

@@ -305,6 +305,10 @@ impl BindPlan {
         let live = LiveRun {
             identity: bindings.identity,
             cancellation: bindings.cancellation,
+            #[cfg(feature = "realtime")]
+            realtime_fence: None,
+            #[cfg(feature = "realtime")]
+            realtime_desktop: None,
             configuration,
             authority: bindings.authority,
             dependencies,
@@ -544,6 +548,16 @@ impl EnteredRun {
     pub(crate) fn live(&self) -> &LiveRun {
         &self.0.live
     }
+    #[cfg(feature = "realtime")]
+    pub(super) fn set_realtime_response(
+        &mut self,
+        fence: Option<CancellationToken>,
+        desktop: Option<std::sync::Arc<super::realtime::DesktopDispatch>>,
+    ) {
+        self.0.live.realtime_fence = fence;
+        self.0.live.realtime_desktop = desktop;
+    }
+
     pub(crate) fn state(&self) -> &CapabilityState {
         &self.0.state
     }

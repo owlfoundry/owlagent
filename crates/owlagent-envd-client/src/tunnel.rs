@@ -1,6 +1,9 @@
 //! Host admission and ordered UTF-8 messages for a Device's reverse CDP tunnel.
 
 use std::{
+    any::Any,
+    future::poll_fn,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -417,7 +420,7 @@ impl Browser {
         let (closed, mut caller_closed) = watch::channel(false);
         let client = Tunnel {
             send,
-            receive,
+            receive: tokio::sync::Mutex::new(receive),
             closed,
         };
         if inbound.send(client).is_err() {
@@ -427,12 +430,18 @@ impl Browser {
         tokio::spawn(async move {
             let (pongs, flush) = mpsc::channel(1);
             let mut writer = writer;
+            let cut = [
+                caller_closed.clone(),
+                revoked.clone(),
+                attachment.stopped.clone(),
+            ];
             let end = tokio::select! {
+                biased;
                 _ = attachment.stopped.wait_for(|lost| *lost) => CloseCode::Policy,
                 _ = revoked.wait_for(|revoked| *revoked) => CloseCode::Policy,
                 _ = caller_closed.wait_for(|closed| *closed) => CloseCode::Normal,
                 code = receive_messages(reader, reads, pongs) => code,
-                code = send_messages(&mut writer, outgoing, flush) => code,
+                code = send_messages(&mut writer, outgoing, flush, &cut) => code,
             };
             registry.clear(&token, false);
             let close = Message::Close(Some(CloseFrame {
@@ -458,12 +467,16 @@ impl Drop for Admission<'_> {
     }
 }
 
-struct Outgoing(Bytes, oneshot::Sender<Result<(), Error>>);
+type Rejection = Box<dyn Any + Send>;
+type WriteResult = Result<Result<(), Rejection>, Error>;
+type SendGuard = Box<dyn FnOnce(&mut dyn FnMut() -> Result<(), Error>) -> Option<Rejection> + Send>;
+
+struct Outgoing(Bytes, SendGuard, oneshot::Sender<WriteResult>);
 
 /// A message-oriented CDP channel. Neither EIP Sessions nor browser process ownership transfer.
 pub struct Tunnel {
     send: mpsc::Sender<Outgoing>,
-    receive: mpsc::Receiver<Bytes>,
+    receive: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     closed: watch::Sender<bool>,
 }
 
@@ -471,6 +484,33 @@ impl Tunnel {
     /// # Errors
     /// Rejects an empty, oversized or non-UTF-8 message, or an incomplete delivery.
     pub async fn send(&self, message: Bytes) -> Result<(), Error> {
+        match self
+            .send_guarded(message, |write| {
+                let _ = write();
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await?
+        {
+            Ok(()) => Ok(()),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Call `guard` once at the first fragment's synchronous write boundary. The guard
+    /// must perform the supplied write synchronously or reject without calling it.
+    /// Returning an admission error without writing does not close the tunnel.
+    ///
+    /// # Errors
+    /// The outer result reports invalid messages and transport failures. The inner
+    /// result preserves the caller's pre-write rejection unchanged.
+    pub async fn send_guarded<E: Send + 'static>(
+        &self,
+        message: Bytes,
+        guard: impl FnOnce(&mut dyn FnMut() -> Result<(), Error>) -> Result<(), E> + Send + 'static,
+    ) -> Result<Result<(), E>, Error> {
+        if *self.closed.borrow() {
+            return Err(Error::Disconnected);
+        }
         if message.is_empty()
             || message.len() > MAX_MESSAGE
             || std::str::from_utf8(&message).is_err()
@@ -478,22 +518,43 @@ impl Tunnel {
             return Err(Error::Transfer);
         }
         let (done, result) = oneshot::channel();
+        let guard = Box::new(move |write: &mut dyn FnMut() -> Result<(), Error>| {
+            guard(write).err().map(|error| Box::new(error) as Rejection)
+        });
         self.send
-            .send(Outgoing(message, done))
+            .send(Outgoing(message, guard, done))
             .await
             .map_err(|_| Error::Disconnected)?;
-        result.await.map_err(|_| Error::Disconnected)?
+        match result.await.map_err(|_| Error::Disconnected)?? {
+            Ok(()) => Ok(Ok(())),
+            Err(error) => error
+                .downcast::<E>()
+                .map(|error| Err(*error))
+                .map_err(|_| Error::Rejected),
+        }
     }
 
     /// Receive a complete UTF-8 message. `None` means the tunnel has closed.
-    pub async fn receive(&mut self) -> Option<Bytes> {
-        self.receive.recv().await
+    pub async fn receive(&self) -> Option<Bytes> {
+        let mut closed = self.closed.subscribe();
+        let receive = async { self.receive.lock().await.recv().await };
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            message = receive => message,
+        }
+    }
+
+    /// Close only this tunnel. Does not revoke a later claim or close the Device.
+    pub fn close(&self) {
+        self.closed
+            .send_if_modified(|closed| !std::mem::replace(closed, true));
     }
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.closed.send_replace(true);
+        self.close();
     }
 }
 
@@ -582,9 +643,10 @@ async fn send_messages(
     socket: &mut (impl Sink<Message, Error = tungstenite::Error> + Unpin),
     mut messages: mpsc::Receiver<Outgoing>,
     mut pongs: mpsc::Receiver<Instant>,
+    cut: &[watch::Receiver<bool>; 3],
 ) -> CloseCode {
     loop {
-        let Outgoing(message, done) = tokio::select! {
+        let Outgoing(message, guard, mut done) = tokio::select! {
             biased;
             Some(deadline) = pongs.recv() => {
                 if !matches!(time::timeout_at(deadline.min(Instant::now() + WRITE), socket.flush()).await, Ok(Ok(()))) { return CloseCode::Error; }
@@ -593,23 +655,65 @@ async fn send_messages(
             item = messages.recv() => match item { Some(item) => item, None => return CloseCode::Normal },
         };
         let until = Instant::now() + MESSAGE;
-        for (index, chunk) in message.chunks(CHUNK).enumerate() {
-            let end = (index + 1) * CHUNK >= message.len();
-            let mut body = BytesMut::with_capacity(chunk.len() + 1);
-            body.put_u8(u8::from(end));
-            body.extend_from_slice(chunk);
+        let mut chunks = message.chunks(CHUNK).peekable();
+        let first = chunks.next().expect("nonempty CDP message");
+        let mut first = Some(fragment(first, chunks.peek().is_none()));
+        let deadline = until.min(Instant::now() + WRITE);
+        let ready = time::timeout_at(
+            deadline,
+            poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)),
+        );
+        tokio::select! {
+            biased;
+            () = done.closed() => continue,
+            result = ready => if !matches!(result, Ok(Ok(()))) { return CloseCode::Error; },
+        }
+        let mut started = None;
+        let rejection = {
+            // The synchronous first write precedes each close/revoke or does not occur.
+            let states = cut.each_ref().map(watch::Receiver::borrow);
+            if states.iter().any(|closed| **closed) {
+                return CloseCode::Normal;
+            }
+            guard(&mut || {
+                let frame = first.take().ok_or(Error::Transfer)?;
+                let result = Pin::new(&mut *socket)
+                    .start_send(frame)
+                    .map_err(|_| Error::Disconnected);
+                started = Some(result.is_ok());
+                result
+            })
+        };
+        match started {
+            None => {
+                let _ = done.send(rejection.map_or(Err(Error::Rejected), |error| Ok(Err(error))));
+                continue;
+            }
+            Some(false) => return CloseCode::Error,
+            Some(true) => (),
+        }
+        if !matches!(time::timeout_at(deadline, socket.flush()).await, Ok(Ok(()))) {
+            return CloseCode::Error;
+        }
+        while let Some(chunk) = chunks.next() {
             if !matches!(
                 time::timeout_at(
                     until.min(Instant::now() + WRITE),
-                    socket.send(Message::Binary(body.freeze()))
+                    socket.send(fragment(chunk, chunks.peek().is_none()))
                 )
                 .await,
                 Ok(Ok(()))
             ) {
-                let _ = done.send(Err(Error::Disconnected));
                 return CloseCode::Error;
             }
         }
-        let _ = done.send(Ok(()));
+        let _ = done.send(Ok(Ok(())));
     }
+}
+
+fn fragment(chunk: &[u8], end: bool) -> Message {
+    let mut body = BytesMut::with_capacity(chunk.len() + 1);
+    body.put_u8(u8::from(end));
+    body.extend_from_slice(chunk);
+    Message::Binary(body.freeze())
 }

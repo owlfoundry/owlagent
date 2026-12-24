@@ -45,6 +45,8 @@ pub(super) enum GenerationEnd {
 #[derive(Clone, Copy)]
 pub(super) enum GenerationPurpose<'a> {
     Primary(&'a CancellationToken),
+    #[cfg(feature = "realtime")]
+    Realtime,
     Compaction {
         deadline: Instant,
     },
@@ -148,6 +150,8 @@ impl RunDriver {
         let record_failure = primary || matches!(purpose, GenerationPurpose::Compaction { .. });
         let (parent, deadline) = match purpose {
             GenerationPurpose::Primary(attempt) => (attempt, run.configuration.limits().deadline),
+            #[cfg(feature = "realtime")]
+            GenerationPurpose::Realtime => (&run.cancellation, run.configuration.limits().deadline),
             GenerationPurpose::Review { deadline, .. }
             | GenerationPurpose::Compaction { deadline } => (&run.cancellation, Some(deadline)),
         };
@@ -529,7 +533,7 @@ impl RunDriver {
         }
     }
 
-    fn record_evidence(
+    pub(super) fn record_evidence(
         &self,
         run: &LiveRun,
         evidence: &GenerationEvidence,
@@ -610,7 +614,7 @@ impl RunDriver {
         true
     }
 
-    fn retain_evidence(&self, evidence: &GenerationEvidence, hold: bool) {
+    pub(super) fn retain_evidence(&self, evidence: &GenerationEvidence, hold: bool) {
         let mut ledger = self.recovery.lock();
         for effect in &evidence.native_effects {
             if let Some(prior) = ledger
@@ -633,7 +637,7 @@ impl RunDriver {
         }
     }
 
-    fn model_cleanup(&mut self, failure: SafeFailure) {
+    pub(super) fn model_cleanup(&mut self, failure: SafeFailure) {
         self.issues.push(CleanupIssue {
             owner: CapabilityId::new("owlagent.model"),
             required: true,
@@ -689,12 +693,16 @@ fn new_record(
         lineage_id: run.identity.history.lineage_id.clone(),
         source: match purpose {
             GenerationPurpose::Primary(_) => ModelUsageSource::Primary,
+            #[cfg(feature = "realtime")]
+            GenerationPurpose::Realtime => ModelUsageSource::Realtime,
             GenerationPurpose::Compaction { .. } => ModelUsageSource::Compaction,
             GenerationPurpose::Review { .. } => ModelUsageSource::Review,
         },
         tool: match purpose {
             GenerationPurpose::Primary(_) | GenerationPurpose::Compaction { .. } => None,
             GenerationPurpose::Review { occurrence, .. } => Some(occurrence.clone()),
+            #[cfg(feature = "realtime")]
+            GenerationPurpose::Realtime => None,
         },
         usage: RequestUsage::default(),
         valuation: ModelCostQuote::NotReached,
@@ -702,7 +710,7 @@ fn new_record(
     }
 }
 
-fn valuation(
+pub(super) fn valuation(
     run: &LiveRun,
     metadata: &StreamMetadata,
     model: &str,
