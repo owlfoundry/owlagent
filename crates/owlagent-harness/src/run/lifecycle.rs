@@ -200,6 +200,36 @@ impl BindPlan {
             core.dependency_type,
             core.default_dependencies.is_some(),
         )?;
+        #[cfg(feature = "browser")]
+        {
+            let needs_browsers = core
+                .capabilities
+                .iter()
+                .any(|owner| owner.requirements.browsers.declared());
+            match (needs_browsers, bindings.browsers.as_ref()) {
+                (true, None) => {
+                    return Err(binding_failure(
+                        "browser_catalog_missing",
+                        "The installed browser capability requires an explicit catalog.",
+                    ));
+                }
+                (false, Some(_)) => {
+                    return Err(binding_failure(
+                        "browser_catalog_orphaned",
+                        "No installed capability uses the browser catalog.",
+                    ));
+                }
+                (true, Some(catalog))
+                    if !catalog.is_empty() && configuration.limits().allowed_hosts.is_some() =>
+                {
+                    return Err(binding_failure(
+                        "browser_host_policy_unavailable",
+                        "The browser host owns browser network policy.",
+                    ));
+                }
+                _ => (),
+            }
+        }
         let model = bindings.model.resolve(
             &bindings.identity,
             &configuration,
@@ -288,6 +318,10 @@ impl BindPlan {
             execution: bindings.execution,
             reviewer: bindings.reviewer,
             object_exports: bindings.object_exports,
+            #[cfg(feature = "browser")]
+            browsers: bindings.browsers,
+            #[cfg(feature = "browser")]
+            browser_approval: bindings.browser_approval,
             borrowed_environment: environment_view
                 .filter(crate::environment::Environment::is_borrowed),
             environment: bindings.environment,

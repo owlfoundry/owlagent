@@ -1,0 +1,461 @@
+//! Browser catalog composition, inline approval and model output projection.
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use owlagent_core::{BytesValue, Content, ErrorKind, MediaSource, SafeFailure};
+use owlagent_model::{InstructionStability, ModelFuture};
+use serde_json::{Value, json};
+
+use super::{
+    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
+};
+use crate::{
+    browser::{BrowserCatalog, BrowserError, BrowserOutput, BrowserRun, BrowserTool},
+    failure,
+    run::{
+        AgentContext, AttemptFacts, BindContext, ContextContribution, ContextRetention,
+        InstructionBlock, InstructionPlacement, StepFacts,
+    },
+    tools::{ToolDeclaration, Toolset},
+};
+
+/// Host-local, one-shot inline approval over scoped normalized operands. This
+/// request is never projected into the model transcript.
+#[derive(Clone, Debug)]
+pub struct BrowserApprovalRequest {
+    pub tool: BrowserTool,
+    pub arguments: Value,
+    pub target: Value,
+}
+
+pub type BrowserApproval =
+    dyn Fn(BrowserApprovalRequest) -> ModelFuture<'static, bool> + Send + Sync;
+
+pub struct BrowserUseCapability {
+    id: CapabilityId,
+    enabled: BTreeSet<BrowserTool>,
+}
+
+impl Default for BrowserUseCapability {
+    fn default() -> Self {
+        Self::new(BrowserTool::ALL)
+    }
+}
+
+impl BrowserUseCapability {
+    pub fn new(enabled: impl IntoIterator<Item = BrowserTool>) -> Self {
+        Self {
+            id: CapabilityId::new("owlagent.browser"),
+            enabled: enabled.into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BrowserRegistration {
+    pub kind: BrowserTool,
+    pub run: Arc<BrowserRun>,
+}
+
+struct Bound {
+    catalog: Arc<BrowserCatalog>,
+    run: Arc<BrowserRun>,
+}
+
+impl Capability for BrowserUseCapability {
+    fn id(&self) -> &CapabilityId {
+        &self.id
+    }
+
+    fn requirements(&self) -> CapabilityRequirements {
+        CapabilityRequirements {
+            browsers: ResourceRequirement::Required,
+            object_store: ResourceRequirement::Optional,
+            ..CapabilityRequirements::default()
+        }
+    }
+
+    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+        let catalog = context
+            .browser_catalog()
+            .ok_or_else(|| browser_failure(BrowserError::refused("browser_catalog_missing")))?;
+        let run = Arc::new(BrowserRun::new(
+            catalog.clone(),
+            context.identity().history.thread_id.as_str().to_owned(),
+        ));
+        Ok(CapabilityBinding::new(Bound { catalog, run }))
+    }
+
+    fn prepare_tools<'a>(
+        &'a self,
+        mut context: AgentContext<'a>,
+        _facts: &'a StepFacts,
+    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        Box::pin(async move {
+            let bound = context
+                .scratch::<Bound>()
+                .expect("bound browser capability");
+            let enabled = bound.catalog.offered(&self.enabled);
+            if enabled.is_empty() {
+                return Ok(Vec::new());
+            }
+            let toolset = enabled
+                .into_iter()
+                .fold(Toolset::default(), |toolset, kind| {
+                    let mut declaration = ToolDeclaration::new(kind.name(), kind.schema());
+                    declaration.max_result_bytes = crate::browser::RESULT_BYTES
+                        + if kind == BrowserTool::Screenshot {
+                            // Inline media serializes as base64; leave envelope space for the two parts.
+                            crate::browser::JPEG_BYTES.div_ceil(3) * 4 + 1024
+                        } else {
+                            0
+                        };
+                    declaration.max_dispatch_bytes = Some(128 * 1024);
+                    toolset.browser(
+                        declaration,
+                        BrowserRegistration {
+                            kind,
+                            run: bound.run.clone(),
+                        },
+                    )
+                });
+            Ok(vec![toolset])
+        })
+    }
+
+    fn prepare_context<'a>(
+        &'a self,
+        mut context: AgentContext<'a>,
+        _facts: &'a StepFacts,
+    ) -> ModelFuture<'a, Result<ContextContribution, SafeFailure>> {
+        Box::pin(async move {
+            let bound = context
+                .scratch::<Bound>()
+                .expect("bound browser capability");
+            if bound.catalog.is_empty() {
+                return Ok(ContextContribution::default());
+            }
+            let projection = bound.catalog.projection(&self.enabled);
+            Ok(ContextContribution {
+                instructions: vec![InstructionBlock {
+                    stable_id: "owlagent.browser.catalog".into(),
+                    placement: InstructionPlacement {
+                        position: 0,
+                        exclusive: false,
+                    },
+                    role: None,
+                    stability: InstructionStability::Dynamic,
+                    text: format!(
+                        "Browser catalog (select an exact browser_key unless a default is set; references are volatile): {projection}"
+                    ),
+                    retention: ContextRetention::Required,
+                }],
+                data: Vec::new(),
+            })
+        })
+    }
+
+    fn on_attempt_enter<'a>(
+        &'a self,
+        mut context: AgentContext<'a>,
+        _facts: &'a AttemptFacts,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        context
+            .scratch::<Bound>()
+            .expect("bound browser capability")
+            .run
+            .enter_attempt();
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+pub(crate) fn browser_failure(error: BrowserError) -> SafeFailure {
+    failure(
+        ErrorKind::ToolOrExecution,
+        error.reason,
+        "The browser operation could not complete under the current scope.",
+    )
+}
+
+pub(crate) fn review_arguments(value: &Value) -> Value {
+    // The reviewer needs operation arguments, but browser-host paths are private.
+    let mut value = value.clone();
+    if let Some(paths) = value.get_mut("paths") {
+        *paths = json!({"count":paths.as_array().map_or(0,Vec::len)});
+    }
+    value
+}
+
+pub(crate) fn project_output(output: BrowserOutput) -> Vec<Content> {
+    let mut content = vec![Content::Structured {
+        role: "browser".into(),
+        value: output.value,
+    }];
+    if let Some(jpeg) = output.jpeg {
+        content.push(Content::Image {
+            media_type: "image/jpeg".into(),
+            source: MediaSource::Bytes(BytesValue::Inline(jpeg)),
+            detail: None,
+        });
+    }
+    content
+}
+
+use owlagent_core::OperationId;
+use owlagent_model::CancellationToken;
+use owlagent_storage::object::ObjectUri;
+use std::sync::Mutex;
+use tokio::sync::mpsc;
+
+use crate::{
+    browser::{BrowserWait, CallPolicy, PlanObjects, PreparedObjects, UploadObject, WaitPhase},
+    run::{BrowserHumanControlPhase, HarnessObservation},
+    steering::{WaitKind, WaitRegistration},
+    tools::ObjectExport,
+};
+
+pub(crate) struct BrowserInvocation {
+    registration: BrowserRegistration,
+    arguments: Value,
+    policy: CallPolicy,
+    pub wait: Arc<BrowserWaitSlot>,
+}
+
+impl BrowserInvocation {
+    pub fn new(
+        registration: BrowserRegistration,
+        arguments: Value,
+        approve: Option<Arc<BrowserApproval>>,
+        export: Option<Arc<ObjectExport>>,
+        target: String,
+        operation: OperationId,
+        wait: Arc<BrowserWaitSlot>,
+    ) -> Self {
+        let approve = approve.map(|approve| {
+            Arc::new(move |tool, arguments, target| {
+                approve(BrowserApprovalRequest {
+                    tool,
+                    arguments,
+                    target,
+                })
+            }) as Arc<crate::browser::Approve>
+        });
+        let plan_objects = export.map(|export| {
+            Arc::new(move |objects, _origin| {
+                let export = export.clone();
+                let target = target.clone();
+                let operation = operation.clone();
+                Box::pin(async move { prepare_objects(export, target, operation, objects).await })
+                    as futures_util::future::BoxFuture<'static, _>
+            }) as Arc<PlanObjects>
+        });
+        Self {
+            registration,
+            arguments,
+            policy: CallPolicy {
+                authorize: None,
+                approve,
+                plan_objects,
+                begin_effect: None,
+            },
+            wait,
+        }
+    }
+
+    pub async fn invoke(
+        mut self,
+        cancel: CancellationToken,
+        authorize: Arc<dyn Fn() -> bool + Send + Sync>,
+        begin_effect: crate::browser::BeginEffect,
+    ) -> BrowserOutput {
+        self.policy.authorize = Some(authorize);
+        self.policy.begin_effect = Some(begin_effect);
+        self.registration
+            .run
+            .execute(
+                self.registration.kind,
+                self.arguments,
+                cancel,
+                Some(self.wait.as_ref()),
+                self.policy,
+            )
+            .await
+    }
+}
+
+async fn prepare_objects(
+    export: Arc<ObjectExport>,
+    target: String,
+    operation: OperationId,
+    objects: Vec<String>,
+) -> Result<PreparedObjects, BrowserError> {
+    let unavailable = || BrowserError::refused("browser_upload_object_unavailable");
+    let denied = || BrowserError::refused("browser_upload_denied");
+    let mut sources = Vec::new();
+    let mut bytes = 0_u64;
+    for uri in objects {
+        let parsed: ObjectUri = uri.parse().map_err(|_| unavailable())?;
+        let reference = (export.resolve)(&parsed)
+            .filter(|reference| reference.object_id == parsed.object_id())
+            .ok_or_else(unavailable)?;
+        if !(export.authorize)(&reference, &target, &operation) {
+            return Err(denied());
+        }
+        let info = export
+            .store
+            .info(&reference)
+            .await
+            .map_err(|_| unavailable())?;
+        if info.reference != reference {
+            return Err(unavailable());
+        }
+        let mut digest = [0; 32];
+        hex::decode_to_slice(&info.sha256, &mut digest).map_err(|_| unavailable())?;
+        bytes = bytes
+            .checked_add(info.byte_size)
+            .filter(|bytes| *bytes <= export.max_dispatch_bytes as u64)
+            .ok_or_else(|| BrowserError::refused("browser_upload_limit"))?;
+        sources.push((uri, info, digest));
+    }
+    let evidence = json!(
+        sources
+            .iter()
+            .map(|(uri, info, _)| json!({"object":uri,"size":info.byte_size,"sha256":info.sha256}))
+            .collect::<Vec<_>>()
+    );
+    let refs = sources
+        .iter()
+        .map(|(_, info, _)| info.reference.clone())
+        .collect::<Vec<_>>();
+    let current = Arc::new({
+        let export = export.clone();
+        let target = target.clone();
+        let operation = operation.clone();
+        move || {
+            refs.iter()
+                .all(|reference| (export.authorize)(reference, &target, &operation))
+        }
+    });
+    let load = Box::new(move |current: crate::browser::Current| {
+        Box::pin(async move {
+            let mut materialized = Vec::new();
+            for (id, info, sha256) in sources {
+                if !current() || !(export.authorize)(&info.reference, &target, &operation) {
+                    return Err(denied());
+                }
+                let bytes = export
+                    .store
+                    .read(&info.reference)
+                    .await
+                    .map_err(|_| unavailable())?;
+                let object = UploadObject {
+                    id,
+                    bytes,
+                    size: info.byte_size,
+                    sha256,
+                };
+                materialized.push(object);
+            }
+            Ok(materialized)
+        }) as futures_util::future::BoxFuture<'static, _>
+    });
+    Ok(PreparedObjects {
+        evidence,
+        current,
+        load,
+    })
+}
+
+pub(crate) struct BrowserWaitSlot {
+    registration: Arc<Mutex<Option<WaitRegistration>>>,
+    sender: mpsc::Sender<HarnessObservation>,
+    tool_call_id: String,
+}
+
+impl BrowserWaitSlot {
+    pub fn new(sender: mpsc::Sender<HarnessObservation>, tool_call_id: String) -> Self {
+        Self {
+            registration: Arc::default(),
+            sender,
+            tool_call_id,
+        }
+    }
+
+    pub fn install(&self, wait: WaitRegistration) {
+        *self
+            .registration
+            .lock()
+            .expect("browser steering registration") = Some(wait);
+    }
+}
+
+struct ObservationGuard(Option<Arc<Mutex<Option<WaitRegistration>>>>);
+
+impl ObservationGuard {
+    fn restore(&mut self) -> bool {
+        self.0.take().is_none_or(|registration| {
+            registration
+                .lock()
+                .expect("browser steering registration")
+                .as_mut()
+                .is_none_or(|wait| wait.switch(WaitKind::Blocker))
+        })
+    }
+}
+
+impl crate::browser::BrowserObservation for ObservationGuard {
+    fn resume(mut self: Box<Self>) -> bool {
+        self.restore()
+    }
+}
+
+impl Drop for ObservationGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+impl BrowserWait for BrowserWaitSlot {
+    fn observe(&self, key: &str, phase: WaitPhase) {
+        if let Ok(permit) = self.sender.try_reserve() {
+            let phase = match phase {
+                WaitPhase::Waiting => BrowserHumanControlPhase::Waiting,
+                WaitPhase::Resumed => BrowserHumanControlPhase::Resumed,
+                WaitPhase::Yielded => BrowserHumanControlPhase::Yielded,
+            };
+            permit.send(HarnessObservation::BrowserHumanControl {
+                browser_key: key.into(),
+                tool_call_id: self.tool_call_id.clone(),
+                phase,
+            });
+        }
+    }
+    fn yield_token(&self) -> CancellationToken {
+        self.registration
+            .lock()
+            .expect("browser steering registration")
+            .as_ref()
+            .map_or_default(|wait| wait.token.clone())
+    }
+    fn yielded_check(&self) -> crate::browser::Current {
+        let registration = self.registration.clone();
+        Arc::new(move || {
+            registration
+                .lock()
+                .expect("browser steering registration")
+                .as_ref()
+                .is_some_and(WaitRegistration::yielded)
+        })
+    }
+    fn observation(&self) -> Box<dyn crate::browser::BrowserObservation> {
+        if let Some(wait) = self
+            .registration
+            .lock()
+            .expect("browser steering registration")
+            .as_mut()
+        {
+            wait.switch(WaitKind::Observation);
+        }
+        Box::new(ObservationGuard(Some(self.registration.clone())))
+    }
+}

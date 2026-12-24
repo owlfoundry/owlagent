@@ -140,21 +140,25 @@ impl EffectEvidence {
         let valid = self.reply.as_ref().is_none_or(|reply| {
             Some(reply.call()) == owner.call()
                 && match reply.as_ref() {
-                    CallReply::Return(part) => match part.disposition {
+                    CallReply::Return(part) => match &part.disposition {
                         CallDisposition::Returned => matches!(
                             self.disposition,
                             EffectDisposition::Terminal {
                                 outcome: owlagent_core::TerminalEffectOutcome::Succeeded
                             }
                         ),
-                        CallDisposition::Failed(_) => matches!(
-                            self.disposition,
-                            EffectDisposition::Terminal { .. } | EffectDisposition::NotDispatched
-                        ),
+                        CallDisposition::Failed(error) => {
+                            matches!(
+                                self.disposition,
+                                EffectDisposition::Terminal { .. }
+                                    | EffectDisposition::NotDispatched
+                            ) || (self.disposition == EffectDisposition::UnknownEffect
+                                && error.effect == Some(EffectDisposition::UnknownEffect))
+                        }
                         CallDisposition::Denied { .. } | CallDisposition::Skipped { .. } => {
                             self.disposition == EffectDisposition::NotDispatched
                         }
-                        CallDisposition::Retained { ref execution_id } => {
+                        CallDisposition::Retained { execution_id } => {
                             matches!(owner, EffectOwner::External { .. })
                                 && !execution_id.as_str().is_empty()
                                 && matches!(

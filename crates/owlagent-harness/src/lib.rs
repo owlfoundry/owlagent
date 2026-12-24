@@ -1,5 +1,8 @@
 //! Process-local agent execution and host embedding boundaries for OwlAgent.
 
+/// Host-authorized CDP transports, browser runtimes and tab scopes.
+#[cfg(feature = "browser")]
+pub mod browser;
 pub mod capability;
 /// Boundary for `HarnessState` snapshots, resume, and compaction.
 pub mod checkpoint;

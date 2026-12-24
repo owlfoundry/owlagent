@@ -12,7 +12,7 @@ use super::{
     RunUse,
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
-    execution::{Dispatch, DispatchCheck, PreparedInvocation, returned},
+    execution::{Dispatch, DispatchCheck, DispatchContext, PreparedInvocation, returned},
     generation::{GenerationEnd, GenerationPurpose, usage_limit},
     output,
 };
@@ -52,13 +52,17 @@ impl RunDriver {
         forwarded: bool,
     ) -> Result<PreparedCall, SafeFailure> {
         let candidate = &target.candidate;
+        let browser = candidate.tool.is_browser();
         let call = &outer.key;
         let scope = target_scope(target);
         let passive = || passive_authority(live, target, &scope);
         if target.permission == PermissionMode::Deny || !passive() {
             return Ok(denied(call, "tool_permission_denied"));
         }
-        if target.permission == PermissionMode::Ask && !live.configuration.deferred_tools() {
+        if target.permission == PermissionMode::Ask
+            && !browser
+            && !live.configuration.deferred_tools()
+        {
             return Ok(denied(call, "approval_unsupported"));
         }
         let Some(requested @ Value::Object(_)) = requested else {
@@ -73,7 +77,7 @@ impl RunDriver {
             || scope.clone(),
             |environment| environment.target(target.identity.clone()),
         );
-        if target.permission == PermissionMode::Ask {
+        if target.permission == PermissionMode::Ask && !browser {
             return self
                 .prepare_approval(
                     live,
@@ -97,7 +101,8 @@ impl RunDriver {
             };
         }
         let mut risk = None;
-        let mut approval = None;
+        let mut approval = (browser && target.permission == PermissionMode::Ask)
+            .then_some(ApprovalReason::Permission);
         if target.permission == PermissionMode::Review {
             match self
                 .review_arguments(
@@ -111,7 +116,9 @@ impl RunDriver {
                 .await?
             {
                 ReviewDecision::Allow(value) => risk = value,
-                ReviewDecision::Stop(ReviewAction::Ask) if live.configuration.deferred_tools() => {
+                ReviewDecision::Stop(ReviewAction::Ask)
+                    if browser || live.configuration.deferred_tools() =>
+                {
                     approval = Some(ApprovalReason::Review);
                 }
                 ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
@@ -151,7 +158,7 @@ impl RunDriver {
                 {
                     ReviewDecision::Allow(value) => risk = value,
                     ReviewDecision::Stop(ReviewAction::Ask)
-                        if live.configuration.deferred_tools() =>
+                        if browser || live.configuration.deferred_tools() =>
                     {
                         approval = Some(ApprovalReason::Review);
                     }
@@ -177,7 +184,7 @@ impl RunDriver {
                 }
             }
         }
-        if let Some(reason) = approval {
+        if let Some(reason) = approval.filter(|_| !browser) {
             return self
                 .prepare_approval(
                     live,
@@ -191,6 +198,50 @@ impl RunDriver {
                 .await;
         }
         let operation = new_operation();
+        #[cfg(feature = "browser")]
+        let validated = {
+            let mut validated = validated;
+            if let Some(registration) = &candidate.tool.browser {
+                let callback = if approval.is_some() {
+                    let Some(callback) = live.browser_approval.clone() else {
+                        return Ok(denied(call, "approval_unsupported"));
+                    };
+                    Some(callback)
+                } else {
+                    None
+                };
+                let wait = Arc::new(crate::capability::browser::BrowserWaitSlot::new(
+                    self.browser_observations.0.clone(),
+                    outer.provider_call_id.as_ref().map_or_else(
+                        || format!("{}:{}", call.response_id.as_str(), call.ordinal),
+                        ToString::to_string,
+                    ),
+                ));
+                let declaration = &candidate.tool.declaration;
+                let export = live
+                    .object_exports
+                    .get(&candidate.owner)
+                    .filter(|export| {
+                        export.rules.allows(
+                            &declaration.source,
+                            &declaration.name,
+                            &target.identity,
+                            true,
+                        )
+                    })
+                    .cloned();
+                validated.browser = Some(crate::capability::browser::BrowserInvocation::new(
+                    registration.clone(),
+                    validated.effective.clone(),
+                    callback,
+                    export,
+                    target.identity.clone(),
+                    operation.clone(),
+                    wait,
+                ));
+            }
+            validated
+        };
         let plan = match plan_objects(
             live,
             target,
@@ -467,6 +518,8 @@ pub(super) fn validate_local(
             effective: arguments,
             references: Vec::new(),
             bind: Box::new(|_| Err(crate::tools::registration::validation_failure())),
+            #[cfg(feature = "browser")]
+            browser: None,
         });
     }
     let validate = tool
@@ -603,35 +656,87 @@ pub(super) fn bind_invocation(
     let environment_check = environment
         .as_ref()
         .map(|(environment, invocation)| environment.dispatch_check(invocation.clone()));
+    #[cfg(feature = "browser")]
+    let browser_wait = validated
+        .browser
+        .as_ref()
+        .map(|browser| browser.wait.clone());
+    #[cfg(feature = "browser")]
+    let max_result_bytes = d.max_result_bytes;
     let materialize = Box::new(move || {
         Box::pin(async move {
             let encoded = plan.materialize().await?;
             if let Some((environment, invocation)) = environment {
-                let dispatch: Dispatch = Box::new(move |effect, cancellation| {
-                    // Pin (or recheck a reserved shell) synchronously at the send boundary.
-                    let completion = invocation.dispatch(
-                        environment,
-                        effect.owner.execution().is_some(),
-                        cancellation,
-                        effect.operation.clone(),
-                        move || {
+                let dispatch: Dispatch = Box::new(
+                    move |DispatchContext {
+                              effect,
+                              cancellation,
+                              ..
+                          }| {
+                        // Pin (or recheck a reserved shell) synchronously at the send boundary.
+                        let completion = invocation.dispatch(
+                            environment,
+                            effect.owner.execution().is_some(),
+                            cancellation,
+                            effect.operation.clone(),
+                            move || {
+                                current_authorization()
+                                    && environment_authority(
+                                        &environment_caller,
+                                        RunUse::Effect {
+                                            target: &effect.target,
+                                            method: &effect.method,
+                                            execution: effect.owner.execution(),
+                                        },
+                                    )
+                            },
+                        );
+                        Box::pin(async move { result(call, completion.await, &encoded) })
+                    },
+                );
+                return Ok(dispatch);
+            }
+            #[cfg(feature = "browser")]
+            if let Some(browser) = validated.browser {
+                return Ok(Box::new(
+                    move |DispatchContext {
+                              effect,
+                              cancellation,
+                              browser: begin,
+                          }| {
+                        let authorize = Arc::new(move || {
                             current_authorization()
                                 && environment_authority(
                                     &environment_caller,
                                     RunUse::Effect {
                                         target: &effect.target,
                                         method: &effect.method,
-                                        execution: effect.owner.execution(),
+                                        execution: None,
                                     },
                                 )
-                        },
-                    );
-                    Box::pin(async move { result(call, completion.await, &encoded) })
-                });
-                return Ok(dispatch);
+                        });
+                        Box::pin(async move {
+                            result(
+                                call,
+                                ToolResult::Browser(
+                                    browser
+                                        .invoke(
+                                            cancellation,
+                                            authorize,
+                                            begin.expect("browser effect activation"),
+                                        )
+                                        .await,
+                                    max_result_bytes,
+                                ),
+                                &encoded,
+                            )
+                        })
+                            as owlagent_model::ModelFuture<'static, EffectEvidence>
+                    },
+                ) as Dispatch);
             }
             let execute = (validated.bind)(&encoded)?;
-            Ok(Box::new(move |_, cancellation| {
+            Ok(Box::new(move |DispatchContext { cancellation, .. }| {
                 Box::pin(async move { result(call, execute(cancellation).await, &encoded) })
                     as owlagent_model::ModelFuture<'static, EffectEvidence>
             }) as Dispatch)
@@ -639,6 +744,8 @@ pub(super) fn bind_invocation(
     });
     PreparedCall::Invoke(Box::new(PreparedInvocation {
         effect,
+        #[cfg(feature = "browser")]
+        browser_wait,
         ordering: d.ordering,
         transferable: d.transferable,
         release_at,
@@ -705,6 +812,44 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
         outcome: TerminalEffectOutcome::Succeeded,
     };
     let (effect, mut disposition, content) = match result {
+        #[cfg(feature = "browser")]
+        ToolResult::Browser(output, max_result_bytes) => {
+            use crate::browser::Dispatch;
+            let reason = output.value["reason"].as_str().map(str::to_owned);
+            let effect = match (output.dispatch, reason.is_some()) {
+                (Dispatch::NotDispatched, true) => EffectDisposition::NotDispatched,
+                (Dispatch::Unknown, _) => EffectDisposition::UnknownEffect,
+                (Dispatch::Dispatched, true) => EffectDisposition::Terminal {
+                    outcome: TerminalEffectOutcome::Failed,
+                },
+                (Dispatch::NotDispatched | Dispatch::Dispatched, false) => succeeded,
+            };
+            let disposition = if effect == succeeded {
+                CallDisposition::Returned
+            } else {
+                CallDisposition::Failed(failure(
+                    ErrorKind::ToolOrExecution,
+                    reason.as_deref().unwrap_or("browser_local_observation"),
+                    "See the browser operation evidence.",
+                ))
+            };
+            let media_ok = output
+                .jpeg
+                .as_ref()
+                .is_none_or(|jpeg| jpeg.len() <= crate::browser::JPEG_BYTES);
+            let content = crate::capability::browser::project_output(output);
+            let within_size = media_ok
+                && serde_json::to_vec(&content).is_ok_and(|bytes| bytes.len() <= max_result_bytes);
+            if within_size && encoded.permits_disclosure(&content) {
+                (effect, disposition, content)
+            } else {
+                (
+                    effect,
+                    CallDisposition::Failed(disclosure_failed()),
+                    Vec::new(),
+                )
+            }
+        }
         ToolResult::Succeeded(Ok(content)) if encoded.permits_disclosure(&content) => {
             (succeeded, CallDisposition::Returned, content)
         }

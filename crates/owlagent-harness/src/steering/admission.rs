@@ -499,6 +499,36 @@ pub(crate) struct WaitRegistration {
     pub(crate) token: CancellationToken,
 }
 
+#[cfg(feature = "browser")]
+impl WaitRegistration {
+    pub(crate) fn yielded(&self) -> bool {
+        self.kind == WaitKind::Observation
+            && self.shared.lock().handoff == Some(HandoffAction::YieldObservation)
+    }
+
+    pub(crate) fn switch(&mut self, kind: WaitKind) -> bool {
+        let mut state = self.shared.lock();
+        // The handoff is accepted under this lock; cancelling the wake token follows outside it.
+        if self.kind == WaitKind::Observation
+            && kind == WaitKind::Blocker
+            && state.handoff == Some(HandoffAction::YieldObservation)
+        {
+            return false;
+        }
+        state.waits[self.kind as usize] -= 1;
+        state.waits[kind as usize] += 1;
+        self.kind = kind;
+        self.token = match kind {
+            WaitKind::Blocker => CancellationToken::new(),
+            WaitKind::Runtime => state.release.clone(),
+            WaitKind::Observation => state.yielded.clone(),
+        };
+        drop(state);
+        self.shared.notify();
+        true
+    }
+}
+
 impl Drop for WaitRegistration {
     fn drop(&mut self) {
         self.shared.lock().waits[self.kind as usize] -= 1;

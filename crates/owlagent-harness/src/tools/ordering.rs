@@ -481,6 +481,52 @@ impl ThreadOrdering {
         Ok(Reservation::New(position))
     }
 
+    /// Bind a live foreground browser reservation to its authorized target before the cut.
+    #[cfg(feature = "browser")]
+    pub(crate) fn bind_browser_intent(
+        &self,
+        position: u64,
+        provisional: &super::effect::EffectFrontier,
+        exact: &Arc<super::effect::EffectFrontier>,
+    ) -> Result<(), SafeFailure> {
+        if !exact.valid()
+            || provisional.owner != exact.owner
+            || provisional.operation != exact.operation
+            || provisional.target.surface != exact.target.surface
+            || provisional.method != exact.method
+        {
+            return Err(conflict());
+        }
+        let mut ledger = self.write_ledger();
+        let entry = ledger
+            .state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.position == position)
+            .ok_or_else(conflict)?;
+        if entry.owner != ExecutionOwner::Foreground
+            || entry.foreground_done
+            || entry.operations.len() != 1
+            || entry.operations[0].disposition.is_some()
+        {
+            return Err(conflict());
+        }
+        let key = entry.admission.clone();
+        let admission = ledger.admissions.get_mut(&key).ok_or_else(conflict)?;
+        if admission.effect.as_ref() != provisional {
+            return Err(conflict());
+        }
+        admission.effect = exact.clone();
+        let entry = ledger
+            .state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.position == position)
+            .expect("reserved browser entry");
+        entry.operations[0].target = exact.target.clone();
+        Ok(())
+    }
+
     /// Called only after authorizing access to the original admission's immutable operands.
     pub(crate) fn verify_original(&self, admission: &Admission) -> Result<(), SafeFailure> {
         let ledger = self.ledger.lock().expect("ordering lock");

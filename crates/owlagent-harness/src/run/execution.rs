@@ -38,12 +38,16 @@ use crate::{
 };
 
 const OWNER_DRAIN: Duration = Duration::from_secs(1);
-const OWNER_CONTACT: Duration = Duration::from_secs(5);
+pub(super) const OWNER_CONTACT: Duration = Duration::from_secs(5);
 
-pub(crate) type Dispatch = Box<
-    dyn FnOnce(Arc<EffectFrontier>, CancellationToken) -> ModelFuture<'static, EffectEvidence>
-        + Send,
->;
+pub(crate) struct DispatchContext {
+    pub effect: Arc<EffectFrontier>,
+    pub cancellation: CancellationToken,
+    #[cfg(feature = "browser")]
+    pub browser: Option<crate::browser::BeginEffect>,
+}
+pub(crate) type Dispatch =
+    Box<dyn FnOnce(DispatchContext) -> ModelFuture<'static, EffectEvidence> + Send>;
 pub(crate) type Materialize =
     Box<dyn FnOnce() -> ModelFuture<'static, Result<Dispatch, SafeFailure>> + Send>;
 pub(super) type ForegroundWait = ModelFuture<'static, (u64, EffectEvidence)>;
@@ -54,6 +58,8 @@ pub(crate) type DispatchCheck = Box<dyn Fn() -> bool + Send + Sync>;
 /// preparation (or the conformance fixture), never a new registry or public dispatch surface.
 pub(crate) struct PreparedInvocation {
     pub(crate) effect: EffectFrontier,
+    #[cfg(feature = "browser")]
+    pub(crate) browser_wait: Option<Arc<crate::capability::browser::BrowserWaitSlot>>,
     pub(crate) ordering: OrderingPolicy,
     pub(crate) transferable: bool,
     pub(crate) release_at: Option<Instant>,
@@ -79,6 +85,8 @@ struct OperationTask {
     authority: Arc<RunAuthority>,
     enclosing_run: Option<CancellationToken>,
     stop_dispatch: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "browser")]
+    browser_frontiers: Option<super::browser_effect::Requests>,
     materialize: Materialize,
     authorize: DispatchCheck,
     authorize_objects: Option<DispatchCheck>,
@@ -184,6 +192,8 @@ impl RunDriver {
     ) -> Result<ForegroundWait, SafeFailure> {
         let PreparedInvocation {
             effect,
+            #[cfg(feature = "browser")]
+            browser_wait,
             ordering: policy,
             transferable,
             release_at,
@@ -222,15 +232,14 @@ impl RunDriver {
             }
             Ok(Reservation::New(position)) => position,
         };
-        let gate = pump(
-            live,
-            batch.as_deref_mut(),
-            &mut self.tool_corrections,
-            PumpPhase::WaitForBinding,
-            wait_for_gate_binding(live, &ordering, &admission.effect, position),
-        )
-        .await
-        .flatten();
+        let wait = wait_for_gate_binding(live, &ordering, &admission.effect, position);
+        let gate = if let Some(batch) = batch.as_deref_mut() {
+            self.drive_batch(live, state, batch, Some(wait))
+                .await
+                .and_then(|ready| ready.expect("binding wait returns a result"))
+        } else {
+            wait.await
+        };
         if let Some(batch) = batch.as_deref_mut() {
             self.commit_completions(batch)?;
         }
@@ -249,6 +258,14 @@ impl RunDriver {
             }
         };
         let (start, activation) = oneshot::channel();
+        #[cfg(feature = "browser")]
+        let browser_frontiers = browser_wait
+            .as_ref()
+            .and_then(|_| batch.as_deref_mut().map(FunctionState::browser_frontiers));
+        #[cfg(feature = "browser")]
+        let is_browser = browser_wait.is_some();
+        #[cfg(not(feature = "browser"))]
+        let is_browser = false;
         let task = OperationTask {
             gate,
             ordering: ordering.clone(),
@@ -256,6 +273,8 @@ impl RunDriver {
             authority: live.authority.clone(),
             enclosing_run: enclosing.as_ref().map(|_| live.cancellation.clone()),
             stop_dispatch: batch.as_deref().map(|batch| batch.stop_dispatch.clone()),
+            #[cfg(feature = "browser")]
+            browser_frontiers,
             materialize,
             authorize,
             authorize_objects,
@@ -307,10 +326,18 @@ impl RunDriver {
                 {
                     *execution = Some(control.execution.clone());
                 }
-                if let Err(error) = self
-                    .activate_effect(live, state, &admission.effect, start, batch)
-                    .await
-                {
+                let activation = if is_browser {
+                    self.note_operation(&admission.effect).map(|()| {
+                        let _ = start.send(EffectIntent {
+                            run: live.identity.clone(),
+                            effect: admission.effect.clone(),
+                        });
+                    })
+                } else {
+                    self.activate_effect(live, state, &admission.effect, start, batch)
+                        .await
+                };
+                if let Err(error) = activation {
                     if let Owner::Run(scope) = owner {
                         let evidence = poll_foreground(scope, live, enclosing).await;
                         ordering.record(position, &admission.effect.operation, &evidence, false);
@@ -330,8 +357,17 @@ impl RunDriver {
         } else {
             crate::steering::WaitKind::Blocker
         });
+        #[cfg(feature = "browser")]
+        let (wait, browser_wait_guard) = if let Some(browser_wait) = browser_wait {
+            browser_wait.install(wait);
+            (None, Some(browser_wait))
+        } else {
+            (Some(wait), None)
+        };
         let live = live.clone();
         Ok(Box::pin(async move {
+            #[cfg(feature = "browser")]
+            let _browser_wait_guard = browser_wait_guard;
             let evidence = match owner {
                 Owner::Refused(scope) => match scope {
                     Some(scope) => poll_foreground(scope, &live, enclosing).await,
@@ -348,7 +384,19 @@ impl RunDriver {
                         &admission.effect,
                         control,
                         release_at.expect("transferred invocation has a wait policy"),
-                        &wait.token,
+                        {
+                            #[cfg(feature = "browser")]
+                            {
+                                &wait
+                                    .as_ref()
+                                    .expect("transferable operation has a runtime wait")
+                                    .token
+                            }
+                            #[cfg(not(feature = "browser"))]
+                            {
+                                &wait.token
+                            }
+                        },
                     )
                     .await;
                     return (position, evidence);
@@ -359,7 +407,7 @@ impl RunDriver {
         }))
     }
 
-    async fn activate_effect(
+    pub(super) async fn activate_effect(
         &mut self,
         live: &LiveRun,
         state: &crate::capability::CapabilityState,
@@ -1139,6 +1187,8 @@ impl OperationTask {
             authority,
             enclosing_run,
             stop_dispatch,
+            #[cfg(feature = "browser")]
+            browser_frontiers,
             materialize,
             authorize,
             authorize_objects,
@@ -1157,6 +1207,24 @@ impl OperationTask {
             ordering.record(position, &entry.operations[0].operation, &evidence, false);
             return evidence;
         };
+        #[cfg(feature = "browser")]
+        if let Some(requests) = browser_frontiers {
+            let evidence = super::browser_effect::BrowserOperation {
+                position,
+                requests,
+                ordering,
+                gate,
+                lease,
+                original: intent,
+                authority,
+                authorize,
+                stop_dispatch,
+            }
+            .execute(materialize)
+            .await;
+            drain(cleanup).await;
+            return evidence;
+        }
         let current = || {
             lease.execution() == intent.effect.owner.execution()
                 && lease.is_current()
@@ -1203,10 +1271,12 @@ impl OperationTask {
                                             && dispatch_open()
                                     },
                                     || {
-                                        dispatch(
-                                            intent.effect.clone(),
-                                            lease.cancellation().clone(),
-                                        )
+                                        dispatch(DispatchContext {
+                                            effect: intent.effect.clone(),
+                                            cancellation: lease.cancellation().clone(),
+                                            #[cfg(feature = "browser")]
+                                            browser: None,
+                                        })
                                     },
                                 ) {
                                     Ok(mut effect) => {
@@ -1288,7 +1358,7 @@ impl OperationTask {
     }
 }
 
-async fn report_effect(
+pub(super) async fn report_effect(
     gate: &dyn EffectGate,
     lease: &ExecutionLease,
     intent: &EffectIntent,
@@ -1305,7 +1375,7 @@ async fn report_effect(
     }
 }
 
-async fn reconcile(gate: &dyn EffectGate, intent: &EffectIntent) -> EffectEvidence {
+pub(super) async fn reconcile(gate: &dyn EffectGate, intent: &EffectIntent) -> EffectEvidence {
     if let Ok(Ok(evidence)) =
         tokio::time::timeout(OWNER_CONTACT, gate.reconcile(&intent.run, intent)).await
     {
@@ -1341,7 +1411,7 @@ async fn poll_foreground(
     }
 }
 
-async fn owner_wait<F: Future>(lease: &ExecutionLease, future: F) -> Option<F::Output> {
+pub(super) async fn owner_wait<F: Future>(lease: &ExecutionLease, future: F) -> Option<F::Output> {
     let mut future = std::pin::pin!(future);
     tokio::select! {
         biased;
@@ -1505,7 +1575,7 @@ pub(super) fn prepare_external(
     let policy = declaration.ordering;
     let max_result_bytes = declaration.max_result_bytes;
     let materialize = Box::new(move || {
-        let dispatch: Dispatch = Box::new(move |effect, _| {
+        let dispatch: Dispatch = Box::new(move |DispatchContext { effect, .. }| {
             Box::pin(async move {
                 let admission = crate::tools::ExternalAdmission {
                     admission: admission(&identity, policy, effect.clone()),
@@ -1538,6 +1608,8 @@ pub(super) fn prepare_external(
     let grant = declaration.grant.clone();
     Ok(PreparedCall::Invoke(Box::new(PreparedInvocation {
         effect,
+        #[cfg(feature = "browser")]
+        browser_wait: None,
         ordering: policy,
         transferable: false,
         release_at: None,
