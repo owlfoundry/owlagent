@@ -25,11 +25,7 @@ pub mod steering;
 pub mod subagents {}
 
 /// Boundary for the multi-mount `EnvironmentConnector` and `EnvironmentExecution` facade.
-pub mod environment {
-    /// EIP client API available to hosts enabling the `envd` environment connector.
-    #[cfg(feature = "envd")]
-    pub use owlagent_envd_client as envd;
-}
+pub mod environment;
 
 fn failure(
     kind: owlagent_core::ErrorKind,

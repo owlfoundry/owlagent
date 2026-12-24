@@ -222,6 +222,8 @@ pub struct DeferredTarget {
     pub incarnation: String,
     pub(crate) operation: Option<OperationId>,
     pub(crate) effect: Option<crate::checkpoint::EffectFrontier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) environment: Option<crate::environment::DurableEnvironmentEvidence>,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -323,6 +325,7 @@ pub struct DeferredBinding<'a> {
     pub owner: &'a str,
     pub target: &'a str,
     pub arguments: &'a Value,
+    pub environment: Option<&'a crate::environment::DurableEnvironmentEvidence>,
 }
 
 /// Read-only feedback verification. Implementations check the current authorized responder and

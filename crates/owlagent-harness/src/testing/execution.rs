@@ -93,7 +93,13 @@ impl TestInvocation {
                     async move { Ok(Box::new(dispatch) as super::super::run::execution::Dispatch) },
                 )
             }),
-            cleanup: Box::new(cleanup),
+            observe_during_cleanup: false,
+            cleanup: Box::new(|| {
+                Box::pin(async move {
+                    cleanup().await;
+                    true
+                })
+            }),
             authorize: Box::new(|| true),
             authorize_objects: None,
         })
@@ -274,6 +280,17 @@ impl TestExecution {
     }
     pub fn resume_gate(&self) {
         self.gate_resume.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_records(&self) -> Vec<(EffectIntent, EffectEvidence)> {
+        self.gates
+            .lock()
+            .expect("test gate")
+            .claims
+            .values()
+            .map(|claim| (claim.intent.clone(), claim.evidence.clone()))
+            .collect()
     }
 
     /// # Panics

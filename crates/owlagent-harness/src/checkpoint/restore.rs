@@ -249,8 +249,7 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     merge_pending(run, &mut state, request).await?;
     state.validate(cut.incorporated_inputs())?;
     super::fork::validate_children(&state, store).await?;
-    if !state.environments.is_empty()
-        || !ordinary_slots(&state)
+    if !ordinary_slots(&state)
         || (state.execution.high_water != 0 && run.execution.ordering.is_none())
     {
         return Err(binding_failure(
@@ -300,6 +299,7 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     blobs::verify_refs(store, &dependencies)
         .await
         .map_err(|_| invalid())?;
+    run.stage_environments(&state.environments)?;
     let (suspension, public_parts, routes) = suspension.map_or_else(Default::default, |envelope| {
         (
             Some(envelope.suspension),

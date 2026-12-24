@@ -390,17 +390,56 @@ enum Implementation {
         contract: ExternalContract,
         delivery: ExternalDelivery,
     },
+    Environment {
+        action: crate::environment::Action,
+        shell_review: Option<Arc<crate::environment::ShellReviewProjection>>,
+    },
 }
 
 impl RegisteredTool {
+    pub(crate) fn environment(
+        declaration: ToolDeclaration,
+        action: crate::environment::Action,
+        shell_review: Option<Arc<crate::environment::ShellReviewProjection>>,
+        redact: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            declaration,
+            dependencies: None,
+            fields: false,
+            implementation: Implementation::Environment {
+                action,
+                shell_review,
+            },
+            redact: Arc::new(redact),
+        }
+    }
+
+    pub(crate) fn environment_action(&self) -> Option<crate::environment::Action> {
+        match self.implementation {
+            Implementation::Environment { action, .. } => Some(action),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn shell_review(&self) -> Option<&crate::environment::ShellReviewProjection> {
+        match &self.implementation {
+            Implementation::Environment { shell_review, .. } => shell_review.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_local(&self) -> bool {
-        matches!(self.implementation, Implementation::Local { .. })
+        matches!(
+            self.implementation,
+            Implementation::Local { .. } | Implementation::Environment { .. }
+        )
     }
 
     pub(crate) fn validator(&self) -> Option<&Validate> {
         match &self.implementation {
             Implementation::Local { validate, .. } => Some(validate.as_ref()),
-            Implementation::External { .. } => None,
+            Implementation::External { .. } | Implementation::Environment { .. } => None,
         }
     }
 
@@ -417,7 +456,7 @@ impl RegisteredTool {
     pub(crate) fn external_contract(&self) -> Option<(&ExternalContract, ExternalDelivery)> {
         match &self.implementation {
             Implementation::External { contract, delivery } => Some((contract, *delivery)),
-            Implementation::Local { .. } => None,
+            Implementation::Local { .. } | Implementation::Environment { .. } => None,
         }
     }
 

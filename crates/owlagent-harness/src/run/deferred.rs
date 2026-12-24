@@ -17,11 +17,13 @@ use super::{
     execution::{returned, slot_reply},
     pipeline::{
         PreparedCall, bind_invocation, denied, failed, new_operation, occurrence,
-        passive_authority, plan_objects, target_scope, validate_local,
+        passive_authority, plan_objects, ready_environment, review_environment, target_scope,
+        validate_local,
     },
 };
 use crate::{
     checkpoint::{BoundarySink, DeferredClaim, Frontier, RestoreRequest, state_failure},
+    environment::{DurableEnvironmentEvidence, ReviewedOperation},
     tools::{
         AcceptedFeedback, ApprovalDecision, ApprovalProposal, ApprovalReason, DeferWhen,
         DeferredBatch, DeferredBinding, DeferredFeedback, DeferredRequest, DeferredRequestKind,
@@ -71,9 +73,16 @@ impl AcceptedApproval {
                 &self.target.owner,
                 &self.target.request.target,
                 &self.effective,
+                self.target.environment.as_ref(),
             )
             .as_ref()
                 == Some(&self.target.incarnation)
+            && environment_continuity(
+                self.sink.as_ref(),
+                &self.identity,
+                &self.target,
+                &self.effective,
+            )
             && self.sink.deferred_decision_current(verification(
                 &self.identity,
                 &self.target,
@@ -83,6 +92,10 @@ impl AcceptedApproval {
 }
 
 impl RunDriver {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "freeze exact environment evidence with the approval proposal"
+    )]
     pub(super) async fn prepare_approval(
         &mut self,
         live: &LiveRun,
@@ -91,6 +104,7 @@ impl RunDriver {
         requested: Value,
         validated: Option<ValidatedInvocation>,
         reason: ApprovalReason,
+        environment: Option<ReviewedOperation>,
     ) -> Result<PreparedCall, SafeFailure> {
         if !live.configuration.deferred_tools() {
             return Ok(denied(&occurrence.call, "approval_unsupported"));
@@ -128,19 +142,30 @@ impl RunDriver {
         let proposal = ApprovalProposal {
             requested,
             normalized: Some(validated.effective),
-            target: target_scope(target),
+            target: environment.as_ref().map_or_else(
+                || target_scope(target),
+                |environment| environment.target(target.identity.clone()),
+            ),
             grant: target.candidate.tool.declaration.grant.clone(),
             objects,
             reason,
         };
         let redact = &target.candidate.tool.redact;
         let public = ApprovalProposal {
-            requested: redact(&proposal.requested),
-            normalized: proposal
-                .normalized
-                .as_ref()
-                .map(|value| redact(value))
-                .filter(|value| !value.is_null()),
+            target: target_scope(target),
+            requested: environment.as_ref().map_or_else(
+                || redact(&proposal.requested),
+                ReviewedOperation::logical_operands,
+            ),
+            normalized: if environment.is_some() {
+                None
+            } else {
+                proposal
+                    .normalized
+                    .as_ref()
+                    .map(|value| redact(value))
+                    .filter(|value| !value.is_null())
+            },
             objects: json!({}),
             ..proposal.clone()
         };
@@ -152,6 +177,7 @@ impl RunDriver {
             DeferredRequestKind::Approval(public),
             Some(operation),
             None,
+            environment.map(|environment| environment.evidence),
         )
     }
 
@@ -191,6 +217,7 @@ impl RunDriver {
             DeferredRequestKind::ExternalResult(public),
             None,
             Some(contract),
+            None,
         )
     }
 
@@ -207,6 +234,7 @@ impl RunDriver {
         public: DeferredRequestKind,
         operation: Option<owlagent_core::OperationId>,
         external: Option<&ExternalContract>,
+        environment: Option<DurableEnvironmentEvidence>,
     ) -> Result<PreparedCall, SafeFailure> {
         let owner = target.candidate.owner.as_str();
         if target.candidate.tool.declaration.version.trim().is_empty() && external.is_none() {
@@ -223,9 +251,12 @@ impl RunDriver {
             owner,
             &target.identity,
             proposal_arguments(&kind),
+            environment.as_ref(),
         )
         .ok_or_else(|| deferred_failure("deferred_binding_unverified"))?;
-        if let DeferredRequestKind::Approval(proposal) = &mut kind {
+        if let DeferredRequestKind::Approval(proposal) = &mut kind
+            && environment.is_none()
+        {
             proposal.target.generation = Some(incarnation.clone());
         }
         Ok(PreparedCall::Deferred(Box::new(DeferredTarget {
@@ -243,6 +274,7 @@ impl RunDriver {
             incarnation,
             operation,
             effect: None,
+            environment,
         })))
     }
 
@@ -495,6 +527,7 @@ impl RunDriver {
                             proposed,
                             validated,
                             objects: None,
+                            environment: None,
                         }))
                     }
                 }
@@ -513,6 +546,25 @@ impl RunDriver {
             });
         }
         // Only enter metadata or replay checks after all routes and all feedback validate.
+        for entry in &mut plan {
+            if let SettlementAction::Approve(plan) = &mut entry.action {
+                // All static routes, normalized operands and feedback have been checked. Only
+                // approvals that would authorize new native work can open an environment.
+                let scope =
+                    review_environment(live, entry.route.target, &plan.validated.effective)?;
+                if scope.as_ref().map(|scope| &scope.evidence) != entry.target.environment.as_ref()
+                    || !environment_continuity(
+                        sink.as_ref(),
+                        &live.identity,
+                        &entry.target,
+                        &plan.validated.effective,
+                    )
+                {
+                    return Err(deferred_failure("deferred_environment_changed"));
+                }
+                plan.environment = scope;
+            }
+        }
         for entry in &mut plan {
             if let SettlementAction::Approve(plan) = &mut entry.action {
                 if sink
@@ -542,6 +594,13 @@ impl RunDriver {
                     return Err(deferred_failure("deferred_objects_changed"));
                 }
                 plan.objects = Some(objects);
+            }
+        }
+        for entry in &mut plan {
+            if let SettlementAction::Approve(plan) = &mut entry.action
+                && let Some(environment) = &plan.environment
+            {
+                ready_environment(live, environment).await?;
             }
         }
         Ok(plan)
@@ -613,6 +672,7 @@ impl RunDriver {
                 &saved.owner,
                 &saved.request.target,
                 proposal_arguments(&saved.request.kind),
+                saved.environment.as_ref(),
             )
             .as_ref()
                 != Some(&saved.incarnation)
@@ -653,7 +713,7 @@ impl RunDriver {
                 },
             )
         };
-        let (mut state, incorporated) = self.cut_state(live, run.state(), frontier);
+        let (mut state, incorporated) = self.cut_state(live, run.state(), frontier)?;
         if batch.accepted.is_none() {
             state.deferred.as_mut().expect("deferred cut").accepted = Some(feedback);
         }
@@ -825,9 +885,14 @@ impl RunDriver {
                 proposed,
                 validated,
                 objects,
+                environment,
             } = approval;
             let mut scope = target_scope(route.target);
-            scope.generation = Some(target.incarnation.clone());
+            if let Some(environment) = &environment {
+                scope = environment.target(route.target.identity.clone());
+            } else {
+                scope.generation = Some(target.incarnation.clone());
+            }
             let prepared = bind_invocation(
                 live,
                 route.target,
@@ -840,6 +905,7 @@ impl RunDriver {
                 accepted.operation.expect("approved operation"),
                 objects.expect("objects checked at preflight"),
                 Some(approval_check),
+                environment,
             );
             if let PreparedCall::Invoke(invocation) = &prepared {
                 let saved = self
@@ -934,6 +1000,7 @@ struct ApprovalPlan {
     proposed: Value,
     validated: ValidatedInvocation,
     objects: Option<ObjectPlan>,
+    environment: Option<ReviewedOperation>,
 }
 
 fn last_response(history: &owlagent_core::CanonicalHistory) -> Result<&ModelResponse, SafeFailure> {
@@ -956,14 +1023,33 @@ fn incarnation(
     owner: &str,
     target: &str,
     arguments: &Value,
+    environment: Option<&DurableEnvironmentEvidence>,
 ) -> Option<String> {
     sink.deferred_incarnation(DeferredBinding {
         identity,
         owner,
         target,
         arguments,
+        environment,
     })
     .filter(|value| !value.trim().is_empty())
+}
+
+fn environment_continuity(
+    sink: &dyn BoundarySink,
+    identity: &RunIdentity,
+    target: &DeferredTarget,
+    arguments: &Value,
+) -> bool {
+    target.environment.as_ref().is_none_or(|evidence| {
+        sink.deferred_environment_continuity(DeferredBinding {
+            identity,
+            owner: &target.owner,
+            target: &target.request.target,
+            arguments,
+            environment: Some(evidence),
+        })
+    })
 }
 
 fn proposal_arguments(kind: &DeferredRequestKind) -> &Value {
@@ -1074,6 +1160,7 @@ fn check_approval_operands(
         &saved.owner,
         &saved.request.target,
         &validated.effective,
+        saved.environment.as_ref(),
     )
     .as_ref()
         != Some(&saved.incarnation)

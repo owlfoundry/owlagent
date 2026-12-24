@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{
     checkpoint::EffectFrontier,
+    environment::{EnvironmentCall, EnvironmentError, ReviewedOperation},
     failure,
     tools::{
         ApprovalReason, Assessment, DeferWhen, DeferredTarget, EffectEvidence, EffectOwner,
@@ -64,6 +65,14 @@ impl RunDriver {
             return Ok(PreparedCall::Correct);
         };
         let occurrence = occurrence(call, forwarded);
+        let environment = match review_environment(live, target, &requested) {
+            Ok(value) => value,
+            Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
+        };
+        let scope = environment.as_ref().map_or_else(
+            || scope.clone(),
+            |environment| environment.target(target.identity.clone()),
+        );
         if target.permission == PermissionMode::Ask {
             return self
                 .prepare_approval(
@@ -73,6 +82,7 @@ impl RunDriver {
                     requested,
                     None,
                     ApprovalReason::Permission,
+                    environment,
                 )
                 .await;
         }
@@ -90,7 +100,14 @@ impl RunDriver {
         let mut approval = None;
         if target.permission == PermissionMode::Review {
             match self
-                .review_arguments(live, target, &occurrence, &requested, None)
+                .review_arguments(
+                    live,
+                    target,
+                    &occurrence,
+                    &requested,
+                    environment.as_ref(),
+                    None,
+                )
                 .await?
             {
                 ReviewDecision::Allow(value) => risk = value,
@@ -122,7 +139,14 @@ impl RunDriver {
             }
             if target.permission == PermissionMode::Review {
                 match self
-                    .review_arguments(live, target, &occurrence, &validated.effective, risk)
+                    .review_arguments(
+                        live,
+                        target,
+                        &occurrence,
+                        &validated.effective,
+                        environment.as_ref(),
+                        risk,
+                    )
                     .await?
                 {
                     ReviewDecision::Allow(value) => risk = value,
@@ -155,7 +179,15 @@ impl RunDriver {
         }
         if let Some(reason) = approval {
             return self
-                .prepare_approval(live, target, occurrence, requested, Some(validated), reason)
+                .prepare_approval(
+                    live,
+                    target,
+                    occurrence,
+                    requested,
+                    Some(validated),
+                    reason,
+                    environment,
+                )
                 .await;
         }
         let operation = new_operation();
@@ -171,9 +203,24 @@ impl RunDriver {
             Ok(plan) => plan,
             Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
         };
+        if let Some(environment) = &environment
+            && let Err(error) = ready_environment(live, environment).await
+        {
+            return Ok(PreparedCall::Reply(failed_error(call, error)));
+        }
         Ok(bind_invocation(
-            live, target, outer, scope, occurrence, &requested, validated, risk, operation, plan,
+            live,
+            target,
+            outer,
+            scope,
+            occurrence,
+            &requested,
+            validated,
+            risk,
+            operation,
+            plan,
             None,
+            environment,
         ))
     }
 
@@ -183,20 +230,29 @@ impl RunDriver {
         target: &Target,
         occurrence: &TargetOccurrence,
         requested: &Value,
+        environment: Option<&ReviewedOperation>,
         previous_risk: Option<Risk>,
     ) -> Result<ReviewDecision, SafeFailure> {
-        let request = ReviewRequest {
-            target: target.identity.clone(),
-            occurrence: occurrence.clone(),
-            arguments: (target.candidate.tool.redact)(requested),
-            schema: target.candidate.tool.declaration.schema.clone(),
-            task: live
-                .reviewer
-                .as_ref()
-                .and_then(|reviewer| reviewer.task.clone()),
-            previous_risk,
+        let arguments = match environment {
+            Some(environment) => environment.review_operands(target.candidate.tool.shell_review()),
+            None => Some((target.candidate.tool.redact)(requested)),
         };
-        let risk = self.assess(live, &request).await?;
+        let risk = if let Some(arguments) = arguments {
+            let request = ReviewRequest {
+                target: target.identity.clone(),
+                occurrence: occurrence.clone(),
+                arguments,
+                schema: target.candidate.tool.declaration.schema.clone(),
+                task: live
+                    .reviewer
+                    .as_ref()
+                    .and_then(|reviewer| reviewer.task.clone()),
+                previous_risk,
+            };
+            self.assess(live, &request).await?
+        } else {
+            None
+        };
         Ok(self
             .definition
             .0
@@ -370,12 +426,48 @@ pub(super) fn new_operation() -> OperationId {
     OperationId::new(uuid::Uuid::new_v4().to_string())
 }
 
+pub(super) fn review_environment(
+    live: &LiveRun,
+    target: &Target,
+    arguments: &Value,
+) -> Result<Option<ReviewedOperation>, SafeFailure> {
+    let Some(action) = target.candidate.tool.environment_action() else {
+        return Ok(None);
+    };
+    let environment = live
+        .environment_for(&target.candidate.owner)
+        .ok_or_else(|| EnvironmentError::Denied.safe())?;
+    EnvironmentCall::decode(action, arguments)
+        .and_then(|call| call.review(environment))
+        .map(Some)
+        .map_err(|error| error.safe())
+}
+
+pub(super) async fn ready_environment(
+    live: &LiveRun,
+    environment: &ReviewedOperation,
+) -> Result<(), SafeFailure> {
+    tokio::select! {
+        biased;
+        error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(error),
+        result = environment.ready(&live.cancellation) => result.map_err(|error| error.safe()),
+    }
+}
+
 pub(super) fn validate_local(
     live: &LiveRun,
     target: &Target,
     arguments: Value,
 ) -> Result<ValidatedInvocation, SafeFailure> {
     let tool = &target.candidate.tool;
+    if tool.environment_action().is_some() {
+        // The trusted adapter decodes exactly once when it prepares its checked routes.
+        return Ok(ValidatedInvocation {
+            effective: arguments,
+            references: Vec::new(),
+            bind: Box::new(|_| Err(crate::tools::registration::validation_failure())),
+        });
+    }
     let validate = tool
         .validator()
         .ok_or_else(crate::tools::registration::validation_failure)?;
@@ -423,6 +515,10 @@ pub(super) async fn plan_objects(
     clippy::too_many_arguments,
     reason = "bind the exact validated operation and its authorization evidence"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "bind effect evidence, authorization, dispatch and its cleanup as one owner scope"
+)]
 pub(super) fn bind_invocation(
     live: &LiveRun,
     target: &Target,
@@ -435,6 +531,7 @@ pub(super) fn bind_invocation(
     operation: OperationId,
     plan: ObjectPlan,
     approval: Option<super::deferred::AcceptedApproval>,
+    environment: Option<ReviewedOperation>,
 ) -> PreparedCall {
     let candidate = &target.candidate;
     let d = &candidate.tool.declaration;
@@ -446,7 +543,10 @@ pub(super) fn bind_invocation(
         },
         target: scope,
         method: d.name.clone(),
-        operands: Arc::new(validated.effective),
+        operands: Arc::new(match &environment {
+            Some(environment) => json!(environment.evidence),
+            None => validated.effective,
+        }),
         proposal: Arc::new(json!({ "outer": outer, "requested": requested })),
         decision: Arc::new(
             json!({ "owner": candidate.owner.as_str(), "grant": d.grant, "permission": target.permission, "risk": risk, "objects": plan.evidence(),
@@ -458,21 +558,13 @@ pub(super) fn bind_invocation(
         .dispatch_check()
         .map(|check| Box::new(check) as DispatchCheck);
     let call = call.clone();
-    let materialize = Box::new(move || {
-        Box::pin(async move {
-            let encoded = plan.materialize().await?;
-            let execute = (validated.bind)(&encoded)?;
-            Ok(Box::new(move |_, cancellation| {
-                Box::pin(async move { result(call, execute(cancellation).await, &encoded) })
-                    as owlagent_model::ModelFuture<'static, EffectEvidence>
-            }) as Dispatch)
-        }) as owlagent_model::ModelFuture<'static, Result<Dispatch, SafeFailure>>
-    });
+    let environment_authority = live.authority.clone();
+    let environment_caller = live.identity.clone();
     let grant = d.grant.clone();
     let owner = candidate.owner.clone();
     let authority = live.authority.clone();
     let identity = live.identity.clone();
-    let authorize = Box::new(move || {
+    let authorize = Arc::new(move || {
         approval
             .as_ref()
             .is_none_or(super::deferred::AcceptedApproval::current)
@@ -490,16 +582,72 @@ pub(super) fn bind_invocation(
         .release_after
         .filter(|_| !d.required)
         .and_then(|wait| tokio::time::Instant::now().into_std().checked_add(wait));
+    let reserve_runtime = d.transferable
+        && release_at.is_some()
+        && d.ordering != crate::tools::OrderingPolicy::Control
+        && live.execution.runtime.is_some();
+    let environment = match environment {
+        Some(environment) => match environment.invocation(reserve_runtime) {
+            Ok(invocation) => Some((environment, invocation)),
+            Err(error) => return PreparedCall::Reply(failed_error(&call, error.safe())),
+        },
+        None => None,
+    };
+    let cleanup = environment
+        .as_ref()
+        .map(|(_, invocation)| invocation.clone());
+    let current_authorization = authorize.clone();
+    let materialize = Box::new(move || {
+        Box::pin(async move {
+            let encoded = plan.materialize().await?;
+            if let Some((environment, invocation)) = environment {
+                let dispatch: Dispatch = Box::new(move |effect, cancellation| {
+                    // Pin (or recheck a reserved shell) synchronously at the send boundary.
+                    let completion = invocation.dispatch(
+                        environment,
+                        effect.owner.execution().is_some(),
+                        cancellation,
+                        move || {
+                            current_authorization()
+                                && environment_authority(
+                                    &environment_caller,
+                                    RunUse::Effect {
+                                        target: &effect.target,
+                                        method: &effect.method,
+                                        execution: effect.owner.execution(),
+                                    },
+                                )
+                        },
+                    );
+                    Box::pin(async move { result(call, completion.await, &encoded) })
+                });
+                return Ok(dispatch);
+            }
+            let execute = (validated.bind)(&encoded)?;
+            Ok(Box::new(move |_, cancellation| {
+                Box::pin(async move { result(call, execute(cancellation).await, &encoded) })
+                    as owlagent_model::ModelFuture<'static, EffectEvidence>
+            }) as Dispatch)
+        }) as owlagent_model::ModelFuture<'static, Result<Dispatch, SafeFailure>>
+    });
     PreparedCall::Invoke(Box::new(PreparedInvocation {
         effect,
         ordering: d.ordering,
         transferable: d.transferable,
         release_at,
         enclosing: None,
-        authorize,
+        authorize: Box::new(move || authorize()),
         authorize_objects,
         materialize,
-        cleanup: Box::new(|| Box::pin(async {})),
+        observe_during_cleanup: cleanup.is_some(),
+        cleanup: Box::new(|| {
+            Box::pin(async move {
+                match cleanup {
+                    Some(invocation) => invocation.cleanup().await,
+                    None => true,
+                }
+            })
+        }),
     }))
 }
 

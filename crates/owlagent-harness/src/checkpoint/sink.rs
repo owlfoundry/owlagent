@@ -109,6 +109,12 @@ pub trait BoundarySink: Send + Sync {
         None
     }
 
+    /// Explicitly retain an environment approval across Runs under the current binding.
+    /// The Harness independently checks the stable target, generation, scope and operands.
+    fn deferred_environment_continuity(&self, _binding: DeferredBinding<'_>) -> bool {
+        false
+    }
+
     /// Check decision/responder authority and attachments without mutating any Host state.
     fn verify_deferred<'a>(
         &'a self,

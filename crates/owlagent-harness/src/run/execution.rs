@@ -25,8 +25,6 @@ use super::{
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
 };
-#[cfg(any(test, feature = "testing"))]
-use crate::tools::ordering::settled;
 use crate::{
     checkpoint::{BoundaryKind, EffectFrontier, Frontier, state_failure},
     failure,
@@ -35,7 +33,7 @@ use crate::{
         EffectIntent, EffectOwner, ExecutionControl, ExecutionEntry, ExecutionLease,
         ExecutionState, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, RetainedResult,
         ThreadOrdering,
-        ordering::{ExecutionOwner, ObservedOwner, Reservation},
+        ordering::{ExecutionOwner, ObservedOwner, Reservation, settled},
     },
 };
 
@@ -49,7 +47,7 @@ pub(crate) type Dispatch = Box<
 pub(crate) type Materialize =
     Box<dyn FnOnce() -> ModelFuture<'static, Result<Dispatch, SafeFailure>> + Send>;
 pub(super) type ForegroundWait = ModelFuture<'static, (u64, EffectEvidence)>;
-pub(crate) type Cleanup = Box<dyn FnOnce() -> ModelFuture<'static, ()> + Send>;
+pub(crate) type Cleanup = Box<dyn FnOnce() -> ModelFuture<'static, bool> + Send>;
 pub(crate) type DispatchCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// The already authorized and validated real target. Construction is confined to tool
@@ -64,6 +62,8 @@ pub(crate) struct PreparedInvocation {
     pub(crate) authorize: DispatchCheck,
     pub(crate) authorize_objects: Option<DispatchCheck>,
     pub(crate) cleanup: Cleanup,
+    // This dispatch has already started independent native work. Keep observing it while draining.
+    pub(crate) observe_during_cleanup: bool,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -83,6 +83,7 @@ struct OperationTask {
     authorize: DispatchCheck,
     authorize_objects: Option<DispatchCheck>,
     cleanup: Cleanup,
+    observe_during_cleanup: bool,
 }
 
 impl RunDriver {
@@ -159,7 +160,7 @@ impl RunDriver {
                 }
                 Err(error) => {
                     for invocation in pending {
-                        let _ = tokio::time::timeout(OWNER_DRAIN, (invocation.cleanup)()).await;
+                        drain(invocation.cleanup).await;
                     }
                     return Err(error);
                 }
@@ -191,6 +192,7 @@ impl RunDriver {
             authorize,
             authorize_objects,
             cleanup,
+            observe_during_cleanup,
         } = invocation;
         if !self.effect_slot_open(&effect)
             || enclosing.as_ref().and_then(|lease| lease.execution()) != effect.owner.execution()
@@ -258,6 +260,7 @@ impl RunDriver {
             authorize,
             authorize_objects,
             cleanup,
+            observe_during_cleanup,
         };
         let mut scope = Some(OwnedInvocation::new(move |lease| {
             Box::pin(task.execute(activation, lease))
@@ -371,7 +374,7 @@ impl RunDriver {
         let cut = Frontier::BeforeEffect {
             effect: Box::new((**effect).clone()),
         };
-        let cut = self.cut_state(live, state, cut);
+        let cut = self.cut_state(live, state, cut)?;
         let mut corrections = std::mem::take(&mut self.tool_corrections);
         let receipt = pump(
             live,
@@ -1140,6 +1143,7 @@ impl OperationTask {
             authorize,
             authorize_objects,
             cleanup,
+            observe_during_cleanup,
         } = self;
         let activation = tokio::select! {
             biased;
@@ -1147,13 +1151,9 @@ impl OperationTask {
             _ = interrupted(lease.cancellation(), lease.deadline()) => None,
         };
         let Some(intent) = activation else {
-            let cleaned = drain(cleanup).await;
+            drain(cleanup).await;
             let entry = ordering.entry(position);
-            let evidence = EffectEvidence::operation(if cleaned {
-                EffectDisposition::NotDispatched
-            } else {
-                EffectDisposition::UnknownEffect
-            });
+            let evidence = EffectEvidence::operation(EffectDisposition::NotDispatched);
             ordering.record(position, &entry.operations[0].operation, &evidence, false);
             return evidence;
         };
@@ -1180,6 +1180,7 @@ impl OperationTask {
                 .as_ref()
                 .is_none_or(|stop| !stop.load(Ordering::SeqCst))
         };
+        let mut pending_observation = None;
         let mut evidence = if current() && dispatch_open() {
             let answer = owner_wait(
                 &lease,
@@ -1208,11 +1209,18 @@ impl OperationTask {
                                         )
                                     },
                                 ) {
-                                    Ok(effect) => owner_wait(&lease, effect)
-                                        .await
-                                        .map_or_else(unknown_effect, |evidence| {
+                                    Ok(mut effect) => {
+                                        if let Some(evidence) =
+                                            owner_wait(&lease, effect.as_mut()).await
+                                        {
                                             evidence.checked(&intent.effect.owner)
-                                        }),
+                                        } else {
+                                            if observe_during_cleanup {
+                                                pending_observation = Some(effect);
+                                            }
+                                            unknown_effect()
+                                        }
+                                    }
                                     Err(disposition) => EffectEvidence::operation(disposition),
                                 }
                             }
@@ -1231,18 +1239,7 @@ impl OperationTask {
                             None => EffectEvidence::operation(EffectDisposition::NotDispatched),
                         },
                     };
-                    if lease.is_current()
-                        && tokio::time::timeout(
-                            OWNER_CONTACT,
-                            gate.record(&intent, evidence.clone()),
-                        )
-                        .await
-                        .is_ok_and(|result| result.is_ok())
-                    {
-                        evidence
-                    } else {
-                        reconcile(gate.as_ref(), &intent).await
-                    }
+                    report_effect(gate.as_ref(), &lease, &intent, evidence).await
                 }
                 Some(Ok(Ok(GateDecision::Existing(evidence)))) => {
                     evidence.checked(&intent.effect.owner)
@@ -1255,9 +1252,32 @@ impl OperationTask {
         } else {
             EffectEvidence::operation(EffectDisposition::NotDispatched)
         };
-        let cleaned = drain(cleanup).await;
-        if !lease.is_current() || !cleaned {
-            evidence = EffectEvidence::operation(EffectDisposition::UnknownEffect);
+        let cleaned = if let Some(observation) = pending_observation
+            && evidence.disposition == EffectDisposition::UnknownEffect
+        {
+            // The native task already owns the effect. Use the same cleanup budget to
+            // observe and, while still current, settle any exact evidence that arrives.
+            let observe = async {
+                let late = observation.await.checked(&intent.effect.owner);
+                if !settled(late.disposition) || !lease.is_current() {
+                    return None;
+                }
+                gate.record(&intent, late.clone()).await.ok()?;
+                Some(late)
+            };
+            let (cleaned, late) =
+                tokio::join!(drain(cleanup), tokio::time::timeout(OWNER_DRAIN, observe));
+            if let Ok(Some(late)) = late {
+                evidence = late;
+            }
+            cleaned
+        } else {
+            drain(cleanup).await
+        };
+        if !lease.is_current()
+            || !cleaned && evidence.disposition != EffectDisposition::NotDispatched
+        {
+            evidence = unknown_effect();
         }
         // Dispatch or a provider receipt alone is not a canonical result.
         if evidence.disposition == EffectDisposition::Dispatched {
@@ -1265,6 +1285,23 @@ impl OperationTask {
         }
         ordering.record(position, &intent.effect.operation, &evidence, false);
         evidence
+    }
+}
+
+async fn report_effect(
+    gate: &dyn EffectGate,
+    lease: &ExecutionLease,
+    intent: &EffectIntent,
+    evidence: EffectEvidence,
+) -> EffectEvidence {
+    if lease.is_current()
+        && tokio::time::timeout(OWNER_CONTACT, gate.record(intent, evidence.clone()))
+            .await
+            .is_ok_and(|result| result.is_ok())
+    {
+        evidence
+    } else {
+        reconcile(gate, intent).await
     }
 }
 
@@ -1318,7 +1355,9 @@ fn unknown_effect() -> EffectEvidence {
 }
 
 async fn drain(cleanup: Cleanup) -> bool {
-    tokio::time::timeout(OWNER_DRAIN, cleanup()).await.is_ok()
+    tokio::time::timeout(OWNER_DRAIN, cleanup())
+        .await
+        .unwrap_or(false)
 }
 
 fn admission(run: &RunIdentity, policy: OrderingPolicy, effect: Arc<EffectFrontier>) -> Admission {
@@ -1517,7 +1556,8 @@ pub(super) fn prepare_external(
                     )
                 })
         }),
-        cleanup: Box::new(|| Box::pin(async {})),
+        cleanup: Box::new(|| Box::pin(async { true })),
+        observe_during_cleanup: false,
     })))
 }
 

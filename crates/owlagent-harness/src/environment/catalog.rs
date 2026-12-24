@@ -1,0 +1,1240 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, Weak},
+};
+
+use owlagent_core::BytesValue;
+use owlagent_model::CancellationToken;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::checkpoint::PortableState;
+
+use super::{
+    Action, EnvironmentBinding, EnvironmentDescriptor, EnvironmentError, EnvironmentSource,
+    EnvironmentUse, PathStyle, ProcessControl, ProcessOperation, Result, TargetEvidence,
+    path::{AbsolutePath, has_anchor},
+    readiness::{self, Lease, Ready, Status},
+};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MountId(Uuid);
+
+#[derive(Clone)]
+pub struct EnvironmentMount {
+    pub alias: String,
+    pub logical_root: String,
+    pub native_root: String,
+    /// Configured cwd expressed in the aggregate's logical coordinates.
+    pub cwd: String,
+    pub style: PathStyle,
+    pub ceiling: BTreeSet<Action>,
+    pub binding: EnvironmentBinding,
+    pub source: Arc<dyn EnvironmentSource>,
+}
+
+pub struct MountCatalog {
+    mounts: BTreeMap<String, Arc<Mount>>,
+    default: Option<String>,
+}
+
+impl MountCatalog {
+    /// # Errors
+    /// Rejects duplicate aliases or roots and invalid routes, descriptors or defaults.
+    pub fn new(
+        mounts: impl IntoIterator<Item = EnvironmentMount>,
+        default: Option<&str>,
+    ) -> Result<Self> {
+        let mut index = BTreeMap::new();
+        for config in mounts {
+            let mount = Arc::new(Mount::validate(config)?);
+            if index.insert(mount.config.alias.clone(), mount).is_some() {
+                return Err(EnvironmentError::InvalidCatalog);
+            }
+        }
+        validate_routes(index.values())?;
+        let default = if let Some(alias) = default {
+            if !index.contains_key(alias) {
+                return Err(EnvironmentError::InvalidCatalog);
+            }
+            Some(alias.to_owned())
+        } else if index.len() == 1 {
+            index.keys().next().cloned()
+        } else {
+            None
+        };
+        Ok(Self {
+            mounts: index,
+            default,
+        })
+    }
+
+    pub(crate) fn bind(self) -> (EnvironmentOwner, EnvironmentController) {
+        let owner = EnvironmentOwner(
+            Arc::new(Mutex::new(Table {
+                default: self.default,
+                mounts: self
+                    .mounts
+                    .into_iter()
+                    .map(|(alias, mount)| {
+                        (
+                            alias,
+                            Entry {
+                                mount,
+                                status: Status::Inert(None, false),
+                            },
+                        )
+                    })
+                    .collect(),
+                ..Table::default()
+            })),
+            ProcessScope::default(),
+        );
+        let controller = EnvironmentController(owner.clone());
+        (owner, controller)
+    }
+}
+
+pub(super) struct Mount {
+    pub(super) id: MountId,
+    pub(super) config: EnvironmentMount,
+    pub(super) configured: EnvironmentDescriptor,
+    pub(super) actions: BTreeSet<Action>,
+    pub(super) logical_root: AbsolutePath,
+    pub(super) logical_cwd: AbsolutePath,
+    pub(super) native_root: AbsolutePath,
+    pub(super) native_cwd: AbsolutePath,
+}
+
+impl Mount {
+    fn validate(config: EnvironmentMount) -> Result<Self> {
+        let configured = config.source.descriptor();
+        let logical_root = AbsolutePath::parse(config.style, &config.logical_root)?;
+        let logical_cwd = AbsolutePath::parse(config.style, &config.cwd)?;
+        let native_root = AbsolutePath::parse(config.style, &config.native_root)?;
+        let native_cwd = native_root.append(
+            logical_cwd
+                .suffix(&logical_root)
+                .ok_or(EnvironmentError::InvalidPath)?,
+        )?;
+        if config.alias.is_empty()
+            || !config
+                .alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || !config.binding.target.valid()
+            || config.binding.configuration_revision.is_empty()
+            || config.binding.authority_revision.is_empty()
+            || configured.target != config.binding.target
+            || configured.style != config.style
+            || AbsolutePath::parse(configured.style, &configured.root)? != native_root
+            || AbsolutePath::parse(configured.style, &configured.cwd)? != native_cwd
+        {
+            return Err(EnvironmentError::InvalidCatalog);
+        }
+        let actions = config
+            .ceiling
+            .intersection(&configured.actions)
+            .copied()
+            .collect();
+        Ok(Self {
+            id: MountId(Uuid::new_v4()),
+            config,
+            configured,
+            actions,
+            logical_root,
+            logical_cwd,
+            native_root,
+            native_cwd,
+        })
+    }
+
+    fn check_egress(&self, egress: Option<&BTreeSet<String>>) -> Result<()> {
+        if self.actions.contains(&Action::Shell) && !self.configured.shell_egress.enforces(egress) {
+            return Err(EnvironmentError::Denied);
+        }
+        Ok(())
+    }
+
+    pub(super) fn map(&self, logical: &AbsolutePath) -> Result<AbsolutePath> {
+        self.native_root.append(
+            logical
+                .suffix(&self.logical_root)
+                .ok_or(EnvironmentError::InvalidPath)?,
+        )
+    }
+}
+
+fn validate_routes<'a>(mounts: impl IntoIterator<Item = &'a Arc<Mount>>) -> Result<()> {
+    let mounts: Vec<_> = mounts.into_iter().collect();
+    let mut roots = BTreeSet::new();
+    for mount in &mounts {
+        if !roots.insert(mount.logical_root.canonical())
+            || mounts.iter().any(|other| {
+                other.logical_root.depth() > mount.logical_root.depth()
+                    && mount.logical_cwd.suffix(&other.logical_root).is_some()
+            })
+        {
+            return Err(EnvironmentError::InvalidCatalog);
+        }
+    }
+    Ok(())
+}
+
+struct Entry {
+    mount: Arc<Mount>,
+    status: Status,
+}
+
+#[derive(Default)]
+struct Table {
+    mounts: BTreeMap<String, Entry>,
+    default: Option<String>,
+    environment_egress: Option<BTreeSet<String>>,
+    active: bool,
+    closed: bool,
+    revision: u64,
+    sequence: u64,
+    retired: Vec<JoinHandle<Result<()>>>,
+    runtime: Option<tokio::runtime::Handle>,
+    cleanup: Vec<EnvironmentError>,
+    frozen: Option<Result<BTreeMap<String, PortableState>>>,
+}
+
+impl Table {
+    fn open(&self) -> Result<()> {
+        if self.active && !self.closed {
+            Ok(())
+        } else {
+            Err(EnvironmentError::Stale)
+        }
+    }
+
+    fn get(&self, id: MountId) -> Result<&Entry> {
+        self.mounts
+            .values()
+            .find(|entry| entry.mount.id == id)
+            .ok_or(EnvironmentError::Stale)
+    }
+
+    fn retire(&mut self, entry: Entry) -> Arc<Mount> {
+        match entry.status {
+            Status::Preparing(flight, _) => {
+                flight.cancel();
+                let runtime = self.runtime.as_ref().expect("active catalog");
+                self.retired.push(runtime.spawn(readiness::drain(flight)));
+            }
+            Status::Ready(ready) => {
+                let runtime = self.runtime.as_ref().expect("active catalog");
+                self.retired
+                    .push(runtime.spawn(async move { ready.retire().await }));
+            }
+            Status::Inert(..) | Status::Failed(..) => (),
+        }
+        entry.mount
+    }
+}
+
+/// The Host-only controller is never placed in an `AgentContext`.
+pub struct EnvironmentController(EnvironmentOwner);
+
+impl EnvironmentController {
+    /// # Errors
+    /// Rejects invalid, duplicate or disallowed mounts and a closed Run.
+    pub fn mount(&self, config: EnvironmentMount) -> Result<MountId> {
+        self.change(config, false)
+    }
+
+    /// # Errors
+    /// Rejects missing aliases, invalid or disallowed mounts and a closed Run.
+    pub fn replace(&self, config: EnvironmentMount) -> Result<MountId> {
+        self.change(config, true)
+    }
+
+    fn change(&self, config: EnvironmentMount, replace: bool) -> Result<MountId> {
+        let mount = Arc::new(Mount::validate(config)?);
+        mount
+            .config
+            .source
+            .validate_state(&mount.config.binding, None)?;
+        let alias = &mount.config.alias;
+        let mut table = self.0.lock();
+        table.open()?;
+        mount.check_egress(table.environment_egress.as_ref())?;
+        if table.mounts.contains_key(alias) != replace {
+            return Err(EnvironmentError::InvalidCatalog);
+        }
+        validate_routes(
+            table
+                .mounts
+                .values()
+                .filter(|e| e.mount.config.alias != *alias)
+                .map(|e| &e.mount)
+                .chain(std::iter::once(&mount)),
+        )?;
+        let old = table.mounts.insert(
+            alias.clone(),
+            Entry {
+                mount: mount.clone(),
+                status: Status::Inert(None, true),
+            },
+        );
+        let retired = old.map(|old| table.retire(old));
+        table.revision += 1;
+        drop(table);
+        drop(retired);
+        Ok(mount.id)
+    }
+
+    /// # Errors
+    /// Rejects an unknown alias or closed Run.
+    pub fn unmount(&self, alias: &str) -> Result<()> {
+        let mut table = self.0.lock();
+        table.open()?;
+        let old = table
+            .mounts
+            .remove(alias)
+            .ok_or(EnvironmentError::Selection)?;
+        if table.default.as_deref() == Some(alias) {
+            table.default = None;
+        }
+        let retired = table.retire(old);
+        table.revision += 1;
+        drop(table);
+        drop(retired);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects an unknown alias or closed Run.
+    pub fn set_default(&self, alias: Option<&str>) -> Result<()> {
+        let mut table = self.0.lock();
+        table.open()?;
+        if alias.is_some_and(|a| !table.mounts.contains_key(a)) {
+            return Err(EnvironmentError::Selection);
+        }
+        table.default = alias.map(str::to_owned);
+        table.revision += 1;
+        Ok(())
+    }
+
+    /// Drains recorded provider cleanup failures not already collected in the Run outcome.
+    /// Keep this controller to observe cleanup failures from work retained after Run closure.
+    #[must_use]
+    pub fn take_cleanup_issues(&self) -> Vec<EnvironmentError> {
+        std::mem::take(&mut self.0.lock().cleanup)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct EnvironmentOwner(Arc<Mutex<Table>>, ProcessScope);
+
+impl EnvironmentOwner {
+    fn lock(&self) -> MutexGuard<'_, Table> {
+        self.0.lock().expect("environment catalog lock")
+    }
+
+    pub(crate) fn check_egress(&self, egress: Option<&BTreeSet<String>>) -> Result<()> {
+        let mut table = self.lock();
+        for entry in table.mounts.values() {
+            entry.mount.check_egress(egress)?;
+        }
+        table.environment_egress = egress.cloned();
+        Ok(())
+    }
+
+    pub(crate) fn activate(&self) {
+        let mut table = self.lock();
+        table.runtime = Some(tokio::runtime::Handle::current());
+        table.active = true;
+    }
+
+    pub(crate) fn view(&self) -> Environment {
+        Environment {
+            owner: self.clone(),
+            borrow: None,
+            processes: self.1.clone(),
+        }
+    }
+
+    pub(super) fn publish(
+        &self,
+        id: MountId,
+        mut ready: Ready,
+    ) -> std::result::Result<Arc<Ready>, Ready> {
+        let mut table = self.lock();
+        if table.closed || table.get(id).is_err() {
+            return Err(ready);
+        }
+        table.sequence += 1;
+        ready.sequence = table.sequence;
+        let ready = Arc::new(ready);
+        let entry = table
+            .mounts
+            .values_mut()
+            .find(|entry| entry.mount.id == id)
+            .expect("current mount");
+        entry.status = Status::Ready(ready.clone());
+        Ok(ready)
+    }
+
+    pub(super) fn failed(&self, id: MountId, error: &EnvironmentError) {
+        let mut table = self.lock();
+        if !table.closed
+            && let Some(entry) = table.mounts.values_mut().find(|entry| entry.mount.id == id)
+            && let Status::Preparing(_, prior) = &entry.status
+        {
+            entry.status = Status::Failed(error.clone(), prior.clone());
+        }
+    }
+
+    pub(super) fn record_cleanup(&self, error: EnvironmentError) {
+        self.lock().cleanup.push(error);
+    }
+
+    pub(crate) fn stage(&self, states: &BTreeMap<String, PortableState>) -> Result<()> {
+        let (mounts, revision) = {
+            let table = self.lock();
+            if states.keys().any(|key| !table.mounts.contains_key(key)) {
+                return Err(EnvironmentError::State);
+            }
+            (
+                table
+                    .mounts
+                    .values()
+                    .map(|entry| entry.mount.clone())
+                    .collect::<Vec<_>>(),
+                table.revision,
+            )
+        };
+        let values = mounts
+            .into_iter()
+            .map(|mount| {
+                let source = &mount.config.source;
+                let binding = &mount.config.binding;
+                let state = states
+                    .get(&mount.config.alias)
+                    .map(|state| unpack(binding, state))
+                    .transpose()?;
+                source.validate_state(binding, state.as_ref())?;
+                Ok((mount.config.alias.clone(), state))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut table = self.lock();
+        if table.revision != revision
+            || table.closed
+            || table
+                .mounts
+                .values()
+                .any(|e| !matches!(e.status, Status::Inert(..)))
+        {
+            return Err(EnvironmentError::Stale);
+        }
+        for (alias, state) in values {
+            table.mounts.get_mut(&alias).expect("stage mount").status = Status::Inert(state, true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<BTreeMap<String, PortableState>> {
+        let exports = {
+            let table = self.lock();
+            if let Some(frozen) = &table.frozen {
+                return frozen.clone();
+            }
+            table
+                .mounts
+                .values()
+                .map(|entry| {
+                    let (value, acquired) = match &entry.status {
+                        Status::Inert(value, _)
+                        | Status::Preparing(_, value)
+                        | Status::Failed(_, value) => (value.clone(), None),
+                        Status::Ready(ready) => (None, Some(ready.lease(false))),
+                    };
+                    (entry.mount.clone(), value, acquired)
+                })
+                .collect::<Vec<_>>()
+        };
+        let collected = exports
+            .into_iter()
+            .map(|(mount, inert, acquired)| {
+                let value = (|| {
+                    let state = if let Some(lease) = &acquired {
+                        let state = lease.ready.execution.portable_state()?;
+                        mount
+                            .config
+                            .source
+                            .validate_state(&mount.config.binding, state.as_ref())?;
+                        state
+                    } else {
+                        inert
+                    };
+                    state
+                        .map(|state| pack(&mount.config.binding, state))
+                        .transpose()
+                })();
+                (mount.config.alias.clone(), mount.id, value)
+            })
+            .collect::<Vec<_>>();
+        let table = self.lock();
+        collected
+            .into_iter()
+            .filter(|(_, id, _)| table.get(*id).is_ok())
+            .filter_map(|(alias, _, state)| {
+                state
+                    .transpose()
+                    .map(|state| state.map(|state| (alias, state)))
+            })
+            .collect()
+    }
+
+    pub(crate) fn freeze(&self) {
+        {
+            let mut table = self.lock();
+            table.closed = true;
+            for entry in table.mounts.values() {
+                if let Status::Preparing(flight, _) = &entry.status {
+                    flight.cancel();
+                }
+            }
+        }
+        let result = self.snapshot();
+        self.lock().frozen = Some(result);
+    }
+
+    pub(crate) async fn close(&self, deadline: tokio::time::Instant) -> Vec<EnvironmentError> {
+        let mut process_issues = self.view().close_processes(deadline).await;
+        let (mut retired, mut closing, mut issues) = {
+            let mut table = self.lock();
+            let mut draining = std::mem::take(&mut table.retired);
+            let mut ready = Vec::new();
+            for entry in table.mounts.values_mut() {
+                match std::mem::replace(&mut entry.status, Status::Inert(None, false)) {
+                    Status::Ready(execution) => ready.push(execution),
+                    Status::Preparing(flight, _) => {
+                        flight.cancel();
+                        draining.push(tokio::spawn(readiness::drain(flight)));
+                    }
+                    Status::Failed(..) | Status::Inert(..) => (),
+                }
+            }
+            let issues = table
+                .frozen
+                .as_ref()
+                .and_then(|r| r.as_ref().err())
+                .cloned()
+                .into_iter()
+                .collect::<Vec<_>>();
+            (draining, ready, issues)
+        };
+        closing.sort_by_key(|ready| std::cmp::Reverse(ready.sequence));
+        issues.append(&mut process_issues);
+        for ready in closing {
+            let close = tokio::spawn(async move { ready.retire().await });
+            record_join(tokio::time::timeout_at(deadline, close).await, &mut issues);
+        }
+        for job in &mut retired {
+            record_join(tokio::time::timeout_at(deadline, job).await, &mut issues);
+        }
+        issues.append(&mut self.lock().cleanup);
+        issues.extend(self.view().take_process_cleanup());
+        issues
+    }
+}
+
+fn record_join(
+    result: std::result::Result<
+        std::result::Result<Result<()>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    issues: &mut Vec<EnvironmentError>,
+) {
+    match result {
+        Ok(Ok(Ok(()))) => (),
+        Ok(Ok(Err(error))) => issues.push(error),
+        _ => issues.push(EnvironmentError::Cleanup),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateBinding {
+    target: TargetEvidence,
+    configuration_revision: String,
+    authority_revision: String,
+    payload: BytesValue,
+}
+
+fn pack(binding: &EnvironmentBinding, state: PortableState) -> Result<PortableState> {
+    if !matches!(state.payload, BytesValue::Inline(_)) {
+        return Err(EnvironmentError::State);
+    }
+    let data = StateBinding {
+        target: binding.target.clone(),
+        configuration_revision: binding.configuration_revision.clone(),
+        authority_revision: binding.authority_revision.clone(),
+        payload: state.payload,
+    };
+    Ok(PortableState {
+        version: state.version,
+        refs: state.refs,
+        payload: BytesValue::Inline(
+            serde_json::to_vec(&data)
+                .map_err(|_| EnvironmentError::State)?
+                .into(),
+        ),
+    })
+}
+
+fn unpack(binding: &EnvironmentBinding, state: &PortableState) -> Result<PortableState> {
+    let BytesValue::Inline(bytes) = &state.payload else {
+        return Err(EnvironmentError::State);
+    };
+    let data: StateBinding = serde_json::from_slice(bytes).map_err(|_| EnvironmentError::State)?;
+    if data.target != binding.target
+        || data.configuration_revision != binding.configuration_revision
+        || data.authority_revision != binding.authority_revision
+        || !matches!(data.payload, BytesValue::Inline(_))
+    {
+        return Err(EnvironmentError::State);
+    }
+    Ok(PortableState {
+        version: state.version,
+        payload: data.payload,
+        refs: state.refs.clone(),
+    })
+}
+
+/// An owner-scoped view. No view can change the catalog or expand a borrowed view's authority.
+#[derive(Clone)]
+pub struct Environment {
+    owner: EnvironmentOwner,
+    borrow: Option<Arc<Borrow>>,
+    processes: ProcessScope,
+}
+
+struct Borrow {
+    ids: BTreeSet<MountId>,
+    default: Option<MountId>,
+    boundaries: Vec<(AbsolutePath, MountId)>,
+    ceiling: BTreeSet<Action>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct EnvironmentOutline {
+    #[serde(skip)]
+    pub revision: String,
+    pub default_mount: Option<String>,
+    pub mounts: Vec<MountOutline>,
+}
+
+impl EnvironmentOutline {
+    fn new(default_mount: Option<String>, mounts: Vec<MountOutline>) -> Self {
+        let mut outline = Self {
+            revision: String::new(),
+            default_mount,
+            mounts,
+        };
+        let visible = serde_json::to_vec(&outline).expect("serializable outline");
+        outline.revision = hex::encode(Sha256::digest(visible));
+        outline
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct MountOutline {
+    #[serde(skip)]
+    pub id: MountId,
+    pub alias: String,
+    pub root: String,
+    pub cwd: String,
+    pub status: &'static str,
+    pub actions: BTreeSet<Action>,
+}
+
+#[derive(Clone, Default)]
+struct ProcessScope(Arc<Mutex<ProcessScopeState>>);
+
+#[derive(Default)]
+struct ProcessScopeState {
+    closed: bool,
+    references: BTreeMap<String, ProcessReference>,
+    cleanup: Vec<EnvironmentError>,
+}
+
+#[derive(Clone)]
+struct ProcessReference {
+    mount: MountId,
+    native: String,
+    cwd: AbsolutePath,
+    ready: Weak<Ready>,
+}
+
+#[derive(Clone)]
+pub(super) struct Route {
+    pub(super) mount: Arc<Mount>,
+    pub(super) action: Action,
+    pub(super) logical: AbsolutePath,
+    pub(super) native: AbsolutePath,
+    pub(super) cwd: AbsolutePath,
+    pub(super) process: Option<String>,
+}
+
+impl Route {
+    pub(super) fn authorize(&self) -> Result<()> {
+        let binding = &self.mount.config.binding;
+        if !(binding.authority)(EnvironmentUse {
+            action: self.action,
+            logical_path: &self.logical.to_string(),
+            native_path: &self.native.to_string(),
+            target: &binding.target,
+        }) {
+            return Err(EnvironmentError::Denied);
+        }
+        Ok(())
+    }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.mount.id == other.mount.id
+            && self.action == other.action
+            && self.logical == other.logical
+            && self.native == other.native
+            && self.cwd == other.cwd
+            && self.process == other.process
+    }
+}
+
+pub(super) struct PinnedRoute {
+    pub(super) route: Route,
+    pub(super) lease: Lease,
+    pub(super) excluded: Vec<String>,
+}
+
+impl Environment {
+    pub(super) fn record_cleanup(&self, error: EnvironmentError) {
+        self.owner.record_cleanup(error);
+    }
+
+    pub(crate) fn check_borrowed_egress(&self, ceiling: Option<&BTreeSet<String>>) -> Result<()> {
+        if self.action(Action::Shell) {
+            let table = self.owner.lock();
+            for entry in table
+                .mounts
+                .values()
+                .filter(|entry| self.visible(entry.mount.id))
+            {
+                entry.mount.check_egress(ceiling)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_run(mut self) -> Self {
+        self.processes = ProcessScope::default();
+        self
+    }
+
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.borrow.is_some()
+    }
+
+    #[must_use]
+    pub fn outline(&self) -> EnvironmentOutline {
+        let table = self.owner.lock();
+        let mounts = table
+            .mounts
+            .values()
+            .filter(|entry| self.visible(entry.mount.id))
+            .map(|entry| {
+                let mount = &entry.mount;
+                let (status, actions) = match &entry.status {
+                    Status::Inert(..) => ("configured", &mount.actions),
+                    Status::Preparing(..) => ("preparing", &mount.actions),
+                    Status::Failed(..) => ("failed", &mount.actions),
+                    Status::Ready(ready) => ("live", &ready.actions),
+                };
+                MountOutline {
+                    id: mount.id,
+                    alias: mount.config.alias.clone(),
+                    root: mount.logical_root.to_string(),
+                    cwd: mount.logical_cwd.to_string(),
+                    status,
+                    actions: actions
+                        .iter()
+                        .copied()
+                        .filter(|action| self.action(*action))
+                        .collect(),
+                }
+            })
+            .collect();
+        let default_mount = self
+            .default(&table)
+            .and_then(|id| table.get(id).ok())
+            .map(|ent| ent.mount.config.alias.clone());
+        EnvironmentOutline::new(default_mount, mounts)
+    }
+
+    /// # Errors
+    /// Rejects an unavailable mount, unauthorized expansion or invalid default.
+    pub fn borrow(
+        &self,
+        ids: BTreeSet<MountId>,
+        default: Option<MountId>,
+        ceiling: BTreeSet<Action>,
+    ) -> Result<Self> {
+        let table = self.owner.lock();
+        table.open()?;
+        if default.is_some_and(|id| !ids.contains(&id))
+            || ids
+                .iter()
+                .any(|id| !self.visible(*id) || table.get(*id).is_err())
+        {
+            return Err(EnvironmentError::Selection);
+        }
+        Ok(Self {
+            owner: self.owner.clone(),
+            processes: self.processes.clone(),
+            borrow: Some(Arc::new(Borrow {
+                ids,
+                default,
+                boundaries: self
+                    .boundaries(&table)
+                    .map(|(p, id)| (p.clone(), id))
+                    .collect(),
+                ceiling: ceiling
+                    .into_iter()
+                    .filter(|action| self.action(*action))
+                    .collect(),
+            })),
+        })
+    }
+
+    fn visible(&self, id: MountId) -> bool {
+        self.borrow.as_ref().is_none_or(|b| b.ids.contains(&id))
+    }
+
+    fn action(&self, action: Action) -> bool {
+        self.borrow
+            .as_ref()
+            .is_none_or(|b| b.ceiling.contains(&action))
+    }
+
+    fn default(&self, table: &Table) -> Option<MountId> {
+        if let Some(b) = &self.borrow {
+            b.default
+        } else {
+            table
+                .default
+                .as_ref()
+                .and_then(|alias| table.mounts.get(alias))
+                .map(|e| e.mount.id)
+        }
+    }
+
+    fn boundaries<'a>(
+        &'a self,
+        table: &'a Table,
+    ) -> impl Iterator<Item = (&'a AbsolutePath, MountId)> {
+        // Current roots first; a current equal-length root supersedes an old reservation.
+        table
+            .mounts
+            .values()
+            .map(|entry| (&entry.mount.logical_root, entry.mount.id))
+            .chain(
+                self.borrow
+                    .iter()
+                    .flat_map(|b| b.boundaries.iter().map(|(path, id)| (path, *id))),
+            )
+    }
+
+    fn winner(&self, table: &Table, path: &AbsolutePath) -> Result<MountId> {
+        self.boundaries(table)
+            .filter(|(root, _)| path.suffix(root).is_some())
+            .min_by_key(|(root, _)| std::cmp::Reverse(root.depth()))
+            .map(|(_, id)| id)
+            .ok_or(EnvironmentError::Selection)
+    }
+
+    fn absolute(
+        &self,
+        table: &Table,
+        raw: Option<&str>,
+    ) -> Result<Option<(MountId, AbsolutePath)>> {
+        let Some(raw) = raw.filter(|raw| has_anchor(raw)) else {
+            return Ok(None);
+        };
+        let matching: Vec<_> = [PathStyle::Posix, PathStyle::Windows]
+            .into_iter()
+            .filter_map(|style| {
+                let path = AbsolutePath::parse(style, raw).ok()?;
+                Some((self.winner(table, &path).ok()?, path))
+            })
+            .collect();
+        if matching.len() != 1 {
+            return Err(EnvironmentError::Selection);
+        }
+        Ok(matching.into_iter().next())
+    }
+
+    fn resolve(&self, table: &Table, action: Action, selector: &Selector) -> Result<Route> {
+        let reference = {
+            let scope = self.processes.0.lock().expect("process scope");
+            if scope.closed {
+                return Err(EnvironmentError::Stale);
+            }
+            selector
+                .process
+                .as_ref()
+                .map(|key| {
+                    scope
+                        .references
+                        .get(key)
+                        .cloned()
+                        .ok_or(EnvironmentError::Stale)
+                })
+                .transpose()?
+        };
+        self.resolve_route(table, action, selector, reference.as_ref())
+    }
+
+    fn resolve_route(
+        &self,
+        table: &Table,
+        action: Action,
+        selector: &Selector,
+        reference: Option<&ProcessReference>,
+    ) -> Result<Route> {
+        let absolute = self.absolute(table, selector.path.as_deref())?;
+        let cwd = self.absolute(table, selector.cwd.as_deref())?;
+        let alias = selector
+            .alias
+            .as_ref()
+            .map(|key| {
+                table
+                    .mounts
+                    .get(key)
+                    .map(|entry| entry.mount.id)
+                    .ok_or(EnvironmentError::Selection)
+            })
+            .transpose()?;
+        let selectors = [
+            alias,
+            absolute.as_ref().map(|(id, _)| *id),
+            cwd.as_ref().map(|(id, _)| *id),
+            reference.map(|r| r.mount),
+        ];
+        let id = selectors
+            .into_iter()
+            .flatten()
+            .next()
+            .or_else(|| self.default(table))
+            .ok_or(EnvironmentError::Selection)?;
+        if selectors.into_iter().flatten().any(|other| other != id) || !self.visible(id) {
+            return Err(EnvironmentError::Selection);
+        }
+        let entry = table.get(id)?;
+        let mount = &entry.mount;
+        if !self.action(action) || !mount.config.ceiling.contains(&action) {
+            return Err(EnvironmentError::Denied);
+        }
+        if !mount.actions.contains(&action) {
+            return Err(EnvironmentError::Unsupported);
+        }
+        let base = reference.map_or(&mount.logical_cwd, |r| &r.cwd);
+        let cwd = match (cwd, &selector.cwd) {
+            (Some((_, cwd)), _) => cwd,
+            (None, Some(cwd)) => base.join(cwd)?,
+            (None, None) => base.clone(),
+        };
+        if reference.is_some_and(|reference| reference.cwd != cwd) {
+            return Err(EnvironmentError::Selection);
+        }
+        let logical = match (absolute, &selector.path) {
+            (Some((_, path)), _) => path,
+            (None, Some(path)) => cwd.join(path)?,
+            (None, None) => cwd.clone(),
+        };
+        if self.winner(table, &cwd)? != id || self.winner(table, &logical)? != id {
+            return Err(EnvironmentError::Selection);
+        }
+        let native = mount.map(&logical)?;
+        Ok(Route {
+            mount: mount.clone(),
+            action,
+            logical,
+            native,
+            cwd,
+            process: reference.map(|reference| reference.native.clone()),
+        })
+    }
+
+    pub(super) fn routes(&self, roles: &[(Action, Selector)]) -> Result<Vec<Route>> {
+        let table = self.owner.lock();
+        table.open()?;
+        roles
+            .iter()
+            .map(|(action, select)| self.resolve(&table, *action, select))
+            .collect()
+    }
+
+    pub(super) async fn ready(
+        &self,
+        action: Action,
+        selector: &Selector,
+        route: &Route,
+        cancel: &CancellationToken,
+        hard_deadline: bool,
+    ) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(EnvironmentError::Cancelled);
+        }
+        route.authorize()?;
+        if hard_deadline && !route.mount.configured.hard_deadline {
+            return Err(EnvironmentError::Unsupported);
+        }
+        let waiting = {
+            let mut table = self.owner.lock();
+            table.open()?;
+            if !route.same(
+                &self
+                    .resolve(&table, action, selector)
+                    .map_err(|_| EnvironmentError::Stale)?,
+            ) {
+                return Err(EnvironmentError::Stale);
+            }
+            let entry = table
+                .mounts
+                .get_mut(&route.mount.config.alias)
+                .filter(|e| e.mount.id == route.mount.id)
+                .ok_or(EnvironmentError::Stale)?;
+            match &entry.status {
+                Status::Inert(state, validated) => {
+                    if !validated {
+                        return Err(EnvironmentError::State);
+                    }
+                    let flight =
+                        readiness::start(self.owner.clone(), entry.mount.clone(), state.clone());
+                    entry.status = Status::Preparing(flight.clone(), state.clone());
+                    Ok(flight)
+                }
+                Status::Preparing(flight, _) => Ok(flight.clone()),
+                Status::Ready(ready) => Err(Ok(ready.clone())),
+                Status::Failed(error, _) => Err(Err(error.clone())),
+            }
+        };
+        let ready = match waiting {
+            Ok(flight) => readiness::wait(flight, cancel).await?,
+            Err(state) => state?,
+        };
+        if !ready.actions.contains(&route.action) || (hard_deadline && !ready.hard_deadline) {
+            return Err(EnvironmentError::Unsupported);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pin(
+        &self,
+        roles: &[(Action, Selector)],
+        reviewed: &[Route],
+        runtime: bool,
+    ) -> Result<Vec<PinnedRoute>> {
+        for route in reviewed {
+            route.authorize()?;
+        }
+        let table = self.owner.lock();
+        table.open()?;
+        let routes = roles
+            .iter()
+            .zip(reviewed)
+            .map(|((action, selector), expected)| {
+                let actual = self
+                    .resolve(&table, *action, selector)
+                    .map_err(|_| EnvironmentError::Stale)?;
+                if !expected.same(&actual) {
+                    return Err(EnvironmentError::Stale);
+                }
+                let Status::Ready(ready) = &table.get(actual.mount.id)?.status else {
+                    return Err(EnvironmentError::Stale);
+                };
+                if !ready.actions.contains(action) {
+                    return Err(EnvironmentError::Unsupported);
+                }
+                let excluded = self
+                    .boundaries(&table)
+                    .filter(|(_, id)| *id != actual.mount.id)
+                    .filter(|(path, _)| path.suffix(&actual.logical).is_some_and(|s| !s.is_empty()))
+                    .map(|(path, _)| actual.mount.map(path).map(|p| p.to_string()))
+                    .collect::<Result<BTreeSet<_>>>()?
+                    .into_iter()
+                    .collect();
+                Ok((actual, ready, excluded))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(routes
+            .into_iter()
+            .map(|(route, ready, excluded)| PinnedRoute {
+                route,
+                lease: ready.lease(runtime),
+                excluded,
+            })
+            .collect())
+    }
+
+    // A retained shell may outlive normal Run closure, but its exact route may not change.
+    // The table retains its final routing snapshot even after the Ready state is drained.
+    pub(super) fn pin_reserved_shell(
+        &self,
+        selector: &Selector,
+        reserved: &PinnedRoute,
+    ) -> Result<PinnedRoute> {
+        reserved.route.authorize()?;
+        let table = self.owner.lock();
+        let actual = self
+            .resolve_route(&table, Action::Shell, selector, None)
+            .map_err(|_| EnvironmentError::Stale)?;
+        if !reserved.route.same(&actual) {
+            return Err(EnvironmentError::Stale);
+        }
+        if !reserved.lease.ready.actions.contains(&Action::Shell) {
+            return Err(EnvironmentError::Unsupported);
+        }
+        Ok(PinnedRoute {
+            route: actual,
+            lease: reserved.lease.clone(),
+            excluded: reserved.excluded.clone(),
+        })
+    }
+
+    pub(super) fn project(route: &Route, excluded: &[String], native: &str) -> Result<String> {
+        let native = AbsolutePath::parse(route.native.style(), native)
+            .map_err(|_| EnvironmentError::Unrepresentable)?;
+        let suffix = native
+            .suffix(&route.mount.native_root)
+            .ok_or(EnvironmentError::Unrepresentable)?;
+        let logical = route
+            .mount
+            .logical_root
+            .append(suffix)
+            .map_err(|_| EnvironmentError::Unrepresentable)?;
+        if route.mount.map(&logical)? != native
+            || logical.suffix(&route.logical).is_none()
+            || excluded.iter().any(|excluded| {
+                AbsolutePath::parse(native.style(), excluded)
+                    .is_ok_and(|root| native.suffix(&root).is_some())
+            })
+        {
+            return Err(EnvironmentError::Unrepresentable);
+        }
+        Ok(logical.to_string())
+    }
+
+    pub(super) fn record_process(&self, route: &Route, native: String) -> Result<String> {
+        let table = self.owner.lock();
+        table.open()?;
+        let Status::Ready(ready) = &table.get(route.mount.id)?.status else {
+            return Err(EnvironmentError::Stale);
+        };
+        let mut scope = self.processes.0.lock().expect("process scope");
+        if scope.closed {
+            return Err(EnvironmentError::Stale);
+        }
+        scope
+            .references
+            .retain(|_, reference| reference.ready.strong_count() > 0);
+        let key = format!("process-{}", Uuid::new_v4());
+        scope.references.insert(
+            key.clone(),
+            ProcessReference {
+                mount: route.mount.id,
+                native,
+                cwd: route.cwd.clone(),
+                ready: Arc::downgrade(ready),
+            },
+        );
+        Ok(key)
+    }
+
+    pub(super) fn take_process(&self, reference: &str) -> bool {
+        self.processes
+            .0
+            .lock()
+            .expect("process scope")
+            .references
+            .remove(reference)
+            .is_some()
+    }
+
+    pub(super) fn record_process_cleanup(&self, error: EnvironmentError) {
+        self.processes
+            .0
+            .lock()
+            .expect("process scope")
+            .cleanup
+            .push(error);
+    }
+
+    pub(crate) async fn close_processes(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Vec<EnvironmentError> {
+        let processes = {
+            let mut scope = self.processes.0.lock().expect("process scope");
+            scope.closed = true;
+            std::mem::take(&mut scope.references)
+        };
+        let active = processes.into_values().filter_map(|process| {
+            // This is cleanup on the original execution, never new dispatch through an alias.
+            // A retired execution still held by a retained invocation can release this handle
+            // now; once the execution owns close, it settles its remaining handles itself.
+            Some((process.ready.upgrade()?.cleanup_lease()?, process.native))
+        });
+        let jobs = active
+            .map(|(lease, process)| {
+                tokio::spawn(async move {
+                    let result = lease
+                        .ready
+                        .execution
+                        .process(
+                            ProcessControl {
+                                process,
+                                operation: ProcessOperation::Release,
+                            },
+                            CancellationToken::new(),
+                        )
+                        .await?;
+                    if result.accepted {
+                        Ok(())
+                    } else {
+                        Err(EnvironmentError::Cleanup)
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut issues = Vec::new();
+        for job in jobs {
+            record_join(tokio::time::timeout_at(deadline, job).await, &mut issues);
+        }
+        issues.extend(self.take_process_cleanup());
+        issues
+    }
+
+    fn take_process_cleanup(&self) -> Vec<EnvironmentError> {
+        std::mem::take(&mut self.processes.0.lock().expect("process scope").cleanup)
+    }
+}
