@@ -76,6 +76,7 @@ macro_rules! method {
 pub static METHODS: &[MethodSpec] = &[
     method!("browser.describe", "BrowserDescribe", Device, "resource", "1.0", "request_response", "BrowserDescribeParams", "BrowserState", LedgerExternal, Ordinary, None),
     method!("browser.open_cdp", "BrowserOpenCdp", Device, "resource", "1.0", "request_response", "BrowserOpenCdpParams", "BrowserState", LedgerExternal, Ordinary, None),
+    method!("browser.open_resumable_cdp", "BrowserOpenResumableCdp", Device, "resource", "1.0", "request_response", "BrowserOpenResumableCdpParams", "BrowserState", LedgerExternal, Ordinary, None),
     method!("browser.prepare", "BrowserPrepare", Device, "resource", "1.0", "request_response", "BrowserPrepareParams", "BrowserState", LedgerExternal, Ordinary, None),
     method!("browser.stop", "BrowserStop", Device, "resource", "1.0", "request_response", "BrowserStopParams", "BrowserState", LedgerExternal, Ordinary, None),
     method!("computer.a11y_describe", "ComputerA11yDescribe", Session, "resource", "1.0", "request_response", "ComputerA11yDescribeParams", "AccessibilityDescription", ActiveOnly, Ordinary, None),
@@ -247,7 +248,7 @@ pub enum CapabilityError {
 }
 
 /// Effective known methods. Construction validates duplicates even for unknown names.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Capabilities(BTreeSet<&'static str>);
 
 impl Capabilities {
@@ -278,6 +279,11 @@ impl Capabilities {
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
         Self(self.0.intersection(&other.0).copied().collect())
+    }
+
+    #[must_use]
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.0.is_subset(&other.0)
     }
 
     /// # Errors

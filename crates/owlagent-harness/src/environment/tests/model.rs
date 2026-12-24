@@ -727,11 +727,15 @@ impl CopyFixture {
 #[tokio::test]
 async fn gate_and_before_effect_share_both_canonical_copy_roles() {
     for mode in [PermissionMode::Allow, PermissionMode::Ask] {
-        let fixture = CopyFixture::new();
+        let mut fixture = CopyFixture::new();
+        fixture.source.effect_session = Some("source-private-session".into());
+        fixture.destination.effect_session = Some("destination-private-session".into());
         let runner = agent(mode);
         let initial = fixture.first(&runner).await;
         let result = if mode == PermissionMode::Ask {
             assert_eq!(initial.outcome.disposition(), &RunDisposition::Suspended);
+            assert_eq!(fixture.source.record.opens.load(SeqCst), 0);
+            assert_eq!(fixture.destination.record.opens.load(SeqCst), 0);
             fixture
                 .resume(&runner, &head(&fixture.host, &initial))
                 .await
@@ -750,6 +754,23 @@ async fn gate_and_before_effect_share_both_canonical_copy_roles() {
             panic!("expected both roles")
         };
         assert_eq!(source.action, Action::CopySource);
+        assert_eq!(source.session.as_deref(), Some("source-private-session"));
+        assert_eq!(
+            destination.session.as_deref(),
+            Some("destination-private-session")
+        );
+        assert_eq!(effect.target.session, destination.session);
+        assert!(!effect.proposal.to_string().contains("private-session"));
+        assert_eq!(
+            fixture
+                .destination
+                .record
+                .write_operations
+                .lock()
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&effect.operation)
+        );
         assert_eq!(
             (
                 source.alias.as_str(),
@@ -787,6 +808,7 @@ async fn gate_and_before_effect_share_both_canonical_copy_roles() {
             unreachable!()
         };
         assert_eq!(snapshot.operands, effect.operands);
+        assert_eq!(snapshot.target, effect.target);
     }
 }
 
@@ -1509,3 +1531,59 @@ async fn cancelled_retained_close_waits_for_cleanup_and_keeps_timeout_and_late_f
     .unwrap();
     assert_eq!(execution.gate_records()[0].1.disposition, SUCCEEDED);
 }
+
+#[cfg(feature = "envd")]
+#[tokio::test]
+async fn stopped_envd_target_fails_readiness_without_replacing_it_or_admitting_an_effect() {
+    use crate::environment::envd::{Envd, EnvdAccess, EnvdConfig, session::SessionPolicy};
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let provider = Envd::new(
+        EnvdConfig {
+            descriptor: Provider::new("stopped-device", &[Action::Stat]).descriptor,
+            policy: SessionPolicy {
+                configuration: json!({"working_directory":"/native"}),
+                path_style: "posix".into(),
+                required_methods: vec!["file.stat".into()],
+                check: Arc::new(|_| true),
+            },
+            shell_profile: None,
+        },
+        Arc::new({
+            let starts = starts.clone();
+            move |restored, _| -> ModelFuture<'static, Result<EnvdAccess>> {
+                assert!(restored.is_none());
+                starts.fetch_add(1, SeqCst);
+                Box::pin(async { Err(EnvironmentError::Unavailable) })
+            }
+        }),
+    )
+    .unwrap();
+    let catalog = MountCatalog::new(
+        [mount(Arc::new(provider), "stopped", "/work", "/work")],
+        Some("stopped"),
+    )
+    .unwrap();
+    let gate = Arc::new(TestExecution::default());
+    let host = TestHost::new(model([
+        tool("file_stat", &json!({"path":"file"})),
+        text("done"),
+    ]))
+    .with_execution(gate.clone(), false);
+    let (bindings, _) = host
+        .checkpoint_bindings()
+        .0
+        .with_host_configuration(host_config())
+        .with_environment(catalog);
+    assert_eq!(starts.load(SeqCst), 0);
+    let result = agent(PermissionMode::Allow)
+        .run((), input(), bindings, overrides())
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    assert_eq!(starts.load(SeqCst), 1);
+    assert_eq!(gate.gate_records().as_slice(), &[]);
+}
+
+#[cfg(feature = "envd")]
+mod envd_wire;

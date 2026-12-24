@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use owlagent_core::BytesValue;
+use owlagent_core::{BytesValue, OperationId};
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -47,6 +47,7 @@ struct Record {
     opens: AtomicUsize,
     reads: AtomicUsize,
     writes: AtomicUsize,
+    write_operations: Mutex<Vec<OperationId>>,
     shells: AtomicUsize,
     releases: AtomicUsize,
     polls: AtomicUsize,
@@ -58,6 +59,7 @@ struct Record {
 #[derive(Clone)]
 struct Provider {
     descriptor: EnvironmentDescriptor,
+    effect_session: Option<String>,
     record: Arc<Record>,
     opening: Option<Arc<Pause>>,
     await_open_cancel: Option<Arc<Semaphore>>,
@@ -95,6 +97,7 @@ impl Provider {
                 shell_egress: EgressPolicy::Unrestricted,
                 hard_deadline: false,
             },
+            effect_session: None,
             record: Arc::default(),
             opening: None,
             await_open_cancel: None,
@@ -192,6 +195,24 @@ impl EnvironmentConnector for Provider {
 impl EnvironmentExecution for Provider {
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.descriptor.clone()
+    }
+    fn effect_session(&self) -> Option<&str> {
+        self.effect_session.as_deref()
+    }
+    fn files_for<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<FileResponse>> {
+        if matches!(request.operation, FileOperation::Write { .. }) {
+            self.record
+                .write_operations
+                .lock()
+                .unwrap()
+                .push(effect.operation.clone());
+        }
+        self.files(request, cancel)
     }
     fn portable_state(&self) -> Result<Option<PortableState>> {
         self.record.snapshots.fetch_add(1, SeqCst);
@@ -357,8 +378,9 @@ async fn close(owner: &EnvironmentOwner) {
 }
 
 async fn prepare(view: Environment, action: Action, operands: Value) -> Result<ReviewedOperation> {
-    let call = EnvironmentCall::decode(action, &operands)?.review(view)?;
+    let mut call = EnvironmentCall::decode(action, &operands)?.review(view)?;
     call.ready(&CancellationToken::new()).await?;
+    call.capture_sessions()?;
     Ok(call)
 }
 
@@ -566,7 +588,7 @@ async fn retirement_cancels_the_flight_not_each_waiter() {
         let started = Arc::new(Semaphore::new(0));
         provider.await_open_cancel = Some(started.clone());
         let (owner, controller) = live([provider.mount("work", "/work")], None);
-        let reviewed = EnvironmentCall::decode(Action::Stat, &json!({"path":"x"}))
+        let mut reviewed = EnvironmentCall::decode(Action::Stat, &json!({"path":"x"}))
             .unwrap()
             .review(owner.view())
             .unwrap();
@@ -645,7 +667,7 @@ async fn readiness_survives_all_cancelled_waiters_and_caches_failure() {
     let mut calls = tokens
         .iter()
         .map(|token| {
-            let call = EnvironmentCall::decode(Action::Stat, &arguments)
+            let mut call = EnvironmentCall::decode(Action::Stat, &arguments)
                 .unwrap()
                 .review(view.clone())
                 .unwrap();

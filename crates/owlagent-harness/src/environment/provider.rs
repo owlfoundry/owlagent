@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use owlagent_core::OperationId;
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::{Deserialize, Serialize};
 
@@ -64,8 +65,9 @@ pub struct EnvironmentBinding {
 
 pub struct EnvironmentUse<'a> {
     pub action: Action,
-    pub logical_path: &'a str,
-    pub native_path: &'a str,
+    /// Absent while checking selection and action for a deferred path, before preparation.
+    pub logical_path: Option<&'a str>,
+    pub native_path: Option<&'a str>,
     pub target: &'a TargetEvidence,
 }
 
@@ -78,6 +80,7 @@ pub struct EnvironmentDescriptor {
     pub target: TargetEvidence,
     pub style: PathStyle,
     pub root: String,
+    /// Canonical absolute in a live descriptor; empty only for an unknown inert default.
     pub cwd: String,
     pub actions: BTreeSet<Action>,
     pub shell_egress: EgressPolicy,
@@ -126,9 +129,21 @@ pub struct PortObservation {
     pub timed_out: bool,
 }
 
+/// The gate's original effect identity and a synchronous check for the next native effect.
+#[derive(Clone, Copy)]
+pub struct EffectContext<'a> {
+    pub operation: &'a OperationId,
+    pub authorized: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
 /// One fixed-target execution. Only the Harness owns close; calls use its captured leases.
 pub trait EnvironmentExecution: Send + Sync {
     fn descriptor(&self) -> EnvironmentDescriptor;
+
+    /// An opaque Host recovery reference, not a native selector or credential.
+    fn effect_session(&self) -> Option<&str> {
+        None
+    }
 
     /// Synchronous detached state. A provider updates this snapshot as its state changes.
     ///
@@ -160,6 +175,33 @@ pub trait EnvironmentExecution: Send + Sync {
         _cancel: CancellationToken,
     ) -> ModelFuture<'_, Result<ProcessResult>> {
         unsupported()
+    }
+
+    fn files_for<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        _effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<FileResponse>> {
+        self.files(request, cancel)
+    }
+
+    fn shell_for<'a>(
+        &'a self,
+        request: ShellRequest,
+        cancel: CancellationToken,
+        _effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<ProcessResult>> {
+        self.shell(request, cancel)
+    }
+
+    fn process_for<'a>(
+        &'a self,
+        request: ProcessControl,
+        cancel: CancellationToken,
+        _effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<ProcessResult>> {
+        self.process(request, cancel)
     }
 
     fn inspect_port(

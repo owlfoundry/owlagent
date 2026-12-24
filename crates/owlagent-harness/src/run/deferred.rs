@@ -598,7 +598,7 @@ impl RunDriver {
         }
         for entry in &mut plan {
             if let SettlementAction::Approve(plan) = &mut entry.action
-                && let Some(environment) = &plan.environment
+                && let Some(environment) = &mut plan.environment
             {
                 ready_environment(live, environment).await?;
             }

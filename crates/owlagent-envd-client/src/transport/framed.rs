@@ -12,11 +12,12 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use super::{
-    Carrier, Config, Data, Dispatch, Error, RESOURCE_SLOTS, TRANSFER_SLOTS, TransferOptions,
-    acquisition,
+    Carrier, Config, Data, Dispatch, Error, RESOURCE_SLOTS, ReverseAttachment, TRANSFER_SLOTS,
+    TransferOptions, acquisition,
 };
 use crate::{
     eipd::{Frame, FrameError, Kind, ResetStatus, Selectors, TransferError, TransferState, WINDOW},
@@ -36,6 +37,7 @@ struct Pending {
     limit: usize,
     response: oneshot::Sender<Result<Response, Error>>,
     dispatched: bool,
+    owner: Option<Arc<AtomicBool>>,
 }
 
 struct Entry {
@@ -202,7 +204,7 @@ struct State {
     sessions: HashMap<SessionId, Arc<AtomicBool>>,
     retired_requests: VecDeque<Route>,
     completed_requests: VecDeque<Route>,
-    retired_transfers: VecDeque<Selectors>,
+    retired_transfers: VecDeque<(Selectors, Cleanup)>,
     cursor: usize,
     pong: bool,
 }
@@ -249,14 +251,21 @@ impl State {
     }
 
     fn retire_session(&mut self, session: &SessionId) {
+        self.fence_session(session, false);
+    }
+
+    fn fence_session(&mut self, session: &SessionId, settle_dispatched: bool) {
         if let Some(active) = self.sessions.remove(session) {
             active.store(false, Ordering::Release);
         }
         let requests = self
             .pending
-            .keys()
-            .filter(|route| route.session.as_ref() == Some(session))
-            .cloned()
+            .iter()
+            .filter(|(route, request)| {
+                route.session.as_ref() == Some(session)
+                    && !(settle_dispatched && request.dispatched)
+            })
+            .map(|(route, _)| route.clone())
             .collect::<Vec<_>>();
         for route in requests {
             self.retire_request(&route, Error::Disconnected);
@@ -296,10 +305,19 @@ impl State {
         None
     }
 
+    fn retired_transfer(&self, selectors: &Selectors) -> Option<Cleanup> {
+        self.retired_transfers
+            .iter()
+            .find_map(|(key, cleanup)| (key == selectors).then_some(*cleanup))
+    }
+
     fn remove(&mut self, selectors: &Selectors) {
         if let Some(entry) = self.transfers.remove(selectors) {
             entry.active.store(false, Ordering::Release);
-            remember(&mut self.retired_transfers, selectors.clone());
+            remember(
+                &mut self.retired_transfers,
+                (selectors.clone(), entry.reset),
+            );
         }
         self.round_robin.retain(|key| key != selectors);
     }
@@ -309,6 +327,7 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     changed: Notify,
+    stopped: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -324,6 +343,7 @@ impl Shared {
             failed: true,
             ..State::default()
         };
+        self.stopped.send_replace(true);
         self.changed.notify_waiters();
     }
 
@@ -354,7 +374,7 @@ impl Shared {
                     if entry.dropped && entry.reset == Cleanup::Confirmed {
                         state.remove(selectors);
                     }
-                } else if !state.retired_transfers.contains(selectors) {
+                } else if state.retired_transfer(selectors).is_none() {
                     let session =
                         SessionId::new(selectors.session()).map_err(|_| Error::Disconnected)?;
                     if state.sessions.contains_key(&session) {
@@ -404,16 +424,21 @@ impl Shared {
         let Some(pending) = state.pending.remove(&route) else {
             return;
         };
-        let failed_session = route
-            .session
-            .as_ref()
-            .filter(|_| response.is_err())
-            .cloned();
-        if route.session.is_some() {
-            remember(&mut state.completed_requests, route);
-        }
-        if let Some(session) = failed_session {
-            state.retire_session(&session);
+        if let Some(session) = &route.session {
+            let current = state.sessions.get(session);
+            let old_owner = pending
+                .owner
+                .as_ref()
+                .is_some_and(|owner| current.is_none_or(|active| !Arc::ptr_eq(owner, active)));
+            if old_owner {
+                remember(&mut state.retired_requests, route);
+            } else if response.is_err() {
+                let session = session.clone();
+                remember(&mut state.retired_requests, route);
+                state.retire_session(&session);
+            } else {
+                remember(&mut state.completed_requests, route);
+            }
         }
         let _ = pending.response.send(response);
     }
@@ -430,6 +455,7 @@ pub(super) trait WriteWire: Send + 'static {
 pub(super) struct Framed {
     shared: Arc<Shared>,
     deadline: Duration,
+    credential: Option<HeaderValue>,
 }
 
 impl Framed {
@@ -476,7 +502,15 @@ impl Framed {
         Ok(Self {
             shared,
             deadline: config.deadline,
+            credential: None,
         })
+    }
+}
+
+impl Framed {
+    pub(super) fn with_reverse_credential(mut self, credential: HeaderValue) -> Self {
+        self.credential = Some(credential);
+        self
     }
 }
 
@@ -519,6 +553,7 @@ impl Carrier for Framed {
                         limit: request.response_limit,
                         response: tx,
                         dispatched: false,
+                        owner: dispatch.session.clone(),
                     },
                 );
                 state.control[class].push(ControlPacket {
@@ -552,7 +587,7 @@ impl Carrier for Framed {
     fn open(&self, options: TransferOptions) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
         Box::pin(async move {
             let live = options.live;
-            let mut data = self.install(options, false)?;
+            let mut data = self.claim_transfer(options, false)?.ok_or(Error::Busy)?;
             data.progress(|entry| Ok(entry.wire.attached().then_some(())), true)
                 .await?;
             data.live = live;
@@ -562,8 +597,10 @@ impl Carrier for Framed {
 
     fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
-            let mut data = self.install(options, true)?;
-            data.abandon().await
+            if let Some(mut data) = self.claim_transfer(options, true)? {
+                data.abandon().await?;
+            }
+            Ok(())
         })
     }
 
@@ -575,43 +612,81 @@ impl Carrier for Framed {
             .retire_session(session);
         self.shared.changed.notify_waiters();
     }
+
+    fn fence(&self, session: &SessionId) {
+        self.shared
+            .state
+            .lock()
+            .expect("EIP pump state")
+            .fence_session(session, true);
+        self.shared.changed.notify_waiters();
+    }
+
+    fn fixed_identity(&self) -> bool {
+        true
+    }
+
+    fn reverse_attachment(&self) -> Option<ReverseAttachment> {
+        Some(ReverseAttachment {
+            credential: self.credential.clone()?,
+            stopped: self.shared.stopped.subscribe(),
+        })
+    }
 }
 
 impl Framed {
-    fn install(&self, options: TransferOptions, discard: bool) -> Result<FramedData, Error> {
+    fn claim_transfer(
+        &self,
+        options: TransferOptions,
+        discard: bool,
+    ) -> Result<Option<FramedData>, Error> {
         let mut state = self.shared.state.lock().expect("EIP pump state");
         if state.failed || !options.session_active.load(Ordering::Acquire) {
             return Err(Error::Attachment);
         }
-        let limit = TRANSFER_SLOTS + if discard { RESOURCE_SLOTS } else { 0 };
-        if state.transfers.len() >= limit
-            || state.transfers.contains_key(&options.selectors)
-            || state.retired_transfers.contains(&options.selectors)
-        {
-            return Err(Error::Busy);
+        if let Some(cleanup) = state.retired_transfer(&options.selectors) {
+            return match (discard, cleanup) {
+                (true, Cleanup::Confirmed) => Ok(None),
+                (true, Cleanup::Pending | Cleanup::Unconfirmed) => Err(Error::CleanupUnconfirmed),
+                _ => Err(Error::Busy),
+            };
         }
-        let active = Arc::new(AtomicBool::new(!discard));
-        let mut entry = Entry {
-            active: active.clone(),
-            limit: options.limit,
-            wire: TransferState::new(options.selectors.clone(), options.direction),
-            incoming: VecDeque::new(),
-            outgoing: VecDeque::new(),
-            published: 0,
-            reset: Cleanup::Open,
-            failure: None,
-            dropped: false,
-        };
-        if discard {
-            entry.reset(ResetStatus::Cancelled);
+        let active = if let Some(entry) = state.transfers.get_mut(&options.selectors) {
+            // A cancelled attach already queued RESET. Take over waiting for that same reply.
+            if !discard || !entry.dropped {
+                return Err(Error::Busy);
+            }
+            entry.dropped = false;
+            entry.active.clone()
         } else {
-            let attach = entry.wire.attach().map_err(|_| Error::Transfer)?;
-            entry.enqueue(&attach)?;
-        }
-        state.round_robin.push_back(options.selectors.clone());
-        state.transfers.insert(options.selectors.clone(), entry);
-        self.shared.changed.notify_waiters();
-        Ok(FramedData {
+            let limit = TRANSFER_SLOTS + if discard { RESOURCE_SLOTS } else { 0 };
+            if state.transfers.len() >= limit {
+                return Err(Error::Busy);
+            }
+            let active = Arc::new(AtomicBool::new(!discard));
+            let mut entry = Entry {
+                active: active.clone(),
+                limit: options.limit,
+                wire: TransferState::new(options.selectors.clone(), options.direction),
+                incoming: VecDeque::new(),
+                outgoing: VecDeque::new(),
+                published: 0,
+                reset: Cleanup::Open,
+                failure: None,
+                dropped: false,
+            };
+            if discard {
+                entry.reset(ResetStatus::Cancelled);
+            } else {
+                let attach = entry.wire.attach().map_err(|_| Error::Transfer)?;
+                entry.enqueue(&attach)?;
+            }
+            state.round_robin.push_back(options.selectors.clone());
+            state.transfers.insert(options.selectors.clone(), entry);
+            self.shared.changed.notify_waiters();
+            active
+        };
+        Ok(Some(FramedData {
             shared: self.shared.clone(),
             selectors: options.selectors,
             active,
@@ -619,7 +694,7 @@ impl Framed {
             live: false,
             credit: None,
             done: false,
-        })
+        }))
     }
 }
 
@@ -858,13 +933,16 @@ mod tests {
             id: RequestId::Integer(id),
             session: Some(session.clone()),
         };
-        shared.state.lock().unwrap().pending.insert(
+        let mut state = shared.state.lock().unwrap();
+        let owner = state.sessions.get(session).cloned();
+        state.pending.insert(
             route,
             Pending {
                 method: method("session.keepalive").unwrap(),
                 limit,
                 response,
                 dispatched: true,
+                owner,
             },
         );
         receiver
@@ -877,6 +955,76 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn discard_uses_reserved_capacity_or_observes_the_already_confirmed_reset() {
+        let config = Config::default();
+        let framed = Framed {
+            shared: Arc::new(Shared::default()),
+            deadline: config.deadline,
+            credential: None,
+        };
+        let session = SessionId::new("session").unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        framed.register_session(session, active.clone());
+        let options = |handle: &str| TransferOptions {
+            selectors: Selectors::new("session", handle).unwrap(),
+            session_active: active.clone(),
+            direction: Direction::ServerToClient,
+            live: false,
+            limit: config.limits.frame,
+        };
+        let next = || {
+            let body = framed.shared.state.lock().unwrap().next_data().unwrap();
+            Frame::decode(&body, config.limits.frame).unwrap()
+        };
+        let acknowledge = |frame: &Frame| {
+            framed
+                .shared
+                .receive(
+                    Wire::Binary(frame.encode(config.limits.frame).unwrap()),
+                    config.limits,
+                )
+                .unwrap();
+        };
+        let attach = framed
+            .claim_transfer(options("attached"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next().kind, Kind::Attach);
+        drop(attach);
+        let reset = next();
+        assert_eq!(reset.kind, Kind::Reset);
+        acknowledge(&reset);
+        framed.discard_unclaimed(options("attached")).await.unwrap();
+        assert!(framed.shared.state.lock().unwrap().next_data().is_none());
+
+        let busy = (0..TRANSFER_SLOTS)
+            .map(|i| {
+                let transfer = framed
+                    .claim_transfer(options(&format!("reader-{i}")), false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(next().kind, Kind::Attach);
+                transfer
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            framed.claim_transfer(options("unclaimed"), false),
+            Err(Error::Busy)
+        ));
+        let mut discard = framed
+            .claim_transfer(options("unclaimed"), true)
+            .unwrap()
+            .unwrap();
+        let reset = next();
+        assert_eq!(reset.kind, Kind::Reset);
+        assert_eq!(reset.selectors.handle(), "unclaimed");
+        acknowledge(&reset);
+        discard.abandon().await.unwrap();
+        assert!(framed.shared.state.lock().unwrap().next_data().is_none());
+        assert!(busy.iter().all(Data::active));
+    }
+
     #[test]
     fn invalid_response_retires_only_the_attachment_that_still_owns_its_request() {
         let config = Config::default();
@@ -884,6 +1032,7 @@ mod tests {
         let framed = Framed {
             shared: Arc::new(Shared::default()),
             deadline: config.deadline,
+            credential: None,
         };
         let session = SessionId::new("session").unwrap();
         let previous = Arc::new(AtomicBool::new(true));
@@ -908,7 +1057,7 @@ mod tests {
             let current = Arc::new(AtomicBool::new(true));
             framed.register_session(session.clone(), current.clone());
             let current_request = pending_keepalive(&framed.shared, &session, 2, limits.response);
-            let transfer = framed.install(
+            let transfer = framed.claim_transfer(
                 TransferOptions {
                     selectors: Selectors::new(session.as_str(), "current-reader").unwrap(),
                     session_active: current.clone(),
@@ -919,7 +1068,7 @@ mod tests {
                 false,
             );
             barrier.wait();
-            (current, current_request, transfer.unwrap())
+            (current, current_request, transfer.unwrap().unwrap())
         });
         assert!(!previous.load(Ordering::Acquire));
         assert!(matches!(

@@ -42,6 +42,14 @@ pub struct NativeExit {
     pub success: bool,
     pub code: Option<i32>,
     pub signal: Option<i32>,
+    /// Native semantic signal when the provider does not report a platform number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal_name: Option<String>,
+    /// Native terminal phase when the backend distinguishes outcomes without an exit code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

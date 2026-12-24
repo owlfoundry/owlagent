@@ -22,7 +22,8 @@ use owlagent_core::OperationId;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::{
     eipd::Selectors,
@@ -154,6 +155,20 @@ trait Carrier: Send + Sync {
     fn open(&self, options: TransferOptions) -> BoxFuture<'_, Result<Box<dyn Data>, Error>>;
     fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>>;
     fn detach(&self, session: &SessionId);
+    fn fence(&self, session: &SessionId) {
+        self.detach(session);
+    }
+    fn reverse_attachment(&self) -> Option<ReverseAttachment> {
+        None
+    }
+    fn fixed_identity(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) struct ReverseAttachment {
+    pub credential: HeaderValue,
+    pub stopped: watch::Receiver<bool>,
 }
 
 trait Data: Send {
@@ -238,13 +253,24 @@ struct Descriptor {
 }
 
 impl Descriptor {
-    fn parse(value: &Value) -> Result<Self, Error> {
+    fn parse(value: &Value, cleanup_only_on_duplicate: bool) -> Result<Self, Error> {
         let invalid = Error::InvalidResponse(ProtocolError::Payload);
         let advertised = value["available_methods"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str);
+        let methods = match Capabilities::advertised(advertised.clone()) {
+            Ok(methods) => methods,
+            Err(error) if !cleanup_only_on_duplicate => return Err(error.into()),
+            // Never admit business work on an invalid descriptor, but retain a route for the
+            // cleanup methods the peer explicitly advertised for this verified lease.
+            Err(_) => Capabilities::advertised(
+                ["session.close", "session.detach"]
+                    .into_iter()
+                    .filter(|name| advertised.clone().any(|advertised| advertised == *name)),
+            )?,
+        };
         Ok(Self {
             device: value["device_id"]
                 .as_str()
@@ -255,7 +281,7 @@ impl Descriptor {
                 .and_then(NonZeroU64::new)
                 .ok_or(invalid)?,
             limits: Limits::descriptor(&value["limits"]).map_err(Error::InvalidResponse)?,
-            methods: Capabilities::advertised(advertised)?,
+            methods,
         })
     }
 }
@@ -264,6 +290,7 @@ struct SessionDescriptor {
     epoch: NonZeroU64,
     active: Arc<AtomicBool>,
     descriptor: Descriptor,
+    ready: bool,
 }
 
 struct FencedSession {
@@ -275,6 +302,7 @@ struct FencedSession {
 #[derive(Default)]
 struct Binding {
     initializing: bool,
+    managed: Option<Capabilities>,
     device: Option<Descriptor>,
     sessions: HashMap<SessionId, SessionDescriptor>,
     opening: usize,
@@ -440,7 +468,93 @@ impl Client {
         name: &str,
         params: P,
     ) -> Result<Value, Error> {
-        self.call_with_completion(session, name, params, None).await
+        self.call_with_completion(session, name, params, None, false)
+            .await
+    }
+
+    pub(crate) fn manage(&self, methods: Capabilities) -> Result<(), Error> {
+        let mut binding = self.0.binding.lock().expect("EIP binding lock");
+        if binding.managed.is_some() || binding.initializing {
+            return Err(Error::Attachment);
+        }
+        binding.managed = Some(methods);
+        Ok(())
+    }
+
+    pub(crate) fn reverse_attachment(&self) -> Option<ReverseAttachment> {
+        self.0.carrier.reverse_attachment()
+    }
+
+    pub(crate) fn fixed_identity(&self) -> bool {
+        self.0.carrier.fixed_identity()
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.0.limits
+    }
+
+    pub(crate) fn deadline(&self) -> Duration {
+        self.0.deadline
+    }
+
+    pub(crate) fn fence(&self, session: &Session) {
+        let mut binding = self.0.binding.lock().expect("EIP binding lock");
+        if let Some(bound) = binding.sessions.get(&session.id)
+            && bound.epoch == session.owner_epoch
+        {
+            bound.active.store(false, Ordering::Release);
+            self.0.carrier.fence(&session.id);
+            binding.prune_fenced();
+        }
+    }
+
+    pub(crate) fn fence_for_attach(&self, session: &Session, limits: Limits) {
+        let mut binding = self.0.binding.lock().expect("EIP binding lock");
+        if let Some(bound) = binding.sessions.get(&session.id)
+            && bound.epoch <= session.owner_epoch
+        {
+            bound.active.store(false, Ordering::Release);
+            self.0.carrier.fence(&session.id);
+            binding.prune_fenced();
+        }
+        if !binding
+            .fenced_sessions
+            .iter()
+            .any(|fenced| fenced.id == session.id && fenced.epoch > session.owner_epoch)
+        {
+            Binding::remember_fence(
+                &mut binding.fenced_sessions,
+                &session.id,
+                session.owner_epoch,
+                Some(limits),
+            );
+        }
+    }
+
+    pub(crate) fn ready(&self, session: &Session) -> Result<(), Error> {
+        let mut binding = self.0.binding.lock().expect("EIP binding lock");
+        if binding.switching.contains(&session.id) {
+            return Err(Error::Attachment);
+        }
+        let bound = binding
+            .sessions
+            .get_mut(&session.id)
+            .filter(|bound| {
+                bound.epoch == session.owner_epoch && bound.active.load(Ordering::Acquire)
+            })
+            .ok_or(Error::Attachment)?;
+        bound.ready = true;
+        Ok(())
+    }
+
+    pub(crate) async fn managed_call<P: Serialize>(
+        &self,
+        session: Option<&Session>,
+        name: &str,
+        params: P,
+    ) -> Result<Value, Error> {
+        self.call_with_completion(session, name, params, None, true)
+            .await
     }
 
     fn request_id(&self) -> Result<i64, Error> {
@@ -456,6 +570,7 @@ impl Client {
         name: &str,
         params: P,
         transfer: Option<Arc<AtomicBool>>,
+        managed: bool,
     ) -> Result<Value, Error> {
         if matches!(
             name,
@@ -485,7 +600,7 @@ impl Client {
             None
         };
         let (outbound, mut dispatch, context) =
-            self.prepare(session, name, params, self.request_id()?)?;
+            self.prepare(session, name, params, self.request_id()?, managed)?;
         dispatch.transfer = transfer;
         let owner = reserve.is_some().then(|| self.clone());
         let inner = Arc::downgrade(&self.0);
@@ -604,8 +719,15 @@ impl Client {
                 let Ok(id) = self.request_id() else {
                     return;
                 };
+                let managed = self
+                    .0
+                    .binding
+                    .lock()
+                    .expect("EIP binding lock")
+                    .managed
+                    .is_some();
                 let Ok((outbound, dispatch, context)) =
-                    self.prepare(Some(&session), close, json!({}), id)
+                    self.prepare(Some(&session), close, json!({}), id, managed)
                 else {
                     return;
                 };
@@ -627,7 +749,11 @@ impl Client {
         binding: &mut Binding,
         session: Option<&Session>,
         name: &str,
+        managed: bool,
     ) -> Result<Limits, Error> {
+        if managed != binding.managed.is_some() {
+            return Err(Error::Attachment);
+        }
         // Carrier fencing releases the local slot without confirming any remote cleanup.
         binding.prune_fenced();
         if name == "initialize" {
@@ -639,6 +765,9 @@ impl Client {
         }
         let device = binding.device.as_ref().ok_or(Error::Attachment)?;
         device.methods.require(name)?;
+        if let Some(host) = &binding.managed {
+            host.require(name)?;
+        }
         let mut limits = self.0.limits.intersect(device.limits);
         if let Some(session) = session {
             if binding.switching.contains(&session.id) {
@@ -653,6 +782,18 @@ impl Client {
                         && session.owner_epoch == bound.epoch
                         && bound.active.load(Ordering::Acquire) =>
                 {
+                    if managed
+                        && !bound.ready
+                        && !matches!(
+                            name,
+                            "environment.readiness"
+                                | "session.keepalive"
+                                | "session.detach"
+                                | "session.close"
+                        )
+                    {
+                        return Err(Error::Attachment);
+                    }
                     bound.descriptor.methods.require(name)?;
                     limits = limits.intersect(bound.descriptor.limits);
                 }
@@ -696,10 +837,11 @@ impl Client {
         name: &str,
         params: P,
         id: i64,
+        managed: bool,
     ) -> Result<(Outbound, Dispatch, Lifecycle), Error> {
         let limits = {
             let mut binding = self.0.binding.lock().expect("EIP binding lock");
-            self.control_limits(&mut binding, session, name)?
+            self.control_limits(&mut binding, session, name, managed)?
         };
         // A user-supplied serializer must not run under the carrier binding lock.
         let outbound = Request {
@@ -710,7 +852,7 @@ impl Client {
         }
         .outbound(limits)?;
         let mut binding = self.0.binding.lock().expect("EIP binding lock");
-        if self.control_limits(&mut binding, session, name)? != limits {
+        if self.control_limits(&mut binding, session, name, managed)? != limits {
             return Err(Error::Attachment);
         }
         match name {
@@ -724,6 +866,9 @@ impl Client {
                 }
                 for method in &outbound.required_methods {
                     device.methods.require(method)?;
+                    if let Some(host) = &binding.managed {
+                        host.require(method)?;
+                    }
                 }
                 binding.opening += 1;
             }
@@ -807,7 +952,7 @@ impl Client {
         let value = result(response)?;
         match name {
             "initialize" => {
-                let descriptor = Descriptor::parse(&value["descriptor"])?;
+                let descriptor = Descriptor::parse(&value["descriptor"], false)?;
                 if expected_device
                     .as_ref()
                     .is_some_and(|expected| expected != &descriptor.device)
@@ -852,11 +997,12 @@ impl Client {
             id,
             owner_epoch: epoch,
         } = session_from(value)?;
-        let descriptor = Descriptor::parse(&value["descriptor"])?;
+        let descriptor = Descriptor::parse(&value["descriptor"], binding.managed.is_some())?;
         let device = binding.device.as_ref().ok_or(Error::Disconnected)?;
         if descriptor.device != device.device
             || descriptor.generation != device.generation
             || session.is_some_and(|expected| expected.id != id || expected.owner_epoch != epoch)
+            || session.is_none() && binding.managed.is_some() && epoch.get() != 1
             || session.is_none()
                 && (binding.sessions.contains_key(&id)
                     || binding.fenced_sessions.iter().any(|fenced| fenced.id == id))
@@ -864,7 +1010,12 @@ impl Client {
             return Err(Error::Disconnected);
         }
         let effective = device.methods.intersect(&descriptor.methods);
-        for method in required_methods {
+        // Managed policy and readiness checks run after routing binds the identity.
+        // This leaves a verified scope available for cleanup on policy rejection.
+        for method in required_methods
+            .iter()
+            .filter(|_| binding.managed.is_none())
+        {
             if effective.require(method).is_err() {
                 return Err(Error::InvalidResponse(ProtocolError::UnsupportedMethod));
             }
@@ -885,6 +1036,7 @@ impl Client {
                 epoch,
                 active,
                 descriptor,
+                ready: false,
             },
         );
         Ok(())
@@ -896,8 +1048,12 @@ impl Client {
         handle: &str,
         direction: Direction,
         live: bool,
+        managed: bool,
     ) -> Result<TransferOptions, Error> {
         let binding = self.0.binding.lock().expect("EIP binding lock");
+        if managed != binding.managed.is_some() {
+            return Err(Error::Attachment);
+        }
         let device = binding.device.as_ref().ok_or(Error::Attachment)?;
         if binding.switching.contains(&session.id) {
             return Err(Error::Busy);
@@ -906,7 +1062,9 @@ impl Client {
             .sessions
             .get(&session.id)
             .filter(|bound| {
-                bound.epoch == session.owner_epoch && bound.active.load(Ordering::Acquire)
+                bound.epoch == session.owner_epoch
+                    && bound.active.load(Ordering::Acquire)
+                    && (!managed || bound.ready)
             })
             .ok_or(Error::Attachment)?;
         let limits = self
@@ -926,6 +1084,28 @@ impl Client {
         Ok(options)
     }
 
+    pub(crate) async fn discard_reader(
+        &self,
+        session: &Session,
+        handle: &str,
+    ) -> Result<(), Error> {
+        let options =
+            self.transfer_options(session, handle, Direction::ServerToClient, false, true)?;
+        if !self
+            .0
+            .binding
+            .lock()
+            .expect("EIP binding lock")
+            .issued_handles
+            .contains(&options.selectors)
+        {
+            return Err(Error::Attachment);
+        }
+        tokio::time::timeout(self.0.deadline, self.0.carrier.discard_unclaimed(options))
+            .await
+            .map_err(|_| Error::CleanupUnconfirmed)?
+    }
+
     /// # Errors
     /// Rejects an uninitialized attachment, stale Session, exhausted capacity or failed reader attachment.
     pub async fn open_reader(
@@ -934,13 +1114,28 @@ impl Client {
         handle: &str,
         kind: ReaderKind,
     ) -> Result<Reader, Error> {
+        self.reader(session, handle, kind, None).await
+    }
+
+    pub(crate) async fn reader(
+        &self,
+        session: &Session,
+        handle: &str,
+        kind: ReaderKind,
+        owner: Option<&crate::session::ReadySession>,
+    ) -> Result<Reader, Error> {
         let parser = if let ReaderKind::Screen { max_dimension } = kind {
             Some(esf1::Parser::new(max_dimension).map_err(|_| Error::Attachment)?)
         } else {
             None
         };
-        let options =
-            self.transfer_options(session, handle, Direction::ServerToClient, parser.is_some())?;
+        let options = self.transfer_options(
+            session,
+            handle,
+            Direction::ServerToClient,
+            parser.is_some(),
+            owner.is_some(),
+        )?;
         let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options))
             .await
             .map_err(|_| Error::Disconnected)??;
@@ -950,6 +1145,7 @@ impl Client {
             session: session.clone(),
             handle: handle.to_owned(),
             kind,
+            owner: owner.cloned(),
             parser,
             pending: Bytes::new(),
             hash: Sha256::new(),
@@ -961,7 +1157,22 @@ impl Client {
     /// # Errors
     /// Rejects an uninitialized attachment, stale Session, exhausted capacity or failed writer attachment.
     pub async fn open_writer(&self, session: &Session, handle: &str) -> Result<Writer, Error> {
-        let options = self.transfer_options(session, handle, Direction::ClientToServer, false)?;
+        self.writer(session, handle, None).await
+    }
+
+    pub(crate) async fn writer(
+        &self,
+        session: &Session,
+        handle: &str,
+        owner: Option<&crate::session::ReadySession>,
+    ) -> Result<Writer, Error> {
+        let options = self.transfer_options(
+            session,
+            handle,
+            Direction::ClientToServer,
+            false,
+            owner.is_some(),
+        )?;
         let chunk_limit = options.limit - options.selectors.overhead();
         let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options))
             .await
@@ -972,6 +1183,7 @@ impl Client {
             session: session.clone(),
             handle: handle.to_owned(),
             chunk_limit,
+            owner: owner.cloned(),
             hash: Sha256::new(),
             total: 0,
         })
@@ -1002,7 +1214,7 @@ impl Lifecycle {
     }
 }
 
-fn session_from(value: &Value) -> Result<Session, Error> {
+pub(crate) fn session_from(value: &Value) -> Result<Session, Error> {
     let descriptor = &value["descriptor"];
     let id = descriptor["session_id"]
         .as_str()
@@ -1088,6 +1300,7 @@ pub struct Reader {
     session: Session,
     handle: String,
     kind: ReaderKind,
+    owner: Option<crate::session::ReadySession>,
     parser: Option<esf1::Parser>,
     pending: Bytes,
     hash: Sha256,
@@ -1174,6 +1387,7 @@ impl Reader {
                 method,
                 json!({"context": {"operation_id": operation}, "reader": &self.handle}),
                 self.parser.is_none().then(|| self.data.completion()),
+                self.owner.is_some(),
             )
             .await?;
         if self.parser.is_some() {
@@ -1212,11 +1426,17 @@ pub struct Writer {
     session: Session,
     handle: String,
     chunk_limit: usize,
+    owner: Option<crate::session::ReadySession>,
     hash: Sha256,
     total: u64,
 }
 
 impl Writer {
+    #[must_use]
+    pub fn chunk_limit(&self) -> usize {
+        self.chunk_limit
+    }
+
     /// # Errors
     /// Rejects invalid chunks and failed deliveries. Drop or abandon a failed writer.
     pub async fn send(&mut self, bytes: Bytes) -> Result<(), Error> {
@@ -1236,10 +1456,18 @@ impl Writer {
     /// # Errors
     /// Reports an unconfirmed or failed seal. Successful sealing never publishes the destination.
     pub async fn seal(mut self) -> Result<SealedWriter, Error> {
-        tokio::time::timeout(self.client.0.deadline, self.data.seal())
-            .await
-            .map_err(|_| Error::Disconnected)??;
-        Ok(SealedWriter(self))
+        match tokio::time::timeout(self.client.0.deadline, self.data.seal()).await {
+            Ok(Ok(())) => Ok(SealedWriter(self)),
+            result if self.owner.is_some() => {
+                self.abandon().await?;
+                Err(result
+                    .unwrap_or(Err(Error::Disconnected))
+                    .expect_err("failed seal"))
+            }
+            result => Err(result
+                .unwrap_or(Err(Error::Disconnected))
+                .expect_err("failed seal")),
+        }
     }
 
     /// # Errors
@@ -1254,20 +1482,41 @@ impl Writer {
 pub struct SealedWriter(Writer);
 
 impl SealedWriter {
+    fn params(&self, operation: &OperationId) -> Value {
+        json!({"context": {"operation_id": operation}, "writer": &self.0.handle,
+            "transferred_bytes": self.0.total,
+            "transfer_digest": {"algorithm": "sha256", "value": hex::encode(self.0.hash.clone().finalize())}})
+    }
+
+    /// # Errors
+    /// Rejects malformed commit operands before publication.
+    pub fn request_digest(&self, operation: &OperationId) -> Result<String, Error> {
+        Ok(crate::protocol::request_digest(
+            "file.commit_writer",
+            self.params(operation),
+        )?)
+    }
+
     /// Explicitly publish a sealed candidate. No automatic commit or replay is performed.
     ///
     /// # Errors
     /// Reports call rejection or an unknown effect; RESET cannot cancel an accepted commit.
     pub async fn commit(mut self, operation: &OperationId) -> Result<Value, Error> {
-        let total = self.0.total;
-        let digest = hex::encode(self.0.hash.clone().finalize());
-        let value = self.0.client.call_with_completion(Some(&self.0.session), "file.commit_writer", json!({
-            "context": {"operation_id": operation}, "writer": &self.0.handle, "transferred_bytes": total,
-            "transfer_digest": {"algorithm": "sha256", "value": digest}
-        }), Some(self.0.data.completion())).await?;
+        let params = self.params(operation);
+        let value = self
+            .0
+            .client
+            .call_with_completion(
+                Some(&self.0.session),
+                "file.commit_writer",
+                &params,
+                Some(self.0.data.completion()),
+                self.0.owner.is_some(),
+            )
+            .await?;
         self.0.data.finish();
-        if value["transferred_bytes"].as_u64() != Some(total)
-            || value["transfer_digest"]["value"] != digest
+        if value["transferred_bytes"] != params["transferred_bytes"]
+            || value["transfer_digest"] != params["transfer_digest"]
         {
             let receipt = serde_json::from_value(value["receipt"].clone())
                 .map_err(|_| Error::InvalidResponse(ProtocolError::Payload))?;

@@ -1793,3 +1793,6 @@ async fn acquired_result_already_queued_for_nonpolling_waiter_is_still_cleaned()
     peer.answer(&cleanup, control_result(&cleanup)).await;
     keepalive(&client, &mut peer, &b).await;
 }
+
+#[path = "carriers/managed.rs"]
+mod managed;

@@ -27,7 +27,7 @@ fn pinned_method_inventory_matches_every_column() {
     let artifact: Value =
         serde_json::from_str(include_str!("fixtures/eip-v1/methods.json")).unwrap();
     let entries = artifact["methods"].as_array().unwrap();
-    assert_eq!(METHODS.len(), 152);
+    assert_eq!(METHODS.len(), 153);
     assert_eq!(entries.len(), METHODS.len());
     assert_eq!(artifact["method_count"], METHODS.len());
     assert!(METHODS.windows(2).all(|pair| pair[0].name < pair[1].name));

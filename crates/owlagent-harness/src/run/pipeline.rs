@@ -65,7 +65,7 @@ impl RunDriver {
             return Ok(PreparedCall::Correct);
         };
         let occurrence = occurrence(call, forwarded);
-        let environment = match review_environment(live, target, &requested) {
+        let mut environment = match review_environment(live, target, &requested) {
             Ok(value) => value,
             Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
         };
@@ -203,7 +203,7 @@ impl RunDriver {
             Ok(plan) => plan,
             Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
         };
-        if let Some(environment) = &environment
+        if let Some(environment) = &mut environment
             && let Err(error) = ready_environment(live, environment).await
         {
             return Ok(PreparedCall::Reply(failed_error(call, error)));
@@ -445,13 +445,14 @@ pub(super) fn review_environment(
 
 pub(super) async fn ready_environment(
     live: &LiveRun,
-    environment: &ReviewedOperation,
+    environment: &mut ReviewedOperation,
 ) -> Result<(), SafeFailure> {
     tokio::select! {
         biased;
         error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(error),
         result = environment.ready(&live.cancellation) => result.map_err(|error| error.safe()),
-    }
+    }?;
+    environment.capture_sessions().map_err(|error| error.safe())
 }
 
 pub(super) fn validate_local(
@@ -541,7 +542,9 @@ pub(super) fn bind_invocation(
             occurrence,
             execution: None,
         },
-        target: scope,
+        target: environment.as_ref().map_or(scope, |environment| {
+            environment.target(target.identity.clone())
+        }),
         method: d.name.clone(),
         operands: Arc::new(match &environment {
             Some(environment) => json!(environment.evidence),
@@ -597,6 +600,9 @@ pub(super) fn bind_invocation(
         .as_ref()
         .map(|(_, invocation)| invocation.clone());
     let current_authorization = authorize.clone();
+    let environment_check = environment
+        .as_ref()
+        .map(|(environment, invocation)| environment.dispatch_check(invocation.clone()));
     let materialize = Box::new(move || {
         Box::pin(async move {
             let encoded = plan.materialize().await?;
@@ -607,6 +613,7 @@ pub(super) fn bind_invocation(
                         environment,
                         effect.owner.execution().is_some(),
                         cancellation,
+                        effect.operation.clone(),
                         move || {
                             current_authorization()
                                 && environment_authority(
@@ -636,7 +643,9 @@ pub(super) fn bind_invocation(
         transferable: d.transferable,
         release_at,
         enclosing: None,
-        authorize: Box::new(move || authorize()),
+        authorize: Box::new(move || {
+            authorize() && environment_check.as_ref().is_none_or(|check| check())
+        }),
         authorize_objects,
         materialize,
         observe_during_cleanup: cleanup.is_some(),
