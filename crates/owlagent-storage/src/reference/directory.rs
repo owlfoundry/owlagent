@@ -34,7 +34,7 @@ struct Manifest<I> {
 pub(super) struct Directory {
     namespace: PathBuf,
     payloads: PathBuf,
-    _owner: File,
+    owner: File,
     uncertain: bool,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
@@ -106,7 +106,7 @@ impl Directory {
         let mut directory = Self {
             payloads: namespace.join(PAYLOADS),
             namespace,
-            _owner: owner,
+            owner,
             uncertain: false,
             #[cfg(test)]
             fault: None,
@@ -232,6 +232,13 @@ impl Directory {
         } else {
             false
         }
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        // A forked child can retain the descriptor until exec, so closing our copy is not enough.
+        let _ = self.owner.unlock();
     }
 }
 
@@ -486,4 +493,37 @@ fn sync_dir(_: &Path) -> Result<(), StoreError> {
 
 fn io_failure(_: io::Error) -> StoreError {
     StoreError::Io
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize, Serialize)]
+    struct EmptyIndex;
+
+    impl DirectoryIndex for EmptyIndex {
+        fn payload_name(_: &str) -> bool {
+            false
+        }
+
+        fn retains_payload(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn drop_releases_lease_while_duplicate_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let open = || Directory::open(&path, "state", "scope", || EmptyIndex, |_| Ok(()));
+        let (directory, _) = open().unwrap();
+        // Model a child retaining the same open file description between fork and exec.
+        let duplicate = directory.owner.try_clone().unwrap();
+        assert_eq!(open().err(), Some(StoreError::Busy));
+
+        drop(directory);
+        let (_reopened, _) = open().unwrap();
+        drop(duplicate);
+    }
 }
