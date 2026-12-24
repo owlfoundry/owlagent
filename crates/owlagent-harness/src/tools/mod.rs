@@ -26,9 +26,10 @@ pub use effect::{
 };
 pub use interaction::UserInteraction;
 pub use objects::{ObjectExport, ObjectExportAuthority, ObjectExportResolver, ObjectRefTools};
+pub(crate) use ordering::CatalogBlocker;
 pub use ordering::{
-    AdmissionKey, DependencyDecision, ExecutionEntry, ExecutionObligation, ExecutionOwner,
-    ExecutionState, OperationEvidence, OrderingPolicy, ThreadOrdering,
+    AdmissionKey, CatalogDependency, DependencyDecision, ExecutionEntry, ExecutionObligation,
+    ExecutionOwner, ExecutionState, OperationEvidence, OrderingPolicy, ThreadOrdering,
 };
 pub use permissions::{PermissionMode, ToolPermissions};
 pub use registration::{

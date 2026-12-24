@@ -10,9 +10,8 @@ use owlagent_core::{
     UnansweredCall, Usage, UsageRecordId, validate_history,
 };
 use owlagent_model::{
-    CancellationToken, FinishReason, GenerationBinding, GenerationPath, NewGenerationReason,
-    OutputRequirement, PreparedModelRequest, ProjectionOptions, ResponseCandidate,
-    TransientInstruction, prepare,
+    CancellationToken, FinishReason, GenerationBinding, GenerationPath, InstructionStability,
+    NewGenerationReason, OutputRequirement, ProjectionOptions, ResponseCandidate,
 };
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
@@ -64,6 +63,7 @@ pub(super) struct RunDriver {
     finish: oneshot::Sender<Finished>,
     pub(super) sequence: u64,
     tail: VecDeque<Observed>,
+    restore_observations: Vec<HarnessObservation>,
     started: bool,
     attempt_delivery: Option<CancellationToken>,
     pub(super) reporting: Reporting,
@@ -73,7 +73,7 @@ pub(super) struct RunDriver {
     pub(super) retries: u32,
     recovery_streak: u32,
     pub(super) primary_work: PrimaryWork,
-    unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
+    pub(super) unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub(super) step_ordinal: u32,
     pub(super) next_reason: NewGenerationReason,
     pub(super) tool_corrections: BTreeMap<String, u32>,
@@ -81,10 +81,13 @@ pub(super) struct RunDriver {
     pub(super) deferred: Option<DeferredBatch>,
     pub(super) deferred_restore: Option<DeferredRestore>,
     pub(super) deferred_confirmed: bool,
-    retired: BTreeSet<ResponseId>,
+    pub(super) retired: BTreeSet<ResponseId>,
     companions: Vec<BlobRef>,
     extensions: BTreeMap<String, serde_json::Value>,
+    pub(super) context: Option<crate::checkpoint::ContextState>,
+    children: Vec<crate::checkpoint::PortableState>,
     continuation: Option<RestoringGeneration>,
+    projection_selection: Option<super::projection::ProjectionSelection>,
     pub(super) usage_start: u64,
     continuation_usage: Option<(ContributionKey, Usage)>,
     pub(super) continuation_accounting: bool,
@@ -129,6 +132,7 @@ impl RunDriver {
             finish,
             sequence: 0,
             tail: VecDeque::new(),
+            restore_observations: Vec::new(),
             started: false,
             attempt_delivery: None,
             reporting: Reporting::default(),
@@ -149,7 +153,10 @@ impl RunDriver {
             retired: BTreeSet::new(),
             companions: Vec::new(),
             extensions: BTreeMap::new(),
+            context: None,
+            children: Vec::new(),
             continuation: None,
+            projection_selection: None,
             usage_start: 0,
             continuation_usage: None,
             continuation_accounting: false,
@@ -341,6 +348,7 @@ impl RunDriver {
             suspension,
             routes,
             public_parts,
+            patch_observations,
         } = restore::prepare(&plan, &request).await?;
         let capabilities = std::mem::take(&mut state.capabilities);
         let uncertain = state.usage.uncertain.clone();
@@ -382,6 +390,9 @@ impl RunDriver {
         self.retired = state.retired.into_iter().collect();
         self.history_evidence = state.history_evidence;
         self.extensions = state.extensions;
+        self.context = state.context;
+        self.restore_observations = patch_observations;
+        self.children = state.children;
         self.companions = state.companions;
         if let Some(deferred) = state.deferred {
             self.step_ordinal = deferred.ordinal;
@@ -560,6 +571,8 @@ impl RunDriver {
             .unresolved_primary
             .clone_from(&self.unresolved_primary);
         state.extensions.clone_from(&self.extensions);
+        state.context.clone_from(&self.context);
+        state.children.clone_from(&self.children);
         state.companions.clone_from(&self.companions);
         (Box::new(state), inputs.incorporated)
     }
@@ -607,11 +620,16 @@ impl RunDriver {
         self.check_history()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "settle each Step once before choosing its next transition"
+    )]
     async fn steps(&mut self, run: &mut EnteredRun) -> Result<Option<AcceptedOutput>, SafeFailure> {
         let limit = self.definition.0.max_output_retries;
         loop {
             check_running(&self.cancellation, self.deadline)?;
             self.primary_work = PrimaryWork::default();
+            self.retry_patch(run).await?;
             let mut step = StepFacts {
                 ordinal: self.step_ordinal,
                 reason: self.next_reason,
@@ -636,10 +654,18 @@ impl RunDriver {
             let reason = match result {
                 Err(StepFailure::Run(error)) => return Err(error),
                 Err(StepFailure::Model(failed)) => {
-                    self.replace_model(run.live(), *failed, issue_base, false)
-                        .await?
+                    if failed.work.native_context_limit() {
+                        self.recover_window(run, &failed.work, issue_base, &failed.failure)
+                            .await?
+                    } else {
+                        self.replace_model(run.live(), *failed, issue_base, false)
+                            .await?
+                    }
                 }
                 Err(StepFailure::Preempted(failed)) => {
+                    if failed.work.native_context_limit() {
+                        return Err(failed.failure);
+                    }
                     self.replace_model(run.live(), *failed, issue_base, true)
                         .await?
                 }
@@ -718,7 +744,7 @@ impl RunDriver {
         self.append_inputs(inputs);
         let PreparedStep {
             surface,
-            request: prepared,
+            projection,
         } = self.prepare(run, step).await?;
         self.protect_request(run.live(), run.state(), step).await?;
         let mut binding = self.generation_binding(run.live());
@@ -744,7 +770,7 @@ impl RunDriver {
             reason: step.reason,
             disposition: None,
         };
-        let requirement = prepared.output().clone();
+        let requirement = projection.request.output().clone();
         let mut entered = 0;
         let issue_base = self.issues.len();
         let attempt_cancel = self.cancellation.child_token();
@@ -772,7 +798,7 @@ impl RunDriver {
                     path,
                     PreparedStep {
                         surface: &surface,
-                        request: prepared,
+                        projection,
                     },
                     &attempt_cancel,
                 )
@@ -821,7 +847,9 @@ impl RunDriver {
         self.attempt_delivery = None;
         let accepted = match accepted {
             Err(_)
-                if preempted && !self.cancellation.is_cancelled() && !self.primary_work.failed =>
+                if preempted
+                    && !self.cancellation.is_cancelled()
+                    && (!self.primary_work.failed || self.primary_work.native_context_limit()) =>
             {
                 return Err(StepFailure::Preempted(Box::new(ModelFailure {
                     failure: preempted_attempt(),
@@ -976,6 +1004,7 @@ impl RunDriver {
                     restore::SuspendedRoutes {
                         digest: surface.route_digest(),
                         reason: checkpoint_reason(self.next_reason),
+                        projection: self.projection_selection.take(),
                     },
                 )?);
                 self.recovery.lock().pending.suspension = Some(suspension);
@@ -1078,16 +1107,24 @@ impl RunDriver {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "preserve one attempt fence across generation, repair and acceptance"
+    )]
     async fn attempt(
         &mut self,
         run: &mut EnteredRun,
         binding: GenerationBinding,
         reason: NewGenerationReason,
         path: GenerationPath,
-        PreparedStep { surface, request }: PreparedStep<&PreparedSurface>,
+        PreparedStep {
+            surface,
+            mut projection,
+        }: PreparedStep<&PreparedSurface>,
         cancel: &CancellationToken,
     ) -> Result<GenerationEnd, SafeFailure> {
-        let context = measure(&request);
+        let request = projection.request.clone();
+        let context = measure(&request, &projection.sidecar);
         run.hooks_with(
             Entry::Request(&ModelRequestFacts {
                 attempt: binding.attempt.clone(),
@@ -1104,8 +1141,13 @@ impl RunDriver {
             .tools()
             .iter()
             .any(|tool| matches!(tool.kind, owlagent_model::ToolKind::Native { .. }));
-        let end = Box::pin(self.generate(
-            run.live(),
+        let live = run.live();
+        self.primary_work.continued = matches!(path, GenerationPath::ProviderContinuation(_));
+        let native_tools = self.primary_work.has_native_tools;
+        let original = request.clone();
+        let issue_base = self.issues.len();
+        let result = Box::pin(self.generate(
+            live,
             binding.clone(),
             reason,
             path,
@@ -1113,8 +1155,51 @@ impl RunDriver {
             context,
             GenerationPurpose::Primary(cancel),
         ))
-        .await?;
+        .await;
+        let end = match (result, self.primary_work.rejection) {
+            (Err(error), Some(rejection @ owlagent_model::Rejection::InputCount { .. }))
+                if !self.primary_work.continued
+                    && self.primary_work.proved_undispatched()
+                    && issue_base == self.issues.len()
+                    && check_running(cancel, self.deadline).is_ok() =>
+            {
+                let Some((repaired, removed)) = live
+                    .model
+                    .model
+                    .repair_projection(&original, rejection)
+                    .and_then(|repaired| {
+                        super::projection::effective_trim(&original, &repaired)
+                            .map(|removed| (repaired, removed))
+                    })
+                else {
+                    return Err(error);
+                };
+                projection.save_trim(&removed)?;
+                let mut trim_binding = binding.clone();
+                trim_binding.contribution.record_id =
+                    UsageRecordId::new(uuid::Uuid::new_v4().to_string());
+                self.primary_work = PrimaryWork {
+                    entered: true,
+                    has_native_tools: native_tools,
+                    input_count_repair: true,
+                    ..Default::default()
+                };
+                let context = measure(&repaired, &projection.sidecar);
+                Box::pin(self.generate(
+                    live,
+                    trim_binding,
+                    NewGenerationReason::Trim,
+                    GenerationPath::NewGeneration(NewGenerationReason::Trim),
+                    repaired,
+                    context,
+                    GenerationPurpose::Primary(cancel),
+                ))
+                .await?
+            }
+            (result, _) => result?,
+        };
         let GenerationEnd::Complete(candidate, native_observed) = end else {
+            self.projection_selection = Some(projection.selection);
             self.steering.commit_attempt(&binding.attempt, true);
             return Ok(end);
         };
@@ -1145,6 +1230,12 @@ impl RunDriver {
                 return Err(preempted_attempt());
             }
             self.recovery_streak = 0;
+            if let Some(context) = &mut self.context {
+                context.recovery = None;
+                if context.deferred_recovery.is_some() {
+                    context.clear_deferred();
+                }
+            }
             self.history.messages.push(Message::Response(response));
             if !batch.slots().is_empty() {
                 self.history_evidence = Some(FrontierEvidence::Interrupted {
@@ -1402,47 +1493,146 @@ impl RunDriver {
         Ok((surface, output, fallback))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "capture one request snapshot and reuse it after compaction"
+    )]
     async fn prepare(
         &mut self,
         run: &mut EnteredRun,
         step: &StepFacts,
     ) -> Result<PreparedStep, SafeFailure> {
+        use super::{
+            ContextRetention, InstructionBlock, InstructionPlacement, RunUse,
+            projection::{InstructionAuthority, ProjectionMode, Snapshot},
+        };
         let (surface, output, fallback) = self.prepare_surface(run, step).await?;
         let live = run.live();
-        let mut instructions = if self.definition.instructions().is_empty() {
-            Vec::new()
-        } else {
-            vec![TransientInstruction::text(self.definition.instructions())]
-        };
-        instructions.extend_from_slice(surface.instructions());
-        let projected = recovery::projected(&self.history);
-        let project = |output: OutputRequirement| {
-            prepare(
-                projected.as_ref().unwrap_or(&self.history),
-                &live.model.profile,
-                ProjectionOptions {
-                    requested_id: live.configuration.model().id.clone(),
-                    output,
-                    instructions: instructions.clone(),
-                    tools: surface.tools().to_vec(),
-                    ..ProjectionOptions::default()
+        if live.request_context.is_some()
+            && !(live.authority)(&live.identity, RunUse::RequestContext)
+        {
+            return Err(super::projection::invalid("request_context_denied"));
+        }
+        let mut contribution = run.context_contribution(step).await?;
+        let live = run.live();
+        let mut instructions = Vec::new();
+        let mut required = |source, stable_id, text, position| {
+            instructions.push((
+                source,
+                InstructionBlock {
+                    stable_id,
+                    text,
+                    placement: InstructionPlacement {
+                        position,
+                        exclusive: false,
+                    },
+                    role: None,
+                    stability: InstructionStability::Static,
+                    retention: ContextRetention::Required,
                 },
+            ));
+        };
+        if !self.definition.instructions().is_empty() {
+            required(
+                InstructionAuthority::Definition,
+                "definition".into(),
+                self.definition.instructions().into(),
+                i32::MIN,
+            );
+        }
+        for (index, instruction) in surface.instructions().iter().enumerate() {
+            let [Content::Text(text)] = instruction.content.as_slice() else {
+                unreachable!("surface emits text instructions")
+            };
+            required(
+                InstructionAuthority::Surface,
+                format!("surface:{index}"),
+                text.clone(),
+                i32::MIN + 1,
+            );
+        }
+        let old = self
+            .context
+            .as_ref()
+            .map_or(&[][..], |context| context.skills.as_slice());
+        if let Some(binding) = &live.request_context {
+            if let Some(capture) = &binding.capture {
+                let host = capture(&live.identity, step)?;
+                contribution.instructions.extend(
+                    host.instructions
+                        .into_iter()
+                        .map(|block| (InstructionAuthority::Host, block)),
+                );
+                contribution.data.extend(host.data);
+            }
+            let selected = binding.selected_skills.as_deref().unwrap_or(old);
+            contribution
+                .data
+                .extend(super::skills::collect(live, binding, selected).await?);
+            if let Some(selected) = &binding.selected_skills {
+                self.context
+                    .get_or_insert_with(Default::default)
+                    .skills
+                    .clone_from(selected);
+            }
+        } else if old
+            .iter()
+            .any(|skill| skill.retention == ContextRetention::Required)
+        {
+            return Err(super::projection::invalid("required_skill_unavailable"));
+        }
+        instructions.extend(contribution.instructions);
+        let snapshot = Snapshot {
+            instructions,
+            data: contribution.data,
+        };
+        let options = ProjectionOptions {
+            requested_id: live.configuration.model().id.clone(),
+            output,
+            tools: surface.tools().to_vec(),
+            ..Default::default()
+        };
+        let suspended = self.continuation.as_ref().map(|restore| {
+            restore
+                .routes
+                .as_ref()
+                .and_then(|routes| routes.projection.clone())
+        });
+        let render = |history: &CanonicalHistory, live: &LiveRun| {
+            let projected = recovery::projected(history);
+            snapshot.render(
+                projected.as_ref().unwrap_or(history),
+                &live.model.profile,
+                options.clone(),
+                fallback.as_ref(),
+                live.request_context.as_deref(),
+                suspended
+                    .as_ref()
+                    .map_or(ProjectionMode::Fresh, |selection| {
+                        ProjectionMode::Resume(selection.as_ref())
+                    }),
             )
         };
-        let request = match project(output) {
+        let projection = match render(&self.history, live) {
             Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "unsupported_native_json_schema"
-                        | "unsupported_schema_dialect"
-                        | "unsupported_forced_output_choice"
-                ) =>
+                if error.code == "request_context_budget_exceeded" && suspended.is_none() =>
             {
-                fallback.map_or(Err(error), project)
+                let Some(timeout) = live
+                    .compaction
+                    .as_ref()
+                    .and_then(|compaction| compaction.summary_timeout)
+                else {
+                    return Err(error);
+                };
+                self.compact(run, timeout, None).await?;
+                render(&self.history, run.live())?
             }
-            result => result,
-        }?;
-        Ok(PreparedStep { surface, request })
+            result => result?,
+        };
+        Ok(PreparedStep {
+            surface,
+            projection,
+        })
     }
 
     fn check_history(&self) -> Result<(), SafeFailure> {
@@ -1494,7 +1684,7 @@ impl RunDriver {
         }
     }
 
-    fn has_required_cleanup(&self, from: usize) -> bool {
+    pub(super) fn has_required_cleanup(&self, from: usize) -> bool {
         self.issues[from..].iter().any(|issue| issue.required)
     }
 
@@ -1513,6 +1703,9 @@ impl RunDriver {
     pub(super) async fn emit_started(&mut self) {
         self.emit_raw(HarnessObservation::RunStarted, true).await;
         self.started = true;
+        for observation in std::mem::take(&mut self.restore_observations) {
+            self.emit_raw(observation, true).await;
+        }
     }
 
     async fn emit_raw(&mut self, observation: HarnessObservation, required: bool) {
@@ -1602,7 +1795,7 @@ struct RestoringGeneration {
 
 struct PreparedStep<S = PreparedSurface> {
     surface: S,
-    request: PreparedModelRequest,
+    projection: super::projection::RenderedProjection,
 }
 
 pub(super) enum StepEnd {

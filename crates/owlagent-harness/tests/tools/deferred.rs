@@ -10,7 +10,10 @@ use owlagent_core::{
 };
 use owlagent_harness::{
     capability::{Capability, CapabilityId},
-    checkpoint::{BoundaryKind, CheckpointCandidate, Frontier, RestoreRequest},
+    checkpoint::{
+        BoundaryKind, CheckpointCandidate, ExternalSettlement, ForkStores, ForkTarget, Frontier,
+        RestoreRequest,
+    },
     run::{
         AgentContext, AttemptFacts, HarnessObservation, HarnessRunEvent, HostConfiguration,
         RunBindings, RunMode, StepFacts,
@@ -1189,6 +1192,10 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same external receipt is forked before and after terminal Host proof"
+)]
 async fn asynchronous_external_admission_survives_close_and_answer_cancel_arbitrate_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut barrier = ToolDeclaration::new("barrier", json!({"type":"object"}));
@@ -1247,6 +1254,31 @@ async fn asynchronous_external_admission_survives_close_and_answer_cancel_arbitr
         execution.inspect(&control).await.unwrap(),
         ExecutionStatus::Queued
     );
+    let cut = head(&host, &result);
+    let external = cut
+        .state()
+        .execution
+        .entries
+        .iter()
+        .find(|entry| matches!(entry.admission.owner, EffectOwner::External { .. }))
+        .unwrap();
+    assert_eq!(external.execution.as_ref(), Some(execution_id));
+    let target = ForkTarget::allocate();
+    let selection = host.initial_checkpoint_selection(&target.scope).unwrap();
+    let pending = cut
+        .fork(
+            &target,
+            &selection,
+            ForkStores {
+                source: None,
+                target: None,
+                rebind_namespace: None,
+                verify_external_settlement: None,
+            },
+            std::time::Instant::now() + StdDuration::from_secs(5),
+        )
+        .await;
+    assert_eq!(pending.err().unwrap().code, "checkpoint_fork_invalid");
     let DeferredFeedback::External(answer) = answer() else {
         unreachable!()
     };
@@ -1280,6 +1312,36 @@ async fn asynchronous_external_admission_survives_close_and_answer_cancel_arbitr
         won == ExecutionStatus::Succeeded
     );
     assert_eq!(reply_group(&result, 0), replies);
+    let verify = |admission: &owlagent_harness::tools::AdmissionKey,
+                  operation: &owlagent_core::OperationId,
+                  execution: &owlagent_core::ExecutionId| {
+        assert_eq!(admission, &external.admission);
+        assert_eq!(operation, &external.operations[0].operation);
+        assert_eq!(execution, execution_id);
+        Some(if won == ExecutionStatus::Cancelled {
+            ExternalSettlement::Cancelled
+        } else {
+            ExternalSettlement::Answered
+        })
+    };
+    let closed = cut
+        .fork(
+            &target,
+            &selection,
+            ForkStores {
+                source: None,
+                target: None,
+                rebind_namespace: None,
+                verify_external_settlement: Some(&verify),
+            },
+            std::time::Instant::now() + StdDuration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        closed.state().execution,
+        owlagent_harness::tools::ExecutionState::default()
+    );
 }
 
 struct Probe {

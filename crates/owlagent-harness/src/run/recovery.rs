@@ -87,6 +87,9 @@ pub(super) struct PrimaryWork {
     pub(super) plain: bool,
     pub(super) has_native_tools: bool,
     pub(super) output_limit: bool,
+    pub(super) context_exhausted: bool,
+    pub(super) continued: bool,
+    pub(super) input_count_repair: bool,
 }
 
 pub(super) struct ModelFailure {
@@ -97,6 +100,9 @@ pub(super) struct ModelFailure {
 pub(super) fn classify(primary: &ModelFailure) -> Option<ModelRecoveryReason> {
     use PrimaryFailureKind as Kind;
     let work = &primary.work;
+    if work.input_count_repair || matches!(work.rejection, Some(Rejection::InputCount { .. })) {
+        return None;
+    }
     if let Some(cause) = work.cause {
         if matches!(
             cause.kind,
@@ -148,6 +154,26 @@ pub(super) enum Replacement {
 }
 
 impl PrimaryWork {
+    pub(super) fn native_context_limit(&self) -> bool {
+        !self.continued
+            && !self.input_count_repair
+            && !matches!(self.rejection, Some(Rejection::InputCount { .. }))
+            && (self.context_exhausted
+                || self
+                    .cause
+                    .is_some_and(|cause| cause.kind == PrimaryFailureKind::ContextLength))
+    }
+
+    pub(super) fn settled_context_limit(&self) -> bool {
+        self.native_context_limit()
+            && self.producer_settled
+            && !self.has_native_tools
+            && self.evidence.as_ref().is_some_and(|evidence| {
+                evidence.dispatch != DispatchEvidence::Possible
+                    && evidence.native_effects.is_empty()
+            })
+    }
+
     pub(super) fn proved_undispatched(&self) -> bool {
         self.producer_settled
             && self.evidence.as_ref().is_some_and(|evidence| {
@@ -295,22 +321,23 @@ pub(super) fn prompt(replacement: Replacement, context: Vec<Content>) -> Request
     }
 }
 
+/// Source request and continuation indices for each Fresh recovery.
+pub(crate) fn fresh_links(history: &CanonicalHistory) -> impl Iterator<Item = (usize, usize)> + '_ {
+    history.messages.iter().enumerate().filter_map(|(index, message)| {
+        let Message::Request(request) = message else { return None; };
+        Some((index, request))
+    }).scan(None, |previous, (index, request)| {
+        let source = previous.replace(index);
+        let fresh = request.parts.iter().any(|part| matches!(part, RequestPart::Continuation { source: ContinuationSource::Driver, reason, .. } if reason == FRESH));
+        Some(source.filter(|_| fresh).map(|source| (source, index)))
+    }).flatten()
+}
+
 /// Canonical history retains the semantic input and its delivery evidence. Fresh recovery
 /// projects a new prompt and the safe prefix without resending the failed request's user parts.
 pub(crate) fn projected(history: &CanonicalHistory) -> Option<CanonicalHistory> {
-    let mut previous_request = None;
-    let mut suppress = Vec::new();
-    for (index, message) in history.messages.iter().enumerate() {
-        if let Message::Request(request) = message {
-            if request.parts.iter().any(|part| matches!(part, RequestPart::Continuation { source: ContinuationSource::Driver, reason, .. } if reason == FRESH))
-                && let Some(prior) = previous_request
-            { suppress.push(prior); }
-            previous_request = Some(index);
-        }
-    }
-    if suppress.is_empty() {
-        return None;
-    }
+    let mut suppress = fresh_links(history).map(|(source, _)| source).peekable();
+    suppress.peek()?;
     let mut projection = history.clone();
     for index in suppress {
         let Message::Request(request) = &mut projection.messages[index] else {

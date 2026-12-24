@@ -117,6 +117,7 @@ pub struct HarnessState {
     pub capabilities: CapabilityState,
     pub(crate) usage: Box<crate::usage::UsageCheckpoint>,
     pub compatibility: Option<CheckpointCompatibility>,
+    pub context: Option<super::ContextState>,
     pub model_profile: ModelProfile,
     pub retries: u32,
     pub step_ordinal: Option<u32>,
@@ -146,6 +147,8 @@ struct HarnessStateRef<'a> {
     #[serde(rename = "owlagent.usage")]
     usage: &'a crate::usage::UsageCheckpoint,
     compatibility: &'a Option<CheckpointCompatibility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: &'a Option<super::ContextState>,
     model_profile: &'a ModelProfile,
     retries: &'a u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +184,7 @@ impl Serialize for HarnessState {
             capabilities: &self.capabilities,
             usage: &self.usage,
             compatibility: &self.compatibility,
+            context: &self.context,
             model_profile: &self.model_profile,
             retries: &self.retries,
             step_ordinal: &self.step_ordinal,
@@ -214,6 +218,8 @@ struct HarnessStateFields {
     usage: Box<crate::usage::UsageCheckpoint>,
     #[serde(deserialize_with = "required_option")]
     compatibility: Option<CheckpointCompatibility>,
+    #[serde(default)]
+    context: Option<super::ContextState>,
     model_profile: ModelProfile,
     retries: u32,
     #[serde(default)]
@@ -263,6 +269,7 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             capabilities: fields.capabilities,
             usage: fields.usage,
             compatibility: fields.compatibility,
+            context: fields.context,
             model_profile: fields.model_profile,
             retries: fields.retries,
             step_ordinal: fields.step_ordinal,
@@ -307,6 +314,7 @@ impl HarnessState {
             capabilities: CapabilityState::default(),
             usage: Box::new(usage),
             compatibility: None,
+            context: None,
             model_profile,
             retries: 0,
             step_ordinal: None,
@@ -354,6 +362,13 @@ impl HarnessState {
             return Err(invalid());
         }
         self.validate_inputs(incorporated)?;
+        if self
+            .context
+            .as_ref()
+            .is_some_and(|context| !context.valid(&self.history.scope, incorporated))
+        {
+            return Err(invalid());
+        }
         let history = validate_history(
             &self.history.scope,
             &self.history,

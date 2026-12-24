@@ -263,6 +263,7 @@ async fn continuation_can_resuspend_and_requires_explicit_usage_transfer() {
         cut,
         pending: Vec::new(),
         deferred: None,
+        compaction: None,
         resume_usage: true,
         input: None,
     };
@@ -956,15 +957,14 @@ async fn blob_failures_keep_the_previous_closure_and_independent_candidate() {
 }
 
 async fn suspended_cut(host: &TestHost) -> Arc<CheckpointCandidate> {
-    let first = agent()
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
+    let first = Box::pin(agent().run(
+        (),
+        input("first"),
+        host.checkpoint_bindings().0,
+        RunOverrides::default(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
     first.checkpoint.latest_candidate().unwrap()
 }
@@ -974,6 +974,7 @@ fn resume(cut: Arc<CheckpointCandidate>) -> RestoreRequest {
         cut,
         pending: Vec::new(),
         deferred: None,
+        compaction: None,
         resume_usage: true,
         input: None,
     }

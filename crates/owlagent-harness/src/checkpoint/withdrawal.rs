@@ -62,6 +62,16 @@ impl CheckpointCandidate {
             || selection.writer_run == proof.writer_run
             || &cut_id == self.cut_id()
             || current.withdrawn_inputs.contains(key)
+            || current.context.as_ref().is_some_and(|context| {
+                context
+                    .receipts
+                    .values()
+                    .any(|receipt| receipt.inputs.contains(key))
+                    || context
+                        .deferred
+                        .as_ref()
+                        .is_some_and(|patch| patch.dependencies.inputs.contains(key))
+            })
         {
             return Err(invalid());
         }

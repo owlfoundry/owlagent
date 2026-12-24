@@ -51,7 +51,38 @@ pub enum HarnessObservation {
         reason: NewGenerationReason,
         delay: std::time::Duration,
     },
+    SummaryCompleted,
+    PatchDisposition {
+        patch_id: String,
+        disposition: PatchStatus,
+    },
+    RecoveryLoss {
+        removed_messages: usize,
+        retired_responses: usize,
+    },
     UsageReport(UsageDisplay),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PatchStatus {
+    Applied,
+    AlreadyApplied,
+    Deferred,
+    Stale,
+    Rejected,
+}
+
+impl From<&crate::checkpoint::PatchDisposition> for PatchStatus {
+    fn from(disposition: &crate::checkpoint::PatchDisposition) -> Self {
+        use crate::checkpoint::PatchDisposition;
+        match disposition {
+            PatchDisposition::Applied(_) => Self::Applied,
+            PatchDisposition::AlreadyApplied(_) => Self::AlreadyApplied,
+            PatchDisposition::Deferred => Self::Deferred,
+            PatchDisposition::Stale => Self::Stale,
+            PatchDisposition::Rejected => Self::Rejected,
+        }
+    }
 }
 
 pub enum HarnessRunEvent<O> {

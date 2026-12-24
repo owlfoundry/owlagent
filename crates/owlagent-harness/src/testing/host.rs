@@ -172,6 +172,28 @@ impl TestHost {
         (self.attach_checkpoints(bindings, selection), token)
     }
 
+    /// Select a fresh Host writer for a detached fixture or fork target.
+    ///
+    /// # Errors
+    /// Rejects a scope that already has a selected writer.
+    pub fn initial_checkpoint_selection(
+        &self,
+        scope: &HistoryScope,
+    ) -> Result<PublicationSelection, SafeFailure> {
+        let (bindings, _) = self.thread_bindings(scope);
+        self.checkpoints.select(&bindings.identity, None)
+    }
+
+    /// Authorize fixture operations with an explicit current policy.
+    #[must_use]
+    pub fn authorize_bindings(
+        mut bindings: RunBindings<'static>,
+        authority: Arc<crate::run::RunAuthority>,
+    ) -> RunBindings<'static> {
+        bindings.authority = authority;
+        bindings
+    }
+
     /// # Errors
     /// Rejects a predecessor that is no longer the authoritative selected cut.
     pub fn successor_bindings(

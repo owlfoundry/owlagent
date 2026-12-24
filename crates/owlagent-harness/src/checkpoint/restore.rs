@@ -20,6 +20,8 @@ struct SuspensionEnvelope<T> {
 pub(crate) struct SuspendedRoutes {
     pub(crate) digest: String,
     pub(crate) reason: super::NextModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projection: Option<crate::run::projection::ProjectionSelection>,
 }
 
 pub(crate) fn suspension_tail(
@@ -70,6 +72,7 @@ pub struct RestoreRequest {
     pub resume_usage: bool,
     pub input: Option<RunInput>,
     pub pending: Vec<RestorePendingInput>,
+    pub compaction: Option<Arc<super::CompactionPatch>>,
     pub deferred: Option<crate::tools::DeferredToolResume>,
 }
 
@@ -81,6 +84,7 @@ impl RestoreRequest {
             resume_usage: false,
             input: None,
             pending: Vec::new(),
+            compaction: None,
             deferred: None,
         }
     }
@@ -141,6 +145,7 @@ pub(crate) async fn hydrate_input(run: &LiveRun, input: &mut RunInput) -> Result
 
 pub(crate) struct DetachedRestore {
     pub(crate) state: HarnessState,
+    pub(crate) patch_observations: Vec<crate::run::HarnessObservation>,
     pub(crate) suspension: Option<Box<ProviderSuspension>>,
     pub(crate) routes: Option<SuspendedRoutes>,
     pub(crate) public_parts: BTreeMap<owlagent_model::PartId, bool>,
@@ -239,10 +244,12 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
         .await
         .map_err(|_| invalid())?;
     state.validate(cut.incorporated_inputs())?;
+    crate::run::compaction::abandon(run, state.context.as_mut());
+    let patch_observations = apply_compaction(run, &mut state, request)?;
     merge_pending(run, &mut state, request).await?;
     state.validate(cut.incorporated_inputs())?;
-    if !state.children.is_empty()
-        || !state.environments.is_empty()
+    super::fork::validate_children(&state, store).await?;
+    if !state.environments.is_empty()
         || !ordinary_slots(&state)
         || (state.execution.high_water != 0 && run.execution.ordering.is_none())
     {
@@ -302,6 +309,7 @@ async fn load(plan: &BindPlan, request: &RestoreRequest) -> Result<DetachedResto
     });
     Ok(DetachedRestore {
         state,
+        patch_observations,
         suspension,
         routes,
         public_parts,
@@ -455,4 +463,65 @@ impl CheckpointCandidate {
     pub fn uncertain_usage(&self) -> Option<&UsageAck> {
         self.state().usage.uncertain.as_ref()
     }
+}
+
+fn apply_compaction(
+    run: &LiveRun,
+    state: &mut HarnessState,
+    request: &RestoreRequest,
+) -> Result<Vec<crate::run::HarnessObservation>, SafeFailure> {
+    use super::PatchDisposition;
+    use crate::run::{HarnessObservation, PatchStatus, compaction};
+    let retained = state
+        .context
+        .as_ref()
+        .and_then(|context| context.deferred.as_ref());
+    let Some(patch) = request.compaction.as_deref().or(retained).cloned() else {
+        return Ok(Vec::new());
+    };
+    if !(run.authority)(&run.identity, RunUse::ApplyCompaction(&patch)) {
+        return Err(compaction::denied());
+    }
+    let recovery = if retained == Some(&patch) {
+        state
+            .context
+            .as_ref()
+            .and_then(|context| context.deferred_recovery.clone())
+    } else {
+        None
+    };
+    let disposition = if matches!(
+        state.history_evidence,
+        Some(FrontierEvidence::ProviderSuspended { .. })
+    ) {
+        PatchDisposition::Rejected
+    } else {
+        compaction::install(
+            run,
+            state,
+            request.cut.incorporated_inputs(),
+            &patch,
+            recovery.as_ref(),
+            |current, staged, _| std::mem::swap(current, staged),
+        )?
+    };
+    let mut observations = vec![HarnessObservation::PatchDisposition {
+        patch_id: patch.patch_id.clone(),
+        disposition: PatchStatus::from(&disposition),
+    }];
+    if disposition == PatchDisposition::Deferred
+        && recovery.is_some()
+        && state.history_evidence.is_none()
+        && state.deferred.is_none()
+        && state.unresolved_primary.is_none()
+    {
+        compaction::ensure_recovery_request(&mut state.history);
+        state.frontier = compaction::ready();
+    }
+    if let PatchDisposition::Applied(receipt) = &disposition
+        && recovery.as_ref().is_some_and(|scope| scope.lossy_consumed)
+    {
+        observations.push(compaction::loss_observation(receipt));
+    }
+    Ok(observations)
 }
