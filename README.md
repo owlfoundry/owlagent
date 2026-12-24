@@ -6,6 +6,8 @@ The workspace implements core types, state and object storage, model adapters fo
 
 Enable `browser` for Host-scoped CDP tools; combine it with `envd-client` to use an authorized Envd CDP tunnel. The `realtime` feature adds duplex model sessions and Live Desktop. With `stream-protocol` enabled as well, Hosts can project desktop overlays as AG-UI `CUSTOM` events. The general AG-UI 1.0 observer and display projection, Agent memory stores and subagent orchestration remain reserved. See the [architecture specification](spec/00-architecture-and-crate-boundaries.md) for the full contracts.
 
+Enable `prices` for a bundled pricing catalog, or `prices-refresh` for Host-scheduled updates. Both are separate from `full`.
+
 Read the [English guide](https://owlagent-docs.owlfoundry.org/) or the [Simplified Chinese guide](https://owlagent-docs.owlfoundry.org/zh/).
 
 ## Crates
@@ -20,6 +22,8 @@ flowchart TD
     facade --> harness[owlagent-harness]
     facade -.-> stream[owlagent-stream-protocol]
     facade -.-> envd[owlagent-envd-client]
+    facade -.-> prices[owlagent-prices]
+    prices --> core
     model --> core
     storage --> core
     envd --> core
@@ -31,15 +35,16 @@ flowchart TD
     stream --> harness
 ```
 
-| Crate                                                          | Owns                                                                                                                              |
-| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories                                                              |
-| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, and provider recovery                                                              |
-| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                                                                                   |
-| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1                                                                   |
-| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, and multi-mount environments                                                   |
-| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | Desktop overlay projection and reserved AG-UI 1.0 observer and display boundaries                                                 |
-| [`owlagent`](crates/owlagent/)                                 | SDK facade with optional `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, `browser`, `docker`, `e2b`, and `full` |
+| Crate                                                          | Owns                                                                                                                                                          |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories                                                                                          |
+| [`owlagent-prices`](crates/owlagent-prices/)                   | Bundled model pricing catalog and optional live refresh                                                                                                       |
+| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, and provider recovery                                                                                          |
+| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                                                                                                               |
+| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1                                                                                               |
+| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, and multi-mount environments                                                                               |
+| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | Desktop overlay projection and reserved AG-UI 1.0 observer and display boundaries                                                                             |
+| [`owlagent`](crates/owlagent/)                                 | SDK facade with optional `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, `browser`, `docker`, `e2b`, `prices`, `prices-refresh`, and `full` |
 
 ## Design references
 

@@ -47,6 +47,8 @@ flowchart TD
     F --> C[owlagent-core]
     F -. stream-protocol .-> P[owlagent-stream-protocol]
     F -. envd-client .-> E[owlagent-envd-client]
+    F -. prices .-> R[owlagent-prices]
+    R --> C
     P --> H
     P --> C
     H --> M
@@ -61,6 +63,7 @@ flowchart TD
 | Crate                      | Owns                                                                      | Receives from outside                     |
 | -------------------------- | ------------------------------------------------------------------------- | ----------------------------------------- |
 | `owlagent-core`            | Identifiers, message values, usage, valuation and common errors           | Opaque domain values                      |
+| `owlagent-prices`          | Optional pricing catalog compiler, bundled data, and snapshot refresh     | Pricing feeds and Host overrides          |
 | `owlagent-model`           | Models, profiles, providers, request projection and provider transports   | Scoped credentials and requests           |
 | `owlagent-storage`         | State blob, object and memory interfaces; portable reference stores       | Host-selected backends and scope          |
 | `owlagent-envd-client`     | EIP client sessions and transport evidence                                | Endpoint, session authority and deadlines |
@@ -87,15 +90,16 @@ The default graph includes the execution core. Optional features add code; the H
 bindings and authorizes each use. The crate graph above shows direct library dependencies.
 The following tables describe the additions and forwarding edges. All optional features start off.
 
-| Crate                      | Base surface                                                              | Optional features                                                        |
-| -------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `owlagent-core`            | Pure identities, schemas, messages, usage and pricing values              | None                                                                     |
-| `owlagent-model`           | Incremental Models, profiles and provider adapters                        | `oauth` for credentials; `realtime` for `RealtimeSession` and transports |
-| `owlagent-storage`         | State, object and memory contracts and reference stores, zero HTTP        | `mem0` for REST adapters                                                 |
-| `owlagent-envd-client`     | EIP v1 codecs, carriers and `a13n.cdp.v1` tunnel, independent of Chromium | None required                                                            |
-| `owlagent-harness`         | SDK, execution, Environments, DirectLocal and Web/Connector interfaces    | See Harness table                                                        |
-| `owlagent-stream-protocol` | AG-UI projection and display folding                                      | `acp` → `owlagent-harness/acp`; `realtime` → `owlagent-harness/realtime` |
-| `owlagent`                 | Core, model, storage and Harness reexports (`default = []`)               | See facade table                                                         |
+| Crate                      | Base surface                                                                     | Optional features                                                        |
+| -------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `owlagent-core`            | Pure identities, schemas, messages, usage and pricing values                     | None                                                                     |
+| `owlagent-prices`          | Pricing catalog compiler and bundled data, with zero HTTP or executor dependency | `refresh` for explicit HTTP updates and read handles                     |
+| `owlagent-model`           | Incremental Models, profiles and provider adapters                               | `oauth` for credentials; `realtime` for `RealtimeSession` and transports |
+| `owlagent-storage`         | State, object and memory contracts and reference stores, zero HTTP               | `mem0` for REST adapters                                                 |
+| `owlagent-envd-client`     | EIP v1 codecs, carriers and `a13n.cdp.v1` tunnel, independent of Chromium        | None required                                                            |
+| `owlagent-harness`         | SDK, execution, Environments, DirectLocal and Web/Connector interfaces           | See Harness table                                                        |
+| `owlagent-stream-protocol` | AG-UI projection and display folding                                             | `acp` → `owlagent-harness/acp`; `realtime` → `owlagent-harness/realtime` |
+| `owlagent`                 | Core, model, storage and Harness reexports (`default = []`)                      | See facade table                                                         |
 
 The Harness includes the Environment boundary and network-free Web and Connector interfaces in
 its base build. HTTP adapters come from an explicitly enabled integration or a Host binding.
@@ -111,19 +115,21 @@ its base build. HTTP adapters come from an explicitly enabled integration or a H
 | `acp`           | External ACP client, independently selectable from the MCP client                                 |
 | `otel`          | Inert observation hooks activated by Host bindings                                                |
 
-| Facade feature                                       | Selection                                                                            |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `stream-protocol`                                    | Optional `owlagent-stream-protocol` dependency and reexport                          |
-| `envd-client`                                        | Optional `owlagent-envd-client` dependency and reexport plus `owlagent-harness/envd` |
-| `oauth`, `mem0`                                      | `owlagent-model/oauth` and `owlagent-storage/mem0`, respectively                     |
-| `docker`, `e2b`, `browser`, `mcp`, `codeact`, `otel` | Each forwards the same-named Harness feature                                         |
-| `acp`                                                | `owlagent-harness/acp` and `owlagent-stream-protocol?/acp`                           |
-| `realtime`                                           | `owlagent-harness/realtime` and `owlagent-stream-protocol?/realtime`                 |
+| Facade feature                                       | Selection                                                                               |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `prices`, `prices-refresh`                           | Optional price crate reexport; `prices-refresh` also forwards `owlagent-prices/refresh` |
+| `stream-protocol`                                    | Optional `owlagent-stream-protocol` dependency and reexport                             |
+| `envd-client`                                        | Optional `owlagent-envd-client` dependency and reexport plus `owlagent-harness/envd`    |
+| `oauth`, `mem0`                                      | `owlagent-model/oauth` and `owlagent-storage/mem0`, respectively                        |
+| `docker`, `e2b`, `browser`, `mcp`, `codeact`, `otel` | Each forwards the same-named Harness feature                                            |
+| `acp`                                                | `owlagent-harness/acp` and `owlagent-stream-protocol?/acp`                              |
+| `realtime`                                           | `owlagent-harness/realtime` and `owlagent-stream-protocol?/realtime`                    |
 
 Weak forwarding adds ACP and realtime projections only when the stream crate is selected.
 `owlagent/full` is the stable union of `stream-protocol`, `envd-client`, `oauth`, `mem0`,
 `docker`, `e2b`, `browser`, `realtime`, `mcp`, `codeact`, `acp` and `otel`. Cargo's
 `--all-features` selects every feature of the selected packages, including future additions.
+The Host opts into `prices` or `prices-refresh` separately from `full`. See [pricing catalogs](14-usage-pricing-and-observability.md#imported-pricing-catalogs).
 
 A minimal Hosted Flow uses Host model, tool and persistence bindings with defaults disabled.
 Enable `testing` on the model, Harness, or facade for deterministic fixtures. The facade forwards

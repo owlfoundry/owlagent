@@ -27,6 +27,7 @@ test-scripts: ## Run repository tooling and release script tests
 	$(PYTHON) scripts/test_validate_pr_title.py
 	$(PYTHON) scripts/test_ci_gate.py
 	$(PYTHON) scripts/release/test_release_tooling.py
+	$(PYTHON) scripts/prices/bundled.py --check
 
 rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo fmt --all --check
@@ -50,6 +51,13 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent --features full
 	cargo check --lib --locked --no-default-features -p owlagent --features docker
 	cargo check --lib --locked --no-default-features -p owlagent --features e2b
+	cargo check --lib --locked --no-default-features -p owlagent-prices
+	cargo check --lib --locked --no-default-features -p owlagent-prices --features refresh
+	cargo check --lib --locked --no-default-features -p owlagent --features prices
+	cargo check --lib --locked --no-default-features -p owlagent --features prices-refresh
+	@graph=$$(cargo tree --locked -p owlagent-prices --no-default-features -e normal --prefix none) && \
+	  if printf '%s\n' "$$graph" | grep -Eq '^(arc-swap|reqwest|tokio|owlagent-harness|owlagent-model|owlagent-storage) '; then \
+	    echo 'owlagent-prices without refresh must stay offline and core-only' >&2; exit 1; fi
 
 rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --workspace --no-default-features --locked
@@ -70,12 +78,16 @@ rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --lib --locked --no-default-features -p owlagent --features browser,envd-client
 	cargo test --lib --locked --no-default-features -p owlagent --features realtime,stream-protocol
 	cargo test --lib --locked --no-default-features -p owlagent --features full
+	cargo test --locked --no-default-features -p owlagent-prices
+	cargo test --locked --no-default-features -p owlagent-prices --features refresh
+	cargo test --lib --locked --no-default-features -p owlagent --features prices
+	cargo test --lib --locked --no-default-features -p owlagent --features prices-refresh
 	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --prefix none --format '{p} [{f}]') && \
 	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-(stream-protocol|envd-client) |^owlagent-harness .*\[([^]]*,)?(browser|envd)(,|\])'; then \
 	    echo 'realtime alone must not activate stream-protocol, browser, or envd' >&2; exit 1; fi
 	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features full -e normal --prefix none --format '{p} [{f}]') && \
-	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent(-[^ ]+)? .*\[([^]]*,)?testing(,|\])'; then \
-	    echo 'full must not activate OwlAgent testing features' >&2; exit 1; fi
+	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-prices |^owlagent(-[^ ]+)? .*\[([^]]*,)?testing(,|\])'; then \
+	    echo 'full must not activate prices or OwlAgent testing features' >&2; exit 1; fi
 
 bench: ## Run the lightweight workspace performance benchmarks
 	cargo bench --workspace --all-features --locked

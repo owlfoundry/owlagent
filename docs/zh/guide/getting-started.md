@@ -45,4 +45,4 @@ cargo test --workspace --all-features --locked
 - `owlagent-harness::subagents`（子运行与子智能体快照）
 - `owlagent-stream-protocol` AG-UI 1.0 观察器与增量展示投影
 
-阅读[架构](architecture.md)，了解七个 crate 的职责划分。
+阅读[架构](architecture.md)，了解八个 crate 的职责划分。

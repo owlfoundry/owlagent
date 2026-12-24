@@ -1,0 +1,31 @@
+[package]
+name = "owlagent-prices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact model pricing catalogs for OwlAgent"
+readme = "README.md"
+keywords = ["agent", "llm", "pricing"]
+
+[features]
+default = []
+refresh = ["dep:reqwest", "dep:arc-swap"]
+
+[dependencies]
+owlagent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+reqwest = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

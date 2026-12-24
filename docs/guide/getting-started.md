@@ -45,4 +45,4 @@ The following module boundaries compile and reserve their public placement for t
 - `owlagent-harness::subagents` (child runs and inline subagent snapshots)
 - `owlagent-stream-protocol` AG-UI 1.0 observer and incremental display projection
 
-Read [Architecture](architecture.md) to see how the seven crates divide ownership.
+Read [Architecture](architecture.md) to see how the eight crates divide ownership.

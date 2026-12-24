@@ -13,6 +13,8 @@ pub use owlagent_core as core;
 pub use owlagent_envd_client as envd_client;
 pub use owlagent_harness as harness;
 pub use owlagent_model as model;
+#[cfg(feature = "prices")]
+pub use owlagent_prices as prices;
 pub use owlagent_storage as storage;
 #[cfg(feature = "stream-protocol")]
 pub use owlagent_stream_protocol as stream_protocol;
@@ -23,6 +25,20 @@ mod tests {
     fn exposes_shared_identifiers() {
         let thread: owlagent_core::ThreadId = super::core::ThreadId::new("thread-local");
         assert_eq!(thread.as_str(), "thread-local");
+    }
+
+    #[cfg(feature = "prices")]
+    #[test]
+    fn prices_use_the_core_catalog() {
+        let _: std::sync::Arc<super::core::PricingCatalog> = super::prices::bundled();
+    }
+
+    #[cfg(feature = "prices-refresh")]
+    #[test]
+    fn prices_refresh_exposes_a_host_owned_updater() {
+        let updater =
+            super::prices::PriceUpdater::new(super::prices::CompileOptions::default()).unwrap();
+        assert_ne!(updater.handle().snapshot().catalog.rules(), []);
     }
 
     #[cfg(feature = "oauth")]
