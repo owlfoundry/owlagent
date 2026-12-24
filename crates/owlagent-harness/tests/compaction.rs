@@ -19,6 +19,10 @@ use owlagent_core::{
 };
 use owlagent_harness::{
     Agent, HarnessBuilder, HarnessRunEvent, RunInput,
+    capability::{
+        CapabilityState, MemoryAccess, Namespace,
+        file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
+    },
     checkpoint::{
         BoundaryKind, BoundarySink, CheckpointCandidate, CheckpointCompatibility,
         CompactionReplacement, Frontier, HarnessState, Publication, RestoreRequest,
@@ -29,7 +33,7 @@ use owlagent_harness::{
         HostConfiguration, InstructionBlock, InstructionPlacement, ModelBinding, PatchStatus,
         RequestContext, RunBindings, RunDisposition, RunOverrides,
     },
-    testing::{CutFault, TestHost, TestReporting},
+    testing::{CutFault, TestExecution, TestHost, TestReporting},
 };
 use owlagent_model::{
     CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
@@ -43,7 +47,11 @@ use owlagent_model::{
     establish, prepare,
     testing::{ScriptedModel, Step, fixture_profile},
 };
-use owlagent_storage::state::{PinId, StateBlobStore};
+use owlagent_storage::{
+    reference::InMemoryFileStore,
+    state::{PinId, StateBlobStore},
+};
+use serde_json::json;
 
 fn agent() -> Agent<(), String> {
     HarnessBuilder::new("compaction")
@@ -172,6 +180,105 @@ fn replacement(text: &str) -> CompactionReplacement {
         input_sources: BTreeSet::from([input("first task").key]),
         response_sources: BTreeSet::from([ResponseId::new("old-response")]),
         replay: BTreeSet::new(),
+    }
+}
+
+#[tokio::test]
+async fn applied_compaction_cannot_relabel_an_unsupported_memory_namespace() {
+    let capability = Arc::new(FileMemoryCapability::default());
+    let owner = capability.owner().clone();
+    let memory_agent = HarnessBuilder::new("compaction")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .capability(capability)
+        .build()
+        .unwrap();
+
+    for (version, applied, active) in [
+        (1, true, true),
+        (2, false, true),
+        (2, true, true),
+        (2, true, false),
+    ] {
+        let model = Arc::new(ScriptedModel::from_steps([turn("restored")]));
+        let host =
+            TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), true);
+        let (mut state, manifest) = fixture_state("memory-version", None);
+        // The payload is valid v1; an Applied patch must not reinterpret it as v1.
+        state.capabilities = CapabilityState::new([Namespace {
+            id: owner.clone(),
+            version,
+            payload: BytesValue::Inline(
+                serde_json::to_vec(&json!({
+                    "issuer": "fixture", "history": state.history.scope,
+                    "mounts": {"notes": "scope"}, "cursors": {}, "guards": {},
+                    "input": null, "next_input": null,
+                }))
+                .unwrap()
+                .into(),
+            ),
+            refs: Vec::new(),
+        }])
+        .unwrap();
+        let cut = publish(&host, state, manifest).await;
+        let mut restore = request(cut.clone(), "next");
+        if applied {
+            restore.compaction = Some(
+                cut.capture_compaction("patch".into(), 2, replacement("summary"), None)
+                    .await
+                    .unwrap()
+                    .into(),
+            );
+        }
+        let bindings = host.successor_bindings(&cut).unwrap().0;
+        let (agent, bindings) = if active {
+            (
+                memory_agent.clone(),
+                bindings.with_input(
+                    owner.clone(),
+                    FileMemoryMounts(vec![FileMemoryMount {
+                        name: "notes".into(),
+                        cursor_key: "scope".into(),
+                        access: MemoryAccess::ReadWrite,
+                        always_load: Vec::new(),
+                        store: Arc::new(InMemoryFileStore::default()),
+                    }]),
+                ),
+            )
+        } else {
+            (agent(), bindings)
+        };
+        let run = agent
+            .run_from((), restore, bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        if version == 1 || !active {
+            assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
+            assert_eq!(model.received().len(), 1);
+            let restored = run.checkpoint.latest_candidate().unwrap();
+            assert!(
+                restored
+                    .state()
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .receipts
+                    .contains_key("patch")
+            );
+            if !active {
+                assert_eq!(
+                    restored.state().capabilities.get(&owner),
+                    cut.state().capabilities.get(&owner),
+                );
+            }
+        } else {
+            assert!(
+                matches!(run.outcome.disposition(), RunDisposition::Failed(error) if error.code == "unsupported_state_version"),
+                "version={version}, applied={applied}: {:?}",
+                run.outcome.disposition()
+            );
+            assert!(model.received().is_empty());
+        }
     }
 }
 

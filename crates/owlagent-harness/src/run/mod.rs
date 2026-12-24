@@ -15,6 +15,7 @@ pub(crate) mod execution;
 mod generation;
 mod lifecycle;
 mod media;
+mod memory;
 mod output;
 mod pipeline;
 pub(crate) mod projection;
@@ -28,7 +29,7 @@ mod stream;
 pub use compaction::CompactionBinding;
 pub use event::{
     BrowserHumanControlPhase, EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult,
-    HarnessRunResultEvent, PatchStatus, RunInput,
+    HarnessRunResultEvent, MemoryDelivery, MemoryStatus, PatchStatus, RunInput,
 };
 pub use projection::{
     CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,

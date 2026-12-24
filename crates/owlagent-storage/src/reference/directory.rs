@@ -21,6 +21,10 @@ const VERSION: u32 = 1;
 pub(super) trait DirectoryIndex: Serialize + DeserializeOwned {
     fn payload_name(name: &str) -> bool;
     fn retains_payload(&self, name: &str) -> bool;
+
+    fn payload_retention(&self) -> impl Fn(&str) -> bool {
+        |name| self.retains_payload(name)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +67,14 @@ impl Directory {
         initialize: impl FnOnce() -> I,
         validate: impl FnOnce(&I) -> Result<(), StoreError>,
     ) -> Result<(Self, I), StoreError> {
+        let path = Self::namespace(root, kind, key)?;
+        let mut directory = Self::lock(path, true, false)?;
+        let index = directory.load_index(initialize, validate, true)?;
+        directory.reap::<I>(&index)?;
+        Ok((directory, index))
+    }
+
+    pub(super) fn namespace(root: &Path, kind: &str, key: &str) -> Result<PathBuf, StoreError> {
         if root.components().any(|part| match part {
             Component::ParentDir => true,
             // A verbatim Windows path can retain `/` inside a normal component.
@@ -75,35 +87,41 @@ impl Directory {
         }) {
             return Err(StoreError::InvalidRef);
         }
-        let namespace = std::path::absolute(root)
+        Ok(std::path::absolute(root)
             .map_err(io_failure)?
             .join(kind)
-            .join(digest(key.as_bytes()));
-        check_directories(&namespace, true)?;
+            .join(digest(key.as_bytes())))
+    }
+
+    pub(super) fn lock(namespace: PathBuf, create: bool, wait: bool) -> Result<Self, StoreError> {
+        check_directories(&namespace, create)?;
         let owner_path = namespace.join(OWNER);
-        let owner = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&owner_path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                regular_file(&owner_path)?.ok_or(StoreError::Io)?;
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&owner_path)
-                    .map_err(io_failure)?
+        let owner = if create {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&owner_path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    open_owner(&owner_path)?
+                }
+                Err(_) => return Err(StoreError::Io),
             }
-            Err(_) => return Err(StoreError::Io),
+        } else {
+            open_owner(&owner_path)?
         };
-        match owner.try_lock() {
-            Ok(()) => (),
-            Err(TryLockError::WouldBlock) => return Err(StoreError::Busy),
-            Err(_) => return Err(StoreError::Io),
+        if wait {
+            owner.lock().map_err(io_failure)?;
+        } else {
+            match owner.try_lock() {
+                Ok(()) => (),
+                Err(TryLockError::WouldBlock) => return Err(StoreError::Busy),
+                Err(_) => return Err(StoreError::Io),
+            }
         }
-        let mut directory = Self {
+        Ok(Self {
             payloads: namespace.join(PAYLOADS),
             namespace,
             owner,
@@ -112,21 +130,23 @@ impl Directory {
             fault: None,
             #[cfg(test)]
             payload_reads: std::cell::Cell::new(0),
-        };
-        let index = directory.load_index(initialize, validate)?;
-        Self::reap_orphans(&directory.namespace, is_temp_file, |_| false)?;
-        Self::reap_orphans(
-            &directory.payloads,
-            |id| is_temp_file(id) || I::payload_name(id),
-            |id| index.retains_payload(id),
-        )?;
-        Ok((directory, index))
+        })
     }
 
-    fn load_index<I: DirectoryIndex>(
+    pub(super) fn reap<I: DirectoryIndex>(&self, index: &I) -> Result<(), StoreError> {
+        Self::reap_orphans(&self.namespace, is_temp_file, |_| false)?;
+        Self::reap_orphans(
+            &self.payloads,
+            |id| is_temp_file(id) || I::payload_name(id),
+            index.payload_retention(),
+        )
+    }
+
+    pub(super) fn load_index<I: DirectoryIndex>(
         &mut self,
         initialize: impl FnOnce() -> I,
         validate: impl FnOnce(&I) -> Result<(), StoreError>,
+        create: bool,
     ) -> Result<I, StoreError> {
         let manifest_path = self.namespace.join(MANIFEST);
         let payload_dir_exists = checked_metadata(&self.payloads, Metadata::is_dir)?.is_some();
@@ -146,7 +166,7 @@ impl Directory {
         } else {
             // The payload directory is created only after the first manifest commits.
             // A missing manifest in an initialized store cannot reset issuance or pins.
-            if payload_dir_exists {
+            if !create || payload_dir_exists {
                 return Err(StoreError::Integrity);
             }
             let index = initialize();
@@ -154,6 +174,9 @@ impl Directory {
             index
         };
         if !payload_dir_exists {
+            if !create {
+                return Err(StoreError::Integrity);
+            }
             fs::create_dir(&self.payloads).map_err(io_failure)?;
             sync_dir(&self.namespace)?;
         }
@@ -423,6 +446,15 @@ fn check_directories(path: &Path, create: bool) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+fn open_owner(path: &Path) -> Result<File, StoreError> {
+    regular_file(path)?.ok_or(StoreError::Integrity)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io_failure)
 }
 
 fn regular_file(path: &Path) -> Result<Option<Metadata>, StoreError> {

@@ -610,7 +610,9 @@ impl RunDriver {
         let (surface, _, _) = self
             .prepare_surface_with(entered, step, extra, true)
             .await?;
-        let snapshot = self.request_snapshot(entered, step, &surface).await?;
+        let snapshot = self
+            .request_snapshot(entered, step, &surface, false)
+            .await?;
         let mut instructions = Vec::new();
         for (_, block) in snapshot.ordered_instructions()? {
             if block.role.is_some() {
@@ -1086,6 +1088,7 @@ impl RunDriver {
             return Ok(());
         }
         if !response.parts.is_empty() {
+            self.memory.accept();
             self.append_accepted_response(response, &batch);
         }
         self.emit(

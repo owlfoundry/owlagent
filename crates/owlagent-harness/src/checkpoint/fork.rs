@@ -226,6 +226,12 @@ impl Transfer<'_> {
             let historical = complete(&state, inputs, self.stores.verify_external_settlement)
                 .map_err(ForkError::State)?;
             state.history.scope = scope;
+            state
+                .capabilities
+                .remove_builtin(crate::capability::memory::FILE_OWNER);
+            state
+                .capabilities
+                .remove_builtin(crate::capability::memory::RECORD_OWNER);
             for message in &mut state.history.messages {
                 if let owlagent_core::Message::Response(response) = message {
                     response.provider_response_id = None;

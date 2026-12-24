@@ -10,15 +10,22 @@ readme = "README.md"
 keywords = ["agent", "storage", "memory"]
 categories = ["filesystem"]
 
+[features]
+default = []
+mem0 = ["dep:reqwest"]
+
 [dependencies]
 bytes.workspace = true
 hex.workspace = true
 owlagent-core.workspace = true
+reqwest = { workspace = true, optional = true }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+unicode-normalization = "0.1"
 uuid.workspace = true
 
 [dev-dependencies]

@@ -922,6 +922,7 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
     let annotations = result_annotations(&result);
     #[cfg(not(feature = "browser"))]
     let annotations = BTreeMap::new();
+    let mut annotations = annotations;
     let (effect, mut disposition, content) = match result {
         #[cfg(feature = "browser")]
         ToolResult::Browser(output, max_result_bytes) => {
@@ -957,6 +958,7 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
                 )
             }
         }
+        ToolResult::Memory(result) => memory_result(result, encoded, &mut annotations, succeeded),
         ToolResult::Succeeded(Ok(content)) if encoded.permits_disclosure(&content) => {
             (succeeded, CallDisposition::Returned, content)
         }
@@ -1007,6 +1009,59 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
             annotations,
         }))),
     }
+}
+
+fn memory_result(
+    result: crate::tools::registration::MemoryResult,
+    encoded: &EncodedObjects,
+    annotations: &mut BTreeMap<String, Value>,
+    succeeded: EffectDisposition,
+) -> (EffectDisposition, CallDisposition, Vec<Content>) {
+    let allowed = encoded.permits_disclosure(&result.content);
+    if let Some(evidence) = result
+        .evidence
+        .filter(|evidence| evidence.own_write || allowed)
+    {
+        annotations.insert(
+            crate::capability::memory::EVIDENCE.into(),
+            serde_json::to_value(evidence).expect("serializable memory evidence"),
+        );
+    }
+    let effect = result
+        .error
+        .as_ref()
+        .and_then(|error| error.effect)
+        .unwrap_or(succeeded);
+    let (mut error, mut content) = if allowed {
+        (result.error, result.content)
+    } else {
+        (Some(disclosure_failed()), Vec::new())
+    };
+    if let Some(error) = &mut error {
+        if !encoded.permits_disclosure(error) {
+            *error = disclosure_failed();
+        }
+        // Some provider protocols carry only the tool-result payload, not its disposition.
+        if let [
+            Content::Structured {
+                value: Value::Object(fields),
+                ..
+            },
+        ] = content.as_mut_slice()
+        {
+            fields.insert("code".into(), Value::String(error.code.clone()));
+            fields.insert("failed".into(), Value::Bool(true));
+        } else {
+            content = crate::capability::memory::content(
+                serde_json::json!({"code": error.code, "failed": true}),
+            );
+        }
+    }
+    (
+        effect,
+        error.map_or(CallDisposition::Returned, CallDisposition::Failed),
+        content,
+    )
 }
 
 fn disclosure_failed() -> SafeFailure {

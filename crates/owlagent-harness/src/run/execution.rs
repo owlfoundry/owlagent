@@ -524,7 +524,7 @@ impl RunDriver {
         Ok(&unanswered[unanswered_index(unanswered, call)?])
     }
 
-    pub(super) fn settle_reply(&mut self, reply: CallReply) -> Result<(), SafeFailure> {
+    pub(super) fn settle_reply(&mut self, mut reply: CallReply) -> Result<(), SafeFailure> {
         let Some(FrontierEvidence::Interrupted {
             completed_replies,
             unanswered,
@@ -537,6 +537,7 @@ impl RunDriver {
         let insert =
             completed_replies.partition_point(|prior| prior.call().ordinal < reply.call().ordinal);
         unanswered.remove(index);
+        self.memory.fold(&mut reply);
         completed_replies.insert(insert, reply);
         Ok(())
     }
@@ -614,12 +615,17 @@ impl RunDriver {
         if completed.next().is_some() || unanswered.next().is_some() {
             return Err(state_failure("prepared_history_invalid"));
         }
-        let request = ModelRequest {
+        let mut request = ModelRequest {
             parts,
             annotations: BTreeMap::new(),
         };
         validate_batch_for_request(&self.identity.history, &batch, &request)
             .map_err(|_| state_failure("prepared_history_invalid"))?;
+        for part in &mut request.parts {
+            if let RequestPart::ToolReturn(part) = part {
+                self.memory.fold_return(part);
+            }
+        }
         self.history.messages.push(Message::Request(request));
         Ok(())
     }
