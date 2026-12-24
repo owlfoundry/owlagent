@@ -42,19 +42,10 @@ pub use stream::{
     StreamAssembler, SuspensionRequirements, normalize_usage,
 };
 
-fn failure(
-    kind: owlagent_core::ErrorKind,
-    code: &str,
-    message: &str,
-) -> owlagent_core::SafeFailure {
-    owlagent_core::SafeFailure {
-        kind,
-        code: code.into(),
-        message: message.into(),
-        correlation: None,
-        retry_hint: None,
-        effect: None,
-    }
+use owlagent_core::{ErrorKind, SafeFailure};
+
+fn failure(kind: ErrorKind, code: &str, message: &str) -> SafeFailure {
+    SafeFailure::new(kind, code, message)
 }
 
 /// Boundary for provider-specific HTTP and SSE adapters.

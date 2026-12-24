@@ -153,7 +153,7 @@ struct Owner {
     functions: BTreeSet<String>,
     result: Option<ResultAwaiting>,
     audio: Option<AudioWrite>,
-    inputs: Vec<InputReceipt>,
+    inputs: VecDeque<InputReceipt>,
     last_response: Option<Box<ResponseOutcome>>,
     cleanup_failure: Option<SafeFailure>,
     unresolved_generation: Option<Box<GenerationEvidence>>,
@@ -199,7 +199,7 @@ pub(super) fn start(
             .collect(),
         result: None,
         audio: None,
-        inputs: Vec::new(),
+        inputs: VecDeque::new(),
         last_response: None,
         cleanup_failure: None,
         unresolved_generation: None,
@@ -232,6 +232,20 @@ impl Active {
 
     fn provider_id(&self) -> Option<&str> {
         self.guard.evidence().provider_response_id.as_deref()
+    }
+
+    fn ready_terminal(&self) -> Option<(ResponseEnd, bool)> {
+        self.terminal.filter(|_| {
+            self.drain
+                .as_ref()
+                .is_none_or(|drain| drain.playback.is_none())
+        })
+    }
+
+    fn settlement(&self, complete_usage: bool) -> Option<BudgetDisposition> {
+        let evidence = self.guard.evidence();
+        (complete_usage && settlement_known(evidence))
+            .then(|| BudgetDisposition::Settle(evidence.clone()))
     }
 
     fn correlate(&self, failure: SafeFailure) -> SafeFailure {
@@ -587,13 +601,12 @@ impl Owner {
     ) -> Result<(), SafeFailure> {
         loop {
             self.drive_drain().await?;
-            if self.active.as_ref().is_some_and(|active| {
-                active.terminal.is_some()
-                    && active
-                        .drain
-                        .as_ref()
-                        .is_none_or(|drain| drain.playback.is_none())
-            }) {
+            if self
+                .active
+                .as_ref()
+                .and_then(Active::ready_terminal)
+                .is_some()
+            {
                 self.settle().await?;
             }
             if self.is_closing && self.active.is_none() && self.result.is_none() {
@@ -958,7 +971,7 @@ impl Owner {
             .await
             .and_then(std::convert::identity);
         if started {
-            self.inputs.push(receipt);
+            self.inputs.push_back(receipt);
         }
         let _ = reply.send(result.clone());
         result.map(|_| ())
@@ -1049,7 +1062,7 @@ impl Owner {
             let _ = reply.send(Err(closed()));
             return Ok(());
         }
-        self.inputs.push(receipt.clone());
+        self.inputs.push_back(receipt.clone());
         let sent = self.normal_write(body, io).await;
         let _ = reply.send(sent.clone().map(|()| receipt));
         sent
@@ -1394,20 +1407,13 @@ impl Owner {
     }
 
     async fn settle(&mut self) -> Result<(), SafeFailure> {
-        let mut active = self.active.take().expect("terminal response");
-        let (end, complete_usage) = active.terminal.expect("ready to settle");
+        let active = self.active.take().expect("terminal response");
+        let (end, complete_usage) = active.ready_terminal().expect("ready to settle");
+        let disposition = active.settlement(complete_usage);
+        let complete = disposition.is_some();
+        let disposition = disposition.unwrap_or_else(|| active.guard.unresolved_disposition());
+        let reply = active.drain.and_then(|drain| drain.reply);
         let evidence = active.guard.evidence().clone();
-        let complete = complete_usage && settlement_known(&evidence);
-        let disposition = if complete {
-            BudgetDisposition::Settle(evidence.clone())
-        } else {
-            active.guard.unresolved_disposition()
-        };
-        let reply = active.drain.as_mut().and_then(|drain| drain.reply.take());
-        self.last_response = Some(Box::new(ResponseOutcome {
-            end,
-            evidence: evidence.clone(),
-        }));
         let outcome = match finish_budget(active.guard, disposition, self.limits).await {
             Ok(()) if complete => Ok(()),
             Ok(()) => Err(protocol("realtime_terminal_evidence_incomplete")),
@@ -1420,15 +1426,14 @@ impl Owner {
         if let Some(reply) = reply {
             let _ = reply.send(outcome.clone());
         }
+        let response = Box::new(ResponseOutcome { end, evidence });
         if outcome.is_err() {
-            self.unresolved_generation = Some(Box::new(evidence));
+            self.unresolved_generation = Some(Box::new(response.evidence.clone()));
+        } else if !self.is_closing {
+            self.enqueue(RealtimeEvent::ResponseDone(response.clone()), None);
         }
-        outcome?;
-        if !self.is_closing {
-            let outcome = self.last_response.clone().expect("settled outcome");
-            self.enqueue(RealtimeEvent::ResponseDone(outcome), None);
-        }
-        Ok(())
+        self.last_response = Some(response);
+        outcome
     }
 
     async fn finish(mut self, mut failure: Option<SafeFailure>) -> RealtimeClose {
@@ -1442,41 +1447,36 @@ impl Owner {
             .collect();
         let _ = timeout(self.limits.deadline, self.socket.close(None)).await;
         let mut unresolved_playback = None;
-        if let Some(mut active) = self.active.take() {
+        if let Some(active) = self.active.take() {
             active.suppressed.store(true, Ordering::Release);
             let cause = active.correlate(failure.take().unwrap_or_else(closed));
             let evidence = active.guard.evidence().clone();
-            let known_terminal = active.terminal.filter(|(_, complete)| {
-                *complete
-                    && settlement_known(&evidence)
-                    && active
-                        .drain
-                        .as_ref()
-                        .is_none_or(|drain| drain.playback.is_none())
-            });
-            let disposition = if let Some((end, _)) = known_terminal {
-                self.last_response = Some(Box::new(ResponseOutcome {
-                    end,
-                    evidence: evidence.clone(),
-                }));
-                BudgetDisposition::Settle(evidence.clone())
-            } else {
-                active.guard.unresolved_disposition()
-            };
+            let (end, disposition) = active
+                .ready_terminal()
+                .and_then(|(end, complete_usage)| {
+                    Some((Some(end), active.settlement(complete_usage)?))
+                })
+                .unwrap_or_else(|| (None, active.guard.unresolved_disposition()));
             let reconcile = matches!(disposition, BudgetDisposition::Reconcile(_));
             self.cleanup_failure = finish_budget(active.guard, disposition, self.limits)
                 .await
                 .err();
-            if reconcile || self.cleanup_failure.is_some() {
+            let unresolved = reconcile || self.cleanup_failure.is_some();
+            if let Some(end) = end {
+                if unresolved {
+                    self.unresolved_generation = Some(Box::new(evidence.clone()));
+                }
+                self.last_response = Some(Box::new(ResponseOutcome { end, evidence }));
+            } else if unresolved {
                 self.unresolved_generation = Some(Box::new(evidence));
             }
-            failure = Some(cause.clone());
-            if let Some(drain) = active.drain.as_mut() {
-                unresolved_playback = drain.playback.take();
-                if let Some(reply) = drain.reply.take() {
-                    let _ = reply.send(Err(cause));
+            if let Some(drain) = active.drain {
+                unresolved_playback = drain.playback;
+                if let Some(reply) = drain.reply {
+                    let _ = reply.send(Err(cause.clone()));
                 }
             }
+            failure = Some(cause);
         }
         RealtimeClose {
             failure,
@@ -1484,7 +1484,7 @@ impl Owner {
             response: self.last_response,
             unresolved_generation: self.unresolved_generation,
             unresolved_results,
-            unresolved_inputs: self.inputs,
+            unresolved_inputs: self.inputs.into(),
             unresolved_playback,
         }
     }

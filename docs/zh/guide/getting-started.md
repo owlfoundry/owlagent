@@ -17,13 +17,17 @@ cargo test --workspace --no-default-features --locked
 cargo test --workspace --all-features --locked
 ```
 
-仓库内置的工具链配置会选用支持 Rust 2024 edition 的版本。`owlagent` 入口 crate 提供可选 feature：`oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol`、`docker` 和 `e2b`。`full` 一并启用除 `testing` 以外的这些 feature。
+仓库内置的工具链配置会选用支持 Rust 2024 edition 的版本。`owlagent` 入口 crate 提供可选 feature：`oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol`、`browser`、`docker` 和 `e2b`。`full` 一并启用除 `testing` 以外的这些 feature。
 
 ## 在已有容器或沙箱中运行工具
 
 启用 `docker` 或 `e2b` feature，将 `owlagent::harness::environment` 下的 `DockerEnvironmentSource` 或 `E2bEnvironmentSource` 绑定到环境挂载。宿主提供完整目标 ID、命名空间和预期的运行代次。E2B 沙箱须处于运行状态，并明确设置 `lifecycle.autoResume: false`。目标的生命周期由宿主管理。
 
 使用前台 Shell 时，提供 POSIX Shell 可执行文件的绝对路径和参数前缀。启用 Files 和 Copy 时，提供目标内可信 Python 3 的绝对路径。上游启动命令的接口无法原子校验运行代次，因此宿主须确保目标在授权期间不重启、不被替换。
+
+启用 `envd-client` 后，将 `owlagent::harness::environment::envd::Envd` 绑定到挂载点，即可在获授权的 EIP v1 Session 中执行操作。
+
+启用 `browser` 后，注册 `BrowserUseCapability`，并通过 `RunBindings::with_browsers` 传入宿主构建的 `BrowserCatalog`。同时启用 `envd-client` 时，可用 `EnvdSource` 接入获授权的 CDP 隧道。`realtime` 独立启用 Live Desktop；再启用 `stream-protocol` 即可通过 `overlay_custom_event` 投影桌面叠加层。
 
 ## 已实现能力
 

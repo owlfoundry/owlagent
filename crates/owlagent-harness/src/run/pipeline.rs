@@ -221,7 +221,7 @@ impl RunDriver {
         #[cfg(feature = "browser")]
         let validated = {
             let mut validated = validated;
-            if let Some(registration) = &candidate.tool.browser {
+            if let Some(registration) = candidate.tool.browser() {
                 let callback = if approval.is_some() {
                     let Some(callback) = live.browser_approval.clone() else {
                         return Ok(denied(call, "approval_unsupported"));
@@ -252,7 +252,6 @@ impl RunDriver {
                     .cloned();
                 validated.browser = Some(crate::capability::browser::BrowserInvocation::new(
                     registration.clone(),
-                    validated.effective.clone(),
                     callback,
                     export,
                     target.identity.clone(),
@@ -544,15 +543,22 @@ pub(super) fn validate_local(
     arguments: Value,
 ) -> Result<ValidatedInvocation, SafeFailure> {
     let tool = &target.candidate.tool;
-    let dispatch_validates = tool.environment_action().is_some();
+    #[cfg(feature = "browser")]
+    if let Some(browser) = tool.browser() {
+        browser
+            .kind
+            .validate(&arguments)
+            .map_err(crate::capability::browser::browser_failure)?;
+    }
+    let adapter = tool.environment_action().is_some() || tool.is_browser();
     #[cfg(feature = "realtime")]
-    let dispatch_validates = dispatch_validates || tool.is_desktop_batch();
-    if dispatch_validates {
-        // The trusted adapter decodes exactly once when it prepares its checked target.
+    let adapter = adapter || tool.is_desktop_batch();
+    if adapter {
+        // Trusted adapters consume the effective arguments without a generic tool binder.
         return Ok(ValidatedInvocation {
             effective: arguments,
             references: Vec::new(),
-            bind: Box::new(|_| Err(crate::tools::registration::validation_failure())),
+            bind: None,
             #[cfg(feature = "browser")]
             browser: None,
         });
@@ -727,6 +733,8 @@ pub(super) fn bind_invocation(
         .map(|browser| browser.wait.clone());
     #[cfg(feature = "browser")]
     let max_result_bytes = d.max_result_bytes;
+    #[cfg(feature = "browser")]
+    let browser_arguments = validated.browser.as_ref().map(|_| effect.operands.clone());
     let materialize = Box::new(move || {
         Box::pin(async move {
             let encoded = plan.materialize().await?;
@@ -757,7 +765,7 @@ pub(super) fn bind_invocation(
                 return Ok(dispatch);
             }
             #[cfg(feature = "browser")]
-            if let Some(browser) = validated.browser {
+            if let Some((browser, arguments)) = validated.browser.zip(browser_arguments) {
                 return Ok(Box::new(
                     move |DispatchContext {
                               effect,
@@ -774,6 +782,7 @@ pub(super) fn bind_invocation(
                                 ToolResult::Browser(
                                     browser
                                         .invoke(
+                                            &arguments,
                                             cancellation,
                                             authorize,
                                             begin.expect("browser effect activation"),
@@ -811,7 +820,10 @@ pub(super) fn bind_invocation(
                     },
                 ) as Dispatch);
             }
-            let execute = (validated.bind)(&encoded)?;
+            let bind = validated
+                .bind
+                .ok_or_else(crate::tools::registration::validation_failure)?;
+            let execute = bind(&encoded)?;
             Ok(Box::new(move |DispatchContext { cancellation, .. }| {
                 Box::pin(async move { result(call, execute(cancellation).await, &encoded) })
                     as owlagent_model::ModelFuture<'static, EffectEvidence>
@@ -909,14 +921,10 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
                     "See the browser operation evidence.",
                 ))
             };
-            let media_ok = output
-                .jpeg
-                .as_ref()
-                .is_none_or(|jpeg| jpeg.len() <= crate::browser::JPEG_BYTES);
-            let content = crate::capability::browser::project_output(output);
-            let within_size =
-                media_ok && crate::json_size::compact_bytes(&content, max_result_bytes).is_some();
-            if within_size && encoded.permits_disclosure(&content) {
+            if let Some(content) =
+                crate::capability::browser::project_output(output, max_result_bytes)
+                && encoded.permits_disclosure(&content)
+            {
                 (effect, disposition, content)
             } else {
                 (

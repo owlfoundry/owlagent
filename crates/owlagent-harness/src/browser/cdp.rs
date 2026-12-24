@@ -6,8 +6,8 @@ use std::{
     },
 };
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::{
     sync::{Semaphore, oneshot},
     time::{Instant, timeout_at},
@@ -31,6 +31,16 @@ struct Envelope {
 #[derive(Deserialize)]
 struct ProtocolError {
     code: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Outgoing<'a> {
+    id: u64,
+    method: &'a str,
+    params: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
 }
 
 pub(super) type ResultValue = Result<Value, BrowserError>;
@@ -170,11 +180,13 @@ impl CdpClient {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| rejected())?;
         let key = Key(session.cloned(), id);
-        let mut body = json!({"id": id,"method": method,"params": params});
-        if let Some(session) = session {
-            body["sessionId"] = json!(session);
-        }
-        let body = body.to_string();
+        let body = serde_json::to_string(&Outgoing {
+            id,
+            method,
+            params: &params,
+            session_id: session.map(AsRef::as_ref),
+        })
+        .map_err(|_| BrowserError::refused("browser_cdp_invalid_command"))?;
         if body.len() > CDP_BYTES {
             return Err(BrowserError::refused("browser_cdp_message_limit"));
         }
