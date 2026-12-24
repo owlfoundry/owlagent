@@ -17,7 +17,13 @@ cargo test --workspace --no-default-features --locked
 cargo test --workspace --all-features --locked
 ```
 
-仓库内置的工具链配置会选用支持 Rust 2024 edition 的版本。`owlagent` 入口 crate 提供可选 feature：`oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol` 与 `full`（汇总启用 `stream-protocol`、`envd-client`、`oauth`、`realtime`）。
+仓库内置的工具链配置会选用支持 Rust 2024 edition 的版本。`owlagent` 入口 crate 提供可选 feature：`oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol`、`docker` 和 `e2b`。`full` 一并启用除 `testing` 以外的这些 feature。
+
+## 在已有容器或沙箱中运行工具
+
+启用 `docker` 或 `e2b` feature，将 `owlagent::harness::environment` 下的 `DockerEnvironmentSource` 或 `E2bEnvironmentSource` 绑定到环境挂载。宿主提供完整目标 ID、命名空间和预期的运行代次。E2B 沙箱须处于运行状态，并明确设置 `lifecycle.autoResume: false`。目标的生命周期由宿主管理。
+
+使用前台 Shell 时，提供 POSIX Shell 可执行文件的绝对路径和参数前缀。启用 Files 和 Copy 时，提供目标内可信 Python 3 的绝对路径。上游启动命令的接口无法原子校验运行代次，因此宿主须确保目标在授权期间不重启、不被替换。
 
 ## 已实现能力
 
@@ -33,7 +39,6 @@ cargo test --workspace --all-features --locked
 
 - `owlagent-storage::memory`（`FileMemoryStore` 与 `RecordMemoryStore`）
 - `owlagent-harness::subagents`（子运行与子智能体快照）
-- `owlagent-harness::environment` 多挂载环境连接器与执行门面（当前仅通过 `envd` feature 重导出 EIP 客户端）
 - `owlagent-stream-protocol` AG-UI 1.0 观察器与增量展示投影
 
 阅读[架构](architecture.md)，了解七个 crate 的职责划分。

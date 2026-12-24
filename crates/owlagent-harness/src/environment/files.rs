@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Native, already scoped operands. Providers must prune `excluded` before descending.
 #[derive(Clone, Debug)]
@@ -49,7 +49,7 @@ pub enum FileOperation {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileKind {
     File,

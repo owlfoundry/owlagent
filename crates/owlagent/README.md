@@ -18,6 +18,8 @@ By default, `owlagent` re-exports the core workspace crates:
 | `testing`         | `owlagent-model/testing` and `owlagent-harness/testing` deterministic models and test hosts |
 | `envd-client`     | `envd_client` (`owlagent-envd-client`) and `owlagent-harness/envd` for EIP v1 environments  |
 | `stream-protocol` | `stream_protocol` (`owlagent-stream-protocol`) reserved AG-UI 1.0 projection boundary       |
-| `full`            | `stream-protocol`, `envd-client`, `oauth`, and `realtime`                                   |
+| `docker`          | Fixed-target Docker execution through `harness::environment::docker`                        |
+| `e2b`             | Fixed-target E2B execution through `harness::environment::e2b`                              |
+| `full`            | All of the above except `testing`                                                           |
 
-Subagents, multi-mount environment connectors, memory stores, and AG-UI 1.0 display projection remain reserved boundaries. See the [OwlAgent architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for crate ownership and implementation scope.
+The environment module provides multi-mount routing, built-in Direct Local execution, and optional fixed-target Docker and E2B providers. Subagents, memory stores, and AG-UI 1.0 display projection remain reserved boundaries. See the [OwlAgent architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for crate ownership and implementation scope.

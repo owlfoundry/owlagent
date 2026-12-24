@@ -859,6 +859,7 @@ dependencies = [
  "owlagent-harness",
  "owlagent-model",
  "owlagent-storage",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

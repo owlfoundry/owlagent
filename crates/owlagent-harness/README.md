@@ -156,6 +156,36 @@ under a bounded deadline. Direct
 child exit, stream EOF and process-tree cleanup are separate facts; descendant cleanup is
 unverified.
 
+### Existing Docker containers and E2B sandboxes
+
+Enable `docker` or `e2b` independently in `owlagent-harness` or `owlagent`. Pass a
+`DockerEnvironmentSource` or `E2bEnvironmentSource` to your environment mount. Supply the
+Host-authorized full target ID, namespace, and generation before opening the mount:
+
+| Source                                         | Namespace                  | Generation inputs                                    |
+| ---------------------------------------------- | -------------------------- | ---------------------------------------------------- |
+| `environment::docker::DockerEnvironmentSource` | Docker Engine `/info` `ID` | Container `State.StartedAt` and immutable `Image` ID |
+| `environment::e2b::E2bEnvironmentSource`       | Sandbox `domain`           | Sandbox `startedAt` and `templateID`                 |
+
+Use each source's `generation` function to normalize and combine its inputs. Docker connects
+through Engine HTTP(S) v1.47, a Unix socket on Unix, or a named pipe on Windows. Use plaintext
+HTTP only on trusted endpoints. E2B needs explicit trusted API and guest origins and a project API
+key. Its sandbox must be running and explicitly report `lifecycle.autoResume: false`.
+
+Configure an absolute POSIX root and cwd, plus at least one of a shell or file helper. Supply `NativeShell` to enable foreground Shell under
+the target's existing user. Supply the absolute path of a trusted Python 3 executable to enable
+Files and Copy; Shell alone does not require Python. File queries use bounded pages and literal
+search; no-clobber moves require Linux `renameat2(RENAME_NOREPLACE)` support. Keep the scoped
+directory layout under trusted ownership during file operations. The providers offer unrestricted
+Shell egress, no hard execution deadline and no process handles. A transport timeout stops waiting;
+it does not establish that the remote process stopped.
+
+The adapters recheck the exact target before dispatch and do not allocate, start, resume, or stop
+targets. Neither upstream start RPC has an atomic expected-generation precondition. The Host
+must prevent concurrent restart or replacement during the authorization window. If a dispatched
+operation loses terminal evidence or later detects target drift, a possible mutation is reported
+as `UnknownEffect` and is not retried.
+
 ## Model tools and structured output
 
 Register a static `Tool<D>` with `HarnessBuilder::tool`, or contribute a fresh set from a

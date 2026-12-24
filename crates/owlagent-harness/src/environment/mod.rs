@@ -5,11 +5,17 @@ pub use owlagent_envd_client as envd;
 
 mod catalog;
 pub mod direct_local;
+#[cfg(feature = "docker")]
+pub mod docker;
+#[cfg(feature = "e2b")]
+pub mod e2b;
 mod files;
 mod output;
 mod path;
 mod provider;
 mod readiness;
+#[cfg(any(feature = "docker", feature = "e2b"))]
+mod remote_posix;
 mod shell;
 mod tools;
 
