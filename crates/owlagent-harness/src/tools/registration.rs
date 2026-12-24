@@ -415,6 +415,8 @@ type Classify = dyn Fn(&Value) -> DeferWhen + Send + Sync;
 
 #[derive(Clone)]
 enum Implementation {
+    #[cfg(feature = "realtime")]
+    DesktopBatch,
     Local {
         validate: Arc<Validate>,
         defer_when: Option<Arc<Classify>>,
@@ -430,6 +432,24 @@ enum Implementation {
 }
 
 impl RegisteredTool {
+    #[cfg(feature = "realtime")]
+    pub(crate) fn desktop_batch(declaration: ToolDeclaration) -> Self {
+        Self {
+            declaration,
+            dependencies: None,
+            fields: false,
+            implementation: Implementation::DesktopBatch,
+            redact: Arc::new(|_| Value::Null),
+            #[cfg(feature = "browser")]
+            browser: None,
+        }
+    }
+
+    #[cfg(feature = "realtime")]
+    pub(crate) const fn is_desktop_batch(&self) -> bool {
+        matches!(self.implementation, Implementation::DesktopBatch)
+    }
+
     pub(crate) fn environment(
         declaration: ToolDeclaration,
         action: crate::environment::Action,
@@ -483,6 +503,10 @@ impl RegisteredTool {
     }
 
     pub(crate) fn is_local(&self) -> bool {
+        #[cfg(feature = "realtime")]
+        if self.is_desktop_batch() {
+            return true;
+        }
         matches!(
             self.implementation,
             Implementation::Local { .. } | Implementation::Environment { .. }
@@ -492,7 +516,7 @@ impl RegisteredTool {
     pub(crate) fn validator(&self) -> Option<&Validate> {
         match &self.implementation {
             Implementation::Local { validate, .. } => Some(validate.as_ref()),
-            Implementation::External { .. } | Implementation::Environment { .. } => None,
+            _ => None,
         }
     }
 
@@ -509,7 +533,7 @@ impl RegisteredTool {
     pub(crate) fn external_contract(&self) -> Option<(&ExternalContract, ExternalDelivery)> {
         match &self.implementation {
             Implementation::External { contract, delivery } => Some((contract, *delivery)),
-            Implementation::Local { .. } | Implementation::Environment { .. } => None,
+            _ => None,
         }
     }
 

@@ -2,6 +2,8 @@
 
 mod catalog;
 mod cdp;
+#[cfg(all(feature = "browser", feature = "envd"))]
+mod envd;
 mod human_control;
 mod scope;
 #[cfg(test)]
@@ -11,6 +13,8 @@ mod transport;
 mod uploads;
 
 pub use catalog::{BrowserBinding, BrowserCatalog, BrowserRuntime, BrowserSource, WebSocketSource};
+#[cfg(all(feature = "browser", feature = "envd"))]
+pub use envd::EnvdSource;
 pub use human_control::{ControlState, HandbackNotice, HumanControlPolicy};
 pub use scope::{BrowserScope, TabAccess};
 pub use tools::BrowserTool;

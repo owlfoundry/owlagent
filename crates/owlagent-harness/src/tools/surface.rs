@@ -414,7 +414,7 @@ fn valid_group(group: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn identity(
+pub(crate) fn identity(
     source: &ToolSource,
     original: &str,
     managed: Option<&str>,

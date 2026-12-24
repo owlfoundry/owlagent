@@ -17,6 +17,7 @@ envd = ["dep:owlagent-envd-client"]
 docker = ["dep:reqwest"]
 e2b = ["dep:reqwest"]
 browser = ["dep:reqwest", "dep:tokio-tungstenite", "dep:tokio-util"]
+realtime = ["owlagent-model/realtime"]
 
 [dependencies]
 base64.workspace = true
@@ -41,6 +42,7 @@ tokio = { workspace = true, features = ["process", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio-tungstenite.workspace = true
 # Integration tests link the normal library with its fixture API enabled.
 owlagent-harness = { path = ".", features = ["testing"] }
 owlagent-model = { workspace = true, features = ["testing"] }

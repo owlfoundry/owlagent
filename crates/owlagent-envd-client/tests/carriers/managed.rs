@@ -414,11 +414,21 @@ async fn tunnel_ack_and_socket_can_arrive_in_either_order_but_revoked_or_used_to
                 .await
                 .is_none()
         );
+        assert!(tunnel_socket(&browser, "wrong-token", "").await.is_none());
         if order == "ack" {
             peer.answer(&wire, ack.clone()).await;
         }
         let mut socket = tunnel_socket(&browser, token, "").await.unwrap();
         assert!(tunnel_socket(&browser, token, "").await.is_none());
+        let pending_session = tokio::spawn({
+            let session = session.clone();
+            async move {
+                session
+                    .call("file.stat", stat_params("/test/in-flight"))
+                    .await
+            }
+        });
+        let pending = request(&mut peer, "file.stat").await;
         match order {
             "wrong-slot" => {
                 peer.answer(&wire, browser_state("opening", "replaced-slot"))
@@ -437,7 +447,7 @@ async fn tunnel_ack_and_socket_can_arrive_in_either_order_but_revoked_or_used_to
                 Some(Ok(Message::Close(_)))
             ));
         } else {
-            let mut tunnel = opened.unwrap();
+            let tunnel = opened.unwrap();
             socket
                 .send(Message::Binary(Bytes::from_static(b"\x01{}")))
                 .await
@@ -446,15 +456,54 @@ async fn tunnel_ack_and_socket_can_arrive_in_either_order_but_revoked_or_used_to
                 timeout(DEADLINE, tunnel.receive()).await.unwrap(),
                 Some(Bytes::from_static(b"{}"))
             );
-            drop(socket);
-            assert_eq!(timeout(DEADLINE, tunnel.receive()).await.unwrap(), None);
+            assert_full_duplex_guarded_write(&tunnel, &mut socket).await;
+            drop(tunnel);
+            assert!(matches!(
+                timeout(DEADLINE, socket.next()).await.unwrap(),
+                Some(Ok(Message::Close(_)))
+            ));
         }
+        peer.answer(&pending, control_result(&pending)).await;
+        assert!(
+            timeout(DEADLINE, pending_session)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
         let (result, ()) = tokio::join!(
             session.call("file.stat", stat_params("/test/still-available")),
             peer.handle_control("file.stat")
         );
         assert!(result.is_ok());
     }
+}
+
+async fn assert_full_duplex_guarded_write(
+    tunnel: &owlagent_envd_client::tunnel::Tunnel,
+    socket: &mut WebSocketStream<TcpStream>,
+) {
+    assert_eq!(
+        tunnel
+            .send_guarded(Bytes::from_static(b"{}"), |_| Err("not admitted"))
+            .await
+            .unwrap(),
+        Err("not admitted")
+    );
+    let ((), packet) = tokio::join!(
+        async {
+            tokio::select! {
+                biased;
+                message = tunnel.receive() => panic!("unexpected packet: {message:?}"),
+                sent = tunnel.send(Bytes::from_static(b"{\"accepted\":true}")) => sent.unwrap(),
+            }
+        },
+        timeout(DEADLINE, socket.next()),
+    );
+    assert_eq!(
+        packet.unwrap().unwrap().unwrap(),
+        Message::Binary(Bytes::from_static(b"\x01{\"accepted\":true}"))
+    );
 }
 
 fn receipt(
@@ -859,7 +908,7 @@ async fn lost_browser_ack_can_only_publish_after_same_slot_describe_and_delivers
     let query = request(&mut peer, "browser.describe").await;
     peer.answer(&query, browser_state("opening", "selected"))
         .await;
-    let mut tunnel = open.await.unwrap().unwrap();
+    let tunnel = open.await.unwrap().unwrap();
     for message in [Bytes::from_static(b"\x01{}"), Bytes::from_static(b"\x01[]")] {
         socket.send(Message::Binary(message)).await.unwrap();
     }
@@ -919,7 +968,7 @@ async fn resumable_browser_uses_the_rotated_slot_and_one_fresh_token_per_epoch()
         }
     );
     let (token, socket) = token;
-    let mut first = first.unwrap();
+    let first = first.unwrap();
     drop(socket);
     assert!(timeout(DEADLINE, first.receive()).await.unwrap().is_none());
     let (unretained, ()) = tokio::join!(browser.describe(), async {
@@ -966,7 +1015,7 @@ async fn resumable_browser_uses_the_rotated_slot_and_one_fresh_token_per_epoch()
             tunnel_socket(&browser, fresh, "").await.unwrap()
         }
     );
-    let mut second = second.unwrap();
+    let second = second.unwrap();
     socket
         .send(Message::Binary(Bytes::from_static(b"\x01{}")))
         .await
@@ -1109,7 +1158,7 @@ async fn retained_disconnect_is_active_during_prepare_and_pending_reconnect() {
             observed.notify_one();
         }
     );
-    let mut tunnel = reconnected.unwrap();
+    let tunnel = reconnected.unwrap();
     socket
         .send(Message::Binary(Bytes::from_static(b"\x01{}")))
         .await

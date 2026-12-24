@@ -1,6 +1,8 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::poll_fn,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,7 +11,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures_util::SinkExt;
+use futures_util::{Sink, SinkExt};
 use owlagent_core::{
     CallKey, ContributionKey, MAX_USAGE_RECORDS, ModelCallId, ResponseId, SafeFailure, ServiceTier,
     UsageAccumulator, UsageUpdateMode,
@@ -43,7 +45,15 @@ use crate::{
     stream::protocol,
 };
 
+type ImageGuard = Box<dyn FnOnce(&InputReceipt, &mut dyn FnMut() -> bool) + Send>;
+
 pub(super) enum Command {
+    GuardedImage(
+        String,
+        Bytes,
+        ImageGuard,
+        oneshot::Sender<Result<Option<InputReceipt>, SafeFailure>>,
+    ),
     Send(
         RealtimeInput,
         oneshot::Sender<Result<InputReceipt, SafeFailure>>,
@@ -739,6 +749,11 @@ impl Owner {
                     self.create(*binding, limits, reply, &io).await?;
                 }
             }
+            Command::GuardedImage(mime, bytes, guard, reply) => {
+                if !reply.is_closed() {
+                    self.guarded_image(&mime, &bytes, guard, reply, &io).await?;
+                }
+            }
             Command::Send(input, reply) => {
                 if !reply.is_closed() {
                     self.send(input, reply, &io).await?;
@@ -888,6 +903,80 @@ impl Owner {
         format!("item_oa_{seq:x}")
     }
 
+    async fn guarded_image(
+        &mut self,
+        mime: &str,
+        bytes: &Bytes,
+        guard: ImageGuard,
+        mut reply: oneshot::Sender<Result<Option<InputReceipt>, SafeFailure>>,
+        io: &IoScope,
+    ) -> Result<(), SafeFailure> {
+        let id = self.item_id();
+        let body = match self.image(&id, mime, bytes) {
+            Ok(body) => body,
+            Err(failure) => {
+                let _ = reply.send(Err(failure));
+                return Ok(());
+            }
+        };
+        if self.inputs.len() >= MAX_USAGE_RECORDS {
+            let _ = reply.send(Err(protocol("realtime_pending_input_capacity")));
+            return Ok(());
+        }
+        let receipt = InputReceipt::Item(id);
+        let mut started = false;
+        let result = io
+            .run(async {
+                let ready = tokio::select! {
+                    biased;
+                    () = self.dropped.cancelled() => return Err(cancelled()),
+                    () = reply.closed() => return Ok(None),
+                    ready = poll_fn(|cx| Pin::new(&mut self.socket).poll_ready(cx)) => ready,
+                };
+                ready.map_err(|_| protocol("realtime_write_failed"))?;
+                let mut message = Some(Message::Text(body.into()));
+                let mut success = false;
+                guard(&receipt, &mut || {
+                    if let Some(message) = message.take() {
+                        started = true;
+                        success = Pin::new(&mut self.socket).start_send(message).is_ok();
+                    }
+                    success
+                });
+                if !started {
+                    return Ok(None);
+                }
+                if !success {
+                    return Err(protocol("realtime_write_failed"));
+                }
+                self.socket
+                    .flush()
+                    .await
+                    .map_err(|_| protocol("realtime_write_failed"))?;
+                Ok(Some(receipt.clone()))
+            })
+            .await
+            .and_then(std::convert::identity);
+        if started {
+            self.inputs.push(receipt);
+        }
+        let _ = reply.send(result.clone());
+        result.map(|_| ())
+    }
+
+    fn image(&self, id: &str, mime: &str, bytes: &Bytes) -> Result<String, SafeFailure> {
+        let caps = &self.profile.capabilities;
+        if caps.media_bytes == Support::Yes
+            && matches!(mime, "image/jpeg" | "image/png")
+            && supports(caps.image_mime.as_ref(), mime)
+            && !bytes.is_empty()
+        {
+            wire::image(id, mime, bytes, self.limits.event_bytes)
+        } else {
+            Err(projection_failure("unsupported_realtime_image"))
+        }
+    }
+
     async fn send(
         &mut self,
         input: RealtimeInput,
@@ -940,19 +1029,10 @@ impl Owner {
                 .encode(limit);
                 (InputReceipt::Item(id), body)
             }
-            RealtimeInput::Image { mime, bytes }
-                if media
-                    && matches!(mime.as_str(), "image/jpeg" | "image/png")
-                    && supports(caps.image_mime.as_ref(), &mime)
-                    && !bytes.is_empty() =>
-            {
+            RealtimeInput::Image { mime, bytes } => {
                 let id = self.item_id();
-                let body = wire::image(&id, &mime, &bytes, limit);
+                let body = self.image(&id, &mime, &bytes);
                 (InputReceipt::Item(id), body)
-            }
-            RealtimeInput::Image { .. } => {
-                let _ = reply.send(Err(projection_failure("unsupported_realtime_image")));
-                return Ok(());
             }
             RealtimeInput::Commit => (InputReceipt::Commit, ClientEvent::Commit.encode(limit)),
             RealtimeInput::Clear => (InputReceipt::Clear, ClientEvent::Clear.encode(limit)),
@@ -1205,11 +1285,19 @@ impl Owner {
         }) else {
             return Ok(None);
         };
+        let item_id = required_id(item.id)?;
+        let ordinal = self
+            .active
+            .as_ref()
+            .and_then(|active| active.call_items.get(&item_id))
+            .ok_or_else(invalid)?
+            .0;
         let call = LiveCall {
             session: self.session,
             response,
-            item_id: required_id(item.id)?,
+            item_id,
             provider_call_id: required_id(item.call_id)?,
+            ordinal,
         };
         if self.calls.contains_key(&call) {
             return Ok(None);

@@ -134,6 +134,29 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
         )
     }
 
+    /// Bind one duplex Run. Poll the returned stream while using its manual input handle.
+    #[cfg(feature = "realtime")]
+    #[must_use]
+    pub fn live(
+        &self,
+        deps: D,
+        input: RunInput,
+        bindings: RunBindings<'_>,
+        overrides: RunOverrides,
+        live_model: Arc<owlagent_model::realtime::CodexLiveModel>,
+        desktop: Option<crate::realtime::LiveDesktopConfig>,
+    ) -> crate::realtime::LiveSession<O> {
+        let (start, handle) = crate::run::realtime::LiveStart::new(live_model, desktop);
+        let stream = crate::run::start(
+            &self.definition,
+            crate::run::RunStart::Realtime(input, start),
+            bindings.with_dependencies(deps),
+            overrides,
+            crate::run::typed::<O>,
+        );
+        crate::run::realtime::LiveSession::new(stream, handle)
+    }
+
     #[must_use]
     pub fn stream_from(
         &self,

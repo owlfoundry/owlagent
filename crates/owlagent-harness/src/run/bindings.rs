@@ -467,6 +467,10 @@ impl<'a> RunBindings<'a> {
 pub(crate) struct LiveRun {
     pub(crate) identity: RunIdentity,
     pub(crate) cancellation: CancellationToken,
+    #[cfg(feature = "realtime")]
+    pub(crate) realtime_fence: Option<CancellationToken>,
+    #[cfg(feature = "realtime")]
+    pub(super) realtime_desktop: Option<Arc<super::realtime::DesktopDispatch>>,
     pub(crate) configuration: RunConfiguration,
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) dependencies: DependencyValue,

@@ -22,6 +22,13 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MountId(Uuid);
 
+#[cfg(feature = "realtime")]
+impl MountId {
+    pub(crate) const fn uuid(self) -> Uuid {
+        self.0
+    }
+}
+
 #[derive(Clone)]
 pub struct EnvironmentMount {
     pub alias: String,
@@ -69,6 +76,13 @@ impl MountCatalog {
             mounts: index,
             default,
         })
+    }
+
+    /// Returns the exact incarnation to bind to a native desktop share.
+    #[cfg(feature = "realtime")]
+    #[must_use]
+    pub fn mount_id(&self, alias: &str) -> Option<MountId> {
+        self.mounts.get(alias).map(|mount| mount.id)
     }
 
     pub(crate) fn bind(self) -> (EnvironmentOwner, EnvironmentController) {
@@ -786,7 +800,94 @@ pub(super) struct PinnedRoute {
     pub(super) excluded: Vec<String>,
 }
 
+#[cfg(feature = "realtime")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DesktopExecution {
+    pub mount: MountId,
+    pub target: TargetEvidence,
+    pub sequence: u64,
+}
+
+#[cfg(feature = "realtime")]
+pub(crate) struct DesktopLease(PinnedRoute);
+
+#[cfg(feature = "realtime")]
+impl DesktopLease {
+    pub(crate) fn evidence(&self) -> DesktopExecution {
+        DesktopExecution {
+            mount: self.0.route.mount.id,
+            target: self.0.route.mount.config.binding.target.clone(),
+            sequence: self.0.lease.ready.sequence,
+        }
+    }
+
+    pub(crate) fn execution(&self) -> &dyn super::EnvironmentExecution {
+        self.0.lease.ready.execution.as_ref()
+    }
+}
+
 impl Environment {
+    #[cfg(feature = "realtime")]
+    fn desktop_selector(&self, id: MountId) -> Result<Selector> {
+        let table = self.owner.lock();
+        let entry = table.get(id)?;
+        Ok(Selector {
+            alias: Some(entry.mount.config.alias.clone()),
+            ..Selector::default()
+        })
+    }
+
+    #[cfg(feature = "realtime")]
+    pub(crate) fn desktop_available(&self, mount: MountId, action: Action) -> bool {
+        self.desktop_selector(mount)
+            .and_then(|selector| self.routes(&[(action, selector)], false))
+            .is_ok_and(|routes| routes[0].mount.id == mount && routes[0].authorize().is_ok())
+    }
+
+    #[cfg(feature = "realtime")]
+    pub(crate) async fn open_desktop(
+        &self,
+        mount: MountId,
+        cancel: &CancellationToken,
+    ) -> Result<DesktopLease> {
+        let selector = self.desktop_selector(mount)?;
+        let action = Action::DesktopObserve;
+        let roles = [(action, selector)];
+        let configured = self.routes(&roles, false)?;
+        if configured[0].mount.id != mount {
+            return Err(EnvironmentError::Stale);
+        }
+        self.ready(action, &roles[0].1, &configured[0], cancel, false)
+            .await?;
+        let ready = self.routes(&roles, true)?;
+        if !configured[0].matches_resolved(&ready[0]) {
+            return Err(EnvironmentError::Stale);
+        }
+        self.pin(&roles, &ready, false)?
+            .pop()
+            .map(DesktopLease)
+            .ok_or(EnvironmentError::Stale)
+    }
+
+    #[cfg(feature = "realtime")]
+    pub(crate) fn verify_desktop(&self, expected: &DesktopExecution, action: Action) -> Result<()> {
+        let selector = self.desktop_selector(expected.mount)?;
+        let roles = [(action, selector)];
+        let ready = self.routes(&roles, true)?;
+        let pinned = self
+            .pin(&roles, &ready, false)?
+            .pop()
+            .ok_or(EnvironmentError::Stale)?;
+        let actual = &pinned.route.mount;
+        if actual.id != expected.mount
+            || actual.config.binding.target != expected.target
+            || pinned.lease.ready.sequence != expected.sequence
+        {
+            return Err(EnvironmentError::Stale);
+        }
+        Ok(())
+    }
+
     pub(super) fn record_cleanup(&self, error: EnvironmentError) {
         self.owner.record_cleanup(error);
     }

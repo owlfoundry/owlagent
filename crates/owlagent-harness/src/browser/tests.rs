@@ -3146,3 +3146,6 @@ async fn real_run_url_wait_matches_a_route_change_in_the_same_document() {
     assert!(reads.try_recv().is_err());
     fixture.abort();
 }
+
+#[cfg(all(feature = "browser", feature = "envd"))]
+mod envd;

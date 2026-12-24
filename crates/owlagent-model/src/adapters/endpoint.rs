@@ -205,7 +205,7 @@ pub(crate) fn set_live_model(url: &mut Url, model_id: &str) {
     url.query_pairs_mut().append_pair("model", model_id);
 }
 
-fn host_ceiling(candidate: &str, target: &Url) -> bool {
+pub(super) fn host_ceiling(candidate: &str, target: &Url) -> bool {
     if candidate.is_empty()
         || candidate.contains(['/', '\\', '@', '?', '#', '%'])
         || candidate

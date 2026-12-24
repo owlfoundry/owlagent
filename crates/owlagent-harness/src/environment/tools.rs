@@ -306,6 +306,10 @@ fn schema(action: Action) -> Schema {
             Action::CopySource | Action::Discover => {
                 ("Unavailable as a standalone action.", &[], &[])
             }
+            #[cfg(feature = "realtime")]
+            Action::DesktopObserve | Action::DesktopPointer | Action::DesktopKeyboard => {
+                unreachable!("desktop actions are not EnvironmentTools")
+            }
         };
     let name = if action == Action::CopyDestination {
         "file_copy"

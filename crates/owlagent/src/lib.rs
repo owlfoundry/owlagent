@@ -48,6 +48,42 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "browser")]
+    #[test]
+    fn browser_feature_preserves_runtime_identity() {
+        assert_eq!(
+            std::any::TypeId::of::<super::harness::browser::BrowserRuntime>(),
+            std::any::TypeId::of::<owlagent_harness::browser::BrowserRuntime>(),
+        );
+    }
+
+    #[cfg(all(feature = "browser", feature = "envd-client"))]
+    #[test]
+    fn browser_and_envd_share_the_same_browser_source() {
+        let _: fn(
+            super::envd_client::tunnel::Browser,
+            Option<super::envd_client::tunnel::BrowserMode>,
+        ) -> owlagent_harness::browser::EnvdSource = super::harness::browser::EnvdSource::new;
+    }
+
+    #[cfg(feature = "realtime")]
+    #[test]
+    fn realtime_feature_enables_the_harness() {
+        let _: owlagent_harness::realtime::LiveDesktopConfig =
+            super::harness::realtime::LiveDesktopConfig::new(
+                super::harness::realtime::DesktopMode::Guide,
+            );
+    }
+
+    #[cfg(all(feature = "realtime", feature = "stream-protocol"))]
+    #[test]
+    fn stream_projection_uses_the_harness_snapshot_type() {
+        let _: fn(
+            &super::harness::realtime::OverlaySnapshot,
+        ) -> super::stream_protocol::OverlayCustomEvent<'_> =
+            super::stream_protocol::overlay_custom_event;
+    }
+
     #[cfg(feature = "stream-protocol")]
     #[test]
     fn stream_feature_exposes_custom_event_namespace() {

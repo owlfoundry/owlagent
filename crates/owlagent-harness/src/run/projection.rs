@@ -262,19 +262,9 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "render, measure and evict from one immutable snapshot"
-    )]
-    pub(super) fn render(
+    pub(super) fn ordered_instructions(
         &self,
-        original: &CanonicalHistory,
-        profile: &ModelProfile,
-        mut options: ProjectionOptions,
-        fallback: Option<&OutputRequirement>,
-        binding: Option<&RequestContext>,
-        mode: ProjectionMode<'_>,
-    ) -> Result<RenderedProjection, SafeFailure> {
+    ) -> Result<Vec<(InstructionAuthority, InstructionBlock)>, SafeFailure> {
         let mut entries = self.instructions.clone();
         entries.sort_by_key(|(source, entry)| {
             (entry.placement.position, source.rank(), entry.stability)
@@ -290,6 +280,23 @@ impl Snapshot {
         {
             return Err(invalid("instruction_placement_conflict"));
         }
+        Ok(entries)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "render, measure and evict from one immutable snapshot"
+    )]
+    pub(super) fn render(
+        &self,
+        original: &CanonicalHistory,
+        profile: &ModelProfile,
+        mut options: ProjectionOptions,
+        fallback: Option<&OutputRequirement>,
+        binding: Option<&RequestContext>,
+        mode: ProjectionMode<'_>,
+    ) -> Result<RenderedProjection, SafeFailure> {
+        let entries = self.ordered_instructions()?;
         let rendered: Vec<_> = self.data.iter().map(ContextData::render).collect();
         let mut keep_instructions = vec![true; entries.len()];
         let mut keep_data = vec![true; rendered.len()];

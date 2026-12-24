@@ -154,6 +154,7 @@ pub struct LiveCall {
     response: ResponseId,
     item_id: String,
     provider_call_id: String,
+    ordinal: u32,
 }
 
 impl LiveCall {
@@ -168,6 +169,10 @@ impl LiveCall {
     #[must_use]
     pub fn provider_call_id(&self) -> &str {
         &self.provider_call_id
+    }
+    #[must_use]
+    pub const fn ordinal(&self) -> u32 {
+        self.ordinal
     }
 }
 
@@ -267,6 +272,19 @@ pub struct CodexLiveModel {
 }
 
 impl CodexLiveModel {
+    #[must_use]
+    pub const fn profile(&self) -> &ModelProfile {
+        &self.profile
+    }
+
+    /// Verify the actual fixed destination, including its port. A proxy needs a separate policy.
+    pub fn permits_egress<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) -> bool {
+        !self.endpoint.via_proxy()
+            && hosts.into_iter().any(|host| {
+                super::super::endpoint::host_ceiling(host, self.endpoint.target.parsed_url())
+            })
+    }
+
     /// Bind a query-free WebSocket URL. The exact credential target includes one `model` query
     /// generated from the route's selected model ID before any auth callback runs.
     ///
@@ -485,6 +503,23 @@ impl RealtimeHandle {
             .ok_or_else(closed)?
     }
 
+    /// Like [`Self::send`], but authorizes image delivery around the synchronous first write.
+    /// The guard must not block. To deliver the image, call `write` exactly once before
+    /// returning; a guard that does not call it leaves no input awaiting acknowledgment.
+    ///
+    /// # Errors
+    /// Returns a preflight or transport failure. `Ok(None)` is a pre-write rejection.
+    pub async fn send_guarded_image(
+        &self,
+        mime: String,
+        bytes: Bytes,
+        guard: impl FnOnce(&InputReceipt, &mut dyn FnMut() -> bool) + Send + 'static,
+    ) -> Result<Option<InputReceipt>, SafeFailure> {
+        self.command(|reply| Command::GuardedImage(mime, bytes, Box::new(guard), reply))
+            .await
+            .ok_or_else(closed)?
+    }
+
     /// # Errors
     /// Refuses non-ready, exhausted, mismatched or unauthorized generations before dispatch.
     pub async fn create_response(
@@ -532,6 +567,17 @@ impl RealtimeHandle {
     pub async fn close(&self) -> Arc<RealtimeClose> {
         self.closing.cancel();
         self.closed().await
+    }
+
+    /// Observe loss of dispatch authority before the socket owner finishes settling obligations.
+    #[must_use]
+    pub fn is_closing(&self) -> bool {
+        self.closing.is_cancelled()
+    }
+
+    /// Wait until the owner stops admitting new work, without closing it.
+    pub async fn closing(&self) {
+        self.closing.cancelled().await;
     }
 
     /// Wait for terminal evidence without asking the owner to close.

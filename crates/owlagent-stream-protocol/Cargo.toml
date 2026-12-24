@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["agent", "ag-ui", "streaming"]
 categories = ["encoding"]
 
+[features]
+realtime = ["owlagent-harness/realtime"]
+
 [dependencies]
 owlagent-core.workspace = true
 owlagent-harness.workspace = true
