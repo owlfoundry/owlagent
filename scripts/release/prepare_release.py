@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEV_VERSION = "0.0.0-dev"
 PUBLISH_ORDER = (
     "owlagent-core",
+    "owlagent-prices",
     "owlagent-model",
     "owlagent-storage",
     "owlagent-envd-client",

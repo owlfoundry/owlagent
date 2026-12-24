@@ -48,6 +48,7 @@ def test_prepares_workspace_and_dependencies_without_editing_member_manifests():
         assert "0.0.0-dev" not in workspace_text
         workspace = tomllib.loads(workspace_text)["workspace"]
         assert workspace["dependencies"]["owlagent-core"] == {"path": "crates/owlagent-core", "version": "=2.3.4-rc.1"}
+        assert workspace["dependencies"]["owlagent-prices"] == {"path": "crates/owlagent-prices", "version": "=2.3.4-rc.1"}
         assert (root / "crates/owlagent/Cargo.toml").read_bytes() == (ROOT / "crates/owlagent/Cargo.toml").read_bytes()
         expect_error(lambda: prepare(root, "v2.3.5"), "workspace package version")
 
@@ -65,8 +66,8 @@ def test_rejects_missing_pins_and_out_of_order_target_dependencies_before_writin
         path.write_text(original, encoding="utf-8")
         member = root / "crates/owlagent-core/Cargo.toml"
         with member.open("a", encoding="utf-8") as file:
-            file.write('\n[target.\'cfg(unix)\'.dependencies]\nowlagent-storage.workspace = true\n')
-        expect_error(lambda: prepare(root, "v1.0.0"), "must be published after its dependency owlagent-storage")
+            file.write('\n[target.\'cfg(unix)\'.dependencies]\nowlagent-prices.workspace = true\n')
+        expect_error(lambda: prepare(root, "v1.0.0"), "must be published after its dependency owlagent-prices")
         assert path.read_text(encoding="utf-8") == original
 
 

@@ -1,7 +1,7 @@
 ---
 layout: home
 title: OwlAgent
-description: 了解 OwlAgent Rust 智能体 SDK 的七个 crate、架构边界，以及如何在本地构建工作区。
+description: 了解 OwlAgent Rust 智能体 SDK 的八个 crate、架构边界，以及如何在本地构建工作区。
 hero:
   name: OwlAgent
   text: 可嵌入 Rust 应用的智能体框架

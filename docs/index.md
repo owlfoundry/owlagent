@@ -1,7 +1,7 @@
 ---
 layout: home
 title: OwlAgent
-description: Explore the OwlAgent Rust agent SDK, its seven crates, and the workspace you can build today.
+description: Explore the OwlAgent Rust agent SDK, its eight crates, and the workspace you can build today.
 hero:
   name: OwlAgent
   text: An embeddable Rust agent harness

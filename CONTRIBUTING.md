@@ -12,7 +12,7 @@ New files must be visible to Git for `make lint`; stage them with `git add -N <p
 | `make rust-test`      | Workspace tests with default features disabled and with all features            |
 | `make bench`          | Optimized workspace benchmarks with per-operation timing and 1×/4× scale ratios |
 | `make test-scripts`   | PR title, CI dispatch and gating, and release tooling                           |
-| `make release-check`  | Development versions and local packaging for all seven crates                   |
+| `make release-check`  | Development versions and local packaging for all eight crates                   |
 | `make deny`           | Advisories, allowed licenses, dependency bans, and sources                      |
 | `make lint`           | Repository pre-commit hooks, Markdown, and formatting                           |
 | `make lint-workflows` | GitHub Actions workflow syntax and embedded shell checks in Docker              |
@@ -79,6 +79,6 @@ Run the **Release Crates** workflow manually with an unprefixed `version` and `d
 
 Configure the GitHub Actions `release` environment for version tags. For each crate on crates.io, authorize GitHub Trusted Publishing for owner `owlfoundry`, repository `owlagent`, workflow `release.yml`, and environment `release`. The release job uses OIDC to obtain a short-lived token for Cargo; no repository token secret is used.
 
-Crates.io requires each crate to exist before you can configure Trusted Publishing. An authorized maintainer must complete the one-time first publication with a crates.io API token outside this workflow. See the [crates.io Trusted Publishing guide](https://crates.io/docs/trusted-publishing) for prerequisites. Configure all seven crates before running a tag-triggered automated release.
+Crates.io requires each crate to exist before you can configure Trusted Publishing. An authorized maintainer must complete the one-time first publication with a crates.io API token outside this workflow. See the [crates.io Trusted Publishing guide](https://crates.io/docs/trusted-publishing) for prerequisites. Configure all eight crates before running a tag-triggered automated release.
 
 On a partial release, rerun the same tag workflow. Its fixed Cargo toolchain rebuilds the archive for that tag; an existing version counts as complete only when the rebuilt and published checksums match. A checksum mismatch requires maintainer intervention. Do not move a published tag to reconcile a different archive.

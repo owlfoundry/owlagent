@@ -7,6 +7,7 @@ telemetry exporter can fail while accounting continues.
 | Concern                                                       | Owner                              |
 | ------------------------------------------------------------- | ---------------------------------- |
 | Usage counters, pricing values and context measurements       | `owlagent-core`                    |
+| Optional imported pricing catalogs and snapshot updates       | `owlagent-prices`                  |
 | Provider evidence and generation correlation                  | Model binding and provider adapter |
 | Ordered public events, Run-local ledger and valuation         | `owlagent-harness`                 |
 | Admission, credit holds and durable accounting                | Host                               |
@@ -277,6 +278,18 @@ usage without prior cost and the actual served `service_tier`.
 `applied` carries a finite nonnegative amount and ISO currency (default USD). `declined`,
 `failed`, `disabled` and `not_reached` have no amount. A failed or declined valuation leaves
 usage intact and does not fail the Run. Host settlement is a separate decision.
+
+### Imported pricing catalogs
+
+`owlagent-prices` compiles the bundled genai-prices v2 snapshot or an explicitly selected v1/v2 feed into Core rules. Canonical and finite exact aliases retain their spelling. The Host can bind a finite served identity and route explicitly. Regex, provider fallback and unknown identifiers supply no match.
+
+For dated prices, split at UTC midnight on each `start_date`; the last active source entry wins and the first entry is the fallback. In each window, the first active variant for each rate dimension overlays the base for its exact `service_tier`. OpenAI `fast` and `priority` share one tier and must agree where both apply. A breakpoint applies its new whole rate only above its input threshold. Imported rates are exact USD per million tokens with no rounding. A subset without a separate tariff remains included in its parent.
+
+These catalogs cover ordinary, non-batch generation. Variants that depend on other unavailable context (for example routing or speed) isolate affected windows or tiers. Strict import isolates unsupported cards and daily time constraints and reports diagnostics. A TTL-specific rate leaves all cache writes unpriced; only a measured zero can pass that dimension. Hosts guaranteeing token-only usage may explicitly skip recognized, separately billed non-token fees. Structural errors, invalid amounts, ambiguous keys and a source with no usable rates reject the whole update. A checked compilation budget also rejects excessive expansion across aliases, windows, tiers, bands and diagnostics.
+
+A Host explicitly schedules refresh. Each accepted source rebuilds the catalog from the bundle, the current source and whole-key Host overrides. For the same model, a missing exact alias or independently priced tier can inherit the bundled identity or card. A bundled alias to the standard rate or a bundled standard-tier mask does not override the current base; a live standard alias follows the live base and a live mask blocks fallback. A Host override replaces all routes, windows and tiers for its served key. Requests keep the catalog already pinned to their Agent or generation.
+
+The updater publishes a coherent immutable snapshot with content revisions; reads need no lock or IO. An explicit HTTPS source uses bounded identity bodies (4 MiB), a 3-second connection and 15-second request deadline, with no proxy, redirects, retries or credentials. HTTP 304 requires a conditional request using the last accepted validator for the same source. Invalid and cancelled fetches preserve the snapshot and validator.
 
 ## Context measurements
 
