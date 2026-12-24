@@ -247,8 +247,20 @@ pub struct DeferredBatch {
     pub accepted: Option<Vec<AcceptedFeedback>>,
     pub stop: Option<SafeFailure>,
     pub(crate) output_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codeact_output: Option<Arc<CodeActOutput>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) reply_policies: Vec<(CallKey, ReplyPolicy)>,
+}
+
+/// A submitted output belongs to its completed function slot, not a new model call.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CodeActOutput {
+    pub(crate) call: CallKey,
+    pub(crate) name: String,
+    pub(crate) contract: String,
+    pub(crate) arguments: Value,
 }
 
 /// The issuing surface's settlement policy for a sibling that outlives its Run.

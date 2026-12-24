@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Instant};
+use std::{fmt, sync::Arc, time::Instant};
 
 use owlagent_core::{
     CallDisposition, CallKey, CallReply, EffectDisposition, ExecutionId, ModelCallId, OperationId,
@@ -92,7 +92,7 @@ pub struct EffectTarget {
 }
 
 /// Exact checkpoint correlation for a prepared operation; it grants no dispatch authority.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EffectFrontier {
     pub owner: EffectOwner,
@@ -102,6 +102,17 @@ pub struct EffectFrontier {
     pub proposal: Arc<Value>,
     pub decision: Arc<Value>,
     pub operation: OperationId,
+}
+
+impl fmt::Debug for EffectFrontier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EffectFrontier")
+            .field("owner", &self.owner)
+            .field("target", &self.target)
+            .field("method", &self.method)
+            .field("operation", &self.operation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EffectFrontier {
@@ -122,17 +133,35 @@ impl EffectFrontier {
 }
 
 /// Live intent. `run` is the producing identity, not a later recovery caller.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct EffectIntent {
     pub run: RunIdentity,
     pub effect: Arc<EffectFrontier>,
 }
 
+impl fmt::Debug for EffectIntent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EffectIntent")
+            .field("run", &self.run)
+            .field("effect", &self.effect)
+            .finish()
+    }
+}
+
 /// Evidence from the original target or owner. Dispatch alone does not establish completion.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct EffectEvidence {
     pub disposition: EffectDisposition,
     pub reply: Option<Arc<CallReply>>,
+}
+
+impl fmt::Debug for EffectEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EffectEvidence")
+            .field("disposition", &self.disposition)
+            .field("reply_call", &self.reply.as_deref().map(CallReply::call))
+            .finish_non_exhaustive()
+    }
 }
 
 impl EffectEvidence {

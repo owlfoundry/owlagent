@@ -181,6 +181,15 @@ pub struct RunConfiguration {
 }
 
 impl RunConfiguration {
+    #[cfg(feature = "codeact")]
+    pub(super) fn narrow_deadline(&mut self, deadline: Instant) {
+        self.limits.deadline = Some(
+            self.limits
+                .deadline
+                .map_or(deadline, |outer| outer.min(deadline)),
+        );
+    }
+
     #[must_use]
     pub fn model(&self) -> &ModelSelector {
         &self.model

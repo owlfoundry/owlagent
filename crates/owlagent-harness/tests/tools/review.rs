@@ -126,7 +126,7 @@ async fn coverage_rechecks_validated_default_without_decoding_twice_or_leaking_r
     }
 }
 
-struct BlockReview(TestHost);
+pub(super) struct BlockReview(pub(super) TestHost);
 impl GenerationAdmission for BlockReview {
     fn admit(
         &self,

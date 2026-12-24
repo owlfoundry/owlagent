@@ -438,7 +438,7 @@ impl RunDriver {
         ))
         .await;
         self.report_usage(
-            &live.reporters,
+            live,
             live.configuration.requires_usage_reporting(),
             generation.is_err(),
         )

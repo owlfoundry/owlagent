@@ -97,6 +97,15 @@ async fn export(
     cap: usize,
     wrong_catalog: bool,
 ) -> (Arc<Counted>, ObjectExport, String) {
+    export_for(fault, cap, wrong_catalog, "tool/native/store").await
+}
+
+async fn export_for(
+    fault: Fault,
+    cap: usize,
+    wrong_catalog: bool,
+    target_name: &'static str,
+) -> (Arc<Counted>, ObjectExport, String) {
     let store = Arc::new(Counted {
         inner: InMemoryObjectStore::new(ObjectStoreConfig {
             scope: "test-scope".into(),
@@ -128,13 +137,15 @@ async fn export(
         store.clone(),
         HashMap::from([(uri.clone(), reference)]),
         cap,
-        Arc::new(|_, target, _| target == "tool/native/store"),
+        Arc::new(move |_, target, _| target == target_name),
     );
     (store, export, uri.to_string())
 }
 
-pub(super) async fn counted_export() -> (impl Fn() -> usize, ObjectExport, String) {
-    let (store, export, uri) = export(Fault::None, 1024, false).await;
+pub(super) async fn counted_export(
+    target: &'static str,
+) -> (impl Fn() -> usize, ObjectExport, String) {
+    let (store, export, uri) = export_for(Fault::None, 1024, false, target).await;
     (move || store.reads.load(Ordering::SeqCst), export, uri)
 }
 

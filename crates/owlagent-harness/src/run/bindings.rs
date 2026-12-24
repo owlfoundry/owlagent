@@ -228,6 +228,8 @@ pub struct RunBindings<'a> {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) prepared_fixture: Option<PreparedBatch>,
     pub(crate) reviewer: Option<ToolReviewer>,
+    #[cfg(feature = "codeact")]
+    pub(crate) codeact_approval: Option<Arc<crate::capability::codeact::CodeActApproval>>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
     #[cfg(feature = "browser")]
     pub(crate) browsers: Option<Arc<crate::browser::BrowserCatalog>>,
@@ -236,6 +238,25 @@ pub struct RunBindings<'a> {
 }
 
 impl<'a> RunBindings<'a> {
+    #[cfg(feature = "codeact")]
+    #[must_use]
+    pub fn with_codeact_runtime(
+        self,
+        runtime: Arc<dyn crate::capability::codeact::CodeActRuntime>,
+    ) -> Self {
+        self.with_input(CapabilityId::new(crate::capability::codeact::ID), runtime)
+    }
+
+    #[cfg(feature = "codeact")]
+    #[must_use]
+    pub fn with_codeact_approval(
+        mut self,
+        approve: Arc<crate::capability::codeact::CodeActApproval>,
+    ) -> Self {
+        self.codeact_approval = Some(approve);
+        self
+    }
+
     #[must_use]
     pub fn identity(&self) -> &RunIdentity {
         &self.identity
@@ -266,6 +287,8 @@ impl<'a> RunBindings<'a> {
             #[cfg(any(test, feature = "testing"))]
             prepared_fixture: None,
             reviewer: None,
+            #[cfg(feature = "codeact")]
+            codeact_approval: None,
             object_exports: BTreeMap::new(),
             #[cfg(feature = "browser")]
             browsers: None,
@@ -517,6 +540,8 @@ pub(crate) struct BoundReader {
 
 #[derive(Clone)]
 pub(crate) struct LiveRun {
+    #[cfg(feature = "codeact")]
+    pub(crate) codeact: Option<Arc<crate::capability::codeact::Bound>>,
     pub(crate) identity: RunIdentity,
     pub(crate) cancellation: CancellationToken,
     #[cfg(feature = "realtime")]
@@ -539,6 +564,8 @@ pub(crate) struct LiveRun {
     pub(crate) checkpoint: BoundaryBindings,
     pub(crate) execution: ExecutionBindings,
     pub(crate) reviewer: Option<ToolReviewer>,
+    #[cfg(feature = "codeact")]
+    pub(crate) codeact_approval: Option<Arc<crate::capability::codeact::CodeActApproval>>,
     pub(crate) object_capture: Option<Arc<crate::capability::objects::BoundObjects>>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
     #[cfg(feature = "browser")]
@@ -551,6 +578,19 @@ pub(crate) struct LiveRun {
 }
 
 impl LiveRun {
+    pub(super) fn response_guard(&self) -> impl Fn() -> bool + use<> {
+        #[cfg(not(feature = "realtime"))]
+        let _ = self;
+        #[cfg(feature = "realtime")]
+        let fence = self.realtime_fence.clone();
+        move || {
+            #[cfg(feature = "realtime")]
+            return fence.as_ref().is_none_or(|token| !token.is_cancelled());
+            #[cfg(not(feature = "realtime"))]
+            true
+        }
+    }
+
     pub(crate) fn stage_environments(
         &self,
         states: &BTreeMap<String, crate::checkpoint::PortableState>,

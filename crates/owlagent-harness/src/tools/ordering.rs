@@ -154,6 +154,9 @@ pub struct ThreadOrdering {
     authority: Arc<RunAuthority>,
     ledger: Mutex<Ledger>,
     changed: watch::Sender<()>,
+    #[cfg(feature = "codeact")]
+    codeact_writers:
+        Mutex<HashMap<HistoryScope, std::sync::Weak<crate::capability::codeact::Bound>>>,
 }
 
 impl ThreadOrdering {
@@ -164,6 +167,24 @@ impl ThreadOrdering {
             authority,
             ledger: Mutex::default(),
             changed: watch::channel(()).0,
+            #[cfg(feature = "codeact")]
+            codeact_writers: Mutex::default(),
+        }
+    }
+
+    #[cfg(feature = "codeact")]
+    pub(crate) fn claim_codeact_writer(
+        &self,
+        scope: &HistoryScope,
+        bound: &Arc<crate::capability::codeact::Bound>,
+    ) {
+        let mut writers = self.codeact_writers.lock().expect("CodeAct writer fence");
+        writers.retain(|_, writer| writer.strong_count() != 0);
+        if let Some(previous) = writers
+            .insert(scope.clone(), Arc::downgrade(bound))
+            .and_then(|writer| writer.upgrade())
+        {
+            previous.fence_writer();
         }
     }
 
@@ -386,6 +407,14 @@ impl ThreadOrdering {
     }
 
     pub(crate) fn reserve(&self, admission: &Admission) -> Result<Reservation, SafeFailure> {
+        self.reserve_with_parent(admission, None)
+    }
+
+    pub(crate) fn reserve_with_parent(
+        &self,
+        admission: &Admission,
+        parent: Option<u64>,
+    ) -> Result<Reservation, SafeFailure> {
         let key = &admission.key;
         if key.scope.thread_id != self.thread || !admission.effect.valid() {
             return Err(conflict());
@@ -417,7 +446,28 @@ impl ThreadOrdering {
             .checked_add(1)
             .ok_or_else(conflict)?;
         let execution = admission.effect.owner.execution().cloned();
-        let parent = if let Some(execution) = &execution {
+        let parent = if let Some(position) = parent {
+            Some(
+                ledger
+                    .state
+                    .entry(position)
+                    .filter(|entry| {
+                        entry.parent.is_none()
+                            && entry.execution == execution
+                            && matches!(
+                                entry.owner,
+                                ExecutionOwner::Foreground | ExecutionOwner::Runtime
+                            )
+                            && entry.admission.scope == admission.key.scope
+                            && entry.producing_run == admission.origin.run_id
+                            && entry.principal == admission.origin.principal
+                            && nested_under(key, &entry.admission)
+                            && (admission.policy != OrderingPolicy::Barrier
+                                || entry.policy == OrderingPolicy::Barrier)
+                    })
+                    .ok_or_else(conflict)?,
+            )
+        } else if let Some(execution) = &execution {
             Some(
                 ledger
                     .state
@@ -1032,8 +1082,12 @@ impl ExecutionState {
                     prior.contains(&position)
                         && self.entry(position).is_some_and(|parent| {
                             parent.parent.is_none()
-                                && entry.execution.is_some()
                                 && entry.execution == parent.execution
+                                && (entry.execution.is_some()
+                                    || (entry.producing_run == parent.producing_run
+                                        && entry.principal == parent.principal
+                                        && (entry.policy != OrderingPolicy::Barrier
+                                            || parent.policy == OrderingPolicy::Barrier)))
                                 && nested_under(&entry.admission, &parent.admission)
                                 && entry.predecessors == parent.predecessors
                         })

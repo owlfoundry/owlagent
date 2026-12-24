@@ -14,7 +14,7 @@ use crate::run::{
     RunUse,
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
-    execution::{Dispatch, DispatchContext, PreparedInvocation},
+    execution::{Dispatch, DispatchContext, EffectSupervision, PreparedInvocation},
 };
 use crate::{
     capability::{
@@ -122,6 +122,7 @@ impl RunDriver {
                     let image = bytes.clone();
                     let saving = key.clone();
                     let invocation = PreparedInvocation {
+                        supervision: EffectSupervision::Ordinary,
                         effect,
                         #[cfg(feature = "browser")]
                         browser_wait: None,
@@ -187,8 +188,6 @@ impl RunDriver {
                         authorize_objects: None,
                         cleanup: Box::new(|| Box::pin(async { true })),
                         observe_during_cleanup: true,
-                        #[cfg(feature = "mcp")]
-                        mcp_supervised: false,
                         #[cfg(feature = "mcp")]
                         mcp_release: None,
                     };

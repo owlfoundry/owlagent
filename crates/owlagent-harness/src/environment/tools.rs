@@ -37,6 +37,8 @@ pub(crate) type ShellReviewProjection = dyn Fn(&str) -> Option<Value> + Send + S
 pub struct EnvironmentTools {
     id: CapabilityId,
     shell_review: Option<Arc<ShellReviewProjection>>,
+    #[cfg(feature = "codeact")]
+    codeact: std::collections::BTreeSet<Action>,
 }
 
 impl Default for EnvironmentTools {
@@ -44,11 +46,21 @@ impl Default for EnvironmentTools {
         Self {
             id: CapabilityId::new("environment"),
             shell_review: None,
+            #[cfg(feature = "codeact")]
+            codeact: std::collections::BTreeSet::new(),
         }
     }
 }
 
 impl EnvironmentTools {
+    /// Allow these already-authorized actions in the frozen `CodeAct` directory.
+    #[cfg(feature = "codeact")]
+    #[must_use]
+    pub fn with_codeact_actions(mut self, actions: impl IntoIterator<Item = Action>) -> Self {
+        self.codeact = actions.into_iter().collect();
+        self
+    }
+
     /// Enables shell risk review using a Host-provided safe projection of the command.
     /// The Host must exclude credentials and other private data. Return `None` when the
     /// command cannot be assessed safely; the Review failure policy then decides.
@@ -93,7 +105,19 @@ impl Capability for EnvironmentTools {
                     Action::CopyDestination => has(Action::CopySource) && has(*action),
                     _ => has(*action),
                 })
-                .map(|action| register(action, self.shell_review.clone()))
+                .map(|action| {
+                    let tool = register(action, self.shell_review.clone());
+                    #[cfg(feature = "codeact")]
+                    let tool = if self.codeact.contains(&action) {
+                        let mut tool = tool;
+                        tool.declaration.codeact =
+                            crate::capability::codeact::CodeActToolPolicy::Inline;
+                        tool
+                    } else {
+                        tool
+                    };
+                    tool
+                })
                 .collect::<Vec<_>>();
             Ok(if tools.is_empty() {
                 Vec::new()
@@ -400,6 +424,16 @@ enum Operation {
 }
 
 impl EnvironmentCall {
+    #[cfg(feature = "codeact")]
+    pub(crate) fn program(selector: Selector, limit: usize) -> Self {
+        Self {
+            action: Action::Read,
+            roles: vec![(Action::Stat, selector.clone()), (Action::Read, selector)],
+            parameters: json!({"max_source_bytes":limit}),
+            operation: Operation::File(FileOperation::Stat),
+        }
+    }
+
     pub(crate) fn import(
         import: crate::capability::objects::ObjectImport,
         args: crate::capability::objects::ImportArgs,
@@ -759,6 +793,35 @@ pub(crate) struct ReviewedOperation {
 }
 
 impl ReviewedOperation {
+    #[cfg(feature = "codeact")]
+    pub(crate) async fn read_program(
+        self,
+        limit: usize,
+        operation: OperationId,
+        cancel: CancellationToken,
+        authority: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Bytes> {
+        let view = self.view.clone();
+        let roles = self.roles.clone();
+        let routes = self.routes.clone();
+        let expected: Vec<_> = self
+            .evidence
+            .roles
+            .iter()
+            .map(|role| role.session.clone())
+            .collect();
+        let call = self.pin(false)?;
+        // A retained native lease is not permission to read after its mount is replaced.
+        let current = move || {
+            authority()
+                && view
+                    .sessions(&roles, &routes)
+                    .is_ok_and(|sessions| sessions == expected)
+        };
+        call.acquire_pinned_file(limit as u64, &operation, cancel, current)
+            .await
+    }
+
     pub(crate) async fn ready(&mut self, cancel: &CancellationToken) -> Result<()> {
         let hard_deadline =
             matches!(&self.operation, Operation::Shell(request) if request.hard_deadline.is_some());
@@ -1158,6 +1221,37 @@ async fn acquire_file(
 }
 
 impl PinnedCall {
+    #[cfg(feature = "codeact")]
+    async fn acquire_pinned_file(
+        &self,
+        limit: u64,
+        operation: &OperationId,
+        cancel: CancellationToken,
+        authority: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Bytes> {
+        let pinned = self.pinned.clone();
+        let cancellation = cancel.clone();
+        let authorize = Arc::new(move || {
+            !cancellation.is_cancelled()
+                && authority()
+                && pinned.iter().all(|role| role.route.authorize().is_ok())
+        });
+        let [stat, read] = self.pinned.as_slice() else {
+            return Err(EnvironmentError::Stale);
+        };
+        if stat.route.mount.id != read.route.mount.id
+            || stat.route.native != read.route.native
+            || !Arc::ptr_eq(&stat.lease.ready, &read.lease.ready)
+        {
+            return Err(EnvironmentError::Stale);
+        }
+        let bytes = acquire_file(stat, read, limit, operation, cancel, authorize.clone()).await?;
+        if !authorize() {
+            return Err(EnvironmentError::Stale);
+        }
+        Ok(bytes)
+    }
+
     async fn run_import(self, cancel: CancellationToken) -> ToolResult {
         let Operation::Import(import, args) = self.operation else {
             unreachable!()

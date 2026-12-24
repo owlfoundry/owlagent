@@ -12,7 +12,9 @@ use super::{
     RunUse,
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
-    execution::{Dispatch, DispatchCheck, DispatchContext, PreparedInvocation, returned},
+    execution::{
+        Dispatch, DispatchCheck, DispatchContext, EffectSupervision, PreparedInvocation, returned,
+    },
     generation::{GenerationEnd, GenerationPurpose, usage_limit},
     output,
 };
@@ -49,7 +51,8 @@ impl RunDriver {
         target: &Target,
         outer: &ToolCallPart,
         requested: Option<Value>,
-        forwarded: bool,
+        occurrence: TargetOccurrence,
+        inline: bool,
     ) -> Result<PreparedCall, SafeFailure> {
         let candidate = &target.candidate;
         let browser = candidate.tool.is_browser();
@@ -77,6 +80,7 @@ impl RunDriver {
         }
         if target.permission == PermissionMode::Ask
             && !browser
+            && !inline
             && !live.configuration.deferred_tools()
         {
             return Ok(denied(call, "approval_unsupported"));
@@ -84,7 +88,6 @@ impl RunDriver {
         let Some(requested @ Value::Object(_)) = requested else {
             return Ok(PreparedCall::Correct);
         };
-        let occurrence = occurrence(call, forwarded);
         let mut environment = match review_environment(live, target, &requested) {
             Ok(value) => value,
             Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
@@ -93,7 +96,7 @@ impl RunDriver {
             || scope.clone(),
             |environment| environment.target(target.identity.clone()),
         );
-        if target.permission == PermissionMode::Ask && !browser {
+        if target.permission == PermissionMode::Ask && !browser && !inline {
             return self
                 .prepare_approval(
                     live,
@@ -117,7 +120,7 @@ impl RunDriver {
             };
         }
         let mut risk = None;
-        let mut approval = (browser && target.permission == PermissionMode::Ask)
+        let mut approval = ((browser || inline) && target.permission == PermissionMode::Ask)
             .then_some(ApprovalReason::Permission);
         if target.permission == PermissionMode::Review {
             match self
@@ -133,20 +136,24 @@ impl RunDriver {
             {
                 ReviewDecision::Allow(value) => risk = value,
                 ReviewDecision::Stop(ReviewAction::Ask)
-                    if browser || live.configuration.deferred_tools() =>
+                    if inline || browser || live.configuration.deferred_tools() =>
                 {
                     approval = Some(ApprovalReason::Review);
                 }
                 ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
             }
         }
-        if approval.is_none() {
+        if approval.is_none() || inline {
             match candidate.tool.classify(&requested) {
                 DeferWhen::Continue => (),
-                DeferWhen::Ask if !live.configuration.deferred_tools() => {
+                DeferWhen::Ask if approval.is_some() => (),
+                DeferWhen::Ask if !inline && !live.configuration.deferred_tools() => {
                     return Ok(denied(call, "approval_unsupported"));
                 }
                 DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
+                DeferWhen::External(_) if inline => {
+                    return Ok(denied(call, "codeact_defer_unresolved"));
+                }
                 DeferWhen::External(contract) => {
                     return self.prepare_external(live, target, occurrence, requested, &contract);
                 }
@@ -156,6 +163,11 @@ impl RunDriver {
         let Ok(validated) = validate_local(live, target, requested.clone()) else {
             return Ok(PreparedCall::Correct);
         };
+        let effective_deferral = (inline && requested != validated.effective)
+            .then(|| candidate.tool.classify(&validated.effective));
+        if matches!(effective_deferral, Some(DeferWhen::External(_))) {
+            return Ok(denied(call, "codeact_defer_unresolved"));
+        }
         if !covered(&requested, &validated.effective) {
             if !passive() {
                 return Ok(denied(call, "tool_permission_denied"));
@@ -174,7 +186,7 @@ impl RunDriver {
                 {
                     ReviewDecision::Allow(value) => risk = value,
                     ReviewDecision::Stop(ReviewAction::Ask)
-                        if browser || live.configuration.deferred_tools() =>
+                        if inline || browser || live.configuration.deferred_tools() =>
                     {
                         approval = Some(ApprovalReason::Review);
                     }
@@ -182,12 +194,17 @@ impl RunDriver {
                 }
             }
             if approval.is_none() {
-                match candidate.tool.classify(&validated.effective) {
+                match effective_deferral
+                    .unwrap_or_else(|| candidate.tool.classify(&validated.effective))
+                {
                     DeferWhen::Continue => (),
-                    DeferWhen::Ask if !live.configuration.deferred_tools() => {
+                    DeferWhen::Ask if !inline && !live.configuration.deferred_tools() => {
                         return Ok(denied(call, "approval_unsupported"));
                     }
                     DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
+                    DeferWhen::External(_) if inline => {
+                        return Ok(denied(call, "codeact_defer_unresolved"));
+                    }
                     DeferWhen::External(contract) => {
                         return self.prepare_external(
                             live,
@@ -200,7 +217,15 @@ impl RunDriver {
                 }
             }
         }
-        if let Some(reason) = approval.filter(|_| !browser) {
+        #[cfg(feature = "codeact")]
+        if inline
+            && let Some(reason) = approval.filter(|_| !browser)
+            && !super::codeact::approve(live, &occurrence, &scope, &validated.effective, reason)
+                .await?
+        {
+            return Ok(denied(call, "codeact_defer_unresolved"));
+        }
+        if let Some(reason) = approval.filter(|_| !browser && !inline) {
             #[cfg(feature = "realtime")]
             if candidate.tool.is_desktop_batch() {
                 return Ok(denied(call, "approval_unsupported"));
@@ -291,6 +316,7 @@ impl RunDriver {
             plan,
             None,
             environment,
+            inline,
         ))
     }
 
@@ -378,7 +404,7 @@ impl RunDriver {
         ))
         .await;
         self.report_usage(
-            &live.reporters,
+            live,
             live.configuration.requires_usage_reporting(),
             generation.is_err(),
         )
@@ -492,12 +518,7 @@ pub(super) fn passive_authority(live: &LiveRun, target: &Target, scope: &EffectT
 }
 
 pub(super) fn passive_grant(live: &LiveRun, target: &Target) -> bool {
-    #[cfg(feature = "realtime")]
-    if live
-        .realtime_fence
-        .as_ref()
-        .is_some_and(owlagent_model::CancellationToken::is_cancelled)
-    {
+    if !live.response_guard()() {
         return false;
     }
     let candidate = &target.candidate;
@@ -517,6 +538,29 @@ pub(super) fn review_environment(
     target: &Target,
     arguments: &Value,
 ) -> Result<Option<ReviewedOperation>, SafeFailure> {
+    #[cfg(feature = "codeact")]
+    if let Some(runner) = target.candidate.tool.codeact_runner()
+        && runner.runner == crate::capability::codeact::CodeActRunner::Program
+    {
+        let selector = crate::environment::Selector {
+            alias: arguments
+                .get("environment")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            path: arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            ..Default::default()
+        };
+        let view = live
+            .environment_for(&target.candidate.owner)
+            .ok_or_else(|| EnvironmentError::Denied.safe())?;
+        return EnvironmentCall::program(selector, runner.bound.limits.source_bytes)
+            .review(view)
+            .map(Some)
+            .map_err(|error| error.safe());
+    }
     if let Some(import) = &target.candidate.tool.object_import
         && let Some(args) = import.arguments(arguments)?
     {
@@ -646,6 +690,7 @@ pub(super) fn bind_invocation(
     plan: ObjectPlan,
     approval: Option<super::deferred::AcceptedApproval>,
     environment: Option<ReviewedOperation>,
+    inline: bool,
 ) -> PreparedCall {
     let candidate = &target.candidate;
     let d = &candidate.tool.declaration;
@@ -701,19 +746,12 @@ pub(super) fn bind_invocation(
     let owner = candidate.owner.clone();
     let authority = live.authority.clone();
     let identity = live.identity.clone();
-    #[cfg(feature = "realtime")]
-    let realtime_fence = live.realtime_fence.clone();
+    let response_current = live.response_guard();
     let authorize = Arc::new(move || {
-        #[cfg(feature = "realtime")]
-        if realtime_fence
-            .as_ref()
-            .is_some_and(owlagent_model::CancellationToken::is_cancelled)
-        {
-            return false;
-        }
-        approval
-            .as_ref()
-            .is_none_or(super::deferred::AcceptedApproval::current)
+        response_current()
+            && approval
+                .as_ref()
+                .is_none_or(super::deferred::AcceptedApproval::current)
             && grant.as_deref().is_none_or(|grant| {
                 authority(
                     &identity,
@@ -739,7 +777,7 @@ pub(super) fn bind_invocation(
     let transferable = transferable && (!mcp_supervised || mcp_journal.is_some());
     let release_at = d
         .release_after
-        .filter(|_| !d.required)
+        .filter(|_| !d.required && !inline)
         .and_then(|wait| tokio::time::Instant::now().into_std().checked_add(wait));
     let reserve_runtime = transferable
         && release_at.is_some()
@@ -922,12 +960,20 @@ pub(super) fn bind_invocation(
             }) as Dispatch)
         }) as owlagent_model::ModelFuture<'static, Result<Dispatch, SafeFailure>>
     });
+    let supervision = EffectSupervision::Ordinary;
+    #[cfg(feature = "mcp")]
+    let supervision = if mcp_supervised {
+        EffectSupervision::Mcp
+    } else {
+        supervision
+    };
     PreparedCall::Invoke(Box::new(PreparedInvocation {
+        supervision,
         effect,
         #[cfg(feature = "browser")]
         browser_wait,
         ordering: d.ordering,
-        transferable,
+        transferable: transferable && !inline,
         release_at,
         enclosing: None,
         authorize: Box::new(move || {
@@ -936,8 +982,6 @@ pub(super) fn bind_invocation(
         authorize_objects,
         materialize,
         observe_during_cleanup: cleanup.is_some(),
-        #[cfg(feature = "mcp")]
-        mcp_supervised,
         #[cfg(feature = "mcp")]
         mcp_release,
         cleanup: Box::new(|| {

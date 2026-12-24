@@ -30,7 +30,7 @@ use crate::{
         DeferredBatch, DeferredBinding, DeferredFeedback, DeferredRequest, DeferredRequestKind,
         DeferredTarget, DeferredToolEntry, DeferredVerification, ExternalContract, ExternalRequest,
         ExternalResult, PermissionMode, ReplayEligibility,
-        deferred::deferred_failure,
+        deferred::{CodeActOutput, deferred_failure},
         objects::ObjectPlan,
         permissions::covered,
         registration::ValidatedInvocation,
@@ -323,6 +323,7 @@ impl RunDriver {
         &mut self,
         surface: &PreparedSurface,
         request: DeferredTarget,
+        submitted: Option<Arc<CodeActOutput>>,
     ) -> Result<(), SafeFailure> {
         let response = last_response(&self.history)?;
         self.deferred
@@ -336,6 +337,7 @@ impl RunDriver {
                 accepted: None,
                 stop: None,
                 output_contract: output_contract(surface, response),
+                codeact_output: submitted,
                 reply_policies: response
                     .parts
                     .iter()
@@ -445,7 +447,15 @@ impl RunDriver {
         batch: &DeferredBatch,
         restore: &DeferredRestore,
     ) -> Result<Vec<Settlement<'a>>, SafeFailure> {
-        if batch.output_contract != output_contract(surface, response) {
+        if batch.output_contract != output_contract(surface, response)
+            || batch.codeact_output.as_ref().is_some_and(|output| {
+                !surface.output(&output.name)
+                    || surface
+                        .output_contract(std::iter::once(output.name.clone()))
+                        .as_deref()
+                        != Some(&output.contract)
+            })
+        {
             return Err(deferred_failure("deferred_output_contract_changed"));
         }
         let sink = live
@@ -795,6 +805,10 @@ impl RunDriver {
             self.history_evidence.as_ref(),
             self.deferred.as_ref().and_then(|batch| batch.stop.clone()),
         );
+        state.codeact_output = self
+            .deferred
+            .as_ref()
+            .and_then(|batch| batch.codeact_output.clone());
         let mut unknown = self.settle_recovered_siblings(live, response, &mut state)?;
         // First apply facts that cannot cause a local effect, in original slot order.
         let mut approvals = Vec::new();
@@ -912,6 +926,7 @@ impl RunDriver {
                 objects.expect("objects checked at preflight"),
                 Some(approval_check),
                 environment,
+                false,
             );
             if let PreparedCall::Invoke(invocation) = &prepared {
                 let saved = self

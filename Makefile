@@ -44,6 +44,9 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent-harness
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features mcp
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features codeact
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,codeact
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features codeact,mcp
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,envd
@@ -51,6 +54,9 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features e2b
 	cargo check --lib --locked --no-default-features -p owlagent
 	cargo check --lib --locked --no-default-features -p owlagent --features browser
+	cargo check --lib --locked --no-default-features -p owlagent --features codeact
+	cargo check --lib --locked --no-default-features -p owlagent --features browser,codeact
+	cargo check --lib --locked --no-default-features -p owlagent --features codeact,mcp
 	cargo check --lib --locked --no-default-features -p owlagent --features envd-client
 	cargo check --lib --locked --no-default-features -p owlagent --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent --features browser,envd-client

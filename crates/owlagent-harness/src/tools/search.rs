@@ -92,7 +92,7 @@ impl Control {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct DirectoryEntry {
     pub(crate) identity: String,
     pub(crate) owner: String,

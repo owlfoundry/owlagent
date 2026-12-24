@@ -5,6 +5,8 @@ pub(crate) mod bindings;
 mod boundary;
 #[cfg(feature = "browser")]
 mod browser_effect;
+#[cfg(feature = "codeact")]
+pub(crate) mod codeact;
 pub(crate) mod compaction;
 pub(crate) mod configuration;
 mod context;

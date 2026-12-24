@@ -1044,3 +1044,245 @@ async fn overlay_uses_native_permission_identity_and_remains_outside_history() {
         );
     }
 }
+
+#[cfg(feature = "codeact")]
+mod codeact_response {
+    use super::*;
+    use crate::run::HarnessObservation;
+    use crate::{
+        capability::codeact::{
+            CodeActCallbacks, CodeActCapability, CodeActFault, CodeActLimits, CodeActRequest,
+            CodeActRunner, CodeActRuntime, CodeActSession,
+        },
+        environment::{
+            EnvironmentBinding, EnvironmentMount, EnvironmentSource, MountCatalog,
+            direct_local::DirectLocal,
+        },
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Runtime {
+        opened: AtomicUsize,
+        running: Notify,
+        done: Notify,
+        callbacks: Mutex<Option<CodeActCallbacks>>,
+    }
+    struct Session(Arc<Runtime>);
+
+    impl CodeActRuntime for Session {
+        fn supports(&self, _: CodeActLimits) -> bool {
+            true
+        }
+
+        fn open(&self, _: CodeActLimits) -> Result<Arc<dyn CodeActSession>, CodeActFault> {
+            self.0.opened.fetch_add(1, SeqCst);
+            Ok(Arc::new(Self(self.0.clone())))
+        }
+    }
+
+    impl CodeActSession for Session {
+        fn evaluate(
+            &self,
+            request: CodeActRequest,
+        ) -> ModelFuture<'static, Result<Value, CodeActFault>> {
+            let runtime = self.0.clone();
+            Box::pin(async move {
+                request.callbacks.store("kept", json!(1)).unwrap();
+                *runtime.callbacks.lock().unwrap() = Some(request.callbacks);
+                runtime.running.notify_one();
+                runtime.done.notified().await;
+                Ok(Value::Null)
+            })
+        }
+
+        fn close(&self) -> ModelFuture<'static, ()> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    async fn propose_codeact(listener: &TcpListener, name: &str, args: Value) -> Peer {
+        let (mut peer, config) = handshake(listener).await;
+        assert!(
+            config["session"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name)
+        );
+        let request = receive(&mut peer, "response.create").await;
+        emit(&mut peer, json!({"type":"response.created","response":{"id":"provider-response","metadata":request["response"]["metadata"]}})).await;
+        emit(&mut peer, json!({"type":"response.output_item.done","response_id":"provider-response","item":{"id":"proposal","type":"function_call","status":"completed","call_id":"call-codeact","name":name,"arguments":args.to_string()}})).await;
+        finish(&mut peer, "completed").await;
+        peer
+    }
+
+    fn local_program(directory: &tempfile::TempDir) -> MountCatalog {
+        std::fs::write(directory.path().join("program"), "[]").unwrap();
+        let root = directory.path().to_str().unwrap();
+        let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+        let descriptor = source.descriptor();
+        let logical = if cfg!(windows) { "Z:/work" } else { "/work" };
+        MountCatalog::new(
+            [EnvironmentMount {
+                alias: "work".into(),
+                logical_root: logical.into(),
+                native_root: descriptor.root,
+                cwd: logical.into(),
+                style: descriptor.style,
+                ceiling: descriptor.actions,
+                binding: EnvironmentBinding {
+                    target: descriptor.target,
+                    configuration_revision: "initial".into(),
+                    authority_revision: "grant".into(),
+                    authority: Arc::new(|_| true),
+                },
+                source,
+            }],
+            Some("work"),
+        )
+        .unwrap()
+    }
+
+    async fn finish_round(
+        mut session: LiveSession<String>,
+        handle: &LiveHandle,
+    ) -> HarnessRunResult<String> {
+        loop {
+            match session.next().await.unwrap() {
+                HarnessRunEvent::Observation {
+                    observation: HarnessObservation::UsageReport(_),
+                    ..
+                } => handle.close(),
+                HarnessRunEvent::Result(event) => return event.result,
+                HarnessRunEvent::Observation { .. } => (),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn barge_in_during_codeact_approval_prevents_file_use_and_vm_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::default());
+        let approving = Arc::new(Notify::new());
+        let approve = Arc::new(Notify::new());
+        let file_uses = Arc::new(AtomicUsize::new(0));
+        let (_, _, session) = live_with(
+            &listener,
+            LiveDesktopConfig::new(DesktopMode::Guide),
+            |builder| {
+                builder
+                    .capability(Arc::new(CodeActCapability::new([CodeActRunner::Program])))
+                    .tool_permissions(ToolPermissions {
+                        rules: [("tool/native/run_program".into(), PermissionMode::Ask)].into(),
+                        ..Default::default()
+                    })
+            },
+            |bindings, _| {
+                let (bindings, _) = bindings.with_environment(local_program(&directory));
+                TestHost::authorize_bindings(
+                    bindings,
+                    Arc::new({
+                        let file_uses = file_uses.clone();
+                        move |_, use_| {
+                            if let RunUse::Effect {
+                                method: "environment.file.stat" | "environment.file.read",
+                                ..
+                            } = use_
+                            {
+                                file_uses.fetch_add(1, SeqCst);
+                            }
+                            true
+                        }
+                    }),
+                )
+                .with_codeact_runtime(Arc::new(Session(runtime.clone())))
+                .with_codeact_approval(Arc::new({
+                    let approving = approving.clone();
+                    let approve = approve.clone();
+                    move |_| {
+                        approving.notify_one();
+                        let approve = approve.clone();
+                        Box::pin(async move {
+                            approve.notified().await;
+                            true
+                        })
+                    }
+                }))
+            },
+        );
+        let handle = session.handle();
+        let (outcome, (), ()) = timeout(LIMIT, async {
+            tokio::join!(
+                finish_round(session, &handle),
+                async {
+                    handle.ready().await.unwrap();
+                    let response = handle.create_response().await.unwrap();
+                    approving.notified().await;
+                    // The provider already closed its response. The Harness fence is revoked
+                    // synchronously even if the transport can no longer interrupt that response.
+                    let _ = handle.interrupt(response, None).await;
+                    approve.notify_one();
+                },
+                async {
+                    let mut peer =
+                        propose_codeact(&listener, "run_program", json!({"path":"program"})).await;
+                    assert!(next(&mut peer).await.is_none());
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.outcome.disposition(), &RunDisposition::Completed);
+        assert_eq!(file_uses.load(SeqCst), 0);
+        assert_eq!(runtime.opened.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn barge_in_fences_running_codeact_store_and_forget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = Arc::new(Runtime::default());
+        let (_, _, session) = live_with(
+            &listener,
+            LiveDesktopConfig::new(DesktopMode::Guide),
+            |builder| builder.capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline]))),
+            |bindings, _| bindings.with_codeact_runtime(Arc::new(Session(runtime.clone()))),
+        );
+        let handle = session.handle();
+        let (outcome, (), ()) = timeout(LIMIT, async {
+            tokio::join!(
+                finish_round(session, &handle),
+                async {
+                    handle.ready().await.unwrap();
+                    let response = handle.create_response().await.unwrap();
+                    runtime.running.notified().await;
+                    let _ = handle.interrupt(response, None).await;
+                    let callbacks = runtime.callbacks.lock().unwrap().clone().unwrap();
+                    assert!(callbacks.store("late", json!(2)).is_err());
+                    assert!(callbacks.forget("kept").is_err());
+                    runtime.done.notify_one();
+                },
+                async {
+                    let mut peer =
+                        propose_codeact(&listener, "run_code", json!({"code":"[]"})).await;
+                    assert!(next(&mut peer).await.is_none());
+                }
+            )
+        })
+        .await
+        .unwrap();
+        let state = outcome
+            .outcome
+            .state()
+            .get(&CapabilityId::new("owlagent.codeact"))
+            .unwrap();
+        let owlagent_core::BytesValue::Inline(payload) = &state.payload else {
+            panic!("inline state")
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(payload).unwrap(),
+            json!({"kept":1})
+        );
+    }
+}

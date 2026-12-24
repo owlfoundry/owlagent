@@ -418,8 +418,7 @@ impl RunDriver {
         ))
         .await;
         let work = std::mem::replace(&mut self.primary_work, original);
-        self.report_usage(&live.reporters, true, result.is_err())
-            .await;
+        self.report_usage(live, true, result.is_err()).await;
         check_running(&live.cancellation, Some(deadline)).map_err(SummaryFailure::Other)?;
         if let Some(issue) = self.issues[issue_base..]
             .iter()

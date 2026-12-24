@@ -125,6 +125,8 @@ pub enum CloseStatus {
 
 /// Separate from the originating Run's writer fence and cancelled only by the current owner.
 pub struct ExecutionLease {
+    #[cfg(feature = "codeact")]
+    position: Option<u64>,
     execution: Option<ExecutionId>,
     cancellation: CancellationToken,
     deadline: Option<Instant>,
@@ -140,6 +142,8 @@ impl ExecutionLease {
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
+            #[cfg(feature = "codeact")]
+            position: None,
             execution: Some(execution),
             cancellation,
             deadline,
@@ -149,6 +153,8 @@ impl ExecutionLease {
 
     pub(crate) fn foreground(cancellation: CancellationToken, deadline: Option<Instant>) -> Self {
         Self {
+            #[cfg(feature = "codeact")]
+            position: None,
             execution: None,
             cancellation,
             deadline,
@@ -162,11 +168,25 @@ impl ExecutionLease {
         deadline: Option<Instant>,
     ) -> Self {
         Self {
+            #[cfg(feature = "codeact")]
+            position: None,
             execution: lease.execution.clone(),
             cancellation,
             deadline: deadline.into_iter().chain(lease.deadline).min(),
             current: Box::new(move || lease.is_current()),
         }
+    }
+
+    #[cfg(feature = "codeact")]
+    pub(crate) fn at_position(lease: &Arc<Self>, position: u64) -> Self {
+        let mut scoped = Self::child(lease.clone(), lease.cancellation.clone(), lease.deadline);
+        scoped.position = Some(position);
+        scoped
+    }
+
+    #[cfg(feature = "codeact")]
+    pub(crate) fn position(&self) -> Option<u64> {
+        self.position
     }
 
     #[must_use]

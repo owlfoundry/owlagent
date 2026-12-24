@@ -42,6 +42,8 @@ pub type BrowserApproval =
 pub struct BrowserUseCapability {
     id: CapabilityId,
     enabled: BTreeSet<BrowserTool>,
+    #[cfg(feature = "codeact")]
+    codeact: BTreeSet<BrowserTool>,
 }
 
 impl Default for BrowserUseCapability {
@@ -51,10 +53,20 @@ impl Default for BrowserUseCapability {
 }
 
 impl BrowserUseCapability {
+    /// Allow a subset of the already enabled tools in the frozen `CodeAct` directory.
+    #[cfg(feature = "codeact")]
+    #[must_use]
+    pub fn with_codeact_tools(mut self, tools: impl IntoIterator<Item = BrowserTool>) -> Self {
+        self.codeact = tools.into_iter().collect();
+        self
+    }
+
     pub fn new(enabled: impl IntoIterator<Item = BrowserTool>) -> Self {
         Self {
             id: CapabilityId::new("owlagent.browser"),
             enabled: enabled.into_iter().collect(),
+            #[cfg(feature = "codeact")]
+            codeact: BTreeSet::new(),
         }
     }
 }
@@ -119,6 +131,10 @@ impl Capability for BrowserUseCapability {
                             0
                         };
                     declaration.max_dispatch_bytes = Some(128 * 1024);
+                    #[cfg(feature = "codeact")]
+                    if self.codeact.contains(&kind) {
+                        declaration.codeact = super::codeact::CodeActToolPolicy::Inline;
+                    }
                     toolset.browser(
                         declaration,
                         BrowserRegistration {
