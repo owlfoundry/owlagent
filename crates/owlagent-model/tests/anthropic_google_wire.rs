@@ -25,7 +25,6 @@ use owlagent_model::{
     },
     prepare,
 };
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 use common::{
@@ -486,6 +485,48 @@ fn response_mut(history: &mut CanonicalHistory) -> &mut ModelResponse {
     response
 }
 
+fn assert_rejects_invalid_reply_batches(
+    base: &CanonicalHistory,
+    profile: &ModelProfile,
+    plan: &owlagent_model::ProjectionOptions,
+    call: &owlagent_core::CallKey,
+    output: &owlagent_core::CallKey,
+) {
+    let reply_batch = |first: RequestPart, second: RequestPart| {
+        let mut history = base.clone();
+        history.messages.push(message(vec![
+            first,
+            second,
+            user(2, vec![Content::Text("continue".into())]),
+        ]));
+        history
+    };
+    let retry_call = || RequestPart::RetryPrompt {
+        call: Some(call.clone()),
+        source: owlagent_core::RetryPromptSource::Validator,
+        content: vec![Content::Text("correction".into())],
+        annotations: Annotations::new(),
+    };
+    let output_reply = |settlement| {
+        RequestPart::ToolReturn(ToolReturnPart {
+            call: output.clone(),
+            disposition: CallDisposition::Output(settlement),
+            content: vec![],
+            annotations: Annotations::new(),
+        })
+    };
+    for invalid in [
+        reply_batch(output_reply(OutputSettlement::Selected), retry_call()),
+        reply_batch(retry_call(), output_reply(OutputSettlement::Selected)),
+        reply_batch(output_reply(OutputSettlement::Suppressed), retry_call()),
+    ] {
+        assert_eq!(
+            prepare(&invalid, profile, plan.clone()).unwrap_err().code,
+            "invalid_canonical_history"
+        );
+    }
+}
+
 #[tokio::test]
 async fn anthropic_private_group_round_trip_scope_integrity_and_tool_reply_order() {
     let wire = Wire::new([anth_private(), anth_ok(), anth_ok()]).await;
@@ -509,19 +550,20 @@ async fn anthropic_private_group_round_trip_scope_integrity_and_tool_reply_order
         panic!("{candidate:?}");
     };
     plan.replay = retain(&mut h, &candidate);
+    assert_rejects_invalid_reply_batches(&h, model.profile(), &plan, &call.key, &output.key);
     h.messages.push(message(vec![
-        RequestPart::ToolReturn(ToolReturnPart {
-            call: output.key.clone(),
-            disposition: CallDisposition::Output(OutputSettlement::Selected),
-            content: vec![],
-            annotations: Annotations::new(),
-        }),
         RequestPart::RetryPrompt {
             call: Some(call.key.clone()),
             source: owlagent_core::RetryPromptSource::Validator,
             content: vec![Content::Text("correction".into())],
             annotations: Annotations::new(),
         },
+        RequestPart::ToolReturn(ToolReturnPart {
+            call: output.key.clone(),
+            disposition: CallDisposition::Output(OutputSettlement::Suppressed),
+            content: vec![],
+            annotations: Annotations::new(),
+        }),
         user(2, vec![Content::Text("continue".into())]),
     ]));
     plan.settings.anthropic_cache = Some(PromptCacheConfig {
@@ -1028,7 +1070,7 @@ async fn google_corrupt_private_thought_respects_required_group_and_keeps_later_
 }
 
 fn g_replies_for_parallel(candidate: &ResponseCandidate) -> Vec<RequestPart> {
-    [6, 4]
+    [4, 6]
         .into_iter()
         .map(|index| {
             let ResponsePart::ToolCall(call) = &candidate.parts[index] else {
@@ -1843,22 +1885,15 @@ async fn credential_source_cannot_override_a_binding_header() {
     let wire = Wire::new([g_ok()]).await;
     let callback = Arc::new(CallbackAuth::new(|target, _| {
         Box::pin(async move {
-            let headers = HeaderMap::from_iter([
-                (
-                    HeaderName::from_static("x-goog-api-key"),
-                    HeaderValue::from_static("request-key"),
-                ),
-                (
-                    HeaderName::from_static("x-vertex-ai-llm-request-type"),
-                    HeaderValue::from_static("dedicated"),
-                ),
-            ]);
-            Ok(ScopedHeaders::for_target(
+            ScopedHeaders::for_target(
                 target,
-                headers,
+                [
+                    ("x-goog-api-key", "request-key"),
+                    ("x-vertex-ai-llm-request-type", "dedicated"),
+                ],
                 "test-account".into(),
                 "1".into(),
-            ))
+            )
         })
     }));
     let model = GoogleGenerateContent::bind(

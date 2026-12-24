@@ -415,13 +415,13 @@ impl HarnessState {
         }
         let mut position = 0;
         let mut submissions = BTreeSet::new();
-        let mut admitted = BTreeSet::new();
+        let mut admitted = BTreeMap::new();
         for record in self.admissions.as_deref().unwrap_or_default() {
             let receipt = &record.receipt;
             if receipt.position <= position
                 || receipt.submission_id.as_str().is_empty()
                 || !inputs.contains(&receipt.input)
-                || !admitted.insert(&receipt.input)
+                || admitted.insert(&receipt.input, receipt.position).is_some()
                 || !submissions.insert((&receipt.input.source, &receipt.submission_id))
                 || record.fingerprint.len() != 64
                 || !record
@@ -432,6 +432,21 @@ impl HarnessState {
                 return Err(invalid());
             }
             position = receipt.position;
+        }
+        let max_incorporated = incorporated
+            .iter()
+            .chain(&self.incorporated_withdrawals)
+            .filter_map(|key| admitted.get(key).copied())
+            .max()
+            .unwrap_or(0);
+        let mut pending_position = 0;
+        for pending in &self.pending_inputs {
+            if let Some(&pos) = admitted.get(&pending.key) {
+                if pos <= pending_position || pos <= max_incorporated {
+                    return Err(invalid());
+                }
+                pending_position = pos;
+            }
         }
         let incorporated: BTreeSet<_> = incorporated.iter().collect();
         let canonical_inputs = self

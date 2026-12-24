@@ -67,6 +67,13 @@ impl ReplayAttempt {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "oauth"),
+        expect(
+            clippy::unused_self,
+            reason = "only oauth records outbound authorization"
+        )
+    )]
     pub(super) fn note_authorization(&self, auth: &ScopedHeaders) {
         #[cfg(not(feature = "oauth"))]
         let _ = auth;

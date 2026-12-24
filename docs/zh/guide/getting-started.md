@@ -1,25 +1,39 @@
 ---
 title: OwlAgent 快速入门
-description: 在本地构建和测试 OwlAgent Rust 工作区，了解当前可以使用的功能。
+description: 在本地构建和测试 OwlAgent Rust 工作区，了解已落地的运行时能力、SDK feature 以及待实现的模块边界。
 ---
 
 # 快速入门
 
-OwlAgent 是一个 Rust 库工作区，目标是在宿主应用中嵌入智能体执行能力。当前骨架包含七个可编译的 crate、共享核心类型和可按需启用的 SDK feature。
+OwlAgent 是一个面向宿主应用的进程内 Rust 智能体 SDK 与执行框架工作区。
 
-## 构建工作区
+## 构建与测试工作区
 
-在[源码仓库](https://github.com/owlfoundry/owlagent)的根目录运行：
+在[源码仓库](https://github.com/owlfoundry/owlagent)根目录运行：
 
 ```sh
 cargo check --workspace --all-features --locked
+cargo test --workspace --no-default-features --locked
 cargo test --workspace --all-features --locked
 ```
 
-仓库的工具链配置会选用支持 Rust 2024 edition 的版本。启用全部 feature 可一并检查 SDK 入口以及可选的 envd 和流协议依赖。
+仓库内置的工具链配置会选用支持 Rust 2024 edition 的版本。`owlagent` 入口 crate 提供可选 feature：`oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol` 与 `full`（汇总启用 `stream-protocol`、`envd-client`、`oauth`、`realtime`）。
 
-## 当前可用功能
+## 已实现能力
 
-核心 crate 提供类型化的线程、运行和模型尝试标识，以及基础消息、用量、计价和错误分类。其他 crate 已划定公开接口的归属；供应商适配、执行框架、存储后端和协议互通仍属于后续实现范围。
+- **`owlagent-core`**：类型化的线程、分支谱系、运行与调用标识；规范化多模态消息与历史/边界校验；用量累计、上下文度量与目录计价。
+- **`owlagent-storage`**：私有续跑状态存储 `StateBlobStore`、不可变对象存储 `ObjectStore`（`owlagent-object://obj_*`），以及内存和本地目录参考实现。
+- **`owlagent-model`**：路由绑定的 `ModelProfile` 与 `ProviderCatalog`、规范化请求投影 `prepare`、拉取式 `ModelStream`、OpenAI Responses（HTTP/WebSocket）与 Chat Completions、Anthropic Messages、Google GenerateContent（GLA 与 Vertex）、回退与自愈包装、可选的 `oauth` 令牌刷新轮转、可选的 `realtime` 全双工会话，以及 `testing` 测试模型。
+- **`owlagent-envd-client`**：覆盖 HTTP、WebSocket 与 stdio 传输的 EIP v1 客户端，内置 schema 校验与有界流式传输。
+- **`owlagent-harness`**：`HarnessBuilder` 与 `Agent` 组合、能力生命周期、`RunDriver` 与 `HarnessRunStream`、用量恢复与上报、`BoundarySink` 检查点/恢复/分叉/撤回/压缩、工具注册/权限/风控评审/对象引用/延迟审批与外部工具/`ThreadOrdering`、严格运行中干预（Immediate Steering），以及 `testing` 测试宿主。
 
-阅读[架构](architecture.md)，了解各层由哪个 crate 负责。
+## 待实现边界
+
+以下模块边界已保留公开入口，供后续阶段实现：
+
+- `owlagent-storage::memory`（`FileMemoryStore` 与 `RecordMemoryStore`）
+- `owlagent-harness::subagents`（子运行与子智能体快照）
+- `owlagent-harness::environment` 多挂载环境连接器与执行门面（当前仅通过 `envd` feature 重导出 EIP 客户端）
+- `owlagent-stream-protocol` AG-UI 1.0 观察器与增量展示投影
+
+阅读[架构](architecture.md)，了解七个 crate 的职责划分。

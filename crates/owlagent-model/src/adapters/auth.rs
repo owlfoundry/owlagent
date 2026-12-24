@@ -41,8 +41,30 @@ impl ScopedHeaders {
         &self.scope
     }
 
-    #[must_use]
-    pub fn for_target(
+    /// # Errors
+    /// Rejects an invalid header name or value without including either in the error.
+    pub fn for_target<N, V>(
+        target: &AuthorizedTarget,
+        headers: impl IntoIterator<Item = (N, V)>,
+        scope: String,
+        revision: String,
+    ) -> Result<Self, SafeFailure>
+    where
+        N: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let invalid = || projection_failure("invalid_provider_credentials");
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_ref().as_bytes()).map_err(|_| invalid())?;
+            let mut value = HeaderValue::from_str(value.as_ref()).map_err(|_| invalid())?;
+            value.set_sensitive(true);
+            map.insert(name, value);
+        }
+        Ok(Self::from_header_map(target, map, scope, revision))
+    }
+
+    pub(crate) fn from_header_map(
         target: &AuthorizedTarget,
         mut headers: HeaderMap,
         scope: String,
@@ -121,7 +143,7 @@ impl AuthSource for StaticApiKey {
         Box::pin(async move {
             let mut headers = HeaderMap::new();
             headers.insert(self.name.clone(), self.value.clone());
-            Ok(ScopedHeaders::for_target(
+            Ok(ScopedHeaders::from_header_map(
                 target,
                 headers,
                 self.account.clone(),
@@ -218,6 +240,38 @@ mod tests {
             StaticApiKey::header("x-api-key", "fixture-key "),
         ] {
             let error = key.unwrap_err();
+            assert_eq!(error.code, "invalid_provider_credentials");
+            assert!(!format!("{error:?}").contains("fixture-key"));
+        }
+        let target = AuthorizedTarget {
+            url: "https://example.test/model".parse().unwrap(),
+            origin: fixture_profile().route.origin,
+            transport: Transport::Http,
+        };
+        let scoped = ScopedHeaders::for_target(
+            &target,
+            [("x-api-key", "fixture-key")],
+            "acct".into(),
+            "rev".into(),
+        )
+        .unwrap();
+        assert_eq!(scoped.headers["x-api-key"], "fixture-key");
+        assert!(scoped.headers["x-api-key"].is_sensitive());
+        for bad in [
+            ScopedHeaders::for_target(
+                &target,
+                [("bad header", "fixture-key")],
+                "acct".into(),
+                "rev".into(),
+            ),
+            ScopedHeaders::for_target(
+                &target,
+                [("x-api-key", "fixture-key\r\n")],
+                "acct".into(),
+                "rev".into(),
+            ),
+        ] {
+            let error = bad.unwrap_err();
             assert_eq!(error.code, "invalid_provider_credentials");
             assert!(!format!("{error:?}").contains("fixture-key"));
         }

@@ -43,7 +43,7 @@ pub(super) fn request(
     for (index, message) in prepared.history().messages.iter().enumerate() {
         match message {
             Message::Request(request) => {
-                let (replies, parts) = batch(request, pending.iter().map(|(call, _)| call))?;
+                let (replies, parts) = batch(request, pending.len())?;
                 let mut user = pending
                     .iter()
                     .zip(replies)

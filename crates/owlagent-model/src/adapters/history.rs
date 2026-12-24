@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use owlagent_core::{
     BytesValue, CallArguments, CallDisposition, CallKey, Content, ModelRequest, OutputSettlement,
@@ -19,25 +17,22 @@ pub(super) struct Call<'a> {
     pub name: &'a str,
     pub id: Option<&'a str>,
     pub arguments: Option<&'a Value>,
-    pub output: bool,
 }
 
 impl<'a> Call<'a> {
     pub fn from_part(part: &'a ResponsePart) -> Result<Self, SafeFailure> {
-        let (key, name, id, arguments, output) = match part {
+        let (key, name, id, arguments) = match part {
             ResponsePart::ToolCall(call) => (
                 &call.key,
                 &call.tool_name,
                 &call.provider_call_id,
                 &call.arguments,
-                false,
             ),
             ResponsePart::OutputCall(call) => (
                 &call.key,
                 &call.output_name,
                 &call.provider_call_id,
                 &call.arguments,
-                true,
             ),
             _ => return Err(unsupported()),
         };
@@ -52,7 +47,6 @@ impl<'a> Call<'a> {
             name,
             id: id.as_deref(),
             arguments,
-            output,
         })
     }
 
@@ -103,57 +97,33 @@ impl Reply<'_> {
     }
 }
 
-pub(super) fn batch<'a, 'b, 'c: 'b>(
-    request: &'a ModelRequest,
-    calls: impl ExactSizeIterator<Item = &'b Call<'c>>,
-) -> Result<(Vec<Reply<'a>>, &'a [RequestPart]), SafeFailure> {
+pub(super) fn batch(
+    request: &ModelRequest,
+    count: usize,
+) -> Result<(Vec<Reply<'_>>, &[RequestPart]), SafeFailure> {
     let invalid = || projection_failure("invalid_tool_reply_batch");
-    let mut ready = BTreeMap::new();
-    let mut index = 0;
-    for part in &request.parts {
-        let (key, content, disposition) = match part {
-            RequestPart::ToolReturn(reply) => (
-                &reply.call,
-                reply.content.as_slice(),
-                Some(&reply.disposition),
-            ),
-            RequestPart::RetryPrompt {
-                call: Some(key),
-                content,
-                ..
-            } => (key, content.as_slice(), None),
-            _ => break,
-        };
-        if ready
-            .insert(
-                key,
-                Reply {
-                    content,
-                    disposition,
-                },
-            )
-            .is_some()
-        {
-            return Err(invalid());
-        }
-        index += 1;
-    }
-    if ready.len() != calls.len() {
+    if request.parts.len() < count {
         return Err(invalid());
     }
-    let replies = calls
-        .map(|call| {
-            let reply = ready.remove(call.key).ok_or_else(invalid)?;
-            if reply
-                .disposition
-                .is_some_and(|value| matches!(value, CallDisposition::Output(_)) != call.output)
-            {
-                return Err(invalid());
-            }
-            Ok(reply)
+    let replies = request.parts[..count]
+        .iter()
+        .map(|part| match part {
+            RequestPart::ToolReturn(reply) => Ok(Reply {
+                content: reply.content.as_slice(),
+                disposition: Some(&reply.disposition),
+            }),
+            RequestPart::RetryPrompt {
+                call: Some(_),
+                content,
+                ..
+            } => Ok(Reply {
+                content: content.as_slice(),
+                disposition: None,
+            }),
+            _ => Err(invalid()),
         })
-        .collect::<Result<_, _>>()?;
-    Ok((replies, &request.parts[index..]))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((replies, &request.parts[count..]))
 }
 
 pub(super) fn plain_part(part: &RequestPart) -> Result<(bool, &[Content]), SafeFailure> {

@@ -523,17 +523,12 @@ async fn native_json_contract_accepts_fragmented_google_wire_output() {
     profile.capabilities.native_json_schema = Support::Yes;
     let auth = Arc::new(CallbackAuth::new(|target, _| {
         Box::pin(async move {
-            Ok(ScopedHeaders::for_target(
+            ScopedHeaders::for_target(
                 target,
-                [(
-                    "x-goog-api-key".parse().unwrap(),
-                    "fixture-key".parse().unwrap(),
-                )]
-                .into_iter()
-                .collect(),
+                [("x-goog-api-key", "fixture-key")],
                 "fixture-account".into(),
                 "1".into(),
-            ))
+            )
         })
     }));
     let model = GoogleGenerateContent::bind(

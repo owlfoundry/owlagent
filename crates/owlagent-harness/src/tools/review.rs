@@ -32,9 +32,9 @@ pub enum ReviewAction {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Assessment {
-    pub risk: Risk,
-    pub reason: Option<String>,
+pub(crate) struct Assessment {
+    pub(crate) risk: Risk,
+    pub(crate) reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,13 +104,13 @@ impl Default for ToolReviewer {
 
 /// Deliberately separate from primary history. Arguments are supplied by a trusted redactor.
 #[derive(Clone, Debug, Serialize)]
-pub struct ReviewRequest {
-    pub target: String,
-    pub occurrence: TargetOccurrence,
-    pub arguments: Value,
-    pub schema: Value,
-    pub task: Option<String>,
-    pub previous_risk: Option<Risk>,
+pub(crate) struct ReviewRequest {
+    pub(crate) target: String,
+    pub(crate) occurrence: TargetOccurrence,
+    pub(crate) arguments: Value,
+    pub(crate) schema: Value,
+    pub(crate) task: Option<String>,
+    pub(crate) previous_risk: Option<Risk>,
 }
 
 impl ToolReviewer {

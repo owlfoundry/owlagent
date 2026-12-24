@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use owlagent_core::{
     ContributionKey, ErrorKind, FailureCorrelation, ModelAttemptId, ModelCallId, ProviderOrigin,
     RequestUsage, ResponseId, ResponsePart, SafeFailure, ServiceTier, UsageAccumulator,
-    UsageUpdate,
+    UsageAccumulatorState, UsageUpdate,
 };
 pub use tokio_util::sync::CancellationToken;
 
@@ -853,6 +853,10 @@ impl ModelStream {
     #[must_use]
     pub fn metadata(&self) -> &StreamMetadata {
         &self.metadata
+    }
+    #[must_use]
+    pub fn usage_state(&self) -> UsageAccumulatorState {
+        self.usage.export_state()
     }
     #[must_use]
     pub const fn outcome(&self) -> Option<&ModelStreamOutcome> {

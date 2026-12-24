@@ -36,9 +36,8 @@ pub use registration::{
     ObjectFields, Tool, ToolDeclaration, ToolGroup, ToolOverride, ToolPresentation, ToolSource,
     Toolset,
 };
-pub use review::{
-    Assessment, ReviewAction, ReviewPolicy, ReviewRequest, ReviewRule, Risk, ToolReviewer,
-};
+pub(crate) use review::{Assessment, ReviewRequest};
+pub use review::{ReviewAction, ReviewPolicy, ReviewRule, Risk, ToolReviewer};
 pub use runtime::{
     Admission, AdmissionDecision, AdmissionStatus, CloseStatus, ExecutionControl, ExecutionLease,
     ExecutionStatus, ExternalAdmission, Foreground, OwnedInvocation, ReleaseReceipt,

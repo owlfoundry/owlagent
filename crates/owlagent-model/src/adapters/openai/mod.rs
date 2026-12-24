@@ -79,7 +79,7 @@ pub struct ResponsesOptions {
     pub transport: ResponsesTransport,
     pub prompt_cache_key: bool,
     /// Host-bound header. Explicit permitted request cache keys still take precedence in the body.
-    pub affinity_header: Option<HeaderName>,
+    pub affinity_header: Option<String>,
     pub retained_prefix: Option<RetainedPrefix>,
     /// Designate encrypted reasoning for disclosure. The default stores private replay bytes.
     pub public_encrypted_reasoning: Option<String>,
@@ -89,6 +89,7 @@ pub struct OpenAiResponses {
     common: Connection,
     websocket: Option<(BoundEndpoint, Client)>,
     lane: Arc<WsLane>,
+    affinity_header: Option<HeaderName>,
     options: ResponsesOptions,
 }
 
@@ -210,14 +211,22 @@ impl OpenAiResponses {
         limits: TransportLimits,
         auth: Arc<dyn AuthSource>,
     ) -> Result<Self, SafeFailure> {
-        if options
+        let affinity_header = options
             .affinity_header
+            .as_deref()
+            .map(|name| {
+                let parsed = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| projection_failure("invalid_responses_options"))?;
+                if is_protected_header(parsed.as_str()) {
+                    return Err(projection_failure("invalid_responses_options"));
+                }
+                Ok(parsed)
+            })
+            .transpose()?;
+        if options
+            .public_encrypted_reasoning
             .as_ref()
-            .is_some_and(|name| is_protected_header(name.as_str()))
-            || options
-                .public_encrypted_reasoning
-                .as_ref()
-                .is_some_and(String::is_empty)
+            .is_some_and(String::is_empty)
         {
             return Err(projection_failure("invalid_responses_options"));
         }
@@ -252,6 +261,7 @@ impl OpenAiResponses {
             common,
             websocket,
             lane: Arc::default(),
+            affinity_header,
             options,
         })
     }
@@ -367,7 +377,7 @@ impl OpenAiResponses {
                     .lower(&dispatch.prepared, transport)
                     .map_err(before_send)?;
                 let mut owned = HeaderMap::new();
-                if let Some(name) = &self.options.affinity_header {
+                if let Some(name) = &self.affinity_header {
                     let affinity =
                         ModelAffinity::from_thread(&dispatch.prepared.history().scope.thread_id)
                             .to_string();
