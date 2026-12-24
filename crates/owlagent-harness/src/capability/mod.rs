@@ -3,6 +3,9 @@
 #[cfg(feature = "browser")]
 pub mod browser;
 mod lifecycle;
+pub mod media;
+pub mod objects;
+pub use objects::ObjectStoreCapability;
 mod post_run;
 mod state;
 

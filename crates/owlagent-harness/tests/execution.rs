@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,12 +9,14 @@ use std::{
 
 use owlagent_core::{
     CallArguments, CallDisposition, CallKey, CallReply, Content, EffectDisposition, ErrorKind,
-    HistoryScope, InputId, InputKey, InputSource, Message, ModelResponse, OccurrenceId,
-    OperationId, RequestPart, ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, RunId,
-    SafeFailure, TargetOccurrence, TerminalEffectOutcome, ThreadId, ToolCallPart, ToolReturnPart,
+    HistoryScope, InputId, InputKey, InputSource, MediaSource, Message, ModelResponse,
+    OccurrenceId, OperationId, RequestPart, ResponseId, ResponsePart, ResponseStatus,
+    RetryPromptSource, RunId, SafeFailure, TargetOccurrence, TerminalEffectOutcome, ThreadId,
+    ToolCallPart, ToolReturnPart,
 };
 use owlagent_harness::{
     Agent, HarnessBuilder, RunInput,
+    capability::media::{NativeImageKey, NativeImageSaver, NativeImageStatus},
     checkpoint::{BoundaryKind, CheckpointCandidate, EffectFrontier, Frontier, RestoreRequest},
     composition::{ModelCostPolicy, OutputContract},
     run::{
@@ -1841,4 +1843,388 @@ async fn cold_restore_gets_open_foreground_receipts_before_closed_result_lookups
         execution.close(now() + Duration::from_secs(1)).await,
         CloseStatus::Closed
     );
+}
+
+#[derive(Default)]
+struct ImageSink {
+    attempts: AtomicUsize,
+    published: std::sync::Mutex<HashMap<NativeImageKey, String>>,
+    entered: Notify,
+    hold_for_cancel: bool,
+    lose_receipt: bool,
+    uncertain_lookup: AtomicBool,
+}
+
+impl NativeImageSaver for ImageSink {
+    fn status<'a>(
+        &'a self,
+        key: &'a NativeImageKey,
+    ) -> owlagent_model::ModelFuture<'a, Result<NativeImageStatus, SafeFailure>> {
+        Box::pin(async move {
+            if self.uncertain_lookup.swap(false, Ordering::Relaxed) {
+                return Ok(NativeImageStatus::Uncertain);
+            }
+            Ok(self
+                .published
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .map_or(NativeImageStatus::Missing, NativeImageStatus::Confirmed))
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        key: &'a NativeImageKey,
+        mime: &'a str,
+        data: bytes::Bytes,
+        cancel: CancellationToken,
+    ) -> owlagent_model::ModelFuture<'a, Result<String, SafeFailure>> {
+        Box::pin(async move {
+            assert_eq!(mime, "image/png");
+            assert_eq!(&data[..], b"test image payload");
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            self.entered.notify_one();
+            if self.hold_for_cancel {
+                cancel.cancelled().await;
+                return Err(SafeFailure::new(
+                    ErrorKind::ToolOrExecution,
+                    "cancelled",
+                    "Not published.",
+                ));
+            }
+            let reference = format!("saved:{}", key.occurrence);
+            self.published
+                .lock()
+                .unwrap()
+                .insert(key.clone(), reference.clone());
+            if self.lose_receipt {
+                self.uncertain_lookup.store(true, Ordering::Relaxed);
+                return Err(SafeFailure::new(
+                    ErrorKind::ToolOrExecution,
+                    "lost_receipt",
+                    "Publication receipt lost.",
+                ));
+            }
+            Ok(reference)
+        })
+    }
+}
+
+fn image_turn() -> Vec<owlagent_model::testing::Step> {
+    image_turn_with_source(MediaSource::Bytes(owlagent_core::BytesValue::Inline(
+        bytes::Bytes::from_static(b"test image payload"),
+    )))
+}
+
+fn image_turn_with_source(source: MediaSource) -> Vec<owlagent_model::testing::Step> {
+    use owlagent_model::{FinishReason, PartKind, PartValue, ProviderEvent, testing::Step};
+    vec![
+        Step::Emit(ProviderEvent::PartStart {
+            id: 1,
+            kind: PartKind::Text,
+        }),
+        Step::Emit(ProviderEvent::PartEnd {
+            id: 1,
+            value: Some(PartValue::Text("done".into())),
+        }),
+        Step::Emit(ProviderEvent::PartStart {
+            id: 2,
+            kind: PartKind::Media,
+        }),
+        Step::Emit(ProviderEvent::PartEnd {
+            id: 2,
+            value: Some(PartValue::Content(Content::Image {
+                media_type: "image/png".into(),
+                source,
+                detail: None,
+            })),
+        }),
+        Step::Emit(ProviderEvent::Finished {
+            reason: FinishReason::Stop,
+            safe_detail: None,
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn native_image_restore_after_output_rejection_reuses_the_original_response() {
+    use owlagent_harness::composition::{OutputCandidate, OutputSchema};
+    use owlagent_model::testing::ScriptedModel;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let validator = attempts.clone();
+    let agent = HarnessBuilder::new("images")
+        .output(OutputContract::new(
+            OutputSchema::Text,
+            |value| match value {
+                OutputCandidate::Text(text) => Ok(text),
+                _ => panic!("text"),
+            },
+            move |_| {
+                if validator.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(SafeFailure::new(
+                        ErrorKind::OutputOrLimit,
+                        "fixture_rejected",
+                        "Rejected once.",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| None,
+        ))
+        .max_output_retries(0)
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([image_turn()]));
+    let host =
+        TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let sink = Arc::new(ImageSink::default());
+    for kind in [BoundaryKind::Interrupted, BoundaryKind::Terminal] {
+        host.checkpoints().fault_next(kind, CutFault::Reject);
+    }
+    let original = agent
+        .run(
+            (),
+            input("draw"),
+            host.checkpoint_bindings()
+                .0
+                .with_native_image_saver(sink.clone()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(original.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
+    let scope = &original.history.scope;
+    let cut = host.checkpoints().head(scope).unwrap();
+    assert!(
+        matches!(&cut.state().frontier, Frontier::BeforeEffect { effect } if matches!(effect.owner, EffectOwner::MediaSave { .. }))
+    );
+    let bindings = host
+        .successor_bindings(&cut)
+        .unwrap()
+        .0
+        .with_thread_ordering(fresh_ordering(scope))
+        .with_native_image_saver(sink.clone());
+    let restored = agent
+        .run_from(
+            (),
+            RestoreRequest::new(cut),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(model.received().len(), 1);
+    assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    let Message::Response(public) = restored.history.messages.last().unwrap() else {
+        panic!("response")
+    };
+    assert_eq!(
+        public.annotations["owlagent.native_images"],
+        json!([{"occurrence":1,"reference":"saved:1"}])
+    );
+    let final_cut = host.checkpoints().head(scope).unwrap();
+    let Message::Response(private) = final_cut.state().history.messages.last().unwrap() else {
+        panic!("response")
+    };
+    assert_eq!(private.id, public.id);
+    assert!(matches!(
+        &private.parts[..],
+        [
+            ResponsePart::Content(Content::Text(_)),
+            ResponsePart::Content(Content::Image { .. })
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn native_image_cancellation_drains_without_publication() {
+    use owlagent_model::testing::ScriptedModel;
+    let agent = HarnessBuilder::new("images")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([image_turn()])))
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let sink = Arc::new(ImageSink {
+        hold_for_cancel: true,
+        ..ImageSink::default()
+    });
+    let (bindings, cancel) = host.checkpoint_bindings();
+    let run = agent.run(
+        (),
+        input("draw"),
+        bindings.with_native_image_saver(sink.clone()),
+        RunOverrides::default(),
+    );
+    let control = async {
+        sink.entered.notified().await;
+        cancel.cancel();
+    };
+    let run = Box::pin(run);
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, control) })
+            .await
+            .unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
+    assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(sink.published.lock().unwrap().len(), 0);
+    assert_eq!(result.execution_obligations, []);
+}
+
+#[tokio::test]
+async fn latest_native_image_terminal_restores_without_reverifying_the_completed_model() {
+    use owlagent_model::testing::ScriptedModel;
+    for lose_receipt in [false, true] {
+        let agent = HarnessBuilder::new("images")
+            .output(OutputContract::text())
+            .cost_policy(ModelCostPolicy::Disabled)
+            .build()
+            .unwrap();
+        let model = Arc::new(ScriptedModel::from_steps([image_turn()]));
+        let host =
+            TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+        let sink = Arc::new(ImageSink {
+            lose_receipt,
+            uncertain_lookup: AtomicBool::new(!lose_receipt),
+            ..ImageSink::default()
+        });
+        let original = agent
+            .run(
+                (),
+                input("draw"),
+                host.checkpoint_bindings()
+                    .0
+                    .with_native_image_saver(sink.clone()),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(original.outcome.disposition(), RunDisposition::Failed(error)
+            if error.code == "native_image_reconcile_required")
+        );
+        assert_eq!(
+            sink.attempts.load(Ordering::Relaxed),
+            usize::from(lose_receipt)
+        );
+        let scope = &original.history.scope;
+        let head = host.checkpoints().head(scope).unwrap();
+        assert_eq!(head.kind(), BoundaryKind::Terminal);
+        assert!(head.state().unresolved_primary.is_none());
+        let cut = Arc::new(
+            serde_json::from_slice::<CheckpointCandidate>(&serde_json::to_vec(&*head).unwrap())
+                .unwrap(),
+        );
+        let bind = || {
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .with_thread_ordering(fresh_ordering(scope))
+                .with_native_image_saver(sink.clone())
+        };
+        if lose_receipt {
+            sink.uncertain_lookup.store(true, Ordering::Relaxed);
+            let still_uncertain = agent
+                .run_from(
+                    (),
+                    RestoreRequest::new(cut.clone()),
+                    bind(),
+                    RunOverrides::default(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(still_uncertain.outcome.disposition(), RunDisposition::Failed(error)
+                if error.code == "native_image_reconcile_required")
+            );
+            assert_ne!(original.execution_obligations, []);
+            assert_eq!(
+                still_uncertain.execution_obligations,
+                original.execution_obligations
+            );
+            assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
+            assert_eq!(model.received().len(), 1);
+        }
+        let restored = agent
+            .run_from(
+                (),
+                RestoreRequest::new(cut.clone()),
+                bind(),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+        assert_eq!(restored.output.as_deref(), Some("done"));
+        assert_eq!(model.received().len(), 1);
+        assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
+        let Message::Response(response) = restored.history.messages.last().unwrap() else {
+            panic!("response")
+        };
+        assert_eq!(
+            response.annotations["owlagent.native_images"],
+            json!([{"occurrence":1,"reference":"saved:1"}])
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unsavable_image_leaves_no_model_or_saver_reconciliation_on_restore() {
+    use owlagent_model::testing::ScriptedModel;
+    let agent = HarnessBuilder::new("images")
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([
+        image_turn_with_source(MediaSource::Url("https://example.test/image.png".into())),
+        image_turn(),
+    ]));
+    let host =
+        TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let sink = Arc::new(ImageSink::default());
+    let original = agent
+        .run(
+            (),
+            input("url image"),
+            host.checkpoint_bindings()
+                .0
+                .with_native_image_saver(sink.clone()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(original.outcome.disposition(), RunDisposition::Failed(error)
+        if error.code == "native_image_bytes_required")
+    );
+    assert_eq!(sink.attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(original.execution_obligations, []);
+    let cut = host.checkpoints().head(&original.history.scope).unwrap();
+    assert_eq!(cut.kind(), BoundaryKind::Terminal);
+    assert!(cut.state().unresolved_primary.is_none());
+    let bindings = host
+        .successor_bindings(&cut)
+        .unwrap()
+        .0
+        .with_native_image_saver(sink.clone());
+    let mut restore = RestoreRequest::new(cut);
+    restore.input = Some(input("inline image"));
+    let restored = agent
+        .run_from((), restore, bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(model.received().len(), 2);
+    assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
 }

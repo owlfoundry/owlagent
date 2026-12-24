@@ -32,8 +32,8 @@ use super::{
 use crate::{
     capability::{CapabilityId, CapabilityState},
     checkpoint::{
-        CheckpointHandle, Frontier, HarnessState, NextModel, PublicationReceipt, RestoreRequest,
-        restore, state_failure,
+        CheckpointHandle, Frontier, HarnessState, NextModel, PendingNativeResponse,
+        PublicationReceipt, RestoreRequest, restore, state_failure,
     },
     composition::{AcceptedOutput, AgentDefinition},
     failure,
@@ -61,6 +61,8 @@ pub(super) struct RunDriver {
     pub(super) recovery: UsageRecoveryHandle,
     pub(super) issues: Vec<CleanupIssue>,
     pub(super) history: CanonicalHistory,
+    pub(super) media: super::media::MediaState,
+    pub(super) pending_native: Option<Box<PendingNativeResponse>>,
     terminal_public_history: Option<CanonicalHistory>,
     tx: mpsc::Sender<Observed>,
     #[cfg(feature = "browser")]
@@ -91,7 +93,7 @@ pub(super) struct RunDriver {
     pub(super) deferred_confirmed: bool,
     pub(super) retired: BTreeSet<ResponseId>,
     companions: Vec<BlobRef>,
-    extensions: BTreeMap<String, serde_json::Value>,
+    pub(super) extensions: BTreeMap<String, serde_json::Value>,
     pub(super) context: Option<crate::checkpoint::ContextState>,
     children: Vec<crate::checkpoint::PortableState>,
     continuation: Option<RestoringGeneration>,
@@ -140,6 +142,8 @@ impl RunDriver {
             recovery,
             issues: Vec::new(),
             history,
+            media: super::media::MediaState::default(),
+            pending_native: None,
             terminal_public_history: None,
             tx,
             #[cfg(feature = "browser")]
@@ -360,7 +364,7 @@ impl RunDriver {
         }
         restore::hydrate_input(&bound.live, &mut input).await?;
         self.queue(input)?;
-        self.incorporate();
+        self.incorporate(&bound.live).await;
         Ok(bound)
     }
 
@@ -420,6 +424,17 @@ impl RunDriver {
         self.retired = state.retired.into_iter().collect();
         self.history_evidence = state.history_evidence;
         self.extensions = state.extensions;
+        self.pending_native = state.pending_native;
+        self.media.accepted_at = state.last_response_at;
+        if self.pending_native.is_some()
+            && let Some(ordering) = &plan.live.execution.ordering
+        {
+            ordering.merge(state.execution.clone())?;
+            // A failed status lookup still owes the caller the verified effect obligations.
+            self.ordering = Some(ordering.clone());
+        }
+        self.reconcile_native_images(&plan.live, &state.frontier)
+            .await?;
         self.context = state.context;
         self.restore_observations = patch_observations;
         self.children = state.children;
@@ -459,7 +474,10 @@ impl RunDriver {
             self.continuation_usage = original;
             self.public_parts = public_parts;
         }
-        if suspension.is_none() && !matches!(state.frontier, Frontier::ReadyForModel { .. }) {
+        if self.pending_native.is_none()
+            && suspension.is_none()
+            && !matches!(state.frontier, Frontier::ReadyForModel { .. })
+        {
             let verified = state.unresolved_primary.is_some();
             if verified {
                 self.history.messages.push(Message::Request(ModelRequest {
@@ -478,7 +496,7 @@ impl RunDriver {
                     .ok_or_else(|| state_failure("step_ordinal_exhausted"))?;
             }
             if self.steering.has_pending() {
-                self.incorporate();
+                self.incorporate(&plan.live).await;
             } else {
                 if !matches!(
                     state.frontier,
@@ -527,8 +545,9 @@ impl RunDriver {
         input_parts(self.steering.take_inputs())
     }
 
-    pub(super) fn incorporate(&mut self) {
-        let parts = self.take_inputs();
+    async fn incorporate(&mut self, live: &LiveRun) {
+        let mut parts = self.take_inputs();
+        super::media::capture_inputs(live, &mut parts).await;
         self.append_inputs(parts);
     }
 
@@ -609,6 +628,8 @@ impl RunDriver {
             .unresolved_primary
             .clone_from(&self.unresolved_primary);
         state.extensions.clone_from(&self.extensions);
+        state.pending_native.clone_from(&self.pending_native);
+        state.last_response_at.clone_from(&self.media.accepted_at);
         state.context.clone_from(&self.context);
         state.children.clone_from(&self.children);
         state.companions.clone_from(&self.companions);
@@ -654,7 +675,7 @@ impl RunDriver {
                 "This Run driver requires one bound model route without recovery wrappers.",
             ));
         }
-        validate_attribution(run)?;
+        validate_attribution(run, &run.model)?;
         self.check_history()
     }
 
@@ -724,7 +745,9 @@ impl RunDriver {
                         content: vec![Content::Text(output::CORRECTION_PROMPT.into())],
                         annotations: BTreeMap::new(),
                     }];
-                    parts.extend(self.take_inputs());
+                    let mut inputs = self.take_inputs();
+                    super::media::capture_inputs(run.live(), &mut inputs).await;
+                    parts.extend(inputs);
                     self.history.messages.push(Message::Request(ModelRequest {
                         parts,
                         annotations: BTreeMap::new(),
@@ -778,14 +801,18 @@ impl RunDriver {
                 .await
                 .map_err(StepFailure::Run);
         }
-        let inputs = input_parts(self.steering.take_between_steps());
+        if let Some(pending) = self.pending_native.clone() {
+            return Box::pin(self.resume_native_response(run, step, pending)).await;
+        }
+        let mut inputs = input_parts(self.steering.take_between_steps());
+        super::media::capture_inputs(run.live(), &mut inputs).await;
         self.append_inputs(inputs);
         let PreparedStep {
             surface,
             projection,
         } = self.prepare(run, step).await?;
         self.protect_request(run.live(), run.state(), step).await?;
-        let mut binding = self.generation_binding(run.live());
+        let mut binding = self.generation_binding(&run.live().model);
         let path = if let Some(restore) = self.continuation.take() {
             if restore.routes.as_ref().map_or_else(
                 || surface.has_targets(),
@@ -845,9 +872,10 @@ impl RunDriver {
             Err(error) => Err(error),
         };
         let preempted = accepted.is_err()
+            && !self.primary_work.accepted
             && !self.steering.commit_attempt(&attempt.attempt, false)
             && self.steering.attempt_preempted();
-        if accepted.is_err() {
+        if accepted.is_err() && !self.primary_work.accepted {
             self.unresolved_primary = self
                 .primary_work
                 .evidence
@@ -1060,6 +1088,18 @@ impl RunDriver {
                 return Ok(StepEnd::Suspended);
             }
         };
+        self.finish_response(run, surface, requirement, &candidate.parts, issue_base)
+            .await
+    }
+
+    async fn finish_response(
+        &mut self,
+        run: &mut EnteredRun,
+        surface: &PreparedSurface,
+        requirement: &OutputRequirement,
+        parts: &[ResponsePart],
+        issue_base: usize,
+    ) -> Result<StepEnd, StepFailure> {
         let live = run.live();
         let blocked = check_running(&self.cancellation, self.deadline)
             .err()
@@ -1081,7 +1121,7 @@ impl RunDriver {
             Some(FrontierEvidence::Interrupted { .. })
         ) {
             return self
-                .settle_batch(run, surface, &candidate.parts, blocked)
+                .settle_batch(run, surface, parts, blocked)
                 .await
                 .map_err(StepFailure::Run);
         }
@@ -1102,8 +1142,7 @@ impl RunDriver {
             .limits()
             .budget
             .exhausted(self.recovery.lock().totals());
-        let candidate =
-            output::candidate(requirement, &candidate.parts).map_err(StepFailure::Output)?;
+        let candidate = output::candidate(requirement, parts).map_err(StepFailure::Output)?;
         tokio::select! {
             biased;
             error = interrupted(&self.cancellation, self.deadline) => Err(StepFailure::Run(error)),
@@ -1263,21 +1302,43 @@ impl RunDriver {
             }
         }
         let decision = self.acceptance(&candidate, surface, observed, native_observed);
-        let decision = decision.and_then(|(response, batch)| {
-            if !self.steering.commit_attempt(&binding.attempt, false) {
-                return Err(preempted_attempt());
-            }
-            self.recovery_streak = 0;
-            if let Some(context) = &mut self.context {
-                context.recovery = None;
-                if context.deferred_recovery.is_some() {
-                    context.clear_deferred();
+        let decision = match decision {
+            Ok((mut response, batch)) if self.steering.commit_attempt(&binding.attempt, false) => {
+                self.primary_work.accepted = true;
+                self.unresolved_primary = None;
+                let must_save = if run.live().native_image_saver.is_some() {
+                    super::media::needs_native_save(&response)
+                } else {
+                    Ok(false)
+                };
+                let saved = match must_save {
+                    Ok(true) => {
+                        self.pending_native = Some(Box::new(PendingNativeResponse {
+                            response: response.clone(),
+                            call: candidate.metadata.call_id.clone(),
+                            routes: surface.route_digest(),
+                            output: super::media::output_digest(projection.request.output()),
+                        }));
+                        self.save_native_images(
+                            run.live(),
+                            run.state(),
+                            &candidate.metadata.call_id,
+                            &mut response,
+                        )
+                        .await
+                    }
+                    Ok(false) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if saved.is_ok() {
+                    self.commit_native_response(run.live(), response, &batch);
                 }
+                saved
             }
-            self.append_accepted_response(response, &batch);
-            Ok(())
-        });
-        if decision.is_err() {
+            Ok(_) => Err(preempted_attempt()),
+            Err(error) => Err(error),
+        };
+        if decision.is_err() && !self.primary_work.accepted {
             let preempted = !self.steering.commit_attempt(&binding.attempt, false)
                 && self.steering.attempt_preempted();
             if preempted && !self.primary_work.output_limit {
@@ -1287,13 +1348,65 @@ impl RunDriver {
         self.emit(
             HarnessObservation::ModelResponse {
                 response: candidate.id.clone(),
-                accepted: decision.is_ok(),
+                accepted: self.primary_work.accepted,
             },
             true,
         )
         .await;
         decision?;
         Ok(GenerationEnd::Complete(candidate, native_observed))
+    }
+
+    async fn resume_native_response(
+        &mut self,
+        run: &mut EnteredRun,
+        step: &StepFacts,
+        pending: Box<PendingNativeResponse>,
+    ) -> Result<StepEnd, StepFailure> {
+        let issue_base = self.issues.len();
+        let (surface, output, fallback) = self.prepare_surface(run, step).await?;
+        let output = std::iter::once(output)
+            .chain(fallback)
+            .find(|output| super::media::output_digest(output) == pending.output)
+            .ok_or_else(|| state_failure("native_image_output_changed"))?;
+        if surface.route_digest() != pending.routes {
+            return Err(state_failure("checkpoint_tool_routes_changed").into());
+        }
+        let mut response = pending.response;
+        let batch = CallBatch::from_response(self.identity.history.clone(), &response)
+            .map_err(|_| state_failure("model_call_batch_invalid"))?;
+        self.save_native_images(run.live(), run.state(), &pending.call, &mut response)
+            .await?;
+        let parts = response.parts.clone();
+        self.commit_native_response(run.live(), response, &batch);
+        self.finish_response(run, &surface, &output, &parts, issue_base)
+            .await
+    }
+
+    fn commit_native_response(
+        &mut self,
+        live: &LiveRun,
+        response: ModelResponse,
+        batch: &CallBatch,
+    ) {
+        self.pending_native = None;
+        self.extensions
+            .remove(super::media::NATIVE_IMAGES_ANNOTATION);
+        self.recovery_streak = 0;
+        if let Some(context) = &mut self.context {
+            context.recovery = None;
+            if context.deferred_recovery.is_some() {
+                context.clear_deferred();
+            }
+        }
+        if live
+            .media_projection
+            .as_ref()
+            .is_some_and(|media| media.cold_start.is_some())
+        {
+            self.media.accepted_at = Some((response.id.clone(), OffsetDateTime::now_utc()));
+        }
+        self.append_accepted_response(response, batch);
     }
 
     fn append_interrupted_candidate(&mut self, candidate: &ResponseCandidate) {
@@ -1459,13 +1572,16 @@ impl RunDriver {
         }
     }
 
-    pub(super) fn generation_binding(&self, run: &LiveRun) -> GenerationBinding {
+    pub(super) fn generation_binding(
+        &self,
+        model: &super::bindings::BoundModel,
+    ) -> GenerationBinding {
         let fresh = || uuid::Uuid::new_v4().to_string();
         GenerationBinding {
             run: self.identity.run_id.clone(),
             attempt: ModelAttemptId::new(fresh()),
             response: ResponseId::new(fresh()),
-            route: run.model.profile.route.clone(),
+            route: model.profile.route.clone(),
             contribution: ContributionKey {
                 usage_id: self.recovery.lock().snapshot.scope.usage_id.clone(),
                 record_id: UsageRecordId::new(fresh()),
@@ -1549,7 +1665,6 @@ impl RunDriver {
         run: &mut EnteredRun,
         step: &StepFacts,
     ) -> Result<PreparedStep, SafeFailure> {
-        use super::projection::ProjectionMode;
         let (surface, output, fallback) = self.prepare_surface(run, step).await?;
         let snapshot = self.request_snapshot(run, step, &surface).await?;
         let live = run.live();
@@ -1565,22 +1680,16 @@ impl RunDriver {
                 .as_ref()
                 .and_then(|routes| routes.projection.clone())
         });
-        let render = |history: &CanonicalHistory, live: &LiveRun| {
-            let projected = recovery::projected(history);
-            snapshot.render(
-                projected.as_ref().unwrap_or(history),
-                &live.model.profile,
+        let projection = match self
+            .render_media(
+                live,
+                &snapshot,
                 options.clone(),
                 fallback.as_ref(),
-                live.request_context.as_deref(),
-                suspended
-                    .as_ref()
-                    .map_or(ProjectionMode::Fresh, |selection| {
-                        ProjectionMode::Resume(selection.as_ref())
-                    }),
+                suspended.as_ref(),
             )
-        };
-        let projection = match render(&self.history, live) {
+            .await
+        {
             Err(error)
                 if error.code == "request_context_budget_exceeded" && suspended.is_none() =>
             {
@@ -1592,7 +1701,8 @@ impl RunDriver {
                     return Err(error);
                 };
                 self.compact(run, timeout, None).await?;
-                render(&self.history, run.live())?
+                self.render_media(run.live(), &snapshot, options, fallback.as_ref(), None)
+                    .await?
             }
             result => result?,
         };
@@ -1600,6 +1710,50 @@ impl RunDriver {
             surface,
             projection,
         })
+    }
+
+    async fn render_media(
+        &mut self,
+        live: &LiveRun,
+        snapshot: &super::projection::Snapshot,
+        options: ProjectionOptions,
+        fallback: Option<&owlagent_model::OutputRequirement>,
+        suspended: Option<&Option<super::projection::ProjectionSelection>>,
+    ) -> Result<super::projection::RenderedProjection, SafeFailure> {
+        use super::projection::ProjectionMode;
+        use std::borrow::Cow;
+        let canonical = std::mem::replace(
+            &mut self.history,
+            CanonicalHistory {
+                scope: self.identity.history.clone(),
+                messages: Vec::new(),
+            },
+        );
+        let history = recovery::projected(&canonical).map_or(Cow::Borrowed(&canonical), Cow::Owned);
+        let media = self.project_media(live, history, suspended.is_some()).await;
+        let result = media.and_then(|media| {
+            if let Some(saved) = suspended
+                && saved.as_ref().and_then(|saved| saved.media_digest.as_ref())
+                    != media.digest.as_ref()
+            {
+                return Err(super::projection::invalid("suspended_media_changed"));
+            }
+            let mode = suspended.map_or(ProjectionMode::Fresh, |saved| {
+                ProjectionMode::Resume(saved.as_ref())
+            });
+            let mut projection = snapshot.render(
+                &media.history,
+                &live.model.profile,
+                options,
+                fallback,
+                live.request_context.as_deref(),
+                mode,
+            )?;
+            projection.selection.media_digest = media.digest;
+            Ok(projection)
+        });
+        self.history = canonical;
+        result
     }
 
     pub(super) async fn request_snapshot(
@@ -1925,7 +2079,8 @@ fn public_history(history: &CanonicalHistory) -> CanonicalHistory {
             (response.status != ResponseStatus::InterruptedPrefix || !parts.is_empty())
                 .then(|| Message::Response(ModelResponse {
                     id: response.id.clone(), provider_response_id: None, status: response.status,
-                    parts, annotations: BTreeMap::new(),
+                    parts, annotations: response.annotations.get(super::media::NATIVE_IMAGES_ANNOTATION)
+                        .map_or_default(|value| BTreeMap::from([(super::media::NATIVE_IMAGES_ANNOTATION.into(), value.clone())])),
                 }))
         }
         Message::Request(request) => Some(Message::Request(ModelRequest {

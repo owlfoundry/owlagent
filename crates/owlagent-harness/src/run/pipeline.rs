@@ -360,7 +360,7 @@ impl RunDriver {
             .deadline
             .map_or(review_deadline, |deadline| deadline.min(review_deadline));
         let reason = NewGenerationReason::Review;
-        let binding = self.generation_binding(live);
+        let binding = self.generation_binding(&live.model);
         let context = measure(&prepared, &super::projection::Sidecar::new());
         let issue_base = self.issues.len();
         self.reporting.resume();
@@ -513,6 +513,17 @@ pub(super) fn review_environment(
     target: &Target,
     arguments: &Value,
 ) -> Result<Option<ReviewedOperation>, SafeFailure> {
+    if let Some(import) = &target.candidate.tool.object_import
+        && let Some(args) = import.arguments(arguments)?
+    {
+        let environment = live
+            .environment_for(&target.candidate.owner)
+            .ok_or_else(|| EnvironmentError::Denied.safe())?;
+        return EnvironmentCall::import(import.clone(), args)
+            .review(environment)
+            .map(Some)
+            .map_err(|error| error.safe());
+    }
     let Some(action) = target.candidate.tool.environment_action() else {
         return Ok(None);
     };
@@ -895,10 +906,22 @@ pub(super) fn failed_error(call: &CallKey, mut error: SafeFailure) -> CallReply 
     returned(call.clone(), CallDisposition::Failed(error))
 }
 
+#[cfg(feature = "browser")]
+fn result_annotations(result: &ToolResult) -> BTreeMap<String, Value> {
+    match result {
+        ToolResult::Browser(output, _) => super::media::browser_geometry(output),
+        _ => BTreeMap::new(),
+    }
+}
+
 fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> EffectEvidence {
     let succeeded = EffectDisposition::Terminal {
         outcome: TerminalEffectOutcome::Succeeded,
     };
+    #[cfg(feature = "browser")]
+    let annotations = result_annotations(&result);
+    #[cfg(not(feature = "browser"))]
+    let annotations = BTreeMap::new();
     let (effect, mut disposition, content) = match result {
         #[cfg(feature = "browser")]
         ToolResult::Browser(output, max_result_bytes) => {
@@ -945,6 +968,17 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
         ToolResult::Succeeded(Err(error)) => {
             (succeeded, CallDisposition::Failed(error), Vec::new())
         }
+        ToolResult::Partial(error, content) => (
+            EffectDisposition::Terminal {
+                outcome: TerminalEffectOutcome::Failed,
+            },
+            CallDisposition::Failed(error),
+            if encoded.permits_disclosure(&content) {
+                content
+            } else {
+                Vec::new()
+            },
+        ),
         ToolResult::Failed(error) => match error.effect {
             Some(EffectDisposition::Dispatched | EffectDisposition::UnknownEffect) => {
                 return EffectEvidence::operation(EffectDisposition::UnknownEffect);
@@ -970,7 +1004,7 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
             call,
             disposition,
             content,
-            annotations: BTreeMap::new(),
+            annotations,
         }))),
     }
 }

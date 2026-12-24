@@ -222,7 +222,9 @@ impl<D: Any + Send + Sync> Tool<D> {
                         match invoke(deps, typed, cancel).await {
                             Ok(result) => {
                                 ToolResult::Succeeded(project(result).and_then(|content| {
-                                    if crate::json_size::compact_bytes(&content, cap).is_none() {
+                                    if crate::json_size::compact_content_bytes(&content, cap)
+                                        .is_none()
+                                    {
                                         return Err(result_failure());
                                     }
                                     Ok(content)
@@ -246,6 +248,7 @@ impl<D: Any + Send + Sync> Tool<D> {
                 declaration,
                 dependencies,
                 fields: fields.is_some(),
+                object_import: None,
                 implementation: Implementation::Local {
                     validate: Arc::new(validate),
                     defer_when: None,
@@ -312,6 +315,7 @@ impl<D: Any + Send + Sync> Tool<D> {
             erased: RegisteredTool {
                 declaration,
                 fields: false,
+                object_import: None,
                 dependencies: None,
                 implementation: Implementation::External { contract, delivery },
                 redact: Arc::new(|_| Value::Null),
@@ -336,6 +340,7 @@ impl Toolset {
             declaration,
             dependencies: None,
             fields: false,
+            object_import: None,
             implementation: Implementation::Browser(browser),
             redact: Arc::new(crate::capability::browser::review_arguments),
         });
@@ -389,6 +394,7 @@ pub(crate) struct RegisteredTool {
     pub(crate) declaration: ToolDeclaration,
     pub(crate) dependencies: Option<TypeId>,
     pub(crate) fields: bool,
+    pub(crate) object_import: Option<crate::capability::objects::ObjectImport>,
     implementation: Implementation,
     pub(crate) redact: Arc<Redact>,
 }
@@ -422,6 +428,7 @@ impl RegisteredTool {
             declaration,
             dependencies: None,
             fields: false,
+            object_import: None,
             implementation: Implementation::DesktopBatch,
             redact: Arc::new(|_| Value::Null),
         }
@@ -442,6 +449,7 @@ impl RegisteredTool {
             declaration,
             dependencies: None,
             fields: false,
+            object_import: None,
             implementation: Implementation::Environment {
                 action,
                 shell_review,
@@ -557,6 +565,7 @@ pub(crate) enum ToolResult {
     #[cfg(feature = "browser")]
     Browser(crate::browser::BrowserOutput, usize),
     Succeeded(Result<Vec<Content>, SafeFailure>),
+    Partial(SafeFailure, Vec<Content>),
     Failed(SafeFailure),
 }
 

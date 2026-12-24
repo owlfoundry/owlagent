@@ -1,0 +1,1280 @@
+use bytes::Bytes;
+use owlagent_core::{BytesValue, Content, MediaSource, RequestPart};
+use serde_json::json;
+
+use super::bindings::{LiveRun, interrupted};
+use crate::capability::objects::BoundObjects;
+
+const CAPTURE_ANNOTATION: &str = "owlagent.object_capture";
+
+pub(super) async fn capture_inputs(live: &LiveRun, parts: &mut [RequestPart]) {
+    if let Some(bound) = &live.object_capture {
+        for part in parts {
+            if let RequestPart::UserInput {
+                content,
+                annotations,
+                ..
+            } = part
+            {
+                // Steering compares the original submission content, including on restore.
+                let captured = capture_values(live, bound, content).await;
+                if !captured.is_empty() {
+                    annotations.insert(CAPTURE_ANNOTATION.into(), json!(captured));
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn capture_content(
+    live: &LiveRun,
+    bound: &BoundObjects,
+    content: &mut Vec<Content>,
+) -> bool {
+    let captured = capture_values(live, bound, content).await;
+    let changed = !captured.is_empty();
+    for (index, value) in captured.into_iter().rev() {
+        content.insert(index + 1, capture_metadata(value));
+    }
+    changed
+}
+
+async fn capture_values(
+    live: &LiveRun,
+    bound: &BoundObjects,
+    content: &[Content],
+) -> BTreeMap<usize, Value> {
+    let mut captured = BTreeMap::new();
+    for (index, content) in content.iter().enumerate() {
+        let Some((mime, source)) = native_source(content) else {
+            continue;
+        };
+        let MediaSource::Bytes(BytesValue::Inline(bytes)) = source else {
+            continue;
+        };
+        let result = tokio::select! {
+            biased;
+            error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(error),
+            result = bound.put(bytes.clone(), mime, None) => result.and_then(|info| bound.publish(&info)),
+        };
+        let value =
+            result.unwrap_or_else(|error| json!({"status":"unavailable", "reason":error.code}));
+        captured.insert(index, value);
+    }
+    captured
+}
+
+fn capture_metadata(value: Value) -> Content {
+    Content::Structured {
+        role: CAPTURE_ANNOTATION.into(),
+        value,
+    }
+}
+
+fn native_source(content: &Content) -> Option<(&str, &MediaSource)> {
+    match content {
+        Content::Image {
+            media_type, source, ..
+        }
+        | Content::Document {
+            media_type, source, ..
+        }
+        | Content::Audio {
+            media_type, source, ..
+        }
+        | Content::Video {
+            media_type, source, ..
+        } => Some((media_type, source)),
+        _ => None,
+    }
+}
+
+fn inline(source: &MediaSource) -> Option<&Bytes> {
+    match source {
+        MediaSource::Bytes(BytesValue::Inline(bytes)) => Some(bytes),
+        _ => None,
+    }
+}
+
+mod raster;
+mod save;
+
+pub(super) use save::{KEY as NATIVE_IMAGES_ANNOTATION, needs_native_save, output_digest};
+
+const GEOMETRY_ANNOTATION: &str = "owlagent.media_geometry";
+
+#[cfg(feature = "browser")]
+pub(super) fn browser_geometry(output: &crate::browser::BrowserOutput) -> BTreeMap<String, Value> {
+    if output.jpeg.is_some()
+        && output.value["clip"].is_object()
+        && output.value["viewport"].is_object()
+        && output.value["visual_action"] == true
+    {
+        BTreeMap::from([(GEOMETRY_ANNOTATION.into(), json!("browser"))])
+    } else {
+        BTreeMap::new()
+    }
+}
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+use owlagent_core::{
+    CanonicalHistory, Message, ModelRequest, ResponseId, ResponsePart, SafeFailure,
+};
+use owlagent_model::{
+    GenerationPath, ModelProfile, NewGenerationReason, ProjectionOptions, Support,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use tokio::sync::Semaphore;
+
+use super::{
+    bindings::check_running,
+    driver::RunDriver,
+    generation::{GenerationEnd, GenerationPurpose, usage_limit},
+};
+use crate::capability::media::{
+    MediaDisclosureRequest, MediaKind, MediaProfileOverride, MediaProjection, checked_url,
+    media_error, youtube,
+};
+use raster::{Geometry, encoded_size};
+
+const DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+const IMAGE_BYTES: usize = 100 * 1024 * 1024;
+const TEXT_BYTES: usize = 64 * 1024;
+const MODALITY_ENCODED: usize = 10 * 1024 * 1024;
+static RASTER_WORK: Semaphore = Semaphore::const_new(2);
+
+#[derive(Default)]
+pub(super) struct MediaState {
+    pub(super) accepted_at: Option<(ResponseId, OffsetDateTime)>,
+    descriptions: BTreeMap<(String, String), String>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Position(usize, usize, usize);
+
+struct Item {
+    position: Position,
+    value: Content,
+    kind: MediaKind,
+    geometry: Geometry,
+    required: bool,
+}
+
+impl Item {
+    fn mime_source(&self) -> (&str, &MediaSource) {
+        native_source(&self.value).expect("media item")
+    }
+
+    fn omit(
+        &mut self,
+        policy: &MediaProjection,
+        code: &'static str,
+        notice: &'static str,
+    ) -> Result<(), SafeFailure> {
+        if self.required || self.geometry != Geometry::Ordinary || !policy.content.lossy {
+            return Err(media_error(code));
+        }
+        self.value = Content::Text(notice.into());
+        Ok(())
+    }
+}
+
+pub(super) struct MediaRequest<'a> {
+    pub(super) history: Cow<'a, CanonicalHistory>,
+    pub(super) digest: Option<String>,
+}
+
+impl RunDriver {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pre-model phases are intentionally ordered in one pipeline"
+    )]
+    pub(super) async fn project_media<'a>(
+        &mut self,
+        live: &LiveRun,
+        history: Cow<'a, CanonicalHistory>,
+        resumed: bool,
+    ) -> Result<MediaRequest<'a>, SafeFailure> {
+        let mut history = history;
+        let mut edits_digest = Sha256::new();
+        let captured = live.object_capture.is_some()
+            && project_input_captures(&mut history, &mut edits_digest);
+        let Some(policy) = &live.media_projection else {
+            return Ok(MediaRequest {
+                history,
+                digest: captured.then(|| hex::encode(edits_digest.finalize())),
+            });
+        };
+        owlagent_core::validate_history(&history.scope, &history, &BTreeSet::new(), None)
+            .map_err(|_| media_error("media_history_invalid"))?;
+        self.project_cold(&mut history, policy, &mut edits_digest);
+        let mut items = media_items(&history);
+        let mut attempted = 0;
+        for item in items.iter_mut().rev() {
+            let (mime, source) = item.mime_source();
+            if let MediaSource::Url(raw) = source {
+                checked_url(raw, live.configuration.limits().allowed_hosts.as_ref())?;
+            }
+            let mime_for_route = if item.kind == MediaKind::Audio {
+                audio_alias(mime).map_or(mime, |(mime, _)| mime)
+            } else {
+                mime
+            };
+            let (transport, format) = support(
+                item.kind,
+                mime_for_route,
+                source,
+                &live.model.profile,
+                &policy.profile,
+            );
+            if transport != Support::No && format != Support::No {
+                continue;
+            }
+            if item.geometry == Geometry::Ordinary
+                && attempted < 4
+                && let Some(fallback) = &policy.file_understanding
+            {
+                attempted += 1;
+                if let Some(bytes) = inline(source) {
+                    let mime = mime.to_owned();
+                    let replacement = if mime.starts_with("text/") {
+                        (bytes.len() <= TEXT_BYTES)
+                            .then(|| std::str::from_utf8(bytes).ok())
+                            .flatten()
+                            .map(ToOwned::to_owned)
+                    } else if bytes.len()
+                        <= if item.kind == MediaKind::Image {
+                            IMAGE_BYTES
+                        } else {
+                            DOCUMENT_BYTES
+                        }
+                        && (item.kind != MediaKind::Document || mime == "application/pdf")
+                    {
+                        if resumed {
+                            return Err(media_error("suspended_media_reconstruction_required"));
+                        }
+                        self.read_file(
+                            live,
+                            item.kind,
+                            &mime,
+                            &fallback.intent,
+                            item.value.clone(),
+                            bytes,
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                    if let Some(description) = replacement {
+                        item.value = Content::Structured {
+                            role: "owlagent.file_understanding".into(),
+                            value: json!({"description":description, "media_type":mime,"sha256":hex::encode(Sha256::digest(bytes))}),
+                        };
+                        continue;
+                    }
+                }
+            }
+            item.omit(
+                policy,
+                "media_unsupported",
+                "[Media is unsupported by the serving model.]",
+            )?;
+        }
+        content_limits(&mut items, policy)?;
+        audio_video(&mut items, live, policy)?;
+        let images = if let Some(limits) = &policy.images {
+            let jobs: Vec<_> = items
+                .iter()
+                .filter_map(|item| {
+                    let Content::Image {
+                        media_type,
+                        source,
+                        detail,
+                    } = &item.value
+                    else {
+                        return None;
+                    };
+                    let bytes = inline(source)?.clone();
+                    Some((
+                        item.position,
+                        bytes,
+                        media_type.clone(),
+                        detail.clone(),
+                        item.geometry,
+                    ))
+                })
+                .collect();
+            if jobs.is_empty() {
+                BTreeMap::new()
+            } else {
+                let limits = limits.clone();
+                let output = (
+                    image_type_allowed(live, policy, "image/png"),
+                    image_type_allowed(live, policy, "image/jpeg"),
+                );
+                tokio::select! {
+                    biased;
+                    error = interrupted(&live.cancellation, live.configuration.limits().deadline) => return Err(error),
+                    result = async move {
+                        let permit = RASTER_WORK.acquire().await.expect("process raster semaphore");
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            jobs.into_iter().filter_map(|(position, bytes, mime, detail, geometry)| {
+                                match raster::prepare(&bytes, &mime, geometry, &limits, output) {
+                                    Ok(Some(images)) => Some((position, Ok(images.into_iter().map(|(mime, data)| Content::Image {
+                                        media_type: mime.into(), source: MediaSource::Bytes(BytesValue::Inline(data)), detail: detail.clone(),
+                                    }).collect::<Vec<_>>()))),
+                                    Ok(None) => None,
+                                    Err(error) => Some((position, Err(error))),
+                                }
+                            }).collect::<BTreeMap<_, _>>()
+                        }).await
+                    } => result.map_err(|_| media_error("image_worker_failed"))?,
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
+        apply_media(&mut history, items, images, live, policy, &mut edits_digest)?;
+        Ok(MediaRequest {
+            history,
+            digest: Some(hex::encode(edits_digest.finalize())),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one auxiliary admission and reporting boundary"
+    )]
+    async fn read_file(
+        &mut self,
+        live: &LiveRun,
+        kind: MediaKind,
+        mime: &str,
+        intent: &str,
+        content: Content,
+        bytes: &Bytes,
+    ) -> Result<Option<String>, SafeFailure> {
+        let Some(reader) = live.file_media_understanding.get(&kind) else {
+            return Ok(None);
+        };
+        let hash = hex::encode(Sha256::digest(bytes));
+        let disclosure = || {
+            (reader.authorize)(
+                &live.identity,
+                MediaDisclosureRequest {
+                    kind,
+                    media_type: mime,
+                    digest: &hash,
+                    intent,
+                    route: &reader.model.profile.route,
+                },
+            )
+        };
+        let scope = disclosure()
+            .filter(|_| live.authorizes_model(&reader.model))
+            .ok_or_else(|| media_error("media_disclosure_denied"))?;
+        let identity = serde_json::to_vec(&(&hash, mime, intent, &reader.model.profile))
+            .map_err(|_| media_error("media_reader_identity_invalid"))?;
+        let key = (hex::encode(Sha256::digest(identity)), scope.clone());
+        if let Some(hit) = self.media.descriptions.get(&key) {
+            return Ok(Some(hit.clone()));
+        }
+        let input = CanonicalHistory {
+            scope: live.identity.history.clone(),
+            messages: vec![Message::Request(ModelRequest {
+                parts: vec![RequestPart::UserInput {
+                    input: owlagent_core::InputKey {
+                        source: owlagent_core::InputSource::new("owlagent.media"),
+                        input_id: owlagent_core::InputId::new(uuid::Uuid::new_v4().to_string()),
+                    },
+                    content: vec![Content::Text(intent.into()), content],
+                    annotations: BTreeMap::new(),
+                }],
+                annotations: BTreeMap::new(),
+            })],
+        };
+        let prepared = owlagent_model::prepare(
+            &input,
+            &reader.model.profile,
+            ProjectionOptions {
+                requested_id: reader.model.selector.id.clone(),
+                ..Default::default()
+            },
+        );
+        let Ok(prepared) = prepared else {
+            return Ok(None);
+        };
+        let binding = self.generation_binding(&reader.model);
+        let before = self.issues.len();
+        self.reporting.resume();
+        let deadline = tokio::time::Instant::now().into_std() + Duration::from_secs(30);
+        let deadline = live
+            .configuration
+            .limits()
+            .deadline
+            .map_or(deadline, |run| run.min(deadline));
+        let reason = NewGenerationReason::Media;
+        let current_disclosure = || disclosure().as_deref() == Some(&scope);
+        let generation = Box::pin(self.generate(
+            live,
+            binding,
+            reason,
+            GenerationPath::NewGeneration(reason),
+            prepared,
+            None,
+            GenerationPurpose::Media {
+                model: &reader.model,
+                deadline,
+                disclose: &current_disclosure,
+            },
+        ))
+        .await;
+        self.report_usage(
+            &live.reporters,
+            live.configuration.requires_usage_reporting(),
+            generation.is_err(),
+        )
+        .await;
+        check_running(&live.cancellation, live.configuration.limits().deadline)?;
+        if let Some(issue) = self.issues[before..].iter().find(|issue| issue.required) {
+            return Err(issue.failure.clone());
+        }
+        if live
+            .configuration
+            .limits()
+            .budget
+            .exhausted(self.recovery.lock().totals())
+        {
+            return Err(usage_limit());
+        }
+        if disclosure().as_deref() != Some(&scope) || !live.authorizes_model(&reader.model) {
+            return Err(media_error("media_disclosure_denied"));
+        }
+        let candidate = match generation {
+            Ok(GenerationEnd::Complete(candidate, _))
+                if candidate.finish_reason == owlagent_model::FinishReason::Stop =>
+            {
+                candidate
+            }
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "generation_route_denied"
+                        | "generation_permit_denied"
+                        | "model_call_check_failed"
+                        | "usage_capacity_exceeded"
+                        | "usage_limit_exceeded"
+                ) =>
+            {
+                return Err(error);
+            }
+            _ => return Ok(None),
+        };
+        let description: String = candidate
+            .parts
+            .iter()
+            .filter_map(|part| {
+                if let ResponsePart::Content(Content::Text(text)) = part {
+                    Some(text.chars())
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .take(16_384)
+            .collect();
+        if description.trim().is_empty() {
+            return Ok(None);
+        }
+        if self.media.descriptions.len() < 64 {
+            self.media.descriptions.insert(key, description.clone());
+        }
+        Ok(Some(description))
+    }
+
+    fn project_cold(
+        &self,
+        history: &mut Cow<'_, CanonicalHistory>,
+        policy: &MediaProjection,
+        digest: &mut Sha256,
+    ) {
+        let (Some(filter), Some((id, at))) = (&policy.cold_start, &self.media.accepted_at) else {
+            return;
+        };
+        let elapsed = OffsetDateTime::now_utc() - *at;
+        if elapsed.is_negative() || elapsed.unsigned_abs() < filter.idle {
+            return;
+        }
+        let changes = cold_changes(history, id, filter.max_string_chars);
+        apply_changes(history, changes, digest);
+    }
+}
+
+fn project_input_captures(history: &mut Cow<'_, CanonicalHistory>, digest: &mut Sha256) -> bool {
+    let mut inserts = BTreeMap::new();
+    for (i, message) in history.messages.iter().enumerate() {
+        let Message::Request(request) = message else {
+            continue;
+        };
+        for (j, part) in request.parts.iter().enumerate() {
+            let RequestPart::UserInput {
+                content,
+                annotations,
+                ..
+            } = part
+            else {
+                continue;
+            };
+            let Some(captured) = annotations
+                .get(CAPTURE_ANNOTATION)
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (index, value) in captured {
+                if let Ok(k) = index.parse::<usize>()
+                    && content.get(k).and_then(native_source).is_some()
+                {
+                    inserts.insert(Position(i, j, k), capture_metadata(value.clone()));
+                }
+            }
+        }
+    }
+    let changed = !inserts.is_empty();
+    for (position @ Position(i, j, k), metadata) in inserts.into_iter().rev() {
+        digest_change(digest, position, std::slice::from_ref(&metadata));
+        let Message::Request(request) = &mut history.to_mut().messages[i] else {
+            unreachable!()
+        };
+        let RequestPart::UserInput {
+            content,
+            annotations,
+            ..
+        } = &mut request.parts[j]
+        else {
+            unreachable!()
+        };
+        annotations.remove(CAPTURE_ANNOTATION);
+        content.insert(k + 1, metadata);
+    }
+    changed
+}
+
+fn cold_changes(
+    history: &CanonicalHistory,
+    id: &ResponseId,
+    max: usize,
+) -> BTreeMap<Position, Vec<Content>> {
+    let Some((last, Message::Response(response))) = history
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, message)| matches!(message, Message::Response(_)))
+    else {
+        return BTreeMap::new();
+    };
+    if &response.id != id {
+        return BTreeMap::new();
+    }
+    let mut replacements = BTreeMap::new();
+    for (i, message) in history.messages[..last].iter().enumerate() {
+        let Message::Request(request) = message else {
+            continue;
+        };
+        for (j, part) in request.parts.iter().enumerate() {
+            let RequestPart::ToolReturn(reply) = part else {
+                continue;
+            };
+            if reply
+                .annotations
+                .get("owlagent.cold_start")
+                .and_then(Value::as_str)
+                == Some("preserve")
+            {
+                continue;
+            }
+            for (k, content) in reply.content.iter().enumerate() {
+                if let Some(clipped) = cold_leaf(content, max) {
+                    replacements.insert(Position(i, j, k), vec![clipped]);
+                }
+            }
+        }
+    }
+    replacements
+}
+
+fn cold_leaf(content: &Content, max: usize) -> Option<Content> {
+    fn shorten(text: &mut String, max: usize) -> bool {
+        if let Some((index, _)) = text.char_indices().nth(max) {
+            text.truncate(index);
+            text.push_str("… [cold tool result shortened]");
+            return true;
+        }
+        false
+    }
+    fn walk(value: &mut Value, max: usize) {
+        match value {
+            Value::String(text) => {
+                shorten(text, max);
+            }
+            Value::Array(values) => values.iter_mut().for_each(|child| walk(child, max)),
+            Value::Object(values) => values.values_mut().for_each(|child| walk(child, max)),
+            _ => (),
+        }
+    }
+    fn needs(value: &Value, max: usize) -> bool {
+        match value {
+            Value::String(text) => text.char_indices().nth(max).is_some(),
+            Value::Array(values) => values.iter().any(|value| needs(value, max)),
+            Value::Object(values) => values.values().any(|value| needs(value, max)),
+            _ => false,
+        }
+    }
+    match content {
+        Content::Text(text) if text.char_indices().nth(max).is_some() => {
+            let mut text = text.clone();
+            shorten(&mut text, max);
+            Some(Content::Text(text))
+        }
+        Content::Structured { role, value } if needs(value, max) => {
+            let mut value = value.clone();
+            walk(&mut value, max);
+            Some(Content::Structured {
+                role: role.clone(),
+                value,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn support(
+    kind: MediaKind,
+    mime: &str,
+    source: &MediaSource,
+    profile: &ModelProfile,
+    overrides: &MediaProfileOverride,
+) -> (Support, Support) {
+    let caps = &profile.capabilities;
+    let (types, limits) = match kind {
+        MediaKind::Image => (&caps.image_mime, &overrides.image),
+        MediaKind::Document => (&caps.document_mime, &overrides.document),
+        MediaKind::Audio => (&caps.audio_mime, &overrides.audio),
+        MediaKind::Video => (&caps.video_mime, &overrides.video),
+    };
+    let transport = match source {
+        MediaSource::Bytes(_) => caps.media_bytes,
+        MediaSource::Url(_) => caps.media_url,
+    };
+    let transport = if limits.support == Some(Support::No) {
+        Support::No
+    } else {
+        transport
+    };
+    let format = if limits
+        .mime_types
+        .as_ref()
+        .is_some_and(|types| !types.contains(mime))
+    {
+        Support::No
+    } else {
+        types.as_ref().map_or(Support::Unknown, |types| {
+            if types.contains(mime) {
+                Support::Yes
+            } else {
+                Support::No
+            }
+        })
+    };
+    (transport, format)
+}
+
+fn media_items(history: &CanonicalHistory) -> Vec<Item> {
+    let mut items = Vec::new();
+    let mut calls = BTreeMap::new();
+    for (i, message) in history.messages.iter().enumerate() {
+        let mut add = |j, k, content: &Content, geometry, required| {
+            let kind = match content {
+                Content::Image { .. } => MediaKind::Image,
+                Content::Audio { .. } => MediaKind::Audio,
+                Content::Video { .. } => MediaKind::Video,
+                Content::Document { .. } => MediaKind::Document,
+                _ => return,
+            };
+            items.push(Item {
+                position: Position(i, j, k),
+                value: content.clone(),
+                kind,
+                geometry,
+                required,
+            });
+        };
+        match message {
+            Message::Request(request) => {
+                for (j, part) in request.parts.iter().enumerate() {
+                    let (content, geometry, required) = match part {
+                        RequestPart::ToolReturn(reply) => (
+                            &reply.content,
+                            screenshot(calls.get(&reply.call).copied(), &reply.annotations),
+                            false,
+                        ),
+                        RequestPart::Instructions { content, .. } => {
+                            (content, Geometry::Ordinary, true)
+                        }
+                        RequestPart::UserInput { content, .. }
+                        | RequestPart::RetryPrompt { content, .. } => {
+                            (content, Geometry::Ordinary, false)
+                        }
+                        RequestPart::Continuation { context, .. } => {
+                            (context, Geometry::Ordinary, true)
+                        }
+                    };
+                    for (k, value) in content.iter().enumerate() {
+                        add(j, k, value, geometry, required);
+                    }
+                }
+            }
+            Message::Response(response) => {
+                for (j, part) in response.parts.iter().enumerate() {
+                    match part {
+                        ResponsePart::Content(content) => {
+                            add(j, 0, content, Geometry::Ordinary, false);
+                        }
+                        ResponsePart::ToolCall(call) => {
+                            calls.insert(call.key.clone(), call.tool_name.as_str());
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+fn screenshot(tool: Option<&str>, annotations: &BTreeMap<String, Value>) -> Geometry {
+    if tool.is_none() {
+        return Geometry::Ordinary;
+    }
+    match annotations.get(GEOMETRY_ANNOTATION).and_then(Value::as_str) {
+        Some("browser") => Geometry::Browser,
+        Some("pixel") => Geometry::Pixel,
+        _ if tool == Some("computer_observe") => Geometry::Pixel,
+        _ => Geometry::Ordinary,
+    }
+}
+
+fn content_limits(items: &mut [Item], policy: &MediaProjection) -> Result<(), SafeFailure> {
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    for item in items.iter_mut().rev() {
+        let Some((_, source)) = native_source(&item.value) else {
+            continue;
+        };
+        let len = inline(source).map_or(0, Bytes::len);
+        if policy
+            .content
+            .accepted_media
+            .as_ref()
+            .is_some_and(|accepted| !accepted.contains(&item.kind))
+            || policy
+                .content
+                .max_media_items
+                .is_some_and(|max| count >= max)
+            || policy
+                .content
+                .max_binary_bytes
+                .is_some_and(|max| len.saturating_add(bytes) > max)
+        {
+            item.omit(
+                policy,
+                "content_media_limit",
+                "[Media omitted under the serving content limit.]",
+            )?;
+        } else {
+            count += 1;
+            bytes = bytes.saturating_add(len);
+        }
+    }
+    Ok(())
+}
+
+fn audio_video(
+    items: &mut [Item],
+    live: &LiveRun,
+    policy: &MediaProjection,
+) -> Result<(), SafeFailure> {
+    let mut audio = MODALITY_ENCODED;
+    for item in items.iter_mut().rev() {
+        let Content::Audio {
+            media_type,
+            source,
+            format,
+            ..
+        } = &mut item.value
+        else {
+            continue;
+        };
+        if let Some((mime, codec)) = audio_alias(media_type) {
+            *media_type = mime.into();
+            *format = Some(codec.into());
+        }
+        if let Some(size) = inline(source)
+            .map(|bytes| encoded_size(bytes.len()))
+            .filter(|size| *size <= audio)
+        {
+            audio -= size;
+        } else {
+            item.omit(
+                policy,
+                "audio_input_limit",
+                "[Audio is unavailable as input; acquire direct audio URLs with read_media_url.]",
+            )?;
+        }
+    }
+    let mut video = MODALITY_ENCODED;
+    for item in items {
+        let Content::Video { source, .. } = &item.value else {
+            continue;
+        };
+        match source {
+            MediaSource::Url(raw)
+                if live.configuration.limits().allowed_hosts.is_none()
+                    && policy.profile.youtube == Support::Yes
+                    && youtube(&checked_url(raw, None)?) => {}
+            _ => {
+                if let Some(size) = inline(source)
+                    .map(|bytes| encoded_size(bytes.len()))
+                    .filter(|size| *size <= video)
+                {
+                    video -= size;
+                } else {
+                    item.omit(policy, "video_input_limit", "[Video is unavailable as input; acquire direct video URLs with read_media_url.]")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn audio_alias(mime: &str) -> Option<(&'static str, &'static str)> {
+    match mime.to_ascii_lowercase().as_str() {
+        "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => Some(("audio/wav", "wav")),
+        "audio/mpeg" | "audio/mp3" | "audio/x-mp3" => Some(("audio/mpeg", "mpeg")),
+        "audio/ogg" | "application/ogg" => Some(("audio/ogg", "ogg")),
+        "audio/flac" | "audio/x-flac" => Some(("audio/flac", "flac")),
+        "audio/aiff" | "audio/x-aiff" => Some(("audio/aiff", "aiff")),
+        "audio/aac" | "audio/x-aac" => Some(("audio/aac", "aac")),
+        "audio/mp4" | "audio/x-m4a" => Some(("audio/mp4", "mp4")),
+        "audio/webm" => Some(("audio/webm", "webm")),
+        _ => None,
+    }
+}
+
+fn image_type_allowed(live: &LiveRun, policy: &MediaProjection, mime: &str) -> bool {
+    let source = MediaSource::Bytes(BytesValue::Inline(Bytes::new()));
+    support(
+        MediaKind::Image,
+        mime,
+        &source,
+        &live.model.profile,
+        &policy.profile,
+    ) == (Support::Yes, Support::Yes)
+}
+
+fn apply_media(
+    history: &mut Cow<'_, CanonicalHistory>,
+    items: Vec<Item>,
+    mut images: BTreeMap<Position, Result<Vec<Content>, SafeFailure>>,
+    live: &LiveRun,
+    policy: &MediaProjection,
+    digest: &mut Sha256,
+) -> Result<(), SafeFailure> {
+    let mut projected = Vec::with_capacity(items.len());
+    for mut item in items {
+        let replacement = match images.remove(&item.position) {
+            Some(Ok(images)) => images,
+            Some(Err(error)) => {
+                if item.required || item.geometry != Geometry::Ordinary || !policy.content.lossy {
+                    return Err(error);
+                }
+                vec![Content::Text(
+                    "[Image could not be decoded or exceeds serving limits.]".into(),
+                )]
+            }
+            None => vec![std::mem::replace(
+                &mut item.value,
+                Content::Text(String::new()),
+            )],
+        };
+        projected.push((item, replacement));
+    }
+    if let Some(filter) = &policy.images {
+        evict_images(
+            &mut projected,
+            filter.max_images.min(20),
+            policy.content.lossy,
+        )?;
+    }
+    recheck_content_limits(&mut projected, policy)?;
+    let mut changes = BTreeMap::new();
+    for (item, list) in projected {
+        for child in &list {
+            if let Some((mime, source)) = native_source(child) {
+                if support(
+                    item.kind,
+                    mime,
+                    source,
+                    &live.model.profile,
+                    &policy.profile,
+                ) != (Support::Yes, Support::Yes)
+                {
+                    return Err(media_error("media_route_unsupported"));
+                }
+                if matches!(source, MediaSource::Bytes(BytesValue::Ref(_))) {
+                    return Err(media_error("media_unresolved"));
+                }
+            }
+        }
+        if list.len() != 1 || content_at(history, item.position) != list.first() {
+            if !permits_replay_edit(history, item.position, list.len()) {
+                return Err(media_error("media_replay_protected"));
+            }
+            changes.insert(item.position, list);
+        }
+    }
+    apply_changes(history, changes, digest);
+    Ok(())
+}
+
+fn evict_images(
+    projected: &mut [(Item, Vec<Content>)],
+    max: usize,
+    lossy: bool,
+) -> Result<(), SafeFailure> {
+    let eligible = |item: &Item| lossy && !item.required && item.geometry == Geometry::Ordinary;
+    let (total, ordinary) =
+        projected
+            .iter()
+            .fold((0usize, 0usize), |(total, ordinary), (item, parts)| {
+                let count = parts
+                    .iter()
+                    .filter(|part| matches!(part, Content::Image { .. }))
+                    .count();
+                (
+                    total + count,
+                    ordinary + if eligible(item) { count } else { 0 },
+                )
+            });
+    let excess = total.saturating_sub(max);
+    if excess > ordinary {
+        return Err(media_error("image_count_limit"));
+    }
+    let batch = max - max.saturating_mul(3).div_ceil(5) + 1;
+    let remove = excess.div_ceil(batch).saturating_mul(batch).min(ordinary);
+    let oldest = projected
+        .iter_mut()
+        .filter(|(item, _)| eligible(item))
+        .flat_map(|(_, parts)| parts)
+        .filter(|part| matches!(part, Content::Image { .. }));
+    for content in oldest.take(remove) {
+        *content = Content::Text("[Older image omitted under the image count limit.]".into());
+    }
+    Ok(())
+}
+
+fn permits_replay_edit(
+    history: &CanonicalHistory,
+    Position(i, j, _): Position,
+    size: usize,
+) -> bool {
+    let Message::Response(response) = &history.messages[i] else {
+        return true;
+    };
+    response
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ResponsePart::ThoughtSignature(part) => Some(part.associated_parts),
+            ResponsePart::OpaqueReplayArtifact(part) => Some(part.associated_parts),
+            _ => None,
+        })
+        .all(|range| j >= range.end as usize || (size == 1 && j < range.start as usize))
+}
+
+fn recheck_content_limits(
+    projected: &mut [(Item, Vec<Content>)],
+    policy: &MediaProjection,
+) -> Result<(), SafeFailure> {
+    let (mut count, mut bytes) = (0usize, 0usize);
+    for (item, list) in projected.iter_mut().rev() {
+        for content in list.iter_mut().rev() {
+            let Some((_, source)) = native_source(content) else {
+                continue;
+            };
+            let length = inline(source).map_or(0, Bytes::len);
+            if policy
+                .content
+                .max_media_items
+                .is_some_and(|max| count >= max)
+                || policy
+                    .content
+                    .max_binary_bytes
+                    .is_some_and(|max| bytes.saturating_add(length) > max)
+            {
+                if item.required || item.geometry != Geometry::Ordinary || !policy.content.lossy {
+                    return Err(media_error("content_media_limit"));
+                }
+                *content = Content::Text("[Media omitted under the serving content limit.]".into());
+            } else {
+                count += 1;
+                bytes = bytes.saturating_add(length);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn content_at(history: &CanonicalHistory, Position(i, j, k): Position) -> Option<&Content> {
+    match &history.messages[i] {
+        Message::Request(request) => match &request.parts[j] {
+            RequestPart::UserInput { content, .. }
+            | RequestPart::Instructions { content, .. }
+            | RequestPart::RetryPrompt { content, .. }
+            | RequestPart::Continuation {
+                context: content, ..
+            } => content.get(k),
+            RequestPart::ToolReturn(reply) => reply.content.get(k),
+        },
+        Message::Response(response) => match &response.parts[j] {
+            ResponsePart::Content(content) => Some(content),
+            _ => None,
+        },
+    }
+}
+
+fn apply_changes(
+    history: &mut Cow<'_, CanonicalHistory>,
+    changes: BTreeMap<Position, Vec<Content>>,
+    digest: &mut Sha256,
+) {
+    for (position @ Position(i, j, k), replacement) in changes.into_iter().rev() {
+        digest_change(digest, position, &replacement);
+        match &mut history.to_mut().messages[i] {
+            Message::Request(request) => {
+                let content = match &mut request.parts[j] {
+                    RequestPart::UserInput { content, .. }
+                    | RequestPart::Instructions { content, .. }
+                    | RequestPart::RetryPrompt { content, .. }
+                    | RequestPart::Continuation {
+                        context: content, ..
+                    } => content,
+                    RequestPart::ToolReturn(reply) => &mut reply.content,
+                };
+                content.splice(k..=k, replacement);
+            }
+            Message::Response(response) => {
+                response
+                    .parts
+                    .splice(j..=j, replacement.into_iter().map(ResponsePart::Content));
+            }
+        }
+    }
+}
+
+fn digest_change(digest: &mut Sha256, Position(i, j, k): Position, content: &[Content]) {
+    digest.update((i as u64).to_le_bytes());
+    digest.update((j as u64).to_le_bytes());
+    digest.update((k as u64).to_le_bytes());
+    for item in content {
+        if let Some((mime, source)) = native_source(item)
+            && let Some(bytes) = inline(source)
+        {
+            digest.update([0]);
+            digest.update(mime.as_bytes());
+            digest.update([0]);
+            digest.update(Sha256::digest(bytes));
+        } else {
+            digest.update(serde_json::to_vec(item).expect("model content serialization"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owlagent_core::{
+        CallDisposition, CallKey, HistoryScope, LineageId, ModelRequest, ModelResponse,
+        ResponseStatus, ThreadId, ToolReturnPart,
+    };
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn image_eviction_keeps_the_exact_correlated_protected_screenshots() {
+        use crate::browser::{BrowserOutput, Dispatch};
+        use owlagent_core::ToolCallPart;
+
+        for all_protected in [false, true] {
+            let id = ResponseId::new("screenshots");
+            let mut calls = Vec::new();
+            let mut replies = Vec::new();
+            for ordinal in 0..21 {
+                let key = CallKey {
+                    response_id: id.clone(),
+                    ordinal,
+                };
+                calls.push(ResponsePart::ToolCall(ToolCallPart {
+                    key: key.clone(),
+                    tool_name: if ordinal == 1 {
+                        "computer_observe"
+                    } else {
+                        "renamed_screenshot"
+                    }
+                    .into(),
+                    provider_call_id: None,
+                    arguments: None,
+                    annotations: BTreeMap::new(),
+                }));
+                let jpeg = Bytes::from_static(b"fixture pixels");
+                let output = BrowserOutput {
+                    value: json!({"clip":{"width":1},"viewport":{"width":1},"visual_action":ordinal != 0 || all_protected}),
+                    jpeg: Some(jpeg.clone()),
+                    dispatch: Dispatch::Dispatched,
+                };
+                let annotations = if ordinal == 1 {
+                    BTreeMap::new()
+                } else {
+                    browser_geometry(&output)
+                };
+                replies.push(RequestPart::ToolReturn(ToolReturnPart {
+                    call: key,
+                    disposition: CallDisposition::Returned,
+                    content: vec![Content::Image {
+                        media_type: "image/jpeg".into(),
+                        source: MediaSource::Bytes(BytesValue::Inline(jpeg)),
+                        detail: Some(ordinal.to_string()),
+                    }],
+                    annotations,
+                }));
+            }
+            let history = CanonicalHistory {
+                scope: HistoryScope {
+                    thread_id: ThreadId::new("thread"),
+                    lineage_id: LineageId::new("lineage"),
+                },
+                messages: vec![
+                    Message::Response(ModelResponse {
+                        id,
+                        parts: calls,
+                        status: ResponseStatus::Accepted,
+                        provider_response_id: None,
+                        annotations: BTreeMap::new(),
+                    }),
+                    Message::Request(ModelRequest {
+                        parts: replies,
+                        annotations: BTreeMap::new(),
+                    }),
+                ],
+            };
+            let mut projected: Vec<_> = media_items(&history)
+                .into_iter()
+                .map(|item| {
+                    let content = item.value.clone();
+                    (item, vec![content])
+                })
+                .collect();
+            assert!(projected[1].0.geometry == Geometry::Pixel);
+            assert!(projected[2].0.geometry == Geometry::Browser);
+            let result = evict_images(&mut projected, 20, true);
+            if all_protected {
+                assert_eq!(result.unwrap_err().code, "image_count_limit");
+            } else {
+                assert!(projected[0].0.geometry == Geometry::Ordinary);
+                result.unwrap();
+                let preserved: Vec<_> = projected
+                    .iter()
+                    .filter_map(|(_, parts)| match &parts[0] {
+                        Content::Image { detail, .. } => detail.as_ref().map(String::as_str),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    preserved,
+                    (1..21)
+                        .map(|ordinal| ordinal.to_string())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cold_start_protects_marked_and_unconsumed_replies() {
+        let data = Content::Structured {
+            role: "fixture".into(),
+            value: json!({"nested":["界界界", 33]}),
+        };
+        let reply = |ordinal, preserve| {
+            RequestPart::ToolReturn(ToolReturnPart {
+                call: CallKey {
+                    response_id: ResponseId::new("fixture"),
+                    ordinal,
+                },
+                disposition: CallDisposition::Returned,
+                content: vec![data.clone()],
+                annotations: if preserve {
+                    BTreeMap::from([("owlagent.cold_start".into(), json!("preserve"))])
+                } else {
+                    BTreeMap::new()
+                },
+            })
+        };
+        let request = |parts| {
+            Message::Request(ModelRequest {
+                parts,
+                annotations: BTreeMap::new(),
+            })
+        };
+        let recent = ResponseId::new("recent");
+        let history = CanonicalHistory {
+            scope: HistoryScope {
+                thread_id: ThreadId::new("thread"),
+                lineage_id: LineageId::new("lineage"),
+            },
+            messages: vec![
+                request(vec![reply(0, false), reply(1, true)]),
+                Message::Response(ModelResponse {
+                    id: recent.clone(),
+                    parts: vec![],
+                    status: ResponseStatus::Accepted,
+                    provider_response_id: None,
+                    annotations: BTreeMap::new(),
+                }),
+                request(vec![reply(2, false)]),
+            ],
+        };
+        let changes = cold_changes(&history, &recent, 1);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[&Position(0, 0, 0)],
+            [Content::Structured {
+                role: "fixture".into(),
+                value: json!({"nested":["界… [cold tool result shortened]", 33]})
+            }]
+        );
+        assert_eq!(content_at(&history, Position(0, 0, 0)), Some(&data));
+        assert_eq!(
+            cold_changes(&history, &ResponseId::new("stale"), 1).len(),
+            0
+        );
+    }
+}

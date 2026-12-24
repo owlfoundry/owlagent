@@ -14,6 +14,7 @@ mod event;
 pub(crate) mod execution;
 mod generation;
 mod lifecycle;
+mod media;
 mod output;
 mod pipeline;
 pub(crate) mod projection;

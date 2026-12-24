@@ -21,7 +21,8 @@ use time::OffsetDateTime;
 use super::{
     CleanupIssue, HarnessObservation,
     bindings::{
-        AdmissionState, GateExpectation, GenerationGate, LiveRun, check_running, interrupted,
+        AdmissionState, BoundModel, GateExpectation, GenerationGate, LiveRun, check_running,
+        interrupted,
     },
     driver::RunDriver,
     stream::next_model,
@@ -50,6 +51,11 @@ pub(super) enum GenerationPurpose<'a> {
     Realtime,
     Compaction {
         deadline: Instant,
+    },
+    Media {
+        model: &'a BoundModel,
+        deadline: Instant,
+        disclose: &'a (dyn Fn() -> bool + Sync),
     },
     Review {
         occurrence: &'a TargetOccurrence,
@@ -135,8 +141,17 @@ impl RunDriver {
             ledger: &recovery,
             admission: Mutex::new(AdmissionState::Unchecked),
         };
+        let (model, disclose) = match purpose {
+            GenerationPurpose::Media {
+                model, disclose, ..
+            } => (model, Some(disclose)),
+            _ => (&run.model, None),
+        };
+        validate_attribution(run, model)?;
         let gate = GenerationGate {
             run,
+            model,
+            disclose,
             usage: recovery.lock().totals(),
             expected: Some(&expected),
         };
@@ -154,7 +169,8 @@ impl RunDriver {
             #[cfg(feature = "realtime")]
             GenerationPurpose::Realtime => (&run.cancellation, run.configuration.limits().deadline),
             GenerationPurpose::Review { deadline, .. }
-            | GenerationPurpose::Compaction { deadline } => (&run.cancellation, Some(deadline)),
+            | GenerationPurpose::Compaction { deadline }
+            | GenerationPurpose::Media { deadline, .. } => (&run.cancellation, Some(deadline)),
         };
         // Drain contacts the producer after cancellation rather than dropping the owning future.
         let cancellation = CancellationToken::new();
@@ -184,11 +200,7 @@ impl RunDriver {
             &gate
         };
         let established = drain
-            .drive(
-                run.model
-                    .model
-                    .stream(request, admission, cancellation.clone()),
-            )
+            .drive(model.model.stream(request, admission, cancellation.clone()))
             .await;
         let mut model = match established {
             Ok(Ok(stream)) => stream,
@@ -647,8 +659,8 @@ impl RunDriver {
     }
 }
 
-pub(super) fn validate_attribution(run: &LiveRun) -> Result<(), SafeFailure> {
-    let route = &run.model.profile.route;
+pub(super) fn validate_attribution(run: &LiveRun, model: &BoundModel) -> Result<(), SafeFailure> {
+    let route = &model.profile.route;
     let origin = &route.origin;
     let fields = [
         Some(route.model_id.as_str()),
@@ -660,7 +672,7 @@ pub(super) fn validate_attribution(run: &LiveRun) -> Result<(), SafeFailure> {
         origin.model.as_deref(),
         origin.account.as_deref(),
         origin.session.as_deref(),
-        Some(run.configuration.model().id.as_str()),
+        Some(model.selector.id.as_str()),
         Some(run.identity.history.lineage_id.as_str()),
     ];
     if fields
@@ -698,9 +710,12 @@ fn new_record(
             GenerationPurpose::Realtime => ModelUsageSource::Realtime,
             GenerationPurpose::Compaction { .. } => ModelUsageSource::Compaction,
             GenerationPurpose::Review { .. } => ModelUsageSource::Review,
+            GenerationPurpose::Media { .. } => ModelUsageSource::MediaUnderstanding,
         },
         tool: match purpose {
-            GenerationPurpose::Primary(_) | GenerationPurpose::Compaction { .. } => None,
+            GenerationPurpose::Primary(_)
+            | GenerationPurpose::Compaction { .. }
+            | GenerationPurpose::Media { .. } => None,
             GenerationPurpose::Review { occurrence, .. } => Some(occurrence.clone()),
             #[cfg(feature = "realtime")]
             GenerationPurpose::Realtime => None,
@@ -770,7 +785,9 @@ fn review_admission_timed_out(
 ) -> bool {
     matches!(
         purpose,
-        GenerationPurpose::Review { .. } | GenerationPurpose::Compaction { .. }
+        GenerationPurpose::Review { .. }
+            | GenerationPurpose::Compaction { .. }
+            | GenerationPurpose::Media { .. }
     ) && interruption.is_some_and(|error| error.code == "run_deadline_elapsed")
 }
 

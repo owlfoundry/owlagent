@@ -25,7 +25,10 @@ pub use effect::{
     EffectEvidence, EffectGate, EffectIntent, EffectOwner, EffectPermit, EffectTarget, GateDecision,
 };
 pub use interaction::UserInteraction;
-pub use objects::{ObjectExport, ObjectExportAuthority, ObjectExportResolver, ObjectRefTools};
+pub use objects::{
+    ObjectExport, ObjectExportAuthority, ObjectExportResolver, ObjectRefTools,
+    ObjectReferencePublisher,
+};
 pub(crate) use ordering::CatalogBlocker;
 pub use ordering::{
     AdmissionKey, CatalogDependency, DependencyDecision, ExecutionEntry, ExecutionObligation,

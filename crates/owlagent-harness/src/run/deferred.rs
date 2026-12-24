@@ -354,6 +354,7 @@ impl RunDriver {
         &mut self,
         run: &mut EnteredRun,
     ) -> Result<StepEnd, SafeFailure> {
+        self.capture_reply_group(run.live()).await;
         let batch = self.deferred.as_ref().expect("nonempty deferred batch");
         let Some(FrontierEvidence::Interrupted {
             scope,

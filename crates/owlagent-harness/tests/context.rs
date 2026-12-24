@@ -926,3 +926,452 @@ async fn authorized_cache_settings_preserve_inheritance_and_explicit_off() {
         assert_eq!(settings.prompt_cache_retention, retention);
     }
 }
+
+#[tokio::test]
+async fn image_projection_evicts_in_nine_image_batches_without_changing_history() {
+    use bytes::Bytes;
+    use owlagent_core::{BytesValue, MediaSource};
+    use owlagent_harness::capability::media::{ContentFilter, ImageFilter, MediaProjection};
+    use owlagent_model::Support;
+    use std::io::Cursor;
+
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = Bytes::from(png.into_inner());
+    for (supplied, retained) in [(21, 12), (23, 14)] {
+        let mut profile = owlagent_model::testing::fixture_profile();
+        profile.capabilities.media_bytes = Support::Yes;
+        profile.capabilities.image_mime = Some(["image/png".into()].into());
+        let model = Arc::new(ScriptedModel::from_steps([turn()]).with_profile(profile));
+        let host = TestHost::new(model.clone());
+        let mut input = input("media");
+        input.content = (0..supplied)
+            .map(|index| Content::Image {
+                media_type: "image/png".into(),
+                source: MediaSource::Bytes(BytesValue::Inline(png.clone())),
+                detail: Some(index.to_string()),
+            })
+            .collect();
+        let result = agent()
+            .run(
+                (),
+                input,
+                host.checkpoint_bindings()
+                    .0
+                    .with_media_projection(MediaProjection {
+                        images: Some(ImageFilter::default()),
+                        content: ContentFilter {
+                            lossy: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.outcome.disposition(),
+            RunDisposition::Completed
+        ));
+        let received = model.received();
+        let messages = &received[0].0.history().messages;
+        let Message::Request(request) = &messages[0] else {
+            panic!("request")
+        };
+        let RequestPart::UserInput { content, .. } = &request.parts[0] else {
+            panic!("input")
+        };
+        let details: Vec<_> = content
+            .iter()
+            .filter_map(|item| match item {
+                Content::Image { detail, .. } => detail.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(details.len(), retained);
+        assert_eq!(details.first(), Some(&"9"));
+        let cut = host.checkpoints().head(&result.history.scope).unwrap();
+        let Message::Request(request) = &cut.state().history.messages[0] else {
+            panic!("canonical request")
+        };
+        let RequestPart::UserInput { content, .. } = &request.parts[0] else {
+            panic!("canonical input")
+        };
+        assert_eq!(content.len(), supplied);
+        assert!(
+            content
+                .iter()
+                .all(|part| matches!(part, Content::Image { .. }))
+        );
+    }
+}
+
+fn fixture_image(mime: &str, bytes: impl Into<bytes::Bytes>) -> Content {
+    Content::Image {
+        media_type: mime.into(),
+        source: owlagent_core::MediaSource::Bytes(owlagent_core::BytesValue::Inline(bytes.into())),
+        detail: None,
+    }
+}
+
+fn jpeg_route() -> owlagent_model::ModelProfile {
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.capabilities.media_bytes = owlagent_model::Support::Yes;
+    profile.capabilities.image_mime = Some(["image/jpeg".into()].into());
+    profile
+}
+
+#[tokio::test]
+async fn image_projection_uses_exif_and_rejects_a_large_declared_raster_before_dispatch() {
+    use owlagent_core::{BytesValue, MediaSource};
+    use owlagent_harness::capability::media::{ImageFilter, MediaProjection};
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::DynamicImage::new_rgb8(3, 2))
+        .unwrap();
+    let mut exif = jpeg.clone();
+    // APP1 with a little-endian TIFF IFD (Orientation tag, value 6).
+    let orientation = b"\xff\xe1\x00\x22Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00";
+    exif.splice(2..2, orientation.iter().copied());
+    let frame = jpeg
+        .windows(2)
+        .position(|window| window == [0xff, 0xc0])
+        .unwrap();
+    let dimension = 10_000u16.to_be_bytes();
+    jpeg[frame + 5..frame + 7].copy_from_slice(&dimension);
+    jpeg[frame + 7..frame + 9].copy_from_slice(&dimension);
+    for (bytes, bomb) in [(exif, false), (jpeg, true)] {
+        let model = Arc::new(ScriptedModel::from_steps([turn()]).with_profile(jpeg_route()));
+        let host = TestHost::new(model.clone());
+        let mut input = input("image");
+        input.content = vec![fixture_image("image/jpeg", bytes)];
+        let result = agent()
+            .run(
+                (),
+                input,
+                host.bindings().0.with_media_projection(MediaProjection {
+                    images: Some(ImageFilter::default()),
+                    ..Default::default()
+                }),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        let requests = model.received();
+        if bomb {
+            assert!(
+                matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "image_limit")
+            );
+            assert!(requests.is_empty());
+        } else {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+            let Message::Request(request) = &requests[0].0.history().messages[0] else {
+                panic!("request")
+            };
+            let RequestPart::UserInput { content, .. } = &request.parts[0] else {
+                panic!("input")
+            };
+            let [
+                Content::Image {
+                    source: MediaSource::Bytes(BytesValue::Inline(bytes)),
+                    ..
+                },
+            ] = &content[..]
+            else {
+                panic!("image")
+            };
+            let rotated = image::load_from_memory(bytes).unwrap();
+            assert_eq!((rotated.width(), rotated.height()), (2, 3));
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise both capture boundaries and the sealed checkpoint"
+)]
+async fn media_capture_is_additive_and_does_not_change_restored_steering_identity() {
+    use owlagent_core::{BytesValue, MediaSource, ObjectRef, SubmissionId};
+    use owlagent_harness::{
+        capability::ObjectStoreCapability,
+        checkpoint::CheckpointCandidate,
+        steering::{DeliveryEvidence, HandoffMode, SteeringAdmission, SteeringOptions},
+        testing::TestExecution,
+        tools::{ObjectExport, ObjectRefTools, Tool, ToolDeclaration},
+    };
+    use owlagent_model::{PartValue, testing::StepBarrier};
+    use owlagent_storage::{
+        object::{ObjectLimits, ObjectOperation, ObjectStoreConfig, ObjectUri},
+        reference::InMemoryObjectStore,
+        state::StateBlobStore,
+    };
+    use serde_json::{Value, json};
+    use std::{collections::HashMap, time::SystemTime};
+
+    let puts = Arc::new(AtomicUsize::new(0));
+    let counter = puts.clone();
+    let store = Arc::new(
+        InMemoryObjectStore::new(ObjectStoreConfig {
+            scope: "capture".into(),
+            catalog_id: "private-catalog".into(),
+            authorize: Arc::new(move |_, _, operation| {
+                if matches!(operation, ObjectOperation::Put) {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }),
+            clock: Arc::new(SystemTime::now),
+            limits: ObjectLimits::default(),
+        })
+        .unwrap(),
+    );
+    let refs = Arc::new(Mutex::new(HashMap::<ObjectUri, ObjectRef>::new()));
+    let lookup = refs.clone();
+    let export = ObjectExport {
+        store,
+        resolve: Arc::new(move |uri| lookup.lock().unwrap().get(uri).cloned()),
+        max_dispatch_bytes: 4096,
+        authorize: Arc::new(|_, _, _| true),
+        rules: ObjectRefTools::default(),
+        publish: Some(Arc::new(move |uri, reference| {
+            refs.lock()
+                .unwrap()
+                .entry(uri.clone())
+                .or_insert_with(|| reference.clone())
+                == reference
+        })),
+    };
+    let mut capability = ObjectStoreCapability::default();
+    capability.capture_media = true;
+    let (mut barrier, waiter) = StepBarrier::pair();
+    let provider_tool_turn = vec![
+        Step::Pause(waiter),
+        Step::Emit(ProviderEvent::PartStart {
+            id: 1,
+            kind: PartKind::FunctionCall {
+                name: "take_image".into(),
+                provider_call_id: None,
+            },
+        }),
+        Step::Emit(ProviderEvent::PartEnd {
+            id: 1,
+            value: Some(PartValue::Arguments("{}".into())),
+        }),
+        Step::Emit(ProviderEvent::Finished {
+            reason: FinishReason::ToolRequest,
+            safe_detail: None,
+        }),
+    ];
+    let model = Arc::new(
+        ScriptedModel::from_steps([provider_tool_turn, turn(), turn()]).with_profile(jpeg_route()),
+    );
+    let host =
+        TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let tool_image = fixture_image("image/jpeg", b"tool bytes".as_slice());
+    let original_tool_image = tool_image.clone();
+    let agent = HarnessBuilder::new("capture")
+        .capability(Arc::new(capability.clone()))
+        .tool(Tool::standalone(
+            ToolDeclaration::new("take_image", json!({"type":"object"})),
+            Ok::<Value, SafeFailure>,
+            None,
+            |_, _| Box::pin(async { Ok(()) }),
+            move |()| Ok(vec![tool_image.clone()]),
+        ))
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let original = fixture_image("image/jpeg", b"input bytes".as_slice());
+    let mut steering = SteeringAdmission {
+        input: input("capture"),
+        submission_id: SubmissionId::new("capture"),
+        mode: HandoffMode::Queued,
+    };
+    steering.input.content = vec![original.clone()];
+    let bindings = host
+        .checkpoint_bindings()
+        .0
+        .with_owner_object_export(capability.owner().clone(), export.clone());
+    let identity = bindings.identity().clone();
+    let stream = agent.stream((), input("seed"), bindings, RunOverrides::default());
+    let handle = stream.steering();
+    let task = tokio::spawn(stream.collect());
+    barrier.arrived().await.unwrap();
+    let checkpoints = host.checkpoints();
+    let receipt = handle
+        .submit(steering.clone(), SteeringOptions::default(), |record| {
+            checkpoints.accept_steering(&identity, record)
+        })
+        .await
+        .unwrap();
+    assert!(barrier.release());
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(puts.load(Ordering::Relaxed), 2);
+
+    let cut = checkpoints.head(&identity.history).unwrap();
+    let cold = Arc::new(
+        serde_json::from_slice::<CheckpointCandidate>(&serde_json::to_vec(&*cut).unwrap()).unwrap(),
+    );
+    let mut restore = RestoreRequest::new(cold.clone());
+    restore.input = Some(input("resume"));
+    let stream = agent.stream_from(
+        (),
+        restore,
+        host.successor_bindings(&cold)
+            .unwrap()
+            .0
+            .with_owner_object_export(capability.owner().clone(), export),
+        RunOverrides::default(),
+    );
+    let restored_handle = stream.steering();
+    let restored = stream.collect().await.unwrap();
+    assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(
+        restored_handle.delivery(&receipt.input.source, &receipt.submission_id),
+        DeliveryEvidence::Incorporated(receipt.clone())
+    );
+    assert_eq!(
+        restored_handle
+            .submit(steering.clone(), SteeringOptions::default(), |_| panic!(
+                "no new admission"
+            ))
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(
+        puts.load(Ordering::Relaxed),
+        2,
+        "one put for steering and one for the tool reply"
+    );
+
+    let [_, (prepared, _), (resumed, _)] = &model.received()[..] else {
+        panic!("three requests")
+    };
+    for request in [prepared, resumed] {
+        let content = request
+            .history()
+            .messages
+            .iter()
+            .find_map(|message| {
+                let Message::Request(request) = message else {
+                    return None;
+                };
+                request.parts.iter().find_map(|part| match part {
+                    RequestPart::UserInput { input, content, .. }
+                        if *input == steering.input.key =>
+                    {
+                        Some(content)
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert_capture(content, &original);
+    }
+    let reply = cut
+        .state()
+        .history
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Request(request) => request.parts.iter().find_map(|part| match part {
+                RequestPart::ToolReturn(reply) => Some(reply),
+                _ => None,
+            }),
+            Message::Response(_) => None,
+        })
+        .unwrap();
+    let [
+        Content::Image {
+            media_type,
+            source: MediaSource::Bytes(BytesValue::Ref(blob)),
+            ..
+        },
+        annotation,
+    ] = &reply.content[..]
+    else {
+        panic!("sealed image and capture metadata")
+    };
+    let restored = host.checkpoints().blobs().load(blob).await.unwrap();
+    assert_capture(
+        &[fixture_image(media_type, restored), annotation.clone()],
+        &original_tool_image,
+    );
+}
+
+fn assert_capture(content: &[Content], original: &Content) {
+    let [preserved, Content::Structured { role, value }] = content else {
+        panic!("additive capture")
+    };
+    assert_eq!(preserved, original);
+    assert_eq!(role, "owlagent.object_capture");
+    assert!(
+        value["ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("owlagent-object://")
+    );
+    assert!(!value.to_string().contains("private-catalog"));
+}
+
+#[tokio::test]
+async fn image_projection_rejects_truncated_pixels_before_the_provider_can_see_them() {
+    use owlagent_harness::capability::media::{ContentFilter, ImageFilter, MediaProjection};
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 8)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let idat = png.windows(4).position(|window| window == b"IDAT").unwrap();
+    // Keep the header and IEND, but truncate inside compressed pixels.
+    let truncated = [&png[..idat + 7], &png[png.len() - 12..]].concat();
+    for lossy in [false, true] {
+        let mut profile = jpeg_route();
+        profile.capabilities.image_mime = Some(["image/png".into()].into());
+        let model = Arc::new(ScriptedModel::from_steps([turn()]).with_profile(profile));
+        let host = TestHost::new(model.clone());
+        let mut input = input("truncated");
+        input.content = vec![fixture_image("image/png", truncated.clone())];
+        let result = agent()
+            .run(
+                (),
+                input,
+                host.bindings().0.with_media_projection(MediaProjection {
+                    images: Some(ImageFilter::default()),
+                    content: ContentFilter {
+                        lossy,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        let received = model.received();
+        if lossy {
+            assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+            let Message::Request(request) = &received[0].0.history().messages[0] else {
+                panic!("request")
+            };
+            let RequestPart::UserInput { content, .. } = &request.parts[0] else {
+                panic!("input")
+            };
+            assert!(
+                matches!(&content[..], [Content::Text(notice)] if notice.contains("could not be decoded"))
+            );
+        } else {
+            assert!(
+                matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "image_decode_failed")
+            );
+            assert!(received.is_empty());
+        }
+    }
+}

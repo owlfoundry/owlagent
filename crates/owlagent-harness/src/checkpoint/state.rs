@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use owlagent_core::{
     BlobRef, BytesValue, CallSlotKind, CanonicalHistory, Content, CutId, ErrorKind,
-    FrontierEvidence, HistoryFrontier, InputKey, LineageId, Message, OperationId, RequestPart,
-    ResponseId, RunId, SafeFailure, validate_history,
+    FrontierEvidence, HistoryFrontier, InputKey, LineageId, Message, ModelCallId, ModelResponse,
+    OperationId, RequestPart, ResponseId, RunId, SafeFailure, validate_history,
 };
 use owlagent_model::ModelProfile;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -108,6 +108,16 @@ impl Frontier {
     }
 }
 
+/// An accepted response saved before an image effect, but not yet in canonical history.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingNativeResponse {
+    pub(crate) response: ModelResponse,
+    pub(crate) call: ModelCallId,
+    pub(crate) routes: String,
+    pub(crate) output: String,
+}
+
 /// Portable state at a producer frontier. Only detached data belongs here.
 #[derive(Clone, Eq, PartialEq, Deserialize)]
 #[serde(try_from = "HarnessStateFields")]
@@ -131,6 +141,8 @@ pub struct HarnessState {
     pub incorporated_withdrawals: Vec<InputKey>,
     pub admissions: Option<Vec<AdmissionRecord>>,
     pub unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
+    pub(crate) pending_native: Option<Box<PendingNativeResponse>>,
+    pub(crate) last_response_at: Option<(ResponseId, time::OffsetDateTime)>,
     pub execution: ExecutionState,
     pub environments: BTreeMap<String, PortableState>,
     pub children: Vec<PortableState>,
@@ -167,6 +179,10 @@ struct HarnessStateRef<'a> {
     admissions: &'a Option<Vec<AdmissionRecord>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unresolved_primary: &'a Option<Box<owlagent_model::GenerationEvidence>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_native: &'a Option<Box<PendingNativeResponse>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_response_at: &'a Option<(ResponseId, time::OffsetDateTime)>,
     execution: &'a ExecutionState,
     environments: &'a BTreeMap<String, PortableState>,
     children: &'a [PortableState],
@@ -197,6 +213,8 @@ impl Serialize for HarnessState {
             incorporated_withdrawals: &self.incorporated_withdrawals,
             admissions: &self.admissions,
             unresolved_primary: &self.unresolved_primary,
+            pending_native: &self.pending_native,
+            last_response_at: &self.last_response_at,
             execution: &self.execution,
             environments: &self.environments,
             children: &self.children,
@@ -239,6 +257,8 @@ struct HarnessStateFields {
     admissions: Option<Vec<AdmissionRecord>>,
     #[serde(default)]
     unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
+    pending_native: Option<Box<PendingNativeResponse>>,
+    last_response_at: Option<(ResponseId, time::OffsetDateTime)>,
     #[serde(default, deserialize_with = "present_execution")]
     execution: Option<ExecutionState>,
     #[serde(
@@ -282,6 +302,8 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             incorporated_withdrawals: fields.incorporated_withdrawals,
             admissions: fields.admissions,
             unresolved_primary: fields.unresolved_primary,
+            pending_native: fields.pending_native,
+            last_response_at: fields.last_response_at,
             environments: fields.environments,
             children: fields.children,
             companions: fields.companions,
@@ -327,6 +349,8 @@ impl HarnessState {
             incorporated_withdrawals: Vec::new(),
             admissions: None,
             unresolved_primary: None,
+            pending_native: None,
+            last_response_at: None,
             execution: ExecutionState::default(),
             environments: BTreeMap::new(),
             children: Vec::new(),
@@ -337,6 +361,20 @@ impl HarnessState {
 
     pub(crate) fn validate(&self, incorporated: &[InputKey]) -> Result<(), SafeFailure> {
         let invalid = || state_failure("checkpoint_frontier_invalid");
+        if self.pending_native.as_ref().is_some_and(|pending| {
+            pending.response.status != owlagent_core::ResponseStatus::Accepted
+                || self.history.messages.iter().any(|message| {
+                    matches!(message, Message::Response(response) if response.id == pending.response.id)
+                })
+                || !pending.response.parts.iter().any(|part| {
+                    matches!(part, owlagent_core::ResponsePart::Content(Content::Image { .. }))
+                })
+                || !matches!(self.frontier,
+                    Frontier::Terminal { .. } | Frontier::Interrupted
+                    | Frontier::BeforeEffect { .. })
+        }) {
+            return Err(invalid());
+        }
         if self
             .capabilities
             .namespaces()

@@ -120,6 +120,11 @@ pub trait Capability: Send + Sync {
         None
     }
 
+    #[doc(hidden)]
+    fn object_capture_limit(&self) -> Option<u64> {
+        None
+    }
+
     fn model_cost_policy(&self) -> Option<ModelCostPolicy> {
         None
     }

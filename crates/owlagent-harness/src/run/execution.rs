@@ -185,6 +185,7 @@ impl RunDriver {
                 }
             }
         }
+        self.capture_reply_group(run.live()).await;
         self.complete_reply_group(run.live())
     }
 
@@ -540,6 +541,33 @@ impl RunDriver {
         Ok(())
     }
 
+    pub(super) async fn capture_reply_group(&mut self, live: &LiveRun) {
+        if let (
+            Some(bound),
+            Some(FrontierEvidence::Interrupted {
+                completed_replies, ..
+            }),
+        ) = (&live.object_capture, &mut self.history_evidence)
+        {
+            for reply in completed_replies {
+                if let CallReply::Return(ToolReturnPart {
+                    disposition: CallDisposition::Returned,
+                    content,
+                    annotations,
+                    ..
+                }) = reply
+                    && !annotations.contains_key("owlagent.capture_complete")
+                    && super::media::capture_content(live, bound, content).await
+                {
+                    annotations.insert(
+                        "owlagent.capture_complete".into(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+            }
+        }
+    }
+
     /// Close one original reply group before new input or request preparation. A reply already
     /// sealed in the cut (especially an immutable receipt) takes precedence over later results.
     pub(super) fn complete_reply_group(&mut self, live: &LiveRun) -> Result<(), SafeFailure> {
@@ -603,6 +631,7 @@ impl RunDriver {
         saved: ExecutionState,
     ) -> Result<(), SafeFailure> {
         self.reconcile_execution(live, frontier, saved).await?;
+        self.capture_reply_group(live).await;
         self.complete_reply_group(live)
     }
 

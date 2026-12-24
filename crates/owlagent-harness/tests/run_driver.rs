@@ -1657,3 +1657,146 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
 mod review;
 #[path = "run_driver/steering.rs"]
 mod steering;
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compare route admission and the same media across disclosure domains"
+)]
+async fn file_understanding_uses_its_reader_route_before_content_filter_and_rechecks_disclosure() {
+    use owlagent_core::{BytesValue, MediaSource, ModelUsageSource};
+    use owlagent_harness::capability::media::{
+        ContentFilter, FileMediaReader, FileUnderstanding, MediaKind, MediaProjection,
+    };
+    use owlagent_harness::{
+        testing::TestExecution,
+        tools::{Tool, ToolDeclaration},
+    };
+    use owlagent_model::Support;
+
+    for (allowed, switch_scope, reads) in [(false, false, 0), (true, false, 1), (true, true, 2)] {
+        let mut serving = owlagent_model::testing::fixture_profile();
+        serving.capabilities.media_bytes = Support::No;
+        let primary = Arc::new(
+            ScriptedModel::from_steps([
+                vec![
+                    Step::Emit(ProviderEvent::PartStart {
+                        id: 1,
+                        kind: PartKind::FunctionCall {
+                            name: "advance".into(),
+                            provider_call_id: None,
+                        },
+                    }),
+                    Step::Emit(ProviderEvent::PartEnd {
+                        id: 1,
+                        value: Some(PartValue::Arguments("{}".into())),
+                    }),
+                    finish(FinishReason::ToolRequest),
+                ],
+                Vec::from(text("answer"))
+                    .into_iter()
+                    .chain([finish(FinishReason::Stop)])
+                    .collect(),
+            ])
+            .with_profile(serving),
+        );
+        let mut reader = owlagent_model::testing::fixture_profile();
+        reader.route.model_id = "image-reader".into();
+        reader.capabilities.media_bytes = Support::Yes;
+        reader.capabilities.image_mime = Some(["image/png".into()].into());
+        let reader = Arc::new(
+            ScriptedModel::from_steps(["first description", "second description"].map(|value| {
+                Vec::from(text(value))
+                    .into_iter()
+                    .chain([finish(FinishReason::Stop)])
+                    .collect()
+            }))
+            .with_profile(reader),
+        );
+        let host = TestHost::new(primary.clone())
+            .with_execution(Arc::new(TestExecution::default()), false);
+        let scope = Arc::new(AtomicUsize::new(0));
+        let toggle = scope.clone();
+        let agent = HarnessBuilder::new("reader-fixture")
+            .tool(Tool::standalone(
+                ToolDeclaration::new("advance", json!({"type":"object"})),
+                Ok::<Value, SafeFailure>,
+                None,
+                move |_, _| {
+                    if switch_scope {
+                        toggle.store(1, Ordering::Relaxed);
+                    }
+                    Box::pin(async { Ok(()) })
+                },
+                |()| Ok(Vec::new()),
+            ))
+            .output(OutputContract::text())
+            .cost_policy(ModelCostPolicy::Disabled)
+            .build()
+            .unwrap();
+        let mut input = input();
+        input.content.push(Content::Image {
+            media_type: "image/png".into(),
+            source: MediaSource::Bytes(BytesValue::Inline(bytes::Bytes::from_static(
+                b"fixture image",
+            ))),
+            detail: None,
+        });
+        let bindings = host
+            .bindings()
+            .0
+            .with_media_projection(MediaProjection {
+                file_understanding: Some(FileUnderstanding::default()),
+                content: ContentFilter {
+                    accepted_media: Some(BTreeSet::new()),
+                    lossy: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .with_file_media_understanding(
+                MediaKind::Image,
+                FileMediaReader {
+                    model: owlagent_harness::run::ModelBinding::new(
+                        reader.clone(),
+                        owlagent_harness::run::EgressPolicy::LocalOnly,
+                    ),
+                    authorize: Arc::new(move |_, _| {
+                        allowed.then(|| format!("tenant-{}", scope.load(Ordering::Relaxed)))
+                    }),
+                },
+            );
+        let result = agent
+            .run((), input, bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        if allowed {
+            assert_eq!(reader.received().len(), reads);
+            let requests = primary.received();
+            assert_eq!(requests.len(), 2);
+            let first = serde_json::to_string(requests[0].0.history()).unwrap();
+            let second = serde_json::to_string(requests[1].0.history()).unwrap();
+            assert!(first.contains("first description"));
+            assert!(second.contains(if switch_scope {
+                "second description"
+            } else {
+                "first description"
+            }));
+            assert_eq!(second.contains("first description"), !switch_scope);
+            assert_eq!(
+                result
+                    .usage_snapshot
+                    .records
+                    .iter()
+                    .filter(|record| record.source == ModelUsageSource::MediaUnderstanding)
+                    .map(|record| record.selected_model_id.as_deref())
+                    .collect::<Vec<_>>(),
+                vec![Some("image-reader"); reads]
+            );
+        } else {
+            assert_eq!(failed(&result).code, "media_disclosure_denied");
+            assert!(reader.received().is_empty());
+            assert!(primary.received().is_empty());
+        }
+    }
+}

@@ -4,6 +4,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use owlagent_core::{Content, OperationId, SafeFailure};
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::{Deserialize, Serialize};
@@ -383,14 +384,38 @@ pub(crate) struct EnvironmentCall {
 
 enum Operation {
     File(FileOperation),
-    Copy { overwrite: bool },
-    Move { recursive: bool },
+    Import(
+        crate::capability::objects::ObjectImport,
+        crate::capability::objects::ImportArgs,
+    ),
+    Copy {
+        overwrite: bool,
+    },
+    Move {
+        recursive: bool,
+    },
     Shell(ShellRequest),
     Process(ProcessOperation),
     Port(PortRequest),
 }
 
 impl EnvironmentCall {
+    pub(crate) fn import(
+        import: crate::capability::objects::ObjectImport,
+        args: crate::capability::objects::ImportArgs,
+    ) -> Self {
+        let selector = Selector {
+            path: Some(args.path.clone()),
+            ..Selector::default()
+        };
+        Self {
+            action: Action::Read,
+            roles: vec![(Action::Stat, selector.clone()), (Action::Read, selector)],
+            parameters: json!({"max_object_bytes":import.bound.limit, "operands":args}),
+            operation: Operation::Import(import, args),
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "decode and collapse all model arguments once at the trusted tool marker"
@@ -874,7 +899,6 @@ impl ReviewedOperation {
         ))))
     }
 
-    #[cfg(test)]
     pub(super) fn pin(self, runtime: bool) -> Result<PinnedCall> {
         let pinned = self.view.pin(&self.roles, &self.routes, runtime)?;
         self.bind(pinned, runtime)
@@ -984,6 +1008,8 @@ impl EnvironmentInvocation {
         operation_id: OperationId,
         authority: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ModelFuture<'static, ToolResult> {
+        let check_import = matches!(&reviewed.operation, Operation::Import(..))
+            .then(|| reviewed.dispatch_check(self.clone()));
         let mut state = self.0.lock().expect("environment invocation");
         let pinned = if runtime {
             state
@@ -995,21 +1021,28 @@ impl EnvironmentInvocation {
                     reviewed
                         .view
                         .pin_reserved_shell(&reviewed.roles[0].1, reserved)
-                        .map(|route| vec![route])
                 })
+                .and_then(|route| reviewed.bind(vec![route], true))
         } else {
-            reviewed.view.pin(&reviewed.roles, &reviewed.routes, false)
+            reviewed.pin(false)
         };
-        let mut call = match pinned.and_then(|pinned| reviewed.bind(pinned, runtime)) {
+        let mut call = match pinned {
             Ok(call) => call,
             Err(error) => return Box::pin(std::future::ready(ToolResult::Failed(error.safe()))),
         };
-        call.effect = Some((operation_id, Box::new(authority)));
+        call.effect = Some((
+            operation_id,
+            Box::new(move || authority() && check_import.as_ref().is_none_or(|check| check())),
+        ));
         let (send, receive) = oneshot::channel();
         state.pending.operation = Some(state.executor.spawn(async move {
-            let result = match call.run(cancel).await {
-                Ok(value) => ToolResult::Succeeded(content(&value)),
-                Err(error) => ToolResult::Failed(error.safe()),
+            let result = if matches!(&call.operation, Operation::Import(..)) {
+                call.run_import(cancel).await
+            } else {
+                match call.run(cancel).await {
+                    Ok(value) => ToolResult::Succeeded(content(&value)),
+                    Err(error) => ToolResult::Failed(error.safe()),
+                }
             };
             let _ = send.send(result);
         }));
@@ -1050,7 +1083,118 @@ pub(super) struct PinnedCall {
     effect: Option<(OperationId, Box<dyn Fn() -> bool + Send + Sync>)>,
 }
 
+async fn acquire_file(
+    stat: &PinnedRoute,
+    read: &PinnedRoute,
+    limit: u64,
+    operation: &OperationId,
+    cancel: CancellationToken,
+    authorize: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Bytes> {
+    let execution = &stat.lease.ready.execution;
+    let response = execution
+        .files_for_owned(
+            file_request(stat, FileOperation::Stat),
+            cancel.clone(),
+            operation,
+            authorize.clone(),
+        )
+        .await?;
+    let FileResponse::Stat(file) = response else {
+        return Err(EnvironmentError::Stale);
+    };
+    if file.kind != super::FileKind::File {
+        return Err(EnvironmentError::Selection);
+    }
+    if file.size > limit {
+        return Err(EnvironmentError::Limit);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        if !authorize() {
+            return Err(EnvironmentError::Stale);
+        }
+        let offset = bytes.len() as u64;
+        let chunk =
+            usize::try_from((file.size - offset + 1).min(MAX_BYTES as u64)).expect("bounded chunk");
+        let response = execution
+            .files_for_owned(
+                file_request(
+                    read,
+                    FileOperation::Read {
+                        offset,
+                        limit: chunk,
+                    },
+                ),
+                cancel.clone(),
+                operation,
+                authorize.clone(),
+            )
+            .await?;
+        let FileResponse::Bytes {
+            data,
+            next_offset,
+            has_more,
+        } = response
+        else {
+            return Err(EnvironmentError::Stale);
+        };
+        if data.len() > chunk
+            || next_offset != offset + data.len() as u64
+            || next_offset > file.size
+            || (has_more && data.is_empty())
+        {
+            return Err(EnvironmentError::Stale);
+        }
+        bytes.extend_from_slice(&data);
+        if !has_more {
+            return if next_offset == file.size {
+                Ok(Bytes::from(bytes))
+            } else {
+                Err(EnvironmentError::Stale)
+            };
+        }
+    }
+}
+
 impl PinnedCall {
+    async fn run_import(self, cancel: CancellationToken) -> ToolResult {
+        let Operation::Import(import, args) = self.operation else {
+            unreachable!()
+        };
+        let (operation, authority) = self.effect.expect("owned import");
+        let pinned = self.pinned.clone();
+        let cancellation = cancel.clone();
+        let authorize = Arc::new(move || {
+            !cancellation.is_cancelled()
+                && authority()
+                && pinned.iter().all(|role| role.route.authorize().is_ok())
+        });
+        let [stat, read] = self.pinned.as_slice() else {
+            unreachable!()
+        };
+        if stat.route.mount.id != read.route.mount.id
+            || stat.route.native != read.route.native
+            || !Arc::ptr_eq(&stat.lease.ready, &read.lease.ready)
+        {
+            return ToolResult::Failed(EnvironmentError::Stale.safe());
+        }
+        match acquire_file(
+            stat,
+            read,
+            import.bound.limit,
+            &operation,
+            cancel.clone(),
+            authorize.clone(),
+        )
+        .await
+        {
+            Ok(bytes) if authorize() => import.finish(&args, bytes, authorize.as_ref()).await,
+            Ok(_) => ToolResult::Failed(EnvironmentError::Stale.safe()),
+            Err(error) => ToolResult::Failed(error.safe()),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn retained_lease(&self) -> Option<super::readiness::Lease> {
         self.runtime.then(|| self.pinned[0].lease.clone())
@@ -1081,6 +1225,7 @@ impl PinnedCall {
             authorized: &*authorize,
         };
         match self.operation {
+            Operation::Import(..) => unreachable!("imports use the typed adapter"),
             Operation::File(operation) => {
                 let response = execution
                     .files_for_owned(

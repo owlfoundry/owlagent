@@ -183,6 +183,7 @@ impl RunDriver {
         state: &mut FunctionState,
     ) -> Result<StepEnd, SafeFailure> {
         let end = self.settle_outputs(live, outputs, state).await?;
+        self.capture_reply_group(live).await;
         self.complete_reply_group(live)?;
         self.deferred = None;
         if matches!(end, StepEnd::Continue(_)) && state.stopped.is_none() {

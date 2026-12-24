@@ -1,3 +1,7 @@
+use crate::capability::media::{
+    FileMediaReader, MediaDisclosure, MediaKind, MediaProjection, MediaUrlFetcher, NativeImageSaver,
+};
+
 use std::{
     any::Any,
     collections::BTreeMap,
@@ -128,14 +132,12 @@ impl<'a> ModelBinding<'a> {
     pub(crate) fn resolve(
         self,
         identity: &RunIdentity,
-        configuration: &RunConfiguration,
+        allowed_hosts: Option<&std::collections::BTreeSet<String>>,
+        selector: ModelSelector,
         authority: &RunAuthority,
         profile_limits: &owlagent_model::ModelProfileOverride,
     ) -> Result<BoundModel, SafeFailure> {
-        if !self
-            .egress
-            .enforces(configuration.limits().allowed_hosts.as_ref())
-        {
+        if !self.egress.enforces(allowed_hosts) {
             return Err(binding_failure(
                 "model_egress_unenforceable",
                 "The model adapter cannot enforce the effective egress limit.",
@@ -144,12 +146,12 @@ impl<'a> ModelBinding<'a> {
         let concrete = self.model.profile();
         let default_catalog = ProviderCatalog::default();
         let profile = self.catalog.unwrap_or(&default_catalog).resolve(
-            configuration.model(),
+            &selector,
             // With no resolver or catalog, an adapter is selectable by exact identity only.
             (self.catalog.is_none()
                 && self.resolver.is_none()
-                && configuration.model() == &self.default_selector())
-                .then_some(concrete),
+                && selector == self.default_selector())
+            .then_some(concrete),
             self.resolver,
             &|profile| authority(identity, RunUse::Model(&profile.route)),
         )?;
@@ -172,12 +174,14 @@ impl<'a> ModelBinding<'a> {
         Ok(BoundModel {
             model: self.model,
             profile,
+            selector,
         })
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct BoundModel {
+    pub(crate) selector: ModelSelector,
     pub(crate) model: Arc<dyn Model>,
     pub(crate) profile: ModelProfile,
 }
@@ -204,6 +208,10 @@ pub struct RunBindings<'a> {
     pub(crate) cancellation: CancellationToken,
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) model: ModelBinding<'a>,
+    pub(crate) media_projection: Option<Arc<MediaProjection>>,
+    pub(crate) file_media_understanding: BTreeMap<MediaKind, FileMediaReader<'a>>,
+    pub(crate) media_url_fetcher: Option<Arc<dyn MediaUrlFetcher>>,
+    pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
@@ -244,6 +252,10 @@ impl<'a> RunBindings<'a> {
             cancellation,
             authority,
             model,
+            media_projection: None,
+            file_media_understanding: BTreeMap::new(),
+            media_url_fetcher: None,
+            native_image_saver: None,
             model_call_check: None,
             compaction: None,
             request_context: None,
@@ -266,6 +278,34 @@ impl<'a> RunBindings<'a> {
             environment: None,
             borrowed_environment: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_media_projection(mut self, policy: MediaProjection) -> Self {
+        self.media_projection = Some(Arc::new(policy));
+        self
+    }
+
+    #[must_use]
+    pub fn with_file_media_understanding(
+        mut self,
+        kind: MediaKind,
+        reader: FileMediaReader<'a>,
+    ) -> Self {
+        self.file_media_understanding.insert(kind, reader);
+        self
+    }
+
+    #[must_use]
+    pub fn with_media_url_fetcher(mut self, fetcher: Arc<dyn MediaUrlFetcher>) -> Self {
+        self.media_url_fetcher = Some(fetcher);
+        self
+    }
+
+    #[must_use]
+    pub fn with_native_image_saver(mut self, saver: Arc<dyn NativeImageSaver>) -> Self {
+        self.native_image_saver = Some(saver);
+        self
     }
 
     #[must_use]
@@ -464,6 +504,18 @@ impl<'a> RunBindings<'a> {
 }
 
 #[derive(Clone)]
+pub(crate) struct ObjectCatalog {
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) export: Option<Arc<ObjectExport>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BoundReader {
+    pub(crate) model: BoundModel,
+    pub(crate) authorize: Arc<MediaDisclosure>,
+}
+
+#[derive(Clone)]
 pub(crate) struct LiveRun {
     pub(crate) identity: RunIdentity,
     pub(crate) cancellation: CancellationToken,
@@ -475,6 +527,10 @@ pub(crate) struct LiveRun {
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) dependencies: DependencyValue,
     pub(crate) model: BoundModel,
+    pub(crate) media_projection: Option<Arc<MediaProjection>>,
+    pub(crate) file_media_understanding: BTreeMap<MediaKind, BoundReader>,
+    pub(crate) media_url_fetcher: Option<Arc<dyn MediaUrlFetcher>>,
+    pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
@@ -483,6 +539,7 @@ pub(crate) struct LiveRun {
     pub(crate) checkpoint: BoundaryBindings,
     pub(crate) execution: ExecutionBindings,
     pub(crate) reviewer: Option<ToolReviewer>,
+    pub(crate) object_capture: Option<Arc<crate::capability::objects::BoundObjects>>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
     #[cfg(feature = "browser")]
     pub(crate) browsers: Option<Arc<crate::browser::BrowserCatalog>>,
@@ -521,8 +578,12 @@ impl LiveRun {
     }
 
     pub(crate) fn model_authorized(&self) -> bool {
-        let route = &self.model.profile.route;
-        self.model.model.profile().route == *route
+        self.authorizes_model(&self.model)
+    }
+
+    pub(crate) fn authorizes_model(&self, model: &BoundModel) -> bool {
+        let route = &model.profile.route;
+        model.model.profile().route == *route
             && (self.authority)(&self.identity, RunUse::Model(route))
     }
 }
@@ -531,6 +592,8 @@ impl LiveRun {
 /// The same value can be passed to a Model for the next generation without exposing bindings.
 pub(crate) struct GenerationGate<'a> {
     pub(crate) run: &'a LiveRun,
+    pub(crate) model: &'a BoundModel,
+    pub(crate) disclose: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub(crate) usage: BudgetUsage,
     pub(crate) expected: Option<&'a GateExpectation<'a>>,
 }
@@ -560,9 +623,10 @@ impl GenerationAdmission for GenerationGate<'_> {
             let deadline = run.configuration.limits().deadline;
             check_running(&run.cancellation, deadline)?;
             if request.binding.run != run.identity.run_id
-                || request.binding.route != run.model.profile.route
-                || request.requested_model_id != run.configuration.model().id
-                || !run.model_authorized()
+                || request.binding.route != self.model.profile.route
+                || request.requested_model_id != self.model.selector.id
+                || !run.authorizes_model(self.model)
+                || self.disclose.is_some_and(|check| !check())
             {
                 return Err(binding_failure(
                     "generation_route_denied",
@@ -633,7 +697,8 @@ impl GenerationAdmission for GenerationGate<'_> {
             check_running(&run.cancellation, deadline)?;
             if permit.binding() != &binding
                 || permit.call_id().as_str().is_empty()
-                || !run.model_authorized()
+                || !run.authorizes_model(self.model)
+                || self.disclose.is_some_and(|check| !check())
             {
                 return Err(binding_failure(
                     "generation_permit_denied",

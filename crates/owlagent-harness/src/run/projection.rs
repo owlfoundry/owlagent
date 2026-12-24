@@ -225,6 +225,8 @@ pub(crate) struct ProjectionSelection {
     omitted_instructions: BTreeSet<usize>,
     omitted_data: BTreeSet<usize>,
     source_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) media_digest: Option<String>,
 }
 
 pub(super) struct RenderedProjection {
@@ -421,6 +423,7 @@ impl Snapshot {
                         omitted_instructions: omissions(&keep_instructions),
                         omitted_data: omissions(&keep_data),
                         source_digest,
+                        media_digest: None,
                     },
                     instruction_indices,
                 });

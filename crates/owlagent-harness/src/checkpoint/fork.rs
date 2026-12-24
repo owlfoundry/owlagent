@@ -392,6 +392,7 @@ fn complete(
         || !state.pending_inputs.is_empty()
         || state.history_evidence.is_some()
         || state.unresolved_primary.is_some()
+        || state.pending_native.is_some()
         || state.usage.unresolved()
         || state
             .usage
