@@ -1,7 +1,8 @@
 //! Facade for the OwlAgent SDK and process-local harness.
 //!
 //! The `stream-protocol` and `envd-client` features expose optional boundaries.
-//! The `full` feature also enables model OAuth and realtime support.
+//! The `docker` and `e2b` features enable native fixed-target execution through `harness`.
+//! The `full` feature includes all of these along with model OAuth and realtime support.
 
 pub use owlagent_core as core;
 #[cfg(feature = "envd-client")]

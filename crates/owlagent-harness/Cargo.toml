@@ -14,6 +14,8 @@ categories = ["asynchronous"]
 default = []
 testing = ["owlagent-model/testing"]
 envd = ["dep:owlagent-envd-client"]
+docker = ["dep:reqwest"]
+e2b = ["dep:reqwest"]
 
 [dependencies]
 base64.workspace = true
@@ -28,6 +30,7 @@ owlagent-core.workspace = true
 owlagent-model.workspace = true
 owlagent-storage.workspace = true
 owlagent-envd-client = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -38,7 +41,7 @@ tempfile = "3"
 # Integration tests link the normal library with its fixture API enabled.
 owlagent-harness = { path = ".", features = ["testing"] }
 owlagent-model = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["rt", "macros", "sync", "test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "test-util", "net"] }
 
 [lints]
 workspace = true

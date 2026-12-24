@@ -35,6 +35,10 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --no-default-features --locked -p owlagent-model --features oauth
 	cargo check --lib --no-default-features --locked -p owlagent-model --features realtime
 	cargo check --lib --no-default-features --locked -p owlagent-harness --features envd
+	cargo check --lib --no-default-features --locked -p owlagent-harness --features docker
+	cargo check --lib --no-default-features --locked -p owlagent-harness --features e2b
+	cargo check --lib --no-default-features --locked -p owlagent --features docker
+	cargo check --lib --no-default-features --locked -p owlagent --features e2b
 	cargo check --lib --no-default-features --locked -p owlagent --features full
 
 rust-test: ## Test both the base and full workspace feature graphs

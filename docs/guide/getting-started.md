@@ -17,7 +17,13 @@ cargo test --workspace --no-default-features --locked
 cargo test --workspace --all-features --locked
 ```
 
-The checked-in Rust toolchain selects Rust with edition 2024 support. The `owlagent` facade exposes optional features for `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, and `full` (`stream-protocol`, `envd-client`, `oauth`, `realtime`).
+The checked-in Rust toolchain selects Rust with edition 2024 support. The `owlagent` facade exposes optional features for `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, `docker`, and `e2b`. The `full` feature enables them all except `testing`.
+
+## Run tools in an existing container or sandbox
+
+Enable the `docker` or `e2b` feature and bind `DockerEnvironmentSource` or `E2bEnvironmentSource` from `owlagent::harness::environment` to a mount. The host supplies the full target ID, namespace, and expected generation. E2B targets must be running with `lifecycle.autoResume: false`. Target lifecycle stays with the host.
+
+Supply an absolute POSIX shell executable and argument prefix for foreground Shell. For Files and Copy, supply the path to a trusted Python 3 executable inside the target. Keep the target stable throughout the authorization window: neither upstream command-start API can take an atomic generation check.
 
 ## What is implemented
 
@@ -33,7 +39,6 @@ The following module boundaries compile and reserve their public placement for t
 
 - `owlagent-storage::memory` (`FileMemoryStore` and `RecordMemoryStore`)
 - `owlagent-harness::subagents` (child runs and inline subagent snapshots)
-- `owlagent-harness::environment` multi-mount connectors and execution facade (beyond the `envd` EIP client re-export)
 - `owlagent-stream-protocol` AG-UI 1.0 observer and incremental display projection
 
 Read [Architecture](architecture.md) to see how the seven crates divide ownership.
