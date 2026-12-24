@@ -232,10 +232,38 @@ impl BindPlan {
         }
         let model = bindings.model.resolve(
             &bindings.identity,
-            &configuration,
+            configuration.limits().allowed_hosts.as_ref(),
+            configuration.model().clone(),
             &*bindings.authority,
             &core.models.profile_limits,
         )?;
+        let file_media_understanding = bindings
+            .file_media_understanding
+            .into_iter()
+            .map(|(kind, binding)| {
+                let selector = binding.model.default_selector();
+                let reader = binding.model.resolve(
+                    &bindings.identity,
+                    configuration.limits().allowed_hosts.as_ref(),
+                    selector,
+                    &*bindings.authority,
+                    &owlagent_model::ModelProfileOverride::default(),
+                )?;
+                if reader.profile.route == model.profile.route {
+                    return Err(binding_failure(
+                        "media_reader_route_conflict",
+                        "A file reader must use a separate model route.",
+                    ));
+                }
+                Ok((
+                    kind,
+                    super::bindings::BoundReader {
+                        model: reader,
+                        authorize: binding.authorize,
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, SafeFailure>>()?;
         for (owner, export) in &bindings.object_exports {
             if bindings
                 .resources
@@ -262,12 +290,35 @@ impl BindPlan {
             view.check_borrowed_egress(configuration.limits().allowed_hosts.as_ref())
                 .map_err(|error| error.safe())?;
         }
+        let native_owner = CapabilityId::new(crate::tools::surface::NATIVE_OWNER);
+        if bindings
+            .resources
+            .get(&native_owner)
+            .is_some_and(|r| r.object_store.is_some())
+            && !bindings.object_exports.contains_key(&native_owner)
+        {
+            return Err(orphan_object_store());
+        }
         let selected = preflight_owners(
             &core.capabilities,
             &mut bindings.resources,
             environment_view.as_ref(),
             configuration.limits().allowed_hosts.as_ref(),
         )?;
+        let object_capture = selected
+            .iter()
+            .find_map(|(index, resources)| {
+                let owner = &core.capabilities[*index];
+                Some(crate::capability::objects::BoundObjects::new(
+                    super::bindings::ObjectCatalog {
+                        store: resources.object_store.clone()?,
+                        export: bindings.object_exports.get(&owner.id).cloned(),
+                    },
+                    owner.hooks.object_capture_limit()?,
+                ))
+            })
+            .transpose()?
+            .map(std::sync::Arc::new);
         bindings.checkpoint.active_codecs = selected
             .iter()
             .filter_map(|(index, _)| {
@@ -313,6 +364,10 @@ impl BindPlan {
             authority: bindings.authority,
             dependencies,
             model,
+            media_projection: bindings.media_projection,
+            file_media_understanding,
+            media_url_fetcher: bindings.media_url_fetcher,
+            native_image_saver: bindings.native_image_saver,
             model_call_check: bindings.model_call_check,
             request_context: bindings.request_context,
             compaction: bindings.compaction,
@@ -322,6 +377,7 @@ impl BindPlan {
             execution: bindings.execution,
             reviewer: bindings.reviewer,
             object_exports: bindings.object_exports,
+            object_capture,
             #[cfg(feature = "browser")]
             browsers: bindings.browsers,
             #[cfg(feature = "browser")]
@@ -806,10 +862,11 @@ fn preflight_owners(
     let mut active = BTreeSet::new();
     let mut selected = Vec::new();
     for (index, capability) in capabilities.iter().enumerate() {
-        let mut resources = scope_resources(
-            capability,
-            resources.remove(&capability.id).unwrap_or_default(),
-        );
+        let mut resources = resources.remove(&capability.id).unwrap_or_default();
+        if resources.object_store.is_some() && !capability.requirements.object_store.declared() {
+            return Err(orphan_object_store());
+        }
+        resources = scope_resources(capability, resources);
         if capability.requirements.environment.declared() {
             resources.environment = environment.cloned();
         }
@@ -840,7 +897,19 @@ fn preflight_owners(
             "A ClientTools attachment requires the ClientTools capability.",
         ));
     }
+    if resources.iter().any(|(owner, resource)| {
+        resource.object_store.is_some() && owner.as_str() != crate::tools::surface::NATIVE_OWNER
+    }) {
+        return Err(orphan_object_store());
+    }
     Ok(selected)
+}
+
+fn orphan_object_store() -> SafeFailure {
+    binding_failure(
+        "capability_object_store_orphaned",
+        "No installed capability declares this object store.",
+    )
 }
 
 fn scope_resources(owner: &FrozenCapability, mut resources: OwnerResources) -> OwnerResources {
@@ -851,9 +920,7 @@ fn scope_resources(owner: &FrozenCapability, mut resources: OwnerResources) -> O
     if !requirements.state_store.declared() {
         resources.state_store = None;
     }
-    if !requirements.object_store.declared() {
-        resources.object_store = None;
-    }
+
     resources
 }
 

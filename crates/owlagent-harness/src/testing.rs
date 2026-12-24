@@ -122,6 +122,8 @@ impl<'a> TestAttempt<'a> {
     ) -> Result<AdmittedGeneration, SafeFailure> {
         GenerationGate {
             run: self.0.live(),
+            model: &self.0.live().model,
+            disclose: None,
             usage,
             expected: None,
         }

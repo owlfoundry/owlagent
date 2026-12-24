@@ -79,6 +79,20 @@ impl BindContext<'_> {
     pub fn has_object_store(&self) -> bool {
         self.resources.object_store.is_some()
     }
+    pub(crate) fn media_url_fetcher(&self) -> Option<crate::capability::media::UrlFetchBinding> {
+        Some(crate::capability::media::UrlFetchBinding {
+            fetcher: self.live.media_url_fetcher.clone()?,
+            allowed_hosts: self.configuration().limits().allowed_hosts.clone(),
+        })
+    }
+
+    pub(crate) fn object_catalog(&self) -> Option<super::bindings::ObjectCatalog> {
+        Some(super::bindings::ObjectCatalog {
+            store: self.resources.object_store.clone()?,
+            export: self.live.object_exports.get(self.owner()).cloned(),
+        })
+    }
+
     #[must_use]
     pub fn has_state_store(&self) -> bool {
         self.resources.state_store.is_some()

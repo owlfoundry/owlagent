@@ -22,9 +22,18 @@ pub struct ObjectExport {
     pub max_dispatch_bytes: usize,
     pub rules: ObjectRefTools,
     pub authorize: Arc<ObjectExportAuthority>,
+    pub publish: Option<Arc<ObjectReferencePublisher>>,
 }
 
 impl ObjectExport {
+    /// Bind Host-maintained reference associations for newly visible objects. Publishing
+    /// must reject a conflicting association without replacing the original catalog identity.
+    #[must_use]
+    pub fn with_reference_publisher(mut self, publish: Arc<ObjectReferencePublisher>) -> Self {
+        self.publish = Some(publish);
+        self
+    }
+
     /// Bind a fixed catalog mapping. Use `resolve` directly for objects added during a Run.
     #[must_use]
     pub fn from_references(
@@ -39,10 +48,12 @@ impl ObjectExport {
             max_dispatch_bytes,
             rules: ObjectRefTools::default(),
             authorize,
+            publish: None,
         }
     }
 }
 
+pub type ObjectReferencePublisher = dyn Fn(&ObjectUri, &ObjectRef) -> bool + Send + Sync;
 pub type ObjectExportResolver = dyn Fn(&ObjectUri) -> Option<ObjectRef> + Send + Sync;
 pub type ObjectExportAuthority = dyn Fn(&ObjectRef, &str, &OperationId) -> bool + Send + Sync;
 

@@ -8,7 +8,7 @@ use owlagent_harness::{
     checkpoint::{BoundaryKind, Frontier},
     run::HostConfiguration,
     testing::GateFault,
-    tools::{ObjectExport, ToolSource},
+    tools::{ObjectExport, ObjectRefTools, ToolSource},
 };
 use owlagent_storage::{
     StoreError, StoreFuture,
@@ -26,6 +26,7 @@ enum Fault {
     None,
     Corrupt,
     ReadFailure,
+    PromoteUnknown,
     Pause(Arc<ReadPause>),
 }
 
@@ -58,7 +59,7 @@ impl ObjectStore for Counted {
             match &self.fault {
                 Fault::Corrupt => Ok(Bytes::from_static(b"abcdefghijklmnp")),
                 Fault::ReadFailure => Err(StoreError::Unavailable),
-                Fault::None => self.inner.read(reference).await,
+                Fault::None | Fault::PromoteUnknown => self.inner.read(reference).await,
                 Fault::Pause(pause) => {
                     pause.started.notify_one();
                     pause.release.notified().await;
@@ -78,6 +79,9 @@ impl ObjectStore for Counted {
         })
     }
     fn store<'a>(&'a self, reference: &'a ObjectRef) -> StoreFuture<'a, ObjectInfo> {
+        if matches!(self.fault, Fault::PromoteUnknown) {
+            return Box::pin(async { Err(StoreError::OutcomeUnknown) });
+        }
         self.inner.store(reference)
     }
     fn list(&self, offset: usize, limit: Option<usize>) -> StoreFuture<'_, Vec<ObjectInfo>> {
@@ -761,4 +765,222 @@ async fn export_resolver_observes_a_catalog_mapping_added_after_binding() {
     assert_eq!(result.output.as_deref(), Some("done"));
     assert_eq!(counts.dispatch.load(Ordering::SeqCst), 1);
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn object_management_reports_missing_and_orphan_store_bindings() {
+    use owlagent_harness::capability::{CapabilityId, ObjectStoreCapability};
+    let capability = ObjectStoreCapability::default();
+    let agent = HarnessBuilder::new("objects")
+        .capability(Arc::new(capability.clone()))
+        .output(OutputContract::text())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .build()
+        .unwrap();
+    let model = Arc::new(ScriptedModel::from_steps([]));
+    let host = TestHost::new(model.clone());
+    let result = agent
+        .run((), input(), host.bindings().0, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "capability_object_store_missing")
+    );
+    let store = Arc::new(
+        InMemoryObjectStore::new(ObjectStoreConfig {
+            scope: "scope".into(),
+            catalog_id: "catalog".into(),
+            authorize: Arc::new(|_, _, _| true),
+            clock: Arc::new(SystemTime::now),
+            limits: ObjectLimits::default(),
+        })
+        .unwrap(),
+    );
+    let bindings = host
+        .bindings()
+        .0
+        .with_object_store(capability.owner().clone(), store.clone())
+        .with_object_store(CapabilityId::new("absent"), store);
+    let result = agent
+        .run((), input(), bindings, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "capability_object_store_orphaned")
+    );
+    assert!(model.received().is_empty());
+}
+
+fn dynamic_export(store: Arc<dyn ObjectStore>) -> ObjectExport {
+    let index = Arc::new(std::sync::Mutex::new(HashMap::<ObjectUri, ObjectRef>::new()));
+    let publisher = index.clone();
+    ObjectExport {
+        store,
+        max_dispatch_bytes: 4096,
+        resolve: Arc::new(move |uri| index.lock().unwrap().get(uri).cloned()),
+        authorize: Arc::new(|_, _, _| true),
+        rules: ObjectRefTools::default(),
+        publish: Some(Arc::new(move |uri, reference| {
+            publisher
+                .lock()
+                .unwrap()
+                .entry(uri.clone())
+                .or_insert_with(|| reference.clone())
+                == reference
+        })),
+    }
+}
+
+fn local_mount(directory: &tempfile::TempDir) -> owlagent_harness::environment::EnvironmentMount {
+    use owlagent_harness::environment::{
+        EnvironmentBinding, EnvironmentMount, EnvironmentSource, direct_local::DirectLocal,
+    };
+    let root = directory.path().to_str().unwrap();
+    let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+    let descriptor = source.descriptor();
+    let logical_root = if cfg!(windows) { "Z:/work" } else { "/work" };
+    EnvironmentMount {
+        alias: "work".into(),
+        logical_root: logical_root.into(),
+        native_root: descriptor.root,
+        cwd: logical_root.into(),
+        style: descriptor.style,
+        ceiling: descriptor.actions,
+        binding: EnvironmentBinding {
+            target: descriptor.target,
+            configuration_revision: "initial".into(),
+            authority_revision: "grant".into(),
+            authority: Arc::new(|_| true),
+        },
+        source,
+    }
+}
+
+#[tokio::test]
+async fn local_asset_promotion_failure_preserves_import_and_unknown_effect() {
+    use owlagent_harness::{capability::ObjectStoreCapability, environment::MountCatalog};
+    use owlagent_storage::object::{ObjectOperation, ObjectRetention};
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("payload"), PAYLOAD).unwrap();
+    for uncertain in [false, true] {
+        let store = Arc::new(Counted {
+            inner: InMemoryObjectStore::new(ObjectStoreConfig {
+                scope: "asset-test".into(),
+                catalog_id: "private-catalog".into(),
+                authorize: Arc::new(|_, _, operation| {
+                    !matches!(operation, ObjectOperation::Store(_))
+                }),
+                clock: Arc::new(SystemTime::now),
+                limits: ObjectLimits::default(),
+            })
+            .unwrap(),
+            fault: if uncertain {
+                Fault::PromoteUnknown
+            } else {
+                Fault::None
+            },
+            reads: AtomicUsize::new(0),
+            info: AtomicUsize::new(0),
+            replaced: AtomicBool::new(false),
+        });
+        let export = dynamic_export(store.clone());
+        let capability = ObjectStoreCapability::default();
+        let agent = builder()
+            .capability(Arc::new(capability.clone()))
+            .build()
+            .unwrap();
+        let host = TestHost::new(model([
+            argument_turn("asset_store", &json!({"path":"payload"})),
+            text("done"),
+        ]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+        let (bindings, _) = host
+            .bindings()
+            .0
+            .with_owner_object_export(capability.owner().clone(), export.clone())
+            .with_environment(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
+        let result = agent
+            .run((), input(), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        let objects = store.list(0, None).await.unwrap();
+        assert_eq!(objects.len(), 1, "{:?}", result.outcome.disposition());
+        assert_eq!(objects[0].retention, ObjectRetention::Temporary);
+        assert_eq!(store.read(&objects[0].reference).await.unwrap(), PAYLOAD);
+        if uncertain {
+            assert_ne!(result.execution_obligations, []);
+        } else {
+            let replies = reply_group(&result, 0);
+            assert!(
+                matches!(disposition(&replies[0]), CallDisposition::Failed(error) if error.code == "object_access_denied")
+            );
+            let RequestPart::ToolReturn(reply) = &replies[0] else {
+                panic!("asset reply")
+            };
+            let [Content::Structured { value, .. }] = &reply.content[..] else {
+                panic!("partial import")
+            };
+            assert_eq!(value["promotion"], "failed");
+            let reference = value["object"]["ref"].as_str().unwrap().parse().unwrap();
+            assert_eq!(
+                (export.resolve)(&reference),
+                Some(objects[0].reference.clone())
+            );
+            assert!(!value.to_string().contains("private-catalog"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_asset_import_cannot_read_through_a_replaced_pin() {
+    use owlagent_harness::{capability::ObjectStoreCapability, environment::MountCatalog};
+    let root = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("payload"), PAYLOAD).unwrap();
+    std::fs::write(replacement.path().join("payload"), "replacement").unwrap();
+    let store = Arc::new(
+        InMemoryObjectStore::new(ObjectStoreConfig {
+            scope: "asset-test".into(),
+            catalog_id: "private-catalog".into(),
+            authorize: Arc::new(|_, _, _| true),
+            clock: Arc::new(SystemTime::now),
+            limits: ObjectLimits::default(),
+        })
+        .unwrap(),
+    );
+    let execution = Arc::new(TestExecution::default());
+    execution.fault_gate(GateFault::Pause);
+    let capability = ObjectStoreCapability::default();
+    let host = TestHost::new(model([
+        argument_turn(
+            "asset_ref",
+            &json!({"path":"payload", "media_type":"text/plain"}),
+        ),
+        text("done"),
+    ]))
+    .with_execution(execution.clone(), false);
+    let (bindings, environment) = host
+        .bindings()
+        .0
+        .with_owner_object_export(capability.owner().clone(), dynamic_export(store.clone()))
+        .with_environment(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
+    let agent = builder().capability(Arc::new(capability)).build().unwrap();
+    let run = agent.run((), input(), bindings, RunOverrides::default());
+    let mutate = async {
+        execution.wait_for_gate().await;
+        environment.replace(local_mount(&replacement)).unwrap();
+        execution.resume_gate();
+    };
+    let run = Box::pin(run);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::join!(run, mutate)
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert_ne!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Returned
+    );
+    assert_eq!(store.list(0, None).await.unwrap(), []);
 }

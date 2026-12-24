@@ -31,4 +31,4 @@ pub use state::{
 pub use withdrawal::{WithdrawalCandidate, WithdrawalProof};
 
 pub(crate) use compaction::PatchDisposition;
-pub(crate) use state::{Format, state_failure};
+pub(crate) use state::{Format, PendingNativeResponse, state_failure};

@@ -41,3 +41,9 @@ flowchart TD
 - **Facade (`owlagent`)** re-exports the core crates and exposes optional features `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, `browser`, `docker`, and `e2b`. The `full` feature enables them all except `testing`.
 
 See the [accepted architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for the complete baseline.
+
+## Objects and media at runtime
+
+Install `ObjectStoreCapability` and bind its owner to a scoped `ObjectStore`. Bind an `ObjectExport` resolver and reference publisher to keep each model-facing URI associated with its original catalog. The `asset_*` tools manage those associations through the bound store. Importing a file also requires an authorized Environment; the Harness reads the file through the pinned mount.
+
+Use `RunBindings::with_media_projection` to set serving-model media limits. The Harness adapts a detached request and retains the original history. `with_file_media_understanding` adds a separately authorized and metered reader route. `MediaUrlCapability` uses a Host-supplied single-hop fetcher; `with_native_image_saver` uses a Host saver that can reconcile publication by the original generation and image occurrence.

@@ -41,3 +41,9 @@ flowchart TD
 - **入口门面（`owlagent`）**：重导出核心 crate，提供可选 feature `oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol`、`browser`、`docker` 和 `e2b`。`full` 一并启用除 `testing` 以外的这些 feature。
 
 完整的基线契约见[架构规范](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md)。
+
+## 运行时的对象与媒体
+
+安装 `ObjectStoreCapability` 后，为该能力绑定限定范围的 `ObjectStore`。通过 `ObjectExport` 配置解析和发布回调，使模型使用的每个 URI 始终指向原始目录。`asset_*` 工具通过绑定的存储操作对象。导入文件还需要经过授权的 Environment；执行框架通过锁定的挂载读取文件。
+
+用 `RunBindings::with_media_projection` 设置服务模型的媒体限制。执行框架调整独立的请求，保留原始历史。`with_file_media_understanding` 为文件解读配置单独授权、单独计量的模型路由。`MediaUrlCapability` 使用宿主提供的单跳获取器；`with_native_image_saver` 使用宿主提供的保存器，按原始生成和图片位置核对发布结果。

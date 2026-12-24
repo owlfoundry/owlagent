@@ -401,7 +401,7 @@ impl RunDriver {
             .deadline
             .map_or(end, |deadline| deadline.min(end));
         let reason = NewGenerationReason::Compaction;
-        let binding = self.generation_binding(live);
+        let binding = self.generation_binding(&live.model);
         let context = measure(&prepared, &BTreeMap::new());
         let issue_base = self.issues.len();
         let original = std::mem::take(&mut self.primary_work);

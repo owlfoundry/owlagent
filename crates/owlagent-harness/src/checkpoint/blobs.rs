@@ -20,6 +20,9 @@ macro_rules! visit {
     ($state:expr, $bytes:expr, $values:ident, $($m:tt)*) => {{
         let mut bytes = $bytes;
         visit!(@history ($state).history, bytes, $($m)*);
+        if let Some(pending) = &$($m)* ($state).pending_native {
+            visit!(@response pending.response, bytes, $($m)*);
+        }
         for input in &$($m)* ($state).pending_inputs {
             for part in &$($m)* input.content { visit!(@media, bytes, part); }
         }
@@ -70,15 +73,18 @@ macro_rules! visit {
                         for part in content { visit!(@media, $bytes, part); }
                     }
                 }
-                Message::Response(response) => for part in &$($m)* response.parts {
-                    match part {
-                        ResponsePart::Content(content) => visit!(@media, $bytes, content),
-                        ResponsePart::PrivateReasoning(part) => $bytes(&$($m)* part.payload),
-                        ResponsePart::ThoughtSignature(part) => $bytes(&$($m)* part.signature),
-                        ResponsePart::OpaqueReplayArtifact(part) => $bytes(&$($m)* part.payload),
-                        _ => {},
-                    }
-                },
+                Message::Response(response) => visit!(@response response, $bytes, $($m)*),
+            }
+        }
+    }};
+    (@response $response:expr, $bytes:ident, $($m:tt)*) => {{
+        for part in &$($m)* ($response).parts {
+            match part {
+                ResponsePart::Content(content) => visit!(@media, $bytes, content),
+                ResponsePart::PrivateReasoning(part) => $bytes(&$($m)* part.payload),
+                ResponsePart::ThoughtSignature(part) => $bytes(&$($m)* part.signature),
+                ResponsePart::OpaqueReplayArtifact(part) => $bytes(&$($m)* part.payload),
+                _ => {},
             }
         }
     }};

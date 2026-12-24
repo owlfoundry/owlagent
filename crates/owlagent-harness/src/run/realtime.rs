@@ -362,6 +362,8 @@ impl GenerationAdmission for LiveAdmission {
             let usage = self.ledger.lock().totals();
             GenerationGate {
                 run: &run,
+                model: &run.model,
+                disclose: None,
                 usage,
                 expected: Some(&expected),
             }
@@ -880,7 +882,7 @@ impl RunDriver {
         let live = entered.live().clone();
         check_running(&live.cancellation, live.configuration.limits().deadline)?;
         self.reporting.resume();
-        let next = self.generation_binding(&live);
+        let next = self.generation_binding(&live.model);
         let next = RealtimeBinding {
             run: next.run,
             response: next.response,
