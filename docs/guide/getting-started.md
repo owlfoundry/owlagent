@@ -1,25 +1,39 @@
 ---
 title: Getting started with OwlAgent
-description: Build and test the OwlAgent Rust workspace and see which capabilities are available today.
+description: Build and test the OwlAgent Rust workspace and see which runtime capabilities and facade features are implemented today.
 ---
 
 # Getting started
 
-OwlAgent is a Rust library workspace for embedding agent execution into a host application. The current scaffold contains seven compiling crates, shared core types, and optional facade features.
+OwlAgent is a Rust library workspace for embedding process-local agent execution into a host application.
 
-## Build the workspace
+## Build and test the workspace
 
 From the root of the [source repository](https://github.com/owlfoundry/owlagent), run:
 
 ```sh
 cargo check --workspace --all-features --locked
+cargo test --workspace --no-default-features --locked
 cargo test --workspace --all-features --locked
 ```
 
-The checked-in Rust toolchain selects Rust with edition 2024 support. The all-features build checks the facade and its optional envd and stream-protocol dependency paths.
+The checked-in Rust toolchain selects Rust with edition 2024 support. The `owlagent` facade exposes optional features for `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, and `full` (`stream-protocol`, `envd-client`, `oauth`, `realtime`).
 
-## What is available today
+## What is implemented
 
-The core crate provides typed thread, run, and model-attempt IDs and basic messages, usage, valuation, and error categories. The other crates reserve their public boundaries. Provider adapters, runtime execution, storage backends, and protocol interoperability are planned capabilities of the architecture.
+- **`owlagent-core`**: typed thread, lineage, run, and call identifiers; canonical multimodal messages and history/frontier validation; usage accounting, context measurement, and catalog pricing.
+- **`owlagent-storage`**: `StateBlobStore` for private continuation blobs, `ObjectStore` (`owlagent-object://obj_*`) for immutable object references, and in-memory/local-directory reference stores.
+- **`owlagent-model`**: route-bound `ModelProfile` and `ProviderCatalog`, canonical `prepare` projection, pull-based `ModelStream`, OpenAI Responses (HTTP/WebSocket) and Chat Completions, Anthropic Messages, Google GenerateContent (GLA and Vertex), fallback and self-healing wrappers, optional `oauth` refresh/rotation, optional `realtime` duplex sessions, and `testing` fixtures.
+- **`owlagent-envd-client`**: EIP v1 client over HTTP, WebSocket, and stdio with embedded schema validation and bounded transfer streams.
+- **`owlagent-harness`**: `HarnessBuilder`, `Agent`, capability lifecycles, `RunDriver` and `HarnessRunStream`, usage recovery and reporting, `BoundarySink` checkpoints/restore/fork/withdrawal/compaction, tool registration/permissions/review/object references/deferred approvals and external execution/`ThreadOrdering`, strict Immediate Steering, and `testing` fixtures.
 
-Read [Architecture](architecture.md) to see which crate owns each layer.
+## Reserved boundaries
+
+The following module boundaries compile and reserve their public placement for the next milestone:
+
+- `owlagent-storage::memory` (`FileMemoryStore` and `RecordMemoryStore`)
+- `owlagent-harness::subagents` (child runs and inline subagent snapshots)
+- `owlagent-harness::environment` multi-mount connectors and execution facade (beyond the `envd` EIP client re-export)
+- `owlagent-stream-protocol` AG-UI 1.0 observer and incremental display projection
+
+Read [Architecture](architecture.md) to see how the seven crates divide ownership.

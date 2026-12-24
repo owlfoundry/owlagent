@@ -1,12 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
     time::Duration,
 };
 
 use owlagent_core::{
-    CanonicalHistory, Content, ContinuationSource, ErrorKind, HistoryScope, InputKey, Message,
-    ModelRequest, RequestPart, ResponsePart, SafeFailure,
+    CanonicalHistory, Content, ContinuationSource, ErrorKind, InputKey, Message, ModelRequest,
+    RequestPart, ResponsePart, SafeFailure,
 };
 use owlagent_model::{
     FinishReason, GenerationPath, NewGenerationReason, OutputRequirement, ProjectionOptions,
@@ -26,26 +25,16 @@ use crate::{
         PatchDisposition, RecoveryScope, compaction, state_failure,
     },
     failure,
-    tools::{CatalogDependency, ExecutionState},
+    tools::ExecutionState,
     usage::measure,
 };
-
-pub type ActiveCatalogDependencies = dyn Fn(&HistoryScope) -> Vec<CatalogDependency> + Send + Sync;
 
 #[derive(Clone, Default)]
 pub struct CompactionBinding {
     /// Opt into independently authorized model summaries. Without it only supplied patches apply.
     pub summary_timeout: Option<Duration>,
-    pub active_catalog: Option<Arc<ActiveCatalogDependencies>>,
     /// A Host can explicitly abandon exactly one saved decision, under current authority.
     pub abandon_decision: Option<String>,
-}
-
-pub(crate) fn catalog(run: &LiveRun) -> Vec<CatalogDependency> {
-    run.compaction
-        .as_ref()
-        .and_then(|binding| binding.active_catalog.as_ref())
-        .map_or_else(Vec::new, |read| read(&run.identity.history))
 }
 
 fn merge_execution(mut live: ExecutionState, saved: &ExecutionState) -> ExecutionState {
@@ -64,27 +53,43 @@ fn merge_execution(mut live: ExecutionState, saved: &ExecutionState) -> Executio
 }
 
 /// Stage hashing and validation outside the ledger lock. The commit only swaps state
-/// after confirming that the basis and catalog read saw the same ordering revision.
+/// after confirming that the basis and catalog read saw the same ordering revision and
+/// that the Run has not been cancelled or passed its deadline.
 pub(crate) fn install(
     run: &LiveRun,
     state: &mut HarnessState,
     incorporated: &[InputKey],
     patch: &CompactionPatch,
     recovery: Option<&RecoveryScope>,
+    commit: impl FnMut(&mut HarnessState, &mut HarnessState, &PatchDisposition),
+) -> Result<PatchDisposition, SafeFailure> {
+    install_with_hook(run, state, incorporated, patch, recovery, commit, || {})
+}
+
+fn install_with_hook(
+    run: &LiveRun,
+    state: &mut HarnessState,
+    incorporated: &[InputKey],
+    patch: &CompactionPatch,
+    recovery: Option<&RecoveryScope>,
     mut commit: impl FnMut(&mut HarnessState, &mut HarnessState, &PatchDisposition),
+    mut before_commit: impl FnMut(),
 ) -> Result<PatchDisposition, SafeFailure> {
     for _ in 0..3 {
         check_running(&run.cancellation, run.configuration.limits().deadline)?;
         let ordering = run.execution.ordering.as_deref();
         let snapshot = ordering.map(crate::tools::ThreadOrdering::versioned_snapshot);
-        let dependencies = catalog(run);
         let mut staged = state.clone();
-        let (revision, execution) = snapshot.map_or((None, None), |(revision, entries)| {
-            (
-                Some(revision),
-                Some(merge_execution(entries, &state.execution)),
-            )
-        });
+        let (revision, execution, dependencies) = snapshot.map_or_else(
+            || (None, None, Vec::new()),
+            |(revision, entries, dependencies)| {
+                (
+                    Some(revision),
+                    Some(merge_execution(entries, &state.execution)),
+                    dependencies,
+                )
+            },
+        );
         let disposition = compaction::apply(
             &mut staged,
             incorporated,
@@ -99,13 +104,19 @@ pub(crate) fn install(
         {
             context.clear_deferred();
         }
-        let mut commit = || commit(state, &mut staged, &disposition);
+        before_commit();
+        let mut commit = || {
+            check_running(&run.cancellation, run.configuration.limits().deadline)?;
+            commit(state, &mut staged, &disposition);
+            Ok::<(), SafeFailure>(())
+        };
         if let (Some(ordering), Some(revision)) = (ordering, revision) {
-            if ordering.if_revision(revision, commit).is_some() {
+            if let Some(result) = ordering.if_revision(revision, commit) {
+                result?;
                 return Ok(disposition);
             }
         } else {
-            commit();
+            commit()?;
             return Ok(disposition);
         }
     }
@@ -220,6 +231,7 @@ impl RunDriver {
             return Err(error("context_recovery_exhausted"));
         }
         self.compact(run, timeout, Some(scope)).await?;
+        self.steering.phase(crate::steering::Phase::BetweenSteps);
         Ok(NewGenerationReason::Recovery)
     }
 
@@ -250,12 +262,21 @@ impl RunDriver {
         let messages = &projected.as_ref().unwrap_or(&state.history).messages;
         let mut proposal = capture_prefix(&state, &incorporated, messages)
             .ok_or_else(|| error("context_compaction_no_prefix"))?;
-        if !state
-            .execution
+        let (execution, dependencies) = live.execution.ordering.as_deref().map_or_else(
+            || (state.execution.clone(), Vec::new()),
+            |ordering| {
+                let (_, live_execution, dependencies) = ordering.versioned_snapshot();
+                (
+                    merge_execution(live_execution, &state.execution),
+                    dependencies,
+                )
+            },
+        );
+        if !execution
             .catalog_blockers(
                 &proposal.scope,
                 &proposal.dependencies.responses,
-                &catalog(live),
+                &dependencies,
             )
             .is_empty()
         {
@@ -647,5 +668,253 @@ pub(crate) fn denied() -> SafeFailure {
 pub(crate) fn ready() -> Frontier {
     Frontier::ReadyForModel {
         reason: NextModel::Recovery,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use owlagent_core::{
+        CallKey, Content, EffectDisposition, ExecutionId, HistoryScope, InputId, InputKey,
+        InputSource, LineageId, Message, ModelRequest, ModelResponse, OccurrenceId, OperationId,
+        RequestPart, ResponseId, ResponsePart, ResponseStatus, RunId, TargetOccurrence, ThreadId,
+    };
+    use owlagent_model::{CancellationToken, testing::TestModel};
+
+    use super::*;
+    use crate::{
+        AgentDefinition,
+        checkpoint::{CompactionReplacement, HarnessState, PatchDisposition, compaction},
+        composition::OutputContract,
+        run::{EgressPolicy, ModelBinding, RunBindings, RunIdentity, RunOverrides},
+        tools::{
+            AdmissionKey, CatalogDependency, EffectOwner, EffectTarget, ExecutionEntry,
+            ExecutionOwner, ExecutionState, OperationEvidence, OrderingPolicy, ThreadOrdering,
+        },
+    };
+
+    fn fixture_live(
+        ordering: Arc<ThreadOrdering>,
+    ) -> (LiveRun, CancellationToken, HarnessState, Vec<InputKey>) {
+        let scope = HistoryScope {
+            thread_id: ThreadId::new("thread-install"),
+            lineage_id: LineageId::new("lineage-install"),
+        };
+        let identity = RunIdentity {
+            history: scope.clone(),
+            run_id: RunId::new("run-install"),
+            principal: "tester".into(),
+        };
+        let cancel = CancellationToken::new();
+        let definition: AgentDefinition = crate::HarnessBuilder::<()>::new("install-test")
+            .output(OutputContract::text())
+            .cost_policy(crate::composition::ModelCostPolicy::Disabled)
+            .build()
+            .unwrap()
+            .definition()
+            .clone();
+        let model = Arc::new(TestModel::new());
+        let profile = owlagent_model::Model::profile(model.as_ref()).clone();
+        let bindings = RunBindings::new(
+            identity,
+            ModelBinding::new(model, EgressPolicy::LocalOnly),
+            Arc::new(|_, _| true),
+            cancel.clone(),
+        )
+        .with_dependencies(())
+        .with_thread_ordering(ordering);
+        let bound = definition
+            .bind(
+                bindings,
+                RunOverrides::default(),
+                &crate::capability::CapabilityState::default(),
+            )
+            .unwrap();
+        let first_input = InputKey {
+            source: InputSource::new("user"),
+            input_id: InputId::new("in-1"),
+        };
+        let second_input = InputKey {
+            source: InputSource::new("user"),
+            input_id: InputId::new("in-2"),
+        };
+        let mut state = HarnessState::new(
+            CanonicalHistory {
+                scope,
+                messages: Vec::new(),
+            },
+            profile,
+            Frontier::Interrupted,
+        );
+        state.history.messages = vec![
+            Message::Request(ModelRequest {
+                parts: vec![RequestPart::UserInput {
+                    input: first_input.clone(),
+                    content: vec![Content::Text("old question".into())],
+                    annotations: BTreeMap::new(),
+                }],
+                annotations: BTreeMap::new(),
+            }),
+            Message::Response(ModelResponse {
+                id: ResponseId::new("old-response"),
+                provider_response_id: None,
+                status: ResponseStatus::Accepted,
+                parts: vec![ResponsePart::Content(Content::Text("old answer".into()))],
+                annotations: BTreeMap::new(),
+            }),
+            Message::Request(ModelRequest {
+                parts: vec![RequestPart::UserInput {
+                    input: second_input.clone(),
+                    content: vec![Content::Text("new question".into())],
+                    annotations: BTreeMap::new(),
+                }],
+                annotations: BTreeMap::new(),
+            }),
+        ];
+        (bound.live, cancel, state, vec![first_input, second_input])
+    }
+
+    fn running_entry(scope: HistoryScope) -> ExecutionEntry {
+        ExecutionEntry {
+            admission: AdmissionKey {
+                scope,
+                owner: EffectOwner::Tool {
+                    occurrence: TargetOccurrence {
+                        call: CallKey {
+                            response_id: ResponseId::new("later-response"),
+                            ordinal: 0,
+                        },
+                        path: vec![OccurrenceId::new("call-0")],
+                    },
+                    execution: None,
+                },
+            },
+            position: 1,
+            producing_run: RunId::new("prior-run"),
+            principal: "tester".into(),
+            policy: OrderingPolicy::Independent,
+            predecessors: Vec::new(),
+            parent: None,
+            execution: Some(ExecutionId::new("exec-live")),
+            owner: ExecutionOwner::Runtime,
+            foreground_done: true,
+            receipt: None,
+            operations: vec![OperationEvidence {
+                target: EffectTarget {
+                    surface: "tool".into(),
+                    provider: None,
+                    device: None,
+                    generation: None,
+                    session: None,
+                },
+                operation: OperationId::new("op-1"),
+                disposition: Some(EffectDisposition::Dispatched),
+            }],
+            resolution: None,
+        }
+    }
+
+    #[test]
+    fn install_retries_and_defers_when_live_runner_registers_prefix_catalog_after_read() {
+        let ordering = Arc::new(ThreadOrdering::new(
+            ThreadId::new("thread-install"),
+            Arc::new(|_, _| true),
+        ));
+        let (live, _cancel, mut state, incorporated) = fixture_live(ordering.clone());
+        let active = running_entry(state.history.scope.clone());
+        ordering
+            .merge(ExecutionState {
+                high_water: 1,
+                entries: vec![active.clone()],
+            })
+            .unwrap();
+        let patch = compaction::capture(
+            &state,
+            &incorporated,
+            "patch-race".into(),
+            2,
+            CompactionReplacement {
+                summary: "compact summary".into(),
+                input_sources: BTreeSet::new(),
+                response_sources: BTreeSet::new(),
+                replay: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        let dependency = CatalogDependency {
+            admission: active.admission,
+            execution: active.execution.unwrap(),
+            response: ResponseId::new("old-response"),
+        };
+        let original_messages = state.history.messages.clone();
+        let mut injected = false;
+        let disposition = install_with_hook(
+            &live,
+            &mut state,
+            &incorporated,
+            &patch,
+            None,
+            |current, staged, _| std::mem::swap(current, staged),
+            || {
+                if !injected {
+                    injected = true;
+                    ordering.register_catalog_dependency(dependency.clone());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(disposition, PatchDisposition::Deferred);
+        assert_eq!(state.history.messages, original_messages);
+        assert_eq!(
+            state
+                .context
+                .as_ref()
+                .and_then(|context| context.deferred.as_ref()),
+            Some(&patch)
+        );
+    }
+
+    #[test]
+    fn install_checks_cancellation_before_swapping_state() {
+        let ordering = Arc::new(ThreadOrdering::new(
+            ThreadId::new("thread-install"),
+            Arc::new(|_, _| true),
+        ));
+        let (live, cancel, mut state, incorporated) = fixture_live(ordering);
+        let patch = compaction::capture(
+            &state,
+            &incorporated,
+            "patch-cancel".into(),
+            2,
+            CompactionReplacement {
+                summary: "compact summary".into(),
+                input_sources: BTreeSet::new(),
+                response_sources: BTreeSet::new(),
+                replay: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        let original_messages = state.history.messages.clone();
+        let swaps = AtomicUsize::new(0);
+        let error = install_with_hook(
+            &live,
+            &mut state,
+            &incorporated,
+            &patch,
+            None,
+            |current, staged, _| {
+                swaps.fetch_add(1, Ordering::SeqCst);
+                std::mem::swap(current, staged);
+            },
+            || cancel.cancel(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "run_cancelled");
+        assert_eq!(swaps.load(Ordering::SeqCst), 0);
+        assert_eq!(state.history.messages, original_messages);
     }
 }

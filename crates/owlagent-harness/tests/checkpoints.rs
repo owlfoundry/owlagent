@@ -2149,3 +2149,96 @@ async fn provider_rebind_keeps_steering_closed_until_started_and_open_failures_n
         assert_eq!(sent, [&next.key]);
     }
 }
+
+#[test]
+fn checkpoint_validate_inputs_enforces_steering_receipt_order_and_incorporation() {
+    use owlagent_core::{
+        CanonicalHistory, CutId, HistoryScope, LineageId, Message, ModelRequest, RequestPart,
+        RunId, SubmissionId, ThreadId,
+    };
+    use owlagent_harness::{
+        checkpoint::{HarnessState, PendingInput, PublicationSelection},
+        steering::{AdmissionRecord, HandoffAction, HandoffMode, SteeringReceipt},
+    };
+    use owlagent_model::Model;
+
+    let scope = HistoryScope {
+        thread_id: ThreadId::new("thread-order"),
+        lineage_id: LineageId::new("lineage-order"),
+    };
+    let profile = TestModel::new().profile().clone();
+    let initial = input("initial");
+    let selection = PublicationSelection {
+        scope: scope.clone(),
+        writer_run: RunId::new("run-order"),
+        predecessor_cut_id: None,
+        base_revision: 0,
+        writer_epoch: 1,
+    };
+    let pending = |id| PendingInput {
+        key: input(id).key,
+        content: vec![Content::Text(id.into())],
+    };
+    let (a, b, seed) = (pending("a"), pending("b"), pending("host-seed"));
+    let record = |key: &InputKey, sub: &str, position: u64| AdmissionRecord {
+        receipt: SteeringReceipt {
+            input: key.clone(),
+            submission_id: SubmissionId::new(sub),
+            mode: HandoffMode::Queued,
+            action: HandoffAction::Queue,
+            position,
+        },
+        fingerprint: "0".repeat(64),
+    };
+    let admissions = Some(vec![record(&a.key, "sub-a", 1), record(&b.key, "sub-b", 2)]);
+    let build = |id: &str, pending_inputs: Vec<PendingInput>, incorporated: Vec<InputKey>| {
+        let mut state = HarnessState::new(
+            CanonicalHistory {
+                scope: scope.clone(),
+                messages: vec![Message::Request(ModelRequest {
+                    parts: vec![RequestPart::UserInput {
+                        input: initial.key.clone(),
+                        content: initial.content.clone(),
+                        annotations: std::collections::BTreeMap::new(),
+                    }],
+                    annotations: std::collections::BTreeMap::new(),
+                })],
+            },
+            profile.clone(),
+            Frontier::Interrupted,
+        );
+        state.admissions.clone_from(&admissions);
+        state.pending_inputs = pending_inputs;
+        CheckpointCandidate::new(CutId::new(id), &selection, 1, 0, state, incorporated)
+    };
+
+    // Valid: steering receipts A@1, B@2 in order alongside a receipt-free Host seed.
+    assert!(
+        build(
+            "cut-valid",
+            vec![seed, a.clone(), b.clone()],
+            vec![initial.key.clone()]
+        )
+        .is_ok()
+    );
+    // Invalid: A@1, B@2 receipts present, but pending_inputs are reversed [B, A].
+    assert_eq!(
+        build(
+            "cut-reversed",
+            vec![b.clone(), a.clone()],
+            vec![initial.key.clone()]
+        )
+        .err()
+        .unwrap()
+        .code,
+        "checkpoint_frontier_invalid"
+    );
+    // Invalid: later receipt B@2 is incorporated while earlier receipt A@1 is still pending.
+    assert_eq!(
+        build("cut-skipped", vec![a], vec![initial.key.clone(), b.key])
+            .err()
+            .unwrap()
+            .code,
+        "checkpoint_frontier_invalid"
+    );
+}

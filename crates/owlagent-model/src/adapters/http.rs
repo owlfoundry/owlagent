@@ -396,7 +396,7 @@ fn sse_request(
     body: Vec<u8>,
 ) -> Result<Request, DispatchError> {
     client
-        .post(endpoint.target.url.clone())
+        .post(endpoint.target.parsed_url().clone())
         .headers(headers)
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "text/event-stream")

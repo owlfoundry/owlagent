@@ -256,12 +256,16 @@ fn replay_drops_incompatible_dependency_closure_and_remaps_independent_ranges() 
         parts: vec![
             ResponsePart::Content(Content::Text("keep".into())),
             ResponsePart::PrivateReasoning(PrivateReasoningPart {
-                origin: prior.clone(),
-                payload: private(b"secret-private"),
+                origin: now.clone(),
+                payload: BytesValue::Ref(BlobRef {
+                    locator: "blob-private".into(),
+                    expected_len: 14,
+                    integrity: BlobIntegrity::Sha256(String::new()),
+                }),
                 annotations: Annotations::new(),
             }),
             ResponsePart::ThoughtSignature(ThoughtSignaturePart {
-                origin: prior.clone(),
+                origin: now.clone(),
                 signature: private(b"secret-signature"),
                 associated_parts: PartRange { start: 1, end: 2 },
                 annotations: Annotations::new(),

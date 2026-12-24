@@ -62,7 +62,10 @@ impl fmt::Debug for AuthorizedTarget {
 
 impl AuthorizedTarget {
     #[must_use]
-    pub fn url(&self) -> &Url {
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+    pub(crate) const fn parsed_url(&self) -> &Url {
         &self.url
     }
     #[must_use]

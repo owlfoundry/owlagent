@@ -2461,3 +2461,118 @@ async fn deferred_waiting_cold_claim_keeps_pending_receipt_and_closes_replies_fi
         matches!(&group[3..], [RequestPart::UserInput { input: old, .. }, RequestPart::UserInput { input: new, .. }] if old.input_id.as_str() == "old-pending" && new.input_id.as_str() == "new-input")
     );
 }
+
+fn elevated_contract() -> ExternalContract {
+    ExternalContract::new(
+        "fixture-elevated",
+        json!({"type":"object","required":["receipt"],"properties":{"receipt":{"type":"string"}}}),
+        |value| {
+            if value == json!({"mode":"elevated"}) {
+                Ok(value)
+            } else {
+                Err(failure("unexpected_external_arguments"))
+            }
+        },
+        |_, result| match result {
+            ExternalResult::Success { value, .. }
+                if value
+                    .as_object()
+                    .is_some_and(|object| object.len() == 1 && value["receipt"].is_string()) =>
+            {
+                Ok(value.clone())
+            }
+            _ => Err(failure("unexpected_external_result")),
+        },
+    )
+}
+
+#[tokio::test]
+async fn typed_defaults_reclassify_allow_tools_into_ask_or_external_without_local_dispatch() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Defaulted {
+        #[serde(default = "default_mode")]
+        mode: String,
+    }
+    fn default_mode() -> String {
+        "elevated".into()
+    }
+
+    for target_external in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut declaration = ToolDeclaration::new("act", json!({"type":"object"}));
+        declaration.version = "typed-default".into();
+        declaration.permission = PermissionMode::Allow;
+        let tool = Tool::standalone(
+            declaration,
+            |value| serde_json::from_value::<Defaulted>(value).map_err(|_| failure("decode")),
+            None,
+            move |_args, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            },
+            |()| Ok(vec![]),
+        )
+        .defer_when(move |args| {
+            if args.get("mode").and_then(Value::as_str) == Some("elevated") {
+                if target_external {
+                    DeferWhen::External(elevated_contract())
+                } else {
+                    DeferWhen::Ask
+                }
+            } else {
+                DeferWhen::Continue
+            }
+        });
+        let agent = builder()
+            .tool(tool)
+            .output(output_contract())
+            .build()
+            .unwrap();
+        let execution = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([
+            turn(&[("act", json!({}))], true),
+            output_turn("resumed-external"),
+        ]))
+        .with_execution(execution.clone(), false);
+        let issued = agent
+            .run((), input(), fresh(&host), overrides())
+            .await
+            .unwrap();
+        assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(execution.events(), []);
+        let deferred = issued.deferred.as_ref().expect("deferred batch");
+        assert_eq!(deferred.requests.len(), 1);
+        if target_external {
+            assert!(matches!(
+                &deferred.requests[0].kind,
+                owlagent_harness::tools::DeferredRequestKind::ExternalResult(_)
+            ));
+            let cut = head(&host, &issued);
+            assert!(matches!(
+                &cut.state().deferred.as_ref().unwrap().targets[0].request.kind,
+                owlagent_harness::tools::DeferredRequestKind::ExternalResult(req)
+                    if req.arguments == json!({"mode":"elevated"})
+            ));
+            let resumed = agent
+                .run_from(
+                    (),
+                    request(&cut, |_| external_result(json!({"receipt":"ok"}))),
+                    successor(&host, &cut),
+                    overrides(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resumed.output.as_deref(), Some("original"));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.events(), []);
+        } else {
+            assert!(matches!(
+                &deferred.requests[0].kind,
+                owlagent_harness::tools::DeferredRequestKind::Approval(proposal)
+                    if proposal.reason == owlagent_harness::tools::ApprovalReason::Tool
+            ));
+        }
+    }
+}

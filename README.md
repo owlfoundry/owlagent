@@ -2,7 +2,7 @@
 
 OwlAgent is an embeddable Rust agent SDK and harness. It gives a Rust host a process-local home for model calls, tools, agent runs, and continuation state. The host owns application policy, durable storage, and any network surface it exposes.
 
-The workspace currently contains compiling crate boundaries and shared primitives. The [architecture specification](spec/00-architecture-and-crate-boundaries.md) describes the intended runtime and interoperability contracts.
+The workspace implements the core types, state and object storage boundaries, model adapters (OpenAI, Anthropic, Google, optional OAuth and duplex realtime), the EIP v1 remote environment client, and the process-local harness spine (composition, runs, checkpoints, compaction, tools, deferred approval/external execution, and Immediate Steering). Agent memory stores, subagents, multi-mount environment connectors, and AG-UI 1.0 stream projection remain reserved module boundaries. See the [architecture specification](spec/00-architecture-and-crate-boundaries.md) for the complete runtime and interoperability contracts.
 
 Read the [English guide](https://owlagent-docs.owlfoundry.org/) or the [Simplified Chinese guide](https://owlagent-docs.owlfoundry.org/zh/).
 
@@ -29,15 +29,15 @@ flowchart TD
     stream --> harness
 ```
 
-| Crate                                                          | Owns                                                                  |
-| -------------------------------------------------------------- | --------------------------------------------------------------------- |
-| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories  |
-| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, and provider recovery  |
-| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                       |
-| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1       |
-| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, and environments   |
-| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | Process-local AG-UI 1.0 observation and display projection            |
-| [`owlagent`](crates/owlagent/)                                 | SDK facade with optional `stream-protocol`, `envd-client`, and `full` |
+| Crate                                                          | Owns                                                                                                  |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories                                  |
+| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, and provider recovery                                  |
+| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                                                       |
+| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1                                       |
+| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, and environments                                   |
+| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | Process-local AG-UI 1.0 observation and display projection                                            |
+| [`owlagent`](crates/owlagent/)                                 | SDK facade with optional `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, and `full` |
 
 ## Design references
 

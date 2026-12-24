@@ -20,7 +20,7 @@ mod skills;
 mod step;
 mod stream;
 
-pub use compaction::{ActiveCatalogDependencies, CompactionBinding};
+pub use compaction::CompactionBinding;
 pub use event::{
     EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent,
     PatchStatus, RunInput,

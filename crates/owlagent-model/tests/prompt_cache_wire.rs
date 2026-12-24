@@ -28,7 +28,6 @@ use owlagent_model::{
     },
     prepare,
 };
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 const RESPONSE_SSE: &[u8] = include_bytes!("fixtures/wire/responses/completed.sse");
@@ -112,16 +111,12 @@ fn policy() -> EndpointPolicy {
 fn scoped_auth(header: &'static str, value: &'static str) -> Arc<CallbackAuth> {
     Arc::new(CallbackAuth::new(move |target, _| {
         Box::pin(async move {
-            let headers = HeaderMap::from_iter([(
-                HeaderName::from_static(header),
-                HeaderValue::from_static(value),
-            )]);
-            Ok(ScopedHeaders::for_target(
+            ScopedHeaders::for_target(
                 target,
-                headers,
+                [(header, value)],
                 "fixture-account".into(),
                 "initial".into(),
-            ))
+            )
         })
     }))
 }

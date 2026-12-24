@@ -483,13 +483,32 @@ async fn responses_http_and_websocket_share_call_reasoning_and_native_semantics(
         Action::websocket(vec![frames.iter().map(ws).collect()]),
     ])
     .await;
+    for bad in ["bad header", "Authorization"] {
+        assert_eq!(
+            OpenAiResponses::bind(
+                profile("requested"),
+                &wire.http("/gateway/responses"),
+                ResponsesOptions {
+                    affinity_header: Some(bad.into()),
+                    ..ResponsesOptions::default()
+                },
+                &policy(),
+                TransportLimits::default(),
+                Arc::new(StaticApiKey::new("fixture-key").unwrap()),
+            )
+            .err()
+            .unwrap()
+            .code,
+            "invalid_responses_options"
+        );
+    }
     let model = responses(
         &wire,
         "requested",
         ResponsesOptions {
             websocket_url: Some(wire.ws("/gateway/responses")),
             prompt_cache_key: true,
-            affinity_header: Some("x-bound-affinity".parse().unwrap()),
+            affinity_header: Some("x-bound-affinity".into()),
             ..ResponsesOptions::default()
         },
     );
@@ -731,12 +750,12 @@ async fn websocket_reuses_only_a_finished_matching_credential_revision_and_threa
     let auth = CallbackAuth::new(move |target, _| {
         let rev = view.load(Ordering::SeqCst).to_string();
         Box::pin(async move {
-            Ok(ScopedHeaders::for_target(
+            ScopedHeaders::for_target(
                 target,
-                reqwest::header::HeaderMap::new(),
+                std::iter::empty::<(&str, &str)>(),
                 "auth".into(),
                 rev,
-            ))
+            )
         })
     });
     let model = OpenAiResponses::bind(
@@ -1705,17 +1724,15 @@ async fn sender_checks_header_collisions_and_admission_precedes_credentials() {
     let checked = calls.clone();
     let auth = CallbackAuth::new(move |target, _| {
         checked.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(target.url().path(), "/gateway/responses");
+        assert!(target.url().ends_with("/gateway/responses"));
         assert_eq!(target.origin().account.as_deref(), Some("scope-account"));
         Box::pin(async move {
-            let mut auth = reqwest::header::HeaderMap::new();
-            auth.insert("x-gateway-revision", "private-auth-header".parse().unwrap());
-            Ok(ScopedHeaders::for_target(
+            ScopedHeaders::for_target(
                 target,
-                auth,
+                [("x-gateway-revision", "private-auth-header")],
                 "binding".into(),
                 "revision".into(),
-            ))
+            )
         })
     });
     let model = OpenAiResponses::bind(

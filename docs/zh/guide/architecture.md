@@ -1,11 +1,11 @@
 ---
 title: OwlAgent 架构
-description: 查看七个 crate 的依赖图，了解执行、存储、远程环境与 AG-UI 观察的分工。
+description: 查看七个 crate 的依赖图，了解执行框架、存储、远程环境与 AG-UI 观察的职责边界与实现现状。
 ---
 
 # 架构
 
-OwlAgent 将进程内的智能体执行与宿主负责的策略和持久化分开。当前工作区已划定各 crate 的边界，代码包含共享基础类型和可编译骨架。
+OwlAgent 将进程内的智能体执行与宿主负责的策略、凭据和持久化分离。核心类型、状态与对象存储、模型适配、EIP v1 客户端与执行主干已落地；记忆存储、子智能体、多挂载环境连接器与 AG-UI 投影仍为预留边界。
 
 ## Crate 依赖
 
@@ -30,10 +30,14 @@ flowchart TD
     stream --> harness
 ```
 
-## 各层职责
+## 职责边界
 
-- 执行框架负责智能体组合、运行循环和运行中干预。宿主负责准入、凭据、持久化和应用策略。
-- 存储层分别定义续跑状态、不可变二进制对象与记忆的接口。生产环境的持久化方案由宿主提供。
-- envd crate 通过 EIP v1 连接远程环境。可选的流协议 crate 观察执行过程并生成 AG-UI 事件，事件如何交付由宿主决定。
+- **核心层（`owlagent-core`）**：定义与执行器无关的标识、规范化消息/历史与调用批次校验、用量累计、上下文度量与精确十进制计价。
+- **模型层（`owlagent-model`）**：负责路由绑定投影、拉取式生成流、供应商适配（OpenAI Responses/Chat Completions、Anthropic Messages、Google GenerateContent）、回退与自愈包装，以及可选的 `oauth` 与全双工 `realtime` 支持。
+- **存储层（`owlagent-storage`）**：划分 `StateBlobStore`（私有续跑状态）、`ObjectStore`（不可变对象与 `owlagent-object://obj_*` 引用）、便携 `reference` 参考实现，以及预留的 `memory` 边界；生产持久化由宿主提供。
+- **远程环境（`owlagent-envd-client`）**：实现基于 HTTP、WebSocket 与 stdio 的 EIP v1 客户端。`owlagent-harness::environment` 除可选重导出 `envd` 外，多挂载连接器仍为预留边界。
+- **执行框架（`owlagent-harness`）**：负责智能体组合、能力生命周期、运行循环、用量恢复、`BoundarySink` 检查点与压缩、工具权限/风控评审/延迟执行/`ThreadOrdering` 以及严格运行中干预。宿主负责准入、凭据、持久化与应用策略。子智能体编排（`subagents`）仍为预留边界。
+- **流协议（`owlagent-stream-protocol`）**：预留面向下游的 AG-UI 1.0 观察与展示投影边界。执行框架从不反向依赖该 crate，事件交付方式由宿主决定。
+- **入口门面（`owlagent`）**：重导出核心 crate，并通过可选 feature 控制 `oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol` 与 `full`。
 
-更完整的边界说明见[架构规范](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md)。
+完整的基线契约见[架构规范](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md)。

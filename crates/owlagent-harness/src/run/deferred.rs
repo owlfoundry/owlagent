@@ -574,17 +574,27 @@ impl RunDriver {
                 None
             }
             DeferredRequestKind::ExternalResult(request) => {
-                let contract = target
-                    .candidate
-                    .tool
-                    .external_contract()
-                    .map(|(contract, _)| contract.clone())
-                    .or_else(|| match target.candidate.tool.classify(&requested) {
-                        DeferWhen::External(contract) => Some(contract),
-                        _ => None,
-                    })
-                    .ok_or_else(invalid)?;
-                if external_arguments(&contract, target, requested)? != request.arguments {
+                let (contract, source) =
+                    if let Some((contract, _)) = target.candidate.tool.external_contract() {
+                        (contract.clone(), requested)
+                    } else if let DeferWhen::External(contract) =
+                        target.candidate.tool.classify(&requested)
+                    {
+                        (contract, requested)
+                    } else {
+                        let validated = validate_local(live, target, requested.clone())
+                            .map_err(|_| invalid())?;
+                        if covered(&requested, &validated.effective) {
+                            return Err(invalid());
+                        }
+                        let DeferWhen::External(contract) =
+                            target.candidate.tool.classify(&validated.effective)
+                        else {
+                            return Err(invalid());
+                        };
+                        (contract, validated.effective)
+                    };
+                if external_arguments(&contract, target, source)? != request.arguments {
                     return Err(invalid());
                 }
                 Some(contract)

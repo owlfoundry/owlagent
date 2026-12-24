@@ -5,7 +5,7 @@ description: Follow the seven-crate dependency graph and see how OwlAgent separa
 
 # Architecture
 
-OwlAgent's architecture separates process-local agent execution from the embedding host's policy and persistence. The workspace defines the crate boundaries; the current code implements shared primitives and compiling scaffolds.
+OwlAgent separates process-local agent execution from the embedding host's policy, credentials, and durable storage. Core types, state/object storage, provider adapters, the EIP v1 client, and the harness spine are implemented; memory stores, subagents, multi-mount environment connectors, and AG-UI projection remain reserved boundaries.
 
 ## Crate dependencies
 
@@ -32,8 +32,12 @@ flowchart TD
 
 ## Ownership boundaries
 
-- The harness owns agent composition, the run loop, and steering. The host owns admission, credentials, durable storage, and application policy.
-- The storage layer separates resumable state, immutable binary objects, and memory. The host supplies production persistence.
-- The envd crate adapts EIP v1 for remote environments. The optional stream-protocol crate observes the harness and projects AG-UI events; the host chooses how to deliver them.
+- **Core (`owlagent-core`)** owns executor-independent identifiers, canonical message/history and call-batch validation, usage accounting, context measurement, and exact decimal pricing.
+- **Model (`owlagent-model`)** owns route-bound projection, pull-based generation streams, provider adapters (OpenAI Responses/Chat Completions, Anthropic Messages, Google GenerateContent), fallback/self-healing wrappers, and optional `oauth` and duplex `realtime` support.
+- **Storage (`owlagent-storage`)** separates `StateBlobStore` (private continuation state), `ObjectStore` (immutable objects and `owlagent-object://obj_*` references), portable `reference` stores, and the reserved `memory` boundary. The host supplies production persistence.
+- **Remote environments (`owlagent-envd-client`)** implements the EIP v1 client over HTTP, WebSocket, and stdio. Multi-mount environment connectors in `owlagent-harness::environment` remain reserved beyond the optional `envd` re-export.
+- **Harness (`owlagent-harness`)** owns agent composition, capability lifecycles, the run loop, usage recovery, `BoundarySink` checkpoints and compaction, tool permissions/review/deferred execution/`ThreadOrdering`, and strict Immediate Steering. The host owns admission, credentials, durable storage, and application policy. Subagent orchestration (`subagents`) remains reserved.
+- **Stream protocol (`owlagent-stream-protocol`)** reserves the downstream AG-UI 1.0 observer and display projection boundary. The harness never depends on it, and the host chooses how to deliver events.
+- **Facade (`owlagent`)** re-exports the core crates and gates `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, and `full` behind optional features.
 
 See the [accepted architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for the complete baseline.

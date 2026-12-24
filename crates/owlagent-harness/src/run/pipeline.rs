@@ -134,6 +134,24 @@ impl RunDriver {
                     ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
                 }
             }
+            if approval.is_none() {
+                match candidate.tool.classify(&validated.effective) {
+                    DeferWhen::Continue => (),
+                    DeferWhen::Ask if !live.configuration.deferred_tools() => {
+                        return Ok(denied(call, "approval_unsupported"));
+                    }
+                    DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
+                    DeferWhen::External(contract) => {
+                        return self.prepare_external(
+                            live,
+                            target,
+                            occurrence,
+                            validated.effective,
+                            &contract,
+                        );
+                    }
+                }
+            }
         }
         if let Some(reason) = approval {
             return self

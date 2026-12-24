@@ -521,6 +521,8 @@ pub fn prepare(
     if !profile.route.valid() || requested_id.is_empty() {
         return Err(projection_failure("invalid_model_route"));
     }
+    owlagent_core::validate_history(&history.scope, history, &BTreeSet::new(), None)
+        .map_err(|_| projection_failure("invalid_canonical_history"))?;
     validate_settings(profile, &settings)?;
     validate_tools(profile, &tools, &output, &settings)?;
     let (instructions, overlays) = prepare_instructions(profile, &output, instructions, overlays)?;

@@ -14,6 +14,7 @@ use owlagent_model::{
 };
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
 
+#[cfg(any(test, feature = "testing"))]
 use super::execution::PreparedBatch;
 use super::{
     BudgetUsage, EgressPolicy, HostConfiguration, RunConfiguration, boundary::BoundaryBindings,
@@ -212,6 +213,7 @@ pub struct RunBindings<'a> {
     pub(crate) host: HostConfiguration,
     pub(crate) parent: Option<&'a RunConfiguration>,
     pub(crate) resources: BTreeMap<CapabilityId, OwnerResources>,
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) prepared_fixture: Option<PreparedBatch>,
     pub(crate) reviewer: Option<ToolReviewer>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
@@ -241,6 +243,7 @@ impl<'a> RunBindings<'a> {
             reporters: Reporters::default(),
             checkpoint: BoundaryBindings::default(),
             execution: ExecutionBindings::default(),
+            #[cfg(any(test, feature = "testing"))]
             prepared_fixture: None,
             reviewer: None,
             object_exports: BTreeMap::new(),

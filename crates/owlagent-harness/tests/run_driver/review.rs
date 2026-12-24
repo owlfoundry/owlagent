@@ -691,3 +691,85 @@ async fn ordinary_structured_input_and_answer_count_once_as_conversation_not_too
     assert_eq!(context(1).conversation.occurrences, 3);
     assert_eq!([context(0).results, context(1).results], [0, 0]);
 }
+
+#[tokio::test]
+async fn open_generation_usage_recovery_includes_initial_usage_from_stream_establishment() {
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let arrived_tx = arrived.clone();
+    let release_rx = release.clone();
+    let model = DirectModel::new(move |_| {
+        let arrived = arrived_tx.clone();
+        let release = release_rx.clone();
+        let events = stream::unfold(0_u8, move |step| {
+            let arrived = arrived.clone();
+            let release = release.clone();
+            async move {
+                match step {
+                    0 => Some((
+                        ProviderEvent::Usage(UsageUpdate {
+                            position: 2,
+                            mode: UsageUpdateMode::Incremental,
+                            usage: RequestUsage {
+                                counts: Usage {
+                                    input_tokens: Some(7),
+                                    ..Usage::default()
+                                },
+                                ..RequestUsage::default()
+                            },
+                        }),
+                        1,
+                    )),
+                    1 => {
+                        arrived.notify_one();
+                        release.notified().await;
+                        Some((
+                            ProviderEvent::PartStart {
+                                id: 1,
+                                kind: PartKind::Text,
+                            },
+                            2,
+                        ))
+                    }
+                    2 => Some((
+                        ProviderEvent::PartEnd {
+                            id: 1,
+                            value: Some(PartValue::Text("done".into())),
+                        },
+                        3,
+                    )),
+                    3 => Some((stop(), 4)),
+                    _ => None,
+                }
+            }
+        });
+        let mut opened = DispatchStream::new(events, Transport::InMemory);
+        opened.initial_usage = Some(UsageUpdate {
+            position: 1,
+            mode: UsageUpdateMode::Incremental,
+            usage: RequestUsage {
+                counts: Usage {
+                    input_tokens: Some(5),
+                    ..Usage::default()
+                },
+                ..RequestUsage::default()
+            },
+        });
+        Ok(opened)
+    });
+    let host = TestHost::new(Arc::new(model));
+    let stream = text_agent().stream((), input(), host.bindings().0, RunOverrides::default());
+    let handle = stream.usage_recovery();
+    let task = tokio::spawn(drain(stream));
+    arrived.notified().await;
+    let (_, pending) = handle.read();
+    let provisional = pending.provisional.expect("open provisional usage");
+    assert_eq!(provisional.usage.usage.counts.input_tokens, Some(12));
+    release.notify_one();
+    let (_, result) = task.await.unwrap();
+    assert_eq!(
+        result.usage_snapshot.records[0].usage.counts.input_tokens,
+        Some(12)
+    );
+    assert!(result.pending.provisional.is_none());
+}

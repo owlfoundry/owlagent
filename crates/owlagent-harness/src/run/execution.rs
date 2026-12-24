@@ -7,21 +7,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(any(test, feature = "testing"))]
+use owlagent_core::ModelResponse;
 use owlagent_core::{
     CallBatch, CallDisposition, CallKey, CallReply, CallSlotKind, EffectDisposition, ErrorKind,
-    FrontierEvidence, Message, ModelRequest, ModelResponse, OperationId, OutputSettlement,
-    RequestPart, SafeFailure, TerminalEffectOutcome, ToolReturnPart, UnansweredCall,
-    validate_batch_for_request,
+    FrontierEvidence, Message, ModelRequest, OperationId, OutputSettlement, RequestPart,
+    SafeFailure, TerminalEffectOutcome, ToolReturnPart, UnansweredCall, validate_batch_for_request,
 };
 use owlagent_model::{CancellationToken, ModelFuture};
 use tokio::sync::oneshot;
 
+#[cfg(any(test, feature = "testing"))]
+use super::EnteredRun;
 use super::{
-    EnteredRun, RunAuthority, RunIdentity, RunUse,
+    RunAuthority, RunIdentity, RunUse,
     batch::{FunctionState, PumpPhase, pump},
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
 };
+#[cfg(any(test, feature = "testing"))]
+use crate::tools::ordering::settled;
 use crate::{
     checkpoint::{BoundaryKind, EffectFrontier, Frontier, state_failure},
     failure,
@@ -30,7 +35,7 @@ use crate::{
         EffectIntent, EffectOwner, ExecutionControl, ExecutionEntry, ExecutionLease,
         ExecutionState, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, RetainedResult,
         ThreadOrdering,
-        ordering::{ExecutionOwner, ObservedOwner, Reservation, settled},
+        ordering::{ExecutionOwner, ObservedOwner, Reservation},
     },
 };
 
@@ -61,6 +66,7 @@ pub(crate) struct PreparedInvocation {
     pub(crate) cleanup: Cleanup,
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(crate) struct PreparedBatch {
     pub(crate) response: Option<ModelResponse>,
     pub(crate) invocations: Vec<PreparedInvocation>,
@@ -80,6 +86,7 @@ struct OperationTask {
 }
 
 impl RunDriver {
+    #[cfg(any(test, feature = "testing"))]
     pub(super) async fn prepared_fixture(
         &mut self,
         run: &mut EnteredRun,
@@ -424,6 +431,7 @@ impl RunDriver {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn resolve_slot(
         &mut self,
         live: &LiveRun,
@@ -434,6 +442,7 @@ impl RunDriver {
         self.settle_reply(reply)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     fn slot_resolution(
         &self,
         live: &LiveRun,

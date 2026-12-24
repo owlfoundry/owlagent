@@ -1014,10 +1014,8 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
                 "old-response"
             }),
         };
-        let config = CompactionBinding {
-            active_catalog: Some(Arc::new(move |_| vec![dependency.clone()])),
-            ..summary()
-        };
+        ordering.register_catalog_dependency(dependency.clone());
+        let config = summary();
         let bindings = TestHost::authorize_bindings(
             host.successor_bindings(&source)
                 .unwrap()
@@ -1136,6 +1134,7 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
                 entries,
             })
             .unwrap();
+        settled.register_catalog_dependency(dependency);
         let resumed = agent()
             .run_from(
                 (),
@@ -1843,4 +1842,139 @@ async fn fresh_suppression_covers_primary_summary_and_recovery_without_erasing_a
                 .contains("unrepeatable-secret")
         );
     }
+}
+
+#[tokio::test]
+async fn window_recovery_includes_queued_steering_accepted_during_summary() {
+    use owlagent_core::{InputId, InputKey, InputSource, SubmissionId};
+    use owlagent_harness::steering::{HandoffMode, SteeringAdmission, SteeringOptions};
+    use owlagent_model::testing::StepBarrier;
+
+    let (mut pause, waiter) = StepBarrier::pair();
+    let mut summarization = vec![Step::Pause(waiter)];
+    summarization.extend(turn("short summary"));
+    let model = Arc::new(ScriptedModel::from_steps([
+        overflow(),
+        summarization,
+        turn("recovered with steering"),
+    ]));
+    let host = TestHost::new(model.clone());
+    let (state, manifest) = fixture_state("steer-recover", None);
+    let source = publish(&host, state, manifest).await;
+    let checkpoints = host.checkpoints();
+    let bindings = host
+        .successor_bindings(&source)
+        .unwrap()
+        .0
+        .with_compaction(summary());
+    let writer = bindings.identity().clone();
+    let stream = agent().stream_from(
+        (),
+        request(source, "latest"),
+        bindings,
+        RunOverrides::default(),
+    );
+    let handle = stream.steering();
+    let task = tokio::spawn(stream.collect());
+    pause.arrived().await.unwrap();
+    let steered = RunInput {
+        key: InputKey {
+            source: InputSource::new("fixture"),
+            input_id: InputId::new("during-summary"),
+        },
+        content: vec![Content::Text("steer-during-summary-unique".into())],
+    };
+    let receipt = handle
+        .submit(
+            SteeringAdmission {
+                input: steered.clone(),
+                submission_id: SubmissionId::new("sub-during-summary"),
+                mode: HandoffMode::Queued,
+            },
+            SteeringOptions::default(),
+            |record| checkpoints.accept_steering(&writer, record),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.input, steered.key);
+    assert!(pause.release());
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(result.output.as_deref(), Some("recovered with steering"));
+    let received = model.received();
+    assert_eq!(received.len(), 3);
+    let recovery_request = serde_json::to_string(&received[2].0.history().messages).unwrap();
+    assert_eq!(
+        recovery_request
+            .matches("steer-during-summary-unique")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn live_runner_adding_prefix_catalog_dependency_blocks_compaction_apply() {
+    use owlagent_harness::tools::{CatalogDependency, ExecutionState, ThreadOrdering};
+
+    let model = Arc::new(ScriptedModel::from_steps([
+        overflow(),
+        turn("short summary"),
+    ]));
+    let host = TestHost::new(model);
+    let (state, manifest) = fixture_state("live-catalog-race", None);
+    let source = publish(&host, state, manifest).await;
+    let scope = &source.state().history.scope;
+    let ordering = Arc::new(ThreadOrdering::new(
+        scope.thread_id.clone(),
+        Arc::new(|_, _| true),
+    ));
+    let active = retained_entry(scope.clone(), false);
+    ordering
+        .merge(ExecutionState {
+            high_water: 1,
+            entries: vec![active.clone()],
+        })
+        .unwrap();
+    let dependency = CatalogDependency {
+        admission: active.admission.clone(),
+        execution: active.execution.clone().unwrap(),
+        response: ResponseId::new("old-response"),
+    };
+    let bindings = TestHost::authorize_bindings(
+        host.successor_bindings(&source)
+            .unwrap()
+            .0
+            .with_thread_ordering(ordering.clone())
+            .with_compaction(summary()),
+        Arc::new(move |_, action| {
+            if matches!(action, owlagent_harness::run::RunUse::ApplyCompaction(_)) {
+                ordering.register_catalog_dependency(dependency.clone());
+            }
+            true
+        }),
+    );
+    let result = agent()
+        .run_from(
+            (),
+            request(source, "latest"),
+            bindings,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "context_compaction_runner_busy"),
+        "{:?}",
+        result.outcome.disposition()
+    );
+    let deferred = result.checkpoint.latest_candidate().unwrap();
+    assert!(
+        deferred
+            .state()
+            .context
+            .as_ref()
+            .unwrap()
+            .receipts
+            .is_empty()
+    );
 }

@@ -52,6 +52,7 @@ pub(super) struct RunDriver {
     pub(super) identity: RunIdentity,
     ordering: Option<std::sync::Arc<ThreadOrdering>>,
     launch: Option<Result<Launch, SafeFailure>>,
+    #[cfg(any(test, feature = "testing"))]
     prepared_fixture: Option<super::execution::PreparedBatch>,
     cancellation: CancellationToken,
     deadline: Option<Instant>,
@@ -103,7 +104,9 @@ impl RunDriver {
         definition: AgentDefinition,
         identity: RunIdentity,
         launch: Result<Launch, SafeFailure>,
-        prepared_fixture: Option<super::execution::PreparedBatch>,
+        #[cfg(any(test, feature = "testing"))] prepared_fixture: Option<
+            super::execution::PreparedBatch,
+        >,
         cancellation: CancellationToken,
         recovery: UsageRecoveryHandle,
         checkpoint: CheckpointHandle,
@@ -120,6 +123,7 @@ impl RunDriver {
             definition,
             identity,
             launch: Some(launch),
+            #[cfg(any(test, feature = "testing"))]
             prepared_fixture,
             ordering: None,
             cancellation,
@@ -247,6 +251,7 @@ impl RunDriver {
             }
         };
         self.ordering.clone_from(&bound.live.execution.ordering);
+        #[cfg(any(test, feature = "testing"))]
         let fixture = self.prepared_fixture.take();
         let mut entered = match bound.enter().await {
             Ok(entered) => entered,
@@ -265,6 +270,7 @@ impl RunDriver {
             self.emit_started().await;
             self.steering.phase(Phase::Preparing);
         }
+        #[cfg(any(test, feature = "testing"))]
         let result = if let Some(fixture) = fixture {
             Box::pin(self.prepared_fixture(&mut entered, fixture))
                 .await
@@ -272,6 +278,8 @@ impl RunDriver {
         } else {
             self.steps(&mut entered).await
         };
+        #[cfg(not(any(test, feature = "testing")))]
+        let result = self.steps(&mut entered).await;
         self.steering.close();
         self.emit_steering().await;
         let started = self.started;

@@ -38,7 +38,7 @@ pub(crate) struct CatalogBlocker {
 }
 
 /// A live runner's explicit dependency on a historical tool catalog occurrence.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CatalogDependency {
     pub admission: AdmissionKey,
     pub execution: ExecutionId,
@@ -131,6 +131,7 @@ pub(crate) enum ObservedOwner {
 struct Ledger {
     revision: u64,
     state: ExecutionState,
+    catalog: BTreeSet<CatalogDependency>,
     admissions: BTreeMap<AdmissionKey, Admission>,
     replies: BTreeMap<u64, Arc<CallReply>>,
     // Cold-rebound owners publish completion into their original ledger, not this one.
@@ -168,9 +169,50 @@ impl ThreadOrdering {
         self.ledger.lock().expect("ordering lock").state.clone()
     }
 
-    pub(crate) fn versioned_snapshot(&self) -> (u64, ExecutionState) {
+    /// # Panics
+    /// If a prior panic poisoned the Thread ordering state.
+    #[must_use]
+    pub fn catalog_dependencies(&self) -> Vec<CatalogDependency> {
+        self.ledger
+            .lock()
+            .expect("ordering lock")
+            .catalog
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Register a live runner's catalog dependency under the Thread ordering revision fence.
+    ///
+    /// # Panics
+    /// If a prior panic poisoned the Thread ordering state.
+    pub fn register_catalog_dependency(&self, dependency: CatalogDependency) -> bool {
+        let mut ledger = self.write_ledger();
+        let inserted = ledger.catalog.insert(dependency);
+        drop(ledger);
+        self.changed.send_replace(());
+        inserted
+    }
+
+    /// Remove a live runner's catalog dependency under the Thread ordering revision fence.
+    ///
+    /// # Panics
+    /// If a prior panic poisoned the Thread ordering state.
+    pub fn remove_catalog_dependency(&self, dependency: &CatalogDependency) -> bool {
+        let mut ledger = self.write_ledger();
+        let removed = ledger.catalog.remove(dependency);
+        drop(ledger);
+        self.changed.send_replace(());
+        removed
+    }
+
+    pub(crate) fn versioned_snapshot(&self) -> (u64, ExecutionState, Vec<CatalogDependency>) {
         let ledger = self.ledger.lock().expect("ordering lock");
-        (ledger.revision, ledger.state.clone())
+        (
+            ledger.revision,
+            ledger.state.clone(),
+            ledger.catalog.iter().cloned().collect(),
+        )
     }
 
     pub(crate) fn if_revision<T>(&self, revision: u64, commit: impl FnOnce() -> T) -> Option<T> {

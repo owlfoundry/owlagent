@@ -273,7 +273,7 @@ impl OAuthTarget {
     fn matches(&self, target: &AuthorizedTarget) -> bool {
         self.transport == target.transport()
             && self.origin.is_compatible_with(target.origin())
-            && &self.url == target.url()
+            && &self.url == target.parsed_url()
     }
 }
 
@@ -326,7 +326,7 @@ fn scope_headers(
         HeaderValue::from_str(&format!("Bearer {}", grant.access_token()))
             .map_err(|_| OAuthError::Incompatible)?,
     );
-    let mut scoped = ScopedHeaders::for_target(
+    let mut scoped = ScopedHeaders::from_header_map(
         target,
         headers,
         owner.socket_scope(),

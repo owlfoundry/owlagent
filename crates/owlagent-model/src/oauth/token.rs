@@ -37,7 +37,11 @@ impl TokenEndpoint {
     }
 
     #[must_use]
-    pub const fn url(&self) -> &Url {
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub(crate) const fn parsed_url(&self) -> &Url {
         &self.url
     }
 
@@ -130,7 +134,7 @@ impl RefreshExchange for BearerTokenExchange {
             }
             let request = self
                 .client
-                .post(endpoint.url.clone())
+                .post(endpoint.parsed_url().clone())
                 .form(&form)
                 .build()
                 .map_err(|_| RefreshFailure::RefreshNotDispatched)?;

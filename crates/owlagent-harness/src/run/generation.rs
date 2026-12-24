@@ -8,7 +8,6 @@ use std::{
 use owlagent_core::{
     ContextBreakdown, ErrorKind, ModelCostInput, ModelCostQuote, ModelUsageRecord,
     ModelUsageSource, PricingProvenance, RequestUsage, SafeFailure, TargetOccurrence,
-    UsageAccumulator, UsageAccumulatorState,
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
@@ -155,18 +154,9 @@ impl RunDriver {
         // Drain contacts the producer after cancellation rather than dropping the owning future.
         let cancellation = CancellationToken::new();
         let continued = matches!(&request.path, GenerationPath::ProviderContinuation(_));
-        let mut initial_usage = UsageAccumulatorState::default();
         let started = {
             let mut ledger = recovery.lock();
             if continued {
-                if let Some(hold) = ledger
-                    .pending
-                    .holds
-                    .iter()
-                    .find(|hold| hold.binding.contribution == binding.contribution)
-                {
-                    initial_usage = hold.usage.clone();
-                }
                 ledger
                     .generation
                     .as_ref()
@@ -331,7 +321,7 @@ impl RunDriver {
             call_id: opened.call_id.clone(),
             binding: binding.clone(),
             dispatch: owlagent_model::DispatchEvidence::Dispatched,
-            usage: initial_usage.clone(),
+            usage: model.usage_state(),
             provider_response_id: opened.provider_response_id.clone(),
             served_id: opened.served_id.clone(),
             service_tier: opened.service_tier.clone(),
@@ -347,8 +337,6 @@ impl RunDriver {
             true,
         )
         .await;
-        let mut accumulator = UsageAccumulator::from_state(initial_usage)
-            .map_err(|_| crate::usage::usage_resume_required())?;
         let mut public_parts = if primary {
             std::mem::take(&mut self.public_parts)
         } else {
@@ -366,13 +354,13 @@ impl RunDriver {
                     return Err(error);
                 }
             };
-            let (usage, metadata_changed) = match event {
+            let (usage_observed, metadata_changed) = match event {
                 ModelStreamEvent::PartStart {
                     id,
                     kind: PartKind::Text,
                 } if primary => {
                     public_parts.insert(id, false);
-                    (None, false)
+                    (false, false)
                 }
                 ModelStreamEvent::PartDelta {
                     id,
@@ -390,7 +378,7 @@ impl RunDriver {
                         )
                         .await;
                     }
-                    (None, false)
+                    (false, false)
                 }
                 ModelStreamEvent::PartEnd { id, value } if primary => {
                     if public_parts.remove(&id) == Some(false)
@@ -406,9 +394,9 @@ impl RunDriver {
                         )
                         .await;
                     }
-                    (None, false)
+                    (false, false)
                 }
-                ModelStreamEvent::Usage(update) => (Some(update), false),
+                ModelStreamEvent::Usage(_) => (true, false),
                 ModelStreamEvent::Metadata { update, usage, .. } => {
                     // The Model has sanitized and applied this frame. Native effects remain
                     // private in its guard until the authoritative outcome is available.
@@ -424,15 +412,21 @@ impl RunDriver {
                     if let Some(id) = update.provider_response_id {
                         provisional.provider_response_id = Some(id);
                     }
-                    (usage.map(|update| *update), true)
+                    (usage.is_some(), true)
                 }
-                _ => (None, false),
+                _ => (false, false),
             };
-            let changed = usage.is_some_and(|update| matches!(accumulator.apply(update), Ok(true)));
-            if changed {
-                provisional.usage = accumulator.export_state();
-            }
-            if changed || metadata_changed {
+            let usage_changed = if usage_observed {
+                let current = model.usage_state();
+                let changed = current != provisional.usage;
+                if changed {
+                    provisional.usage = current;
+                }
+                changed
+            } else {
+                false
+            };
+            if usage_changed || metadata_changed {
                 recovery.lock().pending.provisional = Some(provisional.clone());
             }
         }

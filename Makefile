@@ -28,9 +28,14 @@ test-scripts: ## Run repository tooling and release script tests
 	$(PYTHON) scripts/test_ci_gate.py
 	$(PYTHON) scripts/release/test_release_tooling.py
 
-rust-check: ## Check Rust formatting and Clippy on the all-feature graph
+rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+	cargo clippy --lib --no-default-features --locked -p owlagent-model -p owlagent-harness -p owlagent -- -D warnings
+	cargo check --lib --no-default-features --locked -p owlagent-model --features oauth
+	cargo check --lib --no-default-features --locked -p owlagent-model --features realtime
+	cargo check --lib --no-default-features --locked -p owlagent-harness --features envd
+	cargo check --lib --no-default-features --locked -p owlagent --features full
 
 rust-test: ## Test both the base and full workspace feature graphs
 	cargo test --workspace --no-default-features --locked
