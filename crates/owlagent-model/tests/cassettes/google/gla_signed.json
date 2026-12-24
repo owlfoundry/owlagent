@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1beta/models/gemini-fixture:streamGenerateContent",
+        "query": [
+          [
+            "alt",
+            "sse"
+          ]
+        ],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ],
+          [
+            "x-goog-api-key",
+            "key"
+          ]
+        ],
+        "body": {
+          "contents": [
+            {
+              "parts": [
+                {
+                  "text": "Look up the fixture."
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "generationConfig": {
+            "maxOutputTokens": 2048
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "lookup",
+                  "parametersJsonSchema": {
+                    "properties": {
+                      "n": {
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"responseId\":\"g_response1\",\"modelVersion\":\"gemini-served\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"gcall_1\",\"name\":\"lookup\",\"args\":{\"n\":1}},\"thoughtSignature\":\"c2lnLTAx\"},{\"functionCall\":{\"id\":\"gcall_2\",\"name\":\"lookup\",\"args\":{\"n\":2}},\"thoughtSignature\":\"c2lnLTAy\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1beta/models/gemini-fixture:streamGenerateContent",
+        "query": [
+          [
+            "alt",
+            "sse"
+          ]
+        ],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ],
+          [
+            "x-goog-api-key",
+            "key"
+          ]
+        ],
+        "body": {
+          "contents": [
+            {
+              "parts": [
+                {
+                  "text": "Look up the fixture."
+                }
+              ],
+              "role": "user"
+            },
+            {
+              "parts": [
+                {
+                  "functionCall": {
+                    "args": {
+                      "n": 1
+                    },
+                    "id": "gcall_1",
+                    "name": "lookup"
+                  },
+                  "thoughtSignature": "c2lnLTAx"
+                },
+                {
+                  "functionCall": {
+                    "args": {
+                      "n": 2
+                    },
+                    "id": "gcall_2",
+                    "name": "lookup"
+                  },
+                  "thoughtSignature": "c2lnLTAy"
+                }
+              ],
+              "role": "model"
+            },
+            {
+              "parts": [
+                {
+                  "functionResponse": {
+                    "id": "gcall_1",
+                    "name": "lookup",
+                    "response": {
+                      "result": 1
+                    }
+                  }
+                },
+                {
+                  "functionResponse": {
+                    "id": "gcall_2",
+                    "name": "lookup",
+                    "response": {
+                      "result": 2
+                    }
+                  }
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "generationConfig": {
+            "maxOutputTokens": 2048
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "lookup",
+                  "parametersJsonSchema": {
+                    "properties": {
+                      "n": {
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"responseId\":\"g_response2\",\"modelVersion\":\"gemini-served\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Accepted both results.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":3}}\n\n",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    }
+  ]
+}

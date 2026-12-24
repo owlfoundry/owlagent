@@ -1,0 +1,143 @@
+---
+source: crates/owlagent-model/tests/cassette/openai.rs
+expression: "[first_snap, second_snap]"
+---
+[
+  {
+    "events": [
+      {
+        "metadata": {
+          "served": "gpt-served",
+          "tier": null
+        },
+        "usage": null
+      },
+      [
+        "start",
+        0,
+        {
+          "FunctionCall": {
+            "name": "lookup",
+            "provider_call_id": "call_fixture"
+          }
+        }
+      ],
+      [
+        "arguments",
+        0
+      ],
+      [
+        "arguments",
+        0
+      ],
+      [
+        "end",
+        0
+      ],
+      {
+        "metadata": {
+          "served": null,
+          "tier": null
+        },
+        "usage": {
+          "cache_read": null,
+          "cache_write": null,
+          "input": 11,
+          "input_other": null,
+          "output": 4,
+          "reasoning": null
+        }
+      },
+      {
+        "finished": "tool_request"
+      }
+    ],
+    "outcome": {
+      "dispatch": "dispatched",
+      "parts": [
+        {
+          "arguments": {
+            "n": 1
+          },
+          "ordinal": 0,
+          "tool": "lookup"
+        }
+      ],
+      "primary": null,
+      "selected": "gpt-fixture",
+      "served": "gpt-served",
+      "state": {
+        "finish": "tool_request"
+      },
+      "tier": null,
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 11,
+        "input_other": null,
+        "output": 4,
+        "reasoning": null
+      }
+    }
+  },
+  {
+    "events": [
+      {
+        "metadata": {
+          "served": "gpt-served",
+          "tier": null
+        },
+        "usage": null
+      },
+      {
+        "metadata": {
+          "served": null,
+          "tier": "priority"
+        },
+        "usage": {
+          "cache_read": null,
+          "cache_write": null,
+          "input": 24,
+          "input_other": null,
+          "output": 3,
+          "reasoning": null
+        }
+      },
+      [
+        "start",
+        0,
+        "Text"
+      ],
+      [
+        "end",
+        0
+      ],
+      {
+        "finished": "stop"
+      }
+    ],
+    "outcome": {
+      "dispatch": "dispatched",
+      "parts": [
+        {
+          "text": "Tool accepted."
+        }
+      ],
+      "primary": null,
+      "selected": "gpt-fixture",
+      "served": "gpt-served",
+      "state": {
+        "finish": "stop"
+      },
+      "tier": "priority",
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 24,
+        "input_other": null,
+        "output": 3,
+        "reasoning": null
+      }
+    }
+  }
+]

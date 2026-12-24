@@ -12,6 +12,7 @@ on:
   workflow_dispatch:
 
 env:
+  INSTA_UPDATE: "no"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"

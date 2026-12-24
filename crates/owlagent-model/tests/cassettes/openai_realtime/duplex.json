@@ -1,0 +1,271 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/v1/realtime",
+        "query": [
+          [
+            "model",
+            "gpt-realtime-fixture"
+          ]
+        ],
+        "headers": [
+          [
+            "accept",
+            "*/*"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "x-session-id",
+            "3b6ec500-e0f8-5ad2-aa89-468b5b645d46"
+          ]
+        ],
+        "body": null
+      },
+      "response": {
+        "status": 101,
+        "headers": [],
+        "ws": [
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "session.created",
+              "session": {
+                "audio": {
+                  "input": {
+                    "turn_detection": {
+                      "type": "server_vad"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "dir": "client",
+            "opcode": "text",
+            "payload": {
+              "session": {
+                "audio": {
+                  "input": {
+                    "transcription": null,
+                    "turn_detection": null
+                  }
+                },
+                "instructions": "",
+                "output_modalities": [
+                  "text"
+                ],
+                "tool_choice": "auto",
+                "tools": [
+                  {
+                    "name": "lookup",
+                    "parameters": {
+                      "properties": {
+                        "n": {
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "type": "function"
+                  }
+                ],
+                "type": "realtime"
+              },
+              "type": "session.update"
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "session.updated",
+              "session": {
+                "audio": {
+                  "input": {
+                    "turn_detection": null,
+                    "transcription": null
+                  }
+                }
+              }
+            }
+          },
+          {
+            "dir": "client",
+            "opcode": "text",
+            "payload": {
+              "type": "response.create",
+              "event_id": "@id:event:event_create_0",
+              "response": {
+                "max_output_tokens": 100,
+                "metadata": {
+                  "owlagent_call_id": "@id:correlation:call-0"
+                }
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.created",
+              "response": {
+                "id": "@id:response:rt_response_0",
+                "metadata": {
+                  "owlagent_call_id": "@id:correlation:call-0"
+                }
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.output_item.done",
+              "response_id": "@id:response:rt_response_0",
+              "item": {
+                "id": "@id:item:rt_function",
+                "type": "function_call",
+                "status": "completed",
+                "call_id": "@id:call:rt_call",
+                "name": "lookup",
+                "arguments": "{\"n\":1}"
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.done",
+              "response": {
+                "id": "@id:response:rt_response_0",
+                "status": "completed",
+                "usage": {
+                  "input_tokens": 20,
+                  "output_tokens": 6
+                }
+              }
+            }
+          },
+          {
+            "dir": "client",
+            "opcode": "text",
+            "payload": {
+              "type": "conversation.item.create",
+              "item": {
+                "type": "function_call_output",
+                "id": "@id:item:rt_result",
+                "call_id": "@id:call:rt_call",
+                "output": "fixture result"
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "conversation.item.added",
+              "item": {
+                "type": "function_call_output",
+                "id": "@id:item:rt_result",
+                "call_id": "@id:call:rt_call",
+                "output": "fixture result"
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "conversation.item.done",
+              "item": {
+                "type": "function_call_output",
+                "id": "@id:item:rt_result",
+                "call_id": "@id:call:rt_call",
+                "output": "fixture result"
+              }
+            }
+          },
+          {
+            "dir": "client",
+            "opcode": "text",
+            "payload": {
+              "type": "response.create",
+              "event_id": "@id:event:event_create_1",
+              "response": {
+                "max_output_tokens": 100,
+                "metadata": {
+                  "owlagent_call_id": "@id:correlation:call-1"
+                }
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.created",
+              "response": {
+                "id": "@id:response:rt_response_1",
+                "metadata": {
+                  "owlagent_call_id": "@id:correlation:call-1"
+                }
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.output_text.delta",
+              "response_id": "@id:response:rt_response_1",
+              "item_id": "@id:item:rt_message",
+              "content_index": 0,
+              "delta": "Accepted."
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.output_text.done",
+              "response_id": "@id:response:rt_response_1",
+              "item_id": "@id:item:rt_message",
+              "content_index": 0,
+              "text": "Accepted."
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.done",
+              "response": {
+                "id": "@id:response:rt_response_1",
+                "status": "completed",
+                "usage": {
+                  "input_tokens": 10,
+                  "output_tokens": 2
+                }
+              }
+            }
+          },
+          {
+            "dir": "client",
+            "opcode": "close",
+            "payload": null
+          }
+        ]
+      }
+    }
+  ]
+}

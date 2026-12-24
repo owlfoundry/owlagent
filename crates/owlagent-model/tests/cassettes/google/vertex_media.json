@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/projects/fixture-project/locations/global/publishers/google/models/gemini-fixture:streamGenerateContent",
+        "query": [
+          [
+            "alt",
+            "sse"
+          ]
+        ],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ],
+          [
+            "x-vertex-ai-llm-shared-request-type",
+            "flex"
+          ]
+        ],
+        "body": {
+          "contents": [
+            {
+              "parts": [
+                {
+                  "inlineData": {
+                    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMwTpv5HwAENAIyWy0K4AAAAABJRU5ErkJggg==",
+                    "mimeType": "image/png"
+                  }
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "generationConfig": {
+            "maxOutputTokens": 2048,
+            "responseJsonSchema": {
+              "properties": {
+                "answer": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "responseMimeType": "application/json"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"responseId\":\"vertex_fixture\",\"modelVersion\":\"gemini-served\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"{\\\"answer\\\":\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":40,\"candidatesTokenCount\":9,\"promptTokensDetails\":[{\"modality\":\"IMAGE\",\"tokenCount\":5}]}}\n\ndata: {\"responseId\":\"vertex_fixture\",\"modelVersion\":\"gemini-served\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"42}\"}]},\"finishReason\":\"STOP\"}]}\n\ndata: {\"responseId\":\"vertex_fixture\",\"usageMetadata\":{\"toolUsePromptTokenCount\":4,\"thoughtsTokenCount\":6,\"totalTokenCount\":119,\"traffic_type\":\"ON_DEMAND_PRIORITY\",\"toolUsePromptTokensDetails\":[{\"modality\":\"IMAGE\",\"tokenCount\":2}]}}\n\n",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    }
+  ]
+}

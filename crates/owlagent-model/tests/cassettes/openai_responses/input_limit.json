@@ -1,0 +1,408 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Required.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Later stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-fixture",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"code\":\"array_above_max_length\",\"param\":\"input\",\"max\":3}}",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Required.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Later stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-fixture",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"code\":\"array_above_max_length\",\"param\":\"input\",\"max\":3}}",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Required.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Later stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-fixture",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_trim\",\"model\":\"gpt-served\",\"status\":\"in_progress\",\"output\":[]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_trim\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_resp_trim\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Ready.\",\"annotations\":[]}]}],\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":24,\"output_tokens\":3}}}\n\n",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Required.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Later stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-fixture",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"code\":\"array_above_max_length\",\"param\":\"input\",\"max\":3}}",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Required.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Later stale overlay.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-fixture",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"code\":\"array_above_max_length\",\"param\":\"input\",\"max\":2}}",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    }
+  ]
+}
