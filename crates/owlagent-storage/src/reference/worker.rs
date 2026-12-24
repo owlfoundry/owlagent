@@ -29,6 +29,8 @@ impl<T: 'static> Worker<T> {
         thread::Builder::new()
             .name("owlagent-storage".into())
             .spawn(move || {
+                // Signal completion after the state drops, including during panic unwinding.
+                let _done = done;
                 match initialize() {
                     Ok(mut state) => {
                         if ready.send(Ok(())).is_ok() {
@@ -43,7 +45,6 @@ impl<T: 'static> Worker<T> {
                         let _ = ready.send(Err(error));
                     }
                 }
-                drop(done);
             })
             .map_err(|_| StoreError::Io)?;
         initialized.await.map_err(|_| StoreError::Io)??;
