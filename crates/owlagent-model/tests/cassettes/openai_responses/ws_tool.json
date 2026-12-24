@@ -1,0 +1,245 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "*/*"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ]
+        ],
+        "body": null
+      },
+      "response": {
+        "status": 101,
+        "headers": [],
+        "ws": [
+          {
+            "dir": "client",
+            "opcode": "text",
+            "payload": {
+              "include": [
+                "reasoning.encrypted_content"
+              ],
+              "input": [
+                {
+                  "content": [
+                    {
+                      "text": "Look up the fixture.",
+                      "type": "input_text"
+                    }
+                  ],
+                  "role": "user"
+                }
+              ],
+              "model": "gpt-fixture",
+              "tools": [
+                {
+                  "name": "lookup",
+                  "parameters": {
+                    "properties": {
+                      "n": {
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "strict": false,
+                  "type": "function"
+                }
+              ],
+              "type": "response.create"
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.created",
+              "response": {
+                "id": "@id:response:resp_ws_1",
+                "model": "gpt-served",
+                "status": "in_progress",
+                "output": []
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.output_item.added",
+              "output_index": 0,
+              "item": {
+                "type": "function_call",
+                "id": "@id:item:item_fixture",
+                "call_id": "@id:call:call_fixture",
+                "name": "lookup",
+                "arguments": "",
+                "status": "in_progress"
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.function_call_arguments.delta",
+              "item_id": "@id:item:item_fixture",
+              "output_index": 0,
+              "delta": "{\"n\":"
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.function_call_arguments.delta",
+              "item_id": "@id:item:item_fixture",
+              "output_index": 0,
+              "delta": "1}"
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.output_item.done",
+              "item": {
+                "type": "function_call",
+                "id": "@id:item:item_fixture",
+                "call_id": "@id:call:call_fixture",
+                "name": "lookup",
+                "arguments": "{\"n\":1}",
+                "status": "completed"
+              },
+              "output_index": 0
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.completed",
+              "response": {
+                "id": "@id:response:resp_ws_1",
+                "status": "completed",
+                "output": [
+                  {
+                    "type": "function_call",
+                    "id": "@id:item:item_fixture",
+                    "call_id": "@id:call:call_fixture",
+                    "name": "lookup",
+                    "arguments": "{\"n\":1}",
+                    "status": "completed"
+                  }
+                ],
+                "usage": {
+                  "input_tokens": 11,
+                  "output_tokens": 4
+                }
+              }
+            }
+          },
+          {
+            "dir": "client",
+            "opcode": "text",
+            "payload": {
+              "include": [
+                "reasoning.encrypted_content"
+              ],
+              "input": [
+                {
+                  "call_id": "@id:call:call_fixture",
+                  "output": [
+                    {
+                      "text": "{\"result\":1}",
+                      "type": "input_text"
+                    }
+                  ],
+                  "type": "function_call_output"
+                }
+              ],
+              "model": "gpt-fixture",
+              "previous_response_id": "@id:response:resp_ws_1",
+              "tools": [
+                {
+                  "name": "lookup",
+                  "parameters": {
+                    "properties": {
+                      "n": {
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "strict": false,
+                  "type": "function"
+                }
+              ],
+              "type": "response.create"
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.created",
+              "response": {
+                "id": "@id:response:resp_ws_2",
+                "model": "gpt-served",
+                "status": "in_progress",
+                "output": []
+              }
+            }
+          },
+          {
+            "dir": "server",
+            "opcode": "text",
+            "payload": {
+              "type": "response.completed",
+              "response": {
+                "id": "@id:response:resp_ws_2",
+                "status": "completed",
+                "output": [
+                  {
+                    "id": "@id:item:msg_ws_2",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                      {
+                        "type": "output_text",
+                        "text": "Tool accepted.",
+                        "annotations": []
+                      }
+                    ]
+                  }
+                ],
+                "service_tier": "priority",
+                "usage": {
+                  "input_tokens": 24,
+                  "output_tokens": 3
+                }
+              }
+            }
+          },
+          {
+            "dir": "client",
+            "opcode": "loss",
+            "payload": null
+          }
+        ]
+      }
+    }
+  ]
+}

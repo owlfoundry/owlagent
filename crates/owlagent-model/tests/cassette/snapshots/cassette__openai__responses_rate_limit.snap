@@ -1,0 +1,96 @@
+---
+source: crates/owlagent-model/tests/cassette/openai.rs
+expression: "json!({\"available\":snapshots::error(&available),\"fallback\":snap,\"quota\":snapshots::error(&quota),\"ambiguous\":snapshots::error(&unknown)})"
+---
+{
+  "ambiguous": {
+    "code": "openai_unclassified_rejection",
+    "dispatch": "possible",
+    "kind": "model_or_transport",
+    "primary": {
+      "kind": "Unknown",
+      "status": 429
+    },
+    "rejection": null
+  },
+  "available": {
+    "code": "openai_unavailable",
+    "dispatch": "not_dispatched",
+    "kind": "model_or_transport",
+    "primary": {
+      "kind": "Unknown",
+      "status": 429
+    },
+    "rejection": "Availability"
+  },
+  "fallback": {
+    "events": [
+      {
+        "metadata": {
+          "served": "gpt-served",
+          "tier": null
+        },
+        "usage": null
+      },
+      {
+        "metadata": {
+          "served": null,
+          "tier": "priority"
+        },
+        "usage": {
+          "cache_read": null,
+          "cache_write": null,
+          "input": 24,
+          "input_other": null,
+          "output": 3,
+          "reasoning": null
+        }
+      },
+      [
+        "start",
+        0,
+        "Text"
+      ],
+      [
+        "end",
+        0
+      ],
+      {
+        "finished": "stop"
+      }
+    ],
+    "outcome": {
+      "dispatch": "dispatched",
+      "parts": [
+        {
+          "text": "Ready."
+        }
+      ],
+      "primary": null,
+      "selected": "gpt-alternate",
+      "served": "gpt-served",
+      "state": {
+        "finish": "stop"
+      },
+      "tier": "priority",
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 24,
+        "input_other": null,
+        "output": 3,
+        "reasoning": null
+      }
+    }
+  },
+  "quota": {
+    "code": "openai_unclassified_rejection",
+    "dispatch": "possible",
+    "kind": "model_or_transport",
+    "primary": {
+      "kind": "Quota",
+      "status": 429
+    },
+    "rejection": null
+  }
+}

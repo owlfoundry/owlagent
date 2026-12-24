@@ -1,0 +1,179 @@
+---
+source: crates/owlagent-model/tests/cassette/providers.rs
+expression: "[first_snap, second_snap]"
+---
+[
+  {
+    "events": [
+      {
+        "metadata": {
+          "served": "gemini-served",
+          "tier": null
+        },
+        "usage": null
+      },
+      [
+        "start",
+        0,
+        {
+          "FunctionCall": {
+            "name": "lookup",
+            "provider_call_id": "gcall_1"
+          }
+        }
+      ],
+      [
+        "end",
+        0
+      ],
+      [
+        "start",
+        1,
+        {
+          "ThoughtSignature": {
+            "associated_parts": {
+              "end": 1,
+              "start": 0
+            }
+          }
+        }
+      ],
+      [
+        "end",
+        1
+      ],
+      [
+        "start",
+        2,
+        {
+          "FunctionCall": {
+            "name": "lookup",
+            "provider_call_id": "gcall_2"
+          }
+        }
+      ],
+      [
+        "end",
+        2
+      ],
+      [
+        "start",
+        3,
+        {
+          "ThoughtSignature": {
+            "associated_parts": {
+              "end": 3,
+              "start": 2
+            }
+          }
+        }
+      ],
+      [
+        "end",
+        3
+      ],
+      {
+        "finished": "tool_request"
+      }
+    ],
+    "outcome": {
+      "dispatch": "dispatched",
+      "parts": [
+        {
+          "arguments": {
+            "n": 1
+          },
+          "ordinal": 0,
+          "tool": "lookup"
+        },
+        {
+          "signature_for": {
+            "end": 1,
+            "start": 0
+          }
+        },
+        {
+          "arguments": {
+            "n": 2
+          },
+          "ordinal": 1,
+          "tool": "lookup"
+        },
+        {
+          "signature_for": {
+            "end": 3,
+            "start": 2
+          }
+        }
+      ],
+      "primary": null,
+      "selected": "gemini-fixture",
+      "served": "gemini-served",
+      "state": {
+        "finish": "tool_request"
+      },
+      "tier": null,
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": null,
+        "input_other": null,
+        "output": null,
+        "reasoning": null
+      }
+    }
+  },
+  {
+    "events": [
+      {
+        "metadata": {
+          "served": "gemini-served",
+          "tier": null
+        },
+        "usage": {
+          "cache_read": null,
+          "cache_write": null,
+          "input": 12,
+          "input_other": null,
+          "output": 3,
+          "reasoning": null
+        }
+      },
+      [
+        "start",
+        0,
+        "Text"
+      ],
+      [
+        "end",
+        0
+      ],
+      {
+        "finished": "stop"
+      }
+    ],
+    "outcome": {
+      "dispatch": "dispatched",
+      "parts": [
+        {
+          "text": "Accepted both results."
+        }
+      ],
+      "primary": null,
+      "selected": "gemini-fixture",
+      "served": "gemini-served",
+      "state": {
+        "finish": "stop"
+      },
+      "tier": null,
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 12,
+        "input_other": null,
+        "output": 3,
+        "reasoning": null
+      }
+    }
+  }
+]

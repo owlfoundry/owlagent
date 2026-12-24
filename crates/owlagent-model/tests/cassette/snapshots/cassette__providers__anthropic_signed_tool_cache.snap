@@ -1,0 +1,211 @@
+---
+source: crates/owlagent-model/tests/cassette/providers.rs
+expression: "json!({\"cache_sites\":cache_sites,\"turns\":[first_snap,second_snap]})"
+---
+{
+  "cache_sites": [
+    [
+      "/messages/0/content/0/cache_control",
+      "/system/0/cache_control",
+      "/tools/0/cache_control"
+    ],
+    [
+      "/messages/2/content/0/cache_control",
+      "/system/0/cache_control",
+      "/tools/0/cache_control"
+    ]
+  ],
+  "turns": [
+    {
+      "events": [
+        {
+          "metadata": {
+            "served": "claude-served",
+            "tier": null
+          },
+          "usage": {
+            "cache_read": 0,
+            "cache_write": 20,
+            "input": 23,
+            "input_other": null,
+            "output": 0,
+            "reasoning": null
+          }
+        },
+        [
+          "start",
+          0,
+          "PrivateReasoning"
+        ],
+        [
+          "private",
+          0
+        ],
+        [
+          "private",
+          0
+        ],
+        [
+          "end",
+          0
+        ],
+        [
+          "start",
+          1,
+          {
+            "ThoughtSignature": {
+              "associated_parts": {
+                "end": 1,
+                "start": 0
+              }
+            }
+          }
+        ],
+        [
+          "end",
+          1
+        ],
+        [
+          "start",
+          2,
+          {
+            "FunctionCall": {
+              "name": "lookup",
+              "provider_call_id": "toolu_fixture"
+            }
+          }
+        ],
+        [
+          "arguments",
+          2
+        ],
+        [
+          "end",
+          2
+        ],
+        {
+          "metadata": {
+            "served": null,
+            "tier": null
+          },
+          "usage": {
+            "cache_read": 0,
+            "cache_write": 20,
+            "input": 23,
+            "input_other": null,
+            "output": 7,
+            "reasoning": null
+          }
+        },
+        {
+          "finished": "tool_request"
+        }
+      ],
+      "outcome": {
+        "dispatch": "dispatched",
+        "parts": [
+          "private_reasoning",
+          {
+            "signature_for": {
+              "end": 1,
+              "start": 0
+            }
+          },
+          {
+            "arguments": {
+              "n": 1
+            },
+            "ordinal": 0,
+            "tool": "lookup"
+          }
+        ],
+        "primary": null,
+        "selected": "claude-fixture",
+        "served": "claude-served",
+        "state": {
+          "finish": "tool_request"
+        },
+        "tier": null,
+        "usage": {
+          "cache_read": 0,
+          "cache_write": 20,
+          "input": 23,
+          "input_other": null,
+          "output": 7,
+          "reasoning": null
+        }
+      }
+    },
+    {
+      "events": [
+        {
+          "metadata": {
+            "served": "claude-served",
+            "tier": null
+          },
+          "usage": {
+            "cache_read": 20,
+            "cache_write": null,
+            "input": 26,
+            "input_other": null,
+            "output": 0,
+            "reasoning": null
+          }
+        },
+        [
+          "start",
+          0,
+          "Text"
+        ],
+        [
+          "text",
+          0
+        ],
+        [
+          "end",
+          0
+        ],
+        {
+          "metadata": {
+            "served": null,
+            "tier": null
+          },
+          "usage": {
+            "cache_read": 20,
+            "cache_write": null,
+            "input": 26,
+            "input_other": null,
+            "output": 3,
+            "reasoning": null
+          }
+        },
+        {
+          "finished": "stop"
+        }
+      ],
+      "outcome": {
+        "dispatch": "dispatched",
+        "parts": [
+          {
+            "text": "Tool accepted."
+          }
+        ],
+        "primary": null,
+        "selected": "claude-fixture",
+        "served": "claude-served",
+        "state": {
+          "finish": "stop"
+        },
+        "tier": null,
+        "usage": {
+          "cache_read": 20,
+          "cache_write": null,
+          "input": 26,
+          "input_other": null,
+          "output": 3,
+          "reasoning": null
+        }
+      }
+    }
+  ]
+}

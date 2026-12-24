@@ -1,0 +1,85 @@
+---
+source: crates/owlagent-model/tests/cassette/providers.rs
+expression: snap
+---
+{
+  "events": [
+    {
+      "metadata": {
+        "served": "gemini-served",
+        "tier": null
+      },
+      "usage": {
+        "cache_read": 40,
+        "cache_write": null,
+        "input": 100,
+        "input_other": 5,
+        "output": 9,
+        "reasoning": null
+      }
+    },
+    {
+      "metadata": {
+        "served": "gemini-served",
+        "tier": null
+      },
+      "usage": null
+    },
+    {
+      "metadata": {
+        "served": null,
+        "tier": "priority"
+      },
+      "usage": {
+        "cache_read": 40,
+        "cache_write": null,
+        "input": 104,
+        "input_other": 7,
+        "output": 15,
+        "reasoning": 6
+      }
+    },
+    [
+      "start",
+      0,
+      {
+        "Structured": {
+          "role": "output"
+        }
+      }
+    ],
+    [
+      "end",
+      0
+    ],
+    {
+      "finished": "stop"
+    }
+  ],
+  "outcome": {
+    "dispatch": "dispatched",
+    "parts": [
+      {
+        "role": "output",
+        "structured": {
+          "answer": 42
+        }
+      }
+    ],
+    "primary": null,
+    "selected": "gemini-fixture",
+    "served": "gemini-served",
+    "state": {
+      "finish": "stop"
+    },
+    "tier": "priority",
+    "usage": {
+      "cache_read": 40,
+      "cache_write": null,
+      "input": 104,
+      "input_other": 7,
+      "output": 15,
+      "reasoning": 6
+    }
+  }
+}

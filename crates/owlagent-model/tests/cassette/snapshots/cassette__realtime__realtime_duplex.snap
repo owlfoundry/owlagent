@@ -1,0 +1,75 @@
+---
+source: crates/owlagent-model/tests/cassette/realtime.rs
+expression: "json!({\"manual_confirmed\":true,\"first\":first,\"result_ack\":\"confirmed\",\"second\":second})"
+---
+{
+  "first": [
+    {
+      "started": "response-1"
+    },
+    {
+      "arguments": {
+        "n": 1
+      },
+      "ordinal": 0,
+      "tool": "lookup"
+    },
+    {
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 20,
+        "input_other": null,
+        "output": 6,
+        "reasoning": null
+      }
+    },
+    {
+      "completed": true,
+      "dispatch": "dispatched",
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 20,
+        "input_other": null,
+        "output": 6,
+        "reasoning": null
+      }
+    }
+  ],
+  "manual_confirmed": true,
+  "result_ack": "confirmed",
+  "second": [
+    {
+      "started": "response-2"
+    },
+    {
+      "text_delta": "Accepted."
+    },
+    {
+      "text": "Accepted."
+    },
+    {
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 10,
+        "input_other": null,
+        "output": 2,
+        "reasoning": null
+      }
+    },
+    {
+      "completed": true,
+      "dispatch": "dispatched",
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 10,
+        "input_other": null,
+        "output": 2,
+        "reasoning": null
+      }
+    }
+  ]
+}

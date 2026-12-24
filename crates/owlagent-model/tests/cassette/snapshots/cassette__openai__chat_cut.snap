@@ -1,0 +1,117 @@
+---
+source: crates/owlagent-model/tests/cassette/openai.rs
+expression: "chat_tail(\"openai_chat/cut\", true).await"
+---
+{
+  "events": [
+    {
+      "metadata": {
+        "served": "chat-served",
+        "tier": null
+      },
+      "usage": null
+    },
+    [
+      "start",
+      0,
+      "Text"
+    ],
+    [
+      "text",
+      0
+    ],
+    {
+      "metadata": {
+        "served": "chat-served",
+        "tier": null
+      },
+      "usage": null
+    },
+    {
+      "metadata": {
+        "served": "chat-served",
+        "tier": null
+      },
+      "usage": null
+    },
+    {
+      "metadata": {
+        "served": "chat-served",
+        "tier": null
+      },
+      "usage": null
+    },
+    [
+      "start",
+      1,
+      {
+        "FunctionCall": {
+          "name": "first",
+          "provider_call_id": "call_first"
+        }
+      }
+    ],
+    [
+      "end",
+      1
+    ],
+    [
+      "start",
+      2,
+      {
+        "FunctionCall": {
+          "name": "second",
+          "provider_call_id": "call_second"
+        }
+      }
+    ],
+    [
+      "end",
+      2
+    ],
+    {
+      "metadata": {
+        "served": null,
+        "tier": "priority"
+      },
+      "usage": {
+        "cache_read": 3,
+        "cache_write": null,
+        "input": 30,
+        "input_other": null,
+        "output": 8,
+        "reasoning": null
+      }
+    },
+    {
+      "interrupted": "provider_http_io"
+    }
+  ],
+  "outcome": {
+    "dispatch": "dispatched",
+    "parts": [
+      {
+        "text": "Café."
+      }
+    ],
+    "primary": {
+      "kind": "Closed",
+      "status": null
+    },
+    "selected": "gpt-fixture",
+    "served": "chat-served",
+    "state": {
+      "code": "provider_http_io",
+      "kind": "model_or_transport"
+    },
+    "tier": "priority",
+    "usage": {
+      "cache_read": 3,
+      "cache_write": null,
+      "input": 30,
+      "input_other": null,
+      "output": 8,
+      "reasoning": null
+    }
+  }
+}

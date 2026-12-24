@@ -1,0 +1,162 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Stable prefix.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "instructions": "Local hint A.",
+          "model": "gpt-fixture",
+          "prompt_cache_key": "fixture-cache-key",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-served\",\"status\":\"in_progress\",\"output\":[]}}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_A\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_resp_A\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Café 🦉.\",\"annotations\":[]}]}],\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":24,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\r\n\r\n",
+          "cuts": [
+            2,
+            9,
+            47,
+            333
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Stable prefix.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "developer"
+            },
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            },
+            {
+              "content": [
+                {
+                  "annotations": [],
+                  "text": "Café 🦉.",
+                  "type": "output_text"
+                }
+              ],
+              "role": "assistant"
+            },
+            {
+              "content": [
+                {
+                  "text": "Continue the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "instructions": "Local hint B.",
+          "model": "gpt-fixture",
+          "prompt_cache_key": "fixture-cache-key",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_B\",\"model\":\"gpt-served\",\"status\":\"in_progress\",\"output\":[]}}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_B\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_resp_B\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Continued.\",\"annotations\":[]}]}],\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":24,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":12}}}}\r\n\r\n",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/openai/deployments/fixture/chat/completions",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "messages": [
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-fixture",
+          "n": 1,
+          "stream": true,
+          "stream_options": {
+            "include_usage": true
+          },
+          "tools": [
+            {
+              "function": {
+                "name": "first",
+                "parameters": {
+                  "properties": {
+                    "n": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "function"
+            },
+            {
+              "function": {
+                "name": "second",
+                "parameters": {
+                  "properties": {
+                    "n": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "function"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"id\":\"chat_fixture\",\"model\":\"chat-served\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Café.\"},\"finish_reason\":null}]}\r\n\r\ndata: {\"id\":\"chat_fixture\",\"model\":\"chat-served\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":9,\"id\":\"call_first\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"n\\\":\"}}]},\"finish_reason\":null}]}\r\n\r\ndata: {\"id\":\"chat_fixture\",\"model\":\"chat-served\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_second\",\"type\":\"function\",\"function\":{\"name\":\"second\",\"arguments\":\"{\\\"n\\\":2}\"}},{\"index\":9,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":null}]}\r\n\r\ndata: {\"id\":\"chat_fixture\",\"model\":\"chat-served\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\r\n\r\ndata: {\"id\":\"chat_fixture\",\"choices\":[],\"service_tier\":\"priority\",\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\r\n\r\ndata: [DONE]\r\n\r\n",
+          "cuts": [
+            2,
+            9,
+            47,
+            114
+          ],
+          "end": "eof"
+        }
+      }
+    }
+  ]
+}

@@ -10,7 +10,9 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
+use reqwest::header::HeaderName;
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -185,29 +187,43 @@ impl Wire {
     }
 }
 
-async fn request(socket: &mut TcpStream) -> io::Result<HttpRequest> {
+pub async fn read_request(socket: &mut TcpStream) -> io::Result<HttpRequest> {
     let mut head = Vec::new();
     loop {
         head.push(socket.read_u8().await?);
         if head.ends_with(b"\r\n\r\n") {
             break;
         }
-        assert!(head.len() < 64 * 1024, "fixture header limit");
+        if head.len() >= 64 * 1024 {
+            return Err(invalid_request());
+        }
     }
-    let head = String::from_utf8(head).unwrap();
-    let mut lines = head.trim_end().split("\r\n");
+    let head = String::from_utf8(head).map_err(|_| invalid_request())?;
+    let mut lines = head
+        .strip_suffix("\r\n\r\n")
+        .ok_or_else(invalid_request)?
+        .split("\r\n");
     let line = lines.next().unwrap().to_owned();
     let mut headers = BTreeMap::<String, Vec<String>>::new();
     for line in lines {
-        let (name, value) = line.split_once(':').unwrap();
+        let (name, value) = line.split_once(':').ok_or_else(invalid_request)?;
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_request())?;
         headers
-            .entry(name.to_ascii_lowercase())
+            .entry(name.as_str().to_owned())
             .or_default()
-            .push(value.trim().to_owned());
+            .push(value.trim_matches([' ', '\t']).to_owned());
     }
-    let length = headers
-        .get("content-length")
-        .map_or(0, |value| value[0].parse().unwrap());
+    if headers.contains_key("transfer-encoding") {
+        return Err(invalid_request());
+    }
+    let length: usize = match headers.get("content-length").map(Vec::as_slice) {
+        None => 0,
+        Some([value]) => value.parse().map_err(|_| invalid_request())?,
+        _ => return Err(invalid_request()),
+    };
+    if length > 2 * 1024 * 1024 {
+        return Err(invalid_request());
+    }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).await?;
     Ok(HttpRequest {
@@ -222,19 +238,10 @@ async fn handle(
     action: Action,
     observations: Arc<Observations>,
 ) -> io::Result<()> {
-    let request = request(&mut socket).await?;
+    let request = read_request(&mut socket).await?;
     if let Action::Upgrade { exchanges, headers } = action {
-        let accept = derive_accept_key(request.headers["sec-websocket-key"][0].as_bytes());
-        observations.push(Observed::Http(request));
-        let mut head = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nConnection: uPgRaDe\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: {accept}\r\n"
-        );
-        for (name, value) in headers {
-            write!(head, "{name}: {value}\r\n").unwrap();
-        }
-        head.push_str("\r\n");
-        socket.write_all(head.as_bytes()).await?;
-        let mut ws = WebSocketStream::from_raw_socket(socket, Role::Server, None).await;
+        observations.push(Observed::Http(request.clone()));
+        let mut ws = upgrade(socket, &request, &headers).await?;
         for reply in exchanges {
             let Some(Ok(Message::Text(create))) = ws.next().await else {
                 return Ok(());
@@ -266,32 +273,131 @@ async fn handle(
             chunks,
         } = action
         {
-            let mut head = format!(
-                "HTTP/1.1 {status} fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
-            );
-            for (name, value) in headers {
-                write!(head, "{name}: {value}\r\n").unwrap();
-            }
-            head.push_str("\r\n");
-            socket.write_all(head.as_bytes()).await?;
+            start_chunked(&mut socket, status, &headers).await?;
             for chunk in chunks {
                 match chunk {
-                    Segment::Data(bytes) if !bytes.is_empty() => {
-                        socket
-                            .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
-                            .await?;
-                        socket.write_all(&bytes).await?;
-                        socket.write_all(b"\r\n").await?;
-                    }
-                    Segment::Data(_) => (),
+                    Segment::Data(bytes) => write_chunk(&mut socket, &bytes).await?,
                     Segment::Pause(release) => {
                         let _ = release.await;
                     }
                     Segment::Disconnect => return Ok(()),
                 }
             }
-            socket.write_all(b"0\r\n\r\n").await?;
+            end_chunked(&mut socket).await?;
         }
     }
     Ok(())
+}
+
+fn invalid_request() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid fixture HTTP request")
+}
+
+pub async fn upgrade(
+    mut socket: TcpStream,
+    request: &HttpRequest,
+    headers: &[(String, String)],
+) -> io::Result<WebSocketStream<TcpStream>> {
+    let key = request
+        .headers
+        .get("sec-websocket-key")
+        .and_then(|v| match v.as_slice() {
+            [key] => Some(key),
+            _ => None,
+        })
+        .ok_or_else(invalid_request)?;
+    let has_token = |name: &str, token: &str| {
+        upgrade_tokens(
+            request
+                .headers
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|value| Some(value.as_str())),
+            token,
+        )
+    };
+    let authority = socket.local_addr()?.to_string();
+    if !request.line.starts_with("GET ")
+        || !request.body.is_empty()
+        || !matches!(request.headers.get("host").map(Vec::as_slice), Some([host]) if host == &authority)
+        || !has_token("connection", "upgrade")
+        || !has_token("upgrade", "websocket")
+        || request
+            .headers
+            .get("sec-websocket-version")
+            .is_none_or(|v| v != &["13"])
+        || !STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 16)
+    {
+        return Err(invalid_request());
+    }
+    let accept = derive_accept_key(key.as_bytes());
+    write_head(&mut socket, format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: uPgRaDe\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: {accept}\r\n"
+    ), headers).await?;
+    Ok(WebSocketStream::from_raw_socket(socket, Role::Server, None).await)
+}
+
+// Validate every list entry, even when an earlier entry already matched.
+// An opaque upstream header is represented by None and invalidates the handshake.
+pub fn upgrade_tokens<'a>(
+    values: impl IntoIterator<Item = Option<&'a str>>,
+    expected: &str,
+) -> bool {
+    let mut found = false;
+    for value in values {
+        let Some(value) = value else {
+            return false;
+        };
+        for token in value
+            .split(',')
+            .map(|token| token.trim_matches([' ', '\t']))
+        {
+            if HeaderName::from_bytes(token.as_bytes()).is_err() {
+                return false;
+            }
+            found |= token.eq_ignore_ascii_case(expected);
+        }
+    }
+    found
+}
+
+pub async fn start_chunked(
+    socket: &mut TcpStream,
+    status: u16,
+    headers: &[(String, String)],
+) -> io::Result<()> {
+    write_head(
+        socket,
+        format!("HTTP/1.1 {status} fixture\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"),
+        headers,
+    )
+    .await
+}
+
+async fn write_head(
+    socket: &mut TcpStream,
+    mut head: String,
+    headers: &[(String, String)],
+) -> io::Result<()> {
+    for (name, value) in headers {
+        write!(head, "{name}: {value}\r\n").unwrap();
+    }
+    head.push_str("\r\n");
+    socket.write_all(head.as_bytes()).await
+}
+
+pub async fn write_chunk(socket: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    if !bytes.is_empty() {
+        socket
+            .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
+            .await?;
+        socket.write_all(bytes).await?;
+        socket.write_all(b"\r\n").await?;
+    }
+    Ok(())
+}
+
+pub async fn end_chunked(socket: &mut TcpStream) -> io::Result<()> {
+    socket.write_all(b"0\r\n\r\n").await
 }

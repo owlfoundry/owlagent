@@ -1,0 +1,86 @@
+---
+source: crates/owlagent-model/tests/cassette/openai.rs
+expression: "json!({\"rejection\":snapshots::error(&exact),\"repaired\":snap,\"repair_exhausted\":snapshots::error(&exhausted)})"
+---
+{
+  "rejection": {
+    "code": "openai_input_item_limit",
+    "dispatch": "not_dispatched",
+    "kind": "model_or_transport",
+    "primary": {
+      "kind": "InvalidRequest",
+      "status": 400
+    },
+    "rejection": "InputCount { max: Some(3) }"
+  },
+  "repair_exhausted": {
+    "code": "openai_input_item_limit",
+    "dispatch": "not_dispatched",
+    "kind": "model_or_transport",
+    "primary": {
+      "kind": "InvalidRequest",
+      "status": 400
+    },
+    "rejection": "InputCount { max: Some(2) }"
+  },
+  "repaired": {
+    "events": [
+      {
+        "metadata": {
+          "served": "gpt-served",
+          "tier": null
+        },
+        "usage": null
+      },
+      {
+        "metadata": {
+          "served": null,
+          "tier": "priority"
+        },
+        "usage": {
+          "cache_read": null,
+          "cache_write": null,
+          "input": 24,
+          "input_other": null,
+          "output": 3,
+          "reasoning": null
+        }
+      },
+      [
+        "start",
+        0,
+        "Text"
+      ],
+      [
+        "end",
+        0
+      ],
+      {
+        "finished": "stop"
+      }
+    ],
+    "outcome": {
+      "dispatch": "dispatched",
+      "parts": [
+        {
+          "text": "Ready."
+        }
+      ],
+      "primary": null,
+      "selected": "gpt-fixture",
+      "served": "gpt-served",
+      "state": {
+        "finish": "stop"
+      },
+      "tier": "priority",
+      "usage": {
+        "cache_read": null,
+        "cache_write": null,
+        "input": 24,
+        "input_other": null,
+        "output": 3,
+        "reasoning": null
+      }
+    }
+  }
+}

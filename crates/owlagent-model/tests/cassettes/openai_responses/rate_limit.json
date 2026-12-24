@@ -1,0 +1,290 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "interactions": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-primary",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"code\":null,\"type\":\"rate_limit_error\"}}",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-primary",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"code\":null,\"type\":\"rate_limit_error\"}}",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-alternate",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          [
+            "content-type",
+            "text/event-stream"
+          ]
+        ],
+        "http": {
+          "body": "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_alternate\",\"model\":\"gpt-served\",\"status\":\"in_progress\",\"output\":[]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_alternate\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_resp_alternate\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Ready.\",\"annotations\":[]}]}],\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":24,\"output_tokens\":3}}}\n\n",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-primary",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"type\":\"insufficient_quota\",\"code\":null}}",
+          "cuts": [
+            2,
+            9,
+            47
+          ],
+          "end": "eof"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "query": [],
+        "headers": [
+          [
+            "accept",
+            "text/event-stream"
+          ],
+          [
+            "authorization",
+            "Bearer"
+          ],
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "body": {
+          "include": [
+            "reasoning.encrypted_content"
+          ],
+          "input": [
+            {
+              "content": [
+                {
+                  "text": "Look up the fixture.",
+                  "type": "input_text"
+                }
+              ],
+              "role": "user"
+            }
+          ],
+          "model": "gpt-primary",
+          "stream": true
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "http": {
+          "body": "{\"error\":{\"code\":null},\"choices\":[]}",
+          "cuts": [
+            2,
+            9
+          ],
+          "end": "eof"
+        }
+      }
+    }
+  ]
+}
