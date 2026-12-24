@@ -530,7 +530,7 @@ impl RunDriver {
         capabilities: &CapabilityState,
         frontier: Frontier,
     ) -> Result<Option<PublicationReceipt>, SafeFailure> {
-        let cut = self.cut_state(live, capabilities, frontier);
+        let cut = self.cut_state(live, capabilities, frontier)?;
         self.publish_cut(live, cut).await
     }
 
@@ -539,7 +539,14 @@ impl RunDriver {
         live: &LiveRun,
         capabilities: &CapabilityState,
         frontier: Frontier,
-    ) -> (Box<HarnessState>, Vec<InputKey>) {
+    ) -> Result<(Box<HarnessState>, Vec<InputKey>), SafeFailure> {
+        let environments = live
+            .environment
+            .as_ref()
+            .map(crate::environment::EnvironmentOwner::snapshot)
+            .transpose()
+            .map_err(|error| error.safe())?
+            .unwrap_or_default();
         let inputs = self.steering.snapshot();
         let usage = self
             .recovery
@@ -559,6 +566,7 @@ impl RunDriver {
         let mut state =
             HarnessState::with_usage(history, live.model.profile.clone(), frontier, usage);
         state.capabilities = capabilities.clone();
+        state.environments = environments;
         if let Some(ordering) = &live.execution.ordering {
             state.execution = ordering.snapshot();
         }
@@ -582,7 +590,7 @@ impl RunDriver {
         state.context.clone_from(&self.context);
         state.children.clone_from(&self.children);
         state.companions.clone_from(&self.companions);
-        (Box::new(state), inputs.incorporated)
+        Ok((Box::new(state), inputs.incorporated))
     }
 
     pub(super) async fn publish_cut(

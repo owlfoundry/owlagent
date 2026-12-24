@@ -23,6 +23,7 @@ use super::{
 use crate::checkpoint::{
     BoundarySink, CheckpointCompatibility, PublicationSelection, RestoreAuthority,
 };
+use crate::environment::{Environment, EnvironmentController, EnvironmentOwner, MountCatalog};
 use crate::tools::{
     AdmissionKey, EffectGate, EffectTarget, ObjectExport, ThreadOrdering, ToolExecutionRuntime,
     ToolReviewer,
@@ -186,6 +187,7 @@ pub(crate) struct OwnerResources {
     pub(crate) input: Option<DependencyValue>,
     pub(crate) state_store: Option<Arc<dyn StateBlobStore>>,
     pub(crate) object_store: Option<Arc<dyn ObjectStore>>,
+    pub(crate) environment: Option<Environment>,
 }
 
 #[derive(Clone, Default)]
@@ -213,6 +215,8 @@ pub struct RunBindings<'a> {
     pub(crate) host: HostConfiguration,
     pub(crate) parent: Option<&'a RunConfiguration>,
     pub(crate) resources: BTreeMap<CapabilityId, OwnerResources>,
+    pub(crate) environment: Option<EnvironmentOwner>,
+    pub(crate) borrowed_environment: Option<Environment>,
     #[cfg(any(test, feature = "testing"))]
     pub(crate) prepared_fixture: Option<PreparedBatch>,
     pub(crate) reviewer: Option<ToolReviewer>,
@@ -251,6 +255,8 @@ impl<'a> RunBindings<'a> {
             host: HostConfiguration::default(),
             parent: None,
             resources: BTreeMap::new(),
+            environment: None,
+            borrowed_environment: None,
         }
     }
 
@@ -290,6 +296,28 @@ impl<'a> RunBindings<'a> {
             .get_or_insert_with(|| export.store.clone());
         self.object_exports.insert(owner, Arc::new(export));
         self
+    }
+
+    /// Consume the catalog into one Run and return the separate Host-only controller.
+    #[must_use]
+    pub fn with_environment(mut self, catalog: MountCatalog) -> (Self, EnvironmentController) {
+        let (owner, controller) = catalog.bind();
+        self.environment = Some(owner);
+        self.borrowed_environment = None;
+        (self, controller)
+    }
+
+    /// Bind an explicitly narrowed parent view without acquiring ownership or portable state.
+    ///
+    /// # Errors
+    /// An unrestricted parent view cannot be bound into another Run.
+    pub fn with_borrowed_environment(mut self, view: Environment) -> Result<Self, SafeFailure> {
+        if !view.is_borrowed() {
+            return Err(crate::environment::EnvironmentError::Denied.safe());
+        }
+        self.borrowed_environment = Some(view.for_run());
+        self.environment = None;
+        Ok(self)
     }
 
     #[must_use]
@@ -427,9 +455,29 @@ pub(crate) struct LiveRun {
     pub(crate) execution: ExecutionBindings,
     pub(crate) reviewer: Option<ToolReviewer>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
+    pub(crate) environment: Option<EnvironmentOwner>,
+    pub(crate) environment_views: BTreeMap<CapabilityId, Environment>,
+    pub(crate) borrowed_environment: Option<Environment>,
 }
 
 impl LiveRun {
+    pub(crate) fn stage_environments(
+        &self,
+        states: &BTreeMap<String, crate::checkpoint::PortableState>,
+    ) -> Result<(), SafeFailure> {
+        match &self.environment {
+            Some(owner) => owner.stage(states).map_err(|error| error.safe()),
+            None if states.is_empty() => Ok(()),
+            None => Err(crate::checkpoint::state_failure(
+                "environment_state_unbound",
+            )),
+        }
+    }
+
+    pub(crate) fn environment_for(&self, owner: &CapabilityId) -> Option<Environment> {
+        self.environment_views.get(owner).cloned()
+    }
+
     pub(crate) fn check_grant(&self, owner: &CapabilityId, grant: &str) -> bool {
         self.configuration
             .limits()

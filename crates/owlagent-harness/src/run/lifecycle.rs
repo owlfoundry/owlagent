@@ -219,9 +219,23 @@ impl BindPlan {
                 ));
             }
         }
+        let environment_view = bindings
+            .environment
+            .as_ref()
+            .map(crate::environment::EnvironmentOwner::view)
+            .or(bindings.borrowed_environment);
+        if let Some(owner) = &bindings.environment {
+            owner
+                .check_egress(configuration.limits().allowed_hosts.as_ref())
+                .map_err(|error| error.safe())?;
+        } else if let Some(view) = &environment_view {
+            view.check_borrowed_egress(configuration.limits().allowed_hosts.as_ref())
+                .map_err(|error| error.safe())?;
+        }
         let selected = preflight_owners(
             &core.capabilities,
             &mut bindings.resources,
+            environment_view.as_ref(),
             configuration.limits().allowed_hosts.as_ref(),
         )?;
         bindings.checkpoint.active_codecs = selected
@@ -274,6 +288,18 @@ impl BindPlan {
             execution: bindings.execution,
             reviewer: bindings.reviewer,
             object_exports: bindings.object_exports,
+            borrowed_environment: environment_view
+                .filter(crate::environment::Environment::is_borrowed),
+            environment: bindings.environment,
+            environment_views: selected
+                .iter()
+                .filter_map(|(index, resources)| {
+                    resources
+                        .environment
+                        .clone()
+                        .map(|view| (core.capabilities[*index].id.clone(), view))
+                })
+                .collect(),
         };
         Ok(Self {
             definition,
@@ -346,12 +372,16 @@ impl BoundRun {
     ) -> Result<Self, SafeFailure> {
         let plan = BindPlan::resolve(definition, bindings, overrides)?;
         let state = plan.stage(previous)?;
+        plan.live.stage_environments(&BTreeMap::new())?;
         plan.bind(state)
     }
 
     pub(crate) async fn enter(mut self) -> Result<EnteredRun, Box<RunOutcome>> {
         let deadline = self.live.configuration.limits().deadline;
         let token = &self.live.cancellation;
+        if let Some(environment) = &self.live.environment {
+            environment.activate();
+        }
         let mut entered = 0;
         let mut cancelled_entry_failure = None;
         let disposition = loop {
@@ -401,6 +431,9 @@ impl BoundRun {
         mut disposition: RunDisposition,
         mut cleanup_issues: Vec<CleanupIssue>,
     ) -> RunOutcome {
+        if let Some(environment) = &self.live.environment {
+            environment.freeze();
+        }
         let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
         for (index, bound) in self.owners[..entered].iter_mut().enumerate().rev() {
             disposition.cancel_if_clean(&self.live.cancellation);
@@ -441,6 +474,19 @@ impl BoundRun {
                 failure: error,
             });
         }
+        let deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
+        let environment_issues = if let Some(environment) = &self.live.environment {
+            environment.close(deadline).await
+        } else if let Some(borrowed) = &self.live.borrowed_environment {
+            borrowed.close_processes(deadline).await
+        } else {
+            Vec::new()
+        };
+        cleanup_issues.extend(environment_issues.into_iter().map(|error| CleanupIssue {
+            owner: CapabilityId::new("environment"),
+            required: true,
+            failure: error.safe(),
+        }));
         disposition.cancel_if_clean(&self.live.cancellation);
         if matches!(
             disposition,
@@ -706,15 +752,19 @@ fn check_dependencies(
 fn preflight_owners(
     capabilities: &[FrozenCapability],
     resources: &mut BTreeMap<CapabilityId, OwnerResources>,
+    environment: Option<&crate::environment::Environment>,
     allowed_hosts: Option<&BTreeSet<String>>,
 ) -> Result<Vec<(usize, OwnerResources)>, SafeFailure> {
     let mut active = BTreeSet::new();
     let mut selected = Vec::new();
     for (index, capability) in capabilities.iter().enumerate() {
-        let resources = scope_resources(
+        let mut resources = scope_resources(
             capability,
             resources.remove(&capability.id).unwrap_or_default(),
         );
+        if capability.requirements.environment.declared() {
+            resources.environment = environment.cloned();
+        }
         if skip_owner(capability, &resources)? {
             continue;
         }
@@ -777,6 +827,11 @@ fn skip_owner(owner: &FrozenCapability, resources: &OwnerResources) -> Result<bo
             requirements.object_store,
             resources.object_store.is_some(),
             "capability_object_store_missing",
+        ),
+        (
+            requirements.environment,
+            resources.environment.is_some(),
+            "capability_environment_missing",
         ),
     ] {
         if !present {

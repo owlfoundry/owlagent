@@ -86,8 +86,9 @@ Provider suspension requires `RestoreRequest::resume_usage` and authoritative re
 of the original hold. Any queued input waits until the next legal request; the continued
 generation does not admit a new call. Ordinary interrupted calls close in original reply order
 after reconciliation. Previously stored replies and retained receipts take priority, and an
-unrecoverable result becomes an interrupted reply without replaying the operation. Child continuations
-and Environment restoration remain outside this driver.
+unrecoverable result becomes an interrupted reply without replaying the operation. Child
+continuations remain outside this driver. Environment state restores only against Host-bound
+mounts, after cut authorization and blob hydration.
 
 ## Execution ownership
 
@@ -104,6 +105,56 @@ receipt satisfies the foreground wait; the Thread's explicit barriers still wait
 original completion. `HarnessRunResult::execution_obligations` distinguishes retained work,
 uncertain admission, and unowned effects. The Host can resolve or explicitly release a blocked
 dependency without granting replay permission.
+
+## Environments
+
+Build a `MountCatalog` from Host-selected `EnvironmentMount` values, then pass it to
+`RunBindings::with_environment`. The call returns the bound Run configuration and a separate
+`EnvironmentController` for live mount, replacement, unmount and default selection. Register
+`EnvironmentTools` to expose available operations and a request-local workspace outline. Other
+Capabilities receive a view only when they declare an Environment resource. An empty catalog
+supports model-only Runs.
+
+Absolute logical operands use the deepest component match across the entire catalog. The
+matching alias, cwd and process reference must agree. Relative operands use the selected cwd.
+Only an initial catalog with one mount gets an implicit default. Borrowed views require exact
+mount IDs and their own default and action ceiling; hidden routes still shadow their parents.
+Replacement retires the original incarnation, even under the same alias, and does not expand
+borrowed views.
+
+An admitted use opens the selected provider through one shared readiness flight. Requests waiting
+on approval and requests denied in review leave it unopened. Shell review uses the failure policy
+unless the Host supplies a safe command projection through `EnvironmentTools`. Workspace outline
+revisions reflect the visible targets and capabilities, not hidden catalog changes.
+
+The effect gate and `BeforeEffect`
+checkpoint receive the resolved target, generation and both roles of a copy. The effect permit
+pins those routes together before native I/O. A deferred approval can resume only with matching
+stable evidence and explicit Host continuity through `BoundarySink::deferred_environment_continuity`.
+The Run snapshots validated provider-owned portable data in `HarnessState.environments` before
+closing executions. Providers export inline payloads with declared blob references; the existing
+checkpoint store can seal those payloads. A borrowed view does not export its parent's state.
+
+`DirectLocal` provides bounded Files and Shell using the Host process account. The Host supplies
+an absolute native shell executable and its argument prefix. Restrictive egress settings reject
+mounts that expose unrestricted local Shell. File operations check path components for symbolic
+links and Windows reparse points; the Host must prevent concurrent untrusted changes to the
+native directory layout. Logical routing is not an OS sandbox. DirectLocal does not offer Ports,
+Computer, process discovery or a provider-enforced hard deadline.
+
+Without a runtime owner, an unfinished command returns a Run-local `process-*` reference.
+Every borrowed Run has its own references and releases them on exit without closing the parent
+execution. Process observations use non-consuming stdout and stderr byte offsets. A transferred
+command instead returns the existing runtime's `exec-*` receipt. Accepted commands can pass
+the effect gate after normal Run closure, but a changed route or revoked grant still blocks
+dispatch. If the command inherits provider cleanup, the runtime waits for it within its cleanup
+budget. The effect gate retains the native result separately from cleanup failures, which the
+Host can drain through `EnvironmentController::take_cleanup_issues`.
+
+DirectLocal explicitly kills and reaps its direct child when stopped, and drains each stream
+under a bounded deadline. Direct
+child exit, stream EOF and process-tree cleanup are separate facts; descendant cleanup is
+unverified.
 
 ## Model tools and structured output
 

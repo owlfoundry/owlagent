@@ -257,7 +257,7 @@ impl RunDriver {
         {
             return Err(error("context_compaction_unsettled"));
         }
-        let (state, incorporated) = self.cut_state(live, run.state(), Frontier::Interrupted);
+        let (state, incorporated) = self.cut_state(live, run.state(), Frontier::Interrupted)?;
         let projected = recovery::projected(&state.history);
         let messages = &projected.as_ref().unwrap_or(&state.history).messages;
         let mut proposal = capture_prefix(&state, &incorporated, messages)
@@ -339,7 +339,7 @@ impl RunDriver {
         let loss = recovery.as_ref().is_some_and(|scope| scope.lossy_consumed);
         let disposition = if (live.authority)(&live.identity, RunUse::ApplyCompaction(patch)) {
             let (mut state, incorporated) =
-                self.cut_state(live, run.state(), Frontier::Interrupted);
+                self.cut_state(live, run.state(), Frontier::Interrupted)?;
             let mut retired = self.retired.clone();
             retired.extend(patch.dependencies.responses.iter().cloned());
             install(

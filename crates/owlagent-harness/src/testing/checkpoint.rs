@@ -74,6 +74,7 @@ struct Transactions {
     revoked: bool,
     incarnation: Option<String>,
     incarnation_argument: Option<String>,
+    environment_continuity: bool,
     clock: Option<OffsetDateTime>,
     replay: BTreeMap<String, ReplayEligibility>,
 }
@@ -90,6 +91,11 @@ impl TestCheckpoints {
     /// Include an operand in the fixture resource identity, as with a path-bound Host target.
     pub fn bind_deferred_incarnation_to(&self, argument: impl Into<String>) {
         self.transaction().incarnation_argument = Some(argument.into());
+    }
+
+    /// Opt into retaining an environment approval after the Harness verifies stable evidence.
+    pub fn allow_deferred_environment_continuity(&self, allowed: bool) {
+        self.transaction().environment_continuity = allowed;
     }
 
     fn transaction(&self) -> std::sync::MutexGuard<'_, Transactions> {
@@ -656,6 +662,10 @@ impl BoundarySink for TestCheckpoints {
                 |key| format!("{base}:{}", binding.arguments[key]),
             )
         })
+    }
+
+    fn deferred_environment_continuity(&self, binding: DeferredBinding<'_>) -> bool {
+        binding.environment.is_some() && self.transaction().environment_continuity
     }
 
     fn verify_deferred<'a>(

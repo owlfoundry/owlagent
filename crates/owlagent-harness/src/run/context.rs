@@ -88,6 +88,12 @@ pub struct AgentContext<'a> {
 }
 
 impl AgentContext<'_> {
+    /// Only owners declaring Environment access receive their scoped view.
+    #[must_use]
+    pub fn environment(&self) -> Option<&crate::environment::Environment> {
+        self.resources.environment.as_ref()
+    }
+
     #[must_use]
     pub fn owner(&self) -> &CapabilityId {
         &self.owner.id

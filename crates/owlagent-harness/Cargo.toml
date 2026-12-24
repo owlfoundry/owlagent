@@ -31,9 +31,10 @@ owlagent-envd-client = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["process", "time"] }
 
 [dev-dependencies]
+tempfile = "3"
 # Integration tests link the normal library with its fixture API enabled.
 owlagent-harness = { path = ".", features = ["testing"] }
 owlagent-model = { workspace = true, features = ["testing"] }

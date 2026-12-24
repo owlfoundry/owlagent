@@ -362,6 +362,10 @@ impl BoundarySink for TestHost {
         self.checkpoints.deferred_incarnation(binding)
     }
 
+    fn deferred_environment_continuity(&self, binding: crate::tools::DeferredBinding<'_>) -> bool {
+        self.checkpoints.deferred_environment_continuity(binding)
+    }
+
     fn verify_deferred<'a>(
         &'a self,
         entry: crate::tools::DeferredVerification<'a>,
