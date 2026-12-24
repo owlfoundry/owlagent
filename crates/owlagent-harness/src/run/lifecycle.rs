@@ -600,7 +600,31 @@ impl BoundRun {
     }
 }
 
+impl BoundRun {
+    pub(super) fn memory(&self) -> super::memory::RunMemory {
+        use crate::capability::{file_memory::BoundFiles, record_memory::BoundRecords};
+        let mut memory = super::memory::RunMemory::default();
+        for owner in &self.owners {
+            if let Some(files) = owner.scratch.downcast_ref::<std::sync::Arc<BoundFiles>>() {
+                memory.files = Some(files.clone());
+            }
+            if let Some(records) = owner.scratch.downcast_ref::<std::sync::Arc<BoundRecords>>() {
+                memory.records = Some(records.clone());
+            }
+        }
+        memory
+    }
+}
+
 impl EnteredRun {
+    pub(super) fn memory(&self) -> super::memory::RunMemory {
+        self.0.memory()
+    }
+
+    pub(super) fn state_mut(&mut self) -> &mut CapabilityState {
+        &mut self.0.state
+    }
+
     pub(crate) fn live(&self) -> &LiveRun {
         &self.0.live
     }

@@ -349,6 +349,7 @@ impl RunDriver {
                 recovery.as_ref(),
                 |_, staged, disposition| {
                     if matches!(disposition, PatchDisposition::Applied(_)) {
+                        self.memory.sync_history(staged.context.as_ref());
                         std::mem::swap(&mut self.history, &mut staged.history);
                         std::mem::swap(&mut self.retired, &mut retired);
                     }

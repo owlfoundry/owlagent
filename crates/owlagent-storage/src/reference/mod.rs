@@ -8,6 +8,8 @@
 mod blobs;
 mod catalog;
 mod directory;
+mod files;
+mod records;
 mod worker;
 
 use std::collections::HashMap;
@@ -20,6 +22,8 @@ use crate::StoreError;
 
 pub use blobs::{InMemoryStateBlobStore, LocalDirStateBlobStore};
 pub use catalog::{InMemoryObjectStore, LocalDirObjectStore};
+pub use files::{DirectoryFileStore, InMemoryFileStore};
+pub use records::InMemoryRecordStore;
 
 struct Payload {
     bytes: Bytes,

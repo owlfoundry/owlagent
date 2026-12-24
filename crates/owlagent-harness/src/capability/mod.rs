@@ -2,7 +2,11 @@
 
 #[cfg(feature = "browser")]
 pub mod browser;
+pub mod file_memory;
 mod lifecycle;
+pub(crate) mod memory;
+pub mod record_memory;
+pub use memory::MemoryAccess;
 pub mod media;
 pub mod objects;
 pub use objects::ObjectStoreCapability;

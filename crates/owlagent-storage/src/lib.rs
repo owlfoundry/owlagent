@@ -17,7 +17,7 @@ pub mod state;
 pub mod object;
 
 /// Boundaries for `FileMemoryStore` and `RecordMemoryStore`.
-pub mod memory {}
+pub mod memory;
 
 /// Portable in-memory and local-directory reference stores.
 pub mod reference;

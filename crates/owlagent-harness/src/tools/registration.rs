@@ -347,6 +347,89 @@ impl Toolset {
         self
     }
 
+    pub(crate) fn memory(
+        mut self,
+        declaration: ToolDeclaration,
+        invoke: impl Fn(Value) -> ModelFuture<'static, Result<MemoryResult, SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let invoke = Arc::new(invoke);
+        let schema = declaration.schema.clone();
+        let cap = declaration.max_result_bytes;
+        let validate = move |effective: Value, _: Option<DependencyValue>| {
+            let args = effective.as_object().ok_or_else(validation_failure)?;
+            let required = schema["required"]
+                .as_array()
+                .expect("memory argument schema");
+            if required
+                .iter()
+                .any(|key| !args.contains_key(key.as_str().expect("field name")))
+                || args.iter().any(|(key, value)| {
+                    match schema["properties"][key]["type"].as_str() {
+                        Some("string") => !value.is_string(),
+                        Some("integer") => value.as_u64().is_none(),
+                        Some("boolean") => !value.is_boolean(),
+                        _ => true,
+                    }
+                })
+            {
+                return Err(validation_failure());
+            }
+            let args = effective.clone();
+            let invoke = invoke.clone();
+            let bind = Box::new(move |_: &super::objects::EncodedObjects| {
+                Ok(Box::new(move |_| {
+                    Box::pin(async move {
+                        match invoke(args).await {
+                            Ok(mut result) => {
+                                if crate::json_size::compact_content_bytes(&result.content, cap)
+                                    .is_none()
+                                {
+                                    result.error = Some(result_failure());
+                                    result.content.clear();
+                                    if result
+                                        .evidence
+                                        .as_ref()
+                                        .is_some_and(|evidence| !evidence.own_write)
+                                    {
+                                        result.evidence = None;
+                                    }
+                                }
+                                ToolResult::Memory(result)
+                            }
+                            Err(error) => ToolResult::Memory(MemoryResult {
+                                content: Vec::new(),
+                                error: Some(error),
+                                evidence: None,
+                            }),
+                        }
+                    }) as ModelFuture<'static, ToolResult>
+                }) as Box<Invoke>)
+            });
+            Ok(ValidatedInvocation {
+                effective,
+                references: Vec::new(),
+                bind: Some(bind),
+                #[cfg(feature = "browser")]
+                browser: None,
+            })
+        };
+        self.0.push(RegisteredTool {
+            declaration,
+            dependencies: None,
+            fields: false,
+            object_import: None,
+            implementation: Implementation::Local {
+                validate: Arc::new(validate),
+                defer_when: None,
+            },
+            redact: Arc::new(|_| Value::Null),
+        });
+        self
+    }
+
     #[must_use]
     pub fn tool<D>(mut self, tool: Tool<D>) -> Self {
         self.0.push(tool.erased);
@@ -561,7 +644,14 @@ pub(crate) struct ValidatedInvocation {
     pub(crate) browser: Option<crate::capability::browser::BrowserInvocation>,
 }
 
+pub(crate) struct MemoryResult {
+    pub(crate) content: Vec<Content>,
+    pub(crate) error: Option<SafeFailure>,
+    pub(crate) evidence: Option<crate::capability::memory::MemoryEvidence>,
+}
+
 pub(crate) enum ToolResult {
+    Memory(MemoryResult),
     #[cfg(feature = "browser")]
     Browser(crate::browser::BrowserOutput, usize),
     Succeeded(Result<Vec<Content>, SafeFailure>),

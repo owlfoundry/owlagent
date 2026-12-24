@@ -223,7 +223,7 @@ pub(crate) type Sidecar = BTreeMap<(usize, usize), (ContextGroup, String)>;
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectionSelection {
     omitted_instructions: BTreeSet<usize>,
-    omitted_data: BTreeSet<usize>,
+    pub(super) omitted_data: BTreeSet<usize>,
     source_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) media_digest: Option<String>,

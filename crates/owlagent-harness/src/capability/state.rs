@@ -96,6 +96,15 @@ impl CapabilityState {
         self.0.values_mut()
     }
 
+    pub(crate) fn remove_builtin(&mut self, owner: &str) {
+        self.0.remove(&CapabilityId::new(owner));
+    }
+
+    /// Replace an already encoded namespace produced by a built-in state owner.
+    pub(crate) fn replace_builtin(&mut self, namespace: Namespace) {
+        self.0.insert(namespace.id.clone(), namespace);
+    }
+
     /// Validate the whole detached snapshot after every active owner has staged its state.
     pub(crate) fn stage<'a>(
         &self,

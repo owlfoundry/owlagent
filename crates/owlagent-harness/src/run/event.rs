@@ -51,6 +51,14 @@ pub enum HarnessObservation {
         reason: NewGenerationReason,
         delay: std::time::Duration,
     },
+    MemoryContext {
+        mounts: Vec<MemoryDelivery>,
+        truncated: bool,
+    },
+    MemoryRecall {
+        mounts: Vec<MemoryDelivery>,
+        truncated: bool,
+    },
     SummaryCompleted,
     PatchDisposition {
         patch_id: String,
@@ -68,6 +76,18 @@ pub enum HarnessObservation {
         tool_call_id: String,
         phase: BrowserHumanControlPhase,
     },
+}
+
+pub use crate::capability::memory::MemoryStatus;
+
+/// Safe projection evidence: paths or IDs and content digests, never memory text.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct MemoryDelivery {
+    pub mount: String,
+    pub status: MemoryStatus,
+    pub cursor: Option<String>,
+    pub digests: std::collections::BTreeMap<String, String>,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

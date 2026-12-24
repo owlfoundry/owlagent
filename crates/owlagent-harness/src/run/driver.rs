@@ -62,6 +62,8 @@ pub(super) struct RunDriver {
     pub(super) issues: Vec<CleanupIssue>,
     pub(super) history: CanonicalHistory,
     pub(super) media: super::media::MediaState,
+    pub(super) memory: super::memory::RunMemory,
+    memory_input: Option<InputKey>,
     pub(super) pending_native: Option<Box<PendingNativeResponse>>,
     terminal_public_history: Option<CanonicalHistory>,
     tx: mpsc::Sender<Observed>,
@@ -176,6 +178,8 @@ impl RunDriver {
             children: Vec::new(),
             continuation: None,
             projection_selection: None,
+            memory: super::memory::RunMemory::default(),
+            memory_input: None,
             usage_start: 0,
             continuation_usage: None,
             continuation_accounting: false,
@@ -272,6 +276,10 @@ impl RunDriver {
             Ok(entered) => entered,
             Err(outcome) => return (*outcome, None),
         };
+        self.memory = entered.memory();
+        if let Some(key) = self.memory_input.take() {
+            self.memory.seed(&key);
+        }
         let live = entered.live().clone();
         if let Err(error) = self.preflight(entered.live()) {
             return (
@@ -307,6 +315,7 @@ impl RunDriver {
         let disposition = self.disposition(result.as_ref().err());
         let output = result.ok().flatten();
         let required = live.configuration.requires_usage_reporting();
+        self.memory.persist(entered.state_mut());
         let mut outcome = entered
             .exit_with(disposition, std::mem::take(&mut self.issues))
             .await;
@@ -384,7 +393,9 @@ impl RunDriver {
             public_parts,
             patch_observations,
         } = restore::prepare(&plan, &request).await?;
-        let capabilities = std::mem::take(&mut state.capabilities);
+        let bound = plan.bind(std::mem::take(&mut state.capabilities))?;
+        self.memory = bound.memory();
+        self.memory.sync_history(state.context.as_ref());
         let uncertain = state.usage.uncertain.clone();
         let original = suspension.as_ref().map(|suspension| {
             (
@@ -427,13 +438,13 @@ impl RunDriver {
         self.pending_native = state.pending_native;
         self.media.accepted_at = state.last_response_at;
         if self.pending_native.is_some()
-            && let Some(ordering) = &plan.live.execution.ordering
+            && let Some(ordering) = &bound.live.execution.ordering
         {
             ordering.merge(state.execution.clone())?;
             // A failed status lookup still owes the caller the verified effect obligations.
             self.ordering = Some(ordering.clone());
         }
-        self.reconcile_native_images(&plan.live, &state.frontier)
+        self.reconcile_native_images(&bound.live, &state.frontier)
             .await?;
         self.context = state.context;
         self.restore_observations = patch_observations;
@@ -444,7 +455,7 @@ impl RunDriver {
             self.next_reason = deferred.reason.into();
             self.deferred = Some(deferred);
             if let Some(mut input) = request.input.take() {
-                restore::hydrate_input(&plan.live, &mut input).await?;
+                restore::hydrate_input(&bound.live, &mut input).await?;
                 self.queue(input)?;
             }
             let usage = request.resume_usage.then_some(state.usage);
@@ -454,12 +465,12 @@ impl RunDriver {
                 execution: state.execution,
                 usage,
             });
-            self.preflight(&plan.live)?;
-            return plan.bind(capabilities);
+            self.preflight(&bound.live)?;
+            return Ok(bound);
         }
-        Box::pin(self.recover_execution(&plan.live, &state.frontier, state.execution)).await?;
+        Box::pin(self.recover_execution(&bound.live, &state.frontier, state.execution)).await?;
         if let Some(mut input) = request.input.take() {
-            restore::hydrate_input(&plan.live, &mut input).await?;
+            restore::hydrate_input(&bound.live, &mut input).await?;
             self.queue(input)?;
         }
         if request.resume_usage {
@@ -496,7 +507,7 @@ impl RunDriver {
                     .ok_or_else(|| state_failure("step_ordinal_exhausted"))?;
             }
             if self.steering.has_pending() {
-                self.incorporate(&plan.live).await;
+                self.incorporate(&bound.live).await;
             } else {
                 if !matches!(
                     state.frontier,
@@ -517,9 +528,9 @@ impl RunDriver {
                 }
             }
         }
-        self.preflight(&plan.live)?;
+        self.preflight(&bound.live)?;
         if let Some(suspension) = suspension {
-            if plan
+            if bound
                 .live
                 .configuration
                 .limits()
@@ -534,11 +545,14 @@ impl RunDriver {
                 routes,
             });
         }
-        plan.bind(capabilities)
+        Ok(bound)
     }
 
-    fn queue(&self, input: RunInput) -> Result<(), SafeFailure> {
-        self.steering.seed(input)
+    fn queue(&mut self, input: RunInput) -> Result<(), SafeFailure> {
+        let key = input.key.clone();
+        self.steering.seed(input)?;
+        self.memory_input = Some(key);
+        Ok(())
     }
 
     fn take_inputs(&self) -> Vec<RequestPart> {
@@ -607,6 +621,7 @@ impl RunDriver {
         let mut state =
             HarnessState::with_usage(history, live.model.profile.clone(), frontier, usage);
         state.capabilities = capabilities.clone();
+        self.memory.persist(&mut state.capabilities);
         state.environments = environments;
         if let Some(ordering) = &live.execution.ordering {
             state.execution = ordering.snapshot();
@@ -1306,6 +1321,7 @@ impl RunDriver {
             Ok((mut response, batch)) if self.steering.commit_attempt(&binding.attempt, false) => {
                 self.primary_work.accepted = true;
                 self.unresolved_primary = None;
+                self.memory.select(&projection.selection);
                 let must_save = if run.live().native_image_saver.is_some() {
                     super::media::needs_native_save(&response)
                 } else {
@@ -1354,6 +1370,7 @@ impl RunDriver {
         )
         .await;
         decision?;
+        self.emit_memory().await;
         Ok(GenerationEnd::Complete(candidate, native_observed))
     }
 
@@ -1379,6 +1396,7 @@ impl RunDriver {
             .await?;
         let parts = response.parts.clone();
         self.commit_native_response(run.live(), response, &batch);
+        self.emit_memory().await;
         self.finish_response(run, &surface, &output, &parts, issue_base)
             .await
     }
@@ -1406,6 +1424,7 @@ impl RunDriver {
         {
             self.media.accepted_at = Some((response.id.clone(), OffsetDateTime::now_utc()));
         }
+        self.memory.accept();
         self.append_accepted_response(response, batch);
     }
 
@@ -1666,7 +1685,7 @@ impl RunDriver {
         step: &StepFacts,
     ) -> Result<PreparedStep, SafeFailure> {
         let (surface, output, fallback) = self.prepare_surface(run, step).await?;
-        let snapshot = self.request_snapshot(run, step, &surface).await?;
+        let mut snapshot = self.request_snapshot(run, step, &surface, true).await?;
         let live = run.live();
         let options = ProjectionOptions {
             requested_id: live.configuration.model().id.clone(),
@@ -1701,6 +1720,7 @@ impl RunDriver {
                     return Err(error);
                 };
                 self.compact(run, timeout, None).await?;
+                self.memory.discard_projection(&mut snapshot.data);
                 self.render_media(run.live(), &snapshot, options, fallback.as_ref(), None)
                     .await?
             }
@@ -1761,6 +1781,7 @@ impl RunDriver {
         run: &mut EnteredRun,
         step: &StepFacts,
         surface: &PreparedSurface,
+        include_memory: bool,
     ) -> Result<super::projection::Snapshot, SafeFailure> {
         use super::{
             ContextRetention, InstructionBlock, InstructionPlacement, RunUse,
@@ -1841,6 +1862,14 @@ impl RunDriver {
             return Err(super::projection::invalid("required_skill_unavailable"));
         }
         instructions.extend(contribution.instructions);
+        if include_memory {
+            let deadline = self.deadline;
+            tokio::select! {
+                biased;
+                error = interrupted(&self.cancellation, deadline) => return Err(error),
+                () = self.memory.project(&self.history, &mut contribution.data) => (),
+            }
+        }
         Ok(Snapshot {
             instructions,
             data: contribution.data,
@@ -1904,6 +1933,12 @@ impl RunDriver {
         for receipt in self.steering.drain_observations() {
             self.emit_raw(HarnessObservation::SteeringAccepted(receipt), true)
                 .await;
+        }
+    }
+
+    pub(super) async fn emit_memory(&mut self) {
+        for observation in self.memory.observations() {
+            self.emit(observation, false).await;
         }
     }
 

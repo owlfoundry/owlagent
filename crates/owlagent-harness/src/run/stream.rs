@@ -40,7 +40,7 @@ pub(super) struct Finished {
 
 /// A single consumer over one lazy, independently owned Run.
 pub struct HarnessRunStream<O> {
-    launch: Option<RunDriver>,
+    launch: Option<Box<RunDriver>>,
     events: mpsc::Receiver<Observation>,
     terminal: oneshot::Receiver<Finished>,
     finished: Option<Finished>,
@@ -138,7 +138,7 @@ pub(crate) fn start<O>(
         launch
     };
     HarnessRunStream {
-        launch: Some(launch),
+        launch: Some(Box::new(launch)),
         events,
         terminal,
         finished: None,
