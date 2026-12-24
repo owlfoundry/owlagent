@@ -738,7 +738,13 @@ struct DirectModel {
     exact: bool,
     reject_again: bool,
     rejection: Rejection,
-    openai: Option<OpenAiResponses>,
+    openai: Option<ResponsesTrim>,
+}
+
+struct ResponsesTrim {
+    model: OpenAiResponses,
+    initial: Vec<&'static str>,
+    repaired: &'static [&'static str],
 }
 
 impl Model for DirectModel {
@@ -759,29 +765,26 @@ impl Model for DirectModel {
             Transport::InMemory,
             |request: DispatchRequest| {
                 let sent = self.sends.fetch_add(1, Ordering::SeqCst);
-                if self.openai.is_some() {
-                    let roles: Vec<_> = request
+                if let Some(openai) = &self.openai {
+                    let instruction_text: Vec<_> = request
                         .prepared
                         .instructions()
                         .iter()
                         .map(|instruction| {
-                            (instruction.role.as_deref().unwrap(), instruction.stability)
+                            let [Content::Text(text)] = instruction.content.as_slice() else {
+                                panic!("text instruction")
+                            };
+                            text.as_str()
                         })
                         .collect();
-                    let dynamic = ("developer", InstructionStability::Dynamic);
-                    let system = ("system", InstructionStability::Static);
-                    if sent == 0 {
-                        assert_eq!(
-                            roles,
-                            [("developer", InstructionStability::Static), dynamic, system]
-                        );
-                    } else {
-                        assert_eq!(roles, [system, dynamic]);
-                        assert_eq!(
-                            request.prepared.instructions()[1].content,
-                            [Content::Text("request local".into())]
-                        );
-                    }
+                    assert_eq!(
+                        instruction_text,
+                        if sent == 0 {
+                            &openai.initial
+                        } else {
+                            openai.repaired
+                        }
+                    );
                 }
                 let result = if sent == 0 || self.reject_again {
                     Err(DispatchError::new(
@@ -813,7 +816,7 @@ impl Model for DirectModel {
         assert!(matches!(rejection, Rejection::InputCount { .. }));
         self.repairs.fetch_add(1, Ordering::SeqCst);
         if let Some(openai) = &self.openai {
-            return openai.repair_projection(original, rejection);
+            return openai.model.repair_projection(original, rejection);
         }
         if !self.exact {
             return Some(original.clone());
@@ -1446,11 +1449,74 @@ async fn a_local_budget_estimate_cannot_unlock_lossy_compaction() {
 
 #[tokio::test]
 async fn openai_trim_keeps_dynamic_instructions_after_emitted_overlays() {
+    use ContextRetention::{Obsolete, Required};
+    use InstructionStability::{Dynamic, Static};
+    check_responses_trim(
+        "responses",
+        &[
+            ("obsolete", "developer", Static, Obsolete { priority: 0 }),
+            ("request local", "developer", Dynamic, Required),
+            ("retained", "system", Static, Required),
+        ],
+        &["retained", "request local"],
+        2,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn openai_trim_keeps_unemitted_empty_instructions() {
+    use ContextRetention::{Obsolete, Required};
+    use InstructionStability::Static;
+    check_responses_trim(
+        "responses",
+        &[
+            ("", "developer", Static, Required),
+            ("keep", "developer", Static, Required),
+            ("stale", "developer", Static, Obsolete { priority: 0 }),
+        ],
+        &["keep", ""],
+        2,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn openai_trim_uses_emitted_stability_order_across_a_dynamic_separator() {
+    use ContextRetention::{Obsolete, Required};
+    use InstructionStability::{AppendOnChange, Dynamic, Static};
+    check_responses_trim(
+        "openai-compatible",
+        &[
+            ("obsolete", "developer", Static, Obsolete { priority: 0 }),
+            ("append", "system", AppendOnChange, Required),
+            ("dynamic", "developer", Dynamic, Required),
+            ("static", "system", Static, Required),
+        ],
+        &["static", "append", "dynamic"],
+        3,
+    )
+    .await;
+}
+
+type TrimBlock = (
+    &'static str,
+    &'static str,
+    InstructionStability,
+    ContextRetention,
+);
+
+async fn check_responses_trim(
+    api_family: &str,
+    blocks: &'static [TrimBlock],
+    repaired: &'static [&'static str],
+    max: usize,
+) {
     use owlagent_model::Support;
     let mut profile = fixture_profile();
     profile.route.dialect = "openai".into();
     profile.route.origin.adapter = "openai".into();
-    profile.route.origin.api_family = "responses".into();
+    profile.route.origin.api_family = api_family.into();
     profile.capabilities.http = Support::Yes;
     profile.capabilities.request_local_instructions = Support::Yes;
     let openai = OpenAiResponses::bind(
@@ -1468,63 +1534,48 @@ async fn openai_trim_keeps_dynamic_instructions_after_emitted_overlays() {
         repairs: AtomicUsize::new(0),
         exact: true,
         reject_again: false,
-        rejection: Rejection::InputCount { max: Some(2) },
-        openai: Some(openai),
+        rejection: Rejection::InputCount { max: Some(max) },
+        openai: Some(ResponsesTrim {
+            model: openai,
+            initial: blocks.iter().map(|block| block.0).collect(),
+            repaired,
+        }),
     });
     let host = TestHost::new(model.clone());
     let binding = RequestContext {
-        capture: Some(Arc::new(|_, _| {
+        capture: Some(Arc::new(move |_, _| {
             Ok(ContextContribution {
-                instructions: [
-                    (
-                        "obsolete",
-                        "developer",
-                        InstructionStability::Static,
-                        ContextRetention::Obsolete { priority: 0 },
-                    ),
-                    (
-                        "request local",
-                        "developer",
-                        InstructionStability::Dynamic,
-                        ContextRetention::Required,
-                    ),
-                    (
-                        "retained",
-                        "system",
-                        InstructionStability::Static,
-                        ContextRetention::Required,
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(
-                    |(position, (text, role, stability, retention))| InstructionBlock {
-                        stable_id: text.into(),
-                        text: text.into(),
-                        role: Some(role.into()),
-                        stability,
-                        retention,
-                        placement: InstructionPlacement {
-                            position: i32::try_from(position).unwrap(),
-                            exclusive: false,
+                instructions: blocks
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(
+                        |(position, (text, role, stability, retention))| InstructionBlock {
+                            stable_id: format!("block:{position}"),
+                            text: text.into(),
+                            role: Some(role.into()),
+                            stability,
+                            retention,
+                            placement: InstructionPlacement {
+                                position: i32::try_from(position).unwrap(),
+                                exclusive: false,
+                            },
                         },
-                    },
-                )
-                .collect(),
+                    )
+                    .collect(),
                 data: Vec::new(),
             })
         })),
         ..Default::default()
     };
-    let result = agent()
-        .run(
-            (),
-            input("trim"),
-            host.bindings().0.with_request_context(binding),
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
+    let result = Box::pin(agent().run(
+        (),
+        input("trim"),
+        host.bindings().0.with_request_context(binding),
+        RunOverrides::default(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
     assert_eq!(model.sends.load(Ordering::SeqCst), 2);
     let evidence = host.evidence();

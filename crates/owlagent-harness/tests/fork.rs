@@ -674,6 +674,108 @@ async fn fork_preserves_a_settled_release_as_history_without_transferring_execut
             );
         }
     }
+    check_failed_effect_receipts(&host, &original, &inputs).await;
+}
+
+async fn fork_inline(
+    host: &TestHost,
+    source: &CheckpointCandidate,
+) -> Result<CheckpointCandidate, owlagent_core::SafeFailure> {
+    let target = ForkTarget::allocate();
+    let selection = host.initial_checkpoint_selection(&target.scope).unwrap();
+    source
+        .fork(
+            &target,
+            &selection,
+            ForkStores {
+                source: None,
+                target: None,
+                rebind_namespace: None,
+                verify_external_settlement: None,
+            },
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+}
+
+async fn check_failed_effect_receipts(
+    host: &TestHost,
+    original: &HarnessState,
+    inputs: &[InputKey],
+) {
+    use owlagent_core::{
+        CallDisposition, EffectDisposition, ErrorKind, FailureCorrelation, OperationId, SafeFailure,
+    };
+    use owlagent_harness::tools::{EffectOwner, ExecutionState};
+    for effect in [
+        EffectDisposition::UnknownEffect,
+        EffectDisposition::Dispatched,
+    ] {
+        for fault in ["missing", "wrong call", "wrong operation", "closed"] {
+            let mut attempted = original.clone();
+            let Message::Request(request) = &mut attempted.history.messages[2] else {
+                unreachable!()
+            };
+            let RequestPart::ToolReturn(reply) = &mut request.parts[0] else {
+                unreachable!()
+            };
+            reply.disposition = CallDisposition::Failed(SafeFailure {
+                kind: ErrorKind::ToolOrExecution,
+                code: "unconfirmed_failure".into(),
+                message: "The tool failed before its effect could be verified.".into(),
+                correlation: if fault == "wrong operation"
+                    || effect == EffectDisposition::UnknownEffect
+                {
+                    Some(FailureCorrelation::Operation(OperationId::new(
+                        if fault == "wrong operation" {
+                            "wrong-operation"
+                        } else {
+                            "original-operation"
+                        },
+                    )))
+                } else {
+                    None
+                },
+                retry_hint: None,
+                effect: Some(effect),
+            });
+            match fault {
+                "missing" => attempted.execution = ExecutionState::default(),
+                "wrong call" => {
+                    let EffectOwner::Tool { occurrence, .. } =
+                        &mut attempted.execution.entries[0].admission.owner
+                    else {
+                        unreachable!()
+                    };
+                    occurrence.call.ordinal += 1;
+                }
+                _ => (),
+            }
+            let source = cut(attempted, inputs.to_vec());
+            let forked = fork_inline(host, &source).await;
+            if fault == "closed" {
+                let forked = forked.unwrap();
+                assert_eq!(
+                    forked.state().history.messages[2],
+                    source.state().history.messages[2]
+                );
+                assert_eq!(forked.state().execution, ExecutionState::default());
+                let reforked = fork_inline(host, &forked).await.unwrap();
+                assert_ne!(reforked.state().history.scope, forked.state().history.scope);
+                assert_eq!(
+                    reforked.state().history.messages,
+                    forked.state().history.messages
+                );
+                assert_eq!(reforked.state().execution, ExecutionState::default());
+            } else {
+                assert_eq!(
+                    forked.err().unwrap().code,
+                    "checkpoint_fork_invalid",
+                    "{fault}: {effect:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

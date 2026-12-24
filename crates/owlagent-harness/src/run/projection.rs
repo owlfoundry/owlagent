@@ -633,42 +633,69 @@ pub(super) fn effective_trim(
     {
         return None;
     }
-    let mut removed = Vec::new();
-    // The provider can place emitted instructions ahead of its request-local dynamic lane.
-    for local in [false, true] {
-        let in_lane = |instruction: &TransientInstruction| {
-            (instruction.stability == InstructionStability::Dynamic) == local
+    // Responses owns OpenAI input-count repair. The bound API family may be Host-specific.
+    let responses = original.profile().route.origin.adapter == "openai";
+    let mut surviving: Vec<_> = repaired.instructions().iter().enumerate().collect();
+    let order = if responses {
+        responses_trim_order(original.instructions())
+    } else {
+        let mut order: Vec<_> = original.instructions().iter().enumerate().collect();
+        let local = |(_, instruction): &(usize, &TransientInstruction)| {
+            instruction.stability == InstructionStability::Dynamic
         };
-        let mut surviving = repaired
-            .instructions()
-            .iter()
-            .enumerate()
-            .filter(|(_, instruction)| in_lane(instruction))
-            .peekable();
-        for (index, instruction) in original
-            .instructions()
-            .iter()
-            .enumerate()
-            .filter(|(_, instruction)| in_lane(instruction))
-        {
-            if surviving.peek().is_some_and(|(next, value)| {
-                *value == instruction
-                    && original.overlays().get(&index) == repaired.overlays().get(next)
-            }) {
-                surviving.next();
-            } else if original
+        order.sort_by_key(local);
+        surviving.sort_by_key(local);
+        order
+    };
+    let mut surviving = surviving.into_iter().peekable();
+    let mut removed = Vec::new();
+    for (index, instruction) in order {
+        if surviving.peek().is_some_and(|(next, value)| {
+            *value == instruction
+                && original.overlays().get(&index) == repaired.overlays().get(next)
+        }) {
+            surviving.next();
+        } else if (!responses || responses_emits(instruction))
+            && original
                 .overlays()
                 .get(&index)
                 .is_some_and(|overlay| overlay.stale && overlay.replaceable)
-            {
-                removed.push(index);
-            } else {
-                return None;
-            }
-        }
-        if surviving.next().is_some() {
+        {
+            removed.push(index);
+        } else {
             return None;
         }
     }
-    (!removed.is_empty()).then_some(removed)
+    (surviving.next().is_none() && !removed.is_empty()).then_some(removed)
+}
+
+fn responses_trim_order(
+    instructions: &[TransientInstruction],
+) -> Vec<(usize, &TransientInstruction)> {
+    // Match Responses lowering: remove the Dynamic separators before sorting retained
+    // same-role runs, then skip empty blocks. Trim appends all unemitted blocks unchanged.
+    let mut retained: Vec<_> = instructions
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| instruction.stability != InstructionStability::Dynamic)
+        .collect();
+    for peers in retained.chunk_by_mut(|(_, left), (_, right)| left.role == right.role) {
+        peers.sort_by_key(|(_, instruction)| instruction.stability);
+    }
+    retained.retain(|(_, instruction)| responses_emits(instruction));
+    retained.extend(
+        instructions
+            .iter()
+            .enumerate()
+            .filter(|(_, instruction)| !responses_emits(instruction)),
+    );
+    retained
+}
+
+fn responses_emits(instruction: &TransientInstruction) -> bool {
+    instruction.stability != InstructionStability::Dynamic
+        && !instruction
+            .content
+            .iter()
+            .all(|part| matches!(part, Content::Text(text) if text.is_empty()))
 }

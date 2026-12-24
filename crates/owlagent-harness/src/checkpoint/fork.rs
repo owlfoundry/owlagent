@@ -5,8 +5,8 @@ use std::{
 
 use owlagent_core::{
     BlobRef, BytesValue, CallDisposition, CallKey, CutId, EffectDisposition, ExecutionId,
-    HistoryFrontier, HistoryScope, InputKey, LineageId, OperationId, RequestPart, SafeFailure,
-    TerminalEffectOutcome, ThreadId, validate_history,
+    FailureCorrelation, HistoryFrontier, HistoryScope, InputKey, LineageId, OperationId,
+    RequestPart, SafeFailure, TerminalEffectOutcome, ThreadId, validate_history,
 };
 use owlagent_model::ModelFuture;
 use owlagent_storage::{
@@ -87,6 +87,10 @@ pub(super) struct HistoricalSettlement {
 enum HistoricalProof {
     Retained(ExecutionId),
     Interrupted(BTreeSet<OperationId>),
+    Failed {
+        operation: OperationId,
+        execution: Option<ExecutionId>,
+    },
 }
 
 /// Supported codec for passive, detached child continuation state.
@@ -444,6 +448,17 @@ fn closed_receipts(
                 }
                 HistoricalProof::Interrupted(operations.iter().cloned().collect())
             }
+            CallDisposition::Failed(failure)
+                if matches!(
+                    failure.effect,
+                    Some(EffectDisposition::Dispatched | EffectDisposition::UnknownEffect)
+                ) =>
+            {
+                historical.insert(
+                    failed_settlement(state, &entries, &reply.call, failure).ok_or_else(invalid)?,
+                );
+                continue;
+            }
             _ => continue,
         };
         let settlement = HistoricalSettlement {
@@ -495,6 +510,7 @@ fn closed_receipts(
                         .count()
                         == 1
                 }),
+                HistoricalProof::Failed { .. } => false,
             };
             if !closed {
                 return Err(invalid());
@@ -503,6 +519,51 @@ fn closed_receipts(
         historical.insert(settlement);
     }
     Ok(historical)
+}
+
+fn failed_settlement(
+    state: &HarnessState,
+    entries: &[&ExecutionEntry],
+    call: &CallKey,
+    failure: &SafeFailure,
+) -> Option<HistoricalSettlement> {
+    let matches_correlation =
+        |operation: &OperationId, execution: Option<&ExecutionId>| match &failure.correlation {
+            Some(FailureCorrelation::Call(key)) => key == call,
+            Some(FailureCorrelation::Operation(id)) => id == operation,
+            Some(FailureCorrelation::Execution(id)) => Some(id) == execution,
+            _ => true,
+        };
+    if let Some(saved) = state.context.as_ref().and_then(|context| {
+        context.historical_settlements.iter().find(|settlement| {
+            &settlement.call == call && matches!(&settlement.proof, HistoricalProof::Failed { operation, execution } if matches_correlation(operation, execution.as_ref()))
+        })
+    }) {
+        return Some(saved.clone());
+    }
+
+    // A failed reply does not carry Interrupted's operation list. Require a unique
+    // settled operation for this call, honoring any more specific failure correlation.
+    let mut matching = entries
+        .iter()
+        .filter(|entry| entry.admission.owner.call() == Some(call))
+        .flat_map(|entry| {
+            entry.operations.iter().filter_map(|record| {
+                matches_correlation(&record.operation, entry.execution.as_ref())
+                    .then_some((&record.operation, &entry.execution))
+            })
+        });
+    let (operation, execution) = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(HistoricalSettlement {
+        call: call.clone(),
+        proof: HistoricalProof::Failed {
+            operation: operation.clone(),
+            execution: execution.clone(),
+        },
+    })
 }
 
 const EXTERNAL_ACCEPTED: EffectDisposition = EffectDisposition::Terminal {
