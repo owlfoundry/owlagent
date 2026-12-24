@@ -61,6 +61,18 @@ pub enum HarnessObservation {
         retired_responses: usize,
     },
     UsageReport(UsageDisplay),
+    BrowserHumanControl {
+        browser_key: String,
+        tool_call_id: String,
+        phase: BrowserHumanControlPhase,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserHumanControlPhase {
+    Waiting,
+    Resumed,
+    Yielded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

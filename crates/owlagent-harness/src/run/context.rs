@@ -49,6 +49,16 @@ impl BindContext<'_> {
             .flatten()
     }
 
+    #[cfg(feature = "browser")]
+    pub(crate) fn browser_catalog(&self) -> Option<std::sync::Arc<crate::browser::BrowserCatalog>> {
+        self.owner
+            .requirements
+            .browsers
+            .declared()
+            .then(|| self.live.browsers.clone())
+            .flatten()
+    }
+
     #[must_use]
     pub fn has_input(&self) -> bool {
         self.resources.input.is_some()

@@ -61,6 +61,11 @@ pub(super) struct RunDriver {
     pub(super) history: CanonicalHistory,
     terminal_public_history: Option<CanonicalHistory>,
     tx: mpsc::Sender<Observed>,
+    #[cfg(feature = "browser")]
+    pub(super) browser_observations: (
+        mpsc::Sender<HarnessObservation>,
+        mpsc::Receiver<HarnessObservation>,
+    ),
     finish: oneshot::Sender<Finished>,
     pub(super) sequence: u64,
     tail: VecDeque<Observed>,
@@ -133,6 +138,8 @@ impl RunDriver {
             history,
             terminal_public_history: None,
             tx,
+            #[cfg(feature = "browser")]
+            browser_observations: mpsc::channel(16),
             finish,
             sequence: 0,
             tail: VecDeque::new(),
@@ -1721,6 +1728,23 @@ impl RunDriver {
         self.started = true;
         for observation in std::mem::take(&mut self.restore_observations) {
             self.emit_raw(observation, true).await;
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    pub(super) fn emit_browser_observation(&mut self, observation: HarnessObservation) {
+        if self.tail.is_empty()
+            && !self.cancellation.is_cancelled()
+            && let Ok(permit) = self.tx.try_reserve()
+        {
+            permit.send((
+                header(
+                    &self.identity,
+                    &mut self.sequence,
+                    OffsetDateTime::now_utc(),
+                ),
+                observation,
+            ));
         }
     }
 

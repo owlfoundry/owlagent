@@ -50,6 +50,8 @@ pub struct CapabilityRequirements {
     pub state_store: ResourceRequirement,
     pub object_store: ResourceRequirement,
     pub environment: ResourceRequirement,
+    #[cfg(feature = "browser")]
+    pub browsers: ResourceRequirement,
     pub grants: BTreeSet<String>,
     pub egress: EgressPolicy,
     pub cleanup_required: bool,
@@ -63,6 +65,8 @@ impl Default for CapabilityRequirements {
             state_store: ResourceRequirement::Unused,
             object_store: ResourceRequirement::Unused,
             environment: ResourceRequirement::Unused,
+            #[cfg(feature = "browser")]
+            browsers: ResourceRequirement::Unused,
             grants: BTreeSet::new(),
             egress: EgressPolicy::LocalOnly,
             cleanup_required: true,

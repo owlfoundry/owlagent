@@ -240,6 +240,8 @@ impl<D: Any + Send + Sync> Tool<D> {
                 effective,
                 references,
                 bind,
+                #[cfg(feature = "browser")]
+                browser: None,
             })
         };
         Self {
@@ -252,6 +254,8 @@ impl<D: Any + Send + Sync> Tool<D> {
                     defer_when: None,
                 },
                 redact: Arc::new(|_| Value::Null),
+                #[cfg(feature = "browser")]
+                browser: None,
             },
             marker: PhantomData,
         }
@@ -316,6 +320,8 @@ impl<D: Any + Send + Sync> Tool<D> {
                 dependencies: None,
                 implementation: Implementation::External { contract, delivery },
                 redact: Arc::new(|_| Value::Null),
+                #[cfg(feature = "browser")]
+                browser: None,
             },
             marker: PhantomData,
         }
@@ -327,6 +333,31 @@ impl<D: Any + Send + Sync> Tool<D> {
 pub struct Toolset(pub(crate) Vec<RegisteredTool>);
 
 impl Toolset {
+    #[cfg(feature = "browser")]
+    pub(crate) fn browser(
+        mut self,
+        declaration: ToolDeclaration,
+        browser: crate::capability::browser::BrowserRegistration,
+    ) -> Self {
+        let mut tool = Tool::<()>::standalone(
+            declaration,
+            move |value| {
+                browser
+                    .kind
+                    .validate(&value)
+                    .map_err(crate::capability::browser::browser_failure)?;
+                Ok(value)
+            },
+            None,
+            |_: Value, _| Box::pin(async { Err::<(), _>(binding("browser_invocation_missing")) }),
+            |()| Ok(Vec::new()),
+        )
+        .review_arguments(crate::capability::browser::review_arguments);
+        tool.erased.browser = Some(browser);
+        self.0.push(tool.erased);
+        self
+    }
+
     #[must_use]
     pub fn tool<D>(mut self, tool: Tool<D>) -> Self {
         self.0.push(tool.erased);
@@ -376,6 +407,8 @@ pub(crate) struct RegisteredTool {
     pub(crate) fields: bool,
     implementation: Implementation,
     pub(crate) redact: Arc<Redact>,
+    #[cfg(feature = "browser")]
+    pub(crate) browser: Option<crate::capability::browser::BrowserRegistration>,
 }
 
 type Classify = dyn Fn(&Value) -> DeferWhen + Send + Sync;
@@ -412,6 +445,26 @@ impl RegisteredTool {
                 shell_review,
             },
             redact: Arc::new(redact),
+            #[cfg(feature = "browser")]
+            browser: None,
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "browser"),
+        expect(
+            clippy::unused_self,
+            reason = "feature-disabled tool classification is constant"
+        )
+    )]
+    pub(crate) fn is_browser(&self) -> bool {
+        #[cfg(feature = "browser")]
+        {
+            self.browser.is_some()
+        }
+        #[cfg(not(feature = "browser"))]
+        {
+            false
         }
     }
 
@@ -481,9 +534,13 @@ pub(crate) struct ValidatedInvocation {
     pub(crate) effective: Value,
     pub(crate) references: Vec<String>,
     pub(crate) bind: Box<Bind>,
+    #[cfg(feature = "browser")]
+    pub(crate) browser: Option<crate::capability::browser::BrowserInvocation>,
 }
 
 pub(crate) enum ToolResult {
+    #[cfg(feature = "browser")]
+    Browser(crate::browser::BrowserOutput, usize),
     Succeeded(Result<Vec<Content>, SafeFailure>),
     Failed(SafeFailure),
 }

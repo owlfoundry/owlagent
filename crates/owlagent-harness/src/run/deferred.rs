@@ -840,7 +840,7 @@ impl RunDriver {
                     | crate::tools::OrderingPolicy::Barrier
             );
             if boundary {
-                self.drain_batch(live, &mut state).await?;
+                self.drain_batch(run, &mut state).await?;
             }
             let prepared = self.bind_approval(live, &state, target, &route, accepted, *approval);
             if let Err(error) = self
@@ -850,10 +850,10 @@ impl RunDriver {
                 state.stop(error);
             }
             if boundary {
-                self.drain_batch(live, &mut state).await?;
+                self.drain_batch(run, &mut state).await?;
             }
         }
-        self.drain_batch(live, &mut state).await?;
+        self.drain_batch(run, &mut state).await?;
         self.finish_deferred_batch(live, &response.parts, &mut state)
             .await
     }

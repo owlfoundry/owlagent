@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{checkpoint::PendingInput, run::RunInput};
 
+#[cfg(feature = "browser")]
+pub(crate) use admission::WaitRegistration;
 pub(crate) use admission::{AdmissionOwner, Phase, Snapshot, WaitKind};
 pub use delivery::{AdmissionRecord, DeliveryEvidence};
 pub(crate) use delivery::{fingerprint, valid_input};

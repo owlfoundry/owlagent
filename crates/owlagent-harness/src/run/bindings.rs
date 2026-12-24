@@ -221,6 +221,10 @@ pub struct RunBindings<'a> {
     pub(crate) prepared_fixture: Option<PreparedBatch>,
     pub(crate) reviewer: Option<ToolReviewer>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
+    #[cfg(feature = "browser")]
+    pub(crate) browsers: Option<Arc<crate::browser::BrowserCatalog>>,
+    #[cfg(feature = "browser")]
+    pub(crate) browser_approval: Option<Arc<crate::capability::browser::BrowserApproval>>,
 }
 
 impl<'a> RunBindings<'a> {
@@ -251,6 +255,10 @@ impl<'a> RunBindings<'a> {
             prepared_fixture: None,
             reviewer: None,
             object_exports: BTreeMap::new(),
+            #[cfg(feature = "browser")]
+            browsers: None,
+            #[cfg(feature = "browser")]
+            browser_approval: None,
             dependencies: None,
             host: HostConfiguration::default(),
             parent: None,
@@ -318,6 +326,23 @@ impl<'a> RunBindings<'a> {
         self.borrowed_environment = Some(view.for_run());
         self.environment = None;
         Ok(self)
+    }
+
+    #[cfg(feature = "browser")]
+    #[must_use]
+    pub fn with_browsers(mut self, catalog: crate::browser::BrowserCatalog) -> Self {
+        self.browsers = Some(Arc::new(catalog));
+        self
+    }
+
+    #[cfg(feature = "browser")]
+    #[must_use]
+    pub fn with_browser_approval(
+        mut self,
+        approval: Arc<crate::capability::browser::BrowserApproval>,
+    ) -> Self {
+        self.browser_approval = Some(approval);
+        self
     }
 
     #[must_use]
@@ -455,6 +480,10 @@ pub(crate) struct LiveRun {
     pub(crate) execution: ExecutionBindings,
     pub(crate) reviewer: Option<ToolReviewer>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
+    #[cfg(feature = "browser")]
+    pub(crate) browsers: Option<Arc<crate::browser::BrowserCatalog>>,
+    #[cfg(feature = "browser")]
+    pub(crate) browser_approval: Option<Arc<crate::capability::browser::BrowserApproval>>,
     pub(crate) environment: Option<EnvironmentOwner>,
     pub(crate) environment_views: BTreeMap<CapabilityId, Environment>,
     pub(crate) borrowed_environment: Option<Environment>,

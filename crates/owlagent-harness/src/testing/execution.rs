@@ -83,15 +83,19 @@ impl TestInvocation {
         cleanup: impl FnOnce() -> ModelFuture<'static, ()> + Send + 'static,
     ) -> Self {
         Self(PreparedInvocation {
+            #[cfg(feature = "browser")]
+            browser_wait: None,
             effect,
             ordering,
             transferable: false,
             release_at: None,
             enclosing: None,
             materialize: Box::new(move || {
-                Box::pin(
-                    async move { Ok(Box::new(dispatch) as super::super::run::execution::Dispatch) },
-                )
+                Box::pin(async move {
+                    let dispatch: super::super::run::execution::Dispatch =
+                        Box::new(move |context| dispatch(context.effect, context.cancellation));
+                    Ok(dispatch)
+                })
             }),
             observe_during_cleanup: false,
             cleanup: Box::new(|| {
@@ -143,6 +147,8 @@ pub enum GateFault {
     Refuse,
     LoseAcknowledgement,
     ExpiredPermit,
+    #[cfg(test)]
+    ShortPermit,
     PauseBeforeClaim,
     Pause,
 }
@@ -444,10 +450,11 @@ impl EffectGate for TestExecution {
                 _ => (),
             }
             let now = tokio::time::Instant::now().into_std();
-            let expires = if fault == Some(GateFault::ExpiredPermit) {
-                now
-            } else {
-                now + Duration::from_secs(30)
+            let expires = match fault {
+                Some(GateFault::ExpiredPermit) => now,
+                #[cfg(test)]
+                Some(GateFault::ShortPermit) => now + Duration::from_millis(250),
+                _ => now + Duration::from_secs(30),
             };
             if let Some(token) = cancel {
                 token.cancel();

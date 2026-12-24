@@ -186,6 +186,43 @@ must prevent concurrent restart or replacement during the authorization window. 
 operation loses terminal evidence or later detects target drift, a possible mutation is reported
 as `UnknownEffect` and is not retried.
 
+## Browsers
+
+Enable the independent `browser` feature and register `BrowserUseCapability` with the
+Harness. Bind a Host-built `BrowserCatalog` through `RunBindings::with_browsers`. A
+`BrowserBinding` selects a `BrowserScope` on an explicit `Arc<BrowserRuntime>`. Reuse that
+`Arc` only when aliases should share a physical browser and its human-control gate. A
+single key is the implicit default; with multiple keys specify a default or select a key
+on each call. Tool preparation and context projection do not open a browser connection.
+
+`WebSocketSource` connects to a Host-authorized Chromium CDP endpoint. Implement
+`BrowserSource` and `CdpTransport` for a different ordered JSON carrier. The Host owns
+endpoint trust, browser lifetime, and any native viewer. Call `BrowserRuntime::takeover`
+and await the closed automation gate before allowing human input. Revoke viewer input
+before calling `handback`. A tool can opt in to a bounded, interruptible handback wait if
+its binding allows one; otherwise it returns immediately without dispatch.
+
+Owned scopes close only their own tabs. A global scope can see borrowed tabs and owns
+any tabs it creates. `BrowserScope::delegate` creates a narrower child scope without
+transferring cleanup ownership. Run completion drops the Run's references, not the Host
+scope. Use `BrowserScope::close` for actual cleanup. Element and screenshot handles
+returned by a tool are first usable by the next model attempt and are not portable.
+
+File inputs require a Host file policy. Browser-host paths must be authorized for the
+receiving origin. Staged object mode validates export metadata before approval and reads
+the bytes only after authorization. The Host retains the staging lease after possible
+CDP dispatch, even when the reply is lost. Use `BrowserScope::release_upload` after
+confirmed consumption or explicit revocation. Download reports contain activity metadata,
+not browser-host file access.
+
+See [Multi-browser and live desktop](../../spec/11-multi-browser-and-live-desktop.md) for
+the tool and authority contracts. Run the explicit native browser gate with:
+
+```sh
+OWLAGENT_CHROMIUM=/path/to/chromium cargo test --locked --no-default-features \
+  -p owlagent-harness --features browser chromium_observe_act_and_retire_references -- --ignored
+```
+
 ## Model tools and structured output
 
 Register a static `Tool<D>` with `HarnessBuilder::tool`, or contribute a fresh set from a

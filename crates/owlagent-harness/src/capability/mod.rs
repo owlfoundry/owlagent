@@ -1,5 +1,7 @@
 //! Capability declarations, portable state, and independent post-Run work.
 
+#[cfg(feature = "browser")]
+pub mod browser;
 mod lifecycle;
 mod post_run;
 mod state;

@@ -46,6 +46,11 @@ type Pending = FuturesUnordered<ModelFuture<'static, Completion>>;
 #[derive(Default)]
 pub(super) struct FunctionState {
     pending: Pending,
+    #[cfg(feature = "browser")]
+    browser_frontiers: Option<(
+        super::browser_effect::Requests,
+        tokio::sync::mpsc::Receiver<super::browser_effect::BrowserFrontier>,
+    )>,
     // An exhausted correction fences new sends, without cancelling any owner or in-flight effect.
     pub(super) stop_dispatch: Arc<AtomicBool>,
     receipts: Vec<u64>,
@@ -101,7 +106,7 @@ impl RunDriver {
                     )
                 });
             if boundary {
-                self.drain_batch(live, &mut state).await?;
+                self.drain_batch(run, &mut state).await?;
             }
             if state.stopped.is_some() {
                 self.settle_reply(skipped(&call.key))?;
@@ -121,11 +126,11 @@ impl RunDriver {
                 self.settle_reply(skipped(&call.key))?;
             }
             if boundary {
-                self.drain_batch(live, &mut state).await?;
+                self.drain_batch(run, &mut state).await?;
                 state.deferred_fence |= self.deferred.is_some();
             }
         }
-        self.drain_batch(live, &mut state).await?;
+        self.drain_batch(run, &mut state).await?;
         if state.stopped.is_none() {
             state.stopped =
                 check_running(&live.cancellation, live.configuration.limits().deadline).err();
@@ -375,14 +380,77 @@ impl RunDriver {
 
     pub(super) async fn drain_batch(
         &mut self,
-        live: &LiveRun,
+        run: &mut EnteredRun,
         state: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
-        while let Some(result) = state.pending.next().await {
+        self.drive_batch(
+            run.live(),
+            run.state(),
+            state,
+            None::<std::future::Pending<()>>,
+        )
+        .await?;
+        #[cfg(feature = "browser")]
+        while let Ok(observation) = self.browser_observations.1.try_recv() {
+            self.emit_browser_observation(observation);
+        }
+        Ok(())
+    }
+
+    /// Admit an already-prepared browser operation even while another call is waiting
+    /// for a Thread-wide predecessor. Otherwise the predecessor can depend on the
+    /// browser operation this driver has not yet activated.
+    pub(super) async fn drive_batch<T>(
+        &mut self,
+        live: &LiveRun,
+        capability_state: &crate::capability::CapabilityState,
+        state: &mut FunctionState,
+        until: Option<impl Future<Output = T>>,
+    ) -> Result<Option<T>, SafeFailure> {
+        #[cfg(not(feature = "browser"))]
+        let _ = capability_state;
+        let admitting = until.is_some();
+        let mut until = std::pin::pin!(async move {
+            match until {
+                Some(until) => until.await,
+                None => std::future::pending().await,
+            }
+        });
+        while admitting || !state.pending.is_empty() {
+            if admitting && let Some(error) = state.stopped() {
+                return Err(error.clone());
+            }
+            #[cfg(feature = "browser")]
+            let result = tokio::select! {
+                biased;
+                Some(observation) = self.browser_observations.1.recv() => {
+                    self.emit_browser_observation(observation);
+                    continue;
+                }
+                Some(result) = state.pending.next(), if !state.pending.is_empty() => result,
+                Some(request) = async {
+                    match &mut state.browser_frontiers {
+                        Some((_, requests)) => requests.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Err(error) = self.activate_browser_frontier(live, capability_state, state, request).await {
+                        state.stop(error);
+                    }
+                    continue;
+                },
+                value = &mut until => return Ok(Some(value)),
+            };
+            #[cfg(not(feature = "browser"))]
+            let result = tokio::select! {
+                biased;
+                Some(result) = state.pending.next(), if !state.pending.is_empty() => result,
+                value = &mut until => return Ok(Some(value)),
+            };
             state.observe(live, &mut self.tool_corrections, result);
             self.commit_completions(state)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn fold_ready(
@@ -440,6 +508,13 @@ pub(super) fn reply_policy(target: &Target) -> ReplyPolicy {
 }
 
 impl FunctionState {
+    #[cfg(feature = "browser")]
+    pub(super) fn browser_frontiers(&mut self) -> super::browser_effect::Requests {
+        self.browser_frontiers
+            .get_or_insert_with(|| tokio::sync::mpsc::channel(16))
+            .0
+            .clone()
+    }
     pub(super) fn restored(
         live: &LiveRun,
         evidence: Option<&FrontierEvidence>,
@@ -621,7 +696,6 @@ impl FunctionState {
 }
 
 pub(super) enum PumpPhase {
-    WaitForBinding,
     AdmitOwner,
     Finish,
 }
@@ -643,7 +717,6 @@ pub(super) async fn pump<T>(
     loop {
         if let Some(error) = batch.stopped() {
             match phase {
-                PumpPhase::WaitForBinding => return Err(error.clone()),
                 // Never drop an in-flight runtime admission; reconcile its owner first.
                 PumpPhase::AdmitOwner if !started => return Err(error.clone()),
                 PumpPhase::AdmitOwner | PumpPhase::Finish => (),

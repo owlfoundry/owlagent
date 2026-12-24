@@ -3,6 +3,8 @@
 mod batch;
 pub(crate) mod bindings;
 mod boundary;
+#[cfg(feature = "browser")]
+mod browser_effect;
 pub(crate) mod compaction;
 pub(crate) mod configuration;
 mod context;
@@ -22,8 +24,8 @@ mod stream;
 
 pub use compaction::CompactionBinding;
 pub use event::{
-    EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent,
-    PatchStatus, RunInput,
+    BrowserHumanControlPhase, EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult,
+    HarnessRunResultEvent, PatchStatus, RunInput,
 };
 pub use projection::{
     CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,

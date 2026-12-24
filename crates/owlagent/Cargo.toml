@@ -19,7 +19,8 @@ oauth = ["owlagent-model/oauth"]
 realtime = ["owlagent-model/realtime"]
 docker = ["owlagent-harness/docker"]
 e2b = ["owlagent-harness/e2b"]
-full = ["stream-protocol", "envd-client", "oauth", "realtime", "docker", "e2b"]
+browser = ["owlagent-harness/browser"]
+full = ["stream-protocol", "envd-client", "oauth", "realtime", "docker", "e2b", "browser"]
 
 [dependencies]
 owlagent-core.workspace = true
