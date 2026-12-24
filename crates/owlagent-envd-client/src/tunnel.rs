@@ -498,7 +498,8 @@ impl Tunnel {
 
     /// Call `guard` once at the first fragment's synchronous write boundary. The guard
     /// must perform the supplied write synchronously or reject without calling it.
-    /// Returning an admission error without writing does not close the tunnel.
+    /// Returning an admission error without writing does not close the tunnel. The write
+    /// callback returns `Error::NotAdmitted` if close or revoke wins before the first fragment.
     ///
     /// # Errors
     /// The outer result reports invalid messages and transport failures. The inner
@@ -669,21 +670,25 @@ async fn send_messages(
             result = ready => if !matches!(result, Ok(Ok(()))) { return CloseCode::Error; },
         }
         let mut started = None;
-        let rejection = {
-            // The synchronous first write precedes each close/revoke or does not occur.
+        let mut stopped = false;
+        let rejection = guard(&mut || {
+            let frame = first.take().ok_or(Error::Transfer)?;
+            // Linearize the first write with close/revoke without holding watch
+            // guards while the caller can itself close or revoke the tunnel.
             let states = cut.each_ref().map(watch::Receiver::borrow);
             if states.iter().any(|closed| **closed) {
-                return CloseCode::Normal;
+                stopped = true;
+                return Err(Error::NotAdmitted);
             }
-            guard(&mut || {
-                let frame = first.take().ok_or(Error::Transfer)?;
-                let result = Pin::new(&mut *socket)
-                    .start_send(frame)
-                    .map_err(|_| Error::Disconnected);
-                started = Some(result.is_ok());
-                result
-            })
-        };
+            let result = Pin::new(&mut *socket)
+                .start_send(frame)
+                .map_err(|_| Error::Disconnected);
+            started = Some(result.is_ok());
+            result
+        });
+        if stopped {
+            return CloseCode::Normal;
+        }
         match started {
             None => {
                 let _ = done.send(rejection.map_or(Err(Error::Rejected), |error| Ok(Err(error))));

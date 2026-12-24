@@ -96,7 +96,7 @@ impl Capability for ClientTools {
                 || tool.description.trim().is_empty()
                 || tool.schema.get("type").and_then(Value::as_str) != Some("object")
                 || !ids.insert((&tool.source, &tool.name))
-                || crate::usage::compact_bytes(&tool.metadata, 4096).is_none()
+                || crate::json_size::compact_bytes(&tool.metadata, 4096).is_none()
             {
                 return Err(binding("client_tool_declaration_invalid"));
             }

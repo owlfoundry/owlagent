@@ -138,7 +138,12 @@ impl CdpTransport for Tunnel {
     ) -> BoxFuture<'_, Result<(), BrowserError>> {
         Box::pin(async move {
             self.send_guarded(message.into(), move |write| {
-                permit.commit(|| write().map_err(|_| disconnected()))
+                permit.commit(|| {
+                    write().map_err(|error| match error {
+                        owlagent_envd_client::transport::Error::NotAdmitted => disconnected(),
+                        _ => BrowserError::unknown("browser_disconnected"),
+                    })
+                })
             })
             .await
             .map_err(|_| disconnected())?

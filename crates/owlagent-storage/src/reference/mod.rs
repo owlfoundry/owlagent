@@ -63,11 +63,12 @@ trait Payloads {
 
     fn verify(&self, key: &str, len: u64, sha256: &str) -> Result<(), StoreError>;
 
-    fn commit<I: Serialize>(
+    fn update<I: Clone + Serialize>(
         &mut self,
-        index: &I,
+        index: &mut I,
         added: Option<(&str, Payload)>,
         removed: &[String],
+        apply: impl FnOnce(&mut I),
     ) -> Result<(), StoreError>;
 
     fn available(&self) -> Result<(), StoreError> {
@@ -106,11 +107,12 @@ impl Payloads for MemoryPayloads {
         self.verified(key, len, sha256).map(|_| ())
     }
 
-    fn commit<I: Serialize>(
+    fn update<I: Clone + Serialize>(
         &mut self,
-        _index: &I,
+        index: &mut I,
         added: Option<(&str, Payload)>,
         removed: &[String],
+        apply: impl FnOnce(&mut I),
     ) -> Result<(), StoreError> {
         if let Some((key, payload)) = added {
             if self.0.contains_key(key) {
@@ -121,6 +123,7 @@ impl Payloads for MemoryPayloads {
         for key in removed {
             self.0.remove(key);
         }
+        apply(index);
         Ok(())
     }
 }

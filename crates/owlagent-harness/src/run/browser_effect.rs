@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    RunAuthority, RunUse,
+    RunAuthority,
     batch::FunctionState,
     bindings::{LiveRun, check_running},
     driver::RunDriver,
@@ -137,14 +137,7 @@ impl BrowserOperation {
             && self.lease.is_current()
             && check_running(self.lease.cancellation(), self.lease.deadline()).is_ok()
             && (self.authorize)()
-            && (self.authority)(
-                &intent.run,
-                RunUse::Effect {
-                    target: &intent.effect.target,
-                    method: &intent.effect.method,
-                    execution: None,
-                },
-            )
+            && (self.authority)(&intent.run, intent.effect.as_run_use())
     }
 
     async fn begin(

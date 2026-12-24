@@ -296,6 +296,22 @@ impl Payloads for Directory {
         Ok(())
     }
 
+    fn update<I: Clone + Serialize>(
+        &mut self,
+        index: &mut I,
+        added: Option<(&str, Payload)>,
+        removed: &[String],
+        apply: impl FnOnce(&mut I),
+    ) -> Result<(), StoreError> {
+        let mut next = index.clone();
+        apply(&mut next);
+        self.commit(&next, added, removed)?;
+        *index = next;
+        Ok(())
+    }
+}
+
+impl Directory {
     fn commit<I: Serialize>(
         &mut self,
         index: &I,

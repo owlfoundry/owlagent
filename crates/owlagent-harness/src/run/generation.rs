@@ -29,7 +29,8 @@ use super::{
 use crate::{
     capability::CapabilityId,
     failure,
-    usage::{GenerationAccounting, RECORD_RESERVATION, compact_bytes},
+    json_size::compact_bytes,
+    usage::{GenerationAccounting, RECORD_RESERVATION},
 };
 
 const DRAIN_BUDGET: Duration = Duration::from_secs(5);

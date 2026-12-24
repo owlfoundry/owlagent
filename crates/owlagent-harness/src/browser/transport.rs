@@ -42,7 +42,9 @@ pub struct CdpSendPermit(pub(super) Box<Admit>);
 
 impl CdpSendPermit {
     /// # Errors
-    /// Admission closed or the synchronous carrier write failed.
+    /// Admission closed or the synchronous carrier write failed. The write must report
+    /// `Dispatch::NotDispatched` only if no bytes could have been sent; on an ambiguous
+    /// failure it must report `Dispatch::Unknown`.
     pub fn commit(
         self,
         mut write: impl FnMut() -> Result<(), BrowserError>,

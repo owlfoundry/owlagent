@@ -16,7 +16,7 @@ use super::{
     EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor, EnvironmentError as Error,
     EnvironmentExecution, EnvironmentSource, Result, TargetEvidence,
     direct_local::NativeShell,
-    remote_posix::{self, Backend, Capture, Command, Config, Execution, MAX_FRAME},
+    remote_posix::{self, Backend, Capture, Command, Config, Dispatch, Execution, MAX_FRAME},
 };
 use crate::checkpoint::PortableState;
 
@@ -292,7 +292,13 @@ impl E2b {
             .body(body)
     }
 
-    async fn input(&self, tag: &str, token: &HeaderValue, input: Vec<u8>) -> Result<()> {
+    async fn input(
+        &self,
+        tag: &str,
+        token: &HeaderValue,
+        input: Vec<u8>,
+        dispatch: Dispatch<'_>,
+    ) -> Result<()> {
         let current = self.verify().await?;
         if current != token {
             return Err(Error::Denied);
@@ -301,11 +307,9 @@ impl E2b {
             &json!({"process":{"tag":tag}, "input":{"stdin":STANDARD.encode(input)}}),
         )
         .map_err(|_| Error::Io)?;
-        let response = self
-            .request("SendInput", "application/json", current, payload)
-            .send()
-            .await
-            .map_err(|_| Error::Io)?;
+        let request = self.request("SendInput", "application/json", current, payload);
+        dispatch.check()?;
+        let response = request.send().await.map_err(|_| Error::Io)?;
         if response.status() != StatusCode::OK {
             return Err(remote_posix::http_error(response.status()));
         }
@@ -321,6 +325,7 @@ impl E2b {
         input: Option<(String, Vec<u8>)>,
         output: &mut Capture,
         unknown: Error,
+        dispatch: Dispatch<'_>,
     ) -> Result<i32> {
         let mut request = self.request("Start", CONNECT, token.clone(), body);
         if input.is_some() {
@@ -329,6 +334,7 @@ impl E2b {
                 remote_posix::IO_TIMEOUT.as_millis().to_string(),
             );
         }
+        dispatch.check()?;
         let response = request.send().await.map_err(|_| unknown.clone())?;
         if response.status() != StatusCode::OK {
             return Err(match response.status() {
@@ -384,7 +390,7 @@ impl E2b {
                 Event::Start { pid } if !started && pid != 0 => {
                     started = true;
                     if let Some((tag, input)) = input.take() {
-                        self.input(&tag, &token, input)
+                        self.input(&tag, &token, input, dispatch)
                             .await
                             .map_err(|_| unknown.clone())?;
                     }
@@ -417,7 +423,7 @@ impl Backend for E2b {
         command: Command,
         output: &mut Capture,
         effectful: bool,
-        cancel: CancellationToken,
+        dispatch: Dispatch<'_>,
     ) -> Result<i32> {
         let tag = command
             .stdin
@@ -429,13 +435,21 @@ impl Backend for E2b {
         }
         let body = envelope(&message)?;
         let token =
-            remote_posix::bounded(&cancel, Error::Cancelled, Error::Io, self.verify()).await?;
+            remote_posix::bounded(dispatch.cancel, Error::Cancelled, Error::Io, self.verify())
+                .await?;
         let unknown = remote_posix::uncertain(effectful);
         remote_posix::bounded(
-            &cancel,
+            dispatch.cancel,
             unknown.clone(),
             unknown.clone(),
-            self.start(token, body, tag.zip(command.stdin), output, unknown),
+            self.start(
+                token,
+                body,
+                tag.zip(command.stdin),
+                output,
+                unknown,
+                dispatch,
+            ),
         )
         .await
     }

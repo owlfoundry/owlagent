@@ -394,6 +394,108 @@ async fn revoked_during_gate_is_not_dispatched() {
     assert_eq!(provider.record.writes.load(SeqCst), 0);
 }
 
+#[tokio::test]
+async fn invalid_file_pages_do_not_prepare_or_contact_the_provider() {
+    let provider = Provider::new("work", &[Action::List, Action::Search]);
+    for (action, args) in [
+        ("file_list", json!({"limit": 0})),
+        ("file_search", json!({"limit": 0, "literal": "x"})),
+        ("file_list", json!({"limit": 257})),
+        ("file_search", json!({"limit": 257, "literal": "x"})),
+        ("file_search", json!({"line_bytes": 0, "literal": "x"})),
+    ] {
+        let host = TestHost::new(model([tool(action, &args), text("done")]))
+            .with_execution(Arc::new(TestExecution::default()), false);
+        let (bindings, _) = host
+            .checkpoint_bindings()
+            .0
+            .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        let result = Box::pin(agent(PermissionMode::Allow).run(
+            (),
+            input(),
+            bindings,
+            RunOverrides::default(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            result.output.as_deref(),
+            Some("done"),
+            "{action} {args}: {:?}",
+            result.outcome.disposition()
+        );
+        let history = serde_json::to_string(&head(&host, &result).state().history).unwrap();
+        assert!(
+            history.contains("environment_limit"),
+            "{action} {args}: {history}"
+        );
+    }
+    assert_eq!(provider.record.starts.load(SeqCst), 0);
+    assert_eq!(provider.record.opens.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn pinned_model_write_rechecks_revocation_after_the_native_write_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mount = local_mount(&dir, "work");
+    let model_thread = std::thread::current().id();
+    let reached = Arc::new(Semaphore::new(0));
+    let (release, waiting) = std::sync::mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let allowed = Arc::new(AtomicBool::new(true));
+    mount.binding.authority = Arc::new({
+        let reached = reached.clone();
+        let allowed = allowed.clone();
+        let entered = AtomicBool::new(false);
+        move |use_| {
+            let path = use_.native_path.unwrap_or_default();
+            if path.ends_with("first")
+                && std::thread::current().id() != model_thread
+                && !entered.swap(true, SeqCst)
+            {
+                reached.add_permits(1);
+                waiting
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+            !path.ends_with("second") || allowed.load(SeqCst)
+        }
+    });
+    let (owner, _) = live([mount], None);
+    let prepare_write = |path| {
+        prepare(
+            owner.view(),
+            Action::Write,
+            json!({"path":path,"text":"data"}),
+        )
+    };
+    let first = prepare_write("first").await.unwrap().pin(false).unwrap();
+    let second = prepare_write("second").await.unwrap().pin(false).unwrap();
+    let first = tokio::spawn(first.run(CancellationToken::new()));
+    tokio::time::timeout(Duration::from_secs(2), reached.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let cancel = CancellationToken::new();
+    let mut queued = Box::pin(second.run(cancel.clone()));
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    allowed.store(false, SeqCst);
+    release.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    assert!(matches!(queued.await, Err(EnvironmentError::Denied)));
+    assert!(!cancel.is_cancelled());
+    assert!(dir.path().join("first").is_file());
+    assert!(!dir.path().join("second").exists());
+    close(&owner).await;
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ResumeVariation {
     Same,

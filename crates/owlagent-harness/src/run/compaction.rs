@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     time::Duration,
 };
 
@@ -38,15 +38,14 @@ pub struct CompactionBinding {
 }
 
 fn merge_execution(mut live: ExecutionState, saved: &ExecutionState) -> ExecutionState {
-    for entry in &saved.entries {
-        if !live
-            .entries
-            .iter()
-            .any(|current| current.admission == entry.admission)
-        {
-            live.entries.push(entry.clone());
-        }
-    }
+    let mut seen: HashSet<_> = live.entries.iter().map(|entry| &entry.admission).collect();
+    let additional: Vec<_> = saved
+        .entries
+        .iter()
+        .filter(|entry| seen.insert(&entry.admission))
+        .cloned()
+        .collect();
+    live.entries.extend(additional);
     live.high_water = live.high_water.max(saved.high_water);
     live.entries.sort_by_key(|entry| entry.position);
     live

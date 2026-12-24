@@ -23,6 +23,7 @@ use super::{
     Action, EffectContext, Environment, EnvironmentError, FileOperation, FileRequest, FileResponse,
     PortRequest, ProcessControl, ProcessResult, Result, Selector, ShellRequest, TargetEvidence,
     catalog::{PinnedRoute, Route},
+    files::page_limit,
     shell::ProcessOperation,
 };
 
@@ -81,8 +82,8 @@ impl Capability for EnvironmentTools {
             let Some(environment) = context.environment() else {
                 return Ok(Vec::new());
             };
-            let outline = environment.outline();
-            let has = |action| outline.mounts.iter().any(|m| m.actions.contains(&action));
+            let actions = environment.visible_actions();
+            let has = |action| actions.contains(&action);
             let tools = Action::ALL
                 .iter()
                 .copied()
@@ -482,7 +483,7 @@ impl EnvironmentCall {
                 )
             }
             Action::List => {
-                let limit = a.limit.unwrap_or(50);
+                let limit = page_limit(a.limit.unwrap_or(50))?;
                 (
                     Operation::File(FileOperation::List {
                         recursive: a.recursive,
@@ -493,7 +494,10 @@ impl EnvironmentCall {
                 )
             }
             Action::Search => {
-                let limit = a.limit.unwrap_or(50);
+                let limit = page_limit(a.limit.unwrap_or(50))?;
+                if a.line_bytes == 0 {
+                    return Err(EnvironmentError::Limit);
+                }
                 let params = json!({"literal":a.literal,"regex":a.regex,"offset":a.offset,"limit":limit,"line_bytes":a.line_bytes});
                 (
                     Operation::File(FileOperation::Search {
@@ -827,19 +831,28 @@ impl ReviewedOperation {
             });
             return Some(arguments);
         }
-        let mut parameters = self.evidence.parameters.clone();
         let private: &[&str] = match self.evidence.action {
             Action::Write | Action::Input => &["text"],
             Action::Patch => &["old", "new"],
             Action::Search => &["literal"],
             _ => &[],
         };
-        for key in private {
-            if let Some(value) = parameters.get_mut(key) {
-                *value = json!({"bytes":value.as_str().map_or(0, str::len)});
-            }
-        }
-        arguments["parameters"] = parameters;
+        arguments["parameters"] = match self.evidence.parameters.as_object() {
+            Some(parameters) => Value::Object(
+                parameters
+                    .iter()
+                    .map(|(key, value)| {
+                        let projected = if private.contains(&key.as_str()) {
+                            json!({"bytes": value.as_str().map_or(0, str::len)})
+                        } else {
+                            value.clone()
+                        };
+                        (key.clone(), projected)
+                    })
+                    .collect(),
+            ),
+            None => self.evidence.parameters.clone(),
+        };
         Some(arguments)
     }
 
@@ -893,7 +906,7 @@ impl ReviewedOperation {
             .and_then(|(_, select)| select.process);
         Ok(PinnedCall {
             view: self.view,
-            pinned,
+            pinned: Arc::new(pinned),
             operation: self.operation,
             runtime,
             reference,
@@ -1030,7 +1043,7 @@ impl EnvironmentInvocation {
 
 pub(super) struct PinnedCall {
     view: Environment,
-    pinned: Vec<PinnedRoute>,
+    pinned: Arc<Vec<PinnedRoute>>,
     operation: Operation,
     runtime: bool,
     reference: Option<String>,
@@ -1057,22 +1070,25 @@ impl PinnedCall {
             )
         });
         let authority_cancel = cancel.clone();
-        let authorize = || {
+        let pinned = self.pinned.clone();
+        let authorize = Arc::new(move || {
             !authority_cancel.is_cancelled()
                 && authority()
-                && self
-                    .pinned
-                    .iter()
-                    .all(|role| role.route.authorize().is_ok())
-        };
+                && pinned.iter().all(|role| role.route.authorize().is_ok())
+        });
         let effect = EffectContext {
             operation: &operation_id,
-            authorized: &authorize,
+            authorized: &*authorize,
         };
         match self.operation {
             Operation::File(operation) => {
                 let response = execution
-                    .files_for(file_request(first, operation), cancel, effect)
+                    .files_for_owned(
+                        file_request(first, operation),
+                        cancel,
+                        &operation_id,
+                        authorize,
+                    )
                     .await?;
                 project_file(first, response)
             }
@@ -1083,14 +1099,19 @@ impl PinnedCall {
                     recursive,
                 };
                 let response = execution
-                    .files_for(file_request(first, operation), cancel, effect)
+                    .files_for_owned(
+                        file_request(first, operation),
+                        cancel,
+                        &operation_id,
+                        authorize,
+                    )
                     .await?;
                 project_file(first, response)
             }
             Operation::Copy { overwrite } => {
                 let second = &self.pinned[1];
                 let response = execution
-                    .files(
+                    .files_for_owned(
                         file_request(
                             first,
                             FileOperation::Stream {
@@ -1099,6 +1120,8 @@ impl PinnedCall {
                             },
                         ),
                         cancel.clone(),
+                        &operation_id,
+                        authorize.clone(),
                     )
                     .await?;
                 let FileResponse::Bytes {
@@ -1126,7 +1149,7 @@ impl PinnedCall {
                     .lease
                     .ready
                     .execution
-                    .files_for(request, cancel, effect)
+                    .files_for_owned(request, cancel, &operation_id, authorize)
                     .await
                     .map_err(|error| match error {
                         EnvironmentError::PartialWrite

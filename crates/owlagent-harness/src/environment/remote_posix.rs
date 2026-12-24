@@ -11,10 +11,10 @@ use serde::de::DeserializeOwned;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use super::{
-    Action, EnvironmentBinding, EnvironmentDescriptor, EnvironmentError as Error,
+    Action, EffectContext, EnvironmentBinding, EnvironmentDescriptor, EnvironmentError as Error,
     EnvironmentExecution, FileRequest, FileResponse, NativeExit, OutputBuffer, PathStyle,
     ProcessObservation, ProcessResult, ProcessTreeCleanup, Result, ShellRequest, TargetEvidence,
-    direct_local::NativeShell, path::AbsolutePath,
+    direct_local::NativeShell, path::AbsolutePath, provider::check_effect,
 };
 use crate::{checkpoint::PortableState, run::EgressPolicy};
 
@@ -176,6 +176,18 @@ impl Capture {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Dispatch<'a> {
+    pub cancel: &'a CancellationToken,
+    authorized: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+impl Dispatch<'_> {
+    pub fn check(self) -> Result<()> {
+        check_effect(self.cancel, self.authorized)
+    }
+}
+
 // The backend owns only native admission and wire execution; both share the exact same POSIX
 // command, file, and observation contract. No process control escapes this boundary.
 pub(super) trait Backend: Send + Sync + 'static {
@@ -184,7 +196,7 @@ pub(super) trait Backend: Send + Sync + 'static {
         command: Command,
         output: &mut Capture,
         effectful: bool,
-        cancel: CancellationToken,
+        dispatch: Dispatch<'_>,
     ) -> impl Future<Output = Result<i32>> + Send;
 }
 
@@ -211,7 +223,11 @@ impl<B: Backend> Execution<B> {
             )
         };
         let mut output = Capture::Complete(Vec::new());
-        let exit = backend.run(probe, &mut output, false, cancel).await?;
+        let dispatch = Dispatch {
+            cancel: &cancel,
+            authorized: &|| true,
+        };
+        let exit = backend.run(probe, &mut output, false, dispatch).await?;
         if exit != 0 || !matches!(output, Capture::Complete(data) if data == expected) {
             return Err(Error::Unavailable);
         }
@@ -231,6 +247,91 @@ impl<B: Backend> Execution<B> {
     }
 }
 
+impl<B: Backend> Execution<B> {
+    async fn files_checked(
+        &self,
+        request: FileRequest,
+        dispatch: Dispatch<'_>,
+    ) -> Result<FileResponse> {
+        let call = files::Call::new(&self.config, &request)?;
+        let effectful = call.effectful();
+        // Hold the permit across the native helper's read/modify/write sequence.
+        let _mutation = if effectful {
+            Some(tokio::select! {
+                biased;
+                () = dispatch.cancel.cancelled() => return Err(Error::Cancelled),
+                permit = self.mutations.lock() => permit,
+            })
+        } else {
+            None
+        };
+        dispatch.check()?;
+        let mut output = Capture::Complete(Vec::new());
+        let wire_failure = uncertain(effectful);
+        let exit = self
+            .backend()?
+            .run(call.command, &mut output, effectful, dispatch)
+            .await?;
+        let Capture::Complete(data) = output else {
+            unreachable!()
+        };
+        if exit != 0 {
+            return Err(wire_failure);
+        }
+        files::response(call.response, &data).ok_or(wire_failure)?
+    }
+
+    async fn shell_checked(
+        &self,
+        request: ShellRequest,
+        dispatch: Dispatch<'_>,
+    ) -> Result<ProcessResult> {
+        if request.hard_deadline.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let cwd = self.config.path(&request.cwd)?.to_string();
+        let command = self.config.shell_command(cwd, request.command)?;
+        dispatch.check()?;
+        let mut output = Capture::Shell {
+            stdout: OutputBuffer::new(RING_BYTES),
+            stderr: OutputBuffer::new(RING_BYTES),
+        };
+        let exit = self
+            .backend()?
+            .run(command, &mut output, true, dispatch)
+            .await?;
+        let Capture::Shell {
+            mut stdout,
+            mut stderr,
+        } = output
+        else {
+            unreachable!()
+        };
+        stdout.close(true);
+        stderr.close(true);
+        Ok(ProcessResult {
+            process: None,
+            accepted: true,
+            observation: Some(ProcessObservation {
+                exit: Some(NativeExit {
+                    success: exit == 0,
+                    code: Some(exit),
+                    signal: None,
+                    signal_name: None,
+                    phase: None,
+                    termination_reason: None,
+                }),
+                stdout: Some(stdout.page(0, PAGE_BYTES)?),
+                stderr: Some(stderr.page(0, PAGE_BYTES)?),
+                stdin_open: false,
+                settled: true,
+                child_reaped: false,
+                process_tree_cleanup: ProcessTreeCleanup::Unverified,
+            }),
+        })
+    }
+}
+
 impl<B: Backend> EnvironmentExecution for Execution<B> {
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.config.descriptor.clone()
@@ -242,31 +343,32 @@ impl<B: Backend> EnvironmentExecution for Execution<B> {
         cancel: CancellationToken,
     ) -> ModelFuture<'_, Result<FileResponse>> {
         Box::pin(async move {
-            let call = files::Call::new(&self.config, &request)?;
-            let effectful = call.effectful();
-            // Hold the permit across the native helper's read/modify/write sequence.
-            let _mutation = if effectful {
-                Some(tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(Error::Cancelled),
-                    permit = self.mutations.lock() => permit,
-                })
-            } else {
-                None
-            };
-            let mut output = Capture::Complete(Vec::new());
-            let wire_failure = uncertain(effectful);
-            let exit = self
-                .backend()?
-                .run(call.command, &mut output, effectful, cancel)
-                .await?;
-            let Capture::Complete(data) = output else {
-                unreachable!()
-            };
-            if exit != 0 {
-                return Err(wire_failure);
-            }
-            files::response(call.response, &data).ok_or(wire_failure)?
+            self.files_checked(
+                request,
+                Dispatch {
+                    cancel: &cancel,
+                    authorized: &|| true,
+                },
+            )
+            .await
+        })
+    }
+
+    fn files_for<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<FileResponse>> {
+        Box::pin(async move {
+            self.files_checked(
+                request,
+                Dispatch {
+                    cancel: &cancel,
+                    authorized: effect.authorized,
+                },
+            )
+            .await
         })
     }
 
@@ -276,48 +378,32 @@ impl<B: Backend> EnvironmentExecution for Execution<B> {
         cancel: CancellationToken,
     ) -> ModelFuture<'_, Result<ProcessResult>> {
         Box::pin(async move {
-            if request.hard_deadline.is_some() {
-                return Err(Error::Unsupported);
-            }
-            let cwd = self.config.path(&request.cwd)?.to_string();
-            let command = self.config.shell_command(cwd, request.command)?;
-            let mut output = Capture::Shell {
-                stdout: OutputBuffer::new(RING_BYTES),
-                stderr: OutputBuffer::new(RING_BYTES),
-            };
-            let exit = self
-                .backend()?
-                .run(command, &mut output, true, cancel)
-                .await?;
-            let Capture::Shell {
-                mut stdout,
-                mut stderr,
-            } = output
-            else {
-                unreachable!()
-            };
-            stdout.close(true);
-            stderr.close(true);
-            Ok(ProcessResult {
-                process: None,
-                accepted: true,
-                observation: Some(ProcessObservation {
-                    exit: Some(NativeExit {
-                        success: exit == 0,
-                        code: Some(exit),
-                        signal: None,
-                        signal_name: None,
-                        phase: None,
-                        termination_reason: None,
-                    }),
-                    stdout: Some(stdout.page(0, PAGE_BYTES)?),
-                    stderr: Some(stderr.page(0, PAGE_BYTES)?),
-                    stdin_open: false,
-                    settled: true,
-                    child_reaped: false,
-                    process_tree_cleanup: ProcessTreeCleanup::Unverified,
-                }),
-            })
+            self.shell_checked(
+                request,
+                Dispatch {
+                    cancel: &cancel,
+                    authorized: &|| true,
+                },
+            )
+            .await
+        })
+    }
+
+    fn shell_for<'a>(
+        &'a self,
+        request: ShellRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<ProcessResult>> {
+        Box::pin(async move {
+            self.shell_checked(
+                request,
+                Dispatch {
+                    cancel: &cancel,
+                    authorized: effect.authorized,
+                },
+            )
+            .await
         })
     }
 

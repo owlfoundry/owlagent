@@ -9,9 +9,8 @@ use std::{
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use owlagent_core::{
-    CallArguments, CallDisposition, CallKey, Content, EffectDisposition, ErrorKind,
-    FrontierEvidence, Message, RequestPart, ResponseId, ResponsePart, SafeFailure, ToolCallPart,
-    UnansweredCall,
+    CallArguments, CallDisposition, CallKey, Content, EffectDisposition, ErrorKind, Message,
+    RequestPart, ResponseId, ResponsePart, SafeFailure, ToolCallPart,
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
@@ -1085,23 +1084,7 @@ impl RunDriver {
             return Ok(());
         }
         if !response.parts.is_empty() {
-            self.history.messages.push(Message::Response(response));
-            if !batch.slots().is_empty() {
-                self.history_evidence = Some(FrontierEvidence::Interrupted {
-                    scope: self.identity.history.clone(),
-                    response_id: candidate.id.clone(),
-                    completed_replies: Vec::new(),
-                    unanswered: batch
-                        .slots()
-                        .iter()
-                        .map(|slot| UnansweredCall {
-                            key: slot.key.clone(),
-                            effect: None,
-                            operations: Vec::new(),
-                        })
-                        .collect(),
-                });
-            }
+            self.append_accepted_response(response, &batch);
         }
         self.emit(
             HarnessObservation::ModelResponse {
@@ -1172,8 +1155,8 @@ impl RunDriver {
         };
         let reply = request
             .parts
-            .iter()
-            .find(|part| match part {
+            .get(key.ordinal as usize)
+            .filter(|part| match part {
                 RequestPart::ToolReturn(reply) => reply.call == *key,
                 RequestPart::RetryPrompt {
                     call: Some(call), ..

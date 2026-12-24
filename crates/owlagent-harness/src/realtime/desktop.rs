@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     future::pending,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -89,20 +90,39 @@ impl LiveDesktopConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputBatch {
     pub observation_id: String,
     pub steps: Vec<InputStep>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputStep {
     Move { at: Point },
     Click { at: Point },
     Key { key: String },
     Text { text: String },
+}
+
+impl fmt::Debug for InputBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputBatch")
+            .field("steps", &self.steps)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for InputStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Move { at } => f.debug_struct("Move").field("at", at).finish(),
+            Self::Click { at } => f.debug_struct("Click").field("at", at).finish(),
+            Self::Key { .. } => f.write_str("Key([REDACTED])"),
+            Self::Text { .. } => f.write_str("Text([REDACTED])"),
+        }
+    }
 }
 
 impl InputStep {
@@ -147,6 +167,21 @@ pub struct ComputerBatch {
     pub uncertain_step: Option<usize>,
     pub input_cleanup_complete: bool,
     pub reason: Option<&'static str>,
+}
+
+/// Latest input settlement, copied out without holding a watch read lock.
+pub struct InputReportSubscription(watch::Receiver<Option<ComputerBatch>>);
+
+impl InputReportSubscription {
+    #[must_use]
+    pub fn latest(&mut self) -> Option<ComputerBatch> {
+        self.0.borrow_and_update().clone()
+    }
+
+    pub async fn changed(&mut self) -> Option<ComputerBatch> {
+        self.0.changed().await.ok()?;
+        self.latest()
+    }
 }
 
 #[derive(Clone)]
@@ -257,16 +292,41 @@ struct State {
     pending: Option<Pending>,
     delivered: Option<Basis>,
     basis_revision: u64,
+    capture_floor: u64,
     last_send: Option<Instant>,
     last_digest: Option<[u8; 32]>,
 }
 
 impl State {
+    fn capture_matches(&self, stamp: Stamp, basis: Option<&Basis>) -> bool {
+        stamp == self.stamp && basis.is_none_or(|basis| self.stream == Some(basis.stream))
+    }
+
+    fn fence_incompatible_layout(&mut self, basis: Option<&Basis>) {
+        let Some(basis) = basis else { return };
+        let pending = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.frame.basis.as_ref());
+        let queued = self.queued.as_ref().and_then(|frame| frame.basis.as_ref());
+        if self
+            .delivered
+            .iter()
+            .chain(&self.sending_basis)
+            .chain(pending)
+            .chain(queued)
+            .any(|current| !same_basis(Some(current), Some(basis)))
+        {
+            self.reset_input();
+        }
+    }
+
     fn reset_input(&mut self) {
         self.queued = None;
         self.pending = None;
         self.sending_basis = None;
         self.invalidate_delivery();
+        self.capture_floor = self.basis_revision;
     }
 
     fn invalidate_delivery(&mut self) {
@@ -345,6 +405,7 @@ impl DesktopController {
                 pending: None,
                 delivered: None,
                 basis_revision: 0,
+                capture_floor: 0,
                 last_send: None,
                 last_digest: None,
             }),
@@ -383,7 +444,15 @@ impl DesktopController {
         }
     }
 
-    /// Observe input settlement independently of the model result delivery.
+    /// Observe input settlement independently of model result delivery.
+    #[must_use]
+    pub fn subscribe_input_reports(&self) -> InputReportSubscription {
+        InputReportSubscription(self.0.reports.subscribe())
+    }
+
+    /// Observe input settlement through a raw watch receiver. Drop any watch
+    /// reference before calling other APIs or awaiting; prefer owned reports from
+    /// [`Self::subscribe_input_reports`].
     #[must_use]
     pub fn input_reports(&self) -> watch::Receiver<Option<ComputerBatch>> {
         self.0.reports.subscribe()
@@ -468,12 +537,12 @@ impl DesktopController {
     /// Host confirmation that the uncertain effect and held native inputs have been inspected.
     /// Does not re-enable control or install a frame/anchor.
     pub fn reconcile_input(&self) {
-        if let Ok(_batch) = self.0.batch.try_lock() {
-            let mut state = self.state();
-            if !state.closed && state.blocked {
-                state.blocked = false;
-                state.next_epoch();
-            }
+        // `blocked` is installed after settlement (or when its owner is lost),
+        // before the report. The publisher can still own the admission permit.
+        let mut state = self.state();
+        if !state.closed && state.blocked {
+            state.blocked = false;
+            state.next_epoch();
         }
     }
 
@@ -547,53 +616,61 @@ impl DesktopController {
         {
             return Err(DesktopError::InvalidFrame);
         }
+        let Some(revision) = self.begin_capture(stamp, basis.as_ref())? else {
+            return Ok(false);
+        };
+        let digest = Sha256::digest(&jpeg).into();
+        self.commit_capture(FrameOffer {
+            jpeg,
+            stamp,
+            basis_revision: revision,
+            basis,
+            digest,
+        })
+    }
+
+    fn begin_capture(
+        &self,
+        stamp: Stamp,
+        basis: Option<&Basis>,
+    ) -> Result<Option<u64>, DesktopError> {
         let mut state = self.state();
         if state.closed {
             return Err(DesktopError::Closed);
         }
-        Self::expire_pending(&mut state);
-        if stamp != state.stamp
-            || basis
-                .as_ref()
-                .is_some_and(|basis| state.stream != Some(basis.stream))
+        if !state.capture_matches(stamp, basis) {
+            return Ok(None);
+        }
+        // Fence the previous layout as soon as the new capture is observed, before hashing.
+        state.fence_incompatible_layout(basis);
+        Ok(Some(state.basis_revision))
+    }
+
+    fn commit_capture(&self, mut frame: FrameOffer) -> Result<bool, DesktopError> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(DesktopError::Closed);
+        }
+        // A delivery gap fences old receipts, not the latest unsent capture from this stream.
+        if !state.capture_matches(frame.stamp, frame.basis.as_ref())
+            || frame.basis_revision < state.capture_floor
         {
             return Ok(false);
         }
-        // A native layout transition invalidates the old basis even before its first image
-        // reaches the model. An ACK still in flight must not restore the previous layout.
-        if let Some(basis) = basis.as_ref()
-            && (state.delivered.is_some() && !same_basis(state.delivered.as_ref(), Some(basis))
-                || state
-                    .sending_basis
-                    .as_ref()
-                    .is_some_and(|sending| !same_basis(Some(sending), Some(basis)))
-                || state
-                    .pending
-                    .as_ref()
-                    .and_then(|pending| pending.frame.basis.as_ref())
-                    .is_some_and(|pending| !same_basis(Some(pending), Some(basis))))
-        {
-            state.reset_input();
-        }
-        let digest = Sha256::digest(&jpeg).into();
+        Self::expire_pending(&mut state);
+        let basis = frame.basis.as_ref();
+        state.fence_incompatible_layout(basis);
         let unchanged = if let Some(pending) = &state.pending {
-            pending.frame.digest == digest
-                && same_basis(basis.as_ref(), pending.frame.basis.as_ref())
+            pending.frame.digest == frame.digest && same_basis(basis, pending.frame.basis.as_ref())
         } else {
-            state.last_digest == Some(digest)
-                && same_basis(basis.as_ref(), state.delivered.as_ref())
+            state.last_digest == Some(frame.digest) && same_basis(basis, state.delivered.as_ref())
         };
         if unchanged {
             state.queued = None;
             return Ok(false);
         }
-        state.queued = Some(FrameOffer {
-            jpeg,
-            stamp,
-            basis_revision: state.basis_revision,
-            basis,
-            digest,
-        });
+        frame.basis_revision = state.basis_revision;
+        state.queued = Some(frame);
         self.0.frames.notify_one();
         Ok(true)
     }
@@ -1034,9 +1111,12 @@ impl DesktopController {
                 Ok(Ok(()))
             );
         }
-        if report.uncertain_step.is_none() && report.input_cleanup_complete {
-            batch_guard.dispatched.store(false, Ordering::Relaxed);
+        if report.uncertain_step.is_some() || !report.input_cleanup_complete {
+            self.block_input();
         }
+        batch_guard.dispatched.store(false, Ordering::Relaxed);
+        // Hold the admission permit through ordered publication. Reconciliation
+        // only uses the already settled state, so a woken observer can act now.
         self.0.reports.send_replace(Some(report.clone()));
         Ok(report)
     }
@@ -1099,5 +1179,132 @@ impl Drop for BatchGuard<'_> {
         if self.dispatched.load(Ordering::Relaxed) {
             self.desktop.block_input();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn observing_a_new_layout_fences_old_input_ack_and_queued_frame_before_hashing() {
+        let (catalog, share) = crate::realtime::tests::native_capture_fixture();
+        let (owner, _) = catalog.bind();
+        owner.stage(&std::collections::BTreeMap::new()).unwrap();
+        owner.activate();
+        let lease = Arc::new(
+            owner
+                .view()
+                .open_desktop(share.mount, &CancellationToken::new())
+                .await
+                .unwrap(),
+        );
+        let desktop = DesktopController::new(
+            LiveDesktopConfig::new(DesktopMode::Control).native_share(share, Arc::new(|_, _| true)),
+        );
+        let stamp = desktop.stamp();
+        let old_basis = Basis {
+            execution: lease.evidence(),
+            lease,
+            stream: Uuid::new_v4(),
+            geometry: DisplayGeometry {
+                display: "main".into(),
+                origin: [0, 0],
+                extent: [2000, 1000],
+                image_size: [20, 10],
+            },
+        };
+        let mut new_basis = old_basis.clone();
+        new_basis.geometry.origin = [100, 0];
+        let old_ack = InputReceipt::Item("old-layout".into());
+        {
+            let mut state = desktop.state();
+            state.stream = Some(old_basis.stream);
+            state.delivered = Some(old_basis.clone());
+            state.pending = Some(Pending {
+                frame: FrameOffer {
+                    jpeg: Bytes::new(),
+                    stamp,
+                    basis_revision: state.basis_revision,
+                    basis: Some(old_basis),
+                    digest: [1; 32],
+                },
+                receipt: old_ack.clone(),
+                deadline: Instant::now() + PORT_TIMEOUT,
+            });
+        }
+        let pin = desktop.response_basis().1.unwrap();
+        assert_eq!(desktop.state().require(&pin), Ok(()));
+
+        let revision = desktop
+            .begin_capture(stamp, Some(&new_basis))
+            .unwrap()
+            .unwrap();
+        // No hash or capture commit has run yet. The old permit and ACK must already be stale.
+        assert_eq!(desktop.state().require(&pin), Err(DesktopError::StaleMount));
+        desktop.acknowledge(&old_ack);
+        assert!(desktop.response_basis().1.is_none());
+        assert_eq!(desktop.state().require(&pin), Err(DesktopError::StaleMount));
+
+        assert!(
+            desktop
+                .commit_capture(FrameOffer {
+                    jpeg: Bytes::new(),
+                    stamp,
+                    basis_revision: revision,
+                    basis: Some(new_basis),
+                    digest: [2; 32],
+                })
+                .unwrap()
+        );
+        assert!(desktop.response_basis().1.is_none());
+
+        // An ACK gap can leave an old-layout frame queued with no delivered, sending, or
+        // pending basis. Once the layout changes again, the sender must not take that frame.
+        desktop.state().delivery_gap();
+        assert!(desktop.state().queued.is_some());
+        assert!(
+            desktop
+                .begin_capture(stamp, Some(&pin.basis))
+                .unwrap()
+                .is_some()
+        );
+        assert!(desktop.state().queued.is_none());
+        drop(pin);
+        desktop.close();
+        owner.freeze();
+        assert_eq!(
+            owner.close(Instant::now() + Duration::from_secs(1)).await,
+            []
+        );
+    }
+
+    #[test]
+    fn in_flight_capture_survives_delivery_gap_but_not_a_basis_reset() {
+        let desktop = DesktopController::new(LiveDesktopConfig::new(DesktopMode::Guide));
+        let capture = |desktop: &DesktopController| {
+            let state = desktop.state();
+            FrameOffer {
+                jpeg: Bytes::new(),
+                stamp: state.stamp,
+                basis_revision: state.basis_revision,
+                basis: None,
+                digest: [1; 32],
+            }
+        };
+        let during_gap = capture(&desktop);
+        desktop.state().delivery_gap();
+        assert!(desktop.commit_capture(during_gap).unwrap());
+        {
+            let state = desktop.state();
+            assert_eq!(
+                state.queued.as_ref().unwrap().basis_revision,
+                state.basis_revision
+            );
+        }
+        let before_reset = capture(&desktop);
+        desktop.state().reset_input();
+        assert!(!desktop.commit_capture(before_reset).unwrap());
+        assert!(desktop.state().queued.is_none());
     }
 }

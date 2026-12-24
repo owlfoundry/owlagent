@@ -156,7 +156,7 @@ impl ObjectPlan {
         };
         if references.is_empty() {
             if let Some(limit) = limit
-                && compact_len(effective)? > limit
+                && crate::json_size::compact_bytes(effective, limit).is_none()
             {
                 return Err(size_error());
             }
@@ -176,7 +176,14 @@ impl ObjectPlan {
         if occurrences.values().any(|remaining| *remaining != 0) {
             return Err(object_error("object_refs_not_supported"));
         }
-        let mut original = compact_len(effective)?;
+        // A short payload can replace a longer URI. Bound the input accounting by
+        // the actual dispatch cap plus the slots we are about to remove.
+        let removed = references
+            .iter()
+            .fold(0_usize, |total, uri| total.saturating_add(uri.len()));
+        let original = crate::json_size::compact_bytes(effective, plan.cap.saturating_add(removed))
+            .and_then(|bytes| bytes.checked_sub(removed))
+            .ok_or_else(size_error)?;
         let mut expanded = 0_usize;
         for uri in references {
             let reference = if let Some(reference) = plan.uris.get(uri) {
@@ -208,7 +215,6 @@ impl ObjectPlan {
             let length =
                 usize::try_from(plan.objects[&reference].byte_size).map_err(|_| size_error())?;
             let length = length.div_ceil(3).checked_mul(4).ok_or_else(size_error)?;
-            original = original.checked_sub(uri.len()).ok_or_else(size_error)?;
             expanded = expanded.checked_add(length).ok_or_else(size_error)?;
         }
         if original
@@ -258,7 +264,7 @@ impl ObjectPlan {
                 {
                     return Err(object_error("object_integrity_failed"));
                 }
-                cache.insert(reference, Arc::<str>::from(STANDARD.encode(bytes)));
+                cache.insert(reference, Arc::new(STANDARD.encode(bytes)));
             }
             for (uri, reference) in self.uris {
                 replacements.insert(uri, cache[&reference].clone());
@@ -302,7 +308,7 @@ fn valid_digest(digest: &str) -> bool {
 }
 
 pub(crate) struct EncodedObjects {
-    replacements: HashMap<String, Arc<str>>,
+    replacements: HashMap<String, Arc<String>>,
     cap: usize,
     slots: usize,
 }
@@ -315,7 +321,7 @@ impl EncodedObjects {
         serde_json::to_string(value).is_ok_and(|wire| {
             self.replacements
                 .values()
-                .all(|encoded| encoded.is_empty() || !wire.contains(encoded.as_ref()))
+                .all(|encoded| encoded.is_empty() || !wire.contains(encoded.as_str()))
         })
     }
 
@@ -338,31 +344,11 @@ impl EncodedObjects {
         if replaced != self.slots {
             return Err(object_error("object_refs_not_supported"));
         }
-        if compact_len(typed)? > self.cap {
+        if crate::json_size::compact_bytes(typed, self.cap).is_none() {
             return Err(size_error());
         }
         Ok(())
     }
-}
-
-fn compact_len(value: &impl Serialize) -> Result<usize, SafeFailure> {
-    #[derive(Default)]
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or(std::io::Error::other("size overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count::default();
-    serde_json::to_writer(&mut count, value).map_err(|_| size_error())?;
-    Ok(count.0)
 }
 
 fn object_error(code: &str) -> SafeFailure {

@@ -1485,11 +1485,12 @@ mod helper {
             command: Command,
             output: &mut Capture,
             effectful: bool,
-            _: CancellationToken,
+            dispatch: Dispatch<'_>,
         ) -> Result<i32> {
             if effectful && self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 self.first.notified().await;
             }
+            dispatch.check()?;
             let bytes = tokio::task::spawn_blocking(move || python(command, ""))
                 .await
                 .unwrap();
@@ -1499,7 +1500,7 @@ mod helper {
     }
 
     #[tokio::test]
-    async fn concurrent_patches_serialize_and_queued_cancellation_never_dispatches() {
+    async fn concurrent_patches_serialize_and_queued_cancellation_or_revocation_never_dispatches() {
         let tree = Tree::new();
         let path = tree.child("text");
         fs::write(&path, "alpha bravo").unwrap();
@@ -1523,11 +1524,24 @@ mod helper {
         let mut second = execution.files(change("bravo", "BRAVO"), CancellationToken::new());
         let cancel = CancellationToken::new();
         let mut cancelled = execution.files(change("bravo", "cancelled"), cancel.clone());
-        // Observe the first helper at its barrier and both later calls waiting for the permit.
+        let allowed = std::sync::atomic::AtomicBool::new(true);
+        let authorize = || allowed.load(Ordering::SeqCst);
+        let operation = owlagent_core::OperationId::new("revoked-while-queued");
+        let never_cancelled = CancellationToken::new();
+        let mut revoked = execution.files_for(
+            change("bravo", "revoked"),
+            never_cancelled.clone(),
+            EffectContext {
+                operation: &operation,
+                authorized: &authorize,
+            },
+        );
+        // Observe the first helper and each later call waiting for the write permit.
         std::future::poll_fn(|cx| {
             assert!(first.as_mut().poll(cx).is_pending());
             assert!(second.as_mut().poll(cx).is_pending());
             assert!(cancelled.as_mut().poll(cx).is_pending());
+            assert!(revoked.as_mut().poll(cx).is_pending());
             assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
             Poll::Ready(())
         })
@@ -1540,9 +1554,12 @@ mod helper {
                 .await,
             Ok(FileResponse::Stat(_))
         ));
+        allowed.store(false, Ordering::SeqCst);
         gate.first.notify_one();
-        let results = tokio::join!(first, second);
-        assert!(results.0.is_ok() && results.1.is_ok());
+        let (first, second, revoked) = tokio::join!(first, second, revoked);
+        assert!(first.is_ok() && second.is_ok());
+        assert!(matches!(revoked, Err(Error::Denied)));
+        assert!(!never_cancelled.is_cancelled());
         assert_eq!(gate.attempts.load(Ordering::SeqCst), 2);
         assert_eq!(fs::read_to_string(path).unwrap(), "ALPHA BRAVO");
     }

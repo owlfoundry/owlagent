@@ -234,6 +234,38 @@ async fn approval_timeout_is_sticky_and_does_not_open_or_prepare_again() {
 }
 
 #[tokio::test]
+async fn revoke_inside_the_write_permit_proves_no_cdp_dispatch() {
+    let (browser, mut peer) = fixture().await;
+    let source = EnvdSource::new(browser.clone(), None).resumable("retained-fixture".into());
+    let (transport, (mut socket, _)) = tokio::join!(source.ensure_ready(), async {
+        prepare(&mut peer, "prepared").await;
+        open(
+            &browser,
+            &mut peer,
+            "browser.open_resumable_cdp",
+            "first",
+            None,
+        )
+        .await
+    });
+    let client = CdpClient::new(transport.unwrap(), Arc::new(|_, _, _| {}), || {});
+    let error = command(&client, "must not reach CDP".into(), move || {
+        browser.revoke();
+        true
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.reason, "browser_disconnected");
+    assert_eq!(error.dispatch, Dispatch::NotDispatched);
+    if let Some(Ok(frame)) = timeout(LIMIT, socket.next()).await.unwrap() {
+        assert!(
+            frame.is_close(),
+            "no CDP payload may cross the revoked tunnel"
+        );
+    }
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "observe backpressure, disconnect and successor on one attachment"

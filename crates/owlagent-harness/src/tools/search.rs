@@ -372,27 +372,10 @@ fn digest(value: &impl Serialize) -> String {
 }
 
 fn fit(value: Value) -> Result<Value, SearchError> {
-    if compact_len(&value) > PAGE_BYTES {
+    if crate::json_size::compact_bytes(&value, PAGE_BYTES).is_none() {
         return Err(SearchError::TooLarge);
     }
     Ok(value)
-}
-
-fn compact_len(value: &impl Serialize) -> usize {
-    #[derive(Default)]
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count::default();
-    serde_json::to_writer(&mut count, value).expect("JSON is serializable");
-    count.0
 }
 
 fn page(
@@ -433,7 +416,9 @@ fn page(
         })
     };
     let mut page = json!({"total":total,"items":[],"next":null});
-    let mut size = compact_len(&page) - "null".len();
+    let mut size = crate::json_size::compact_bytes(&page, PAGE_BYTES)
+        .ok_or(SearchError::TooLarge)?
+        - "null".len();
     let mut cursor = next(offset);
     let items = page["items"].as_array_mut().expect("items array");
     for index in offset..total.min(offset.saturating_add(limit)) {
@@ -443,16 +428,15 @@ fn page(
         let next_size = following
             .as_ref()
             .map_or("null".len(), |value| value.len() + 2);
-        let candidate_size = size
-            .saturating_add(compact_len(&item))
-            .saturating_add(usize::from(!items.is_empty()));
-        if candidate_size.saturating_add(next_size) > PAGE_BYTES {
+        let separator = usize::from(!items.is_empty());
+        let available = PAGE_BYTES.saturating_sub(size + separator + next_size);
+        let Some(item_bytes) = crate::json_size::compact_bytes(&item, available) else {
             if items.is_empty() {
                 return Err(SearchError::TooLarge);
             }
             break;
-        }
-        size = candidate_size;
+        };
+        size += separator + item_bytes;
         cursor = following;
         items.push(item);
     }

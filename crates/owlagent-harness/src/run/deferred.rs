@@ -24,6 +24,7 @@ use super::{
 use crate::{
     checkpoint::{BoundarySink, DeferredClaim, Frontier, RestoreRequest, state_failure},
     environment::{DurableEnvironmentEvidence, ReviewedOperation},
+    json_size::compact_bytes,
     tools::{
         AcceptedFeedback, ApprovalDecision, ApprovalProposal, ApprovalReason, DeferWhen,
         DeferredBatch, DeferredBinding, DeferredFeedback, DeferredRequest, DeferredRequestKind,
@@ -35,7 +36,7 @@ use crate::{
         registration::ValidatedInvocation,
         surface::{PreparedSurface, Target},
     },
-    usage::{UsageCheckpoint, compact_bytes},
+    usage::UsageCheckpoint,
 };
 
 const REQUEST_LIFETIME: Duration = Duration::minutes(15);
@@ -167,7 +168,8 @@ impl RunDriver {
                     .filter(|value| !value.is_null())
             },
             objects: json!({}),
-            ..proposal.clone()
+            grant: proposal.grant.clone(),
+            reason: proposal.reason,
         };
         self.prepare_deferred(
             live,

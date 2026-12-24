@@ -23,14 +23,16 @@ impl<T: 'static> Worker<T> {
     pub(super) async fn open(
         initialize: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Self, StoreError> {
-        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (ready, initialized) = oneshot::channel();
         let (done, finished) = watch::channel(());
         thread::Builder::new()
             .name("owlagent-storage".into())
             .spawn(move || {
-                // Signal completion after the state drops, including during panic unwinding.
+                // Signal completion after both the state and the command channel drop,
+                // including during panic unwinding.
                 let _done = done;
+                let mut receiver = receiver;
                 match initialize() {
                     Ok(mut state) => {
                         if ready.send(Ok(())).is_ok() {

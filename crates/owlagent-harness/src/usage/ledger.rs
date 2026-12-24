@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
     sync::{Arc, Mutex},
 };
 
@@ -20,6 +19,7 @@ use super::UsageAck;
 
 use crate::{
     failure,
+    json_size::compact_bytes,
     run::{BudgetUsage, CleanupIssue},
 };
 
@@ -341,28 +341,6 @@ fn sum(a: Usage, b: Usage) -> Usage {
             reasoning_other: add!(intersections.reasoning_other),
         },
     }
-}
-
-pub(crate) fn compact_bytes(value: &impl Serialize, limit: usize) -> Option<usize> {
-    struct Count {
-        bytes: usize,
-        limit: usize,
-    }
-    impl io::Write for Count {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            if data.len() > self.limit - self.bytes {
-                return Err(io::Error::other("serialized limit"));
-            }
-            self.bytes += data.len();
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = Count { bytes: 0, limit };
-    serde_json::to_writer(&mut writer, value).ok()?;
-    Some(writer.bytes)
 }
 
 pub(crate) fn usage_capacity_failure() -> SafeFailure {

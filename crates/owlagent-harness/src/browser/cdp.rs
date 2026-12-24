@@ -229,7 +229,13 @@ impl CdpClient {
                 admission(&mut || {
                     check()?;
                     sent.store(true, Ordering::Release);
-                    commit()
+                    let result = commit();
+                    if matches!(result, Err(error) if error.dispatch == super::Dispatch::NotDispatched)
+                    {
+                        // The carrier proved that its final send boundary was never crossed.
+                        sent.store(false, Ordering::Release);
+                    }
+                    result
                 })
             }
         }));

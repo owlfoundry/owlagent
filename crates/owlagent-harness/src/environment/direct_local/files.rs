@@ -9,7 +9,7 @@ use owlagent_model::CancellationToken;
 
 use super::super::{
     EnvironmentError, FileEntry, FileKind, FileOperation, FileRequest, FileResponse, PathStyle,
-    Result, SearchHit, path::AbsolutePath,
+    Result, SearchHit, path::AbsolutePath, provider::check_effect,
 };
 
 const MAX_IO: usize = 1024 * 1024;
@@ -77,18 +77,11 @@ impl LocalFiles {
         &self,
         request: FileRequest,
         cancel: &CancellationToken,
+        authorized: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<FileResponse> {
-        let mutates = matches!(
-            request.operation,
-            FileOperation::Write { .. }
-                | FileOperation::Patch { .. }
-                | FileOperation::Move { .. }
-                | FileOperation::Remove { .. }
-        );
+        let mutates = request.operation.mutates();
         let _mutation = mutates.then(|| self.mutations.lock().expect("local file mutations"));
-        if cancel.is_cancelled() {
-            return Err(EnvironmentError::Cancelled);
-        }
+        check_effect(cancel, authorized)?;
         let expand = matches!(request.operation, FileOperation::Write { .. });
         let (path, meta) = self.checked(&request.path, expand)?;
         let excluded = request
@@ -124,9 +117,11 @@ impl LocalFiles {
                 )
             }
             FileOperation::Write { bytes, overwrite } => {
-                write(&path, meta.as_ref(), &bytes, overwrite, cancel)
+                write(&path, meta.as_ref(), &bytes, overwrite, cancel, authorized)
             }
-            FileOperation::Patch { old, new } => patch(&path, meta.as_ref(), &old, &new, cancel),
+            FileOperation::Patch { old, new } => {
+                patch(&path, meta.as_ref(), &old, &new, cancel, authorized)
+            }
             FileOperation::Move {
                 destination,
                 recursive,
@@ -140,9 +135,7 @@ impl LocalFiles {
                     return Err(EnvironmentError::InvalidPath);
                 }
                 prepare_tree(&path, &excluded, cancel, recursive, meta.as_ref())?;
-                if cancel.is_cancelled() {
-                    return Err(EnvironmentError::Cancelled);
-                }
+                check_effect(cancel, authorized)?;
                 fs::rename(path, destination).map_err(|_| EnvironmentError::UnknownEffect)?;
                 Ok(FileResponse::Changed {
                     bytes_written: None,
@@ -152,13 +145,13 @@ impl LocalFiles {
                 self.not_root(&path)?;
                 let tree = prepare_tree(&path, &excluded, cancel, recursive, meta.as_ref())?;
                 for (index, (path, metadata)) in tree.into_iter().rev().enumerate() {
-                    if cancel.is_cancelled() {
-                        return Err(if index == 0 {
-                            EnvironmentError::Cancelled
+                    check_effect(cancel, authorized).map_err(|error| {
+                        if index == 0 {
+                            error
                         } else {
                             EnvironmentError::PartialRemoval
-                        });
-                    }
+                        }
+                    })?;
                     let change = if metadata.is_dir() {
                         fs::remove_dir(path)
                     } else {
@@ -304,6 +297,7 @@ fn write(
     data: &[u8],
     overwrite: bool,
     cancel: &CancellationToken,
+    authorized: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<FileResponse> {
     if meta.is_some_and(|entry| !entry.is_file()) {
         return Err(EnvironmentError::InvalidPath);
@@ -311,9 +305,7 @@ fn write(
     if data.len() > MAX_IO {
         return Err(EnvironmentError::Limit);
     }
-    if cancel.is_cancelled() {
-        return Err(EnvironmentError::Cancelled);
-    }
+    check_effect(cancel, authorized)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create(overwrite)
@@ -321,8 +313,17 @@ fn write(
         .create_new(!overwrite)
         .open(path)
         .map_err(|error| io_error(&error))?;
-    file.write_all(data)
-        .map_err(|_| EnvironmentError::PartialWrite)?;
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        // Opening already created or truncated the file. Every later failure is partial.
+        check_effect(cancel, authorized).map_err(|_| EnvironmentError::PartialWrite)?;
+        match file.write(remaining) {
+            Ok(0) => return Err(EnvironmentError::PartialWrite),
+            Ok(n) => remaining = &remaining[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(_) => return Err(EnvironmentError::PartialWrite),
+        }
+    }
     Ok(FileResponse::Changed {
         bytes_written: Some(data.len() as u64),
     })
@@ -334,6 +335,7 @@ fn patch(
     old: &str,
     new: &str,
     cancel: &CancellationToken,
+    authorized: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<FileResponse> {
     if old.is_empty() {
         return Err(EnvironmentError::Conflict);
@@ -358,7 +360,7 @@ fn patch(
     }
     let mut changed = text.to_owned();
     changed.replace_range(start..start + old.len(), new);
-    write(path, meta, changed.as_bytes(), true, cancel)
+    write(path, meta, changed.as_bytes(), true, cancel, authorized)
 }
 
 fn descendants(

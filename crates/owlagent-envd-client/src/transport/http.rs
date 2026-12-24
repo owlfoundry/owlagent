@@ -207,17 +207,21 @@ impl HttpInner {
         Ok(token)
     }
 
-    fn retire_session(&self, session: &SessionId) {
-        self.transfers
-            .lock()
-            .expect("HTTP EIP transfers")
-            .retain(|key, active| {
-                if key.session() != session.as_str() {
-                    return true;
-                }
-                active.store(false, Ordering::Release);
-                false
-            });
+    fn retire_session(&self, session: &SessionId, owner: Option<&AtomicBool>) {
+        let mut transfers = self.transfers.lock().expect("HTTP EIP transfers");
+        // A malformed response must not retire transfers from an epoch that took over
+        // while that response was in flight. Serialize the check with transfer admission.
+        if owner.is_some_and(|owner| !owner.swap(false, Ordering::AcqRel)) {
+            return;
+        }
+        transfers.retain(|key, active| {
+            if key.session() != session.as_str() {
+                return true;
+            }
+            active.store(false, Ordering::Release);
+            false
+        });
+        drop(transfers);
         self.detach.notify_waiters();
     }
 
@@ -367,8 +371,7 @@ impl Carrier for Http {
             if matches!(result, Err(Error::InvalidResponse(_)))
                 && let (Some(active), Some(session)) = (dispatch.session.as_ref(), session)
             {
-                active.store(false, Ordering::Release);
-                http.retire_session(&session);
+                http.retire_session(&session, Some(active));
             }
             result
         })
@@ -441,7 +444,7 @@ impl Carrier for Http {
     }
 
     fn detach(&self, session: &SessionId) {
-        self.0.retire_session(session);
+        self.0.retire_session(session, None);
     }
 }
 
@@ -552,5 +555,50 @@ impl Drop for HttpData {
         if !self.done && !self.abandoning {
             drop(self.start_abandon());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_invalid_response_cannot_retire_the_replacement_transfer() {
+        let http = HttpInner {
+            origin: Url::parse("http://127.0.0.1").unwrap(),
+            client: reqwest::Client::new(),
+            auth: HeaderValue::from_static("Bearer test"),
+            deadline: Duration::from_secs(1),
+            transfers: Mutex::default(),
+            detach: Notify::new(),
+            delete: Semaphore::new(1),
+        };
+        let session = SessionId::new("reused").unwrap();
+        let old_owner = Arc::new(AtomicBool::new(true));
+        let new_owner = Arc::new(AtomicBool::new(true));
+        let mut options = TransferOptions {
+            selectors: Selectors::new(session.as_str(), "handle").unwrap(),
+            session_active: old_owner.clone(),
+            direction: Direction::ServerToClient,
+            live: true,
+            limit: 1024,
+        };
+        let old = http.reserve(&options, 1).unwrap();
+        old_owner.store(false, Ordering::Release);
+        http.retire_session(&session, None);
+        assert!(!old.load(Ordering::Acquire));
+        options.session_active = new_owner.clone();
+        let replacement = http.reserve(&options, 1).unwrap();
+
+        // The old control response was already selected before the owner was fenced.
+        http.retire_session(&session, Some(&old_owner));
+        assert!(http.active(&options.selectors, &replacement));
+        assert!(replacement.load(Ordering::Acquire));
+        assert!(new_owner.load(Ordering::Acquire));
+
+        http.retire_session(&session, Some(&new_owner));
+        assert!(!http.active(&options.selectors, &replacement));
+        assert!(!replacement.load(Ordering::Acquire));
+        assert!(!new_owner.load(Ordering::Acquire));
     }
 }

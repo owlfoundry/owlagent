@@ -978,6 +978,82 @@ fn retained_entry(scope: HistoryScope, settled: bool) -> owlagent_harness::tools
     }
 }
 
+#[test]
+fn ordering_merge_preserves_live_progress_and_rejects_an_interleaved_conflict_atomically() {
+    use owlagent_core::{EffectDisposition, OperationId};
+    use owlagent_harness::tools::{ExecutionOwner, ExecutionState, ThreadOrdering};
+
+    let (state, _) = fixture_state("merge-interleaved", None);
+    let scope = state.history.scope;
+    let ordering = ThreadOrdering::new(scope.thread_id.clone(), Arc::new(|_, _| true));
+    let entry = |position: u64, settled| {
+        let mut entry = retained_entry(scope.clone(), settled);
+        entry.position = position;
+        if let owlagent_harness::tools::EffectOwner::Tool { occurrence, .. } =
+            &mut entry.admission.owner
+        {
+            occurrence.call.response_id = ResponseId::new(position.to_string());
+        }
+        entry.operations[0].operation = OperationId::new(position.to_string());
+        entry
+    };
+    ordering
+        .merge(ExecutionState {
+            high_water: 9,
+            entries: vec![entry(2, true), entry(4, true)],
+        })
+        .unwrap();
+
+    let mut conflicting = entry(3, false);
+    conflicting.operations[0].operation = OperationId::new("4");
+    let original = ordering.snapshot();
+    assert!(
+        ordering
+            .merge(ExecutionState {
+                high_water: 10,
+                entries: vec![entry(1, false), conflicting]
+            })
+            .is_err()
+    );
+    assert_eq!(ordering.snapshot(), original);
+
+    ordering
+        .merge(ExecutionState {
+            high_water: 5,
+            entries: vec![
+                entry(1, false),
+                entry(2, false),
+                entry(3, false),
+                entry(5, true),
+            ],
+        })
+        .unwrap();
+    let merged = ordering.snapshot();
+    assert_eq!(merged.high_water, 9);
+    assert_eq!(
+        merged
+            .entries
+            .iter()
+            .map(|entry| entry.position)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(merged.entries[0].owner, ExecutionOwner::AdmissionUnknown);
+    assert_eq!(
+        merged.entries[0].operations[0].disposition,
+        Some(EffectDisposition::UnknownEffect)
+    );
+    assert_eq!(merged.entries[1], original.entries[0]);
+    assert_eq!(merged.entries[3], original.entries[1]);
+    ordering
+        .merge(ExecutionState {
+            high_water: 2,
+            entries: vec![entry(2, false)],
+        })
+        .unwrap();
+    assert_eq!(ordering.snapshot(), merged);
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,

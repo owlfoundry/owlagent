@@ -521,12 +521,13 @@ async fn reached(barrier: &Semaphore) {
 }
 
 async fn wait_report(desktop: &DesktopController) -> ComputerBatch {
-    let mut reports = desktop.input_reports();
-    timeout(Duration::from_secs(22), reports.wait_for(Option::is_some))
+    let mut reports = desktop.subscribe_input_reports();
+    if let Some(report) = reports.latest() {
+        return report;
+    }
+    timeout(Duration::from_secs(22), reports.changed())
         .await
         .unwrap()
-        .unwrap()
-        .clone()
         .unwrap()
 }
 

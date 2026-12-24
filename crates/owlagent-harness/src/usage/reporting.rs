@@ -9,7 +9,8 @@ use owlagent_core::{
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::{Deserialize, Serialize};
 
-use super::{UsageRecoveryHandle, compact_bytes};
+use super::UsageRecoveryHandle;
+use crate::json_size::compact_bytes;
 use crate::{failure, run::bindings::interrupted};
 
 const FLUSH_BUDGET: Duration = Duration::from_secs(5);
