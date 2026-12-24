@@ -54,21 +54,28 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --workspace --no-default-features --locked
 	cargo test --workspace --all-features --locked
-	cargo test --locked --no-default-features -p owlagent-model --features realtime
-	cargo test --locked --no-default-features -p owlagent-harness
-	cargo test --locked --no-default-features -p owlagent-harness --features browser
-	cargo test --locked --no-default-features -p owlagent-harness --features envd
-	cargo test --locked --no-default-features -p owlagent-harness --features realtime
-	cargo test --locked --no-default-features -p owlagent-harness --features browser,envd
-	cargo test --locked --no-default-features -p owlagent-harness --features docker
-	cargo test --locked --no-default-features -p owlagent-harness --features e2b
-	cargo test --locked --no-default-features -p owlagent
-	cargo test --locked --no-default-features -p owlagent --features browser
-	cargo test --locked --no-default-features -p owlagent --features envd-client
-	cargo test --locked --no-default-features -p owlagent --features realtime
-	cargo test --locked --no-default-features -p owlagent --features browser,envd-client
-	cargo test --locked --no-default-features -p owlagent --features realtime,stream-protocol
-	cargo test --locked --no-default-features -p owlagent --features full
+	cargo test --lib --test realtime --locked --no-default-features -p owlagent-model --features realtime
+	cargo test --lib --locked --no-default-features -p owlagent-envd-client
+	cargo test --lib --locked --no-default-features -p owlagent-harness
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features envd
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features realtime
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser,envd
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features docker
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features e2b
+	cargo test --lib --locked --no-default-features -p owlagent
+	cargo test --lib --locked --no-default-features -p owlagent --features browser
+	cargo test --lib --locked --no-default-features -p owlagent --features envd-client
+	cargo test --lib --locked --no-default-features -p owlagent --features realtime
+	cargo test --lib --locked --no-default-features -p owlagent --features browser,envd-client
+	cargo test --lib --locked --no-default-features -p owlagent --features realtime,stream-protocol
+	cargo test --lib --locked --no-default-features -p owlagent --features full
+	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --prefix none --format '{p} [{f}]') && \
+	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-(stream-protocol|envd-client) |^owlagent-harness .*\[([^]]*,)?(browser|envd)(,|\])'; then \
+	    echo 'realtime alone must not activate stream-protocol, browser, or envd' >&2; exit 1; fi
+	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features full -e normal --prefix none --format '{p} [{f}]') && \
+	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent(-[^ ]+)? .*\[([^]]*,)?testing(,|\])'; then \
+	    echo 'full must not activate OwlAgent testing features' >&2; exit 1; fi
 
 bench: ## Run the lightweight workspace performance benchmarks
 	cargo bench --workspace --all-features --locked

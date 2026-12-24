@@ -271,8 +271,25 @@ impl Page {
     pub fn revision(&self) -> u64 {
         self.state.lock().expect("browser page lock").revision
     }
-    pub fn observations(&self) -> u64 {
-        self.state.lock().expect("browser page lock").observations
+    pub fn observation_revisions(&self) -> (u64, u64) {
+        let state = self.state.lock().expect("browser page lock");
+        (state.revision, state.observations)
+    }
+    pub fn matches_observation(
+        &self,
+        document: u64,
+        observations: u64,
+        visual: Option<u64>,
+        frame: Option<&(FrameTarget, u64)>,
+    ) -> bool {
+        let state = self.state.lock().expect("browser page lock");
+        !state.dead
+            && state.revision == document
+            && state.observations == observations
+            && visual.is_none_or(|visual| state.visual_revision == visual)
+            && frame.is_none_or(|(frame, observed)| {
+                state.matches_frame(frame) && state.frames[&frame.id].observations == *observed
+            })
     }
     pub fn visual_revision(&self) -> u64 {
         self.state
@@ -323,9 +340,11 @@ impl Page {
             main_document: state.main_document(),
         })
     }
-    pub fn matches_document(&self, document: &DocumentTarget, require_revision: bool) -> bool {
+    pub fn matches_wait(&self, document: &DocumentTarget, frame: Option<&FrameTarget>) -> bool {
         let state = self.state.lock().expect("browser page lock");
-        !state.dead && state.matches_document(document, require_revision)
+        !state.dead
+            && state.matches_document(document, frame.is_some())
+            && frame.is_none_or(|frame| state.matches_frame(frame))
     }
     pub fn document_url_contains(
         &self,

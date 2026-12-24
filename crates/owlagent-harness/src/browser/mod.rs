@@ -20,12 +20,13 @@ pub use scope::{BrowserScope, TabAccess};
 pub use tools::BrowserTool;
 pub(crate) use tools::{
     Approve, BeginEffect, BrowserObservation, BrowserOutput, BrowserRun, BrowserWait, CallPolicy,
-    Current, EffectFence, EffectPlan, PlanObjects, PreparedObjects, WaitPhase,
+    Current, EffectFence, EffectPlan, WaitPhase,
 };
 pub use transport::{CdpSendPermit, CdpTransport, WebSocketTransport};
 pub use uploads::{
     BrowserFilePolicy, BrowserHostFileAccess, StagedUpload, StagingAdapter, UploadObject,
 };
+pub(crate) use uploads::{PlanObjects, PreparedObjects};
 
 use serde::Serialize;
 use std::time::Duration;

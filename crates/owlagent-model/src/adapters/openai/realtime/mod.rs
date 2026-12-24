@@ -7,9 +7,12 @@
 mod owner;
 mod wire;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -123,6 +126,19 @@ pub enum RealtimeInput {
     Clear,
 }
 
+impl fmt::Debug for RealtimeInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, len) = match self {
+            Self::Text(text) => ("Text", text.len()),
+            Self::Audio(bytes) => ("Audio", bytes.len()),
+            Self::Image { bytes, .. } => ("Image", bytes.len()),
+            Self::Commit => return f.write_str("Commit"),
+            Self::Clear => return f.write_str("Clear"),
+        };
+        f.debug_struct(variant).field("bytes", &len).finish()
+    }
+}
+
 /// Identifies an input accepted for local delivery. Item, commit and clear acknowledgements
 /// arrive separately as events. Audio append has no per-chunk provider acknowledgement.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -214,7 +230,6 @@ pub struct RealtimeClose {
     pub unresolved_playback: Option<Playback>,
 }
 
-#[derive(Debug)]
 pub enum RealtimeEvent {
     InputAcknowledged(InputReceipt),
     ResponseStarted {
@@ -262,6 +277,31 @@ pub enum RealtimeEvent {
         usage: Box<RequestUsage>,
     },
     ResponseDone(Box<ResponseOutcome>),
+}
+
+impl fmt::Debug for RealtimeEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, len) = match self {
+            Self::TextDelta { text, .. } => ("TextDelta", text.len()),
+            Self::TextDone { text, .. } => ("TextDone", text.len()),
+            Self::AudioDelta { audio, .. } => ("AudioDelta", audio.len()),
+            Self::TranscriptDelta { text, .. } => ("TranscriptDelta", text.len()),
+            Self::TranscriptDone { text, .. } => ("TranscriptDone", text.len()),
+            Self::FunctionArgumentsDelta { delta, .. } => ("FunctionArgumentsDelta", delta.len()),
+            Self::FunctionArgumentsDone { arguments, .. } => {
+                ("FunctionArgumentsDone", arguments.len())
+            }
+            Self::FunctionCall { arguments, .. } => ("FunctionCall", arguments.len()),
+            Self::InputAcknowledged(_) => return f.write_str("InputAcknowledged"),
+            Self::ResponseStarted { .. } => return f.write_str("ResponseStarted"),
+            Self::AudioDone(_) => return f.write_str("AudioDone"),
+            Self::Usage { .. } => return f.write_str("Usage"),
+            Self::ResponseDone(outcome) => {
+                return f.debug_tuple("ResponseDone").field(&outcome.end).finish();
+            }
+        };
+        f.debug_struct(variant).field("bytes", &len).finish()
+    }
 }
 
 pub struct CodexLiveModel {
@@ -644,4 +684,69 @@ async fn write(socket: &mut Socket, json: String, io: &IoScope) -> Result<(), Sa
 
 fn suppress_flag() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realtime_debug_omits_payloads() {
+        let marker = "private-marker";
+        let part = OutputPart {
+            response: ResponseId::new("response"),
+            item_id: "item".into(),
+            content_index: 1,
+        };
+        let input = RealtimeInput::Audio(Bytes::from_static(marker.as_bytes()));
+        assert_eq!(format!("{input:?}"), "Audio { bytes: 14 }");
+        for (event, variant) in [
+            (
+                RealtimeEvent::AudioDelta {
+                    part: part.clone(),
+                    audio: Bytes::from_static(marker.as_bytes()),
+                },
+                "AudioDelta",
+            ),
+            (
+                RealtimeEvent::TranscriptDone {
+                    part: part.clone(),
+                    text: marker.into(),
+                },
+                "TranscriptDone",
+            ),
+            (
+                RealtimeEvent::FunctionArgumentsDelta {
+                    part: part.clone(),
+                    provider_call_id: "call".into(),
+                    delta: marker.into(),
+                },
+                "FunctionArgumentsDelta",
+            ),
+            (
+                RealtimeEvent::FunctionArgumentsDone {
+                    part,
+                    provider_call_id: "call".into(),
+                    arguments: marker.into(),
+                },
+                "FunctionArgumentsDone",
+            ),
+            (
+                RealtimeEvent::FunctionCall {
+                    call: LiveCall {
+                        session: 1,
+                        response: ResponseId::new("response"),
+                        item_id: "item".into(),
+                        provider_call_id: "call".into(),
+                        ordinal: 0,
+                    },
+                    name: "tool".into(),
+                    arguments: marker.into(),
+                },
+                "FunctionCall",
+            ),
+        ] {
+            assert_eq!(format!("{event:?}"), format!("{variant} {{ bytes: 14 }}"));
+        }
+    }
 }

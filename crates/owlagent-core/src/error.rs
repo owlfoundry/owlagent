@@ -70,3 +70,18 @@ pub struct SafeFailure {
     pub retry_hint: Option<RetryHint>,
     pub effect: Option<EffectDisposition>,
 }
+
+impl SafeFailure {
+    /// Construct failure evidence from a stable code and safe explanatory text.
+    #[must_use]
+    pub fn new(kind: ErrorKind, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code: code.into(),
+            message: message.into(),
+            correlation: None,
+            retry_hint: None,
+            effect: None,
+        }
+    }
+}

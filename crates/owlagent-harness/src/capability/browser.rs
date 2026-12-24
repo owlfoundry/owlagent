@@ -1,6 +1,6 @@
 //! Browser catalog composition, inline approval and model output projection.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use owlagent_core::{BytesValue, Content, ErrorKind, MediaSource, SafeFailure};
 use owlagent_model::{InstructionStability, ModelFuture};
@@ -21,11 +21,19 @@ use crate::{
 
 /// Host-local, one-shot inline approval over scoped normalized operands. This
 /// request is never projected into the model transcript.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BrowserApprovalRequest {
     pub tool: BrowserTool,
     pub arguments: Value,
     pub target: Value,
+}
+
+impl fmt::Debug for BrowserApprovalRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserApprovalRequest")
+            .field("tool", &self.tool)
+            .finish_non_exhaustive()
+    }
 }
 
 pub type BrowserApproval =
@@ -102,7 +110,7 @@ impl Capability for BrowserUseCapability {
             let toolset = enabled
                 .into_iter()
                 .fold(Toolset::default(), |toolset, kind| {
-                    let mut declaration = ToolDeclaration::new(kind.name(), kind.schema());
+                    let mut declaration = ToolDeclaration::new(kind.name(), kind.schema().clone());
                     declaration.max_result_bytes = crate::browser::RESULT_BYTES
                         + if kind == BrowserTool::Screenshot {
                             // Inline media serializes as base64; leave envelope space for the two parts.
@@ -186,19 +194,33 @@ pub(crate) fn review_arguments(value: &Value) -> Value {
     value
 }
 
-pub(crate) fn project_output(output: BrowserOutput) -> Vec<Content> {
+pub(crate) fn project_output(output: BrowserOutput, limit: usize) -> Option<Vec<Content>> {
     let mut content = vec![Content::Structured {
         role: "browser".into(),
         value: output.value,
     }];
-    if let Some(jpeg) = output.jpeg {
-        content.push(Content::Image {
-            media_type: "image/jpeg".into(),
-            source: MediaSource::Bytes(BytesValue::Inline(jpeg)),
-            detail: None,
-        });
+    let jpeg = output.jpeg;
+    let encoded = match &jpeg {
+        Some(jpeg) if jpeg.len() <= crate::browser::JPEG_BYTES => {
+            content.push(jpeg_content(bytes::Bytes::new()));
+            base64::encoded_len(jpeg.len(), true)?
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    crate::json_size::compact_bytes(&content, limit.checked_sub(encoded)?)?.checked_add(encoded)?;
+    if let Some(jpeg) = jpeg {
+        *content.last_mut().expect("image envelope") = jpeg_content(jpeg);
     }
-    content
+    Some(content)
+}
+
+fn jpeg_content(jpeg: bytes::Bytes) -> Content {
+    Content::Image {
+        media_type: "image/jpeg".into(),
+        source: MediaSource::Bytes(BytesValue::Inline(jpeg)),
+        detail: None,
+    }
 }
 
 use owlagent_core::OperationId;
@@ -216,7 +238,6 @@ use crate::{
 
 pub(crate) struct BrowserInvocation {
     registration: BrowserRegistration,
-    arguments: Value,
     policy: CallPolicy,
     pub wait: Arc<BrowserWaitSlot>,
 }
@@ -224,7 +245,6 @@ pub(crate) struct BrowserInvocation {
 impl BrowserInvocation {
     pub fn new(
         registration: BrowserRegistration,
-        arguments: Value,
         approve: Option<Arc<BrowserApproval>>,
         export: Option<Arc<ObjectExport>>,
         target: String,
@@ -251,7 +271,6 @@ impl BrowserInvocation {
         });
         Self {
             registration,
-            arguments,
             policy: CallPolicy {
                 authorize: None,
                 approve,
@@ -264,6 +283,7 @@ impl BrowserInvocation {
 
     pub async fn invoke(
         mut self,
+        arguments: &Value,
         cancel: CancellationToken,
         authorize: Arc<dyn Fn() -> bool + Send + Sync>,
         begin_effect: crate::browser::BeginEffect,
@@ -272,9 +292,9 @@ impl BrowserInvocation {
         self.policy.begin_effect = Some(begin_effect);
         self.registration
             .run
-            .execute(
+            .execute_validated(
                 self.registration.kind,
-                self.arguments,
+                arguments,
                 cancel,
                 Some(self.wait.as_ref()),
                 self.policy,
@@ -457,5 +477,39 @@ impl BrowserWait for BrowserWaitSlot {
             wait.switch(WaitKind::Observation);
         }
         Box::new(ObservationGuard(Some(self.registration.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::Dispatch;
+
+    #[test]
+    fn approval_debug_keeps_operands_private() {
+        let request = BrowserApprovalRequest {
+            tool: BrowserTool::Files,
+            arguments: json!({"path": "/private/path-marker"}),
+            target: json!({"object": "private-object-marker"}),
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("Files"));
+        assert!(!debug.contains("marker"));
+    }
+
+    #[test]
+    fn browser_output_limit_matches_compact_wire_json() {
+        for jpeg in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)] {
+            let output = || BrowserOutput {
+                value: json!({"quote\"": "\n\\\u{0}é茂"}),
+                jpeg: jpeg.map(|n| bytes::Bytes::from(vec![255; n])),
+                dispatch: Dispatch::Dispatched,
+            };
+            let wire = serde_json::to_vec(&project_output(output(), usize::MAX).unwrap()).unwrap();
+            assert!(project_output(output(), wire.len() - 1).is_none());
+            let exact = project_output(output(), wire.len()).unwrap();
+            assert_eq!(serde_json::to_vec(&exact).unwrap(), wire);
+            assert!(project_output(output(), wire.len() + 1).is_some());
+        }
     }
 }

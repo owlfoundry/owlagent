@@ -17,13 +17,17 @@ cargo test --workspace --no-default-features --locked
 cargo test --workspace --all-features --locked
 ```
 
-The checked-in Rust toolchain selects Rust with edition 2024 support. The `owlagent` facade exposes optional features for `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, `docker`, and `e2b`. The `full` feature enables them all except `testing`.
+The checked-in Rust toolchain selects Rust with edition 2024 support. The `owlagent` facade exposes optional features for `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, `browser`, `docker`, and `e2b`. The `full` feature enables them all except `testing`.
 
 ## Run tools in an existing container or sandbox
 
 Enable the `docker` or `e2b` feature and bind `DockerEnvironmentSource` or `E2bEnvironmentSource` from `owlagent::harness::environment` to a mount. The host supplies the full target ID, namespace, and expected generation. E2B targets must be running with `lifecycle.autoResume: false`. Target lifecycle stays with the host.
 
 Supply an absolute POSIX shell executable and argument prefix for foreground Shell. For Files and Copy, supply the path to a trusted Python 3 executable inside the target. Keep the target stable throughout the authorization window: neither upstream command-start API can take an atomic generation check.
+
+For EIP v1 execution, enable `envd-client` and bind `owlagent::harness::environment::envd::Envd` to a mount with Host-authorized Device access.
+
+Enable `browser`, register `BrowserUseCapability`, and pass a Host-built `BrowserCatalog` through `RunBindings::with_browsers`. Add `envd-client` to bridge an authorized CDP tunnel with `EnvdSource`. The independent `realtime` feature enables Live Desktop; add `stream-protocol` to project overlays with `overlay_custom_event`.
 
 ## What is implemented
 

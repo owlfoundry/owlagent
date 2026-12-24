@@ -236,7 +236,7 @@ impl<D: Any + Send + Sync> Tool<D> {
             Ok(ValidatedInvocation {
                 effective,
                 references,
-                bind,
+                bind: Some(bind),
                 #[cfg(feature = "browser")]
                 browser: None,
             })
@@ -251,8 +251,6 @@ impl<D: Any + Send + Sync> Tool<D> {
                     defer_when: None,
                 },
                 redact: Arc::new(|_| Value::Null),
-                #[cfg(feature = "browser")]
-                browser: None,
             },
             marker: PhantomData,
         }
@@ -317,8 +315,6 @@ impl<D: Any + Send + Sync> Tool<D> {
                 dependencies: None,
                 implementation: Implementation::External { contract, delivery },
                 redact: Arc::new(|_| Value::Null),
-                #[cfg(feature = "browser")]
-                browser: None,
             },
             marker: PhantomData,
         }
@@ -336,22 +332,13 @@ impl Toolset {
         declaration: ToolDeclaration,
         browser: crate::capability::browser::BrowserRegistration,
     ) -> Self {
-        let mut tool = Tool::<()>::standalone(
+        self.0.push(RegisteredTool {
             declaration,
-            move |value| {
-                browser
-                    .kind
-                    .validate(&value)
-                    .map_err(crate::capability::browser::browser_failure)?;
-                Ok(value)
-            },
-            None,
-            |_: Value, _| Box::pin(async { Err::<(), _>(binding("browser_invocation_missing")) }),
-            |()| Ok(Vec::new()),
-        )
-        .review_arguments(crate::capability::browser::review_arguments);
-        tool.erased.browser = Some(browser);
-        self.0.push(tool.erased);
+            dependencies: None,
+            fields: false,
+            implementation: Implementation::Browser(browser),
+            redact: Arc::new(crate::capability::browser::review_arguments),
+        });
         self
     }
 
@@ -404,14 +391,14 @@ pub(crate) struct RegisteredTool {
     pub(crate) fields: bool,
     implementation: Implementation,
     pub(crate) redact: Arc<Redact>,
-    #[cfg(feature = "browser")]
-    pub(crate) browser: Option<crate::capability::browser::BrowserRegistration>,
 }
 
 type Classify = dyn Fn(&Value) -> DeferWhen + Send + Sync;
 
 #[derive(Clone)]
 enum Implementation {
+    #[cfg(feature = "browser")]
+    Browser(crate::capability::browser::BrowserRegistration),
     #[cfg(feature = "realtime")]
     DesktopBatch,
     Local {
@@ -437,8 +424,6 @@ impl RegisteredTool {
             fields: false,
             implementation: Implementation::DesktopBatch,
             redact: Arc::new(|_| Value::Null),
-            #[cfg(feature = "browser")]
-            browser: None,
         }
     }
 
@@ -462,8 +447,6 @@ impl RegisteredTool {
                 shell_review,
             },
             redact: Arc::new(redact),
-            #[cfg(feature = "browser")]
-            browser: None,
         }
     }
 
@@ -477,11 +460,19 @@ impl RegisteredTool {
     pub(crate) fn is_browser(&self) -> bool {
         #[cfg(feature = "browser")]
         {
-            self.browser.is_some()
+            self.browser().is_some()
         }
         #[cfg(not(feature = "browser"))]
         {
             false
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    pub(crate) fn browser(&self) -> Option<&crate::capability::browser::BrowserRegistration> {
+        match &self.implementation {
+            Implementation::Browser(browser) => Some(browser),
+            _ => None,
         }
     }
 
@@ -500,6 +491,9 @@ impl RegisteredTool {
     }
 
     pub(crate) fn is_local(&self) -> bool {
+        if self.is_browser() {
+            return true;
+        }
         #[cfg(feature = "realtime")]
         if self.is_desktop_batch() {
             return true;
@@ -554,7 +548,7 @@ type Bind = dyn FnOnce(&super::objects::EncodedObjects) -> Result<Box<Invoke>, S
 pub(crate) struct ValidatedInvocation {
     pub(crate) effective: Value,
     pub(crate) references: Vec<String>,
-    pub(crate) bind: Box<Bind>,
+    pub(crate) bind: Option<Box<Bind>>,
     #[cfg(feature = "browser")]
     pub(crate) browser: Option<crate::capability::browser::BrowserInvocation>,
 }

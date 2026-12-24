@@ -121,6 +121,58 @@ impl BrowserSource for Source {
 }
 
 #[tokio::test]
+async fn invalid_arguments_leave_the_source_and_approval_inert() {
+    let (transport, _commands, _replies) = carrier(None);
+    let source = Source::new(transport);
+    let scope = BrowserScope::new(
+        BrowserRuntime::new(source.clone()),
+        TabAccess::Owned,
+        vec![],
+    );
+    let run = BrowserRun::new(Arc::new(fixture_catalog(&scope)), "fixture".into());
+    for (tool, args) in [
+        (BrowserTool::Read, json!({"kind":"invalid"})),
+        (
+            BrowserTool::Act,
+            json!({"action":{"kind":"click","target":{"kind":"ref","ref":"e1"},"button":"invalid"}}),
+        ),
+        (
+            BrowserTool::Act,
+            json!({"action":{"kind":"click","target":{"kind":"ref","ref":"e1"},"count":3}}),
+        ),
+        (
+            BrowserTool::Act,
+            json!({"action":{"kind":"fill","target":{"kind":"visual","screenshot":"s1","x":0.5,"y":0.5},"text":"text"}}),
+        ),
+        (
+            BrowserTool::Act,
+            json!({"action":{"kind":"hover","target":{"kind":"visual","screenshot":"s1","x":2,"y":0.5}}}),
+        ),
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run.execute(
+                tool,
+                args,
+                CancellationToken::new(),
+                None,
+                CallPolicy {
+                    approve: Some(Arc::new(|_, _, _| {
+                        panic!("invalid arguments reached approval")
+                    })),
+                    ..CallPolicy::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.dispatch, Dispatch::NotDispatched);
+        assert_eq!(result.value["reason"], "browser_arguments_invalid");
+    }
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn catalog_selection_is_inert_and_aliases_share_one_flight() {
     let (transport, _commands, _replies) = carrier(None);
     let source = Source::new(transport);
@@ -573,6 +625,13 @@ async fn chromium_observe_act_and_retire_references() {
         .pointer("/elements/0/ref")
         .and_then(Value::as_str)
         .unwrap_or_else(|| panic!("{}", observed.value));
+    let text = execute(BrowserTool::Read, json!({"kind":"text","ref":reference})).await;
+    assert_eq!(
+        text.value["items"],
+        json!([{"text":"Go"}]),
+        "{}",
+        text.value
+    );
     let forms = execute(BrowserTool::Read, json!({"kind":"forms"})).await;
     assert!(
         forms
@@ -1240,6 +1299,47 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
 }
 
 #[tokio::test]
+async fn browser_preflight_refusals_do_not_consume_correction_budget() {
+    use crate::{
+        run::RunOverrides,
+        testing::{TestExecution, TestHost},
+    };
+    use owlagent_model::testing::ScriptedModel;
+
+    let (transport, _commands, _replies) = carrier(None);
+    let source = Source::new(transport);
+    let scope = BrowserScope::new(
+        BrowserRuntime::new(source.clone()),
+        TabAccess::Global,
+        vec![],
+    );
+    let invalid = || tool_steps(&[("browser_read", json!({"kind":"invalid"}))]);
+    let model = Arc::new(ScriptedModel::from_steps([
+        invalid(),
+        invalid(),
+        invalid(),
+        finish_steps(),
+    ]));
+    let execution = Arc::new(TestExecution::default());
+    let host = TestHost::new(model).with_execution(execution.clone(), true);
+    let bindings = host.bindings().0.with_browsers(fixture_catalog(&scope));
+    let result = Box::pin(allowed_run().run((), input("read"), bindings, RunOverrides::default()))
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(execution.gate_records(), []);
+    let checkpoint = result.checkpoint.latest_candidate().unwrap();
+    let history = serde_json::to_string(&checkpoint.state().history).unwrap();
+    assert_eq!(
+        history
+            .matches("\"reason\":\"browser_arguments_invalid\"")
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn real_run_projects_a_browser_screenshot_larger_than_structured_result_limit() {
     use crate::{
         run::RunOverrides,
@@ -1377,6 +1477,65 @@ async fn screenshot_ack_keeps_dispatch_evidence_if_takeover_blocks_verification(
     assert_eq!(result.dispatch, Dispatch::Dispatched);
     assert_eq!(result.value["reason"], "human_control");
     assert!(result.jpeg.is_none());
+    fixture.abort();
+}
+
+#[tokio::test]
+async fn replacement_screenshot_retires_visual_action_during_approval() {
+    let (transport, commands, replies) = carrier(None);
+    let source = Source::new(transport);
+    source.ready.notify_one();
+    let scope = BrowserScope::new(BrowserRuntime::new(source), TabAccess::Global, vec![]);
+    let run = BrowserRun::new(Arc::new(fixture_catalog(&scope)), "fixture".into());
+    let (sent, mut captures) = mpsc::channel(2);
+    let fixture = tokio::spawn(upload_responder(commands, replies.clone(), sent));
+    let remote = tokio::spawn(async move {
+        for _ in 0..2 {
+            let command = captures.recv().await.unwrap();
+            assert_eq!(command["method"], "Page.captureScreenshot");
+            acknowledge(&replies, &command, json!({"data":"/9j/"})).await;
+        }
+        captures
+    });
+    let capture = || {
+        run.execute(
+            BrowserTool::Screenshot,
+            json!({"visual_action":true}),
+            CancellationToken::new(),
+            None,
+            CallPolicy::default(),
+        )
+    };
+    let first = capture().await;
+    let screenshot = first.value["screenshot"].as_str().unwrap();
+    let approving = Arc::new(Notify::new());
+    let updated = Arc::new(Notify::new());
+    let approve = Arc::new({
+        let (approving, updated) = (approving.clone(), updated.clone());
+        move |_, _, _| {
+            approving.notify_one();
+            let updated = updated.clone();
+            Box::pin(async move {
+                updated.notified().await;
+                true
+            }) as BoxFuture<'static, bool>
+        }
+    });
+    let click = run.execute(BrowserTool::Act, json!({"action":{"kind":"click","target":{"kind":"visual","screenshot":screenshot,"x":0.5,"y":0.5}}}), CancellationToken::new(), None, CallPolicy {approve: Some(approve), ..CallPolicy::default()});
+    let replace = async {
+        approving.notified().await;
+        let next = capture().await;
+        assert_ne!(next.value["screenshot"].as_str().unwrap(), screenshot);
+        updated.notify_one();
+    };
+    let (result, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(click, replace)
+    }))
+    .await
+    .unwrap();
+    assert_eq!(result.dispatch, Dispatch::NotDispatched);
+    assert_eq!(result.value["reason"], "screenshot_unavailable");
+    assert!(remote.await.unwrap().try_recv().is_err());
     fixture.abort();
 }
 

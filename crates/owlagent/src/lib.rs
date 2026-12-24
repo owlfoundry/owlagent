@@ -1,8 +1,12 @@
 //! Facade for the OwlAgent SDK and process-local harness.
 //!
-//! The `stream-protocol` and `envd-client` features expose optional boundaries.
-//! The `docker` and `e2b` features enable native fixed-target execution through `harness`.
-//! The `full` feature includes all of these along with model OAuth and realtime support.
+//! `browser` enables Host-scoped CDP tools; add `envd-client` to bridge an accepted Envd
+//! CDP tunnel. `envd-client` also enables the Envd environment execution source. `docker`
+//! and `e2b` enable their respective fixed-target execution sources.
+//!
+//! `realtime` enables duplex model sessions and Live Desktop. Combine it with `stream-protocol`
+//! for AG-UI `CUSTOM` desktop overlay projection. The general AG-UI observer and display
+//! projection are reserved. `full` enables these integrations plus model OAuth.
 
 pub use owlagent_core as core;
 #[cfg(feature = "envd-client")]
@@ -42,6 +46,8 @@ mod tests {
     #[cfg(feature = "envd-client")]
     #[test]
     fn envd_feature_exposes_the_same_protocol_at_both_boundaries() {
+        fn assert_execution_source<S: super::harness::environment::EnvironmentSource>() {}
+        assert_execution_source::<super::harness::environment::envd::Envd>();
         assert_eq!(
             super::envd_client::EIP_VERSION,
             super::harness::environment::envd::EIP_VERSION

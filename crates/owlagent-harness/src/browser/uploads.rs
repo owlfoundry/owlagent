@@ -1,17 +1,26 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::BrowserError;
+use super::{
+    BrowserError,
+    catalog::DispatchScope,
+    cdp::Admission,
+    tools::{Current, bounded},
+};
 
 /// Host checks exact browser-host paths and the receiving page's origin. The
 /// Host does not resolve these inputs through an Environment filesystem.
@@ -71,12 +80,206 @@ impl Default for BrowserFilePolicy {
     }
 }
 
-pub(super) fn absolute_path(path: &str) -> bool {
+fn absolute_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     !path.contains('\0')
         && !path.starts_with("//")
         && (path.starts_with('/')
             || matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()))
+}
+
+pub(super) fn host_paths(
+    policy: &BrowserFilePolicy,
+    args: &Value,
+    origin: &str,
+) -> Result<(Arc<dyn BrowserHostFileAccess>, Vec<String>), BrowserError> {
+    let BrowserFilePolicy::BrowserHostPaths(Some(access)) = policy else {
+        return Err(BrowserError::refused("browser_upload_source_invalid"));
+    };
+    let paths = args["paths"]
+        .as_array()
+        .ok_or_else(|| BrowserError::refused("browser_upload_source_invalid"))?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if origin.is_empty()
+        || origin == "null"
+        || paths.iter().any(|path| !absolute_path(path))
+        || !access.allows(origin, &paths)
+    {
+        return Err(BrowserError::refused("browser_upload_denied"));
+    }
+    Ok((access.clone(), paths))
+}
+
+pub(crate) type Load =
+    Box<dyn FnOnce(Current) -> BoxFuture<'static, Result<Vec<UploadObject>, BrowserError>> + Send>;
+pub(crate) type PlanObjects = dyn Fn(Vec<String>, String) -> BoxFuture<'static, Result<PreparedObjects, BrowserError>>
+    + Send
+    + Sync;
+
+pub(crate) struct PreparedObjects {
+    pub evidence: Value,
+    pub current: Current,
+    pub load: Load,
+}
+
+pub(super) struct UploadPlan {
+    adapter: Arc<dyn StagingAdapter>,
+    objects: Vec<String>,
+    prepared: PreparedObjects,
+}
+
+pub(super) async fn prepare_upload(
+    call: &DispatchScope,
+    policy: &BrowserFilePolicy,
+    args: &Value,
+    origin: &str,
+    plan_objects: Option<&PlanObjects>,
+    target: &mut Value,
+) -> Result<Option<UploadPlan>, BrowserError> {
+    let Some(objects) = args["objects"].as_array() else {
+        host_paths(policy, args, origin)?;
+        return Ok(None);
+    };
+    let BrowserFilePolicy::StagedObjects(adapter) = policy else {
+        return Err(BrowserError::refused("browser_upload_source_invalid"));
+    };
+    let objects = objects
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let planner = plan_objects
+        .filter(|_| !origin.is_empty() && origin != "null" && adapter.allows(origin, &objects))
+        .ok_or_else(|| BrowserError::refused("browser_upload_denied"))?;
+    let mut prepared = bounded(call, planner(objects.clone(), origin.to_owned())).await??;
+    target["objects"] = prepared.evidence.take();
+    Ok(Some(UploadPlan {
+        adapter: adapter.clone(),
+        objects,
+        prepared,
+    }))
+}
+
+impl UploadPlan {
+    pub(super) async fn stage(
+        self,
+        call: &DispatchScope,
+        origin: String,
+        target_current: Current,
+    ) -> Result<Staged, BrowserError> {
+        let Self {
+            adapter,
+            objects,
+            prepared,
+        } = self;
+        let objects: Arc<[String]> = objects.into();
+        let PreparedObjects { current, load, .. } = prepared;
+        let check: Current = Arc::new({
+            let (adapter, objects, current) = (adapter.clone(), objects.clone(), current.clone());
+            move || target_current() && current() && adapter.allows(&origin, &objects)
+        });
+        let denied = || BrowserError::refused("browser_upload_denied");
+        if !check() {
+            return Err(denied());
+        }
+        let bytes = bounded(call, load(check.clone())).await??;
+        bytes.iter().try_for_each(UploadObject::validate)?;
+        let count = bytes.len();
+        let leases = call.scope.uploads.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Transfer cleanup to the scope even if staging outlives the caller.
+        tokio::spawn(async move {
+            if !check() {
+                let _ = tx.send(Err(denied()));
+                return;
+            }
+            let result = adapter.stage(bytes).await.map(|staged| {
+                let paths = staged.browser_host_paths.clone();
+                let id = leases.retain(staged);
+                Staged {
+                    id,
+                    paths,
+                    current,
+                    adapter,
+                    objects,
+                    leases,
+                    possibly_sent: Arc::default(),
+                }
+            });
+            let _ = tx.send(result);
+        });
+        let staged = bounded(call, rx)
+            .await?
+            .map_err(|_| BrowserError::refused("browser_staging_unavailable"))??;
+        if staged.paths.len() != count || staged.paths.iter().any(|path| !absolute_path(path)) {
+            return Err(BrowserError::refused("browser_staging_invalid"));
+        }
+        Ok(staged)
+    }
+}
+
+pub(super) struct Staged {
+    id: Uuid,
+    paths: Vec<String>,
+    current: Current,
+    adapter: Arc<dyn StagingAdapter>,
+    objects: Arc<[String]>,
+    leases: Arc<UploadLeases>,
+    possibly_sent: Arc<AtomicBool>,
+}
+
+impl Staged {
+    pub(super) fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    pub(super) fn admit(&self, origin: String) -> Admission {
+        let Self {
+            id,
+            current,
+            adapter,
+            objects,
+            leases,
+            possibly_sent,
+            ..
+        } = self;
+        let id = *id;
+        let (current, adapter, objects, leases, sent) = (
+            current.clone(),
+            adapter.clone(),
+            objects.clone(),
+            leases.clone(),
+            possibly_sent.clone(),
+        );
+        Box::new(move |send| {
+            if !current() || !adapter.allows(&origin, &objects) {
+                return Err(BrowserError::refused("browser_upload_denied"));
+            }
+            leases.commit(id, || {
+                sent.store(true, Ordering::Release);
+                send()
+            })
+        })
+    }
+
+    pub(super) fn not_sent(&self) {
+        self.possibly_sent.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.possibly_sent.load(Ordering::Acquire) {
+            let leases = self.leases.clone();
+            let id = self.id;
+            tokio::spawn(async move {
+                let _ = leases.release(id).await;
+            });
+        }
+    }
 }
 
 #[derive(Default)]

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -21,7 +21,7 @@ use super::{
     Dispatch, JPEG_BYTES, REQUEST_BYTES, RESULT_BYTES,
     catalog::{CleanupMode, CommandTarget, DispatchScope},
     scope::{DocumentTarget, FrameTarget, InputCleanup, Page, PendingDialog},
-    uploads::absolute_path,
+    uploads::{PlanObjects, Staged, host_paths, prepare_upload},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -74,11 +74,17 @@ impl BrowserTool {
         }
     }
 
+    pub(crate) fn schema(self) -> &'static Value {
+        static SCHEMAS: [OnceLock<Value>; BrowserTool::ALL.len()] =
+            [const { OnceLock::new() }; BrowserTool::ALL.len()];
+        SCHEMAS[self as usize].get_or_init(|| self.build_schema())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the advertised tool schemas share one closed field vocabulary"
     )]
-    pub(crate) fn schema(self) -> Value {
+    fn build_schema(self) -> Value {
         fn variants(tag: &str, variants: &[(&str, &[(&str, Kind)])]) -> Value {
             json!({"oneOf": variants.iter().map(|(variant, fields)| {
                 let mut schema = shape(fields);
@@ -167,7 +173,6 @@ impl BrowserTool {
                         ),
                     ],
                 );
-                outer["properties"]["action"] = choices;
                 let target = variants(
                     "kind",
                     &[
@@ -191,14 +196,9 @@ impl BrowserTool {
                         ),
                     ],
                 );
-                for action in outer["properties"]["action"]["oneOf"]
-                    .as_array_mut()
-                    .expect("action variants")
-                {
-                    if action["properties"].get("target").is_some() {
-                        action["properties"]["target"] = target.clone();
-                    }
-                }
+                outer["properties"]["action"] = json!({
+                    "type":"object", "properties":{"target":target}, "oneOf":choices["oneOf"],
+                });
                 outer
             }
             Self::Wait => {
@@ -283,10 +283,10 @@ impl BrowserTool {
     }
 
     pub(crate) fn validate(self, args: &Value) -> Result<(), BrowserError> {
-        if args.to_string().len() > REQUEST_BYTES {
+        if crate::json_size::compact_bytes(args, REQUEST_BYTES).is_none() {
             return Err(BrowserError::refused("browser_request_limit"));
         }
-        if !valid(&self.schema(), args) {
+        if !valid(self.schema(), args) {
             return Err(BrowserError::refused("browser_arguments_invalid"));
         }
         match self {
@@ -314,6 +314,57 @@ impl BrowserTool {
                     && (args.get("paths").is_some() == args.get("objects").is_some()) =>
             {
                 Err(BrowserError::refused("browser_arguments_invalid"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // These local refusals retain browser dispatch evidence, independently of schema correction.
+    fn preflight(self, args: &Value) -> Result<(), BrowserError> {
+        match self {
+            Self::Read
+                if !matches!(
+                    args["kind"].as_str().unwrap_or("text"),
+                    "text" | "links" | "tables" | "forms"
+                ) =>
+            {
+                Err(refused("browser_arguments_invalid"))
+            }
+            Self::Act => {
+                let action = &args["action"];
+                let kind = string(action, "kind");
+                let button = action["button"].as_str().unwrap_or("left");
+                let count = action["count"].as_u64().unwrap_or(1);
+                if !matches!(button, "left" | "right" | "middle")
+                    || !(1..=2).contains(&count)
+                    || action["target"]["kind"] == "visual"
+                        && (!matches!(kind, "click" | "hover") || count != 1)
+                    || kind == "select"
+                        && !matches!(action["by"].as_str().unwrap_or("value"), "value" | "label")
+                {
+                    return Err(refused("browser_arguments_invalid"));
+                }
+                Ok(())
+            }
+            Self::Wait
+                if args["condition"]["kind"] == "element"
+                    && !matches!(
+                        args["condition"]["state"].as_str().unwrap_or("visible"),
+                        "visible" | "hidden" | "enabled" | "disabled" | "checked" | "unchecked"
+                    ) =>
+            {
+                Err(refused("browser_arguments_invalid"))
+            }
+            Self::Navigate if args["action"] == "goto" => allowed_url(string(args, "url")),
+            Self::Tabs if args["action"] == "new" => {
+                allowed_url(args["url"].as_str().unwrap_or("about:blank"))
+            }
+            Self::Screenshot
+                if args
+                    .get("clip")
+                    .is_some_and(|clip| Rect::parse(clip).is_none()) =>
+            {
+                Err(refused("browser_clip_invalid"))
             }
             _ => Ok(()),
         }
@@ -360,12 +411,16 @@ fn shape(fields: &[(&str, Kind)]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 fn valid(schema: &Value, value: &Value) -> bool {
-    if let Some(variants) = schema["oneOf"].as_array() {
-        return variants
+    let variants = schema["oneOf"].as_array();
+    if variants.is_some_and(|variants| {
+        variants
             .iter()
             .filter(|schema| valid(schema, value))
+            .take(2)
             .count()
-            == 1;
+            != 1
+    }) {
+        return false;
     }
     if let Some(expected) = schema.get("const") {
         return value == expected;
@@ -398,7 +453,7 @@ fn valid(schema: &Value, value: &Value) -> bool {
                     .as_f64()
                     .is_none_or(|min| number > min)
         }),
-        _ => false,
+        _ => variants.is_some(),
     }
 }
 
@@ -424,14 +479,17 @@ impl BrowserOutput {
     fn ok(body: Value) -> Self {
         Self::new(body, Dispatch::Dispatched)
     }
+    fn member(key: &'static str, value: Value) -> Self {
+        Self::ok(Value::Object(Map::from_iter([(key.into(), value)])))
+    }
     fn local(body: Value) -> Self {
         Self::new(body, Dispatch::NotDispatched)
     }
     fn new(body: Value, dispatch: Dispatch) -> Self {
-        let mut value = body
-            .as_object()
-            .cloned()
-            .unwrap_or_else(|| Map::from_iter([("value".into(), body)]));
+        let mut value = match body {
+            Value::Object(object) => object,
+            value => Map::from_iter([("value".into(), value)]),
+        };
         value.insert("dispatch".into(), json!(dispatch));
         value.entry("verification").or_insert(json!("unverified"));
         Self {
@@ -529,9 +587,10 @@ struct Stamp {
 }
 impl Stamp {
     fn new(page: Arc<Page>, epoch: u64) -> Self {
+        let (document, observations) = page.observation_revisions();
         Self {
-            document: page.revision(),
-            observations: page.observations(),
+            document,
+            observations,
             frame: None,
             visual: None,
             page,
@@ -555,16 +614,12 @@ impl Stamp {
     fn matches(&self, page: &Arc<Page>, epoch: u64) -> bool {
         self.epoch == epoch
             && Arc::ptr_eq(&self.page, page)
-            && page.live()
-            && self.document == page.revision()
-            && self.observations == page.observations()
-            && self
-                .visual
-                .is_none_or(|revision| page.visual_revision() == revision)
-            && self
-                .frame
-                .as_ref()
-                .is_none_or(|(frame, observed)| page.frame_observations(frame) == Some(*observed))
+            && page.matches_observation(
+                self.document,
+                self.observations,
+                self.visual,
+                self.frame.as_ref(),
+            )
     }
 }
 
@@ -659,14 +714,6 @@ pub(crate) trait BrowserObservation: Send {
 pub(crate) type Approve =
     dyn Fn(BrowserTool, Value, Value) -> BoxFuture<'static, bool> + Send + Sync;
 pub(crate) type Current = Arc<dyn Fn() -> bool + Send + Sync>;
-pub(crate) type Load = Box<
-    dyn FnOnce(Current) -> BoxFuture<'static, Result<Vec<super::UploadObject>, BrowserError>>
-        + Send,
->;
-pub(crate) type PlanObjects = dyn Fn(Vec<String>, String) -> BoxFuture<'static, Result<PreparedObjects, BrowserError>>
-    + Send
-    + Sync;
-
 pub(crate) struct EffectPlan {
     pub arguments: Value,
     pub target: Value,
@@ -690,12 +737,6 @@ impl EffectFence {
             Err(refused("browser_effect_not_authorized"))
         }
     }
-}
-
-pub(crate) struct PreparedObjects {
-    pub evidence: Value,
-    pub current: Current,
-    pub load: Load,
 }
 
 #[derive(Default)]
@@ -727,12 +768,7 @@ struct WaitTarget {
 
 impl WaitTarget {
     fn check(&self, page: &Arc<Page>) -> Result<(), BrowserError> {
-        if !Arc::ptr_eq(page, &self.page)
-            || !page.matches_document(&self.document, self.frame.is_some())
-            || self
-                .frame
-                .as_ref()
-                .is_some_and(|frame| page.frame_observations(frame).is_none())
+        if !Arc::ptr_eq(page, &self.page) || !page.matches_wait(&self.document, self.frame.as_ref())
         {
             return Err(refused("reference_unavailable"));
         }
@@ -837,6 +873,7 @@ impl BrowserRun {
             .clone()
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute(
         &self,
         kind: BrowserTool,
@@ -845,9 +882,27 @@ impl BrowserRun {
         wait: Option<&dyn BrowserWait>,
         policy: CallPolicy,
     ) -> BrowserOutput {
-        let outcome = self.invoke(kind, &args, cancel, wait, policy).await;
+        if let Err(error) = kind.validate(&args) {
+            return BrowserOutput::failure(error);
+        }
+        self.execute_validated(kind, &args, cancel, wait, policy)
+            .await
+    }
+
+    pub(crate) async fn execute_validated(
+        &self,
+        kind: BrowserTool,
+        args: &Value,
+        cancel: CancellationToken,
+        wait: Option<&dyn BrowserWait>,
+        policy: CallPolicy,
+    ) -> BrowserOutput {
+        if let Err(error) = kind.preflight(args) {
+            return BrowserOutput::failure(error);
+        }
+        let outcome = self.invoke(kind, args, cancel, wait, policy).await;
         let result = outcome.unwrap_or_else(BrowserOutput::failure);
-        if result.value.to_string().len() > RESULT_BYTES {
+        if crate::json_size::compact_bytes(&result.value, RESULT_BYTES).is_none() {
             return BrowserOutput::failure(BrowserError {
                 reason: "browser_result_limit",
                 dispatch: result.dispatch,
@@ -864,7 +919,6 @@ impl BrowserRun {
         wait: Option<&dyn BrowserWait>,
         policy: CallPolicy,
     ) -> Result<BrowserOutput, BrowserError> {
-        kind.validate(args)?;
         let binding = self.catalog.select(args["browser"].as_str())?;
         if !binding.supports(kind, false) {
             return Err(refused("browser_tool_unavailable"));
@@ -988,7 +1042,7 @@ impl BrowserRun {
             }
         }
         if kind == BrowserTool::Tabs {
-            let mut fingerprint = json!({"runtime":runtime.id.to_string(),"scope":scope.id.to_string(),"control_epoch":call.epoch});
+            let mut fingerprint = fingerprint(&call, json!({}));
             let target = if let Some(handle) = args["tab"].as_str() {
                 let page = tab_page(lane, &call, handle)?;
                 let _page = lock_in_epoch(&page.lane, &call).await?;
@@ -1043,7 +1097,7 @@ impl BrowserRun {
         }
         ensure_live().await?;
         if kind == BrowserTool::Files && args["action"] == "downloads" {
-            let target = json!({"runtime":runtime.id.to_string(),"scope":scope.id.to_string(),"control_epoch":call.epoch});
+            let target = fingerprint(&call, json!({}));
             drop(binding_lane);
             call.effect = begin_effect(&call, policy, kind, args, target, frontier_started).await?;
             let _binding = lock_in_epoch(&lane.serial, &call).await?;
@@ -1145,16 +1199,17 @@ impl BrowserRun {
             let WaitTarget {
                 document, frame, ..
             } = target.clone();
-            let target = json!({"runtime":runtime.id.to_string(),"scope":scope.id.to_string(),"control_epoch":call.epoch,
-                "page":page.id,"page_session":document.session,"document":document.revision,"origin":document.origin,
+            let target = fingerprint(
+                &call,
+                json!({"page":page.id,"page_session":document.session,"document":document.revision,"origin":document.origin,
                 "main_document":document.main_document.map(|document| document.to_string()),
                 "frame":frame.as_ref().map(|frame| &frame.id), "frame_session":frame.as_ref().map(|frame| &frame.session),
-                "frame_document":frame.as_ref().map(|frame| frame.document.to_string())});
+                "frame_document":frame.as_ref().map(|frame| frame.document.to_string())}),
+            );
             drop((page_lane, binding_lane));
             call.effect = begin_effect(&call, policy, kind, args, target, frontier_started).await?;
             call.consume_reads = true;
-            let _binding = lock_in_epoch(&lane.serial, &call).await?;
-            let _page = lock_in_epoch(&page.lane, &call).await?;
+            let _lanes = lock_page_lanes(lane, &page, &call).await?;
             let page_call = PageCall {
                 call: &call,
                 page: page.clone(),
@@ -1165,32 +1220,35 @@ impl BrowserRun {
             };
             return poll(page_call, lane, args, *wait).await;
         }
-        let mut normalized = args.clone();
+        let action_target = if kind == BrowserTool::Act {
+            resolve_action_target(&page_call, lane, &args["action"]).await?
+        } else {
+            None
+        };
         let focus_only = kind == BrowserTool::Act
             && args["action"]["kind"] == "press"
             && args["action"]["target"].is_null();
         let mut staged = None;
         let mut bound_frame = None;
-        let mut _approved_binding = None;
-        let mut _approved_page = None;
-        if policy.approve.is_some()
+        let lanes = (binding_lane, page_lane);
+        let _lanes = if policy.approve.is_some()
             || policy.begin_effect.is_some()
             || kind == BrowserTool::Files && args.get("objects").is_some()
         {
             let stamp = Stamp::new(page.clone(), call.epoch);
-            let action_target = args.pointer("/action/target");
-            let fixed_element = if focus_only {
-                Some(focused_element(&page_call).await?)
-            } else if let Some(target) = action_target.filter(|target| target["kind"] != "visual") {
-                Some(page_call.element(lane, target).await?)
-            } else if let Some(reference) = args["ref"].as_str() {
-                Some(
-                    page_call
-                        .element(lane, &json!({"kind":"ref","ref":reference}))
-                        .await?,
-                )
-            } else {
-                None
+            let fixed_element = match action_target.as_ref() {
+                Some(ActionTarget::Element(element)) => Some(element.clone()),
+                _ => {
+                    if let Some(reference) = args["ref"].as_str() {
+                        Some(
+                            page_call
+                                .element(lane, &json!({"kind":"ref","ref":reference}))
+                                .await?,
+                        )
+                    } else {
+                        None
+                    }
+                }
             };
             let mut stamp = fixed_element.as_ref().map_or_else(
                 || {
@@ -1214,23 +1272,17 @@ impl BrowserRun {
                 None => page.origin(),
             };
             let origin = current_origin();
-            let mut target = json!({
-                "runtime":runtime.id.to_string(), "scope":scope.id.to_string(), "control_epoch":call.epoch,
-                "page":page.id, "page_session":session, "document":stamp.document, "origin":origin,
-                "node":fixed_element.as_ref().map(|element| element.node), "frame":frame.map(|frame| &frame.id),
-                "frame_session":frame.map(|frame| &frame.session), "frame_document":frame.map(|frame| frame.document.to_string()),
-                "dialog":pending_dialog.as_ref().map(|dialog| dialog.id.to_string()),
-            });
-            if let Some(visual) = action_target.filter(|target| target["kind"] == "visual") {
-                let screenshot = lane
-                    .refs
-                    .lock()
-                    .expect("browser refs lock")
-                    .screenshots
-                    .get(string(visual, "screenshot"))
-                    .map(|entry| entry.value.clone())
-                    .ok_or_else(|| refused("screenshot_unavailable"))?;
-                stamp = screenshot.stamp;
+            let mut target = fingerprint(
+                &call,
+                json!({
+                    "page":page.id, "page_session":session, "document":stamp.document, "origin":origin,
+                    "node":fixed_element.as_ref().map(|element| element.node), "frame":frame.map(|frame| &frame.id),
+                    "frame_session":frame.map(|frame| &frame.session), "frame_document":frame.map(|frame| frame.document.to_string()),
+                    "dialog":pending_dialog.as_ref().map(|dialog| dialog.id.to_string()),
+                }),
+            );
+            if let Some(ActionTarget::Visual(screenshot)) = &action_target {
+                stamp = screenshot.stamp.clone();
                 target["geometry"] = json!({"viewport":screenshot.viewport,"clip":screenshot.clip,"visual_revision":stamp.visual});
             }
             if kind == BrowserTool::Files {
@@ -1241,49 +1293,30 @@ impl BrowserRun {
                     return Err(refused("browser_file_input_unavailable"));
                 }
             }
-            drop(page_lane);
-            drop(binding_lane);
+            drop(lanes);
             let origin = origin.unwrap_or_default();
             let same_origin = || current_origin().unwrap_or_default() == origin;
-            let objects = args["objects"].as_array().map(|objects| {
-                objects
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            });
-            let mut plan = None;
-            if let Some(objects) = &objects {
-                let BrowserFilePolicy::StagedObjects(adapter) = &binding.files else {
-                    return Err(refused("browser_upload_source_invalid"));
-                };
-                let planner = policy
-                    .plan_objects
-                    .as_ref()
-                    .filter(|_| {
-                        !origin.is_empty() && origin != "null" && adapter.allows(&origin, objects)
-                    })
-                    .ok_or_else(|| refused("browser_upload_denied"))?;
-                let prepared = bounded(&call, planner(objects.clone(), origin.clone())).await??;
-                target["objects"] = prepared.evidence.clone();
-                plan = Some(prepared);
-            } else if kind == BrowserTool::Files {
-                host_paths(&binding.files, args, &origin)?;
-            }
+            let plan = if kind == BrowserTool::Files {
+                prepare_upload(
+                    &call,
+                    &binding.files,
+                    args,
+                    &origin,
+                    policy.plan_objects.as_deref(),
+                    &mut target,
+                )
+                .await?
+            } else {
+                None
+            };
             call.effect = begin_effect(&call, policy, kind, args, target, frontier_started).await?;
             if let Some(plan) = plan {
-                let BrowserFilePolicy::StagedObjects(adapter) = &binding.files else {
-                    unreachable!("planned staged upload");
-                };
                 let check: Current = {
                     let stamp = stamp.clone();
                     let page = page.clone();
                     let call = call.clone();
                     let origin = origin.clone();
                     let frame = frame_origin.clone();
-                    let adapter = adapter.clone();
-                    let objects = objects.expect("planned staged sources");
-                    let source_current = plan.current.clone();
                     Arc::new(move || {
                         let control = call.runtime.control.current();
                         !call.cancel.is_cancelled()
@@ -1297,56 +1330,12 @@ impl BrowserRun {
                                 .as_deref()
                                 == Some(origin.as_str())
                             && call.authorize.as_ref().is_none_or(|authorize| authorize())
-                            && source_current()
-                            && adapter.allows(&origin, &objects)
                             && call.check_effect(false).is_ok()
                     })
                 };
-                if !check() {
-                    return Err(refused("browser_upload_denied"));
-                }
-                let bytes = bounded(&call, (plan.load)(check.clone())).await??;
-                for object in &bytes {
-                    object.validate()?;
-                }
-                let count = bytes.len();
-                let adapter = adapter.clone();
-                let leases = scope.uploads.clone();
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                // Staging can finish after the caller leaves. Transfer cleanup to
-                // the Host scope before handing any result back to the waiter.
-                tokio::spawn(async move {
-                    if !check() {
-                        let _ = tx.send(Err(refused("browser_upload_denied")));
-                        return;
-                    }
-                    let result = adapter.stage(bytes).await.map(|staged| {
-                        let paths = staged.browser_host_paths.clone();
-                        let id = leases.retain(staged);
-                        Staged {
-                            id,
-                            paths,
-                            current: plan.current,
-                            leases,
-                            possibly_sent: Arc::default(),
-                        }
-                    });
-                    let _ = tx.send(result);
-                });
-                staged = Some(
-                    bounded(&call, rx)
-                        .await?
-                        .map_err(|_| refused("browser_staging_unavailable"))??,
-                );
-                if staged.as_ref().is_some_and(|lease| {
-                    lease.paths.len() != count
-                        || lease.paths.iter().any(|path| !absolute_path(path))
-                }) {
-                    return Err(refused("browser_staging_invalid"));
-                }
+                staged = Some(plan.stage(&call, origin.clone(), check).await?);
             }
-            _approved_binding = Some(lock_in_epoch(&lane.serial, &call).await?);
-            _approved_page = Some(lock_in_epoch(&page.lane, &call).await?);
+            let lanes = lock_page_lanes(lane, &page, &call).await?;
             if !stamp.matches(&page, runtime.control.current().epoch)
                 || !same_origin()
                 || !scope.visible(&page)
@@ -1359,15 +1348,10 @@ impl BrowserRun {
             {
                 return Err(refused("reference_unavailable"));
             }
-            if let Some(element) = fixed_element.filter(|_| action_target.is_some() || focus_only) {
-                let reference = lane
-                    .refs
-                    .lock()
-                    .expect("browser refs lock")
-                    .element(element);
-                normalized["action"]["target"] = json!({"kind":"ref","ref":reference});
-            }
-        }
+            lanes
+        } else {
+            lanes
+        };
         call.consume_reads = matches!(
             kind,
             BrowserTool::Observe | BrowserTool::Read | BrowserTool::Wait | BrowserTool::Screenshot
@@ -1380,11 +1364,12 @@ impl BrowserRun {
             bound_document: None,
             bound_frame,
         };
-        let args = &normalized;
         match kind {
             BrowserTool::Observe | BrowserTool::Read => inspect(&page_call, lane, kind, args).await,
             BrowserTool::Wait => unreachable!("polling has its own bound effect"),
-            BrowserTool::Act => act(&page_call, lane, &args["action"], focus_only).await,
+            BrowserTool::Act => {
+                act(&page_call, lane, &args["action"], action_target, focus_only).await
+            }
             BrowserTool::Navigate => navigate(&page_call, args).await,
             BrowserTool::Dialog if inspecting_dialog => page_call.call.local(|| {
                 if !scope.visible(&page) {
@@ -1412,11 +1397,18 @@ impl BrowserRun {
             BrowserTool::Js => page_call
                 .evaluate(0, string(args, "expression"), true)
                 .await
-                .map(|value| BrowserOutput::ok(json!({"value":value}))),
+                .map(|value| BrowserOutput::member("value", value)),
             BrowserTool::Cdp => raw(&page_call, args, pending_dialog.as_ref()).await,
             BrowserTool::Tabs => unreachable!("tabs handled before page selection"),
         }
     }
+}
+
+fn fingerprint(call: &DispatchScope, mut fields: Value) -> Value {
+    fields["runtime"] = json!(call.runtime.id.to_string());
+    fields["scope"] = json!(call.scope.id.to_string());
+    fields["control_epoch"] = json!(call.epoch);
+    fields
 }
 
 async fn begin_effect(
@@ -1452,7 +1444,7 @@ async fn begin_effect(
     .map(|effect| Some(Arc::new(effect)))
 }
 
-async fn bounded<T>(
+pub(super) async fn bounded<T>(
     call: &DispatchScope,
     work: impl std::future::Future<Output = T>,
 ) -> Result<T, BrowserError> {
@@ -1476,25 +1468,6 @@ async fn review(
         Ok(())
     } else {
         Err(refused("browser_approval_denied"))
-    }
-}
-
-struct Staged {
-    id: Uuid,
-    paths: Vec<String>,
-    current: Current,
-    leases: Arc<super::uploads::UploadLeases>,
-    possibly_sent: Arc<AtomicBool>,
-}
-impl Drop for Staged {
-    fn drop(&mut self) {
-        if !self.possibly_sent.load(Ordering::Acquire) {
-            let leases = self.leases.clone();
-            let id = self.id;
-            tokio::spawn(async move {
-                let _ = leases.release(id).await;
-            });
-        }
     }
 }
 
@@ -1522,6 +1495,22 @@ async fn lock_in_epoch<'a>(
         error = epoch_changed(call, &mut control) => Err(error),
         result = lock(lane, call.deadline, &call.cancel, &call.scope.closed) => result,
     }
+}
+
+async fn lock_page_lanes<'a>(
+    lane: &'a Lane,
+    page: &'a Page,
+    call: &DispatchScope,
+) -> Result<
+    (
+        tokio::sync::MutexGuard<'a, ()>,
+        tokio::sync::MutexGuard<'a, ()>,
+    ),
+    BrowserError,
+> {
+    let binding = lock_in_epoch(&lane.serial, call).await?;
+    let page = lock_in_epoch(&page.lane, call).await?;
+    Ok((binding, page))
 }
 
 async fn lock<'a>(
@@ -1575,7 +1564,6 @@ async fn tabs(
         }
         "new" => {
             let url = args["url"].as_str().unwrap_or("about:blank");
-            allowed_url(url)?;
             let page = scope.create(call, url).await?;
             let tab = lane
                 .refs
@@ -1766,16 +1754,17 @@ impl PageCall<'_> {
         } else {
             params["contextId"] = json!(self.isolated_world(&target).await?);
         }
-        let response = self
+        let mut response = self
             .send_to(Some(&target), "Runtime.evaluate", params, mutate)
             .await?;
         if !mutate || response.get("exceptionDetails").is_some() {
-            return runtime_value(&response);
+            return runtime_value(response);
         }
-        let remote = &response["result"];
-        let parsed = strict_json(&remote["deepSerializedValue"], 32)
+        let parsed = response
+            .pointer_mut("/result/deepSerializedValue")
+            .and_then(|value| strict_json(value.take(), 32))
             .ok_or_else(|| BrowserError::dispatched("browser_non_json_result"));
-        if let Some(id) = remote["objectId"].as_str() {
+        if let Some(id) = response["result"]["objectId"].as_str() {
             let _ = self
                 .send_to(
                     Some(&target),
@@ -1797,11 +1786,7 @@ impl PageCall<'_> {
                 false,
             )
             .await?;
-        result
-            .get("nodes")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| BrowserError::dispatched("browser_cdp_invalid_message"))
+        ax_nodes(result).ok_or_else(|| BrowserError::dispatched("browser_cdp_invalid_message"))
     }
 
     async fn element(&self, lane: &Lane, target: &Value) -> Result<Element, BrowserError> {
@@ -1879,48 +1864,44 @@ impl PageCall<'_> {
                 false,
             )
             .await;
-        runtime_value(&result?)
+        runtime_value(result?)
     }
 }
 
-fn runtime_value(result: &Value) -> Result<Value, BrowserError> {
+fn runtime_value(mut result: Value) -> Result<Value, BrowserError> {
     if result.get("exceptionDetails").is_some() {
         return Err(BrowserError::dispatched("browser_js_failed"));
     }
-    let remote = &result["result"];
-    if remote.get("unserializableValue").is_some() {
-        return Err(BrowserError::dispatched("browser_non_json_result"));
-    }
+    let remote = result.get_mut("result").and_then(Value::as_object_mut);
     remote
-        .get("value")
-        .cloned()
+        .filter(|remote| !remote.contains_key("unserializableValue"))
+        .and_then(|remote| remote.remove("value"))
         .ok_or_else(|| BrowserError::dispatched("browser_non_json_result"))
 }
 
-fn strict_json(node: &Value, depth: usize) -> Option<Value> {
-    let value = &node["value"];
-    Some(match node["type"].as_str()? {
-        "null" => Value::Null,
-        "number" if value.is_number() => value.clone(),
-        "boolean" if value.is_boolean() => value.clone(),
-        "string" if value.is_string() => value.clone(),
-        "array" if depth > 0 => Value::Array(
-            value
-                .as_array()?
-                .iter()
+fn strict_json(mut node: Value, depth: usize) -> Option<Value> {
+    let value = node.get_mut("value").map_or(Value::Null, Value::take);
+    Some(match (node["type"].as_str()?, value) {
+        ("null", _) => Value::Null,
+        ("number", value @ Value::Number(_))
+        | ("boolean", value @ Value::Bool(_))
+        | ("string", value @ Value::String(_)) => value,
+        ("array", Value::Array(nodes)) if depth > 0 => Value::Array(
+            nodes
+                .into_iter()
                 .map(|node| strict_json(node, depth - 1))
                 .collect::<Option<_>>()?,
         ),
-        "object" if depth > 0 => {
+        ("object", Value::Array(pairs)) if depth > 0 => {
             let mut out = Map::new();
-            for pair in value.as_array()? {
-                let [key, node] = pair.as_array()?.as_slice() else {
+            for pair in pairs {
+                let Value::Array(pair) = pair else {
                     return None;
                 };
-                if out
-                    .insert(key.as_str()?.to_owned(), strict_json(node, depth - 1)?)
-                    .is_some()
-                {
+                let [Value::String(key), node]: [Value; 2] = pair.try_into().ok()? else {
+                    return None;
+                };
+                if out.insert(key, strict_json(node, depth - 1)?).is_some() {
                     return None;
                 }
             }
@@ -1928,6 +1909,13 @@ fn strict_json(node: &Value, depth: usize) -> Option<Value> {
         }
         _ => return None,
     })
+}
+
+fn ax_nodes(mut result: Value) -> Option<Vec<Value>> {
+    let Value::Array(nodes) = result.get_mut("nodes")?.take() else {
+        return None;
+    };
+    Some(nodes)
 }
 
 fn matches_ax(node: &Value, filters: &Value) -> bool {
@@ -1993,42 +1981,100 @@ async fn inspect(
         return read_rendered(call, lane, slice, subtree.as_ref(), stamp).await;
     }
     let nodes = if let Some(element) = subtree {
-        call.send_to(
-            Some(&frame_target),
-            "Accessibility.getPartialAXTree",
-            json!({"backendNodeId":element.node,"fetchRelatives":true}),
-            false,
+        ax_nodes(
+            call.send_to(
+                Some(&frame_target),
+                "Accessibility.getPartialAXTree",
+                json!({"backendNodeId":element.node,"fetchRelatives":true}),
+                false,
+            )
+            .await?,
         )
-        .await?["nodes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        .unwrap_or_default()
     } else {
         call.ax(&frame_target).await?
     };
     let viewport = viewport(call).await?;
-    if !stamp.matches(&call.page, call.call.epoch) {
-        return Err(refused("reference_unavailable"));
+    let mut rows = Vec::new();
+    let mut total = 0;
+    for (position, node) in nodes
+        .into_iter()
+        .filter(|node| matches_ax(node, args))
+        .enumerate()
+    {
+        total = position + 1;
+        if position >= offset && rows.len() < limit {
+            rows.push(observation_row(node, frame));
+        }
     }
-    let mut handles = lane.refs.lock().expect("browser refs lock");
-    if offset == 0 {
-        handles.elements.clear();
-    }
-    let matches: Vec<_> = nodes.iter().filter(|node| matches_ax(node, args)).collect();
-    let end = offset.saturating_add(limit).min(matches.len());
-    let rows = matches[offset.min(end)..end].iter().map(|node| {
-        let role = capped(&node["role"]["value"], 100);
-        let protected = role == "textbox" || role == "searchbox";
-        let states = node["properties"].as_array().into_iter().flatten().filter_map(|property| {
+    let end = offset.saturating_add(rows.len()).min(total);
+    let references = {
+        let mut handles = lane.refs.lock().expect("browser refs lock");
+        if !stamp.matches(&call.page, call.call.epoch) {
+            return Err(refused("reference_unavailable"));
+        }
+        if offset == 0 {
+            handles.elements.clear();
+        }
+        rows.iter()
+            .map(|(node, _)| {
+                node.map(|node| {
+                    handles.element(Element {
+                        stamp: stamp.clone(),
+                        node,
+                        frame,
+                    })
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = rows
+        .into_iter()
+        .zip(references)
+        .map(|((_, mut row), reference)| {
+            row["ref"] = json!(reference);
+            row
+        })
+        .collect();
+    let mut result = json!({"viewport":viewport,"page":page,"frame_index":frame,"omitted":total-end,"next":(end<total).then_some(end)});
+    result["elements"] = Value::Array(rows);
+    Ok(BrowserOutput::ok(result))
+}
+
+fn observation_row(mut node: Value, frame: usize) -> (Option<i64>, Value) {
+    let role = capped(&node["role"]["value"], 100);
+    let protected = role == "textbox" || role == "searchbox";
+    let states = node
+        .get_mut("properties")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|property| {
             let name = property["name"].as_str()?;
-            matches!(name,"disabled" | "checked" | "focused" | "expanded" | "selected" | "editable" | "required" | "readonly").then(|| (name.to_owned(), property["value"]["value"].clone()))
-        }).collect::<Map<_,_>>();
-        let reference = node["backendDOMNodeId"].as_i64().map(|node| handles.element(Element { stamp: stamp.clone(), node, frame }));
-        json!({"ref":reference,"role":role,"name":capped(&node["name"]["value"],512),"value":if protected { None } else { node["value"]["value"].as_str().map(|s| s.chars().take(256).collect::<String>()) },"states":states,"frame_index":frame})
-    }).collect::<Vec<_>>();
-    Ok(BrowserOutput::ok(
-        json!({"elements":rows,"viewport":viewport,"page":page,"frame_index":frame,"omitted":matches.len()-end,"next":(end<matches.len()).then_some(end)}),
-    ))
+            if matches!(
+                name,
+                "disabled"
+                    | "checked"
+                    | "focused"
+                    | "expanded"
+                    | "selected"
+                    | "editable"
+                    | "required"
+                    | "readonly"
+            ) {
+                let name = name.to_owned();
+                let value = property
+                    .pointer_mut("/value/value")
+                    .map_or(Value::Null, Value::take);
+                Some((name, value))
+            } else {
+                None
+            }
+        })
+        .collect::<Map<_, _>>();
+    let mut row = json!({"role":role,"name":capped(&node["name"]["value"],512),"value":if protected { None } else { node["value"]["value"].as_str().map(|s| s.chars().take(256).collect::<String>()) },"frame_index":frame});
+    row["states"] = Value::Object(states);
+    (node["backendDOMNodeId"].as_i64(), row)
 }
 
 struct ReadSlice<'a> {
@@ -2044,9 +2090,7 @@ const READ_RENDERED: &str = r"function(root, kind, offset, limit) {
     const range = (length) => { const end = Math.min(offset + limit, length); return {omitted:length-end,next:end < length ? end : null}; };
     if (kind === 'text') {
         const lines = (root.innerText || '').slice(0, 200000).split('\n').filter(Boolean);
-        const result = [];
-        result.data = {...range(lines.length), items:lines.slice(offset, offset+limit).map(text => ({text:text.slice(0,1200)}))};
-        return result;
+        return {...range(lines.length), items:lines.slice(offset, offset+limit).map(text => ({text:text.slice(0,1200)}))};
     }
     const selector = {links:'a[href]',tables:'tr',forms:'input,textarea,select,button'}[kind];
     const candidates = root.querySelectorAll(selector);
@@ -2073,35 +2117,49 @@ async fn read_rendered(
     subtree: Option<&Element>,
     stamp: Stamp,
 ) -> Result<BrowserOutput, BrowserError> {
-    if !matches!(slice.kind, "text" | "links" | "tables" | "forms") {
-        return Err(refused("browser_arguments_invalid"));
-    }
     let frame = &stamp.frame.as_ref().expect("read is scoped to a frame").0;
     let context = call.isolated_world(frame).await?;
-    let group = format!("owlagent-read-{}", Uuid::new_v4());
-    let result = read_remote(call, frame, context, &group, &slice, subtree).await;
-    let _ = call
-        .send_to(
-            Some(frame),
-            "Runtime.releaseObjectGroup",
-            json!({"objectGroup":group}),
-            false,
-        )
-        .await;
-    let (mut data, nodes) = result?;
-    if !stamp.matches(&call.page, call.call.epoch) {
-        return Err(refused("reference_unavailable"));
+    let group = (slice.kind != "text" || subtree.is_some())
+        .then(|| format!("owlagent-read-{}", Uuid::new_v4()));
+    let result = read_remote(call, frame, context, group.as_deref(), &slice, subtree).await;
+    if let Some(group) = group {
+        let _ = call
+            .send_to(
+                Some(frame),
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup":group}),
+                false,
+            )
+            .await;
     }
-    let mut handles = lane.refs.lock().expect("browser refs lock");
-    if let Some(items) = data["items"].as_array_mut() {
-        for (index, node) in nodes {
-            if let Some(row) = items.get_mut(index) {
-                row["ref"] = json!(handles.element(Element {
-                    stamp: stamp.clone(),
-                    node,
-                    frame: slice.frame
-                }));
-            }
+    let (mut data, nodes) = result?;
+    let items = data["items"].as_array_mut();
+    let item_count = items.as_ref().map_or(0, |items| items.len());
+    let references = {
+        let mut handles = (!nodes.is_empty()).then(|| lane.refs.lock().expect("browser refs lock"));
+        if !stamp.matches(&call.page, call.call.epoch) {
+            return Err(refused("reference_unavailable"));
+        }
+        handles.as_mut().map_or_default(|handles| {
+            nodes
+                .into_iter()
+                .filter(|(index, _)| *index < item_count)
+                .map(|(index, node)| {
+                    (
+                        index,
+                        handles.element(Element {
+                            stamp: stamp.clone(),
+                            node,
+                            frame: slice.frame,
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(items) = items {
+        for (index, reference) in references {
+            items[index]["ref"] = json!(reference);
         }
     }
     data["frame_index"] = json!(slice.frame);
@@ -2112,26 +2170,45 @@ async fn read_remote(
     call: &PageCall<'_>,
     frame: &FrameTarget,
     context: i64,
-    group: &str,
+    group: Option<&str>,
     slice: &ReadSlice<'_>,
     subtree: Option<&Element>,
 ) -> Result<(Value, BTreeMap<usize, i64>), BrowserError> {
     let function = format!(
         "function(kind,offset,limit) {{ return ({READ_RENDERED})(this,kind,offset,limit); }}"
     );
+    let by_value = slice.kind == "text";
+    let mut params = json!({"returnByValue":by_value});
+    if let Some(group) = group {
+        params["objectGroup"] = json!(group);
+    }
     let result = if let Some(element) = subtree {
         let remote = call.send_to(Some(frame), "DOM.resolveNode", json!({"backendNodeId":element.node,"executionContextId":context,"objectGroup":group}), false).await?;
-        let object = remote_object(&remote["object"])?;
-        call.send_to(Some(frame), "Runtime.callFunctionOn", json!({"objectId":object,"functionDeclaration":function,"arguments":[{"value":slice.kind},{"value":slice.offset},{"value":slice.limit}],"objectGroup":group}), false).await?
+        params["objectId"] = json!(remote_object(&remote["object"])?);
+        params["functionDeclaration"] = json!(function);
+        params["arguments"] =
+            json!([{"value":slice.kind},{"value":slice.offset},{"value":slice.limit}]);
+        call.send_to(Some(frame), "Runtime.callFunctionOn", params, false)
+            .await?
     } else {
-        let expression = format!(
+        params["expression"] = json!(format!(
             "({function}).call(document,{},{},{})",
             json!(slice.kind),
             slice.offset,
             slice.limit
-        );
-        call.send_to(Some(frame), "Runtime.evaluate", json!({"expression":expression,"contextId":context,"objectGroup":group,"timeout":10000}), false).await?
+        ));
+        params["contextId"] = json!(context);
+        params["timeout"] = json!(10000);
+        call.send_to(Some(frame), "Runtime.evaluate", params, false)
+            .await?
     };
+    if by_value {
+        let data = runtime_value(result)?;
+        if data.is_null() {
+            return Err(refused("reference_unavailable"));
+        }
+        return Ok((data, BTreeMap::new()));
+    }
     let object = remote_object(&result["result"])?;
     let props = call
         .send_to(
@@ -2149,7 +2226,7 @@ async fn read_remote(
         .find(|prop| prop["name"] == "data")
         .ok_or_else(|| refused("reference_unavailable"))?;
     let object = remote_object(&data["value"])?;
-    let data = runtime_value(&call.send_to(Some(frame), "Runtime.callFunctionOn", json!({"objectId":object,"functionDeclaration":"function() { return this; }","returnByValue":true}), false).await?)?;
+    let data = runtime_value(call.send_to(Some(frame), "Runtime.callFunctionOn", json!({"objectId":object,"functionDeclaration":"function() { return this; }","returnByValue":true}), false).await?)?;
     let nodes = futures_util::future::try_join_all(props.iter().filter_map(|prop| {
         let index = prop["name"]
             .as_str()?
@@ -2183,14 +2260,10 @@ fn remote_object(value: &Value) -> Result<&str, BrowserError> {
 }
 
 fn recheck_wait(call: &PageCall<'_>, lane: &Lane) -> Result<(), BrowserError> {
-    if !call.page.matches_document(
+    if !call.page.matches_wait(
         call.bound_document.as_ref().expect("wait document"),
-        call.bound_frame.is_some(),
+        call.bound_frame.as_ref(),
     ) || !call.call.scope.visible(&call.page)
-        || call
-            .bound_frame
-            .as_ref()
-            .is_some_and(|frame| call.page.frame_observations(frame).is_none())
         || lane
             .selected
             .lock()
@@ -2246,7 +2319,7 @@ async fn poll_condition(
                         "disabled" => status["disabled"] == true,
                         "checked" => status["checked"] == true,
                         "unchecked" => status["checked"] == false,
-                        _ => return Err(refused("browser_arguments_invalid")),
+                        _ => unreachable!("validated wait state"),
                     }
                 }
                 Err(error)
@@ -2381,7 +2454,6 @@ async fn navigate(call: &PageCall<'_>, args: &Value) -> Result<BrowserOutput, Br
     let result = match string(args, "action") {
         "goto" => {
             let url = string(args, "url");
-            allowed_url(url)?;
             call.send("Page.navigate", json!({"url":url}), true).await?
         }
         "reload" => call.send("Page.reload", json!({}), true).await?,
@@ -3029,6 +3101,40 @@ async fn pointer(
     .await
 }
 
+enum ActionTarget {
+    Element(Element),
+    Visual(Screenshot),
+}
+
+async fn resolve_action_target(
+    call: &PageCall<'_>,
+    lane: &Lane,
+    args: &Value,
+) -> Result<Option<ActionTarget>, BrowserError> {
+    let target = &args["target"];
+    if target["kind"] == "visual" {
+        return lane
+            .refs
+            .lock()
+            .expect("browser refs lock")
+            .screenshots
+            .get(string(target, "screenshot"))
+            .filter(|shot| {
+                shot.value.visual && shot.value.stamp.matches(&call.page, call.call.epoch)
+            })
+            .map(|shot| Some(ActionTarget::Visual(shot.value.clone())))
+            .ok_or_else(|| refused("screenshot_unavailable"));
+    }
+    let element = if !target.is_null() {
+        call.element(lane, target).await?
+    } else if args["kind"] == "press" {
+        focused_element(call).await?
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(ActionTarget::Element(element)))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "typed input actions share target and partial-effect checks"
@@ -3037,29 +3143,23 @@ async fn act(
     call: &PageCall<'_>,
     lane: &Lane,
     args: &Value,
+    resolved: Option<ActionTarget>,
     focus_only: bool,
 ) -> Result<BrowserOutput, BrowserError> {
     let action = string(args, "kind");
-    let target = &args["target"];
     let button = args["button"].as_str().unwrap_or("left");
     let count = args["count"].as_u64().unwrap_or(1);
-    if !matches!(button, "left" | "right" | "middle") || !(1..=2).contains(&count) {
-        return Err(refused("browser_arguments_invalid"));
-    }
     let mut steps = 0;
-    if target["kind"] == "visual" {
-        if !matches!(action, "click" | "hover") || count > 1 {
-            return Err(refused("browser_arguments_invalid"));
-        }
-        let shot = lane
+    if let Some(ActionTarget::Visual(shot)) = resolved {
+        let target = &args["target"];
+        // A replacement capture retires its predecessor without changing page geometry.
+        let current = lane
             .refs
             .lock()
             .expect("browser refs lock")
             .screenshots
-            .get(string(target, "screenshot"))
-            .map(|handle| handle.value.clone())
-            .ok_or_else(|| refused("screenshot_unavailable"))?;
-        if !shot.visual
+            .contains_key(string(target, "screenshot"));
+        if !current
             || !shot.stamp.matches(&call.page, call.call.epoch)
             || shot.viewport != visual_viewport(call).await?
         {
@@ -3105,12 +3205,24 @@ async fn act(
         }
         return Ok(BrowserOutput::ok(json!({"completed_steps":1})));
     }
-    let element = if target.is_null() && focus_only {
-        Some(focused_element(call).await?)
-    } else if target.is_null() {
-        None
-    } else {
-        Some(call.element(lane, target).await?)
+    if let Some(reference) = args.pointer("/target/ref").and_then(Value::as_str)
+        && !lane
+            .refs
+            .lock()
+            .expect("browser refs lock")
+            .elements
+            .contains_key(reference)
+    {
+        return Err(refused("reference_unavailable"));
+    }
+    let element = match resolved {
+        Some(ActionTarget::Element(element))
+            if element.stamp.matches(&call.page, call.call.epoch) =>
+        {
+            Some(element)
+        }
+        Some(ActionTarget::Element(_)) => return Err(refused("reference_unavailable")),
+        _ => None,
     };
     let status = if let Some(element) = &element {
         node_state(call, element).await?
@@ -3254,9 +3366,6 @@ async fn act(
         "select" => {
             let element = element.ok_or_else(|| refused("reference_unavailable"))?;
             let by = args["by"].as_str().unwrap_or("value");
-            if !matches!(by, "value" | "label") {
-                return Err(refused("browser_arguments_invalid"));
-            }
             let changed = call.node_js(&element,r"function(by,values){if(this.localName!=='select'||this.disabled||!this.isConnected)return false;const options=[...this.options];const matches=values.map(v=>options.filter(o=>!o.disabled&&o[by]===v));if(matches.some(m=>m.length!==1)||!this.multiple&&values.length>1)return false;const wanted=new Set(matches.flat());for(const item of options)item.selected=wanted.has(item);this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return true;}",vec![json!(by),args["values"].clone()],true).await?;
             if changed != true {
                 return Err(BrowserError::dispatched("browser_select_unverified"));
@@ -3278,31 +3387,6 @@ async fn act(
     Ok(BrowserOutput::ok(json!({"completed_steps":steps})))
 }
 
-fn host_paths(
-    policy: &BrowserFilePolicy,
-    args: &Value,
-    origin: &str,
-) -> Result<(Arc<dyn super::BrowserHostFileAccess>, Vec<String>), BrowserError> {
-    let BrowserFilePolicy::BrowserHostPaths(Some(access)) = policy else {
-        return Err(refused("browser_upload_source_invalid"));
-    };
-    let paths = args["paths"]
-        .as_array()
-        .ok_or_else(|| refused("browser_upload_source_invalid"))?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if origin.is_empty()
-        || origin == "null"
-        || paths.iter().any(|path| !absolute_path(path))
-        || !access.allows(origin, &paths)
-    {
-        return Err(refused("browser_upload_denied"));
-    }
-    Ok((access.clone(), paths))
-}
-
 async fn upload(
     call: &PageCall<'_>,
     lane: &Lane,
@@ -3322,33 +3406,7 @@ async fn upload(
         .ok_or_else(|| refused("browser_upload_origin_unavailable"))?;
     let expected_origin = origin.clone();
     let (paths, permit): (_, super::cdp::Admission) = if let Some(staged) = staged {
-        let leases = staged.leases.clone();
-        let lease_id = staged.id;
-        let current = staged.current.clone();
-        let sent = staged.possibly_sent.clone();
-        let BrowserFilePolicy::StagedObjects(adapter) = policy else {
-            return Err(refused("browser_upload_source_invalid"));
-        };
-        let adapter = adapter.clone();
-        let objects = args["objects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        (
-            staged.paths.clone(),
-            Box::new(move |send| {
-                if !current() || !adapter.allows(&origin, &objects) {
-                    return Err(refused("browser_upload_denied"));
-                }
-                leases.commit(lease_id, || {
-                    sent.store(true, Ordering::Release);
-                    send()
-                })
-            }),
-        )
+        (staged.paths().to_vec(), staged.admit(origin))
     } else {
         let (access, paths) = host_paths(policy, args, &origin)?;
         let check = paths.clone();
@@ -3383,7 +3441,7 @@ async fn upload(
     if matches!(result,Err(error) if error.dispatch==Dispatch::NotDispatched)
         && let Some(staged) = staged
     {
-        staged.possibly_sent.store(false, Ordering::Release);
+        staged.not_sent();
     }
     result?;
     Ok(BrowserOutput::ok(json!({})))
@@ -3488,11 +3546,10 @@ async fn raw(
 ) -> Result<BrowserOutput, BrowserError> {
     let method = string(args, "method");
     let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-    raw_method(method, &params)?;
     let result = if method == "Page.handleJavaScriptDialog" {
         reply_dialog(call, dialog, params).await?
     } else {
         call.send(method, params, true).await?
     };
-    Ok(BrowserOutput::ok(json!({"result":result})))
+    Ok(BrowserOutput::member("result", result))
 }

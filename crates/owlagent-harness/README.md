@@ -156,6 +156,13 @@ under a bounded deadline. Direct
 child exit, stream EOF and process-tree cleanup are separate facts; descendant cleanup is
 unverified.
 
+### Envd execution
+
+Enable `envd` and bind `environment::envd::Envd` as an `EnvironmentSource`. Construct it with
+`EnvdConfig` and a Host preparation callback that returns access to the configured EIP v1 Device.
+The source opens and recovers Sessions for authorized mounts. The Host owns Device provisioning,
+access, and recovery reference mapping.
+
 ### Existing Docker containers and E2B sandboxes
 
 Enable `docker` or `e2b` independently in `owlagent-harness` or `owlagent`. Pass a
@@ -196,7 +203,8 @@ single key is the implicit default; with multiple keys specify a default or sele
 on each call. Tool preparation and context projection do not open a browser connection.
 
 `WebSocketSource` connects to a Host-authorized Chromium CDP endpoint. Implement
-`BrowserSource` and `CdpTransport` for a different ordered JSON carrier. The Host owns
+`BrowserSource` and `CdpTransport` for a different ordered JSON carrier. With `envd` enabled
+as well, `browser::EnvdSource` bridges a Host-authorized EIP v1 CDP tunnel to the same runtime. The Host owns
 endpoint trust, browser lifetime, and any native viewer. Call `BrowserRuntime::takeover`
 and await the closed automation gate before allowing human input. Revoke viewer input
 before calling `handback`. A tool can opt in to a bounded, interruptible handback wait if
@@ -222,6 +230,14 @@ the tool and authority contracts. Run the explicit native browser gate with:
 OWLAGENT_CHROMIUM=/path/to/chromium cargo test --locked --no-default-features \
   -p owlagent-harness --features browser chromium_observe_act_and_retire_references -- --ignored
 ```
+
+## Live Desktop
+
+Enable `realtime` for Live Desktop over a duplex model session. The Host supplies the display
+share and authorized Environment input route. Browser bindings and desktop grants are separate.
+The facade combination `realtime,stream-protocol` projects `OverlaySnapshot` values to
+`owlagent.desktop.overlay` AG-UI `CUSTOM` events. The general AG-UI observer and display fold
+remain reserved in `owlagent-stream-protocol`.
 
 ## Model tools and structured output
 
