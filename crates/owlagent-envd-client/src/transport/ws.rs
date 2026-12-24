@@ -47,6 +47,7 @@ where
         .max_message_size(Some(size))
         .write_buffer_size(0)
         .max_write_buffer_size(limits.request.max(limits.frame).saturating_add(1024));
+    let mut reverse_credential = None;
     let callback = |request: &Request, mut response: Response| {
         let headers = request.headers();
         let mut protocols = headers.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter();
@@ -65,7 +66,11 @@ where
             && request.uri().query().is_none()
             && credential.is_some_and(|mut value| {
                 value.set_sensitive(true);
-                authorize(&value)
+                if !authorize(&value) {
+                    return false;
+                }
+                reverse_credential = Some(value);
+                true
             });
         if !allowed {
             let mut error = ErrorResponse::new(None);
@@ -87,7 +92,8 @@ where
     .map_err(|_| Error::Rejected)?;
     let (sink, stream) = socket.split();
     Client::new(
-        Framed::start(Reader { stream, limits }, Writer(sink), config)?,
+        Framed::start(Reader { stream, limits }, Writer(sink), config)?
+            .with_reverse_credential(reverse_credential.ok_or(Error::Rejected)?),
         config,
     )
 }

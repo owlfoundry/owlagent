@@ -194,8 +194,9 @@ check frame sequence and geometry, and reject partial trailing records. Credit t
 There is no finite-file digest. Detach ends capture; a reattached Session opens a new reader.
 
 On abandonment use the scoped RESET or HTTP transfer DELETE even after buffered delivery.
-Distinguish cleanup failure from accepted content and keep uncertain capacity charged until
-its owner confirms release.
+Cancellation during a framed attach waits for the single RESET on that selector. Reclaim an
+issued reader with no local attachment through the unclaimed transfer path. Distinguish cleanup
+failure from accepted content and keep uncertain capacity charged until its owner confirms release.
 
 A writer receives `END_ACK` after sealing its uploaded candidate. It publishes the destination
 only through explicit `file.commit_writer`. RESET, typed abort, or Session cleanup can reclaim
@@ -230,7 +231,12 @@ sequenceDiagram
 `initialize` verifies expected Device identity and learns the generation and capabilities
 without opening a Session. Only an explicit trusted registration workflow omits expected
 identity. `session.open` checks the verified Device/generation, exact required methods,
-authorized configuration and resolved cwd. Until initial readiness, admit only
+authorized configuration and resolved working directory. A configured directory is checked
+exactly. An external Envd mount can omit it and use the verified Session default at first
+admitted use. The Session path style governs conversion between Harness native lexical paths
+and EIP paths, including `/C:/...` and `/UNC/server/share/...` on Windows. A Session that
+advertises process, output or Shell capabilities cannot satisfy `commands: false`. Until
+initial readiness, admit only
 `environment.readiness`, `session.keepalive`, `session.attach`, `session.detach` and
 `session.close` within the Session. Publish ordinary operations only after `ready` is true and
 the returned Device, generation and Session match the authorized descriptor. A lost open
@@ -295,37 +301,46 @@ and upgrade, chooses whether it may prepare or stop a browser, and owns transpor
 CDP consumer lives in the [browser subsystem](11-multi-browser-and-live-desktop.md); Harness
 bridges this path only with both `owlagent-harness/browser` and `owlagent-harness/envd`.
 
-| Method             | Slot contract                                                                             |
-| ------------------ | ----------------------------------------------------------------------------------------- |
-| `browser.describe` | Read the exact current slot and phase without probing or launching                        |
-| `browser.prepare`  | Validate Device/generation/current slot and start preparation or observe the same mode    |
-| `browser.open_cdp` | Accept one Host-issued token for the prepared slot and initiate outbound upgrade          |
-| `browser.stop`     | Disconnect or stop the selected slot; only owned managed browser processes can be stopped |
+| Method                       | Slot contract                                                                             |
+| ---------------------------- | ----------------------------------------------------------------------------------------- |
+| `browser.describe`           | Read the exact current slot and phase without probing or launching                        |
+| `browser.prepare`            | Validate Device/generation/current slot and start preparation or observe the same mode    |
+| `browser.open_cdp`           | Accept one Host-issued token for an ordinary, one-shot prepared slot                      |
+| `browser.open_resumable_cdp` | Claim a prepared or retained browser with a fresh token and the continuity key            |
+| `browser.stop`               | Disconnect or stop the selected slot; only owned managed browser processes can be stopped |
 
 The [Device browser profile][browser] owns preparation modes, approval and expiry windows,
 upgrade authentication, message framing, deadlines and liveness. Envd alone attaches locally,
 launches managed processes and implements `disconnect` versus `stop`.
 
 1. Verify the expected Device and generation. Read the current slot, including when idle.
-   `prepare`, `open_cdp` and `stop` require `expected_slot`. New preparation rotates it and
+   `prepare`, `open_cdp`, `open_resumable_cdp` and `stop` require `expected_slot`. New preparation rotates it and
    binds the claim to the exact reverse EIP attachment. A same-mode request on the current
-   active slot observes progress. A stale slot, conflicting mode or second open conflicts.
-2. Observe `prepared` before opening. The Host first registers a single-use tunnel token for
-   the Device, credential, generation, attachment and slot, then requests `browser.open_cdp`.
-   On the separate `a13n.cdp.v1` upgrade, validate those facts and consume the admission once.
-3. Match the authenticated socket and accepted `opening` response in either order. Publish the
-   transport only after both match, or authoritative slot reconciliation establishes the lost
-   acknowledgement for that same opening. A socket alone never selects a browser.
+   active slot observes progress; a retained disconnect is still active. A stale slot,
+   conflicting mode or second open conflicts.
+2. Observe `prepared` before the first claim. For a resumable reclaim, observe `disconnected`
+   with a `retained_slot` and send the current `slot` as `expected_slot`. The `retained_slot`
+   tracks the original local approval and is never a mutation precondition. Resumable claims
+   carry the Host's original continuity key, 1–256 printable non-space ASCII bytes. Keep it
+   out of diagnostic and portable state. Register a fresh single-use token for the Device,
+   credential, generation, attachment and slot before sending either open method. The separate
+   `a13n.cdp.v1` upgrade authenticates and consumes that admission.
+3. Publish after matching the authenticated socket and the native `opening` acknowledgement,
+   in either order. For a lost acknowledgement, `browser.describe` may show `opening` or
+   `connected` for the same current claim. A stale observation cannot retire a successor claim.
+   An observation of the same retained disconnect leaves a pending reconnect claim active.
 4. On rejection, timeout, slot change or attachment loss, revoke pending admission and close
    unmatched or late sockets. Reconcile a lost lifecycle reply with `browser.describe` before
    any new action. The client delivers complete ordered CDP messages from an accepted tunnel;
-   a failed message closes the tunnel without replay.
+   a failed message closes the tunnel without replay. Each write is bounded to 10 seconds,
+   each logical message to 30 seconds, and the Envd heartbeat expects a Pong within 20 seconds.
 
 Tunnel loss alone leaves the EIP carrier and Sessions usable. Loss or revocation of the owning
 EIP attachment tears down its browser tunnel and detaches affected EIP Sessions under their
-ordinary survival policy; closing a tunnel cannot close a sibling Session. A new tunnel requires
-fresh preparation and admission; it does not restore browser observations invalidated by the
-browser scope's lifecycle.
+ordinary survival policy; closing a tunnel cannot close a sibling Session. An ordinary tunnel
+requires fresh preparation after loss. A retained resumable browser preserves the approved
+local socket and starts a new CDP epoch under the same continuity binding. Each epoch requires
+fresh admission; observations invalidated by the browser scope's lifecycle remain invalid.
 
 ## Conformance vectors
 

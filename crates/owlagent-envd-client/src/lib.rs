@@ -10,4 +10,6 @@ pub mod esf1;
 pub mod inventory;
 pub mod protocol;
 mod schema;
+pub mod session;
 pub mod transport;
+pub mod tunnel;

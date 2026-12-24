@@ -34,6 +34,7 @@ pub(super) struct Ready {
     pub(super) execution: Box<dyn EnvironmentExecution>,
     pub(super) actions: BTreeSet<Action>,
     pub(super) hard_deadline: bool,
+    pub(super) logical_cwd: AbsolutePath,
     pub(super) sequence: u64,
     leases: watch::Sender<LeaseCount>,
 }
@@ -217,33 +218,47 @@ async fn acquire(
         }
     };
     let live = execution.descriptor();
-    let mut ready = Ready {
-        execution,
-        actions: mount.actions.intersection(&live.actions).copied().collect(),
-        hard_deadline: live.hard_deadline && mount.configured.hard_deadline,
-        sequence: 0,
-        leases: watch::channel(LeaseCount::default()).0,
-    };
-    let verified = live.target == mount.config.binding.target
-        && live.style == mount.config.style
-        && AbsolutePath::parse(live.style, &live.root).as_ref() == Ok(&mount.native_root)
-        && AbsolutePath::parse(live.style, &live.cwd).as_ref() == Ok(&mount.native_cwd)
-        && (live.shell_egress == mount.configured.shell_egress
-            || !ready.actions.contains(&Action::Shell));
-    let error = if verified {
+    let actions: BTreeSet<_> = mount.actions.intersection(&live.actions).copied().collect();
+    let logical_cwd = (|| {
+        let cwd = AbsolutePath::parse(live.style, &live.cwd).ok()?;
+        if live.target != mount.config.binding.target
+            || live.style != mount.config.style
+            || AbsolutePath::parse(live.style, &live.root).as_ref() != Ok(&mount.native_root)
+            || cwd.to_string() != live.cwd
+            || mount
+                .native_cwd
+                .as_ref()
+                .is_some_and(|expected| &cwd != expected)
+            || live.shell_egress != mount.configured.shell_egress
+                && actions.contains(&Action::Shell)
+        {
+            return None;
+        }
+        mount
+            .logical_root
+            .append(cwd.suffix(&mount.native_root)?)
+            .ok()
+    })();
+    let cleanup = if let Some(logical_cwd) = logical_cwd {
+        let ready = Ready {
+            execution,
+            actions,
+            hard_deadline: live.hard_deadline && mount.configured.hard_deadline,
+            logical_cwd,
+            sequence: 0,
+            leases: watch::channel(LeaseCount::default()).0,
+        };
         match owner.publish(mount.id, ready) {
             Ok(current) => return Ok(current),
-            Err(unpublished) => {
-                ready = unpublished;
-                EnvironmentError::Stale
-            }
+            Err(unpublished) => unpublished.retire().await,
         }
     } else {
-        EnvironmentError::Stale
+        execution.close().await
     };
-    if let Err(error) = ready.retire().await {
+    if let Err(error) = cleanup {
         owner.record_cleanup(error);
     }
+    let error = EnvironmentError::Stale;
     owner.failed(mount.id, &error);
     Err(error)
 }

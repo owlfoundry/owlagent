@@ -15,6 +15,8 @@ pub struct OutputPage {
     pub omitted_before_bytes: u64,
     pub decode_gap_bytes: usize,
     pub observation_closed: bool,
+    /// The producer finished and all source bytes remain available, irrespective of this page.
+    pub content_complete: bool,
     pub eof: bool,
     pub text: String,
 }
@@ -100,45 +102,12 @@ impl OutputBuffer {
                 .copied()
                 .collect();
         }
-        let mut text = String::new();
-        let mut consumed = 0;
-        let mut decode_gap_bytes = 0;
-        while consumed < limit && consumed < bytes.len() {
-            let rest = &bytes[consumed..];
-            let (valid, invalid) = match std::str::from_utf8(rest) {
-                Ok(valid) => (valid, None),
-                Err(error) => (
-                    std::str::from_utf8(&rest[..error.valid_up_to()])
-                        .map_err(|_| EnvironmentError::Io)?,
-                    Some(error.error_len()),
-                ),
-            };
-            let budget = limit - consumed;
-            let count = valid.floor_char_boundary(budget.min(valid.len()));
-            text.push_str(&valid[..count]);
-            consumed += count;
-            if count < valid.len() {
-                if consumed == 0 {
-                    return Err(EnvironmentError::Limit);
-                }
-                break;
-            }
-            let Some(invalid) = invalid else {
-                break;
-            };
-            let Some(size) = invalid.or_else(|| self.closed.then(|| rest.len() - valid.len()))
-            else {
-                break;
-            };
-            if size > limit - consumed && invalid.is_some() {
-                if consumed == 0 && prefix == 0 && start == requested_offset {
-                    return Err(EnvironmentError::Limit);
-                }
-                break;
-            }
-            consumed += size;
-            decode_gap_bytes += size;
-        }
+        let (text, consumed, decode_gap_bytes) = decode_page(
+            &bytes,
+            limit,
+            self.closed,
+            prefix == 0 && start == requested_offset,
+        )?;
         let start_offset = start + prefix as u64;
         Ok(OutputPage {
             requested_offset,
@@ -149,10 +118,59 @@ impl OutputBuffer {
             omitted_before_bytes: start_offset - requested_offset,
             decode_gap_bytes,
             observation_closed: self.closed,
+            content_complete: self.eof && retained_start == 0,
             eof: self.eof,
             text,
         })
     }
+}
+
+/// Decode one bounded observation. `closed` is meaningful only at the end of available bytes.
+pub(super) fn decode_page(
+    bytes: &[u8],
+    limit: usize,
+    closed: bool,
+    no_prefix_gap: bool,
+) -> Result<(String, usize, usize)> {
+    let mut text = String::new();
+    let mut consumed = 0;
+    let mut decode_gap_bytes = 0;
+    while consumed < limit && consumed < bytes.len() {
+        let rest = &bytes[consumed..];
+        let (valid, invalid) = match std::str::from_utf8(rest) {
+            Ok(valid) => (valid, None),
+            Err(error) => (
+                std::str::from_utf8(&rest[..error.valid_up_to()])
+                    .map_err(|_| EnvironmentError::Io)?,
+                Some(error.error_len()),
+            ),
+        };
+        let budget = limit - consumed;
+        let count = valid.floor_char_boundary(budget.min(valid.len()));
+        text.push_str(&valid[..count]);
+        consumed += count;
+        if count < valid.len() {
+            if consumed == 0 {
+                return Err(EnvironmentError::Limit);
+            }
+            break;
+        }
+        let Some(invalid) = invalid else {
+            break;
+        };
+        let Some(size) = invalid.or_else(|| closed.then(|| rest.len() - valid.len())) else {
+            break;
+        };
+        if size > limit - consumed && invalid.is_some() {
+            if consumed == 0 && no_prefix_gap {
+                return Err(EnvironmentError::Limit);
+            }
+            break;
+        }
+        consumed += size;
+        decode_gap_bytes += size;
+    }
+    Ok((text, consumed, decode_gap_bytes))
 }
 
 #[cfg(test)]

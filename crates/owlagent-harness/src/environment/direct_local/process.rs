@@ -355,6 +355,9 @@ fn exit(status: ExitStatus) -> NativeExit {
         success: status.success(),
         code: status.code(),
         signal,
+        signal_name: None,
+        phase: None,
+        termination_reason: None,
     }
 }
 
@@ -605,7 +608,9 @@ mod tests {
             owner.activate();
             let view = owner.view();
             let selector = Selector::default();
-            let routes = view.routes(&[(Action::Shell, selector.clone())]).unwrap();
+            let routes = view
+                .routes(&[(Action::Shell, selector.clone())], false)
+                .unwrap();
             let token = CancellationToken::new();
             view.ready(Action::Shell, &selector, &routes[0], &token, false)
                 .await
@@ -798,6 +803,9 @@ mod tests {
             success: true,
             code: Some(0),
             signal: None,
+            signal_name: None,
+            phase: None,
+            termination_reason: None,
         }));
         let wait = || ProcessOperation::Wait {
             stdout_offset: 0,

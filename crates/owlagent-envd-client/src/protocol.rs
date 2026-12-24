@@ -9,11 +9,32 @@ use serde::{
     de::{DeserializeOwned, MapAccess, Visitor},
 };
 use serde_json::{Map, Value, value::RawValue};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     inventory::{self, MethodSpec, Scope},
     schema::{self, Mode},
 };
+
+/// Digest of the original canonical operands. The input uses the pinned EIP field/default
+/// omissions; relative timeout, delivery budget and operation identity are not operands.
+///
+/// # Errors
+/// Rejects a missing or malformed EIP call context.
+pub fn request_digest(method: &str, mut params: Value) -> Result<String, ProtocolError> {
+    let context = params
+        .get_mut("context")
+        .and_then(Value::as_object_mut)
+        .ok_or(ProtocolError::Payload)?;
+    context.remove("operation_id");
+    context.remove("timeout_ms");
+    let mut hash = Sha256::new();
+    hash.update(b"1.0\0");
+    hash.update(method.as_bytes());
+    hash.update([0]);
+    hash.update(serde_json::to_vec(&params).map_err(|_| ProtocolError::Payload)?);
+    Ok(hex::encode(hash.finalize()))
+}
 
 pub const MIN_RESPONSE_BYTES: usize = 4096;
 pub const MIN_FRAME_BYTES: usize = 131_072;
@@ -429,6 +450,10 @@ impl<'a> RoutedResponse<'a> {
                     device_id: wire.data.device_id,
                     session_id: wire.data.session_id,
                     generation: wire.data.generation,
+                    process: wire.data.process,
+                    output: wire.data.output,
+                    accepted_stdin_bytes: wire.data.accepted_stdin_bytes,
+                    emitted_items: wire.data.emitted_items,
                 })))
             }
             _ => Err(ProtocolError::Payload),
@@ -743,6 +768,10 @@ pub struct RemoteError {
     pub device_id: Option<String>,
     pub session_id: Option<String>,
     pub generation: Option<u64>,
+    pub process: Option<Value>,
+    pub output: Option<Value>,
+    pub accepted_stdin_bytes: Option<u64>,
+    pub emitted_items: Option<u64>,
 }
 
 impl RemoteError {
@@ -782,4 +811,8 @@ struct ErrorData {
     device_id: Option<String>,
     session_id: Option<String>,
     generation: Option<u64>,
+    process: Option<Value>,
+    output: Option<Value>,
+    accepted_stdin_bytes: Option<u64>,
+    emitted_items: Option<u64>,
 }

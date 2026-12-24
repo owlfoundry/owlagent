@@ -10,8 +10,15 @@ Host's Tokio runtime and keep stdio stderr separate from the protocol. Disable
 `tungstenite` debug and trace logs in the Host's logging filter; dependency-level
 frame diagnostics are outside the client's redacted error interfaces.
 
-Send `initialize` first. Its descriptor sets the Device ceiling for method and byte
-budgets. The client correlates requests on that attachment with unique JSON-RPC IDs.
+Call `session::Device::initialize` with the Host-authorized Device ID and generation.
+It initializes the carrier once and makes its raw client clones unavailable for unmanaged
+calls. Use `Device::acquire` to open or exactly recover a Session. Supply a `SessionPolicy`
+and an `AcquisitionStore` that atomically persists acquisition and owner-epoch changes for
+the fixed Host binding. Store unresolved acquisition evidence until verified reconciliation
+or explicit Host retirement. `ReadySession` and its readers and writers hold the verified
+lease; the final borrower detaches or closes it according to the Host's policy.
+
+The Device descriptor sets the method and byte budget ceiling. The client correlates requests on that attachment with unique JSON-RPC IDs.
 An `OperationId` belongs to the native operation, not its delivery waiter. Caller
 cancellation releases the waiter; it does not cancel the native operation or make
 an uncertain effect safe to replay. A verified resource reply that goes unclaimed
@@ -24,6 +31,11 @@ Sealing a writer does not publish the destination: explicitly commit the candida
 when the Host authorizes publication. The client checks the transfer at handoff and
 compares the reported bytes and digest after commit. A mismatched commit reply
 retains its receipt without claiming that publication did not occur.
+
+On a reverse WebSocket attachment, `Device::browser` manages the Device browser slot.
+Route the separate `a13n.cdp.v1` upgrade to `Browser::accept` on the original Device; the
+single-use token and authenticated `opening` state must both match before the Host gets a
+CDP message stream. No browser runtime is linked by this crate.
 
 The client embeds the [EIP v1 schema](assets/eip-v1/schema.json). The reviewed upstream revision,
 artifact checksums, and conformance fixtures are recorded in the

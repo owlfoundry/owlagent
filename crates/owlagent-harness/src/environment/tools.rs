@@ -4,7 +4,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use owlagent_core::{Content, SafeFailure};
+use owlagent_core::{Content, OperationId, SafeFailure};
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,8 +20,8 @@ use crate::{
 };
 
 use super::{
-    Action, Environment, EnvironmentError, FileOperation, FileRequest, FileResponse, PortRequest,
-    ProcessControl, ProcessResult, Result, Selector, ShellRequest, TargetEvidence,
+    Action, EffectContext, Environment, EnvironmentError, FileOperation, FileRequest, FileResponse,
+    PortRequest, ProcessControl, ProcessResult, Result, Selector, ShellRequest, TargetEvidence,
     catalog::{PinnedRoute, Route},
     shell::ProcessOperation,
 };
@@ -592,21 +592,33 @@ impl EnvironmentCall {
         })
     }
 
-    pub(crate) fn review(mut self, view: Environment) -> Result<ReviewedOperation> {
-        let routes = view.routes(&self.roles)?;
+    pub(crate) fn review(self, view: Environment) -> Result<ReviewedOperation> {
+        let routes = view.routes(&self.roles, false)?;
         if self.action == Action::Move && routes[0].mount.id != routes[1].mount.id {
             return Err(EnvironmentError::Unsupported);
         }
         for route in &routes {
             route.authorize()?;
         }
-        if let Operation::Shell(request) = &mut self.operation {
-            request.cwd = routes[0].native.to_string();
-        }
         let evidence = DurableEnvironmentEvidence {
             action: self.action,
             parameters: self.parameters,
-            roles: routes.iter().map(DurableRole::from).collect(),
+            roles: routes
+                .iter()
+                .zip(&self.roles)
+                .map(|(route, (_, selector))| {
+                    let mut role = DurableRole::from(route);
+                    if route.deferred_path {
+                        role.logical_path = selector.path.clone().unwrap_or_default();
+                        role.native_path.clear();
+                    }
+                    if route.deferred_cwd {
+                        role.logical_cwd = selector.cwd.clone().unwrap_or_default();
+                        role.native_cwd.clear();
+                    }
+                    role
+                })
+                .collect(),
         };
         Ok(ReviewedOperation {
             view,
@@ -680,6 +692,8 @@ pub struct DurableRole {
     pub target: TargetEvidence,
     pub configuration_revision: String,
     pub authority_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 impl From<&Route> for DurableRole {
@@ -698,6 +712,7 @@ impl From<&Route> for DurableRole {
             target: binding.target.clone(),
             configuration_revision: binding.configuration_revision.clone(),
             authority_revision: binding.authority_revision.clone(),
+            session: None,
         }
     }
 }
@@ -711,7 +726,7 @@ pub(crate) struct ReviewedOperation {
 }
 
 impl ReviewedOperation {
-    pub(crate) async fn ready(&self, cancel: &CancellationToken) -> Result<()> {
+    pub(crate) async fn ready(&mut self, cancel: &CancellationToken) -> Result<()> {
         let hard_deadline =
             matches!(&self.operation, Operation::Shell(request) if request.hard_deadline.is_some());
         for ((action, selector), route) in self.roles.iter().zip(&self.routes).rev() {
@@ -719,34 +734,75 @@ impl ReviewedOperation {
                 .ready(*action, selector, route, cancel, hard_deadline)
                 .await?;
         }
-        let current = self.view.routes(&self.roles)?;
+        let current = self.view.routes(&self.roles, true)?;
         if !self
             .routes
             .iter()
             .zip(&current)
-            .all(|(captured, actual)| captured.same(actual))
+            .all(|(captured, actual)| captured.matches_resolved(actual))
         {
             return Err(EnvironmentError::Stale);
         }
         for route in &current {
             route.authorize()?;
         }
+        if let Operation::Shell(request) = &mut self.operation {
+            request.cwd = current[0].native.to_string();
+        }
+        self.evidence.roles = current.iter().map(DurableRole::from).collect();
+        self.routes = current;
         Ok(())
     }
 
-    pub(crate) fn target(&self, surface: String) -> EffectTarget {
-        let primary = &self
+    pub(crate) fn capture_sessions(&mut self) -> Result<()> {
+        let sessions = self.view.sessions(&self.roles, &self.routes)?;
+        for (role, session) in self.evidence.roles.iter_mut().zip(sessions) {
+            role.session = session;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_check(
+        &self,
+        invocation: EnvironmentInvocation,
+    ) -> impl Fn() -> bool + Send + Sync + use<> {
+        let view = self.view.clone();
+        let roles = self.roles.clone();
+        let routes = self.routes.clone();
+        let expected = self
             .evidence
             .roles
-            .last()
-            .expect("at least one role")
-            .target;
+            .iter()
+            .map(|role| role.session.clone())
+            .collect::<Vec<_>>();
+        move || {
+            let reserved = invocation
+                .0
+                .lock()
+                .expect("environment invocation")
+                .pending
+                .reserved
+                .clone();
+            if let Some(reserved) = reserved {
+                view.pin_reserved_shell(&roles[0].1, &reserved)
+                    .is_ok_and(|pinned| {
+                        pinned.lease.ready.execution.effect_session() == expected[0].as_deref()
+                    })
+            } else {
+                view.sessions(&roles, &routes)
+                    .is_ok_and(|sessions| sessions == expected)
+            }
+        }
+    }
+
+    pub(crate) fn target(&self, surface: String) -> EffectTarget {
+        let primary = self.evidence.roles.last().expect("at least one role");
         EffectTarget {
             surface,
-            provider: Some(primary.namespace.clone()),
-            device: Some(primary.target.clone()),
-            generation: Some(primary.generation.clone()),
-            session: None,
+            provider: Some(primary.target.namespace.clone()),
+            device: Some(primary.target.target.clone()),
+            generation: Some(primary.target.generation.clone()),
+            session: primary.session.clone(),
         }
     }
 
@@ -808,6 +864,17 @@ impl ReviewedOperation {
     }
 
     fn bind(self, pinned: Vec<PinnedRoute>, runtime: bool) -> Result<PinnedCall> {
+        if self
+            .evidence
+            .roles
+            .iter()
+            .zip(&pinned)
+            .any(|(expected, route)| {
+                route.lease.ready.execution.effect_session() != expected.session.as_deref()
+            })
+        {
+            return Err(EnvironmentError::Stale);
+        }
         let tree = matches!(
             self.operation,
             Operation::Move { .. } | Operation::File(FileOperation::Remove { .. })
@@ -826,7 +893,7 @@ impl ReviewedOperation {
             operation: self.operation,
             runtime,
             reference,
-            copy_authority: None,
+            effect: None,
         })
     }
 }
@@ -897,6 +964,7 @@ impl EnvironmentInvocation {
         reviewed: ReviewedOperation,
         runtime: bool,
         cancel: CancellationToken,
+        operation_id: OperationId,
         authority: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ModelFuture<'static, ToolResult> {
         let mut state = self.0.lock().expect("environment invocation");
@@ -919,9 +987,7 @@ impl EnvironmentInvocation {
             Ok(call) => call,
             Err(error) => return Box::pin(std::future::ready(ToolResult::Failed(error.safe()))),
         };
-        if matches!(call.operation, Operation::Copy { .. }) {
-            call.copy_authority = Some(Box::new(authority));
-        }
+        call.effect = Some((operation_id, Box::new(authority)));
         let (send, receive) = oneshot::channel();
         state.pending.operation = Some(state.executor.spawn(async move {
             let result = match call.run(cancel).await {
@@ -964,7 +1030,7 @@ pub(super) struct PinnedCall {
     operation: Operation,
     runtime: bool,
     reference: Option<String>,
-    copy_authority: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    effect: Option<(OperationId, Box<dyn Fn() -> bool + Send + Sync>)>,
 }
 
 impl PinnedCall {
@@ -980,10 +1046,29 @@ impl PinnedCall {
     pub(super) async fn run(self, cancel: CancellationToken) -> Result<Value> {
         let first = &self.pinned[0];
         let execution = &first.lease.ready.execution;
+        let (operation_id, authority) = self.effect.unwrap_or_else(|| {
+            (
+                OperationId::new(uuid::Uuid::new_v4().to_string()),
+                Box::new(|| true),
+            )
+        });
+        let authority_cancel = cancel.clone();
+        let authorize = || {
+            !authority_cancel.is_cancelled()
+                && authority()
+                && self
+                    .pinned
+                    .iter()
+                    .all(|role| role.route.authorize().is_ok())
+        };
+        let effect = EffectContext {
+            operation: &operation_id,
+            authorized: &authorize,
+        };
         match self.operation {
             Operation::File(operation) => {
                 let response = execution
-                    .files(file_request(first, operation), cancel)
+                    .files_for(file_request(first, operation), cancel, effect)
                     .await?;
                 project_file(first, response)
             }
@@ -994,7 +1079,7 @@ impl PinnedCall {
                     recursive,
                 };
                 let response = execution
-                    .files(file_request(first, operation), cancel)
+                    .files_for(file_request(first, operation), cancel, effect)
                     .await?;
                 project_file(first, response)
             }
@@ -1023,10 +1108,7 @@ impl PinnedCall {
                 if data.len() > MAX_BYTES {
                     return Err(EnvironmentError::Limit);
                 }
-                if cancel.is_cancelled()
-                    || second.route.authorize().is_err()
-                    || self.copy_authority.as_ref().is_some_and(|check| !check())
-                {
+                if !authorize() {
                     return Err(EnvironmentError::CopyNotWritten);
                 }
                 let request = file_request(
@@ -1040,10 +1122,13 @@ impl PinnedCall {
                     .lease
                     .ready
                     .execution
-                    .files(request, cancel)
+                    .files_for(request, cancel, effect)
                     .await
                     .map_err(|error| match error {
-                        EnvironmentError::PartialWrite | EnvironmentError::UnknownEffect => error,
+                        EnvironmentError::PartialWrite
+                        | EnvironmentError::UnknownEffect
+                        | EnvironmentError::Cleanup
+                        | EnvironmentError::EffectFailed => error,
                         _ => EnvironmentError::CopyNotWritten,
                     })?;
                 project_file(second, response)
@@ -1052,7 +1137,7 @@ impl PinnedCall {
                 // A top-level runtime owner waits for settlement. Only release_or_result may
                 // publish an exec-* receipt; the provider cannot manufacture a second owner.
                 request.foreground_wait = (!self.runtime).then_some(FOREGROUND_WAIT);
-                let mut result = execution.shell(request, cancel).await?;
+                let mut result = execution.shell_for(request, cancel, effect).await?;
                 let reference = if let Some(native) = result.process.take() {
                     if !self.runtime
                         && let Ok(id) = self.view.record_process(&first.route, native.clone())
@@ -1110,7 +1195,7 @@ impl PinnedCall {
                     return Err(EnvironmentError::Stale);
                 }
                 let result = execution
-                    .process(ProcessControl { process, operation }, cancel)
+                    .process_for(ProcessControl { process, operation }, cancel, effect)
                     .await;
                 let result = match result {
                     Err(error) if release => {

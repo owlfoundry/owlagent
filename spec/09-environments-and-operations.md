@@ -17,7 +17,7 @@ fencing, and the provider-neutral operation surfaces.
 | Alias                          | Public unique name within the Run's catalog                                     |
 | `default_mount`                | Optional selected alias for operations without an independent selector          |
 | Logical aggregate root         | Canonical route prefix for absolute paths used at the Harness boundary          |
-| Provider path style and cwd    | Native addressing and selected working directory for this mount                 |
+| Provider path style and cwd    | Native addressing and optional configured working directory for this mount      |
 | `MountId`                      | Run-local identity of one mounted incarnation                                   |
 | Target identity and generation | Provider-confirmed identity and incarnation of the authorized backing execution |
 | Permission ceiling             | Maximum allowed operation families and actions on this mount                    |
@@ -31,8 +31,10 @@ selectors still work. Dynamic changes follow the explicit rules below.
 Catalog validation checks the complete set of aliases, roots, cwd and path styles, configured
 descriptors, and ceilings before publishing routes. An advertised descriptor says which actions
 can be prepared and how to address them. Published descriptors distinguish configured from live
-availability and omit secrets and private native handles. A logical root and cwd are routing
-inputs, not evidence of a filesystem or OS sandbox boundary.
+availability and omit secrets and private native handles. An inert mount can omit its working
+directory when the source resolves it during preparation. An outline omits an unknown default
+and shows the verified logical working directory once the mount is live. The root and working
+directory are routing inputs, not evidence of a filesystem or OS sandbox boundary.
 
 `MountId` changes when the same alias is replaced, even if a Host label and root are unchanged.
 It is not durable across Runs. The Host binds resource authority to a stable target identity,
@@ -48,9 +50,15 @@ provider codec and never substitutes for a Host-authorized route.
    longest complete component prefix before checking visibility, readiness or permissions.
 3. An explicit alias, reference and absolute selector for one role must agree on the same
    incarnation. If none selects a mount, use the effective default or return a selection error.
-4. Resolve relative operands from the selected mount's configured working directory, or from
-   the command's resolved `cwd` where that operation accepts one. Resolve a relative `cwd` from
-   the configured directory. Recheck the resulting logical route before any native access.
+4. Resolve relative operands from the selected mount's working directory, or from an explicit
+   command `cwd` where accepted. A relative `cwd` uses the same mount default. When the default
+   is still unknown, Review and Ask capture the selected mount, validated relative operands and
+   action authorization without preparing it. The Host path check receives no absolute path for
+   a deferred operand and checks its exact paths once resolved.
+5. On admitted use, resolve remaining operands against the verified live working directory of
+   the captured mount. Recheck ownership by the longest-prefix route and exact path authority
+   before recording effect operands or pinning the execution. A changed winner fails the call;
+   it never redirects the reviewed request.
 
 Preserve the root kind during normalization. POSIX components are case-sensitive. Windows
 routes compare drive letters, UNC server/share and components case-insensitively and accept
@@ -104,10 +112,12 @@ stateDiagram-v2
 `EnvironmentSource::ensure_ready()` is the Host preparation boundary. Static validation and
 context projection do not invoke it. Harness invokes it only for an admitted mount use and
 groups concurrent first uses into one readiness flight for that incarnation. The resulting
-connector opens an execution, validates exact target, cwd and live capability evidence, and
-publishes the effective descriptor only if the incarnation is still current. The live descriptor
-may narrow the configured ceiling; it cannot expand it. Ready means the scope is usable, not
-that the next operation is authorized or guaranteed to succeed.
+connector opens an execution, verifies the exact target and live capability evidence, and
+requires a canonical absolute native `cwd` inside the native root. The working directory must
+match any configured default and map to a logical path that is not shadowed by a deeper mount.
+The aggregate publishes only the current incarnation and closes an invalid unpublished
+execution. The live descriptor can narrow the configured ceiling. Ready establishes a usable
+scope; each operation still requires authorization.
 
 Cancellation releases only that waiter. Even when the last waiter leaves, the aggregate owns
 the flight until it publishes readiness or settles failure. Retirement and Run closure fence
@@ -234,8 +244,10 @@ process controls.
 Capture terminal status and both output observations before treating a process-backed execution
 as settled with a complete result. A stream can close with truncated coverage. EOF is not
 command success; exit does not prove both streams reached EOF or that descendants stopped.
-Report missing native outcome, failed cleanup, or incomplete log capture independently. If
-capture spills to a Run-owned file, that file can expire independently of a retained result; a
+Report missing native outcome, failed cleanup, or incomplete log capture independently. An
+automatic reclamation failure preserves any terminal status and output already observed. A native
+semantic signal is displayed as reported even when the provider has no platform signal number.
+If capture spills to a Run-owned file, that file can expire independently of a retained result; a
 stored path does not itself retain bytes.
 
 ### Discovery, observation, and control
@@ -250,6 +262,8 @@ stored path does not itself retain bytes.
   rendered text. Keep an incomplete UTF-8 suffix for the next page or report a decoding gap.
   A page too small for the next character gives an explicit limit error. An unchanged offset
   indicates a live wait or terminal boundary, never another immediately available empty page.
+  Content completeness is independent of transport closure and UTF-8 gaps. Envd reports EOF
+  when the producer finishes and the page reaches the retained tail, including truncated streams.
   Reads are non-consuming. Releasing a wait preserves process lifetime and the output budget.
 - Stdin writes and EOF are separate native controls; a signal reports its own acceptance without
   promising exit or cleanup. Unsupported signals do not silently substitute another signal.

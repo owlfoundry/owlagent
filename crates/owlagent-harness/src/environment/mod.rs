@@ -1,7 +1,7 @@
 //! Run-scoped environment routing and fixed-target execution.
 
 #[cfg(feature = "envd")]
-pub use owlagent_envd_client as envd;
+pub mod envd;
 
 mod catalog;
 pub mod direct_local;
@@ -27,9 +27,9 @@ pub use files::{FileEntry, FileKind, FileOperation, FileRequest, FileResponse, S
 pub use output::{OutputBuffer, OutputPage};
 pub use path::PathStyle;
 pub use provider::{
-    Action, EnvironmentAuthority, EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor,
-    EnvironmentExecution, EnvironmentSource, EnvironmentUse, PortObservation, PortRequest,
-    TargetEvidence,
+    Action, EffectContext, EnvironmentAuthority, EnvironmentBinding, EnvironmentConnector,
+    EnvironmentDescriptor, EnvironmentExecution, EnvironmentSource, EnvironmentUse,
+    PortObservation, PortRequest, TargetEvidence,
 };
 pub use shell::{
     NativeExit, ProcessControl, ProcessObservation, ProcessOperation, ProcessResult,
@@ -85,6 +85,8 @@ pub enum EnvironmentError {
     PartialWrite,
     #[error("The removal deleted some entries before stopping.")]
     PartialRemoval,
+    #[error("The provider confirmed a terminal operation failure.")]
+    EffectFailed,
     #[error("The requested effect could have been dispatched; its outcome is unknown.")]
     UnknownEffect,
     #[error("The environment owner did not settle all cleanup before its deadline.")]
@@ -118,6 +120,12 @@ impl EnvironmentError {
             ),
             Self::PartialRemoval => (
                 "environment_partial_removal",
+                Some(EffectDisposition::Terminal {
+                    outcome: TerminalEffectOutcome::Failed,
+                }),
+            ),
+            Self::EffectFailed => (
+                "environment_effect_failed",
                 Some(EffectDisposition::Terminal {
                     outcome: TerminalEffectOutcome::Failed,
                 }),
