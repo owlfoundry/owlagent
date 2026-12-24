@@ -150,6 +150,7 @@ impl RunDriver {
             grant: target.candidate.tool.declaration.grant.clone(),
             objects,
             reason,
+            risk_hint: target.candidate.tool.risk_hint(),
         };
         let redact = &target.candidate.tool.redact;
         let public = ApprovalProposal {
@@ -170,6 +171,7 @@ impl RunDriver {
             objects: json!({}),
             grant: proposal.grant.clone(),
             reason: proposal.reason,
+            risk_hint: proposal.risk_hint,
         };
         self.prepare_deferred(
             live,
@@ -258,6 +260,7 @@ impl RunDriver {
         .ok_or_else(|| deferred_failure("deferred_binding_unverified"))?;
         if let DeferredRequestKind::Approval(proposal) = &mut kind
             && environment.is_none()
+            && proposal.target.generation.is_none()
         {
             proposal.target.generation = Some(incarnation.clone());
         }
@@ -893,7 +896,7 @@ impl RunDriver {
             let mut scope = target_scope(route.target);
             if let Some(environment) = &environment {
                 scope = environment.target(route.target.identity.clone());
-            } else {
+            } else if scope.generation.is_none() {
                 scope.generation = Some(target.incarnation.clone());
             }
             let prepared = bind_invocation(

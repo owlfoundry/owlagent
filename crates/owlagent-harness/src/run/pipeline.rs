@@ -466,6 +466,10 @@ pub(super) fn occurrence(call: &CallKey, forwarded: bool) -> TargetOccurrence {
 }
 
 pub(super) fn target_scope(target: &Target) -> EffectTarget {
+    #[cfg(feature = "mcp")]
+    if let Some(registration) = target.candidate.tool.mcp() {
+        return registration.scope(target.identity.clone());
+    }
     EffectTarget {
         surface: target.identity.clone(),
         provider: None,
@@ -554,6 +558,10 @@ pub(super) fn validate_local(
     arguments: Value,
 ) -> Result<ValidatedInvocation, SafeFailure> {
     let tool = &target.candidate.tool;
+    #[cfg(feature = "mcp")]
+    if let Some(registration) = tool.mcp() {
+        return registration.validate(arguments);
+    }
     #[cfg(feature = "browser")]
     if let Some(browser) = tool.browser() {
         browser
@@ -682,9 +690,10 @@ pub(super) fn bind_invocation(
         ),
         operation,
     };
-    let authorize_objects = plan
-        .dispatch_check()
-        .map(|check| Box::new(check) as DispatchCheck);
+    let object_check = plan.dispatch_check().map(Arc::new);
+    let authorize_objects = object_check
+        .clone()
+        .map(|check| Box::new(move || check()) as DispatchCheck);
     let call = call.clone();
     let environment_authority = live.authority.clone();
     let environment_caller = live.identity.clone();
@@ -715,11 +724,24 @@ pub(super) fn bind_invocation(
                 )
             })
     });
+    #[cfg(feature = "mcp")]
+    let mcp = candidate.tool.mcp().cloned();
+    #[cfg(feature = "mcp")]
+    let mcp_supervised = mcp.is_some();
+    #[cfg(feature = "mcp")]
+    let mcp_journal = live
+        .execution
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.mcp_supervision());
+    let transferable = d.transferable;
+    #[cfg(feature = "mcp")]
+    let transferable = transferable && (!mcp_supervised || mcp_journal.is_some());
     let release_at = d
         .release_after
         .filter(|_| !d.required)
         .and_then(|wait| tokio::time::Instant::now().into_std().checked_add(wait));
-    let reserve_runtime = d.transferable
+    let reserve_runtime = transferable
         && release_at.is_some()
         && d.ordering != crate::tools::OrderingPolicy::Control
         && live.execution.runtime.is_some();
@@ -746,6 +768,13 @@ pub(super) fn bind_invocation(
     let max_result_bytes = d.max_result_bytes;
     #[cfg(feature = "browser")]
     let browser_arguments = validated.browser.as_ref().map(|_| effect.operands.clone());
+    #[cfg(feature = "mcp")]
+    let (mcp_commit, mcp_release) = if mcp_supervised && reserve_runtime {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
     let materialize = Box::new(move || {
         Box::pin(async move {
             let encoded = plan.materialize().await?;
@@ -782,6 +811,7 @@ pub(super) fn bind_invocation(
                               effect,
                               cancellation,
                               browser: begin,
+                              ..
                           }| {
                         let authorize = Arc::new(move || {
                             current_authorization()
@@ -831,6 +861,57 @@ pub(super) fn bind_invocation(
                     },
                 ) as Dispatch);
             }
+            #[cfg(feature = "mcp")]
+            if let Some(mcp) = mcp {
+                let dispatch: Dispatch =
+                    Box::new(move |DispatchContext { effect, lease, .. }| {
+                        let association = crate::mcp::TaskAssociation {
+                            admission: crate::tools::AdmissionKey {
+                                scope: environment_caller.history.clone(),
+                                owner: effect.owner.admission_owner(),
+                            },
+                            execution: lease.execution().cloned(),
+                            operation: effect.operation.clone(),
+                        };
+                        let journal = association
+                            .execution
+                            .is_some()
+                            .then_some(mcp_journal)
+                            .flatten();
+                        let mut arguments = (*effect.operands).clone();
+                        if let Err(error) = encoded.replace(&mut arguments, |value, visit| {
+                            mcp.visit_objects(value, visit);
+                        }) {
+                            return Box::pin(async move {
+                                EffectEvidence {
+                                    disposition: EffectDisposition::NotDispatched,
+                                    reply: Some(Arc::new(failed_error(&call, error))),
+                                }
+                            });
+                        }
+                        Box::pin(async move {
+                            let check = || {
+                                current_authorization()
+                                    && object_check.as_ref().is_none_or(|check| check())
+                                    && environment_authority(
+                                        &environment_caller,
+                                        effect.as_run_use(),
+                                    )
+                            };
+                            let scope = crate::mcp::CallScope {
+                                association,
+                                lease,
+                                journal,
+                                release: mcp_commit,
+                            };
+                            mcp.invoke(scope, call, arguments, &check, &|value| {
+                                encoded.permits_disclosure(value)
+                            })
+                            .await
+                        })
+                    });
+                return Ok(dispatch);
+            }
             let bind = validated
                 .bind
                 .ok_or_else(crate::tools::registration::validation_failure)?;
@@ -846,7 +927,7 @@ pub(super) fn bind_invocation(
         #[cfg(feature = "browser")]
         browser_wait,
         ordering: d.ordering,
-        transferable: d.transferable,
+        transferable,
         release_at,
         enclosing: None,
         authorize: Box::new(move || {
@@ -855,6 +936,10 @@ pub(super) fn bind_invocation(
         authorize_objects,
         materialize,
         observe_during_cleanup: cleanup.is_some(),
+        #[cfg(feature = "mcp")]
+        mcp_supervised,
+        #[cfg(feature = "mcp")]
+        mcp_release,
         cleanup: Box::new(|| {
             Box::pin(async move {
                 match cleanup {

@@ -140,12 +140,12 @@ fn tools(
     let mut tools = Vec::new();
     for tool in prepared.tools().iter().chain(out) {
         let item = match &tool.kind {
-            ToolKind::Function | ToolKind::Proxy => {
+            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => {
                 if !tool.schema.is_object() {
                     return Err(unsupported());
                 }
                 let mut item = json!({"name":tool.name, "input_schema":tool.schema});
-                if options.strict_tools {
+                if options.strict_tools && tool.kind != ToolKind::NonStrictFunction {
                     item["strict"] = json!(true);
                 }
                 item

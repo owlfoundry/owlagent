@@ -376,7 +376,7 @@ impl CodexLiveModel {
         let caps = &self.profile.capabilities;
         if config.thread.as_str().is_empty()
             || config.tools.iter().any(|tool| match &tool.kind {
-                ToolKind::Function => {
+                ToolKind::Function | ToolKind::NonStrictFunction => {
                     caps.function_tools != Support::Yes
                         || tool.name.is_empty()
                         || !tool.schema.is_object()

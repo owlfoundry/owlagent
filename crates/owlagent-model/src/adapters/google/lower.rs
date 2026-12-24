@@ -154,7 +154,7 @@ fn configure(
     let mut declarations = Vec::new();
     for tool in prepared.tools().iter().chain(out) {
         match &tool.kind {
-            ToolKind::Function | ToolKind::Proxy => {
+            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => {
                 if !tool.schema.is_object() {
                     return Err(unsupported());
                 }

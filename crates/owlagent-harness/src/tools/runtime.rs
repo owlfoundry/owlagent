@@ -212,6 +212,12 @@ impl OwnedInvocation {
 /// Host-owned execution records. Every control reauthorizes the caller, original Thread and
 /// target for that action. Runtime loss is not target-effect evidence.
 pub trait ToolExecutionRuntime: Send + Sync {
+    /// A durable journal attached to the runtime's existing admitted execution record.
+    #[cfg(feature = "mcp")]
+    fn mcp_supervision(&self) -> Option<Arc<dyn crate::mcp::McpSupervision>> {
+        None
+    }
+
     /// Opt in to Host-owned external records, without transferring a task or lease.
     fn supports_external(&self) -> bool {
         false

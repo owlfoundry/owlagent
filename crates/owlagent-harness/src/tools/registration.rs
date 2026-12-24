@@ -93,13 +93,19 @@ impl ToolDeclaration {
 
     pub(crate) fn projection(&self, name: String) -> ToolSchemaSpec {
         let mut schema = self.schema.clone();
-        if let (Some(description), Some(object)) = (&self.description, schema.as_object_mut()) {
+        if !matches!(self.source, ToolSource::Mcp(_))
+            && let (Some(description), Some(object)) = (&self.description, schema.as_object_mut())
+        {
             object.insert("description".into(), Value::String(description.clone()));
         }
         ToolSchemaSpec {
             name,
             schema,
-            kind: ToolKind::Function,
+            kind: if matches!(self.source, ToolSource::Mcp(_)) {
+                ToolKind::NonStrictFunction
+            } else {
+                ToolKind::Function
+            },
         }
     }
 }
@@ -330,6 +336,23 @@ impl<D: Any + Send + Sync> Tool<D> {
 pub struct Toolset(pub(crate) Vec<RegisteredTool>);
 
 impl Toolset {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn mcp(
+        mut self,
+        declaration: ToolDeclaration,
+        registration: Arc<crate::mcp::Registration>,
+    ) -> Self {
+        self.0.push(RegisteredTool {
+            fields: declaration.supports_object_refs,
+            declaration,
+            dependencies: None,
+            object_import: None,
+            implementation: Implementation::Mcp(registration),
+            redact: Arc::new(|_| Value::Null),
+        });
+        self
+    }
+
     #[cfg(feature = "browser")]
     pub(crate) fn browser(
         mut self,
@@ -486,6 +509,8 @@ type Classify = dyn Fn(&Value) -> DeferWhen + Send + Sync;
 
 #[derive(Clone)]
 enum Implementation {
+    #[cfg(feature = "mcp")]
+    Mcp(Arc<crate::mcp::Registration>),
     #[cfg(feature = "browser")]
     Browser(crate::capability::browser::BrowserRegistration),
     #[cfg(feature = "realtime")]
@@ -505,6 +530,29 @@ enum Implementation {
 }
 
 impl RegisteredTool {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn mcp(&self) -> Option<&Arc<crate::mcp::Registration>> {
+        match &self.implementation {
+            Implementation::Mcp(tool) => Some(tool),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "mcp"),
+        expect(clippy::unused_self, reason = "feature-disabled hint is constant")
+    )]
+    pub(crate) fn risk_hint(&self) -> Option<super::Risk> {
+        #[cfg(feature = "mcp")]
+        {
+            self.mcp().and_then(|tool| tool.risk)
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            None
+        }
+    }
+
     #[cfg(feature = "realtime")]
     pub(crate) fn desktop_batch(declaration: ToolDeclaration) -> Self {
         Self {
@@ -582,6 +630,10 @@ impl RegisteredTool {
     }
 
     pub(crate) fn is_local(&self) -> bool {
+        #[cfg(feature = "mcp")]
+        if self.mcp().is_some() {
+            return true;
+        }
         if self.is_browser() {
             return true;
         }

@@ -26,8 +26,12 @@ pub struct ToolSchemaSpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum ToolKind {
     Function,
+    /// Preserve the external schema without asking the provider to enforce strict mode.
+    NonStrictFunction,
     Proxy,
-    Native { kind: String },
+    Native {
+        kind: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -833,7 +837,7 @@ fn validate_tools(
             return Err(projection_failure("invalid_tool_name"));
         }
         match &tool.kind {
-            ToolKind::Function | ToolKind::Proxy => {
+            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => {
                 require(cap.function_tools, "unsupported_function_tools")?;
             }
             ToolKind::Native { kind } => {

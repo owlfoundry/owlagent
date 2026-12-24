@@ -38,14 +38,18 @@ policy.
 
 ### Transport and discovery
 
-- **Stdio.** Start the trusted Host-selected command with explicit environment inheritance.
-  Drain stderr separately from the protocol. On close settle the owned process tree and report
-  incomplete cleanup under its original owner.
+- **Stdio.** Start the trusted Host-selected command with explicit argv and environment.
+  Drain stderr separately from the protocol. The built-in transport uses a Unix process group;
+  trusted servers must keep descendants in that group. On close settle the owned process tree
+  and report incomplete cleanup under its original owner. Targets without this process-group
+  support use Streamable HTTP.
 - **Streamable HTTP.** Check `RunConfiguration.allowed_hosts`, endpoint trust and TLS policy on
   the initial request and before every redirect. Honor the Host's proxy routing, including
   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` where enabled. Strip authorization
-  on redirect. A new origin needs a separately authorized binding. Do not replay a possibly
-  dispatched mutation to follow a redirect or recover a failed connection.
+  on redirect. A new origin needs separate Host authorization. The Host authorizes every
+  eligible proxy and any possible direct route, including `NO_PROXY` bypass. Do not replay a
+  possibly dispatched mutation, a task-capable call, or a call carrying materialized objects
+  to follow a redirect or recover a failed connection.
 
 Resolve contextual headers and transport options once for the logical Run. Reuse the binding
 across `ModelAttempt` retries, recheck current grants at dispatch and isolate other Runs.
@@ -53,8 +57,8 @@ Transport loss, cancellation or timeout after possible dispatch leaves `UnknownE
 stronger evidence exists. Close ends local waits; the original execution owner reconciles
 remote work.
 
-Negotiate the supported MCP profile and validate the server identity and advertised operations
-before discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
+Negotiate MCP 2026-07-28 using `server/discover` and per-request profile metadata. Use the
+Host-bound server and account identity and verify advertised operations before tool discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
 source, account and schema identity for the step. Refresh changed catalogs at a new preparation
 boundary. A revoked or replaced target fails the current dispatch.
 
@@ -68,6 +72,9 @@ Budget 64 characters for the full model name `<prefix>_<native>`. `ToolPrefix` h
 lowercase ASCII characters and starts with a letter. Use a stable digest alias for a long or
 invalid native name. Reject invalid prefixes and projected collisions before model work. Preserve
 upstream JSON Schema semantics with a non-strict provider declaration and local validation.
+Keep the server's top-level tool description in the Harness catalog. Provider declarations
+project the original `inputSchema` and currently omit the separate MCP description; they never
+merge it into the schema.
 
 Resolve the alias to the original unprefixed name and stable source. Apply
 [tool identity and permissions](05-tools-permissions-and-deferred.md) to the canonical
@@ -97,7 +104,8 @@ A direct elicitation belongs to the active request under its negotiated MCP prof
 interaction to the server, account, originating call, request identity and expiry. Validate a
 bounded form or present a verified HTTPS destination with its display host. Recheck responder
 authority and validate input before sending. Decline, cancellation and expiry are distinct
-from supplying an answer. Close stale prompts and reject late replies.
+from supplying an answer. Retain each answer's authorization evidence until the continuation fence, recheck every key
+immediately before dispatch, and close stale prompts without forwarding revoked answers.
 
 When the profile uses a multi-round-trip input request, continue only the original correlated
 exchange with its continuation evidence. This differs from sending an uncorrelated replacement
@@ -137,7 +145,9 @@ restart recovery. Store reconstructible references, never live connections or he
 On worker loss before a recoverable handoff, preserve `UnknownEffect` and look for the original
 admission. If the handle survives, reauthorize the same server and account and resume observation
 of that ID. Do not resend `tools/call`. A supervision write failure while the owner is still
-alive leaves it responsible for the known handle and any necessary cleanup.
+alive leaves it responsible for the known handle and any necessary cleanup. A staged terminal
+observation is not a ready execution result. The current owner settles the original effect,
+cleanup and ordering before publishing completion to the execution record.
 
 A foreground timeout or accepted immediate steering can release an `exec-*` receipt only to a
 retained owner with the full authorized scope. Without one, keep the invocation foreground and

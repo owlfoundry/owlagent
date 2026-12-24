@@ -194,7 +194,7 @@ pub(super) fn start(
         functions: config
             .tools
             .into_iter()
-            .filter(|tool| tool.kind == ToolKind::Function)
+            .filter(|tool| matches!(tool.kind, ToolKind::Function | ToolKind::NonStrictFunction))
             .map(|tool| tool.name)
             .collect(),
         result: None,

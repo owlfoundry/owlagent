@@ -42,6 +42,8 @@ pub(super) const OWNER_CONTACT: Duration = Duration::from_secs(5);
 pub(crate) struct DispatchContext {
     pub effect: Arc<EffectFrontier>,
     pub cancellation: CancellationToken,
+    #[cfg(feature = "mcp")]
+    pub lease: Arc<ExecutionLease>,
     #[cfg(feature = "browser")]
     pub browser: Option<crate::browser::BeginEffect>,
 }
@@ -69,6 +71,10 @@ pub(crate) struct PreparedInvocation {
     pub(crate) cleanup: Cleanup,
     // This dispatch has already started independent native work. Keep observing it while draining.
     pub(crate) observe_during_cleanup: bool,
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_supervised: bool,
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_release: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -91,6 +97,8 @@ struct OperationTask {
     authorize_objects: Option<DispatchCheck>,
     cleanup: Cleanup,
     observe_during_cleanup: bool,
+    #[cfg(feature = "mcp")]
+    mcp_supervised: bool,
 }
 
 fn unanswered_index(slots: &[UnansweredCall], call: &CallKey) -> Result<usize, SafeFailure> {
@@ -215,6 +223,10 @@ impl RunDriver {
             authorize_objects,
             cleanup,
             observe_during_cleanup,
+            #[cfg(feature = "mcp")]
+            mcp_supervised,
+            #[cfg(feature = "mcp")]
+            mcp_release,
         } = invocation;
         if !self.effect_slot_open(&effect)
             || enclosing.as_ref().and_then(|lease| lease.execution()) != effect.owner.execution()
@@ -292,6 +304,8 @@ impl RunDriver {
             authorize_objects,
             cleanup,
             observe_during_cleanup,
+            #[cfg(feature = "mcp")]
+            mcp_supervised,
         };
         let mut scope = Some(OwnedInvocation::new(move |lease| {
             Box::pin(task.execute(activation, lease))
@@ -409,6 +423,8 @@ impl RunDriver {
                                 &wait.token
                             }
                         },
+                        #[cfg(feature = "mcp")]
+                        mcp_release,
                     )
                     .await;
                     return (position, evidence);
@@ -1150,9 +1166,11 @@ async fn wait_runtime(
     control: ExecutionControl,
     wait_until: Instant,
     release: &CancellationToken,
+    #[cfg(feature = "mcp")] readiness: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> EffectEvidence {
     let now = tokio::time::Instant::now().into_std();
     let deadline = live.configuration.limits().deadline;
+    let mut wait_failed = false;
     if wait_until > now {
         tokio::select! {
             biased;
@@ -1160,9 +1178,41 @@ async fn wait_runtime(
                 let _ = tokio::time::timeout(OWNER_CONTACT, runtime.cancel(&control)).await;
             }
             () = release.cancelled() => (),
-            _ = tokio::time::timeout_at(wait_until.into(), runtime.wait(&control, wait_until)) => (),
+            status = tokio::time::timeout_at(wait_until.into(), runtime.wait(&control, wait_until)) => {
+                wait_failed = matches!(status, Ok(Err(_)));
+            }
         }
     }
+    #[cfg(feature = "mcp")]
+    if wait_failed && readiness.is_some() {
+        return unreleased_result(runtime, ordering, position, effect, &control).await;
+    }
+    #[cfg(feature = "mcp")]
+    if let Some(mut readiness) = readiness
+        && !*readiness.borrow()
+    {
+        let end = deadline.unwrap_or_else(|| now + Duration::from_mins(62));
+        tokio::select! {
+            biased;
+            () = async {
+                if readiness.wait_for(|ready| *ready).await.is_err() {
+                    // A tool can finish without returning a task. Its managed owner still
+                    // has to publish the result after settling the effect and ordering.
+                    std::future::pending::<()>().await;
+                }
+            } => (),
+            status = runtime.wait(&control, end) => match status {
+                Ok(crate::tools::ExecutionStatus::Queued | crate::tools::ExecutionStatus::Running | crate::tools::ExecutionStatus::Unknown) => return unknown_effect(),
+                Ok(_) | Err(_) => return unreleased_result(runtime, ordering, position, effect, &control).await,
+            },
+            _ = interrupted(&live.cancellation, Some(end)) => {
+                let _ = tokio::time::timeout(OWNER_CONTACT, runtime.cancel(&control)).await;
+                return unknown_effect();
+            }
+        }
+    }
+    #[cfg(not(feature = "mcp"))]
+    let _ = wait_failed;
     let decision = tokio::time::timeout(OWNER_CONTACT, runtime.release_or_result(&control)).await;
     let prior = previous_evidence(ordering, position, effect);
     match decision {
@@ -1194,6 +1244,39 @@ async fn wait_runtime(
             EffectEvidence::operation(prior.disposition)
         }
         _ => EffectEvidence::operation(EffectDisposition::UnknownEffect),
+    }
+}
+
+#[cfg(feature = "mcp")]
+async fn unreleased_result(
+    runtime: &dyn crate::tools::ToolExecutionRuntime,
+    ordering: &ThreadOrdering,
+    position: u64,
+    effect: &EffectFrontier,
+    control: &ExecutionControl,
+) -> EffectEvidence {
+    // A read of the exact execution result cannot manufacture a new receipt.
+    match tokio::time::timeout(OWNER_CONTACT, runtime.result(control)).await {
+        Ok(Ok(RetainedResult::Ready(reply))) if Some(reply.call()) == effect.owner.call() => {
+            let evidence = EffectEvidence {
+                reply: Some(reply),
+                disposition: previous_evidence(ordering, position, effect).disposition,
+            }
+            .checked(&effect.owner);
+            if let Some(reply) = &evidence.reply {
+                ordering.remember_foreground(
+                    position,
+                    &control.execution,
+                    Foreground::Ready(reply.clone()),
+                );
+            }
+            evidence
+        }
+        Ok(Ok(RetainedResult::Lost | RetainedResult::Expired)) => {
+            ordering.lost_owner(position);
+            unknown_effect()
+        }
+        _ => unknown_effect(),
     }
 }
 
@@ -1238,6 +1321,8 @@ impl OperationTask {
             authorize_objects,
             cleanup,
             observe_during_cleanup,
+            #[cfg(feature = "mcp")]
+            mcp_supervised,
         } = self;
         let activation = tokio::select! {
             biased;
@@ -1311,21 +1396,37 @@ impl OperationTask {
                                         dispatch(DispatchContext {
                                             effect: intent.effect.clone(),
                                             cancellation: lease.cancellation().clone(),
+                                            #[cfg(feature = "mcp")]
+                                            lease: lease.clone(),
                                             #[cfg(feature = "browser")]
                                             browser: None,
                                         })
                                     },
                                 ) {
-                                    Ok(mut effect) => {
-                                        if let Some(evidence) =
-                                            owner_wait(&lease, effect.as_mut()).await
-                                        {
-                                            evidence.checked(&intent.effect.owner)
+                                    Ok(effect) => {
+                                        #[cfg(feature = "mcp")]
+                                        if mcp_supervised {
+                                            effect.await.checked(&intent.effect.owner)
                                         } else {
-                                            if observe_during_cleanup {
-                                                pending_observation = Some(effect);
-                                            }
-                                            unknown_effect()
+                                            wait_effect(
+                                                &lease,
+                                                effect,
+                                                &intent,
+                                                observe_during_cleanup,
+                                                &mut pending_observation,
+                                            )
+                                            .await
+                                        }
+                                        #[cfg(not(feature = "mcp"))]
+                                        {
+                                            wait_effect(
+                                                &lease,
+                                                effect,
+                                                &intent,
+                                                observe_during_cleanup,
+                                                &mut pending_observation,
+                                            )
+                                            .await
                                         }
                                     }
                                     Err(disposition) => EffectEvidence::operation(disposition),
@@ -1459,6 +1560,23 @@ pub(super) async fn owner_wait<F: Future>(lease: &ExecutionLease, future: F) -> 
 
 fn unknown_effect() -> EffectEvidence {
     EffectEvidence::operation(EffectDisposition::UnknownEffect)
+}
+
+async fn wait_effect(
+    lease: &ExecutionLease,
+    mut effect: ModelFuture<'static, EffectEvidence>,
+    intent: &EffectIntent,
+    observe_during_cleanup: bool,
+    pending: &mut Option<ModelFuture<'static, EffectEvidence>>,
+) -> EffectEvidence {
+    if let Some(evidence) = owner_wait(lease, effect.as_mut()).await {
+        evidence.checked(&intent.effect.owner)
+    } else {
+        if observe_during_cleanup {
+            *pending = Some(effect);
+        }
+        unknown_effect()
+    }
 }
 
 async fn drain(cleanup: Cleanup) -> bool {
@@ -1667,6 +1785,10 @@ pub(super) fn prepare_external(
         }),
         cleanup: Box::new(|| Box::pin(async { true })),
         observe_during_cleanup: false,
+        #[cfg(feature = "mcp")]
+        mcp_supervised: false,
+        #[cfg(feature = "mcp")]
+        mcp_release: None,
     })))
 }
 

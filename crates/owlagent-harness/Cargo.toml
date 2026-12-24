@@ -12,6 +12,7 @@ categories = ["asynchronous"]
 
 [features]
 default = []
+mcp = ["dep:reqwest"]
 testing = ["owlagent-model/testing"]
 envd = ["dep:owlagent-envd-client"]
 docker = ["dep:reqwest"]

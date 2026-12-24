@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::failure;
 
-use super::{ObjectFields, ToolSource};
+use super::ToolSource;
 
 /// Owner-scoped export binding. A URI must be explicitly associated with its original catalog.
 #[derive(Clone)]
@@ -339,7 +339,7 @@ impl EncodedObjects {
     pub(crate) fn replace<A: Serialize>(
         &self,
         typed: &mut A,
-        fields: ObjectFields<A>,
+        fields: impl FnOnce(&mut A, &mut dyn FnMut(&mut String)),
     ) -> Result<(), SafeFailure> {
         if self.slots == 0 {
             return Ok(());

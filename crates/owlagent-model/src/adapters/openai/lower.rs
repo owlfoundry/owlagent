@@ -542,7 +542,7 @@ fn lower_tool(tool: &ToolSchemaSpec, dialect: Dialect) -> Result<Value, SafeFail
             }
             Ok(Value::Object(definition))
         }
-        ToolKind::Function | ToolKind::Proxy => Ok(match dialect {
+        ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => Ok(match dialect {
             Dialect::Chat => {
                 json!({"type":"function","function":{"name":tool.name,"parameters":tool.schema}})
             }
