@@ -43,6 +43,7 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent-model --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent-harness
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features mcp
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,envd
@@ -74,6 +75,7 @@ rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --lib --locked --no-default-features -p owlagent-envd-client
 	cargo test --lib --locked --no-default-features -p owlagent-harness
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features mcp
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features realtime
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser,envd

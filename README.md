@@ -6,6 +6,8 @@ The workspace implements core types, state and object storage, model adapters fo
 
 Enable `browser` for Host-scoped CDP tools; combine it with `envd-client` to use an authorized Envd CDP tunnel. The `realtime` feature adds duplex model sessions and Live Desktop. With `stream-protocol` enabled as well, Hosts can project desktop overlays as AG-UI `CUSTOM` events. The general AG-UI 1.0 observer and display projection, Agent memory stores and subagent orchestration remain reserved. See the [architecture specification](spec/00-architecture-and-crate-boundaries.md) for the full contracts.
 
+Enable `mcp` for Host-bound MCP 2026-07-28 tools, elicitation, tasks, and Skills. The `full` feature includes it. HTTP is available on all supported targets; the built-in stdio transport uses Unix process groups. Web and connector provider interfaces are available without extra features. See [MCP, CodeAct, and connectors](spec/13-mcp-codeact-and-connectors.md).
+
 Enable `prices` for a bundled pricing catalog, or `prices-refresh` for Host-scheduled updates. Both are separate from `full`.
 
 Read the [English guide](https://owlagent-docs.owlfoundry.org/) or the [Simplified Chinese guide](https://owlagent-docs.owlfoundry.org/zh/).

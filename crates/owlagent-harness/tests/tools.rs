@@ -27,6 +27,9 @@ mod batch;
 mod deferred;
 #[path = "tools/effects.rs"]
 mod effects;
+#[cfg(all(feature = "mcp", unix))]
+#[path = "tools/mcp.rs"]
+mod mcp;
 #[path = "tools/objects.rs"]
 mod objects;
 #[path = "tools/review.rs"]

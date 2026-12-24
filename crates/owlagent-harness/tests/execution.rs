@@ -502,6 +502,91 @@ async fn admission_loss_never_lends_the_scope_to_two_owners() {
     }
 }
 
+#[cfg(feature = "mcp")]
+#[tokio::test(start_paused = true)]
+async fn mcp_wait_error_returns_without_publishing_a_receipt_or_resolving_the_effect() {
+    for (durable_ready, wait) in [(false, Duration::ZERO), (true, Duration::from_secs(15))] {
+        let (agent, host, execution) = fixture(true);
+        let target = Arc::new(Target::default());
+        let (_hold_ready, ready) = tokio::sync::watch::channel(durable_ready);
+        execution.fault_wait(false);
+        let bindings = prepared_execution(
+            host.checkpoint_bindings().0,
+            Some(response("call", 1)),
+            vec![
+                invocation(
+                    tool(call("call", 0), &["target"], "operation"),
+                    OrderingPolicy::Barrier,
+                    &target,
+                    TargetMode::Hold,
+                )
+                .retain(now() + wait)
+                .with_mcp_readiness(ready),
+            ],
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            agent.run((), input("input"), bindings, RunOverrides::default()),
+        )
+        .await
+        .expect("an errored wait must not hang the foreground")
+        .unwrap();
+        assert!(execution.events().contains(&ExecutionEvent::Admit));
+        assert!(!execution.events().contains(&ExecutionEvent::ReleaseAttempt));
+        assert!(
+            result
+                .execution_obligations
+                .iter()
+                .any(|obligation| matches!(
+                    obligation,
+                    ExecutionObligation::RetainedPending { .. }
+                ))
+        );
+        target.release.notify_one();
+        assert_eq!(
+            execution.close(now() + Duration::from_secs(1)).await,
+            CloseStatus::Closed
+        );
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test(start_paused = true)]
+async fn mcp_wait_error_preserves_an_available_original_result_without_a_receipt() {
+    for wait in [Duration::ZERO, Duration::from_secs(15)] {
+        let (agent, host, execution) = fixture(true);
+        let target = Arc::new(Target::default());
+        let (_hold_ready, ready) = tokio::sync::watch::channel(false);
+        execution.fault_wait(true);
+        let bindings = prepared_execution(
+            host.checkpoint_bindings().0,
+            Some(response("call", 1)),
+            vec![
+                invocation(
+                    tool(call("call", 0), &["target"], "operation"),
+                    OrderingPolicy::Independent,
+                    &target,
+                    TargetMode::Immediate,
+                )
+                .retain(now() + wait)
+                .with_mcp_readiness(ready),
+            ],
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            agent.run((), input("input"), bindings, RunOverrides::default()),
+        )
+        .await
+        .expect("an errored wait must not hang the foreground")
+        .unwrap();
+        let replies = latest_replies(&result);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].disposition, CallDisposition::Returned);
+        assert_eq!(replies[0].content, [Content::Text("operation".into())]);
+        assert!(!execution.events().contains(&ExecutionEvent::ReleaseAttempt));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn foreground_release_and_completion_each_freeze_one_canonical_reply() {
     for ready_wins in [false, true] {

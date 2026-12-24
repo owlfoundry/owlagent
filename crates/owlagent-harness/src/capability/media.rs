@@ -253,26 +253,7 @@ pub(crate) fn media_error(code: &str) -> SafeFailure {
 }
 
 pub(crate) fn checked_url(raw: &str, hosts: Option<&BTreeSet<String>>) -> Result<Url, SafeFailure> {
-    // Check the original authority too: parsers can normalize a bare userinfo marker away.
-    let url = Url::parse(raw).map_err(|_| media_error("media_url_denied"))?;
-    let Some((_, authority)) = raw.split_once("://") else {
-        return Err(media_error("media_url_denied"));
-    };
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || authority
-            .split(['/', '?', '#'])
-            .next()
-            .is_none_or(|authority| authority.contains('@') || authority.contains('\\'))
-        || raw.chars().any(char::is_control)
-        || url
-            .host_str()
-            .is_none_or(|host| hosts.is_some_and(|hosts| !hosts.contains(host)))
-    {
-        return Err(media_error("media_url_denied"));
-    }
-    Ok(url)
+    crate::egress::checked_url(raw, hosts).map_err(|_| media_error("media_url_denied"))
 }
 
 pub(crate) fn youtube(url: &Url) -> bool {
@@ -299,28 +280,11 @@ impl UrlFetchBinding {
             }
             match self.fetcher.fetch(&url, cancel.clone()).await? {
                 MediaUrlHop::Redirect(next) if hop < 5 => {
-                    if next.len() > 4096
-                        || next.chars().any(char::is_control)
-                        || next.contains('\\')
-                    {
+                    if next.len() > 4096 {
                         return Err(media_error("media_url_denied"));
                     }
-                    let joined = url
-                        .join(&next)
+                    url = crate::egress::redirect(&url, &next, self.allowed_hosts.as_ref())
                         .map_err(|_| media_error("media_url_denied"))?;
-                    if next.starts_with("//") {
-                        checked_url(
-                            &format!("{}:{next}", url.scheme()),
-                            self.allowed_hosts.as_ref(),
-                        )?;
-                    } else if Url::parse(&next).is_ok() {
-                        checked_url(&next, self.allowed_hosts.as_ref())?;
-                    }
-                    let next = checked_url(joined.as_str(), self.allowed_hosts.as_ref())?;
-                    if url.scheme() == "https" && next.scheme() != "https" {
-                        return Err(media_error("media_url_denied"));
-                    }
-                    url = next;
                 }
                 MediaUrlHop::Redirect(_) => return Err(media_error("media_url_redirect_limit")),
                 MediaUrlHop::Body {

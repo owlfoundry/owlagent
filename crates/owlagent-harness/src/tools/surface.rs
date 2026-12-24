@@ -337,6 +337,14 @@ fn collect(
         } else {
             format!("{}{local}", presentation.prefix)
         };
+        if matches!(declaration.source, ToolSource::Mcp(_))
+            && (name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        {
+            return Err(binding("invalid_mcp_tool_name"));
+        }
         if !names.insert(name.clone()) {
             return Err(binding("duplicate_tool_name"));
         }

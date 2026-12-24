@@ -92,6 +92,8 @@ pub struct ApprovalProposal {
     pub grant: Option<String>,
     pub objects: Value,
     pub reason: ApprovalReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_hint: Option<super::Risk>,
 }
 
 fn present_value<'de, D: serde::Deserializer<'de>>(

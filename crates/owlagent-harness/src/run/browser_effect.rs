@@ -95,6 +95,8 @@ impl BrowserOperation {
                         effect: operation.original.effect.clone(),
                         cancellation: operation.lease.cancellation().clone(),
                         browser: Some(begin),
+                        #[cfg(feature = "mcp")]
+                        lease: operation.lease.clone(),
                     }),
                 )
                 .await

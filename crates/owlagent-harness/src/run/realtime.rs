@@ -627,7 +627,7 @@ impl RunDriver {
             .tools()
             .iter()
             .filter(|tool| {
-                tool.kind == ToolKind::Function
+                matches!(tool.kind, ToolKind::Function | ToolKind::NonStrictFunction)
                     && surface.direct(&tool.name).is_some_and(|target| {
                         if target.candidate.tool.is_desktop_batch() {
                             super::pipeline::passive_grant(&live, target)

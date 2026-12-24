@@ -145,7 +145,7 @@ struct Tool<'a> {
 impl<'a> From<&'a ToolSchemaSpec> for Tool<'a> {
     fn from(spec: &'a ToolSchemaSpec) -> Self {
         match &spec.kind {
-            ToolKind::Function | ToolKind::Proxy => Self {
+            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => Self {
                 kind: "function",
                 name: Some(&spec.name),
                 parameters: Some(&spec.schema),

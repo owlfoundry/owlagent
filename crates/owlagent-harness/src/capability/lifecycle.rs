@@ -157,6 +157,12 @@ pub trait Capability: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Attach a Run-scoped skill source after successful entry. The ordinary Request Context
+    /// collector applies its own authorization and projection limits.
+    fn skill_source(&self, _context: AgentContext<'_>) -> Option<Arc<dyn crate::run::SkillSource>> {
+        None
+    }
+
     /// Contribute owned registrations for this step. No sibling inventory is visible here.
     fn prepare_tools<'a>(
         &'a self,

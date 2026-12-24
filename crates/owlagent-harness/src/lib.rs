@@ -7,13 +7,19 @@ pub mod capability;
 /// Boundary for `HarnessState` snapshots, resume, and compaction.
 pub mod checkpoint;
 pub mod composition;
+pub mod connector;
+mod egress;
 mod json_size;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 #[cfg(feature = "realtime")]
 pub mod realtime;
 pub mod run;
+pub mod schema;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod usage;
+pub mod web;
 
 pub use composition::{Agent, AgentDefinition, HarnessBuilder};
 pub use run::{

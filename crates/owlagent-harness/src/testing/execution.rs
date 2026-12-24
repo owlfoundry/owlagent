@@ -98,6 +98,10 @@ impl TestInvocation {
                 })
             }),
             observe_during_cleanup: false,
+            #[cfg(feature = "mcp")]
+            mcp_supervised: false,
+            #[cfg(feature = "mcp")]
+            mcp_release: None,
             cleanup: Box::new(|| {
                 Box::pin(async move {
                     cleanup().await;
@@ -124,6 +128,15 @@ impl TestInvocation {
     pub const fn retain(mut self, release_at: Instant) -> Self {
         self.0.transferable = true;
         self.0.release_at = Some(release_at);
+        self
+    }
+
+    /// Require the foreground owner to wait for durable MCP supervision before releasing.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_readiness(mut self, readiness: watch::Receiver<bool>) -> Self {
+        self.0.mcp_supervised = true;
+        self.0.mcp_release = Some(readiness);
         self
     }
 }
@@ -170,6 +183,7 @@ pub enum ExecutionEvent {
     AdmitExternal,
     ReconcileExternal,
     Complete(ExecutionId),
+    ReleaseAttempt,
     Cancel(ExecutionId),
     Close,
 }
@@ -203,6 +217,7 @@ struct RuntimeState {
     records: BTreeMap<AdmissionKey, RuntimeEntry>,
     fault: Option<AdmitFault>,
     unavailable_result: Option<bool>,
+    unavailable_wait: Option<bool>,
     conceal_admission: bool,
     closed: bool,
 }
@@ -279,6 +294,14 @@ impl TestExecution {
             .lock()
             .expect("test runtime")
             .unavailable_result = Some(stall);
+    }
+
+    /// Make the next managed foreground wait fail immediately or once it observes terminal status.
+    ///
+    /// # Panics
+    /// If an earlier panic poisoned the fixture records.
+    pub fn fault_wait(&self, after_terminal: bool) {
+        self.runtime.lock().expect("test runtime").unavailable_wait = Some(after_terminal);
     }
 
     pub async fn wait_for_gate(&self) {
@@ -718,11 +741,24 @@ impl ToolExecutionRuntime for TestExecution {
         deadline: Instant,
     ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>> {
         Box::pin(async move {
+            let fault = self
+                .runtime
+                .lock()
+                .expect("test runtime")
+                .unavailable_wait
+                .take();
+            if fault == Some(false) {
+                return Err(test_conflict());
+            }
             let mut changed = self.changed.subscribe();
             loop {
                 let status = self.inspect(control).await?;
                 if !pending(status) {
-                    return Ok(status);
+                    return if fault == Some(true) {
+                        Err(test_conflict())
+                    } else {
+                        Ok(status)
+                    };
                 }
                 if tokio::time::timeout_at(deadline.into(), changed.changed())
                     .await
@@ -783,6 +819,7 @@ impl ToolExecutionRuntime for TestExecution {
         control: &'a ExecutionControl,
     ) -> ModelFuture<'a, Result<Foreground, SafeFailure>> {
         Box::pin(async move {
+            self.event(ExecutionEvent::ReleaseAttempt);
             self.control(control, |entry| {
                 entry.foreground.release(&entry.execution, entry.status)
             })

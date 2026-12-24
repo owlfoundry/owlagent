@@ -187,6 +187,10 @@ impl RunDriver {
                         authorize_objects: None,
                         cleanup: Box::new(|| Box::pin(async { true })),
                         observe_during_cleanup: true,
+                        #[cfg(feature = "mcp")]
+                        mcp_supervised: false,
+                        #[cfg(feature = "mcp")]
+                        mcp_release: None,
                     };
                     let wait = Box::pin(self.admit_prepared(live, state, invocation, None)).await;
                     let wait = match wait {

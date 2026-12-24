@@ -112,6 +112,11 @@ pub struct AgentContext<'a> {
 }
 
 impl AgentContext<'_> {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn mcp_supervision(&self) -> Option<std::sync::Arc<dyn crate::mcp::McpSupervision>> {
+        self.live.execution.runtime.as_ref()?.mcp_supervision()
+    }
+
     /// Only owners declaring Environment access receive their scoped view.
     #[must_use]
     pub fn environment(&self) -> Option<&crate::environment::Environment> {

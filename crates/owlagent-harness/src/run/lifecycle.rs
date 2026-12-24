@@ -504,7 +504,21 @@ impl BoundRun {
             tokio::select! {
                 biased;
                 result = owner.hooks.on_run_enter(context) => match result {
-                    Ok(()) => entered += 1,
+                    Ok(()) => {
+                        entered += 1;
+                        let context = AgentContext {
+                            owner, live: &self.live, resources: &bound.resources,
+                            state: &mut self.state, scratch: bound.scratch.as_mut(),
+                            cancellation: token, deadline,
+                        };
+                        if let Some(source) = owner.hooks.skill_source(context) {
+                            let request = std::sync::Arc::make_mut(self.live.request_context.get_or_insert_with(Default::default));
+                            if request.skill_sources.iter().any(|other| other.source() == source.source()) {
+                                break RunDisposition::Failed(binding_failure("duplicate_skill_source", "Skill source identities must be unique within a Run."));
+                            }
+                            request.skill_sources.push(source);
+                        }
+                    },
                     Err(error) if token.is_cancelled() => {
                         cancelled_entry_failure = Some(error);
                         break RunDisposition::Cancelled;
