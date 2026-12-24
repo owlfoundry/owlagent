@@ -917,41 +917,62 @@ impl Environment {
 
     #[must_use]
     pub fn outline(&self) -> EnvironmentOutline {
-        let table = self.owner.lock();
-        let mounts = table
+        let (default_mount, mounts) = {
+            let table = self.owner.lock();
+            let mounts = self
+                .visible_entries(&table)
+                .map(|entry| {
+                    let mount = &entry.mount;
+                    let status = match &entry.status {
+                        Status::Inert(..) => "configured",
+                        Status::Preparing(..) => "preparing",
+                        Status::Failed(..) => "failed",
+                        Status::Ready(_) => "live",
+                    };
+                    MountOutline {
+                        id: mount.id,
+                        alias: mount.config.alias.clone(),
+                        root: mount.logical_root.to_string(),
+                        cwd: match &entry.status {
+                            Status::Ready(ready) => Some(ready.logical_cwd.to_string()),
+                            _ => mount.logical_cwd.as_ref().map(ToString::to_string),
+                        },
+                        status,
+                        actions: self.entry_actions(entry).collect(),
+                    }
+                })
+                .collect();
+            let default = self
+                .default(&table)
+                .and_then(|id| table.get(id).ok())
+                .map(|entry| entry.mount.config.alias.clone());
+            (default, mounts)
+        };
+        EnvironmentOutline::new(default_mount, mounts)
+    }
+
+    pub(super) fn visible_actions(&self) -> BTreeSet<Action> {
+        self.visible_entries(&self.owner.lock())
+            .flat_map(|entry| self.entry_actions(entry))
+            .collect()
+    }
+
+    fn visible_entries<'a>(&'a self, table: &'a Table) -> impl Iterator<Item = &'a Entry> {
+        table
             .mounts
             .values()
             .filter(|entry| self.visible(entry.mount.id))
-            .map(|entry| {
-                let mount = &entry.mount;
-                let (status, actions) = match &entry.status {
-                    Status::Inert(..) => ("configured", &mount.actions),
-                    Status::Preparing(..) => ("preparing", &mount.actions),
-                    Status::Failed(..) => ("failed", &mount.actions),
-                    Status::Ready(ready) => ("live", &ready.actions),
-                };
-                MountOutline {
-                    id: mount.id,
-                    alias: mount.config.alias.clone(),
-                    root: mount.logical_root.to_string(),
-                    cwd: match &entry.status {
-                        Status::Ready(ready) => Some(ready.logical_cwd.to_string()),
-                        _ => mount.logical_cwd.as_ref().map(ToString::to_string),
-                    },
-                    status,
-                    actions: actions
-                        .iter()
-                        .copied()
-                        .filter(|action| self.action(*action))
-                        .collect(),
-                }
-            })
-            .collect();
-        let default_mount = self
-            .default(&table)
-            .and_then(|id| table.get(id).ok())
-            .map(|ent| ent.mount.config.alias.clone());
-        EnvironmentOutline::new(default_mount, mounts)
+    }
+
+    fn entry_actions<'a>(&'a self, entry: &'a Entry) -> impl Iterator<Item = Action> + 'a {
+        let actions = match &entry.status {
+            Status::Ready(ready) => &ready.actions,
+            _ => &entry.mount.actions,
+        };
+        actions
+            .iter()
+            .copied()
+            .filter(|action| self.action(*action))
     }
 
     /// # Errors
@@ -1238,6 +1259,24 @@ impl Environment {
         Ok(())
     }
 
+    fn resolve_ready<'a>(
+        &self,
+        table: &'a Table,
+        (action, selector): &(Action, Selector),
+        reviewed: &Route,
+    ) -> Result<(Route, &'a Arc<Ready>)> {
+        let actual = self
+            .resolve(table, *action, selector, true)
+            .map_err(|_| EnvironmentError::Stale)?;
+        if !reviewed.same(&actual) {
+            return Err(EnvironmentError::Stale);
+        }
+        let Status::Ready(ready) = &table.get(actual.mount.id)?.status else {
+            return Err(EnvironmentError::Stale);
+        };
+        Ok((actual, ready))
+    }
+
     pub(super) fn sessions(
         &self,
         roles: &[(Action, Selector)],
@@ -1249,17 +1288,9 @@ impl Environment {
             roles
                 .iter()
                 .zip(reviewed)
-                .map(|((action, selector), expected)| {
-                    let actual = self
-                        .resolve(&table, *action, selector, true)
-                        .map_err(|_| EnvironmentError::Stale)?;
-                    if !expected.same(&actual) {
-                        return Err(EnvironmentError::Stale);
-                    }
-                    let Status::Ready(ready) = &table.get(actual.mount.id)?.status else {
-                        return Err(EnvironmentError::Stale);
-                    };
-                    Ok(ready.clone())
+                .map(|(role, expected)| {
+                    self.resolve_ready(&table, role, expected)
+                        .map(|(_, ready)| ready.clone())
                 })
                 .collect::<Result<Vec<_>>>()?
         };
@@ -1286,17 +1317,9 @@ impl Environment {
         let routes = roles
             .iter()
             .zip(reviewed)
-            .map(|((action, selector), expected)| {
-                let actual = self
-                    .resolve(&table, *action, selector, true)
-                    .map_err(|_| EnvironmentError::Stale)?;
-                if !expected.same(&actual) {
-                    return Err(EnvironmentError::Stale);
-                }
-                let Status::Ready(ready) = &table.get(actual.mount.id)?.status else {
-                    return Err(EnvironmentError::Stale);
-                };
-                if !ready.actions.contains(action) {
+            .map(|(role, expected)| {
+                let (actual, ready) = self.resolve_ready(&table, role, expected)?;
+                if !ready.actions.contains(&role.0) {
                     return Err(EnvironmentError::Unsupported);
                 }
                 let excluded = self

@@ -747,11 +747,7 @@ pub(super) fn bind_invocation(
                                 current_authorization()
                                     && environment_authority(
                                         &environment_caller,
-                                        RunUse::Effect {
-                                            target: &effect.target,
-                                            method: &effect.method,
-                                            execution: effect.owner.execution(),
-                                        },
+                                        effect.as_run_use(),
                                     )
                             },
                         );
@@ -770,14 +766,7 @@ pub(super) fn bind_invocation(
                           }| {
                         let authorize = Arc::new(move || {
                             current_authorization()
-                                && environment_authority(
-                                    &environment_caller,
-                                    RunUse::Effect {
-                                        target: &effect.target,
-                                        method: &effect.method,
-                                        execution: None,
-                                    },
-                                )
+                                && environment_authority(&environment_caller, effect.as_run_use())
                         });
                         Box::pin(async move {
                             result(
@@ -809,14 +798,7 @@ pub(super) fn bind_invocation(
                           }| {
                         let authorize = Arc::new(move || {
                             current_authorization()
-                                && environment_authority(
-                                    &environment_caller,
-                                    RunUse::Effect {
-                                        target: &effect.target,
-                                        method: &effect.method,
-                                        execution: effect.owner.execution(),
-                                    },
-                                )
+                                && environment_authority(&environment_caller, effect.as_run_use())
                         });
                         Box::pin(async move {
                             result(
@@ -932,8 +914,8 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
                 .as_ref()
                 .is_none_or(|jpeg| jpeg.len() <= crate::browser::JPEG_BYTES);
             let content = crate::capability::browser::project_output(output);
-            let within_size = media_ok
-                && serde_json::to_vec(&content).is_ok_and(|bytes| bytes.len() <= max_result_bytes);
+            let within_size =
+                media_ok && crate::json_size::compact_bytes(&content, max_result_bytes).is_some();
             if within_size && encoded.permits_disclosure(&content) {
                 (effect, disposition, content)
             } else {

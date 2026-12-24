@@ -2,18 +2,19 @@
 
 #[cfg(any(unix, windows))]
 use std::path::PathBuf;
+use std::{future::poll_fn, pin::Pin, task::Poll};
 
 use owlagent_model::{CancellationToken, ModelFuture};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use super::{
     EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor, EnvironmentError as Error,
     EnvironmentExecution, EnvironmentSource, Result, TargetEvidence,
     direct_local::NativeShell,
-    remote_posix::{self, Backend, Capture, Command, Config, Execution, MAX_FRAME},
+    remote_posix::{self, Backend, Capture, Command, Config, Dispatch, Execution, MAX_FRAME},
 };
 use crate::checkpoint::PortableState;
 
@@ -300,21 +301,19 @@ impl Docker {
             .body(body))
     }
 
-    async fn create(&self, command: &Command) -> Result<Exec> {
+    async fn create(&self, command: &Command, dispatch: Dispatch<'_>) -> Result<Exec> {
         let argv = std::iter::once(&command.executable)
             .chain(&command.argv)
             .collect::<Vec<_>>();
-        let response = self
-            .post(
-                &format!("/containers/{}/exec", self.target.target),
-                &json!({
-                    "Privileged":false, "Tty":false, "AttachStdout":true, "AttachStderr":true,
-                    "AttachStdin":command.stdin.is_some(), "Cmd":argv, "WorkingDir":command.cwd,
-                }),
-            )?
-            .send()
-            .await
-            .map_err(|_| Error::Io)?;
+        let request = self.post(
+            &format!("/containers/{}/exec", self.target.target),
+            &json!({
+                "Privileged":false, "Tty":false, "AttachStdout":true, "AttachStderr":true,
+                "AttachStdin":command.stdin.is_some(), "Cmd":argv, "WorkingDir":command.cwd,
+            }),
+        )?;
+        dispatch.check()?;
+        let response = request.send().await.map_err(|_| Error::Io)?;
         if response.status() != StatusCode::CREATED {
             return Err(remote_posix::http_error(response.status()));
         }
@@ -331,17 +330,17 @@ impl Docker {
         input: Option<Vec<u8>>,
         output: &mut Capture,
         unknown: Error,
+        dispatch: Dispatch<'_>,
     ) -> Result<i32> {
-        let response = self
+        let request = self
             .post(
                 &format!("/exec/{id}/start"),
                 &json!({"Detach":false,"Tty":false}),
             )?
             .header(header::CONNECTION, "Upgrade")
-            .header(header::UPGRADE, "tcp")
-            .send()
-            .await
-            .map_err(|_| unknown.clone())?;
+            .header(header::UPGRADE, "tcp");
+        dispatch.check()?;
+        let response = request.send().await.map_err(|_| unknown.clone())?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(match response.status() {
                 StatusCode::UNAUTHORIZED
@@ -355,8 +354,28 @@ impl Docker {
         let (mut reader, mut writer) = tokio::io::split(socket);
         let send = async {
             if let Some(input) = input {
-                writer.write_all(&input).await.map_err(|_| Error::Io)?;
-                writer.shutdown().await.map_err(|_| Error::Io)?;
+                let mut remaining = input.as_slice();
+                while !remaining.is_empty() {
+                    let n = poll_fn(|cx| {
+                        if let Err(error) = dispatch.check() {
+                            return Poll::Ready(Err(error));
+                        }
+                        Pin::new(&mut writer)
+                            .poll_write(cx, remaining)
+                            .map(|result| result.ok().filter(|&n| n != 0).ok_or(Error::Io))
+                    })
+                    .await?;
+                    remaining = &remaining[n..];
+                }
+                poll_fn(|cx| {
+                    if let Err(error) = dispatch.check() {
+                        return Poll::Ready(Err(error));
+                    }
+                    Pin::new(&mut writer)
+                        .poll_shutdown(cx)
+                        .map_err(|_| Error::Io)
+                })
+                .await?;
             }
             Ok(())
         };
@@ -384,15 +403,15 @@ impl Backend for Docker {
         command: Command,
         output: &mut Capture,
         effectful: bool,
-        cancel: CancellationToken,
+        dispatch: Dispatch<'_>,
     ) -> Result<i32> {
         let unknown = remote_posix::uncertain(effectful);
-        remote_posix::bounded(&cancel, Error::Cancelled, Error::Io, self.verify()).await?;
+        remote_posix::bounded(dispatch.cancel, Error::Cancelled, Error::Io, self.verify()).await?;
         let exec = remote_posix::bounded(
-            &cancel,
+            dispatch.cancel,
             unknown.clone(),
             unknown.clone(),
-            self.create(&command),
+            self.create(&command, dispatch),
         )
         .await
         .map_err(|error| {
@@ -403,12 +422,12 @@ impl Backend for Docker {
             }
         })?;
         // Creating an exec instance does not run the command. Fence the start separately.
-        remote_posix::bounded(&cancel, Error::Cancelled, Error::Io, self.verify()).await?;
+        remote_posix::bounded(dispatch.cancel, Error::Cancelled, Error::Io, self.verify()).await?;
         remote_posix::bounded(
-            &cancel,
+            dispatch.cancel,
             unknown.clone(),
             unknown.clone(),
-            self.start(&exec.id, command.stdin, output, unknown),
+            self.start(&exec.id, command.stdin, output, unknown, dispatch),
         )
         .await
     }

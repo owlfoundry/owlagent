@@ -148,21 +148,24 @@ impl<P: Payloads> Blobs<P> {
             expected_len: payload.len(),
             integrity: BlobIntegrity::Sha256(payload.sha256.clone()),
         };
-        let mut next = self.index.clone();
-        if next
-            .blobs
-            .insert(reference.locator.clone(), reference.clone())
-            .is_some()
-        {
+        if self.index.blobs.contains_key(&reference.locator) {
             return Err(StoreError::Integrity);
         }
-        next.pins
-            .entry(pin.clone())
-            .or_default()
-            .insert(reference.locator.clone());
-        self.payloads
-            .commit(&next, Some((&reference.locator, payload)), &[])?;
-        self.index = next;
+        self.payloads.update(
+            &mut self.index,
+            Some((&reference.locator, payload)),
+            &[],
+            |index| {
+                index
+                    .blobs
+                    .insert(reference.locator.clone(), reference.clone());
+                index
+                    .pins
+                    .entry(pin.clone())
+                    .or_default()
+                    .insert(reference.locator.clone());
+            },
+        )?;
         Ok(reference)
     }
 
@@ -186,14 +189,9 @@ impl<P: Payloads> Blobs<P> {
         {
             return Ok(());
         }
-        let mut next = self.index.clone();
-        next.pins
-            .entry(pin.clone())
-            .or_default()
-            .append(&mut additions);
-        self.payloads.commit(&next, None, &[])?;
-        self.index = next;
-        Ok(())
+        self.payloads.update(&mut self.index, None, &[], |index| {
+            index.pins.entry(pin.clone()).or_default().extend(additions);
+        })
     }
 
     fn load(&self, reference: &BlobRef) -> Result<Bytes, StoreError> {
@@ -212,12 +210,10 @@ impl<P: Payloads> Blobs<P> {
         if self.index.retired.contains(pin) {
             return Ok(());
         }
-        let mut next = self.index.clone();
-        next.pins.remove(pin);
-        next.retired.insert(pin.clone());
-        self.payloads.commit(&next, None, &[])?;
-        self.index = next;
-        Ok(())
+        self.payloads.update(&mut self.index, None, &[], |index| {
+            index.pins.remove(pin);
+            index.retired.insert(pin.clone());
+        })
     }
 
     fn sweep(&mut self) -> Result<u64, StoreError> {
@@ -231,12 +227,12 @@ impl<P: Payloads> Blobs<P> {
             .cloned()
             .collect();
         if !removed.is_empty() {
-            let mut next = self.index.clone();
-            for key in &removed {
-                next.blobs.remove(key);
-            }
-            self.payloads.commit(&next, None, &removed)?;
-            self.index = next;
+            self.payloads
+                .update(&mut self.index, None, &removed, |index| {
+                    for key in &removed {
+                        index.blobs.remove(key);
+                    }
+                })?;
         }
         Ok(removed.len() as u64)
     }

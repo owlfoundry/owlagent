@@ -207,16 +207,22 @@ impl<P: Payloads> Catalog<P> {
 
     fn retire(&mut self, sequences: &[u64]) -> Result<(), StoreError> {
         if !sequences.is_empty() {
-            let mut next = self.index.clone();
-            let removed: Vec<_> = sequences
-                .iter()
-                .filter_map(|seq| next.entries.remove(seq))
-                .map(|entry| entry.info.reference.object_id)
-                .collect();
-            self.payloads.commit(&next, None, &removed)?;
-            self.index = next;
+            let removed = self.payload_keys(sequences);
+            self.payloads
+                .update(&mut self.index, None, &removed, |index| {
+                    for seq in sequences {
+                        index.entries.remove(seq);
+                    }
+                })?;
         }
         Ok(())
+    }
+
+    fn payload_keys(&self, sequences: &[u64]) -> Vec<String> {
+        sequences
+            .iter()
+            .map(|seq| self.index.entries[seq].info.reference.object_id.clone())
+            .collect()
     }
 
     fn put(
@@ -245,27 +251,30 @@ impl<P: Payloads> Catalog<P> {
             name: name.map(str::to_owned),
             retention: ObjectRetention::Temporary,
         };
-        let mut next = self.index.clone();
-        next.issued = issued;
-        next.access_seq = lru;
-        let removed: Vec<_> = self
+        let evictions = self
             .index
-            .evictions(info.byte_size, now, self.config.limits)
-            .into_iter()
-            .filter_map(|seq| next.entries.remove(&seq))
-            .map(|entry| entry.info.reference.object_id)
-            .collect();
-        next.entries.insert(
-            issued,
-            Entry {
-                info: info.clone(),
-                last_access: now,
-                lru,
+            .evictions(info.byte_size, now, self.config.limits);
+        let removed = self.payload_keys(&evictions);
+        self.payloads.update(
+            &mut self.index,
+            Some((&info.reference.object_id, payload)),
+            &removed,
+            |index| {
+                index.issued = issued;
+                index.access_seq = lru;
+                for seq in evictions {
+                    index.entries.remove(&seq);
+                }
+                index.entries.insert(
+                    issued,
+                    Entry {
+                        info: info.clone(),
+                        last_access: now,
+                        lru,
+                    },
+                );
             },
-        );
-        self.payloads
-            .commit(&next, Some((&info.reference.object_id, payload)), &removed)?;
-        self.index = next;
+        )?;
         Ok(info)
     }
 
@@ -285,13 +294,12 @@ impl<P: Payloads> Catalog<P> {
                 .access_seq
                 .checked_add(1)
                 .ok_or(StoreError::Quota)?;
-            let mut next = self.index.clone();
-            next.access_seq = access_seq;
-            let entry = next.entries.get_mut(&seq).ok_or(StoreError::Integrity)?;
-            entry.last_access = entry.last_access.max(now);
-            entry.lru = access_seq;
-            self.payloads.commit(&next, None, &[])?;
-            self.index = next;
+            self.payloads.update(&mut self.index, None, &[], |index| {
+                index.access_seq = access_seq;
+                let entry = index.entries.get_mut(&seq).expect("verified entry");
+                entry.last_access = entry.last_access.max(now);
+                entry.lru = access_seq;
+            })?;
         }
         Ok(bytes)
     }
@@ -320,12 +328,16 @@ impl<P: Payloads> Catalog<P> {
             entry.info.byte_size,
             &entry.info.sha256,
         )?;
-        let mut next = self.index.clone();
-        let entry = next.entries.get_mut(&seq).ok_or(StoreError::Integrity)?;
-        entry.info.retention = ObjectRetention::Stored;
-        let info = entry.info.clone();
-        self.payloads.commit(&next, None, &[])?;
-        self.index = next;
+        let mut info = entry.info.clone();
+        info.retention = ObjectRetention::Stored;
+        self.payloads.update(&mut self.index, None, &[], |index| {
+            index
+                .entries
+                .get_mut(&seq)
+                .expect("verified entry")
+                .info
+                .retention = ObjectRetention::Stored;
+        })?;
         Ok(info)
     }
 

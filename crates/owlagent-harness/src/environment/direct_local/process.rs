@@ -1,13 +1,14 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
+    pin::Pin,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
 };
 
 use owlagent_model::CancellationToken;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     process::{Child, ChildStdin, Command},
     sync::{Mutex as AsyncMutex, watch},
 };
@@ -16,7 +17,7 @@ use uuid::Uuid;
 use super::{DRAIN_BUDGET, NativeShell};
 use crate::environment::{
     EnvironmentError, NativeExit, OutputBuffer, ProcessControl, ProcessObservation, ProcessResult,
-    ProcessTreeCleanup, Result, ShellRequest, shell::ProcessOperation,
+    ProcessTreeCleanup, Result, ShellRequest, provider::check_effect, shell::ProcessOperation,
 };
 
 const STREAM_CAPACITY: usize = 64 * 1024;
@@ -33,6 +34,7 @@ impl Processes {
         cwd: PathBuf,
         request: ShellRequest,
         cancel: CancellationToken,
+        authorized: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ProcessResult> {
         let id = Uuid::new_v4().to_string();
         let process = {
@@ -40,15 +42,16 @@ impl Processes {
             if processes.len() == PROCESS_LIMIT {
                 return Err(EnvironmentError::Limit);
             }
-            let mut child = Command::new(&shell.executable)
+            let mut command = Command::new(&shell.executable);
+            command
                 .args(&shell.argv)
                 .arg(request.command)
                 .current_dir(cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|_| EnvironmentError::Io)?;
+                .stderr(Stdio::piped());
+            check_effect(&cancel, authorized)?;
+            let mut child = command.spawn().map_err(|_| EnvironmentError::Io)?;
             let process = Arc::new(Process::new(child.stdin.take()));
             processes.insert(id.clone(), process.clone());
             tokio::spawn(supervise(child, process.clone(), cancel));
@@ -95,6 +98,7 @@ impl Processes {
         &self,
         request: ProcessControl,
         cancel: CancellationToken,
+        authorized: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ProcessResult> {
         let process = self
             .0
@@ -103,6 +107,7 @@ impl Processes {
             .get(&request.process)
             .cloned()
             .ok_or(EnvironmentError::Stale)?;
+        check_effect(&cancel, authorized)?;
         let observation = match request.operation {
             ProcessOperation::Inspect => Some(process.observe(None)?),
             ProcessOperation::Wait {
@@ -144,25 +149,13 @@ impl Processes {
                 Some(process.observe(Some(lane))?)
             }
             ProcessOperation::Input(text) => {
-                if text.len() > RESULT_PAGE {
-                    return Err(EnvironmentError::Limit);
-                }
-                let mut input = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(EnvironmentError::Cancelled),
-                    lock = process.stdin.lock() => lock,
-                };
-                let writer = input.as_mut().ok_or(EnvironmentError::Stale)?;
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(EnvironmentError::UnknownEffect),
-                    () = process.exited.cancelled() => return Err(EnvironmentError::UnknownEffect),
-                    result = writer.write_all(text.as_bytes()) => result.map_err(|_| EnvironmentError::UnknownEffect)?,
-                }
+                process.write_input(&text, &cancel, authorized).await?;
                 None
             }
             ProcessOperation::Eof => {
-                process.stdin.lock().await.take();
+                let mut stdin = process.stdin.lock().await;
+                check_effect(&cancel, authorized)?;
+                stdin.take();
                 process.change(|state| state.stdin_open = false);
                 None
             }
@@ -171,10 +164,11 @@ impl Processes {
                 None
             }
             ProcessOperation::Release => {
-                self.0
-                    .lock()
-                    .expect("process index")
-                    .remove(&request.process);
+                {
+                    let mut processes = self.0.lock().expect("process index");
+                    check_effect(&cancel, authorized)?;
+                    processes.remove(&request.process);
+                }
                 process.stop.cancel();
                 process.settled().await;
                 let observation = process.observe(None)?;
@@ -262,6 +256,51 @@ impl State {
 }
 
 impl Process {
+    async fn write_input(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+        authorized: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<()> {
+        if text.len() > RESULT_PAGE {
+            return Err(EnvironmentError::Limit);
+        }
+        let mut input = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EnvironmentError::Cancelled),
+            lock = self.stdin.lock() => lock,
+        };
+        let writer = input.as_mut().ok_or(EnvironmentError::Stale)?;
+        let mut remaining = text.as_bytes();
+        while !remaining.is_empty() {
+            let written = std::future::poll_fn(|cx| {
+                if let Err(err) = check_effect(cancel, authorized) {
+                    return std::task::Poll::Ready(Err(if remaining.len() == text.len() {
+                        err
+                    } else {
+                        EnvironmentError::UnknownEffect
+                    }));
+                }
+                Pin::new(&mut *writer)
+                    .poll_write(cx, remaining)
+                    .map(|result| {
+                        result
+                            .ok()
+                            .filter(|&n| n != 0)
+                            .ok_or(EnvironmentError::UnknownEffect)
+                    })
+            });
+            let n = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(if remaining.len() == text.len() { EnvironmentError::Cancelled } else { EnvironmentError::UnknownEffect }),
+                () = self.exited.cancelled() => return Err(EnvironmentError::UnknownEffect),
+                result = written => result?,
+            };
+            remaining = &remaining[n..];
+        }
+        Ok(())
+    }
+
     fn new(stdin: Option<ChildStdin>) -> Self {
         Self {
             state: Mutex::new(State::new()),
@@ -407,6 +446,7 @@ mod tests {
     };
     use owlagent_model::ModelFuture;
     use serde_json::json;
+    use tokio::io::AsyncWriteExt;
 
     const TEST_FILTER: &str = "environment::direct_local::process::tests::native_child";
 
@@ -450,6 +490,7 @@ mod tests {
                     foreground_wait: Some(Duration::ZERO),
                 },
                 CancellationToken::new(),
+                &|| true,
             )
             .await
             .unwrap();
@@ -464,6 +505,7 @@ mod tests {
                     operation: op,
                 },
                 CancellationToken::new(),
+                &|| true,
             )
             .await
             .unwrap()
@@ -564,7 +606,7 @@ mod tests {
             request: ProcessControl,
             cancel: CancellationToken,
         ) -> ModelFuture<'_, Result<ProcessResult>> {
-            Box::pin(self.processes.control(request, cancel))
+            Box::pin(self.processes.control(request, cancel, &|| true))
         }
 
         fn close(&self) -> ModelFuture<'_, Result<()>> {
@@ -782,7 +824,8 @@ mod tests {
                         process: remaining,
                         operation: ProcessOperation::Inspect
                     },
-                    CancellationToken::new()
+                    CancellationToken::new(),
+                    &|| true,
                 )
                 .await,
             Err(EnvironmentError::Stale)
@@ -862,6 +905,7 @@ mod tests {
                     foreground_wait: None,
                 },
                 CancellationToken::new(),
+                &|| true,
             )
             .await
             .unwrap();

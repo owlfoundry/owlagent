@@ -387,7 +387,7 @@ fn browser_state(phase: &str, slot: &str) -> Value {
         "policy":"managed","channel":"chromium"})
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tunnel_ack_and_socket_can_arrive_in_either_order_but_revoked_or_used_token_cannot_publish()
 {
     for order in ["ack", "socket", "revoked", "wrong-slot"] {
@@ -457,7 +457,20 @@ async fn tunnel_ack_and_socket_can_arrive_in_either_order_but_revoked_or_used_to
                 Some(Bytes::from_static(b"{}"))
             );
             assert_full_duplex_guarded_write(&tunnel, &mut socket).await;
-            drop(tunnel);
+            let browser = browser.clone();
+            // A watchdog on another worker detects a synchronous self-deadlock.
+            let send = tokio::spawn(async move {
+                tunnel
+                    .send_guarded(Bytes::from_static(b"{}"), move |_| {
+                        browser.revoke();
+                        Err("revoked at admission")
+                    })
+                    .await
+            });
+            assert_eq!(
+                timeout(DEADLINE, send).await.unwrap().unwrap().unwrap(),
+                Err("revoked at admission")
+            );
             assert!(matches!(
                 timeout(DEADLINE, socket.next()).await.unwrap(),
                 Some(Ok(Message::Close(_)))
@@ -713,7 +726,7 @@ async fn lost_commit_has_one_publication_attempt_and_uses_original_receipt() {
     assert_eq!(proof.unwrap().operation_id, operation);
 }
 
-async fn http_reply(listener: &TcpListener, method: &str, result: impl FnOnce(&Value) -> Value) {
+async fn http_request(listener: &TcpListener, method: &str) -> (BufReader<TcpStream>, Value) {
     let mut stream = BufReader::new(listener.accept().await.unwrap().0);
     let incoming = http_read(&mut stream).await;
     assert_eq!(incoming.method, "POST");
@@ -721,8 +734,133 @@ async fn http_reply(listener: &TcpListener, method: &str, result: impl FnOnce(&V
     assert_eq!(incoming.headers["authorization"], format!("Bearer {AUTH}"));
     let wire: Value = serde_json::from_slice(&incoming.body).unwrap();
     assert_eq!(wire["method"], method);
-    let bytes = result(&wire).to_string();
-    stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bytes}", bytes.len()).as_bytes()).await.unwrap();
+    (stream, wire)
+}
+
+async fn http_answer(stream: &mut BufReader<TcpStream>, reply: Value) -> std::io::Result<()> {
+    let bytes = reply.to_string();
+    stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bytes}", bytes.len()).as_bytes()).await
+}
+
+async fn http_reply(listener: &TcpListener, method: &str, result: impl FnOnce(&Value) -> Value) {
+    let (mut stream, wire) = http_request(listener, method).await;
+    http_answer(&mut stream, result(&wire)).await.unwrap();
+}
+
+async fn http_device(listener: &TcpListener) -> Device {
+    let client = http::connect(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        AUTH,
+        false,
+        config(),
+    )
+    .unwrap();
+    let (device, ()) = tokio::join!(
+        Device::initialize(client, identity(), Capabilities::all()),
+        http_reply(listener, "initialize", |wire| {
+            response(
+                wire,
+                json!({"server":{"name":"a13n-envd","version":"1.0"},"descriptor":descriptor(None)}),
+            )
+        })
+    );
+    device.unwrap()
+}
+
+#[tokio::test]
+async fn lost_close_ack_releases_unpublished_session_routes() {
+    for cancel_during_close in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        timeout(DEADLINE, async {
+            let device = http_device(&listener).await;
+            // Exceed the 64 local Session slots without a single confirmed remote close.
+            for index in 0..65 {
+                let store = Store::new();
+                let mut acquire = tokio::spawn({
+                    let device = device.clone();
+                    let store = store.clone();
+                    async move { device.acquire(&policy(), store.recovery(), Acquire::Ordinary, None).await }
+                });
+                let (mut opening, wire) = tokio::select! {
+                    request = http_request(&listener, "session.open") => request,
+                    result = &mut acquire => panic!("Session slot unavailable: {:?}", result.unwrap().err()),
+                };
+                if !cancel_during_close {
+                    acquire.abort();
+                    assert!((&mut acquire).await.as_ref().is_err_and(tokio::task::JoinError::is_cancelled));
+                }
+                let id = format!("unpublished-{index}");
+                http_answer(&mut opening, response(&wire, json!({"descriptor":descriptor(Some(&id))}))).await.unwrap();
+                if cancel_during_close {
+                    http_reply(&listener, "environment.readiness", |wire| {
+                        response(wire, json!({"device_id":"device-fixture","generation":7,"ready":false,"session_id":id}))
+                    }).await;
+                }
+                let (closing, close) = http_request(&listener, "session.close").await;
+                assert_eq!(close["eip_session"], id);
+                assert_eq!(close["eip_owner_epoch"], 1);
+                if cancel_during_close {
+                    // Drop the caller after the native close was dispatched, before any ACK.
+                    // The fallback must fence the route without scheduling another close.
+                    acquire.abort();
+                    assert!((&mut acquire).await.as_ref().is_err_and(tokio::task::JoinError::is_cancelled));
+                    assert!(matches!(store.recovery().state, Acquisition::Bound(_)));
+                } else {
+                    assert!(matches!(store.recovery().state, Acquisition::Opening { .. }));
+                }
+                drop(closing);
+            }
+            assert!(timeout(Duration::from_millis(25), listener.accept()).await.is_err());
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn late_bad_http_reply_leaves_reattached_reader_live() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    timeout(DEADLINE, async {
+        let device = http_device(&listener).await;
+        let store = Store::new();
+        let policy = policy();
+        let ready = |wire: &Value| response(wire, json!({"device_id":"device-fixture","generation":7,"ready":true,"session_id":"http-shared"}));
+        let (old, ()) = tokio::join!(device.acquire(&policy, store.recovery(), Acquire::Ordinary, None), async {
+            http_reply(&listener, "session.open", |wire| response(wire, json!({"descriptor":descriptor(Some("http-shared"))}))).await;
+            http_reply(&listener, "environment.readiness", ready).await;
+        });
+        let old = old.unwrap();
+        let old_call = tokio::spawn({
+            let old = old.clone();
+            async move { old.call("file.stat", stat_params("/test/old")).await }
+        });
+        let (mut late, old_wire) = http_request(&listener, "file.stat").await;
+        let (current, ()) = tokio::join!(device.acquire(&policy, store.recovery(), Acquire::Exact, Some(&old)), async {
+            http_reply(&listener, "session.attach", |wire| {
+                let mut desc = descriptor(Some("http-shared"));
+                desc["owner_epoch"] = json!(2);
+                response(wire, json!({"descriptor":desc}))
+            }).await;
+            http_reply(&listener, "environment.readiness", ready).await;
+        });
+        let current = current.unwrap();
+        let kind = ReaderKind::Screen { max_dimension: 200 };
+        let (reader, mut stream) = tokio::join!(current.reader("screen-new", kind), async {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let request = http_read(&mut stream).await;
+            assert_eq!(request.path, "/eip/transfer");
+            assert_eq!(request.headers["eip-transfer-handle"], "screen-new");
+            let length = record(1, 1).len() + 1;
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            stream
+        });
+        let mut reader = reader.unwrap();
+        // An already fenced HTTP waiter can have closed its socket by now.
+        let _ = http_answer(&mut late, response(&old_wire, json!({}))).await;
+        assert!(old_call.await.unwrap().is_err());
+        let mut frame = record(1, 1);
+        frame.push(8);
+        stream.write_all(&frame).await.unwrap();
+        assert_eq!(reader.next_frame().await.unwrap().unwrap().jpeg, Bytes::from_static(&[8]));
+    }).await.unwrap();
 }
 
 #[tokio::test]

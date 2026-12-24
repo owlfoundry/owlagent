@@ -508,6 +508,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn fence_on_drop<'a>(&'a self, session: &'a Session) -> ScopeFence<'a> {
+        ScopeFence {
+            client: self,
+            session,
+        }
+    }
+
     pub(crate) fn fence_for_attach(&self, session: &Session, limits: Limits) {
         let mut binding = self.0.binding.lock().expect("EIP binding lock");
         if let Some(bound) = binding.sessions.get(&session.id)
@@ -715,6 +722,7 @@ impl Client {
     async fn clean_unclaimed(&self, resource: Acquired) {
         match resource {
             Acquired::Scope { session, close } => {
+                let _fence = self.fence_on_drop(&session);
                 // Cleanup has its own reservation; ordinary/control saturation must not block it.
                 let Ok(id) = self.request_id() else {
                     return;
@@ -1260,6 +1268,19 @@ fn record_resource<T: PartialEq>(history: &mut VecDeque<T>, resource: T) -> Resu
     }
     history.push_back(resource);
     Ok(())
+}
+
+/// Releases only the local route for an unpublished scope. Remote cleanup and
+/// transfer settlement still depend on their own evidence.
+pub(crate) struct ScopeFence<'a> {
+    client: &'a Client,
+    session: &'a Session,
+}
+
+impl Drop for ScopeFence<'_> {
+    fn drop(&mut self) {
+        self.client.fence(self.session);
+    }
 }
 
 struct Unclaimed {

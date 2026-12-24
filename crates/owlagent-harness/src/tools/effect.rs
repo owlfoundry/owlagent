@@ -8,10 +8,10 @@ use owlagent_model::ModelFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::run::RunIdentity;
+use crate::run::{RunIdentity, RunUse};
 
 /// Native activity and Host saves are not model tool calls.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EffectOwner {
     Tool {
@@ -81,7 +81,7 @@ impl EffectOwner {
 }
 
 /// The prepared real target, including its incarnation where applicable.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EffectTarget {
     pub surface: String,
@@ -105,6 +105,14 @@ pub struct EffectFrontier {
 }
 
 impl EffectFrontier {
+    pub(crate) fn as_run_use(&self) -> RunUse<'_> {
+        RunUse::Effect {
+            target: &self.target,
+            method: &self.method,
+            execution: self.owner.execution(),
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.owner.valid()
             && !self.target.surface.is_empty()

@@ -3,17 +3,19 @@
 mod files;
 mod process;
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
+use owlagent_core::OperationId;
 use owlagent_model::{CancellationToken, ModelFuture};
 use uuid::Uuid;
 
 use crate::{checkpoint::PortableState, run::EgressPolicy};
 
 use super::{
-    Action, EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor, EnvironmentError,
-    EnvironmentExecution, EnvironmentSource, FileRequest, FileResponse, PathStyle, ProcessControl,
-    ProcessResult, Result, ShellRequest, TargetEvidence, path::AbsolutePath,
+    Action, EffectContext, EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor,
+    EnvironmentError, EnvironmentExecution, EnvironmentSource, FileRequest, FileResponse,
+    PathStyle, ProcessControl, ProcessResult, Result, ShellRequest, TargetEvidence,
+    path::AbsolutePath,
 };
 
 /// A Host-supplied executable and argv prefix. The command is appended as one argument.
@@ -154,6 +156,54 @@ struct LocalExecution {
     processes: process::Processes,
 }
 
+impl LocalExecution {
+    fn file_job<F>(
+        &self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        authorized: F,
+    ) -> impl Future<Output = Result<FileResponse>> + Send + use<F>
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        let root = self.root.clone();
+        async move {
+            let mutation = request.operation.mutates();
+            tokio::task::spawn_blocking(move || root.execute(request, &cancel, &authorized))
+                .await
+                .map_err(|_| {
+                    if mutation {
+                        EnvironmentError::UnknownEffect
+                    } else {
+                        EnvironmentError::Io
+                    }
+                })?
+        }
+    }
+
+    async fn shell_checked(
+        &self,
+        request: ShellRequest,
+        cancel: CancellationToken,
+        authorized: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<ProcessResult> {
+        if request.hard_deadline.is_some() {
+            return Err(EnvironmentError::Unsupported);
+        }
+        let Some(shell) = &self.config.shell else {
+            return Err(EnvironmentError::Unsupported);
+        };
+        let root = self.root.clone();
+        let cwd = request.cwd.clone();
+        let dir = tokio::task::spawn_blocking(move || root.directory(&cwd))
+            .await
+            .map_err(|_| EnvironmentError::Io)??;
+        self.processes
+            .start(shell, dir, request, cancel, authorized)
+            .await
+    }
+}
+
 impl EnvironmentExecution for LocalExecution {
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.config.descriptor.clone()
@@ -164,25 +214,41 @@ impl EnvironmentExecution for LocalExecution {
         request: FileRequest,
         cancel: CancellationToken,
     ) -> ModelFuture<'_, Result<FileResponse>> {
-        let root = self.root.clone();
+        Box::pin(self.file_job(request, cancel, || true))
+    }
+
+    fn files_for<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<FileResponse>> {
+        // A borrowed callback stays with the caller. If its future is dropped,
+        // the worker fails closed at the next check instead of applying a stale decision.
+        let (checks, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let job = self.file_job(request, cancel, move || {
+            let (reply, checked) = tokio::sync::oneshot::channel();
+            checks.send(reply).is_ok() && checked.blocking_recv().unwrap_or(false)
+        });
         Box::pin(async move {
-            let mutation = matches!(
-                request.operation,
-                super::FileOperation::Write { .. }
-                    | super::FileOperation::Patch { .. }
-                    | super::FileOperation::Move { .. }
-                    | super::FileOperation::Remove { .. }
-            );
-            tokio::task::spawn_blocking(move || root.execute(request, &cancel))
-                .await
-                .map_err(|_| {
-                    if mutation {
-                        EnvironmentError::UnknownEffect
-                    } else {
-                        EnvironmentError::Io
-                    }
-                })?
+            tokio::pin!(job);
+            loop {
+                tokio::select! {
+                    result = &mut job => return result,
+                    Some(reply) = requests.recv() => { let _ = reply.send((effect.authorized)()); }
+                }
+            }
         })
+    }
+
+    fn files_for_owned<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        _operation: &'a OperationId,
+        authorized: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> ModelFuture<'a, Result<FileResponse>> {
+        Box::pin(self.file_job(request, cancel, move || authorized()))
     }
 
     fn shell(
@@ -190,23 +256,16 @@ impl EnvironmentExecution for LocalExecution {
         request: ShellRequest,
         cancel: CancellationToken,
     ) -> ModelFuture<'_, Result<ProcessResult>> {
-        let root = self.root.clone();
-        Box::pin(async move {
-            if request.hard_deadline.is_some() {
-                return Err(EnvironmentError::Unsupported);
-            }
-            let Some(shell) = &self.config.shell else {
-                return Err(EnvironmentError::Unsupported);
-            };
-            let cwd = request.cwd.clone();
-            let dir = tokio::task::spawn_blocking(move || root.directory(&cwd))
-                .await
-                .map_err(|_| EnvironmentError::Io)??;
-            if cancel.is_cancelled() {
-                return Err(EnvironmentError::Cancelled);
-            }
-            self.processes.start(shell, dir, request, cancel).await
-        })
+        Box::pin(self.shell_checked(request, cancel, &|| true))
+    }
+
+    fn shell_for<'a>(
+        &'a self,
+        request: ShellRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<ProcessResult>> {
+        Box::pin(self.shell_checked(request, cancel, effect.authorized))
     }
 
     fn process(
@@ -214,7 +273,16 @@ impl EnvironmentExecution for LocalExecution {
         request: ProcessControl,
         cancel: CancellationToken,
     ) -> ModelFuture<'_, Result<ProcessResult>> {
-        Box::pin(self.processes.control(request, cancel))
+        Box::pin(self.processes.control(request, cancel, &|| true))
+    }
+
+    fn process_for<'a>(
+        &'a self,
+        request: ProcessControl,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> ModelFuture<'a, Result<ProcessResult>> {
+        Box::pin(self.processes.control(request, cancel, effect.authorized))
     }
 
     fn close(&self) -> ModelFuture<'_, Result<()>> {

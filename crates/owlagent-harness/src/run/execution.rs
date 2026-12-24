@@ -7,12 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(any(test, feature = "testing"))]
-use owlagent_core::ModelResponse;
 use owlagent_core::{
     CallBatch, CallDisposition, CallKey, CallReply, CallSlotKind, EffectDisposition, ErrorKind,
-    FrontierEvidence, Message, ModelRequest, OperationId, OutputSettlement, RequestPart,
-    SafeFailure, TerminalEffectOutcome, ToolReturnPart, UnansweredCall, validate_batch_for_request,
+    FrontierEvidence, Message, ModelRequest, ModelResponse, OperationId, OutputSettlement,
+    RequestPart, SafeFailure, TerminalEffectOutcome, ToolReturnPart, UnansweredCall,
+    validate_batch_for_request,
 };
 use owlagent_model::{CancellationToken, ModelFuture};
 use tokio::sync::oneshot;
@@ -94,7 +93,35 @@ struct OperationTask {
     observe_during_cleanup: bool,
 }
 
+fn unanswered_index(slots: &[UnansweredCall], call: &CallKey) -> Result<usize, SafeFailure> {
+    slots
+        .binary_search_by_key(&call.ordinal, |slot| slot.key.ordinal)
+        .ok()
+        .filter(|&index| slots[index].key == *call)
+        .ok_or_else(|| state_failure("prepared_history_invalid"))
+}
+
 impl RunDriver {
+    pub(super) fn append_accepted_response(&mut self, response: ModelResponse, batch: &CallBatch) {
+        if !batch.slots().is_empty() {
+            self.history_evidence = Some(FrontierEvidence::Interrupted {
+                scope: batch.scope().clone(),
+                response_id: batch.response_id().clone(),
+                completed_replies: Vec::new(),
+                unanswered: batch
+                    .slots()
+                    .iter()
+                    .map(|slot| UnansweredCall {
+                        key: slot.key.clone(),
+                        effect: None,
+                        operations: Vec::new(),
+                    })
+                    .collect(),
+            });
+        }
+        self.history.messages.push(Message::Response(response));
+    }
+
     #[cfg(any(test, feature = "testing"))]
     pub(super) async fn prepared_fixture(
         &mut self,
@@ -111,23 +138,7 @@ impl RunDriver {
             {
                 return Err(state_failure("prepared_history_invalid"));
             }
-            if !slots.slots().is_empty() {
-                self.history_evidence = Some(FrontierEvidence::Interrupted {
-                    scope: self.identity.history.clone(),
-                    response_id: response.id.clone(),
-                    completed_replies: Vec::new(),
-                    unanswered: slots
-                        .slots()
-                        .iter()
-                        .map(|slot| UnansweredCall {
-                            key: slot.key.clone(),
-                            effect: None,
-                            operations: Vec::new(),
-                        })
-                        .collect(),
-                });
-            }
-            self.history.messages.push(Message::Response(response));
+            self.append_accepted_response(response, &slots);
         }
         let mut positions = Vec::new();
         let mut pending = batch.invocations.into_iter().peekable();
@@ -458,7 +469,7 @@ impl RunDriver {
     fn effect_slot_open(&self, effect: &EffectFrontier) -> bool {
         match (effect.owner.call(), &self.history_evidence) {
             (Some(call), Some(FrontierEvidence::Interrupted { unanswered, .. })) => {
-                unanswered.iter().any(|slot| &slot.key == call)
+                unanswered_index(unanswered, call).is_ok()
             }
             (None, None) => true,
             _ => false,
@@ -471,10 +482,8 @@ impl RunDriver {
             else {
                 return Err(state_failure("prepared_history_invalid"));
             };
-            let slot = unanswered
-                .iter_mut()
-                .find(|slot| &slot.key == call)
-                .ok_or_else(|| state_failure("prepared_history_invalid"))?;
+            let index = unanswered_index(unanswered, call)?;
+            let slot = &mut unanswered[index];
             if !slot.operations.contains(&effect.operation) {
                 slot.operations.push(effect.operation.clone());
             }
@@ -511,10 +520,7 @@ impl RunDriver {
         let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &self.history_evidence else {
             return Err(state_failure("prepared_history_invalid"));
         };
-        unanswered
-            .iter()
-            .find(|slot| &slot.key == call)
-            .ok_or_else(|| state_failure("prepared_history_invalid"))
+        Ok(&unanswered[unanswered_index(unanswered, call)?])
     }
 
     pub(super) fn settle_reply(&mut self, reply: CallReply) -> Result<(), SafeFailure> {
@@ -526,13 +532,11 @@ impl RunDriver {
         else {
             return Err(state_failure("prepared_history_invalid"));
         };
-        let index = unanswered
-            .iter()
-            .position(|slot| &slot.key == reply.call())
-            .ok_or_else(|| state_failure("prepared_history_invalid"))?;
+        let index = unanswered_index(unanswered, reply.call())?;
+        let insert =
+            completed_replies.partition_point(|prior| prior.call().ordinal < reply.call().ordinal);
         unanswered.remove(index);
-        completed_replies.push(reply);
-        completed_replies.sort_unstable_by_key(|reply| reply.call().ordinal);
+        completed_replies.insert(insert, reply);
         Ok(())
     }
 
@@ -543,7 +547,7 @@ impl RunDriver {
             return Ok(());
         };
         let Some(FrontierEvidence::Interrupted {
-            mut completed_replies,
+            completed_replies,
             unanswered,
             ..
         }) = self.history_evidence.take()
@@ -555,23 +559,35 @@ impl RunDriver {
         };
         let batch = CallBatch::from_response(self.identity.history.clone(), response)
             .map_err(|_| state_failure("prepared_history_invalid"))?;
-        completed_replies.extend(unanswered.into_iter().map(|slot| {
-            if batch
-                .slots()
-                .iter()
-                .any(|item| item.key == slot.key && item.kind == CallSlotKind::Output)
+        let mut completed = completed_replies.into_iter().peekable();
+        let mut unanswered = unanswered.into_iter();
+        let mut parts = Vec::with_capacity(batch.slots().len());
+        for slot in batch.slots() {
+            let reply = if completed
+                .peek()
+                .is_some_and(|reply| reply.call() == &slot.key)
             {
-                returned(
-                    slot.key,
-                    CallDisposition::Output(OutputSettlement::Suppressed),
-                )
+                completed.next().expect("peeked completed reply")
             } else {
-                slot_reply(live, slot, None)
-            }
-        }));
-        completed_replies.sort_unstable_by_key(|reply| reply.call().ordinal);
+                let open = unanswered
+                    .next()
+                    .filter(|open| open.key == slot.key)
+                    .ok_or_else(|| state_failure("prepared_history_invalid"))?;
+                match slot.kind {
+                    CallSlotKind::Output => returned(
+                        open.key,
+                        CallDisposition::Output(OutputSettlement::Suppressed),
+                    ),
+                    CallSlotKind::Function => slot_reply(live, open, None),
+                }
+            };
+            parts.push(request_part(reply));
+        }
+        if completed.next().is_some() || unanswered.next().is_some() {
+            return Err(state_failure("prepared_history_invalid"));
+        }
         let request = ModelRequest {
-            parts: completed_replies.into_iter().map(request_part).collect(),
+            parts,
             annotations: BTreeMap::new(),
         };
         validate_batch_for_request(&self.identity.history, &batch, &request)
@@ -624,7 +640,7 @@ impl RunDriver {
                     });
                     let open = entry.admission.owner.call().is_some_and(|call| {
                         matches!(&self.history_evidence, Some(FrontierEvidence::Interrupted { unanswered, .. })
-                            if unanswered.iter().any(|slot| &slot.key == call))
+                            if unanswered_index(unanswered, call).is_ok())
                     });
                     (entry.owner != ExecutionOwner::Settled || exact.is_some() || open)
                         .then_some((entry, exact, open))
@@ -994,14 +1010,7 @@ async fn wait_for_gate_binding(
         error = interrupted(&live.cancellation, live.configuration.limits().deadline) => return Err(error),
         () = ordering.ready(position, |entry| refresh_owner(live, ordering, entry)) => (),
     }
-    if !(live.authority)(
-        &live.identity,
-        RunUse::Effect {
-            target: &effect.target,
-            method: &effect.method,
-            execution: effect.owner.execution(),
-        },
-    ) {
+    if !(live.authority)(&live.identity, effect.as_run_use()) {
         return Err(execution_failure("effect_authority_denied"));
     }
     live.execution
@@ -1230,14 +1239,7 @@ impl OperationTask {
                 && lease.is_current()
                 && authorize()
                 && check_running(lease.cancellation(), lease.deadline()).is_ok()
-                && authority(
-                    &intent.run,
-                    RunUse::Effect {
-                        target: &intent.effect.target,
-                        method: &intent.effect.method,
-                        execution: intent.effect.owner.execution(),
-                    },
-                )
+                && authority(&intent.run, intent.effect.as_run_use())
                 && !lease.cancellation().is_cancelled()
                 && enclosing_run
                     .as_ref()
@@ -1662,7 +1664,7 @@ pub(crate) fn validate_external_result(
 ) -> Result<(), SafeFailure> {
     use crate::tools::{ExternalResult, deferred::deferred_failure};
     use owlagent_core::{BytesValue, Content, MediaSource};
-    if crate::usage::compact_bytes(result, limit).is_none() {
+    if crate::json_size::compact_bytes(result, limit).is_none() {
         return Err(deferred_failure("external_result_too_large"));
     }
     match result {
@@ -1688,7 +1690,7 @@ pub(crate) fn validate_external_result(
         ExternalResult::Success { value, .. } | ExternalResult::Answer(value) => *value = projected,
         ExternalResult::Failure => unreachable!(),
     }
-    if crate::usage::compact_bytes(result, limit).is_none() {
+    if crate::json_size::compact_bytes(result, limit).is_none() {
         return Err(deferred_failure("external_result_too_large"));
     }
     Ok(())

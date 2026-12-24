@@ -229,11 +229,11 @@ impl Device {
         let mut scope = ScopeLease::new(self.clone(), session, Cleanup::Close)?;
         let result = async {
             let evidence = SessionEvidence::new(self, response["descriptor"].take())?;
-            policy.verify(self, &evidence)?;
+            let verified = policy.verify(self, &evidence)?;
             recovery
                 .change(Acquisition::Bound(evidence.clone()))
                 .await?;
-            self.publish(policy, &evidence, &mut scope, recovery.clone())
+            self.publish(verified, &evidence, &mut scope, recovery.clone())
                 .await
         }
         .await;
@@ -297,32 +297,24 @@ impl Device {
         let result = async {
             let evidence = SessionEvidence::new(self, response["descriptor"].take())?;
             evidence.verify_attach(&original)?;
-            policy.verify(self, &evidence)?;
+            let verified = policy.verify(self, &evidence)?;
             // Store narrowed native evidence without resetting the reserved high-water mark.
             recovery
                 .change(Acquisition::Bound(evidence.clone()))
                 .await?;
-            self.publish(policy, &evidence, &mut scope, recovery.clone())
+            self.publish(verified, &evidence, &mut scope, recovery.clone())
                 .await
         }
         .await;
-        self.finish_failed(scope, result).await
-    }
-
-    async fn finish_failed(
-        &self,
-        mut scope: ScopeLease,
-        result: Result<ReadySession, Error>,
-    ) -> Result<ReadySession, Error> {
-        if result.is_err() && scope.close().await.is_err() {
-            return Err(Error::Cleanup);
+        if result.is_err() {
+            scope.close().await?;
         }
         result
     }
 
     async fn publish(
         &self,
-        policy: &SessionPolicy,
+        (methods, limits): (Capabilities, Limits),
         evidence: &SessionEvidence,
         scope: &mut ScopeLease,
         recovery: Recovery,
@@ -342,11 +334,6 @@ impl Device {
         {
             return Err(Error::Policy);
         }
-        let methods = self.methods.intersect(&advertised(&evidence.native)?);
-        for name in &policy.required_methods {
-            methods.require(name).map_err(transport::Error::from)?;
-        }
-        let limits = effective_limits(self.limits, &evidence.native)?;
         self.client.ready(session)?;
         let lease = Lease {
             device: self.clone(),
@@ -468,7 +455,11 @@ impl SessionPolicy {
         Ok(())
     }
 
-    fn verify(&self, device: &Device, evidence: &SessionEvidence) -> Result<(), Error> {
+    fn verify(
+        &self,
+        device: &Device,
+        evidence: &SessionEvidence,
+    ) -> Result<(Capabilities, Limits), Error> {
         let native = &evidence.native;
         let config = &self.configuration;
         let boundary = &native["boundary"];
@@ -513,8 +504,7 @@ impl SessionPolicy {
         {
             effective.require(name).map_err(transport::Error::from)?;
         }
-        effective_limits(device.limits, native)?;
-        Ok(())
+        Ok((effective, effective_limits(device.limits, native)?))
     }
 }
 
@@ -770,11 +760,11 @@ impl Drop for ScopeLease {
 }
 
 async fn close_scope(device: &Device, session: &Session, kind: Cleanup) -> Result<(), Error> {
+    let _fence = device.client.fence_on_drop(session);
     let result = device
         .client
         .managed_call(Some(session), kind.method(), json!({}))
         .await;
-    device.client.fence(session);
     match result {
         Ok(value) if value[kind.field()] == true => Ok(()),
         Err(error) if kind == Cleanup::Close && device.proves_absence(session, &error) => Ok(()),
@@ -1066,7 +1056,7 @@ impl ReadySession {
         original: &OriginalOperation<'_>,
     ) -> Result<Receipt, transport::Error> {
         let result = self.call("receipt.get", json!({"context": {"operation_id": fresh_operation()}, "operation_id": original.id})).await?;
-        let receipt = take_receipt(result)?;
+        let receipt = Receipt::deserialize(&result["receipt"]).map_err(|_| invalid())?;
         self.verify_receipt(&receipt, original)?;
         Ok(receipt)
     }
@@ -1190,8 +1180,4 @@ pub struct OriginalOperation<'a> {
 
 pub(crate) fn invalid() -> transport::Error {
     transport::Error::InvalidResponse(ProtocolError::Payload)
-}
-
-fn take_receipt(mut value: Value) -> Result<Receipt, transport::Error> {
-    serde_json::from_value(value["receipt"].take()).map_err(|_| invalid())
 }

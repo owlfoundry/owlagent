@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{Execution, authorize, from_eip_path, number, observation_error, string, to_eip_path};
 use crate::environment::{
     Action, EffectContext, EnvironmentError, FileEntry, FileKind, FileOperation, FileRequest,
-    FileResponse, PathStyle, Result, SearchHit, path::AbsolutePath,
+    FileResponse, PathStyle, Result, SearchHit, files::page_limit, path::AbsolutePath,
 };
 use owlagent_envd_client::{
     protocol::{ReceiptOutcome, ReceiptStage},
@@ -22,6 +22,8 @@ use owlagent_envd_client::{
 };
 
 const WALK_PAGES: usize = 4096;
+const WALK_ENTRIES: usize = 10_000;
+const WALK_QUEUE_BYTES: usize = 1024 * 1024;
 const PAGE_ENTRIES: usize = 32;
 
 impl Execution {
@@ -56,8 +58,15 @@ impl Execution {
                 limit,
             } => {
                 self.require(Action::List)?;
-                self.list(&path, &excluded, recursive, offset, limit, cancel)
-                    .await
+                self.list(
+                    &path,
+                    &excluded,
+                    recursive,
+                    offset,
+                    page_limit(limit)?,
+                    cancel,
+                )
+                .await
             }
             FileOperation::Search {
                 literal,
@@ -67,6 +76,10 @@ impl Execution {
                 line_bytes,
             } => {
                 self.require(Action::Search)?;
+                let limit = page_limit(limit)?;
+                if line_bytes == 0 {
+                    return Err(EnvironmentError::Limit);
+                }
                 if !excluded.is_empty() {
                     return Err(EnvironmentError::Unsupported);
                 }
@@ -257,7 +270,10 @@ impl Execution {
         let mut directories = VecDeque::from([path.to_owned()]);
         let mut entries = Vec::new();
         let mut budget = WALK_PAGES;
+        let mut scan = WALK_ENTRIES;
+        let mut queued_bytes = path.len();
         while let Some(directory) = directories.pop_front() {
+            queued_bytes -= directory.len();
             let parent = AbsolutePath::parse(style, &directory)?;
             let mut page = 0_u64;
             loop {
@@ -272,6 +288,9 @@ impl Execution {
                 {
                     return Err(EnvironmentError::Unrepresentable);
                 }
+                scan = scan
+                    .checked_sub(batch.len())
+                    .ok_or(EnvironmentError::Limit)?;
                 for value in batch {
                     let entry = NativeEntry::parse(style, &value["info"])?.entry;
                     let child = AbsolutePath::parse(style, &entry.path)?;
@@ -284,16 +303,21 @@ impl Execution {
                     if excluded.iter().any(|root| child.suffix(root).is_some()) {
                         continue;
                     }
-                    if recursive && entry.kind == FileKind::Directory {
-                        directories.push_back(entry.path.clone());
-                    }
-                    if offset > 0 {
-                        offset -= 1;
-                    } else if entries.len() == limit {
+                    if offset == 0 && entries.len() == limit {
                         return Ok(FileResponse::Entries {
                             entries,
                             has_more: true,
                         });
+                    }
+                    if recursive && entry.kind == FileKind::Directory {
+                        queued_bytes += entry.path.len();
+                        if queued_bytes > WALK_QUEUE_BYTES {
+                            return Err(EnvironmentError::Limit);
+                        }
+                        directories.push_back(entry.path.clone());
+                    }
+                    if offset > 0 {
+                        offset -= 1;
                     } else {
                         entries.push(entry);
                     }

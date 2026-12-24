@@ -222,10 +222,7 @@ impl<D: Any + Send + Sync> Tool<D> {
                         match invoke(deps, typed, cancel).await {
                             Ok(result) => {
                                 ToolResult::Succeeded(project(result).and_then(|content| {
-                                    let size = serde_json::to_vec(&content)
-                                        .map_err(|_| result_failure())?
-                                        .len();
-                                    if size > cap {
+                                    if crate::json_size::compact_bytes(&content, cap).is_none() {
                                         return Err(result_failure());
                                     }
                                     Ok(content)

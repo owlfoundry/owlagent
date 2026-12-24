@@ -6,8 +6,8 @@ use std::{
 use owlagent_core::{
     BlobRef, CallBatch, CallKey, CanonicalHistory, Content, ContributionKey, EffectDisposition,
     ErrorKind, FrontierEvidence, InputKey, Message, ModelAttemptId, ModelRequest, ModelResponse,
-    RequestPart, ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, SafeFailure,
-    UnansweredCall, Usage, UsageRecordId, validate_history,
+    RequestPart, ResponseId, ResponsePart, ResponseStatus, RetryPromptSource, SafeFailure, Usage,
+    UsageRecordId, validate_history,
 };
 use owlagent_model::{
     CancellationToken, FinishReason, GenerationBinding, GenerationPath, InstructionStability,
@@ -1274,23 +1274,7 @@ impl RunDriver {
                     context.clear_deferred();
                 }
             }
-            self.history.messages.push(Message::Response(response));
-            if !batch.slots().is_empty() {
-                self.history_evidence = Some(FrontierEvidence::Interrupted {
-                    scope: self.identity.history.clone(),
-                    response_id: candidate.id.clone(),
-                    completed_replies: Vec::new(),
-                    unanswered: batch
-                        .slots()
-                        .iter()
-                        .map(|slot| UnansweredCall {
-                            key: slot.key.clone(),
-                            effect: None,
-                            operations: Vec::new(),
-                        })
-                        .collect(),
-                });
-            }
+            self.append_accepted_response(response, &batch);
             Ok(())
         });
         if decision.is_err() {

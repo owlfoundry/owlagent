@@ -1,6 +1,15 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use super::{EnvironmentError, Result};
+
+pub(super) fn page_limit(limit: usize) -> Result<usize> {
+    if !(1..=256).contains(&limit) {
+        return Err(EnvironmentError::Limit);
+    }
+    Ok(limit)
+}
+
 /// Native, already scoped operands. Providers must prune `excluded` before descending.
 #[derive(Clone, Debug)]
 pub struct FileRequest {
@@ -47,6 +56,15 @@ pub enum FileOperation {
     Remove {
         recursive: bool,
     },
+}
+
+impl FileOperation {
+    pub(super) fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Self::Write { .. } | Self::Patch { .. } | Self::Move { .. } | Self::Remove { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

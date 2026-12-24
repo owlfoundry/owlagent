@@ -7,6 +7,7 @@ pub mod capability;
 /// Boundary for `HarnessState` snapshots, resume, and compaction.
 pub mod checkpoint;
 pub mod composition;
+mod json_size;
 #[cfg(feature = "realtime")]
 pub mod realtime;
 pub mod run;

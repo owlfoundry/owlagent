@@ -46,6 +46,11 @@ async fn overlay_replacement_retains_the_watermark_after_clear_and_ttl() {
     );
 }
 
+pub(super) fn native_capture_fixture() -> (crate::environment::MountCatalog, super::DesktopShare) {
+    let fixture = native::NativeFixture::new();
+    (fixture.catalog, fixture.share)
+}
+
 mod native {
     use std::{
         collections::BTreeMap,
@@ -733,6 +738,56 @@ mod native {
         );
         assert_eq!(desktop.provider.dispatched.lock().unwrap().len(), 2);
         desktop.finish().await;
+    }
+
+    #[tokio::test]
+    async fn input_report_can_be_reconciled_as_soon_as_it_is_observed() {
+        let desktop = Fixture::new();
+        desktop.queue(1).await;
+        let receipt = desktop.prepare_frame("before-reconcile").await;
+        desktop.desktop.acknowledge(&receipt);
+        desktop.provider.uncertain.store(true, SeqCst);
+        desktop.provider.cleanup_failed.store(true, SeqCst);
+        let observer = tokio::task::spawn_blocking({
+            let controller = desktop.desktop.clone();
+            let mut reports = controller.subscribe_input_reports();
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                let report = runtime.block_on(reports.changed()).unwrap();
+                assert_eq!(report.uncertain_step, Some(0));
+                assert!(!report.input_cleanup_complete);
+                controller.reconcile_input();
+            }
+        });
+        desktop.batch(vec![click(500)]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), observer)
+            .await
+            .unwrap()
+            .unwrap();
+        desktop.desktop.resume_control();
+        assert_eq!(
+            desktop.batch(vec![click(500)]).await,
+            Err(DesktopError::FrameRequired)
+        );
+        desktop.finish().await;
+    }
+
+    #[test]
+    fn input_debug_redacts_keyboard_payloads() {
+        let input = InputBatch {
+            observation_id: "raw-observation".into(),
+            steps: vec![
+                InputStep::Text {
+                    text: "raw-text".into(),
+                },
+                InputStep::Key {
+                    key: "raw-key".into(),
+                },
+            ],
+        };
+        let debug = format!("{input:?}");
+        assert!(!debug.contains("raw-"));
+        assert!(debug.contains("Text([REDACTED])") && debug.contains("Key([REDACTED])"));
     }
 
     #[tokio::test(start_paused = true)]

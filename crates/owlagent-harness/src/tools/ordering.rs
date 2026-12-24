@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -20,7 +20,7 @@ use crate::{
     run::{RunAuthority, RunIdentity, RunUse},
 };
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdmissionKey {
     pub scope: HistoryScope,
@@ -138,6 +138,15 @@ struct Ledger {
     rebound: BTreeSet<u64>,
 }
 
+impl Ledger {
+    fn advance_revision(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("ordering revision exhausted");
+    }
+}
+
 /// One ordering authority lives with the Host's Thread, not with an individual Run or writer.
 /// No mutation of its admission graph or release facts holds a lock across I/O.
 pub struct ThreadOrdering {
@@ -222,10 +231,7 @@ impl ThreadOrdering {
 
     fn write_ledger(&self) -> MutexGuard<'_, Ledger> {
         let mut ledger = self.ledger.lock().expect("ordering lock");
-        ledger.revision = ledger
-            .revision
-            .checked_add(1)
-            .expect("ordering revision exhausted");
+        ledger.advance_revision();
         ledger
     }
 
@@ -241,82 +247,61 @@ impl ThreadOrdering {
         if !saved.valid(&self.thread) {
             return Err(conflict());
         }
-        let mut ledger = self.write_ledger();
-        for entry in &saved.entries {
-            let by_position = ledger
-                .state
-                .entries
-                .iter()
-                .find(|current| current.position == entry.position);
-            if let Some(current) = by_position {
-                if current.admission != entry.admission
-                    || current.producing_run != entry.producing_run
-                    || current.principal != entry.principal
-                    || current.policy != entry.policy
-                    || current.parent != entry.parent
-                    || (entry.execution.is_some() && current.execution != entry.execution)
-                    || current.predecessors != entry.predecessors
-                    || (current.receipt.is_some()
-                        && entry.receipt.is_some()
-                        && current.receipt != entry.receipt)
-                    || entry.operations.iter().any(|operation| {
-                        !current.operations.iter().any(|known| {
-                            known.operation == operation.operation
-                                && known.target == operation.target
-                        })
-                    })
+        let mut ledger = self.ledger.lock().expect("ordering lock");
+        let new = ledger.state.validate_merge(&saved)?;
+        ledger.advance_revision();
+        let Ledger { state, rebound, .. } = &mut *ledger;
+        if new == 0 {
+            // A dominated cut can fill a missing receipt without replacing the live vector.
+            let mut current = state.entries.iter_mut().peekable();
+            for entry in saved.entries {
+                while current
+                    .peek()
+                    .is_some_and(|known| known.position < entry.position)
                 {
-                    return Err(conflict());
+                    current.next();
                 }
-            } else if ledger.state.entries.iter().any(|current| {
-                current.admission == entry.admission
-                    || current.operations.iter().any(|known| {
-                        entry.operations.iter().any(|saved| {
-                            known.target == saved.target && known.operation == saved.operation
-                        })
-                    })
-            }) {
-                return Err(conflict());
+                current
+                    .next()
+                    .expect("validated overlapping entry")
+                    .merge_receipt(entry);
             }
+        } else {
+            let mut merged = Vec::with_capacity(state.entries.len() + new);
+            let mut current = std::mem::take(&mut state.entries).into_iter().peekable();
+            for mut entry in saved.entries {
+                while let Some(known) = current.next_if(|known| known.position < entry.position) {
+                    merged.push(known);
+                }
+                if let Some(mut known) = current.next_if(|known| known.position == entry.position) {
+                    known.merge_receipt(entry);
+                    merged.push(known);
+                    continue;
+                }
+                entry.owner = match entry.owner {
+                    ExecutionOwner::Admitting
+                    | ExecutionOwner::Runtime
+                    | ExecutionOwner::AdmissionUnknown => ExecutionOwner::AdmissionUnknown,
+                    ExecutionOwner::Foreground => ExecutionOwner::Unowned,
+                    owner => owner,
+                };
+                for operation in &mut entry.operations {
+                    if matches!(
+                        operation.disposition,
+                        None | Some(EffectDisposition::Dispatched)
+                    ) {
+                        operation.disposition = Some(EffectDisposition::UnknownEffect);
+                    }
+                }
+                if entry.owner == ExecutionOwner::AdmissionUnknown && entry.runtime_root() {
+                    rebound.insert(entry.position);
+                }
+                merged.push(entry);
+            }
+            merged.extend(current);
+            state.entries = merged;
         }
-        for mut entry in saved.entries {
-            if let Some(current) = ledger
-                .state
-                .entries
-                .iter_mut()
-                .find(|current| current.position == entry.position)
-            {
-                if current.receipt.is_none() && entry.receipt.is_some() {
-                    current.receipt = entry.receipt;
-                    current.foreground_done = true;
-                }
-                continue;
-            }
-            entry.owner = match entry.owner {
-                ExecutionOwner::Admitting
-                | ExecutionOwner::Runtime
-                | ExecutionOwner::AdmissionUnknown => ExecutionOwner::AdmissionUnknown,
-                ExecutionOwner::Foreground => ExecutionOwner::Unowned,
-                owner => owner,
-            };
-            for operation in &mut entry.operations {
-                if matches!(
-                    operation.disposition,
-                    None | Some(EffectDisposition::Dispatched)
-                ) {
-                    operation.disposition = Some(EffectDisposition::UnknownEffect);
-                }
-            }
-            if entry.owner == ExecutionOwner::AdmissionUnknown && entry.runtime_root() {
-                ledger.rebound.insert(entry.position);
-            }
-            ledger.state.entries.push(entry);
-        }
-        ledger.state.high_water = ledger.state.high_water.max(saved.high_water);
-        ledger
-            .state
-            .entries
-            .sort_unstable_by_key(|entry| entry.position);
+        state.high_water = state.high_water.max(saved.high_water);
         drop(ledger);
         self.changed.send_replace(());
         Ok(())
@@ -498,12 +483,7 @@ impl ThreadOrdering {
             return Err(conflict());
         }
         let mut ledger = self.write_ledger();
-        let entry = ledger
-            .state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.position == position)
-            .ok_or_else(conflict)?;
+        let entry = ledger.state.entry_mut(position).ok_or_else(conflict)?;
         if entry.owner != ExecutionOwner::Foreground
             || entry.foreground_done
             || entry.operations.len() != 1
@@ -519,9 +499,7 @@ impl ThreadOrdering {
         admission.effect = exact.clone();
         let entry = ledger
             .state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.position == position)
+            .entry_mut(position)
             .expect("reserved browser entry");
         entry.operations[0].target = exact.target.clone();
         Ok(())
@@ -691,11 +669,7 @@ impl ThreadOrdering {
     ) {
         let mut ledger = self.write_ledger();
         let Ledger { state, replies, .. } = &mut *ledger;
-        let entry = state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.position == position)
-            .expect("reserved entry");
+        let entry = state.entry_mut(position).expect("reserved entry");
         if !entry.runtime_root()
             || entry.execution.as_ref() != Some(execution)
             || entry.receipt.is_some()
@@ -725,12 +699,7 @@ impl ThreadOrdering {
         live_owner: bool,
     ) {
         let mut ledger = self.write_ledger();
-        let entry = ledger
-            .state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.position == position)
-            .expect("reserved entry");
+        let entry = ledger.state.entry_mut(position).expect("reserved entry");
         let record = entry
             .operations
             .iter_mut()
@@ -770,12 +739,7 @@ impl ThreadOrdering {
     /// Remember a positively reconciled admission without inferring liveness or completion.
     pub(crate) fn rebind(&self, position: u64, execution: ExecutionId) -> Option<ExecutionEntry> {
         let mut ledger = self.write_ledger();
-        let entry = ledger
-            .state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.position == position)
-            .expect("merged entry");
+        let entry = ledger.state.entry_mut(position).expect("merged entry");
         if entry.execution.as_ref() == Some(&execution) {
             return Some(entry.clone());
         }
@@ -807,11 +771,7 @@ impl ThreadOrdering {
             rebound,
             ..
         } = &mut *ledger;
-        let entry = state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.position == expected.position)
-            .expect("merged entry");
+        let entry = state.entry_mut(expected.position).expect("merged entry");
         if entry.owner != expected.owner
             || entry.execution != expected.execution
             || matches!(
@@ -925,14 +885,7 @@ impl ThreadOrdering {
 
     fn update(&self, position: u64, update: impl FnOnce(&mut ExecutionEntry)) {
         let mut ledger = self.write_ledger();
-        update(
-            ledger
-                .state
-                .entries
-                .iter_mut()
-                .find(|entry| entry.position == position)
-                .expect("reserved entry"),
-        );
+        update(ledger.state.entry_mut(position).expect("reserved entry"));
         drop(ledger);
         self.changed.send_replace(());
     }
@@ -987,11 +940,72 @@ impl ExecutionState {
             && self.dependencies().values().all(|complete| *complete)
     }
 
-    pub(crate) fn entry(&self, position: u64) -> Option<&ExecutionEntry> {
+    fn position_index(&self, position: u64) -> Option<usize> {
         self.entries
             .binary_search_by_key(&position, |entry| entry.position)
             .ok()
+    }
+
+    pub(crate) fn entry(&self, position: u64) -> Option<&ExecutionEntry> {
+        self.position_index(position)
             .map(|index| &self.entries[index])
+    }
+
+    fn entry_mut(&mut self, position: u64) -> Option<&mut ExecutionEntry> {
+        self.position_index(position)
+            .map(|index| &mut self.entries[index])
+    }
+
+    fn validate_merge(&self, saved: &Self) -> Result<usize, SafeFailure> {
+        let keys: HashSet<_> = self.entries.iter().map(|entry| &entry.admission).collect();
+        let operations: HashMap<_, _> = self
+            .entries
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .operations
+                    .iter()
+                    .map(move |record| ((&record.target, &record.operation), entry.position))
+            })
+            .collect();
+        let mut current = self.entries.iter().peekable();
+        let mut new = 0;
+        for entry in &saved.entries {
+            while current
+                .next_if(|known| known.position < entry.position)
+                .is_some()
+            {}
+            if let Some(known) = current.next_if(|known| known.position == entry.position) {
+                if known.admission != entry.admission
+                    || known.producing_run != entry.producing_run
+                    || known.principal != entry.principal
+                    || known.policy != entry.policy
+                    || known.parent != entry.parent
+                    || (entry.execution.is_some() && known.execution != entry.execution)
+                    || known.predecessors != entry.predecessors
+                    || (known.receipt.is_some()
+                        && entry.receipt.is_some()
+                        && known.receipt != entry.receipt)
+                    || entry.operations.iter().any(|record| {
+                        operations.get(&(&record.target, &record.operation))
+                            != Some(&entry.position)
+                    })
+                {
+                    return Err(conflict());
+                }
+            } else {
+                if keys.contains(&entry.admission)
+                    || entry
+                        .operations
+                        .iter()
+                        .any(|record| operations.contains_key(&(&record.target, &record.operation)))
+                {
+                    return Err(conflict());
+                }
+                new += 1;
+            }
+        }
+        Ok(new)
     }
 
     pub(crate) fn valid(&self, thread: &ThreadId) -> bool {
@@ -1166,6 +1180,13 @@ impl ExecutionState {
 }
 
 impl ExecutionEntry {
+    fn merge_receipt(&mut self, saved: Self) {
+        if self.receipt.is_none() && saved.receipt.is_some() {
+            self.receipt = saved.receipt;
+            self.foreground_done = true;
+        }
+    }
+
     fn runtime_root(&self) -> bool {
         self.parent.is_none()
             && self.execution.is_some()

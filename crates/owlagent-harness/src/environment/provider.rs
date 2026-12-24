@@ -153,6 +153,19 @@ pub struct EffectContext<'a> {
     pub authorized: &'a (dyn Fn() -> bool + Send + Sync),
 }
 
+pub(super) fn check_effect(
+    cancel: &CancellationToken,
+    authorized: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(EnvironmentError::Cancelled)
+    } else if !authorized() {
+        Err(EnvironmentError::Denied)
+    } else {
+        Ok(())
+    }
+}
+
 /// One fixed-target execution. Only the Harness owns close; calls use its captured leases.
 pub trait EnvironmentExecution: Send + Sync {
     fn descriptor(&self) -> EnvironmentDescriptor;
@@ -198,27 +211,58 @@ pub trait EnvironmentExecution: Send + Sync {
         &'a self,
         request: FileRequest,
         cancel: CancellationToken,
-        _effect: EffectContext<'a>,
+        effect: EffectContext<'a>,
     ) -> ModelFuture<'a, Result<FileResponse>> {
-        self.files(request, cancel)
+        Box::pin(async move {
+            check_effect(&cancel, effect.authorized)?;
+            self.files(request, cancel).await
+        })
+    }
+
+    /// Owned equivalent of `files_for` for providers that dispatch on a blocking worker.
+    #[doc(hidden)]
+    fn files_for_owned<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        operation: &'a OperationId,
+        authorized: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> ModelFuture<'a, Result<FileResponse>> {
+        Box::pin(async move {
+            self.files_for(
+                request,
+                cancel,
+                EffectContext {
+                    operation,
+                    authorized: &*authorized,
+                },
+            )
+            .await
+        })
     }
 
     fn shell_for<'a>(
         &'a self,
         request: ShellRequest,
         cancel: CancellationToken,
-        _effect: EffectContext<'a>,
+        effect: EffectContext<'a>,
     ) -> ModelFuture<'a, Result<ProcessResult>> {
-        self.shell(request, cancel)
+        Box::pin(async move {
+            check_effect(&cancel, effect.authorized)?;
+            self.shell(request, cancel).await
+        })
     }
 
     fn process_for<'a>(
         &'a self,
         request: ProcessControl,
         cancel: CancellationToken,
-        _effect: EffectContext<'a>,
+        effect: EffectContext<'a>,
     ) -> ModelFuture<'a, Result<ProcessResult>> {
-        self.process(request, cancel)
+        Box::pin(async move {
+            check_effect(&cancel, effect.authorized)?;
+            self.process(request, cancel).await
+        })
     }
 
     fn inspect_port(
