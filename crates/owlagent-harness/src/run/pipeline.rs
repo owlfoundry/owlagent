@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::{
     RunUse,
     bindings::{LiveRun, check_running, interrupted},
+    deferred::AcceptedApproval,
     driver::RunDriver,
     execution::{
         Dispatch, DispatchCheck, DispatchContext, EffectSupervision, PreparedInvocation, returned,
@@ -148,7 +149,7 @@ impl RunDriver {
             && target.permission == PermissionMode::Ask)
             .then_some(ApprovalReason::Permission);
         if target.permission == PermissionMode::Review {
-            match self
+            let decision = self
                 .review_arguments(
                     live,
                     target,
@@ -159,15 +160,13 @@ impl RunDriver {
                     #[cfg(feature = "otel")]
                     tool,
                 )
-                .await?
-            {
-                ReviewDecision::Allow(value) => risk = value,
-                ReviewDecision::Stop(ReviewAction::Ask)
-                    if local_approval || browser || live.configuration.deferred_tools() =>
-                {
-                    approval = Some(ApprovalReason::Review);
-                }
-                ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
+                .await?;
+            if let Err(action) = decision.apply(
+                local_approval || browser || live.configuration.deferred_tools(),
+                &mut risk,
+                &mut approval,
+            ) {
+                return Ok(review_denied(call, action));
             }
         }
         if approval.is_none() || inline_call {
@@ -200,7 +199,7 @@ impl RunDriver {
                 return Ok(denied(call, "tool_permission_denied"));
             }
             if target.permission == PermissionMode::Review {
-                match self
+                let decision = self
                     .review_arguments(
                         live,
                         target,
@@ -211,15 +210,13 @@ impl RunDriver {
                         #[cfg(feature = "otel")]
                         tool,
                     )
-                    .await?
-                {
-                    ReviewDecision::Allow(value) => risk = value,
-                    ReviewDecision::Stop(ReviewAction::Ask)
-                        if local_approval || browser || live.configuration.deferred_tools() =>
-                    {
-                        approval = Some(ApprovalReason::Review);
-                    }
-                    ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
+                    .await?;
+                if let Err(action) = decision.apply(
+                    local_approval || browser || live.configuration.deferred_tools(),
+                    &mut risk,
+                    &mut approval,
+                ) {
+                    return Ok(review_denied(call, action));
                 }
             }
             if approval.is_none() {
@@ -927,26 +924,7 @@ pub(super) fn bind_invocation(
     let call = call.clone();
     let environment_authority = live.authority.clone();
     let environment_caller = live.identity.clone();
-    let grant = d.grant.clone();
-    let owner = candidate.owner.clone();
-    let authority = live.authority.clone();
-    let identity = live.identity.clone();
-    let response_current = live.response_guard();
-    let authorize = Arc::new(move || {
-        response_current()
-            && approval
-                .as_ref()
-                .is_none_or(super::deferred::AcceptedApproval::current)
-            && grant.as_deref().is_none_or(|grant| {
-                authority(
-                    &identity,
-                    RunUse::Grant {
-                        owner: &owner,
-                        grant,
-                    },
-                )
-            })
-    });
+    let authorize = Arc::new(grant_guard(live, target, approval));
     #[cfg(feature = "mcp")]
     let mcp = candidate.tool.mcp().cloned();
     #[cfg(feature = "mcp")]
@@ -1184,6 +1162,47 @@ pub(super) fn bind_invocation(
 pub(super) enum ReviewDecision {
     Allow(Option<Risk>),
     Stop(ReviewAction),
+}
+
+impl ReviewDecision {
+    fn apply(
+        self,
+        can_ask: bool,
+        risk: &mut Option<Risk>,
+        approval: &mut Option<ApprovalReason>,
+    ) -> Result<(), ReviewAction> {
+        match self {
+            Self::Allow(value) => *risk = value,
+            Self::Stop(ReviewAction::Ask) if can_ask => *approval = Some(ApprovalReason::Review),
+            Self::Stop(action) => return Err(action),
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn grant_guard(
+    live: &LiveRun,
+    target: &Target,
+    approval: Option<AcceptedApproval>,
+) -> impl Fn() -> bool + use<> {
+    let current = live.response_guard();
+    let authority = live.authority.clone();
+    let identity = live.identity.clone();
+    let owner = target.candidate.owner.clone();
+    let grant = target.candidate.tool.declaration.grant.clone();
+    move || {
+        current()
+            && approval.as_ref().is_none_or(AcceptedApproval::current)
+            && grant.as_deref().is_none_or(|grant| {
+                authority(
+                    &identity,
+                    RunUse::Grant {
+                        owner: &owner,
+                        grant,
+                    },
+                )
+            })
+    }
 }
 
 fn review_denied(call: &CallKey, action: ReviewAction) -> PreparedCall {

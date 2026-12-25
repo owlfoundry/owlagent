@@ -21,17 +21,17 @@ use owlagent_harness::{
     testing::{AdmitFault, CutFault, ExecutionEvent, GateFault},
     tools::{
         ApprovalDecision, ClientTool, ClientTools, ClientToolsInput, CloseStatus, DeferWhen,
-        DeferredFeedback, DeferredToolEntry, DeferredToolResume, EffectEvidence, EffectGate,
-        EffectIntent, EffectOwner, ExecutionControl, ExecutionStatus, ExternalContract,
-        ExternalDelivery, ExternalResult, OrderingPolicy, ReplayEligibility, RetainedResult,
-        ReviewAction, ReviewPolicy, ReviewRule, ThreadOrdering, ToolExecutionRuntime, ToolOverride,
+        DeferredFeedback, DeferredToolResume, EffectEvidence, EffectGate, EffectIntent,
+        EffectOwner, ExecutionControl, ExecutionStatus, ExternalContract, ExternalDelivery,
+        ExternalResult, OrderingPolicy, ReplayEligibility, RetainedResult, ReviewAction,
+        ReviewPolicy, ReviewRule, ThreadOrdering, ToolExecutionRuntime, ToolOverride,
         ToolPermissions, ToolPresentation, ToolReviewer, Toolset, UserInteraction,
     },
 };
 use owlagent_model::ModelFuture;
 use time::Duration;
 
-use super::*;
+use super::{feedback::reverse_feedback as feedback, *};
 
 fn host_config() -> HostConfiguration {
     HostConfiguration {
@@ -114,28 +114,6 @@ fn external_result(value: Value) -> DeferredFeedback {
         value,
         attachments: Vec::new(),
     })
-}
-
-fn feedback(
-    cut: &CheckpointCandidate,
-    decide: impl Fn(&str) -> DeferredFeedback,
-) -> DeferredToolResume {
-    let batch = cut.state().deferred.as_ref().unwrap();
-    DeferredToolResume {
-        scope: batch.scope.clone(),
-        response_id: batch.response_id.clone(),
-        batch_id: batch.batch_id.clone(),
-        entries: batch
-            .targets
-            .iter()
-            .rev()
-            .map(|target| DeferredToolEntry {
-                request_id: target.request.request_id.clone(),
-                occurrence: target.request.occurrence.clone(),
-                feedback: decide(&target.request.target),
-            })
-            .collect(),
-    }
 }
 
 pub(super) fn request(
@@ -372,45 +350,56 @@ async fn malformed_feedback_has_no_checkpoint_usage_or_execution_side_effects() 
     let approval_index = index("/write");
     let question_index = index("/ask_user_question");
     let external_index = index("/external");
-    let mut invalid = Vec::new();
-    let mut wrong = valid.clone();
-    wrong.entries[external_index].feedback = approving();
-    invalid.push(wrong);
-    let mut duplicate = valid.clone();
-    duplicate.entries[question_index] = duplicate.entries[external_index].clone();
-    invalid.push(duplicate);
-    let mut missing = valid.clone();
-    missing.entries.pop();
-    invalid.push(missing);
-    let mut settled = valid.clone();
-    settled.entries[external_index].request_id = "closed-or-unknown".into();
-    invalid.push(settled);
-    let mut wrong_slot = valid.clone();
-    wrong_slot.entries[external_index].occurrence =
-        valid.entries[approval_index].occurrence.clone();
-    invalid.push(wrong_slot);
-    let mut bad_answer = valid.clone();
-    bad_answer.entries[question_index].feedback =
-        DeferredFeedback::External(ExternalResult::Answer(json!({"choices":["One","Other"]})));
-    invalid.push(bad_answer);
-    let mut oversize = valid.clone();
-    oversize.entries[external_index].feedback =
-        external_result(json!({"receipt":"x".repeat(4096)}));
-    invalid.push(oversize);
-    let mut attachment = valid.clone();
-    let DeferredFeedback::External(ExternalResult::Success { attachments, .. }) =
-        &mut attachment.entries[external_index].feedback
-    else {
-        unreachable!()
-    };
-    attachments.push(Content::Object(ObjectRef {
-        catalog_id: "foreign".into(),
-        object_id: "secret".into(),
-    }));
-    invalid.push(attachment);
     let before = host.evidence();
     let offers = host.checkpoints().offers();
-    for malformed in invalid {
+    for field in [
+        "wrong_kind",
+        "duplicate",
+        "missing",
+        "request_id",
+        "occurrence",
+        "answer",
+        "size",
+        "attachment",
+    ] {
+        let mut malformed = valid.clone();
+        match field {
+            "wrong_kind" => malformed.entries[external_index].feedback = approving(),
+            "duplicate" => {
+                malformed.entries[question_index] = valid.entries[external_index].clone();
+            }
+            "missing" => {
+                malformed.entries.pop();
+            }
+            "request_id" => {
+                malformed.entries[external_index].request_id = "closed-or-unknown".into();
+            }
+            "occurrence" => {
+                malformed.entries[external_index].occurrence =
+                    valid.entries[approval_index].occurrence.clone();
+            }
+            "answer" => {
+                malformed.entries[question_index].feedback = DeferredFeedback::External(
+                    ExternalResult::Answer(json!({"choices":["One","Other"]})),
+                );
+            }
+            "size" => {
+                malformed.entries[external_index].feedback =
+                    external_result(json!({"receipt":"x".repeat(4096)}));
+            }
+            "attachment" => {
+                let DeferredFeedback::External(ExternalResult::Success { attachments, .. }) =
+                    &mut malformed.entries[external_index].feedback
+                else {
+                    unreachable!()
+                };
+                attachments.push(Content::Object(ObjectRef {
+                    catalog_id: "foreign".into(),
+                    object_id: "secret".into(),
+                }));
+            }
+            _ => unreachable!(),
+        }
         let ordering = new_ordering(&cut);
         let result = agent
             .run_from(
@@ -425,7 +414,7 @@ async fn malformed_feedback_has_no_checkpoint_usage_or_execution_side_effects() 
             )
             .await
             .unwrap();
-        assert_ne!(failed(&result), "");
+        assert_ne!(failed(&result), "", "{field}");
         assert!(result.deferred.is_none());
         assert_eq!(head(&host, &issued).cut_id(), cut.cut_id());
         assert_eq!(host.checkpoints().offers(), offers);

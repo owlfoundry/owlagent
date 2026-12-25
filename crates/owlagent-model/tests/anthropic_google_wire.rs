@@ -13,11 +13,10 @@ use owlagent_core::{
     ResponseStatus, ServiceTier, ToolReturnPart,
 };
 use owlagent_model::{
-    BudgetDisposition, CacheTtl, CancellationToken, EstablishError, FinishReason, HeaderPolicy,
-    Model, ModelCapabilities, ModelProfile, ModelStreamEvent, ModelStreamOutcome,
-    OutputRequirement, PrimaryFailureCause, PrimaryFailureKind as FailureKind, PromptCacheConfig,
-    ReplayRequirements, ResponseCandidate, StreamDisposition, Support, ToolKind, ToolSchemaSpec,
-    TransientInstruction,
+    BudgetDisposition, CacheTtl, CancellationToken, EstablishError, FinishReason, Model,
+    ModelCapabilities, ModelProfile, ModelStreamEvent, ModelStreamOutcome, OutputRequirement,
+    PrimaryFailureCause, PrimaryFailureKind as FailureKind, PromptCacheConfig, ReplayRequirements,
+    ResponseCandidate, StreamDisposition, Support, ToolKind, ToolSchemaSpec, TransientInstruction,
     adapters::{
         AuthSource, CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions, PublicEncryptedBlock},
@@ -1629,29 +1628,6 @@ async fn dispatch_refuses_admission_redirects_unbound_ports_and_protected_header
         auth("x-goog-api-key", "dummy"),
     );
     assert!(matches!(result, Err(failure) if failure.code == "provider_endpoint_denied"));
-    for name in [
-        "x-goog-api-key",
-        "x-vertex-ai-llm-request-type",
-        "X-Vertex-AI-LLM-Shared-Request-Type",
-        "authorization",
-        "anthropic-version",
-        "anthropic-beta",
-        "x-goog-user-project",
-        "x-goog-request-params",
-        "x-vertex-ai-endpoint-id",
-    ] {
-        let mut plan = options();
-        plan.header_policy = HeaderPolicy {
-            allowlisted: BTreeSet::from([name.into()]),
-            ..HeaderPolicy::default()
-        };
-        plan.request_headers
-            .insert(name.into(), "must-not-send".into());
-        assert_eq!(
-            prepare(&dialog(), model.profile(), plan).unwrap_err().code,
-            "protected_model_header"
-        );
-    }
     assert_eq!(
         run(&model, &dialog(), options())
             .await

@@ -407,47 +407,6 @@ async fn endpoint_ceiling_and_redirect_never_disclose_to_other_ports() {
     assert_eq!(sent[0].headers["authorization"], ["Bearer scoped-test-key"]);
 }
 
-#[test]
-fn protected_defaults_and_allowlisted_overrides_are_never_projected() {
-    for name in [
-        "x-Goog-Api-Key",
-        "Host",
-        "OpenAI-Project",
-        "Anthropic-Beta",
-        "Sec-WebSocket-Protocol",
-        "Transfer-Encoding",
-        "x-codex-turn-state",
-        "x-goog-request-params",
-        "X-Vertex-Ai-Llm-Request-Type",
-        "x-vertex-ai-llm-shared-request-type",
-    ] {
-        let headers = BTreeMap::from([(name.into(), "secret".into())]);
-        for defaults in [true, false] {
-            let opts = ProjectionOptions {
-                header_policy: HeaderPolicy {
-                    defaults: if defaults {
-                        headers.clone()
-                    } else {
-                        BTreeMap::new()
-                    },
-                    allowlisted: BTreeSet::from([name.into()]),
-                    ..HeaderPolicy::default()
-                },
-                request_headers: if defaults {
-                    BTreeMap::new()
-                } else {
-                    headers.clone()
-                },
-                ..options()
-            };
-            let error =
-                owlagent_model::prepare(&history(), &profile("requested"), opts).unwrap_err();
-            assert_eq!(error.code, "protected_model_header");
-            assert!(!format!("{error:?}").contains("secret"));
-        }
-    }
-}
-
 fn tool(name: &str) -> ToolSchemaSpec {
     ToolSchemaSpec {
         name: name.into(),
@@ -2865,32 +2824,18 @@ async fn only_unconsumed_http_429_and_503_qualify_as_availability_rejections() {
         headers: vec![("content-type".into(), "text/html".into())],
         chunks: vec!["<!DOCTYPE html><html>Unavailable</html>".into()],
     };
-    let text = |status, body: &'static str| Action::Http {
-        status,
-        headers: vec![("content-type".into(), "text/plain".into())],
-        chunks: vec![body.into()],
-    };
     let quota = json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}});
     let wire = Wire::new([
         Action::json_error(429, &json!({"error":{"code":null,"type":"rate_limit_error"}})),
         html(503),
-        html(429),
-        text(503, "no healthy upstream"),
-        text(429, "Too Many Requests"),
         Action::json_error(429, &quota),
-        Action::json_error(503, &quota),
         html(502),
         html(504),
         Action::json_error(503, &json!({"error":{"code":null},"usage":{"input_tokens":3}})),
         Action::json_error(429, &json!({"error":{"code":null},"output":[{"type":"web_search_call","id":"search","status":"completed"}]})),
-        text(503, "{"),
-        Action::json_error(503, &json!({"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}})),
-        Action::json_error(503, &json!({"type":"response.web_search_call.completed","output_index":0,"item_id":"ws_1"})),
-        text(503, r#"{"error":{"details":[{"code":1,"code":2}]}}"#),
-        Action::json_error(429, &json!({"error":{"details":[{"type":"response.in_progress"}]}})),
     ]).await;
     let model = responses(&wire, "requested", ResponsesOptions::default());
-    for index in 0..16 {
+    for index in 0..7 {
         let admission = Admission::default();
         let result = model
             .stream(
@@ -2899,7 +2844,7 @@ async fn only_unconsumed_http_429_and_503_qualify_as_availability_rejections() {
                 CancellationToken::new(),
             )
             .await;
-        if index < 7 {
+        if index < 3 {
             let error = result.unwrap_err();
             assert_eq!(error.failure.code, "openai_unavailable");
             assert_eq!(
@@ -2919,10 +2864,10 @@ async fn only_unconsumed_http_429_and_503_qualify_as_availability_rejections() {
                 }
             };
             assert_ne!(evidence.dispatch, DispatchEvidence::NotDispatched);
-            if index == 9 {
+            if index == 5 {
                 assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
             }
-            if index == 10 {
+            if index == 6 {
                 assert_eq!(evidence.native_effects.len(), 1);
             }
         }
@@ -2933,17 +2878,7 @@ async fn only_unconsumed_http_429_and_503_qualify_as_availability_rejections() {
 async fn mislabeled_sse_and_bom_json_never_allow_availability_fallback() {
     let sse = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":3}}}\n\n";
     let bom = "\u{feff} {\"usage\":{\"input_tokens\":3}}";
-    let cases = [
-        (429, sse),
-        (503, sse),
-        (429, bom),
-        (503, bom),
-        (503, "\u{feff}[{"),
-        (503, "unavailable\n  event: response.created"),
-        (503, "unavailable\n  id: r"),
-        (503, "unavailable\nretry: 1"),
-        (503, "unavailable\n  : heartbeat"),
-    ];
+    let cases = [(429, sse), (503, bom)];
     let primary = Wire::new(cases.map(|(status, body)| Action::Http {
         status,
         headers: vec![("content-type".into(), "text/plain".into())],

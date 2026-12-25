@@ -172,27 +172,11 @@ impl HarnessAguiStreamObserver {
                 }
             }
             HarnessObservation::ModelAttemptFinished { attempt, response } => {
-                let keys = self
-                    .parts
-                    .iter()
-                    .filter(|((owner, key), part)| {
-                        owner == &source.owner
-                            && &key.attempt == attempt
-                            && &key.response == response
-                            && part.kind != PublicPartKind::Text
-                    })
-                    .map(|((_, key), _)| key.clone())
-                    .collect::<Vec<_>>();
-                for key in keys {
-                    if self
-                        .parts
-                        .get(&(source.owner.clone(), key.clone()))
-                        .is_some_and(|part| part.open)
-                    {
-                        self.close_part(source, &key, batch)?;
-                    }
-                    self.parts.remove(&(source.owner.clone(), key));
-                }
+                self.close_parts(source, batch, |key, part| {
+                    &key.attempt == attempt
+                        && &key.response == response
+                        && part.kind != PublicPartKind::Text
+                })?;
             }
             HarnessObservation::CallsAccepted { response, calls } => {
                 let mut before = None;
@@ -668,15 +652,16 @@ impl HarnessAguiStreamObserver {
         Ok(())
     }
 
-    pub(super) fn close_owner(
+    fn close_parts(
         &mut self,
         source: &Source<'_>,
         batch: &mut Batch,
+        matches: impl Fn(&ModelPartKey, &Presentation) -> bool,
     ) -> Result<(), Error> {
         let keys = self
             .parts
             .iter()
-            .filter(|((owner, _), _)| owner == &source.owner)
+            .filter(|((owner, key), part)| owner == &source.owner && matches(key, part))
             .map(|((_, key), _)| key.clone())
             .collect::<Vec<_>>();
         for key in keys {
@@ -689,6 +674,15 @@ impl HarnessAguiStreamObserver {
             }
             self.parts.remove(&(source.owner.clone(), key));
         }
+        Ok(())
+    }
+
+    pub(super) fn close_owner(
+        &mut self,
+        source: &Source<'_>,
+        batch: &mut Batch,
+    ) -> Result<(), Error> {
+        self.close_parts(source, batch, |_, _| true)?;
         let steps = self
             .steps
             .iter()

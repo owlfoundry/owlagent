@@ -1952,52 +1952,6 @@ async fn publication_compare_miss_adopts_independent_login() {
 }
 
 #[tokio::test]
-async fn ambiguous_bearer_challenges_and_error_envelopes_never_prove_pre_dispatch() {
-    const CHALLENGE: &str = "Bearer error=\"invalid_token\"";
-    for (challenge, body) in [
-        (
-            r#"Bearer realm="a", Realm="b", error="invalid_token""#,
-            r#"{"error":"invalid_token"}"#,
-        ),
-        (CHALLENGE, r#"["invalid_token"]"#),
-        (CHALLENGE, r#"{"error":["invalid_token"]}"#),
-        (
-            CHALLENGE,
-            r#"{"error":["invalid_token",null,null,null,null,null]}"#,
-        ),
-        (
-            CHALLENGE,
-            r#"{"error":"invalid_token","error":"invalid_token"}"#,
-        ),
-    ] {
-        let wire = Wire::new([Action::Http {
-            status: 401,
-            headers: vec![("www-authenticate".into(), challenge.into())],
-            chunks: vec![body.into()],
-        }])
-        .await;
-        let exchange = Exchanger::new(Behavior::Replace, false);
-        let model = responses(
-            &wire,
-            auth(
-                &wire,
-                sdk(Sdk::new(credentials(0, false)), exchange.clone()),
-            ),
-            false,
-        );
-        let admission = Admission::default();
-        let err = run(&model, &admission, Some(true)).await.unwrap_err();
-        let evidence = err.evidence.unwrap();
-        assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
-        assert!(
-            matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(_)))
-        );
-        assert_eq!(exchange.calls(), 0);
-        assert_eq!(wire.accepts(), 1);
-    }
-}
-
-#[tokio::test]
 async fn malformed_token_error_never_retires_the_reserved_grant() {
     for body in [
         r#"["invalid_grant"]"#,
@@ -2077,47 +2031,17 @@ async fn token_reply_accepts_github_google_and_oidc_extensions() {
 }
 
 #[tokio::test]
-async fn bearer_401_allows_quoted_commas_unknown_params_and_gateway_fields() {
-    let challenge = concat!(
+async fn oauth_selects_all_bearer_challenges_and_rejects_nested_consumption_evidence() {
+    let quoted = concat!(
         "Bearer",
         r#" realm="model, east", error=invalid_token, charset="UTF-8", error_description="quoted \"token\", expired""#
     );
-    let body = json!({"status":401,"request_id":"gateway-1","detail":"expired","error":{"code":"invalid_token","gateway":"edge"}});
-    let wire = Wire::new([
-        Action::Http {
-            status: 401,
-            headers: vec![("www-authenticate".into(), challenge.into())],
-            chunks: vec![Segment::Data(body.to_string().into_bytes())],
-        },
-        success(),
-    ])
-    .await;
-    let exchange = Exchanger::new(Behavior::Replace, false);
-    let model = responses(
-        &wire,
-        auth(
-            &wire,
-            sdk(Sdk::new(credentials(0, false)), exchange.clone()),
-        ),
-        false,
-    );
-    let result = run(&model, &Admission::default(), Some(true))
-        .await
-        .unwrap();
-    assert!(matches!(
-        result.disposition,
-        StreamDisposition::Completed(_)
-    ));
-    assert_eq!(exchange.calls(), 1);
-    assert_eq!(wire.accepts(), 2);
-}
-
-#[tokio::test]
-async fn oauth_selects_all_bearer_challenges_and_rejects_nested_consumption_evidence() {
+    let gateway = r#"{"status":401,"request_id":"gateway-1","detail":"expired","error":{"code":"invalid_token","gateway":"edge"}}"#;
     let invalid = r#"Bearer error="invalid_token""#;
     let nested = r#"{"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}}"#;
     let safe = r#"{"error":{"code":"invalid_token","details":[]}}"#;
-    for (headers, body, refreshes, attributable) in [
+    let challenges = [
+        (vec![quoted], gateway, true, false),
         (vec!["DPoP", invalid], safe, true, false),
         (
             vec![r#"DPoP algs="ES256", Bearer error="invalid_token""#],
@@ -2140,43 +2064,83 @@ async fn oauth_selects_all_bearer_challenges_and_rejects_nested_consumption_evid
             false,
             true,
         ),
-    ] {
-        let mut actions = vec![Action::Http {
-            status: 401,
-            headers: headers
-                .into_iter()
-                .map(|value| ("www-authenticate".into(), value.into()))
-                .collect(),
-            chunks: vec![body.into()],
-        }];
-        if refreshes {
-            actions.push(success());
-        }
-        let wire = Wire::new(actions).await;
-        let exchange = Exchanger::new(Behavior::Replace, false);
-        let model = responses(
-            &wire,
-            auth(
-                &wire,
-                sdk(Sdk::new(credentials(0, false)), exchange.clone()),
-            ),
-            false,
-        );
-        let result = run(&model, &Admission::default(), Some(true)).await;
-        if refreshes {
-            assert!(matches!(
-                result.unwrap().disposition,
-                StreamDisposition::Completed(_)
-            ));
-        } else {
-            let evidence = result.unwrap_err().evidence.unwrap();
-            assert_ne!(evidence.dispatch, DispatchEvidence::NotDispatched);
-            if attributable {
-                assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
-                assert_eq!(evidence.provider_response_id.as_deref(), Some("resp_401"));
-            }
-        }
-        assert_eq!(exchange.calls(), usize::from(refreshes));
-        assert_eq!(wire.accepts(), 1 + usize::from(refreshes));
+    ];
+    let ambiguous = [
+        (
+            r#"Bearer realm="a", Realm="b", error="invalid_token""#,
+            r#"{"error":"invalid_token"}"#,
+        ),
+        (invalid, r#"["invalid_token"]"#),
+        (invalid, r#"{"error":["invalid_token"]}"#),
+        (
+            invalid,
+            r#"{"error":["invalid_token",null,null,null,null,null]}"#,
+        ),
+        (
+            invalid,
+            r#"{"error":"invalid_token","error":"invalid_token"}"#,
+        ),
+    ];
+    let cases = challenges
+        .into_iter()
+        .map(|(headers, body, refreshes, attributable)| {
+            (headers, body, refreshes, attributable, false)
+        })
+        .chain(ambiguous.map(|(challenge, body)| (vec![challenge], body, false, false, true)));
+    for (headers, body, refreshes, attributable, reconcile) in cases {
+        assert_challenge(headers, body, refreshes, attributable, reconcile).await;
     }
+}
+
+async fn assert_challenge(
+    headers: Vec<&str>,
+    body: &str,
+    refreshes: bool,
+    attributable: bool,
+    reconcile: bool,
+) {
+    let mut actions = vec![Action::Http {
+        status: 401,
+        headers: headers
+            .into_iter()
+            .map(|value| ("www-authenticate".into(), value.into()))
+            .collect(),
+        chunks: vec![body.into()],
+    }];
+    if refreshes {
+        actions.push(success());
+    }
+    let wire = Wire::new(actions).await;
+    let exchange = Exchanger::new(Behavior::Replace, false);
+    let model = responses(
+        &wire,
+        auth(
+            &wire,
+            sdk(Sdk::new(credentials(0, false)), exchange.clone()),
+        ),
+        false,
+    );
+    let admission = Admission::default();
+    let result = run(&model, &admission, Some(true)).await;
+    if refreshes {
+        assert!(matches!(
+            result.unwrap().disposition,
+            StreamDisposition::Completed(_)
+        ));
+    } else {
+        let evidence = result.unwrap_err().evidence.unwrap();
+        assert_ne!(evidence.dispatch, DispatchEvidence::NotDispatched);
+        if reconcile {
+            assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+            assert!(
+                matches!(admission.log().as_slice(), [BudgetLog::Finished(_, disposition)] if matches!(&**disposition, BudgetDisposition::Reconcile(_)))
+            );
+        }
+        if attributable {
+            assert_eq!(evidence.usage.usage.counts.input_tokens, Some(3));
+            assert_eq!(evidence.provider_response_id.as_deref(), Some("resp_401"));
+        }
+    }
+    assert_eq!(exchange.calls(), usize::from(refreshes));
+    assert_eq!(wire.accepts(), 1 + usize::from(refreshes));
 }

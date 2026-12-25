@@ -1,5 +1,10 @@
 #![cfg(feature = "testing")]
 
+#[path = "common/http.rs"]
+mod http;
+#[path = "common/feedback.rs"]
+mod reverse;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::ready,
@@ -36,11 +41,11 @@ use owlagent_harness::{
     steering::{DeliveryEvidence, HandoffAction, HandoffMode, SteeringAdmission, SteeringOptions},
     testing::{CutFault, ExecutionEvent, TestExecution, TestHost},
     tools::{
-        ApprovalDecision, ClientTool, ClientTools, DeferredFeedback, DeferredToolEntry,
-        DeferredToolResume, ExecutionControl, ExecutionOwner, ExecutionState, ExecutionStatus,
-        ExternalContract, ExternalDelivery, ExternalResult, ObjectExport, OrderingPolicy,
-        PermissionMode, Tool, ToolDeclaration, ToolExecutionRuntime, ToolGroup, ToolPermissions,
-        ToolReviewer, UserInteraction,
+        ApprovalDecision, ClientTool, ClientTools, DeferredFeedback, DeferredToolResume,
+        ExecutionControl, ExecutionOwner, ExecutionState, ExecutionStatus, ExternalContract,
+        ExternalDelivery, ExternalResult, ObjectExport, OrderingPolicy, PermissionMode, Tool,
+        ToolDeclaration, ToolExecutionRuntime, ToolGroup, ToolPermissions, ToolReviewer,
+        UserInteraction,
     },
     usage::PendingUsage,
 };
@@ -62,8 +67,8 @@ use owlagent_storage::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    io::{AsyncWriteExt, BufReader},
+    net::TcpListener,
     sync::{Notify, oneshot},
     task::JoinHandle,
     time::timeout,
@@ -145,28 +150,6 @@ fn frame(value: &Value) -> String {
     )
 }
 
-async fn request_body(socket: &mut BufReader<TcpStream>, expected_request_line: &str) -> Value {
-    let mut line = String::new();
-    socket.read_line(&mut line).await.unwrap();
-    assert_eq!(line, expected_request_line);
-    let mut length = None;
-    loop {
-        line.clear();
-        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = Some(value.trim().parse().unwrap());
-        }
-    }
-    let mut body = vec![0; length.unwrap()];
-    socket.read_exact(&mut body).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
-}
-
 async fn serve_sse(
     listener: TcpListener,
     request_line: &'static str,
@@ -176,7 +159,7 @@ async fn serve_sse(
     for reply in replies {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
-        requests.push(request_body(&mut socket, request_line).await);
+        requests.push(http::request_body(&mut socket, Some(request_line)).await);
         let socket = socket.get_mut();
         let headers = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -643,34 +626,20 @@ fn configure_tools(bindings: RunBindings<'static>, export: ObjectExport) -> RunB
 fn feedback(cut: &CheckpointCandidate) -> DeferredToolResume {
     let batch = cut.state().deferred.as_ref().unwrap();
     assert_eq!(batch.targets.len(), 3);
-    DeferredToolResume {
-        scope: batch.scope.clone(),
-        response_id: batch.response_id.clone(),
-        batch_id: batch.batch_id.clone(),
-        entries: batch
-            .targets
-            .iter()
-            .rev()
-            .map(|target| DeferredToolEntry {
-                request_id: target.request.request_id.clone(),
-                occurrence: target.request.occurrence.clone(),
-                feedback: match target.request.target.rsplit('/').next().unwrap() {
-                    "write" => DeferredFeedback::Approval(ApprovalDecision::Approve {
-                        authorized_override: None,
-                        decision_ref: "fixture-consent".into(),
-                    }),
-                    "ask_user_question" => DeferredFeedback::External(ExternalResult::Answer(
-                        json!({"choices":["One"]}),
-                    )),
-                    "client_receipt" => DeferredFeedback::External(ExternalResult::Success {
-                        value: json!({"receipt":"client-settled"}),
-                        attachments: vec![],
-                    }),
-                    name => panic!("unexpected continuation: {name}"),
-                },
-            })
-            .collect(),
-    }
+    reverse::reverse_feedback(cut, |target| match target.rsplit('/').next().unwrap() {
+        "write" => DeferredFeedback::Approval(ApprovalDecision::Approve {
+            authorized_override: None,
+            decision_ref: "fixture-consent".into(),
+        }),
+        "ask_user_question" => {
+            DeferredFeedback::External(ExternalResult::Answer(json!({"choices":["One"]})))
+        }
+        "client_receipt" => DeferredFeedback::External(ExternalResult::Success {
+            value: json!({"receipt":"client-settled"}),
+            attachments: vec![],
+        }),
+        name => panic!("unexpected continuation: {name}"),
+    })
 }
 
 #[derive(Clone, Copy)]

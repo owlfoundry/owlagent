@@ -26,7 +26,7 @@ New files must be visible to Git for `make lint`; stage them with `git add -N <p
 
 Repository hygiene and workflow lint run on every Repository CI event. Rust inputs run formatting, Clippy, both workspace test builds on Linux, and dependency policy checks. Inputs that can affect crate archives also run local packaging without verification builds or publication.
 
-Pull requests add macOS and Windows tests for workspace build inputs, envd and storage crates, and Harness environment, browser, MCP, ACP, and process modules. Other Rust changes receive native coverage on the next `main` push that touches Rust inputs. CI dispatch changes, weekly runs, and manual Repository CI runs exercise the full matrix.
+CI covers Linux and Windows. Pull requests add Windows tests for workspace build inputs, envd and storage crates, and Harness environment, browser, MCP, ACP, and process modules. Other Rust changes receive Windows coverage on the next `main` push that touches Rust inputs. CI dispatch changes, weekly runs, and manual Repository CI runs exercise the full matrix. Validate macOS locally as needed.
 
 Scheduled and manual Repository CI runs also publish benchmark measurements in their run summary.
 Benchmark execution does not gate pull requests; the Rust checks compile and lint every bench target.

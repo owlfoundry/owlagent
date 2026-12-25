@@ -35,6 +35,20 @@ use owlagent_storage::{
 };
 use serde_json::{Value, json};
 
+fn memory_agent(
+    name: &str,
+    capability: Arc<FileMemoryCapability>,
+) -> owlagent_harness::Agent<(), String> {
+    HarnessBuilder::new(name)
+        .instructions("stable instructions")
+        .default_dependencies(|| ())
+        .cost_policy(ModelCostPolicy::Disabled)
+        .capability(capability)
+        .text_output()
+        .build()
+        .unwrap()
+}
+
 fn input(id: &str) -> RunInput {
     RunInput {
         key: InputKey {
@@ -246,14 +260,7 @@ async fn reactivation_after_inactive_compaction(online: bool, delete_observed_fi
             store: store.clone(),
         }])
     };
-    let agent = HarnessBuilder::new("memory")
-        .instructions("stable instructions")
-        .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
-        .capability(capability)
-        .text_output()
-        .build()
-        .unwrap();
+    let agent = memory_agent("memory", capability);
     let first = Arc::new(ScriptedModel::from_steps([done()]));
     let host =
         TestHost::new(first.clone()).with_execution(Arc::new(TestExecution::default()), true);
@@ -362,14 +369,7 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
         }])
     };
     let owner = capability.owner().clone();
-    let agent = HarnessBuilder::new("memory")
-        .instructions("stable instructions")
-        .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
-        .capability(capability)
-        .text_output()
-        .build()
-        .unwrap();
+    let agent = memory_agent("memory", capability);
     let create = ("create", json!({"path":"b.md","text":"created"}));
     let model = Arc::new(ScriptedModel::from_steps([
         tools([("view", json!({"path":"moved.md"}))]),
@@ -669,14 +669,7 @@ async fn strict_steering_does_not_reinject_memory_or_change_the_cache_prefix() {
             anthropic_cache: Some(PromptCacheConfig::OFF),
             ..Default::default()
         });
-    let agent = HarnessBuilder::new("steering-memory")
-        .instructions("stable instructions")
-        .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
-        .capability(capability)
-        .text_output()
-        .build()
-        .unwrap();
+    let agent = memory_agent("steering-memory", capability);
     let stream = agent.stream((), input("ordinary"), bindings, RunOverrides::default());
     let steering = stream.steering();
     let task = tokio::spawn(stream.collect());

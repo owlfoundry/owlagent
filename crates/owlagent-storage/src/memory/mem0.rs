@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 
 use super::{
     MemoryEgress,
-    record::{MemoryRecord, RecordMemoryStore, RecordPage, RecordSupport, validate_record_text},
+    record::{
+        MAX_RECORD_PAGE_LIMIT, MAX_RECORD_SEARCH_LIMIT, MemoryRecord, RecordMemoryStore,
+        RecordPage, RecordSupport, validate_record_text,
+    },
 };
 use crate::{StoreError, StoreFuture};
 
@@ -363,7 +366,7 @@ impl RecordMemoryStore for Mem0RecordStore {
 
     fn search<'a>(&'a self, query: &'a str, limit: usize) -> StoreFuture<'a, Vec<MemoryRecord>> {
         Box::pin(async move {
-            if !(1..=20).contains(&limit) || query.trim().is_empty() {
+            if !(1..=MAX_RECORD_SEARCH_LIMIT).contains(&limit) || query.trim().is_empty() {
                 return Err(StoreError::InvalidLimit);
             }
             let path = match self.backend {
@@ -382,7 +385,7 @@ impl RecordMemoryStore for Mem0RecordStore {
 
     fn list<'a>(&'a self, cursor: Option<&'a str>, limit: usize) -> StoreFuture<'a, RecordPage> {
         Box::pin(async move {
-            if !(1..=100).contains(&limit) {
+            if !(1..=MAX_RECORD_PAGE_LIMIT).contains(&limit) {
                 return Err(StoreError::InvalidLimit);
             }
             let mut cursor = cursor.map(|cursor| cursor.split(':'));

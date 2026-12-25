@@ -242,24 +242,13 @@ impl Grammar {
                 .into_iter()
                 .try_for_each(|event| self.expand(event, &mut output))
         })();
-        if result.is_ok() {
-            self.entities.commit();
-            self.steps.commit();
-            self.children.commit();
-            self.lanes.commit();
-            self.runs.commit();
-            self.pending.commit();
-            self.replies.commit();
+        let commit = result.is_ok();
+        macro_rules! settle { ($($field:ident),+) => { $(if commit { self.$field.commit(); } else { self.$field.rollback(); })+ }; }
+        settle!(entities, steps, children, lanes, runs, pending, replies);
+        if commit {
             self.state_before = None;
             self.order_before_snapshot = None;
         } else {
-            self.entities.rollback();
-            self.steps.rollback();
-            self.children.rollback();
-            self.lanes.rollback();
-            self.runs.rollback();
-            self.pending.rollback();
-            self.replies.rollback();
             self.next_call = next_call;
             self.lifecycle = lifecycle;
             self.display_finish = display_finish;

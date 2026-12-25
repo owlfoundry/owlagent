@@ -1630,55 +1630,45 @@ async fn a_local_budget_estimate_cannot_unlock_lossy_compaction() {
 }
 
 #[tokio::test]
-async fn openai_trim_keeps_dynamic_instructions_after_emitted_overlays() {
-    use ContextRetention::{Obsolete, Required};
-    use InstructionStability::{Dynamic, Static};
-    check_responses_trim(
-        "responses",
-        &[
-            ("obsolete", "developer", Static, Obsolete { priority: 0 }),
-            ("request local", "developer", Dynamic, Required),
-            ("retained", "system", Static, Required),
-        ],
-        &["retained", "request local"],
-        2,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn openai_trim_keeps_unemitted_empty_instructions() {
-    use ContextRetention::{Obsolete, Required};
-    use InstructionStability::Static;
-    check_responses_trim(
-        "responses",
-        &[
-            ("", "developer", Static, Required),
-            ("keep", "developer", Static, Required),
-            ("stale", "developer", Static, Obsolete { priority: 0 }),
-        ],
-        &["keep", ""],
-        2,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn openai_trim_uses_emitted_stability_order_across_a_dynamic_separator() {
+async fn openai_trim_follows_emitted_order_and_keeps_unemitted_instructions() {
     use ContextRetention::{Obsolete, Required};
     use InstructionStability::{AppendOnChange, Dynamic, Static};
-    check_responses_trim(
-        "openai-compatible",
-        &[
-            ("obsolete", "developer", Static, Obsolete { priority: 0 }),
-            ("append", "system", AppendOnChange, Required),
-            ("dynamic", "developer", Dynamic, Required),
-            ("static", "system", Static, Required),
-        ],
-        &["static", "append", "dynamic"],
-        3,
-    )
-    .await;
+    let cases: [(&str, &[TrimBlock], &[&str], usize); 3] = [
+        (
+            "responses",
+            &[
+                ("obsolete", "developer", Static, Obsolete { priority: 0 }),
+                ("request local", "developer", Dynamic, Required),
+                ("retained", "system", Static, Required),
+            ],
+            &["retained", "request local"],
+            2,
+        ),
+        (
+            "responses",
+            &[
+                ("", "developer", Static, Required),
+                ("keep", "developer", Static, Required),
+                ("stale", "developer", Static, Obsolete { priority: 0 }),
+            ],
+            &["keep", ""],
+            2,
+        ),
+        (
+            "openai-compatible",
+            &[
+                ("obsolete", "developer", Static, Obsolete { priority: 0 }),
+                ("append", "system", AppendOnChange, Required),
+                ("dynamic", "developer", Dynamic, Required),
+                ("static", "system", Static, Required),
+            ],
+            &["static", "append", "dynamic"],
+            3,
+        ),
+    ];
+    for (api_family, blocks, repaired, max) in cases {
+        check_responses_trim(api_family, blocks, repaired, max).await;
+    }
 }
 
 type TrimBlock = (

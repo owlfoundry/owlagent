@@ -188,3 +188,51 @@ pub(super) fn error(
         disposition: rejection.map_or(DispatchFailure::Uncertain, DispatchFailure::Rejected),
     }
 }
+
+#[cfg(test)]
+#[test]
+fn availability_requires_an_eligible_http_status_and_non_consumption_body() {
+    for (status, expected) in [(429, true), (503, true), (502, false), (504, false)] {
+        let status = StatusCode::from_u16(status).unwrap();
+        for body in [
+            "<!DOCTYPE html><html>Unavailable</html>",
+            "no healthy upstream",
+            "Too Many Requests",
+            r#"{"error":{"code":null,"type":"rate_limit_error"}}"#,
+        ] {
+            let json = serde_json::from_str(body).ok();
+            assert_eq!(
+                http_availability(status, json.as_ref(), body.as_bytes()),
+                expected,
+                "{status} {body}"
+            );
+        }
+    }
+    for body in [
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":3}}}\n\n",
+        "\u{feff} {\"usage\":{\"input_tokens\":3}}",
+        "\u{feff}[{",
+        "unavailable\n  event: response.created",
+        "unavailable\n  id: r",
+        "unavailable\nretry: 1",
+        "unavailable\n  : heartbeat",
+        "{",
+        r#"{"error":{"code":null},"usage":{"input_tokens":3}}"#,
+        r#"{"error":{"code":null},"output":[{"type":"web_search_call","id":"search","status":"completed"}]}"#,
+        r#"{"error":{"code":"invalid_token","details":{"usage":{"input_tokens":3}}}}"#,
+        r#"{"type":"response.web_search_call.completed","output_index":0,"item_id":"ws_1"}"#,
+        r#"{"error":{"details":[{"code":1,"code":2}]}}"#,
+        r#"{"error":{"details":[{"type":"response.in_progress"}]}}"#,
+    ] {
+        let json = serde_json::from_str(body).ok();
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(
+                !http_availability(status, json.as_ref(), body.as_bytes()),
+                "{status} {body}"
+            );
+        }
+    }
+}

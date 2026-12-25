@@ -26,7 +26,6 @@ time.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
-insta.workspace = true
 jsonschema = { version = "0.67", default-features = false }
 owlagent-harness = { workspace = true, features = ["browser", "testing"] }
 owlagent-model = { workspace = true, features = ["testing"] }

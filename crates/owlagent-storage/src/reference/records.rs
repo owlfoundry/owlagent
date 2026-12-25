@@ -9,7 +9,8 @@ use crate::{
     memory::{
         MemoryEgress,
         record::{
-            MemoryRecord, RecordMemoryStore, RecordPage, RecordSupport, validate_record_text,
+            MAX_RECORD_PAGE_LIMIT, MAX_RECORD_SEARCH_LIMIT, MemoryRecord, RecordMemoryStore,
+            RecordPage, RecordSupport, validate_record_text,
         },
     },
 };
@@ -58,7 +59,7 @@ impl RecordMemoryStore for InMemoryRecordStore {
 
     fn search<'a>(&'a self, query: &'a str, limit: usize) -> StoreFuture<'a, Vec<MemoryRecord>> {
         Box::pin(async move {
-            if query.trim().is_empty() || !(1..=20).contains(&limit) {
+            if query.trim().is_empty() || !(1..=MAX_RECORD_SEARCH_LIMIT).contains(&limit) {
                 return Err(StoreError::InvalidLimit);
             }
             let query = terms(query);
@@ -101,7 +102,7 @@ impl RecordMemoryStore for InMemoryRecordStore {
 
     fn list<'a>(&'a self, cursor: Option<&'a str>, limit: usize) -> StoreFuture<'a, RecordPage> {
         Box::pin(async move {
-            if !(1..=100).contains(&limit) {
+            if !(1..=MAX_RECORD_PAGE_LIMIT).contains(&limit) {
                 return Err(StoreError::InvalidLimit);
             }
             let start = if let Some(cursor) = cursor {

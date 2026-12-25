@@ -706,6 +706,33 @@ mod tests {
     }
 
     #[test]
+    fn permanent_error_type_takes_priority_over_missing_or_availability_code() {
+        for (error_type, code, kind) in [
+            ("insufficient_quota", serde_json::Value::Null, Kind::Quota),
+            (
+                "billing_not_active",
+                "unknown-vendor-code".into(),
+                Kind::Billing,
+            ),
+            (
+                "insufficient_quota",
+                "rate_limit_exceeded".into(),
+                Kind::Quota,
+            ),
+        ] {
+            let body = serde_json::json!({"type":"error","error":{"type":error_type,"code":code}});
+            assert_eq!(
+                extract_http_cause(StatusCode::TOO_MANY_REQUESTS, Some(&body)),
+                PrimaryFailureCause::http(429, kind)
+            );
+            assert_eq!(
+                stream_error_cause(&body),
+                Some(PrimaryFailureCause::new(kind))
+            );
+        }
+    }
+
+    #[test]
     fn error_envelope_rejects_structured_provider_evidence_at_any_depth() {
         assert!(non_consumption_envelope(
             br#"{"error":{"type":"authentication_error","message":"expired","content":"diagnostic"}}"#

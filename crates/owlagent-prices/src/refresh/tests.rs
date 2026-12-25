@@ -247,8 +247,35 @@ fn loopback(replies: Vec<Reply>) -> (SocketAddr, thread::JoinHandle<Vec<String>>
     (addr, join)
 }
 
+fn oversized_chunked_response(s: &mut TcpStream) {
+    s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let chunk = [b' '; 16_384];
+    for _ in 0..=http::MAX_BODY / chunk.len() {
+        if write!(s, "{:x}\r\n", chunk.len())
+            .and_then(|()| s.write_all(&chunk))
+            .and_then(|()| s.write_all(b"\r\n"))
+            .is_err()
+        {
+            return;
+        }
+    }
+    let _ = s.write_all(b"0\r\n\r\n");
+}
+
 #[tokio::test]
 async fn http_keeps_the_last_valid_etag_and_snapshot_across_bad_responses() {
+    let expanded = crate::tests::expanding_aliases(170);
+    assert!(expanded.len() < http::MAX_BODY);
+    let mut updater = PriceUpdater::new(CompileOptions::default()).unwrap();
+    // The aliases alone fit. The candidate is rejected before materializing the expanded rules.
+    compile::source(
+        expanded.as_bytes(),
+        DataFormat::V2,
+        &updater.options,
+        &mut Budget::default(),
+    )
+    .unwrap();
     let ok = |etag: &'static str| -> Reply {
         Box::new(move |stream| fixed(stream, "200 OK", etag, SOURCE))
     };
@@ -265,29 +292,14 @@ async fn http_keeps_the_last_valid_etag_and_snapshot_across_bad_responses() {
             )
             .unwrap();
         }),
-        Box::new(|s| {
-            s.write_all(
-                b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
-            )
-            .unwrap();
-            let chunk = [b' '; 16_384];
-            for _ in 0..=http::MAX_BODY / chunk.len() {
-                if write!(s, "{:x}\r\n", chunk.len())
-                    .and_then(|()| s.write_all(&chunk))
-                    .and_then(|()| s.write_all(b"\r\n"))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            let _ = s.write_all(b"0\r\n\r\n");
-        }),
+        Box::new(oversized_chunked_response),
+        Box::new(move |s| fixed(s, "200 OK", "ETag: \"expanded\"\r\n", &expanded)),
+        Box::new(|s| fixed(s, "304 Not Modified", "", "")),
         ok("ETag: \"v2\"\r\n"),
         Box::new(|s| fixed(s, "304 Not Modified", "", "")),
         Box::new(|s| fixed(s, "304 Not Modified", "", "")),
     ]);
     let source = HttpPriceSource::loopback(addr, DataFormat::V2);
-    let mut updater = PriceUpdater::new(CompileOptions::default()).unwrap();
     let initial = updater.snapshot();
     let valid = updater.refresh(&source).await.unwrap();
     assert_ne!(initial.revision, valid.revision);
@@ -309,7 +321,15 @@ async fn http_keeps_the_last_valid_etag_and_snapshot_across_bad_responses() {
             Err(RefreshError::TooLarge)
         ));
     }
+    assert!(matches!(
+        updater.refresh(&source).await,
+        Err(RefreshError::Compile(CompileError::ExpansionLimit))
+    ));
     assert!(Arc::ptr_eq(&valid, &updater.snapshot()));
+    assert!(Arc::ptr_eq(
+        &valid,
+        &updater.refresh(&source).await.unwrap()
+    ));
     assert!(Arc::ptr_eq(
         &valid,
         &updater.refresh(&source).await.unwrap()
@@ -326,12 +346,12 @@ async fn http_keeps_the_last_valid_etag_and_snapshot_across_bad_responses() {
     let requests = server.join().unwrap();
     assert!(!requests[0].contains("if-none-match:"));
     assert!(
-        requests[1..=6]
+        requests[1..=8]
             .iter()
             .all(|r| r.contains("if-none-match: \"v1\""))
     );
-    assert!(requests[7].contains("if-none-match: \"v2\""));
-    assert!(!requests[8].contains("if-none-match:"));
+    assert!(requests[9].contains("if-none-match: \"v2\""));
+    assert!(!requests[10].contains("if-none-match:"));
     assert!(
         requests
             .iter()
@@ -483,41 +503,4 @@ fn live_standard_alias_and_mask_have_precedence_over_bundled_cards() {
             ..
         }
     ));
-}
-
-#[tokio::test]
-async fn expansion_failure_retains_the_published_arc_and_http_validator() {
-    let expanded = crate::tests::expanding_aliases(170);
-    assert!(expanded.len() < http::MAX_BODY);
-    let mut updater = PriceUpdater::new(CompileOptions::default()).unwrap();
-    // The aliases alone fit. The candidate is rejected before materializing the expanded rules.
-    compile::source(
-        expanded.as_bytes(),
-        DataFormat::V2,
-        &updater.options,
-        &mut Budget::default(),
-    )
-    .unwrap();
-    let (addr, server) = loopback(vec![
-        Box::new(|s| fixed(s, "200 OK", "ETag: \"stable\"\r\n", SOURCE)),
-        Box::new(move |s| fixed(s, "200 OK", "ETag: \"expanded\"\r\n", &expanded)),
-        Box::new(|s| fixed(s, "304 Not Modified", "", "")),
-    ]);
-    let source = HttpPriceSource::loopback(addr, DataFormat::V2);
-    let valid = updater.refresh(&source).await.unwrap();
-    assert!(matches!(
-        updater.refresh(&source).await,
-        Err(RefreshError::Compile(CompileError::ExpansionLimit))
-    ));
-    assert!(Arc::ptr_eq(&valid, &updater.snapshot()));
-    assert!(Arc::ptr_eq(
-        &valid,
-        &updater.refresh(&source).await.unwrap()
-    ));
-    let requests = server.join().unwrap();
-    assert!(
-        requests[1..]
-            .iter()
-            .all(|request| request.contains("if-none-match: \"stable\""))
-    );
 }
