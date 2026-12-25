@@ -405,15 +405,20 @@ fn validate_tool(item: &Item, grammar: &Grammar) -> Result<(), DisplayError> {
     let closed_owner = grammar.owner_is_closed(&item.owner);
     let pending = grammar.pending_call(id);
     let reply = grammar.tool_reply(id);
-    let expected = if let Some((message, failed)) = reply {
+    let expected = if let Some((message, evidence)) = reply {
         if !matches!(item.data.get("result_message_id"), Some(ItemValue::Inline(id)) if id == message)
             || !item.data.contains_key("result")
+            || item.data.get("result_outcome")
+                != evidence.outcome.map(super::fold::outcome_value).as_ref()
         {
             return Err(DisplayError::Cut("tool result differs from accepted reply"));
         }
-        super::fold::reply_status(failed)
+        super::fold::reply_status(evidence)
     } else {
-        if item.data.contains_key("result") || item.data.contains_key("result_message_id") {
+        if item.data.contains_key("result")
+            || item.data.contains_key("result_message_id")
+            || item.data.contains_key("result_outcome")
+        {
             return Err(DisplayError::Cut("tool has no accepted reply"));
         }
         if closed_owner {

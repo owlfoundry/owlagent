@@ -190,6 +190,11 @@ before accepting content. Readers have no `END_ACK`. Use the close method matchi
 | Computer observation  | `computer.close_observation`   | Image verified; geometry expires separately |
 | Live screen           | `computer.close_screen_stream` | Capture stopped and reader released         |
 
+A managed reader binds to its issuing Session epoch and open method. `computer.zoom` and
+`computer.observe` use separate negotiated opens and share `computer.close_observation` for
+verified completion. The carrier reclaims a failed attachment using the issuing resource's
+scoped RESET or DELETE; it does not accept a partial image through the finite close method.
+
 The [screen stream][computer] carries `ESF1` records. A record can cross EIPD chunks or HTTP
 body boundaries; one chunk can contain parts of several frames. Bound each header and JPEG,
 check frame sequence and geometry, and reject partial trailing records. Credit tracks bytes.

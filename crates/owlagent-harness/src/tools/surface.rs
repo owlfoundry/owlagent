@@ -116,7 +116,7 @@ impl PreparedSurface {
                 if delivery == ExternalDelivery::Asynchronous && !execution.external {
                     return Err(binding("external_execution_binding_required"));
                 }
-            } else if !execution.local {
+            } else if !execution.local && !candidate.tool.is_live_overlay() {
                 return Err(binding("tool_execution_binding_required"));
             }
             let index = surface.targets.len();

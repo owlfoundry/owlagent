@@ -667,7 +667,7 @@ impl EnteredRun {
     pub(super) fn set_realtime_response(
         &mut self,
         fence: Option<CancellationToken>,
-        desktop: Option<std::sync::Arc<super::realtime::DesktopDispatch>>,
+        desktop: Option<crate::realtime::desktop::ControlScope>,
     ) {
         self.0.live.realtime_fence = fence;
         self.0.live.realtime_desktop = desktop;

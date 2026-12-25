@@ -15,7 +15,8 @@ use owlagent_envd_client::{
     inventory::{Capabilities, METHODS},
     protocol::{EncodedBytes, decode_request, request_digest},
     session::{
-        Acquisition, AcquisitionStore, Cleanup, Device, DeviceIdentity, Recovery, SessionPolicy,
+        Acquire, Acquisition, AcquisitionStore, Cleanup, Device, DeviceIdentity, Recovery,
+        SessionPolicy,
     },
     transport::{Config, stdio},
 };
@@ -40,6 +41,8 @@ const SESSION: &str = "session-a";
 const CLOCK: &str = "2026-12-24T00:00:00Z";
 const FRAME: usize = 131_072;
 const FILE: &[u8] = b"wire bytes";
+const DESKTOP_JPEG: &[u8] = include_bytes!("../fixtures/desktop.jpg");
+const DESKTOP_ESF1: &[u8] = include_bytes!("../fixtures/desktop.esf1");
 const RUNNING_STDOUT_BYTES: usize = 32 * 1024;
 const SUCCEEDED: EffectDisposition = EffectDisposition::Terminal {
     outcome: TerminalEffectOutcome::Succeeded,
@@ -143,6 +146,17 @@ impl WaitStep {
     };
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DesktopReply {
+    #[default]
+    Normal,
+    Lost,
+    Disconnect,
+    ExplicitNoScroll,
+    CorruptDigest,
+    WithoutZoom,
+}
+
 #[derive(Clone, Copy)]
 struct Scenario {
     cwd: Cwd,
@@ -155,6 +169,7 @@ struct Scenario {
     transfer_ceiling: usize,
     range_event: RangeEvent,
     wait_steps: &'static [WaitStep],
+    desktop: DesktopReply,
 }
 
 impl Default for Scenario {
@@ -170,6 +185,7 @@ impl Default for Scenario {
             transfer_ceiling: 10_000_000,
             range_event: RangeEvent::None,
             wait_steps: &[],
+            desktop: DesktopReply::Normal,
         }
     }
 }
@@ -275,7 +291,7 @@ fn descriptor(settings: Scenario, session: bool) -> Value {
     let (style, _, _, path) = settings.cwd.layout();
     let mut value = json!({
         "device_id":ID, "generation":7, "path_style": style, "directory_discovery":false,
-        "available_methods":METHODS.iter().map(|method| method.name).collect::<Vec<_>>(),
+        "available_methods":METHODS.iter().map(|method| method.name).filter(|name| settings.desktop != DesktopReply::WithoutZoom || *name != "computer.zoom").collect::<Vec<_>>(),
         "lifecycle":{"idle_timeout_ms":20000},
         "boundary":{"sandbox":{"mode":"disabled"},"egress":"inherit", "privilege_gain_blocked":false,
             "backend":"native", "policy_digest":"0".repeat(64)},
@@ -314,6 +330,9 @@ fn proof(request: &Value, outcome: &str, stage: &str) -> Value {
         }
         "file.commit_writer" => {
             Some("d7aa55f56a8313ba830a94ffde564406a8b2ab483808b3648ea000fdf4176fdc")
+        }
+        "computer.click" => {
+            Some("ab11adb4de9bd5eef4614a01c24a76ea0f94e112f21cdfcc9acfad6419c8f51c")
         }
         "process.signal" if request["params"]["signal"] == "interrupt" => {
             Some("74b8643e1d95a7cb144cd6de7dfa06b6f2d2106d651a9af0f865723408c6d8a4")
@@ -358,6 +377,7 @@ async fn serve(
 ) {
     let mut start_request = Value::Null;
     let mut commit = Value::Null;
+    let mut desktop_input = Value::Null;
     let mut running = settings.start == Start::Running;
     let length = if running { RUNNING_STDOUT_BYTES } else { 3 };
     let mut reader = 0;
@@ -443,6 +463,58 @@ async fn serve(
             "session.keepalive" => json!({"alive":true}),
             "session.detach" => json!({"detached":true}),
             "file.stat" => json!({"info":file_info(&p["path"])}),
+            "computer.describe" => {
+                let mut description = json!({"targets":[],"observe_ready":true,"input_ready":true});
+                if settings.desktop == DesktopReply::ExplicitNoScroll {
+                    description["scroll_units"] = json!([]);
+                }
+                description
+            }
+            "computer.observe" => {
+                assert_eq!(p["target_id"], "display-a");
+                range = DESKTOP_JPEG;
+                json!({"reader":"observation-reader","size_bytes":range.len(),"expires_at":CLOCK,
+                    "observation":{"observation_id":"native-observation","target_id":"display-a","width":20,"height":10,"mime_type":"image/jpeg","captured_at":CLOCK}})
+            }
+            "computer.zoom" => {
+                assert_eq!(p["observation_id"], "native-observation");
+                range = DESKTOP_JPEG;
+                json!({"reader":"zoom-reader","size_bytes":range.len(),"expires_at":CLOCK,
+                    "image":{"source_observation_id":"native-observation","target_id":"display-a","source_width":20,"source_height":10,"image_width":20,"image_height":10,"region":p["region"],"mime_type":"image/jpeg","captured_at":CLOCK}})
+            }
+            "computer.close_observation" => {
+                assert!(matches!(
+                    p["reader"].as_str(),
+                    Some("observation-reader" | "zoom-reader")
+                ));
+                let digest = if settings.desktop == DesktopReply::CorruptDigest {
+                    "0".repeat(64)
+                } else {
+                    hex::encode(Sha256::digest(range))
+                };
+                json!({"completion":{"produced_bytes":range.len(),"digest":{"algorithm":"sha256","value":digest}}})
+            }
+            "computer.open_screen_stream" => {
+                assert_eq!(p["target_id"], "display-a");
+                range = DESKTOP_ESF1;
+                json!({"reader":"screen-reader","target_id":"display-a","display_width":200,"display_height":100,"mime_type":"image/jpeg"})
+            }
+            "computer.close_screen_stream" => {
+                assert_eq!(p["reader"], "screen-reader");
+                json!({"closed":true})
+            }
+            "computer.click" => {
+                assert_eq!(p["observation_id"], "native-observation");
+                assert_eq!(p["point"], json!({"x":3,"y":2}));
+                assert!(p.get("count").is_none());
+                desktop_input = request.clone();
+                match settings.desktop {
+                    DesktopReply::Disconnect => return,
+                    DesktopReply::Lost => continue,
+                    _ => (),
+                }
+                json!({"receipt":proof(&request,"succeeded","completed"),"effect":"executed","input_cleanup_complete":true})
+            }
             "file.open_reader" => {
                 reader += 1;
                 let contents = if reader > 1 && settings.range_event == RangeEvent::Grow {
@@ -544,7 +616,9 @@ async fn serve(
                 json!({"process":settings.process(false,length),"receipt":proof(&start_request,"succeeded","exec_confirmed")})
             }
             "receipt.get" => {
-                let (original, outcome, stage) = if !commit.is_null() {
+                let (original, outcome, stage) = if !desktop_input.is_null() {
+                    (&desktop_input, "succeeded", "completed")
+                } else if !commit.is_null() {
                     (&commit, "succeeded", "completed")
                 } else if settings.start == Start::ErrorResourceOnResolve {
                     (&start_request, "cancelled", "completed")
@@ -720,6 +794,10 @@ impl Fixture {
     }
 
     fn mount(&self, actions: &[Action], commands: bool) -> EnvironmentMount {
+        self.envd_mount(actions, commands).0
+    }
+
+    fn envd_mount(&self, actions: &[Action], commands: bool) -> (EnvironmentMount, Arc<Envd>) {
         let (style, _, root, _) = self.scenario.cwd.layout();
         let target = TargetEvidence {
             namespace: "envd".into(),
@@ -777,18 +855,22 @@ impl Fixture {
         )
         .unwrap();
         let allowed = self.allowed.clone();
-        EnvironmentMount {
-            alias: "remote".into(),
-            working_directory: None,
-            ceiling: actions,
-            binding: EnvironmentBinding {
-                target,
-                configuration_revision: "config".into(),
-                authority_revision: "auth".into(),
-                authority: Arc::new(move |_| allowed.load(SeqCst)),
+        let source = Arc::new(source);
+        (
+            EnvironmentMount {
+                alias: "remote".into(),
+                working_directory: None,
+                ceiling: actions,
+                binding: EnvironmentBinding {
+                    target,
+                    configuration_revision: "config".into(),
+                    authority_revision: "auth".into(),
+                    authority: Arc::new(move |_| allowed.load(SeqCst)),
+                },
+                source: source.clone(),
             },
-            source: Arc::new(source),
-        }
+            source,
+        )
     }
 
     fn requests(&self, method: &str) -> Vec<Value> {
@@ -1959,4 +2041,346 @@ async fn loopback_cancel_after_reader_attach_awaits_one_reset_and_closes_cleanly
     assert_eq!(fixture.requests("file.close_reader"), [] as [Value; 0]);
     execution.close().await.unwrap();
     assert_eq!(fixture.requests("session.detach").len(), 1);
+}
+
+#[tokio::test]
+async fn loopback_native_desktop_images_and_terminal_input_proof() {
+    use crate::environment::desktop::{Button, ComputerInput, InputPermit, Point, Region};
+
+    for lost_desktop_reply in [false, true] {
+        let fixture = Fixture::new(Scenario {
+            desktop: if lost_desktop_reply {
+                DesktopReply::Lost
+            } else {
+                DesktopReply::Normal
+            },
+            ..Scenario::default()
+        })
+        .await;
+        let execution = fixture
+            .execution(&[
+                Action::ComputerObserve,
+                Action::ComputerZoom,
+                Action::ComputerClick,
+            ])
+            .await;
+        let cancel = CancellationToken::new();
+        let observed = execution
+            .observe_computer(Some("display-a"), 1280, cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(observed.image.jpeg, DESKTOP_JPEG);
+        assert_eq!(observed.anchor.image_size, [20, 10]);
+        assert_eq!(observed.anchor.native, None);
+        let zoom = execution
+            .zoom_computer(
+                &observed.anchor,
+                Region {
+                    left: 0,
+                    top: 0,
+                    right: 20,
+                    bottom: 10,
+                },
+                1280,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zoom.jpeg, DESKTOP_JPEG);
+        assert_eq!(fixture.requests("computer.close_observation").len(), 2);
+        let operation = OperationId::new("desktop-operation");
+        let input = ComputerInput::Click {
+            point: Point { x: 3, y: 2 },
+            button: Button::Left,
+            count: 1,
+        };
+        let permit = InputPermit::new(|send| send());
+        let receipt = execution
+            .input_computer(Some(&observed.anchor), &input, &operation, permit, cancel)
+            .await
+            .unwrap();
+        assert_eq!(receipt.receipt.operation_id, operation);
+        assert_eq!(receipt.succeeded(), !lost_desktop_reply);
+        assert_eq!(receipt.input_uncertain(), lost_desktop_reply);
+        assert_eq!(fixture.requests("computer.click").len(), 1);
+        let queries = fixture.requests("receipt.get");
+        assert_eq!(queries.len(), usize::from(lost_desktop_reply));
+        if let Some(query) = queries.first() {
+            assert_eq!(query["params"]["operation_id"], "desktop-operation");
+        }
+        execution.close().await.unwrap();
+        fixture.unique_operations();
+    }
+}
+
+#[tokio::test]
+async fn loopback_desktop_receipt_survives_exact_reattach_without_replay() {
+    use owlagent_envd_client::protocol::ReceiptOutcome;
+
+    let scenario = Scenario {
+        desktop: DesktopReply::Disconnect,
+        ..Scenario::default()
+    };
+    let fixture = Fixture::new(scenario).await;
+    let (mount, source) =
+        fixture.envd_mount(&[Action::ComputerObserve, Action::ComputerClick], true);
+    let cancel = CancellationToken::new();
+    let execution = mount
+        .source
+        .ensure_ready(None, cancel.clone())
+        .await
+        .unwrap()
+        .open(cancel.clone())
+        .await
+        .unwrap();
+    let operation = OperationId::new("disconnected-click");
+    click_before_disconnect(execution.as_ref(), &operation, cancel).await;
+    let mut original = fixture.requests("computer.click");
+    assert_eq!(original.len(), 1);
+    assert_eq!(fixture.requests("receipt.get"), [] as [Value; 0]);
+    let original = original.pop().unwrap();
+    let expected_digest = request_digest("computer.click", original["params"].clone()).unwrap();
+    let (local, remote) = tokio::io::duplex(128 * 1024);
+    let (read, write) = tokio::io::split(local);
+    let client = stdio::bind(read, write, Config::default()).unwrap();
+    let peer = tokio::spawn(serve_desktop_reattach(remote, scenario, original));
+    let device = Device::initialize(
+        client,
+        fixture.device.identity().clone(),
+        Capabilities::all(),
+    )
+    .await
+    .unwrap();
+    let state = fixture.store.0.lock().unwrap().clone();
+    let session = device
+        .acquire(
+            &SessionPolicy {
+                path_style: "posix".into(),
+                configuration: json!({"commands":true}),
+                required_methods: vec!["file.stat".into()],
+                check: Arc::new(|_| true),
+            },
+            Recovery {
+                state,
+                close: Cleanup::Detach,
+                store: fixture.store.clone(),
+            },
+            Acquire::Exact,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        source
+            .reconcile_computer_receipt(&session, &operation)
+            .await,
+        Err(EnvironmentError::UnknownEffect)
+    ));
+    let receipt = source
+        .reconcile_computer_receipt(&session, &operation)
+        .await
+        .unwrap();
+    assert_eq!(receipt.operation_id, operation);
+    assert_eq!(receipt.method, "computer.click");
+    assert_eq!(receipt.request_digest, expected_digest);
+    assert_eq!(receipt.outcome, Some(ReceiptOutcome::Succeeded));
+    source
+        .acknowledge_computer_cleanup(&session, &receipt)
+        .unwrap();
+    assert!(matches!(
+        source
+            .reconcile_computer_receipt(&session, &operation)
+            .await,
+        Err(EnvironmentError::UnknownEffect)
+    ));
+    session.close().await.unwrap();
+    peer.await.unwrap();
+    assert_eq!(fixture.requests("computer.click").len(), 1);
+}
+
+async fn click_before_disconnect(
+    execution: &dyn EnvironmentExecution,
+    operation: &OperationId,
+    cancel: CancellationToken,
+) {
+    use crate::environment::desktop::{
+        Button, ComputerActionResult, ComputerInput, InputPermit, Point,
+    };
+
+    let observed = execution
+        .observe_computer(Some("display-a"), 1280, cancel.clone())
+        .await
+        .unwrap();
+    let input = ComputerInput::Click {
+        point: Point { x: 3, y: 2 },
+        button: Button::Left,
+        count: 1,
+    };
+    let result = execution
+        .input_computer(
+            Some(&observed.anchor),
+            &input,
+            operation,
+            InputPermit::new(|send| send()),
+            cancel,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(EnvironmentError::UnknownEffect))
+            || result
+                .as_ref()
+                .is_ok_and(ComputerActionResult::input_uncertain)
+    );
+}
+
+async fn serve_desktop_reattach(
+    remote: tokio::io::DuplexStream,
+    scenario: Scenario,
+    original: Value,
+) {
+    let (read, writer) = tokio::io::split(remote);
+    let mut wire = Wire {
+        reader: BufReader::new(read),
+        writer,
+    };
+    let mut queries = 0;
+    let mut attached = descriptor(scenario, true);
+    attached["owner_epoch"] = json!(2);
+    while let Some((false, data)) = wire.packet().await {
+        decode_request(&data, 1 << 20).unwrap();
+        let request: Value = serde_json::from_slice(&data).unwrap();
+        let method = request["method"].as_str().unwrap();
+        if method != "initialize" {
+            assert_eq!(request["eip_session"], SESSION);
+            assert_eq!(request["eip_owner_epoch"], 2);
+        }
+        let result = match method {
+            "initialize" => {
+                json!({"server":{"name":"a13n-envd","version":"1.1.0"},"descriptor":descriptor(scenario,false)})
+            }
+            "session.attach" => json!({"descriptor":attached}),
+            "environment.readiness" => {
+                json!({"ready":true,"device_id":ID,"generation":7,"session_id":SESSION})
+            }
+            "receipt.get" => {
+                assert_eq!(request["params"]["operation_id"], "disconnected-click");
+                let mut receipt = proof(&original, "succeeded", "completed");
+                if queries == 0 {
+                    receipt["request_digest"] = json!("0".repeat(64));
+                }
+                queries += 1;
+                json!({"receipt":receipt})
+            }
+            "session.detach" => json!({"detached":true}),
+            other => panic!("unexpected reattach request: {other}"),
+        };
+        wire.reply(&request, "result", result).await;
+        if method == "session.detach" {
+            break;
+        }
+    }
+    assert_eq!(queries, 2);
+}
+
+#[tokio::test]
+async fn loopback_desktop_distinguishes_omitted_and_empty_scroll_units() {
+    use crate::environment::desktop::ScrollUnit;
+    for (desktop, expected) in [
+        (DesktopReply::Normal, vec![ScrollUnit::Pixels]),
+        (DesktopReply::ExplicitNoScroll, vec![]),
+    ] {
+        let fixture = Fixture::new(Scenario {
+            desktop,
+            ..Scenario::default()
+        })
+        .await;
+        let execution = fixture.execution(&[Action::ComputerDescribe]).await;
+        let description = execution
+            .describe_computer(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(description.scroll_units, expected);
+        execution.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn loopback_desktop_checks_image_integrity_and_negotiated_zoom() {
+    for desktop in [DesktopReply::CorruptDigest, DesktopReply::WithoutZoom] {
+        let fixture = Fixture::new(Scenario {
+            desktop,
+            ..Scenario::default()
+        })
+        .await;
+        let execution = fixture
+            .execution(&[Action::ComputerObserve, Action::ComputerZoom])
+            .await;
+        let observed = execution
+            .observe_computer(Some("display-a"), 1280, CancellationToken::new())
+            .await;
+        if desktop == DesktopReply::CorruptDigest {
+            assert!(matches!(observed, Err(EnvironmentError::Io)));
+        } else {
+            assert!(
+                !execution
+                    .descriptor()
+                    .actions
+                    .contains(&Action::ComputerZoom)
+            );
+            assert!(matches!(
+                execution
+                    .zoom_computer(
+                        &observed.unwrap().anchor,
+                        crate::environment::desktop::Region {
+                            left: 0,
+                            top: 0,
+                            right: 20,
+                            bottom: 10
+                        },
+                        1280,
+                        CancellationToken::new()
+                    )
+                    .await,
+                Err(EnvironmentError::Unsupported)
+            ));
+            assert_eq!(fixture.requests("computer.zoom"), [] as [Value; 0]);
+        }
+        assert_eq!(fixture.requests("computer.close_observation").len(), 1);
+        execution.close().await.unwrap();
+    }
+}
+
+#[cfg(feature = "realtime")]
+#[tokio::test]
+async fn loopback_esf1_frames_close_their_original_screen_reader() {
+    use crate::environment::desktop::{FrameGeometry, ScreenCapture};
+
+    let fixture = Fixture::new(Scenario::default()).await;
+    let execution = fixture.execution(&[Action::ComputerObserve]).await;
+    let cancel = CancellationToken::new();
+    let mut stream = execution
+        .open_screen_stream(
+            "display-a",
+            ScreenCapture {
+                max_fps: 1,
+                max_long_edge: 1280,
+                suppress_unchanged: true,
+            },
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let frame = stream.next(cancel).await.unwrap().unwrap();
+    assert_eq!(frame.jpeg, DESKTOP_JPEG);
+    assert_eq!(frame.geometry.image_size, [20, 10]);
+    assert!(matches!(
+        frame.geometry.evidence,
+        FrameGeometry::Envd { .. }
+    ));
+    stream.close().await.unwrap();
+    assert_eq!(
+        fixture.requests("computer.close_screen_stream")[0]["params"]["reader"],
+        "screen-reader"
+    );
+    execution.close().await.unwrap();
 }

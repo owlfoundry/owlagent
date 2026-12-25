@@ -1743,8 +1743,15 @@ impl RunDriver {
         ),
         SafeFailure,
     > {
-        self.prepare_surface_with(run, step, Vec::new(), false)
-            .await
+        self.prepare_surface_with(
+            run,
+            step,
+            Vec::new(),
+            false,
+            #[cfg(feature = "realtime")]
+            None,
+        )
+        .await
     }
 
     pub(super) async fn prepare_surface_with(
@@ -1753,6 +1760,7 @@ impl RunDriver {
         step: &StepFacts,
         extra: Vec<crate::tools::surface::Candidate>,
         realtime: bool,
+        #[cfg(feature = "realtime")] desktop: Option<&crate::realtime::DesktopController>,
     ) -> Result<
         (
             Arc<PreparedSurface>,
@@ -1765,6 +1773,27 @@ impl RunDriver {
         candidates.extend(extra);
         if realtime {
             candidates.retain(|candidate| {
+                #[cfg(feature = "realtime")]
+                if candidate.tool.computer_coordinates().is_some() {
+                    return desktop
+                        .zip(run.live().environment_for(&candidate.owner).as_ref())
+                        .is_some_and(|(desktop, environment)| {
+                            if let Some(facet) = candidate.tool.accessibility_facet() {
+                                facet
+                                    .actions()
+                                    .any(|action| desktop.offers(environment, action))
+                            } else {
+                                candidate
+                                    .tool
+                                    .environment_action()
+                                    .is_some_and(|action| desktop.offers(environment, action))
+                            }
+                        });
+                }
+                #[cfg(feature = "codeact")]
+                if candidate.tool.codeact_runner().is_some() {
+                    return true; // A realtime runner remains foreground regardless of its ordinary retention option.
+                }
                 candidate.tool.declaration.release_after.is_none()
                     && candidate.tool.external_contract().is_none()
             });

@@ -9,8 +9,9 @@ use std::{
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use owlagent_core::{
-    CallArguments, CallDisposition, CallKey, Content, EffectDisposition, ErrorKind, Message,
-    RequestPart, ResponseId, ResponsePart, SafeFailure, ToolCallPart,
+    BytesValue, CallArguments, CallDisposition, CallKey, Content, EffectDisposition, ErrorKind,
+    MediaSource, Message, RequestPart, ResponseId, ResponsePart, SafeFailure, ToolCallPart,
+    ToolReturnPart,
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
@@ -20,7 +21,8 @@ use owlagent_model::{
     realtime::{
         CodexLiveModel, InputReceipt, LiveCall, OutputMode, OutputPart, Playback, RealtimeBinding,
         RealtimeClose, RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput,
-        RealtimeSession, ResponseEnd, ResponseOutcome, ResultDelivery,
+        RealtimeResultImage, RealtimeSession, RealtimeToolResult, ResponseEnd, ResponseOutcome,
+        ResultDelivery,
     },
 };
 use serde_json::{Value, json};
@@ -28,7 +30,7 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    AttemptFacts, EnteredRun, HarnessObservation, HarnessRunEvent, HarnessRunResult,
+    AttemptFacts, ContextData, EnteredRun, HarnessObservation, HarnessRunEvent, HarnessRunResult,
     HarnessRunStream, ModelRequestFacts, ModelResponseFacts, RunDisposition, StepFacts,
     StreamTruncated,
     bindings::{
@@ -41,23 +43,126 @@ use super::{
 use crate::{
     capability::CapabilityId,
     composition::AcceptedOutput,
-    environment::Environment,
+    environment::{Action, Environment},
     failure,
     realtime::{
-        DesktopController, DesktopError, InputBatch, LiveDesktopConfig, OverlayUpdate,
-        desktop::{InputBasis, Stamp},
+        DesktopController, DesktopError, LiveDesktopConfig, OverlayUpdate, desktop::ControlScope,
     },
     steering::Phase,
     tools::{
-        OrderingPolicy, ToolDeclaration, ToolSource,
-        registration::{RegisteredTool, ToolResult},
-        surface::{Candidate, NATIVE_OWNER, PreparedSurface, identity},
+        PermissionMode, Tool, ToolDeclaration, ToolSource,
+        registration::{RegisteredTool, ValidatedInvocation},
+        surface::{Candidate, NATIVE_OWNER, PreparedSurface, Target, identity},
     },
     usage::{GenerationAccounting, RECORD_RESERVATION, UsageRecoveryHandle},
 };
 
 const OVERLAY: &str = "overlay_set";
-const BATCH: &str = "computer_batch";
+
+fn live_tool_result(
+    reply: &ToolReturnPart,
+    computer: bool,
+    browser: bool,
+) -> Result<(RealtimeToolResult, Option<Action>), SafeFailure> {
+    let mut images = Vec::new();
+    let mut text = Vec::new();
+    let mut geometry = None;
+    let mut desktop_action = None;
+    for part in &reply.content {
+        match part {
+            Content::Text(_) => {
+                geometry = None;
+                text.push(part.clone());
+            }
+            Content::Structured { role, value } => {
+                geometry = value
+                    .get("screenshot")
+                    .and_then(Value::as_str)
+                    .and_then(|id| {
+                        if computer && role == "computer" {
+                            // Trusted Computer geometry, also retained through CodeAct.
+                            let action = if value.get("source_observation_id").is_some() {
+                                Action::ComputerZoom
+                            } else {
+                                Action::ComputerObserve
+                            };
+                            Some((id, Some(action)))
+                        } else if browser && role == "browser" {
+                            Some((id, None))
+                        } else {
+                            None
+                        }
+                    });
+                text.push(part.clone());
+            }
+            Content::Image {
+                media_type,
+                source: MediaSource::Bytes(BytesValue::Inline(bytes)),
+                ..
+            } if reply.disposition == CallDisposition::Returned
+                && media_type == "image/jpeg"
+                && !bytes.is_empty() =>
+            {
+                let (id, action) = geometry
+                    .take()
+                    .ok_or_else(|| live_error("realtime_result_media_unsupported"))?;
+                if action == Some(Action::ComputerZoom) || desktop_action.is_none() {
+                    desktop_action = action;
+                }
+                images.push(RealtimeResultImage {
+                    id: id.into(),
+                    mime: media_type.clone(),
+                    bytes: bytes.clone(),
+                });
+            }
+            _ => return Err(live_error("realtime_result_media_unsupported")),
+        }
+    }
+    let output = serde_json::to_string(&ToolReturnPart {
+        call: reply.call.clone(),
+        disposition: reply.disposition.clone(),
+        content: text,
+        annotations: reply.annotations.clone(),
+    })
+    .map_err(|_| live_error("realtime_result_invalid"))?;
+    Ok((RealtimeToolResult { output, images }, desktop_action))
+}
+
+fn commit_desktop_supplement(
+    scope: Option<&ControlScope>,
+    environment: Option<&Environment>,
+    action: Action,
+    current: impl FnOnce() -> bool,
+    write: impl FnOnce(),
+) {
+    let (Some(scope), Some(environment)) = (scope, environment) else {
+        return;
+    };
+    let Some(share) = &scope.share else {
+        return;
+    };
+    let actions: &[Action] = if action == Action::ComputerZoom {
+        &[Action::ComputerObserve, Action::ComputerZoom]
+    } else {
+        &[Action::ComputerObserve]
+    };
+    let _ = environment.commit_desktop_supplement(
+        share.mount,
+        actions,
+        || {
+            actions
+                .iter()
+                .all(|action| scope.check(*action, false).is_ok())
+                && current()
+        },
+        || {
+            scope.commit(action, false, || {
+                write();
+                Ok(())
+            })
+        },
+    );
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveOutput {
@@ -142,8 +247,7 @@ struct Current {
     response: ResponseId,
     fence: CancellationToken,
     steering: CancellationToken,
-    stamp: Option<Stamp>,
-    basis: Option<InputBasis>,
+    desktop: Option<ControlScope>,
 }
 
 #[derive(Clone)]
@@ -259,13 +363,12 @@ impl LiveControl {
         if self.closing.is_cancelled() {
             return None;
         }
-        let desktop = self.desktop.as_ref().map(DesktopController::response_basis);
+        let desktop = self.desktop.as_ref().map(DesktopController::scope);
         let current = Current {
             response,
             fence: steering.child_token(),
             steering,
-            stamp: desktop.as_ref().map(|(stamp, _)| *stamp),
-            basis: desktop.and_then(|(_, basis)| basis),
+            desktop,
         };
         *slot = Some(current.clone());
         Some(current)
@@ -418,7 +521,6 @@ struct LiveHooks {
 struct LiveDeclaration {
     instructions: String,
     tools: Vec<ToolSchemaSpec>,
-    overlay: bool,
 }
 
 impl RunDriver {
@@ -615,16 +717,18 @@ impl RunDriver {
     ) -> Result<(Arc<PreparedSurface>, LiveDeclaration), SafeFailure> {
         let live = entered.live().clone();
         let desktop = start.control.desktop.as_ref();
-        let extra = if desktop
-            .zip(desktop_environment(&live).as_ref())
-            .is_some_and(|(desktop, env)| desktop.control_offered(env))
-        {
-            vec![batch_tool()]
-        } else {
-            Vec::new()
-        };
+        let extras = (desktop.is_some()
+            && self.definition.0.permissions.resolve(
+                &identity(&ToolSource::Native, OVERLAY, None)?,
+                PermissionMode::Allow,
+            ) == PermissionMode::Allow
+            && live.check_grant(&desktop_owner(), OVERLAY)
+            && start.model.profile().capabilities.function_tools == owlagent_model::Support::Yes)
+            .then(overlay_candidate)
+            .into_iter()
+            .collect();
         let (surface, _, _) = self
-            .prepare_surface_with(entered, step, extra, true)
+            .prepare_surface_with(entered, step, extras, true, desktop)
             .await?;
         let snapshot = self
             .request_snapshot(entered, step, &surface, false)
@@ -636,16 +740,20 @@ impl RunDriver {
             }
             instructions.push(block.text);
         }
-        if !snapshot.data.is_empty() {
+        if snapshot
+            .data
+            .iter()
+            .any(|data| !matches!(data, ContextData::WorkspaceOutline { .. }))
+        {
             return Err(live_error("realtime_context_data_unsupported"));
         }
-        let mut tools = surface
+        let tools = surface
             .tools()
             .iter()
             .filter(|tool| {
                 matches!(tool.kind, ToolKind::Function | ToolKind::NonStrictFunction)
                     && surface.direct(&tool.name).is_some_and(|target| {
-                        if target.candidate.tool.is_desktop_batch() {
+                        if target.candidate.tool.computer_coordinates().is_some() {
                             super::pipeline::passive_grant(&live, target)
                         } else {
                             super::pipeline::passive_authority(
@@ -658,25 +766,35 @@ impl RunDriver {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let overlay = desktop.is_some()
-            && self.definition.0.permissions.resolve(
-                &identity(&ToolSource::Native, OVERLAY, None)?,
-                crate::tools::PermissionMode::Allow,
-            ) == crate::tools::PermissionMode::Allow
-            && live.check_grant(&desktop_owner(), OVERLAY)
-            && start.model.profile().capabilities.function_tools == owlagent_model::Support::Yes;
-        if overlay {
-            if tools.iter().any(|tool| tool.name == OVERLAY) {
-                return Err(live_error("realtime_tool_name_conflict"));
-            }
-            tools.push(overlay_tool());
+        // Project aliases directly from the scoped Environment, not from contributor text.
+        let alias_outline = tools
+            .iter()
+            .filter_map(|tool| {
+                let target = surface.direct(&tool.name)?;
+                let view = live.environment_for(&target.candidate.owner)?;
+                let outline = view.outline();
+                Some((
+                    target.candidate.owner.as_str().to_owned(),
+                    outline
+                        .mounts
+                        .into_iter()
+                        .map(|mount| (mount.alias, mount.default))
+                        .collect::<BTreeMap<_, _>>(),
+                ))
+            })
+            .filter(|(_, aliases)| !aliases.is_empty())
+            .collect::<BTreeMap<_, _>>();
+        if !alias_outline.is_empty() {
+            instructions.push(format!(
+                "Available Environment aliases by tool owner (true marks a default): {}",
+                json!(alias_outline)
+            ));
         }
         Ok((
             surface,
             LiveDeclaration {
                 instructions: instructions.join("\n\n"),
                 tools,
-                overlay,
             },
         ))
     }
@@ -819,10 +937,7 @@ impl RunDriver {
                         #[cfg(feature = "otel")]
                         drop(response.hooks.dispatch.take());
                         self.settle_live_usage(&live, &outcome.evidence, false);
-                        let dispatch = response.current.basis.clone().and_then(|basis| Some(Arc::new(DesktopDispatch {
-                            desktop: desktop.clone()?, environment: environment.clone()?, model: handle.clone(), basis,
-                        })));
-                        entered.set_realtime_response(Some(response.current.fence.clone()), dispatch);
+                        entered.set_realtime_response(Some(response.current.fence.clone()), response.current.desktop.clone());
                         let completed = outcome.end == ResponseEnd::Completed;
                         let result = Box::pin(self.finish_live_response(entered, session, &handle, &start.control, &mut response, *outcome, declared)).await;
                         entered.set_realtime_response(None, None);
@@ -1037,8 +1152,7 @@ impl RunDriver {
         outcome: ResponseOutcome,
         declared: &LiveDeclaration,
     ) -> Result<(), SafeFailure> {
-        let desktop = control.desktop.as_ref();
-        let live = entered.live().clone();
+        let live = Arc::new(entered.live().clone());
         if handle.is_closing() {
             control.close();
         }
@@ -1051,12 +1165,16 @@ impl RunDriver {
         let mut output = Vec::new();
         let mut normal = Vec::new();
         for call in std::mem::take(&mut active.calls) {
-            if declared.overlay && call.name == OVERLAY {
-                output.push((call, None));
-                continue;
-            }
             if !declared.tools.iter().any(|tool| tool.name == call.name) {
                 return Err(live_error("realtime_tool_not_declared"));
+            }
+            if active
+                .surface
+                .direct(&call.name)
+                .is_some_and(|target| target.candidate.tool.is_live_overlay())
+            {
+                output.push((call, None));
+                continue;
             }
             let key = CallKey {
                 response_id: active.binding.response.clone(),
@@ -1167,33 +1285,48 @@ impl RunDriver {
                 control.close();
                 return Ok(());
             }
-            let value = match key {
-                Some(key) => self.live_result(&key)?,
-                None => match (
-                    &desktop,
-                    active.current.stamp,
-                    serde_json::from_str::<OverlayUpdate>(&call.arguments),
-                ) {
-                    (Some(desktop), Some(stamp), Ok(update))
-                        if live.check_grant(&desktop_owner(), OVERLAY) =>
-                    {
-                        desktop.overlay_for(stamp, update).map_or_else(
-                            |error| json!({"reason":error.to_string()}),
-                            |revision| json!({"revision":revision}),
-                        )
-                    }
-                    _ => json!({"reason":"desktop_overlay_denied"}),
-                }
-                .to_string(),
-            };
             if !live.model_authorized() || active.current.fence.is_cancelled() {
                 return Err(live_error("realtime_result_revoked"));
             }
+            let (value, desktop_action) = match key {
+                Some(key) => self.live_result(&key, &active.surface, &call.name)?,
+                None => (
+                    transient_overlay(&live, active.surface.direct(&call.name), &call.arguments)
+                        .to_string()
+                        .into(),
+                    None,
+                ),
+            };
+            let current = active.current.fence.clone();
+            // Computer and nested CodeAct calls use this response's original share, never
+            // a freshly captured scope. Keep it independent of the text-result fence.
+            let desktop = active.current.desktop.clone();
+            let environment = desktop_action.and_then(|_| desktop_environment(&live));
+            let run = live.clone();
+            let model_current = move || !current.is_cancelled() && run.model_authorized();
+            let supplement_current = model_current.clone();
+            let fence = active.current.fence.clone();
             match drive_io(
                 session,
                 handle,
                 control,
-                handle.send_result(call.call, value),
+                handle.send_guarded_result_parts(call.call, value, model_current, move |write| {
+                    if let Some(action) = desktop_action {
+                        commit_desktop_supplement(
+                            desktop.as_ref(),
+                            environment.as_ref(),
+                            action,
+                            supplement_current,
+                            || {
+                                if !fence.is_cancelled() {
+                                    write();
+                                }
+                            },
+                        );
+                    } else {
+                        write();
+                    }
+                }),
             )
             .await
             {
@@ -1205,7 +1338,12 @@ impl RunDriver {
         Ok(())
     }
 
-    fn live_result(&self, key: &CallKey) -> Result<String, SafeFailure> {
+    fn live_result(
+        &self,
+        key: &CallKey,
+        surface: &PreparedSurface,
+        name: &str,
+    ) -> Result<(RealtimeToolResult, Option<Action>), SafeFailure> {
         let Some(Message::Request(request)) = self.history.messages.last() else {
             return Err(live_error("realtime_result_unsettled"));
         };
@@ -1221,9 +1359,13 @@ impl RunDriver {
             })
             .ok_or_else(|| live_error("realtime_result_unsettled"))?;
         let RequestPart::ToolReturn(reply) = reply else {
-            return serde_json::to_string(reply).map_err(|_| live_error("realtime_result_invalid"));
+            return serde_json::to_string(reply)
+                .map(|text| (text.into(), None))
+                .map_err(|_| live_error("realtime_result_invalid"));
         };
-        if matches!(&reply.disposition, CallDisposition::Failed(error) if error.effect == Some(EffectDisposition::UnknownEffect))
+        if matches!(&reply.disposition, CallDisposition::Failed(error)
+            if error.effect == Some(EffectDisposition::UnknownEffect)
+                && error.code != crate::environment::INPUT_FROZEN)
             || matches!(
                 &reply.disposition,
                 CallDisposition::Interrupted { .. } | CallDisposition::Retained { .. }
@@ -1231,7 +1373,14 @@ impl RunDriver {
         {
             return Err(live_error("realtime_result_unsettled"));
         }
-        serde_json::to_string(reply).map_err(|_| live_error("realtime_result_invalid"))
+        let tool = surface.direct(name).map(|target| &target.candidate.tool);
+        let computer = tool.is_some_and(|tool| tool.computer_coordinates().is_some());
+        let browser = tool.is_some_and(crate::tools::registration::RegisteredTool::is_browser);
+        #[cfg(feature = "codeact")]
+        let runner = tool.is_some_and(|tool| tool.codeact_runner().is_some());
+        #[cfg(not(feature = "codeact"))]
+        let runner = false;
+        live_tool_result(reply, computer || runner, browser || runner)
     }
 
     fn settle_live_usage(&mut self, live: &LiveRun, evidence: &GenerationEvidence, hold: bool) {
@@ -1415,74 +1564,6 @@ fn desktop_owner() -> CapabilityId {
     CapabilityId::new(NATIVE_OWNER)
 }
 
-/// A dispatch prepared against the basis captured before this response was requested.
-#[derive(Clone)]
-pub(super) struct DesktopDispatch {
-    desktop: DesktopController,
-    environment: Environment,
-    model: RealtimeHandle,
-    pub(super) basis: InputBasis,
-}
-
-impl DesktopDispatch {
-    pub(super) async fn invoke(
-        &self,
-        batch: InputBatch,
-        cancel: CancellationToken,
-        authorize: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> ToolResult {
-        let model = self.model.clone();
-        match self
-            .desktop
-            .batch(
-                self.environment.clone(),
-                Some(self.basis.clone()),
-                batch,
-                cancel,
-                Arc::new(move || !model.is_closing() && authorize()),
-            )
-            .await
-        {
-            Ok(report) if report.uncertain_step.is_none() && report.input_cleanup_complete => {
-                ToolResult::Succeeded(Ok(vec![Content::Structured {
-                    role: BATCH.into(),
-                    value: json!(report),
-                }]))
-            }
-            Ok(_) => {
-                let mut failure = desktop_failure(DesktopError::InputBlocked);
-                failure.effect = Some(EffectDisposition::UnknownEffect);
-                ToolResult::Failed(failure)
-            }
-            Err(error) => ToolResult::Failed(desktop_failure(error)),
-        }
-    }
-}
-
-fn batch_tool() -> Candidate {
-    let point = point_schema();
-    let mut declaration = ToolDeclaration::new(
-        BATCH,
-        json!({"type":"object","additionalProperties":false,
-        "required":["observation_id","steps"],"properties":{"observation_id":{"const":"live"},
-        "steps":{"type":"array","minItems":1,"maxItems":8,"items":{"oneOf":[
-            step_schema("move", "at", &point), step_schema("click", "at", &point),
-            step_schema("key", "key", &json!({"type":"string","maxLength":64})),
-            step_schema("text", "text", &json!({"type":"string","maxLength":4096}))
-        ]}}}}),
-    );
-    declaration.description = Some("Apply 1–8 native steps against the confirmed live image using normalized_1000 coordinates.".into());
-    declaration.ordering = OrderingPolicy::BatchSequential;
-    declaration.grant = Some(BATCH.into());
-    Candidate {
-        tool: RegisteredTool::desktop_batch(declaration),
-        owner: desktop_owner(),
-        allows_dependencies: false,
-        allows_objects: false,
-        grant_declared: true,
-    }
-}
-
 fn point_schema() -> Value {
     let axis = json!({"type":"integer","minimum":0,"maximum":1000});
     json!({"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":axis,"y":axis}})
@@ -1492,19 +1573,92 @@ fn step_schema(kind: &str, field: &str, schema: &Value) -> Value {
     json!({"type":"object","additionalProperties":false,"required":["type",field],"properties":{"type":{"const":kind}, (field):schema}})
 }
 
-fn overlay_tool() -> ToolSchemaSpec {
+fn overlay_candidate() -> Candidate {
     let point = point_schema();
     let bounds = |kind: &str| json!({"type":"object","additionalProperties":false,"required":["type","from","to"],"properties":{"type":{"const":kind},"from":point,"to":point}});
-    ToolSchemaSpec {
-        name: OVERLAY.into(),
-        kind: ToolKind::Function,
-        schema: json!({
+    let schema = json!({
         "type":"object","description":"Replace the transient overlay using normalized_1000 coordinates. Empty items and no cursor clear it.",
         "additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":16,"items":{"oneOf":[
             bounds("box"), bounds("ellipse"), bounds("arrow"), step_schema("point", "at", &point),
             {"type":"object","additionalProperties":false,"required":["type","at","text"],"properties":{"type":{"const":"label"},"at":point,"text":{"type":"string","maxLength":512}}}
-        ]}},"virtual_cursor":point}}),
+        ]}},"virtual_cursor":point}});
+    let mut declaration = ToolDeclaration::new(OVERLAY, schema);
+    declaration.grant = Some(OVERLAY.into());
+    declaration.permission = PermissionMode::Allow;
+    #[cfg(feature = "codeact")]
+    {
+        declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
     }
+    Candidate {
+        tool: RegisteredTool::live_overlay(declaration),
+        owner: desktop_owner(),
+        allows_dependencies: false,
+        allows_objects: false,
+        grant_declared: true,
+    }
+}
+
+fn decode_overlay(raw: Value) -> Result<OverlayUpdate, SafeFailure> {
+    serde_json::from_value(raw).map_err(|_| desktop_failure(DesktopError::InvalidOverlay))
+}
+
+fn publish_overlay(scope: &ControlScope, update: OverlayUpdate) -> Result<u64, SafeFailure> {
+    scope.update_overlay(update).map_err(desktop_failure)
+}
+
+pub(super) fn validate_overlay(
+    live: &LiveRun,
+    target: &Target,
+    arguments: Value,
+) -> Result<ValidatedInvocation, SafeFailure> {
+    let scope = live
+        .realtime_desktop
+        .clone()
+        .ok_or_else(|| desktop_failure(DesktopError::Denied))?;
+    let tool = Tool::<()>::standalone(
+        target.candidate.tool.declaration.clone(),
+        decode_overlay,
+        None,
+        move |update, cancel| {
+            let scope = scope.clone();
+            Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return Err(desktop_failure(DesktopError::StaleMount));
+                }
+                publish_overlay(&scope, update)
+            })
+        },
+        |revision| {
+            Ok(vec![Content::Structured {
+                role: "overlay".into(),
+                value: json!({"revision":revision}),
+            }])
+        },
+    );
+    tool.erased.validator().expect("typed overlay validator")(arguments, None)
+}
+
+// A direct overlay has no canonical call or result. Its local publisher and epoch fence
+// are the same ones used by the prepared CodeAct invocation.
+fn transient_overlay(live: &LiveRun, target: Option<&Target>, raw: &str) -> Value {
+    let denied = || desktop_failure(DesktopError::Denied);
+    let result = (|| {
+        let target = target
+            .filter(|target| target.permission == PermissionMode::Allow)
+            .ok_or_else(denied)?;
+        if !super::pipeline::passive_authority(live, target, &super::pipeline::target_scope(target))
+        {
+            return Err(denied());
+        }
+        let scope = live.realtime_desktop.as_ref().ok_or_else(denied)?;
+        let args =
+            serde_json::from_str(raw).map_err(|_| desktop_failure(DesktopError::InvalidOverlay))?;
+        publish_overlay(scope, decode_overlay(args)?)
+    })();
+    result.map_or_else(
+        |error| json!({"reason": error.code}),
+        |revision| json!({"revision":revision}),
+    )
 }
 
 fn live_error(code: &str) -> SafeFailure {
@@ -1515,7 +1669,7 @@ fn live_error(code: &str) -> SafeFailure {
     )
 }
 
-pub(super) fn desktop_failure(error: DesktopError) -> SafeFailure {
+pub(crate) fn desktop_failure(error: DesktopError) -> SafeFailure {
     let mut failure = failure(
         ErrorKind::ToolOrExecution,
         &error.to_string(),

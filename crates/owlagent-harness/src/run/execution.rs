@@ -44,6 +44,7 @@ pub(crate) struct DispatchContext {
     pub(crate) codeact_lease: Option<Arc<ExecutionLease>>,
     pub effect: Arc<EffectFrontier>,
     pub cancellation: CancellationToken,
+    pub desktop: Option<crate::environment::desktop::InputPermit>,
     #[cfg(feature = "mcp")]
     pub lease: Arc<ExecutionLease>,
     #[cfg(feature = "browser")]
@@ -58,9 +59,9 @@ pub(crate) type Cleanup = Box<dyn FnOnce() -> ModelFuture<'static, bool> + Send>
 pub(crate) type DispatchCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Which dispatch implementation owns joining its work after cancellation.
-#[derive(Clone, Copy)]
 pub(crate) enum EffectSupervision {
     Ordinary,
+    ComputerMutation(Option<Arc<tokio::sync::Mutex<()>>>),
     #[cfg(feature = "codeact")]
     CodeAct,
     #[cfg(feature = "mcp")]
@@ -101,8 +102,22 @@ pub(crate) struct PreparedBatch {
     pub(crate) invocations: Vec<PreparedInvocation>,
 }
 
+// Prime Tokio's FIFO at admission, before the independently scheduled owner can run.
+// The pending acquisition keeps its queue position and replaces the waker when awaited.
+fn reserve_input_turn(queue: Arc<tokio::sync::Mutex<()>>) -> InputTurn {
+    use std::task::{Context, Poll, Waker};
+    let mut turn = Box::pin(queue.lock_owned());
+    match turn.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(guard) => Box::pin(std::future::ready(guard)),
+        Poll::Pending => turn,
+    }
+}
+
+type InputTurn = ModelFuture<'static, tokio::sync::OwnedMutexGuard<()>>;
+
 struct OperationTask {
     supervision: EffectSupervision,
+    input_turn: Option<InputTurn>,
     gate: Arc<dyn EffectGate>,
     ordering: Arc<ThreadOrdering>,
     position: u64,
@@ -377,8 +392,15 @@ impl RunDriver {
         let is_browser = browser_wait.is_some();
         #[cfg(not(feature = "browser"))]
         let is_browser = false;
+        let input_turn = match &supervision {
+            EffectSupervision::ComputerMutation(Some(queue)) => {
+                Some(reserve_input_turn(queue.clone()))
+            }
+            _ => None,
+        };
         let task = OperationTask {
             supervision,
+            input_turn,
             gate,
             ordering: ordering.clone(),
             position,
@@ -1421,6 +1443,7 @@ impl OperationTask {
     ) -> EffectEvidence {
         let Self {
             supervision,
+            input_turn,
             gate,
             ordering,
             position,
@@ -1465,7 +1488,7 @@ impl OperationTask {
             drain(cleanup).await;
             return evidence;
         }
-        let current = || {
+        let eligible = move |lease: &ExecutionLease, intent: &EffectIntent| {
             lease.execution() == intent.effect.owner.execution()
                 && lease.is_current()
                 && authorize()
@@ -1476,13 +1499,18 @@ impl OperationTask {
                     .as_ref()
                     .is_none_or(|token| !token.is_cancelled())
         };
-        let dispatch_open = || {
+        let current = || eligible(&lease, &intent);
+        let dispatch_open = move || {
             stop_dispatch
                 .as_ref()
                 .is_none_or(|stop| !stop.load(Ordering::SeqCst))
         };
+        let turn = match input_turn {
+            Some(turn) => owner_wait(&lease, turn).await.map(Some),
+            None => Some(None),
+        };
         let mut pending_observation = None;
-        let mut evidence = if current() && dispatch_open() {
+        let mut evidence = if turn.is_some() && current() && dispatch_open() {
             let answer = owner_wait(
                 &lease,
                 tokio::time::timeout(OWNER_CONTACT, gate.before_effect(&intent)),
@@ -1494,50 +1522,73 @@ impl OperationTask {
                         Err(disposition) => EffectEvidence::operation(disposition),
                         Ok(()) => match owner_wait(&lease, materialize()).await {
                             Some(Ok(dispatch)) => {
-                                match permit.dispatch(
-                                    &intent,
-                                    || {
-                                        current()
-                                            && authorize_objects
-                                                .as_ref()
-                                                .is_none_or(|check| check())
-                                            && dispatch_open()
-                                    },
-                                    || {
-                                        dispatch(DispatchContext {
-                                            #[cfg(feature = "codeact")]
-                                            codeact_lease: matches!(
-                                                supervision,
-                                                EffectSupervision::CodeAct
-                                            )
-                                            .then(|| {
-                                                Arc::new(ExecutionLease::at_position(
-                                                    &lease, position,
-                                                ))
-                                            }),
-                                            effect: intent.effect.clone(),
-                                            cancellation: lease.cancellation().clone(),
-                                            #[cfg(feature = "mcp")]
-                                            lease: lease.clone(),
-                                            #[cfg(feature = "browser")]
-                                            browser: None,
-                                        })
-                                    },
+                                let check = || {
+                                    current()
+                                        && authorize_objects.as_ref().is_none_or(|check| check())
+                                        && dispatch_open()
+                                };
+                                let context = |desktop| DispatchContext {
+                                    #[cfg(feature = "codeact")]
+                                    codeact_lease: matches!(
+                                        supervision,
+                                        EffectSupervision::CodeAct
+                                    )
+                                    .then(|| {
+                                        Arc::new(ExecutionLease::at_position(&lease, position))
+                                    }),
+                                    effect: intent.effect.clone(),
+                                    cancellation: lease.cancellation().clone(),
+                                    desktop,
+                                    #[cfg(feature = "mcp")]
+                                    lease: lease.clone(),
+                                    #[cfg(feature = "browser")]
+                                    browser: None,
+                                };
+                                let effect = if matches!(
+                                    supervision,
+                                    EffectSupervision::ComputerMutation(_)
                                 ) {
-                                    Ok(effect) => {
-                                        if matches!(supervision, EffectSupervision::Ordinary) {
-                                            wait_effect(
-                                                &lease,
-                                                effect,
-                                                &intent,
-                                                observe_during_cleanup,
-                                                &mut pending_observation,
-                                            )
-                                            .await
-                                        } else {
-                                            effect.await.checked(&intent.effect.owner)
-                                        }
+                                    let context = context(None);
+                                    let intent = intent.clone();
+                                    let lease = lease.clone();
+                                    let fence = crate::environment::desktop::InputPermit::new(
+                                        move |send| {
+                                            permit.check(&intent, || {
+                                            eligible(&lease, &intent)
+                                                && authorize_objects.as_ref().is_none_or(|check| check())
+                                                && dispatch_open()
+                                        }).map_err(|effect| match effect {
+                                            EffectDisposition::NotDispatched => crate::environment::EnvironmentError::Denied,
+                                            _ => crate::environment::EnvironmentError::UnknownEffect,
+                                        })?;
+                                            send()
+                                        },
+                                    );
+                                    Ok(dispatch(DispatchContext {
+                                        desktop: Some(fence),
+                                        ..context
+                                    }))
+                                } else {
+                                    permit.dispatch(&intent, check, || dispatch(context(None)))
+                                };
+                                match effect {
+                                    Ok(effect)
+                                        if matches!(
+                                            supervision,
+                                            EffectSupervision::Ordinary
+                                                | EffectSupervision::ComputerMutation(_)
+                                        ) =>
+                                    {
+                                        wait_effect(
+                                            &lease,
+                                            effect,
+                                            &intent,
+                                            observe_during_cleanup,
+                                            &mut pending_observation,
+                                        )
+                                        .await
                                     }
+                                    Ok(effect) => effect.await.checked(&intent.effect.owner),
                                     Err(disposition) => EffectEvidence::operation(disposition),
                                 }
                             }

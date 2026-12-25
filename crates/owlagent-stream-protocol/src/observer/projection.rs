@@ -6,6 +6,7 @@ use owlagent_harness::run::{
 use serde_json::{Value, json};
 
 use crate::{
+    consumer::{TOOL_OUTCOME_KEY, ToolOutcome},
     processor::EntityKind,
     wire::{
         ContentPart, Event, MessageContent, NonNullJson, PROTOCOL_VERSION, ReasoningMarker,
@@ -568,11 +569,20 @@ impl HarnessAguiStreamObserver {
             let message_id = self.allocate("message")?;
             let (content, images, unavailable) = project_reply(reply)?;
             let mut header = source.base.clone();
-            if matches!(reply.disposition, Some(CallDisposition::Failed(_))) {
+            if let Some((key, value)) = match &reply.disposition {
+                Some(CallDisposition::Failed(_)) => Some(("owlagent.system_failure", true.into())),
+                Some(CallDisposition::Denied { .. }) => {
+                    Some((TOOL_OUTCOME_KEY, ToolOutcome::Denied.as_str().into()))
+                }
+                Some(CallDisposition::Skipped { .. }) => {
+                    Some((TOOL_OUTCOME_KEY, ToolOutcome::Skipped.as_str().into()))
+                }
+                _ => None,
+            } {
                 header
                     .metadata
                     .get_or_insert_default()
-                    .insert("owlagent.system_failure".into(), true.into());
+                    .insert(key.into(), value);
             }
             let result = Event::ToolCallResult {
                 header,

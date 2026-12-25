@@ -1,16 +1,13 @@
 use std::{
-    fmt,
     future::pending,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
 use bytes::Bytes;
+use owlagent_core::{EffectDisposition, OperationId};
 use owlagent_model::{CancellationToken, realtime::InputReceipt};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -19,20 +16,19 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{
-    environment::{
-        Action, DesktopExecution, DesktopLease, Environment, EnvironmentError, MountId,
-        desktop::{DisplayGeometry, InputPermit, NativeInput, ScreenCapture, ScreenStream},
+use crate::environment::{
+    Action, DesktopExecution, DesktopLease, Environment, EnvironmentError, MountId,
+    desktop::{
+        ComputerActionResult, ComputerAnchor, DisplayGeometry, FrameGeometry, ScreenCapture,
+        ScreenStream,
     },
-    tools::EffectTarget,
 };
 
 use super::{
     DesktopError, OverlayCapability, OverlaySnapshot, OverlaySubscription, OverlayTarget,
-    OverlayUpdate, OverlayViewer, Point,
+    OverlayUpdate, OverlayViewer,
 };
 
-const ANCHOR_TTL: Duration = Duration::from_secs(90);
 const FRAME_INTERVAL: Duration = Duration::from_secs(1);
 const PORT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_JPEG: usize = 8 * 1024 * 1024;
@@ -90,95 +86,24 @@ impl LiveDesktopConfig {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InputBatch {
-    pub observation_id: String,
-    pub steps: Vec<InputStep>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum InputStep {
-    Move { at: Point },
-    Click { at: Point },
-    Key { key: String },
-    Text { text: String },
-}
-
-impl fmt::Debug for InputBatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InputBatch")
-            .field("steps", &self.steps)
-            .finish_non_exhaustive()
-    }
-}
-
-impl fmt::Debug for InputStep {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Move { at } => f.debug_struct("Move").field("at", at).finish(),
-            Self::Click { at } => f.debug_struct("Click").field("at", at).finish(),
-            Self::Key { .. } => f.write_str("Key([REDACTED])"),
-            Self::Text { .. } => f.write_str("Text([REDACTED])"),
-        }
-    }
-}
-
-impl InputStep {
-    fn prepare(self, size: [u32; 2]) -> Result<NativeInput, DesktopError> {
-        fn axis(value: u16, size: u32) -> u32 {
-            u32::try_from((u64::from(value) * u64::from(size) / 1000).min(u64::from(size - 1)))
-                .expect("inside image axis")
-        }
-        let (point, click) = match self {
-            Self::Move { at } => (at, false),
-            Self::Click { at } => (at, true),
-            Self::Key { key }
-                if !key.is_empty() && key.len() <= 64 && !key.chars().any(char::is_control) =>
-            {
-                return Ok(NativeInput::Key { key });
-            }
-            Self::Text { text }
-                if !text.is_empty() && text.len() <= 4096 && !text.contains('\0') =>
-            {
-                return Ok(NativeInput::Text { text });
-            }
-            _ => return Err(DesktopError::InvalidInput),
-        };
-        if !point.valid() {
-            return Err(DesktopError::InvalidInput);
-        }
-
-        let [x, y] = [axis(point.x, size[0]), axis(point.y, size[1])];
-        Ok(if click {
-            NativeInput::Click { x, y }
-        } else {
-            NativeInput::Move { x, y }
-        })
-    }
-}
-
-/// Indexes are zero based. A possibly dispatched step is never counted as completed.
+/// Settlement of one input on a Live Desktop, independent of model result delivery.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ComputerBatch {
-    pub completed_steps: usize,
-    pub stopped_before_step: Option<usize>,
-    pub uncertain_step: Option<usize>,
-    pub input_cleanup_complete: bool,
-    pub reason: Option<&'static str>,
+pub struct InputSettlement {
+    pub operation_id: OperationId,
+    pub effect: EffectDisposition,
+    pub result: Option<ComputerActionResult>,
 }
 
 /// Latest input settlement, copied out without holding a watch read lock.
-pub struct InputReportSubscription(watch::Receiver<Option<ComputerBatch>>);
+pub struct InputReportSubscription(watch::Receiver<Option<InputSettlement>>);
 
 impl InputReportSubscription {
     #[must_use]
-    pub fn latest(&mut self) -> Option<ComputerBatch> {
+    pub fn latest(&mut self) -> Option<InputSettlement> {
         self.0.borrow_and_update().clone()
     }
 
-    pub async fn changed(&mut self) -> Option<ComputerBatch> {
+    pub async fn changed(&mut self) -> Option<InputSettlement> {
         self.0.changed().await.ok()?;
         self.latest()
     }
@@ -195,8 +120,8 @@ struct Desktop {
     frames: Notify,
     selection: watch::Sender<OverlayTarget>,
     overlays: watch::Sender<Arc<OverlaySnapshot>>,
-    reports: watch::Sender<Option<ComputerBatch>>,
-    batch: tokio::sync::Mutex<()>,
+    reports: watch::Sender<Option<InputSettlement>>,
+    input: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -222,31 +147,129 @@ pub(crate) struct InputBasis {
     basis: Basis,
 }
 
-impl InputBasis {
-    pub(crate) fn effect_target(&self, surface: String) -> EffectTarget {
-        let execution = &self.basis.execution;
-        EffectTarget {
-            surface,
-            provider: Some(execution.target.namespace.clone()),
-            device: Some(execution.target.target.clone()),
-            generation: Some(execution.target.generation.clone()),
-            session: Some(format!(
-                "{}:{}:{}",
-                execution.mount.uuid(),
-                execution.sequence,
-                self.basis.geometry.display
-            )),
+/// Frozen response authority. A frame basis is optional and only the `live` reference uses it.
+#[derive(Clone)]
+pub(crate) struct ControlScope {
+    controller: DesktopController,
+    pub(crate) stamp: Stamp,
+    pub(crate) share: Option<DesktopShare>,
+    pub(crate) revoked: CancellationToken,
+    basis: Option<InputBasis>,
+}
+
+impl ControlScope {
+    pub(crate) fn update_overlay(&self, update: OverlayUpdate) -> Result<u64, DesktopError> {
+        if self.revoked.is_cancelled() {
+            return Err(DesktopError::StaleMount);
         }
+        self.controller.overlay_for(self.stamp, update)
     }
 
-    pub(crate) fn effect_operands(&self, batch: &Value) -> Value {
-        let execution = &self.basis.execution;
-        let geometry = &self.basis.geometry;
-        json!({"batch": batch, "desktop": {
-            "mount": execution.mount.uuid().to_string(), "execution_sequence": execution.sequence, "target": execution.target,
-            "stream": self.basis.stream.to_string(), "control_epoch": self.stamp.epoch, "basis_revision": self.revision,
-            "display": geometry.display, "origin": geometry.origin, "extent": geometry.extent, "image_size": geometry.image_size,
-        }})
+    pub(crate) fn evidence(&self, live_anchor: bool) -> Value {
+        let basis = live_anchor.then_some(self.basis.as_ref()).flatten();
+        json!({"control_epoch":self.stamp.epoch,"target": self.share.as_ref().map(|share| &share.display),
+            "basis":basis.map(|pin| json!({"stream":pin.basis.stream.to_string(),"revision":pin.revision,
+                "sequence":pin.basis.execution.sequence,"geometry":pin.basis.geometry.evidence,"image_size":pin.basis.geometry.image_size}))})
+    }
+
+    pub(crate) fn check(&self, action: Action, live_anchor: bool) -> Result<(), DesktopError> {
+        let share = self.share.as_ref().ok_or(DesktopError::Denied)?;
+        if !self.controller.granted(share, action)
+            || (live_anchor && !self.controller.granted(share, Action::ComputerObserve))
+            || (action.is_computer_mutation() && self.controller.0.mode != DesktopMode::Control)
+        {
+            return Err(DesktopError::Denied);
+        }
+        self.check_state(&self.controller.state(), action, live_anchor)
+    }
+
+    fn check_state(
+        &self,
+        state: &State,
+        action: Action,
+        live_anchor: bool,
+    ) -> Result<(), DesktopError> {
+        if state.closed
+            || self.revoked.is_cancelled()
+            || state.stamp != self.stamp
+            || state.share != self.share
+        {
+            return Err(DesktopError::StaleMount);
+        }
+        if action.is_computer_mutation() && (state.blocked || state.paused) {
+            return Err(DesktopError::InputBlocked);
+        }
+        if live_anchor {
+            state.require(self.basis.as_ref().ok_or(DesktopError::FrameRequired)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit<T>(
+        &self,
+        action: Action,
+        live_anchor: bool,
+        send: impl FnOnce() -> Result<T, EnvironmentError>,
+    ) -> Result<T, EnvironmentError> {
+        let state = self.controller.state();
+        self.check_state(&state, action, live_anchor)
+            .map_err(|_| EnvironmentError::Stale)?;
+        send()
+    }
+
+    pub(crate) fn input_queue(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.controller.0.input.clone()
+    }
+
+    pub(crate) async fn fresh_anchor(
+        &self,
+        environment: &Environment,
+        cancel: CancellationToken,
+    ) -> Result<ComputerAnchor, DesktopError> {
+        let pin = self.basis.as_ref().ok_or(DesktopError::FrameRequired)?;
+        let basis = &pin.basis;
+        self.check(Action::ComputerObserve, true)?;
+        environment.verify_desktop(&basis.execution, Action::ComputerObserve)?;
+        let image = basis
+            .lease
+            .execution()
+            .observe_computer(Some(&basis.geometry.display), CAPTURE.max_long_edge, cancel)
+            .await?;
+        self.check(Action::ComputerObserve, true)?;
+        environment.verify_desktop(&basis.execution, Action::ComputerObserve)?;
+        let matches_proof = match basis.geometry.evidence {
+            FrameGeometry::Native { geometry } => image.anchor.native == Some(geometry),
+            #[cfg(feature = "envd")]
+            FrameGeometry::Envd { .. } => image.anchor.native.is_none(),
+        };
+        if image.anchor.id.is_empty()
+            || !matches_proof
+            || image.anchor.image_size != basis.geometry.image_size
+            || image.anchor.target_id != basis.geometry.display
+            || image.image.size != image.anchor.image_size
+            || crate::environment::desktop::jpeg_size(&image.image.jpeg) != Some(image.image.size)
+        {
+            self.controller.invalidate_basis(pin);
+            return Err(DesktopError::StaleMount);
+        }
+        Ok(image.anchor)
+    }
+
+    pub(crate) fn verify_basis_execution(
+        &self,
+        environment: &Environment,
+        action: Action,
+    ) -> Result<(), EnvironmentError> {
+        let pin = self.basis.as_ref().ok_or(EnvironmentError::Stale)?;
+        environment.verify_desktop(&pin.basis.execution, Action::ComputerObserve)?;
+        environment.verify_desktop(&pin.basis.execution, action)
+    }
+
+    pub(crate) fn report(&self, settlement: InputSettlement, freeze: bool) {
+        if freeze {
+            self.controller.block_input();
+        }
+        self.controller.0.reports.send_replace(Some(settlement));
     }
 }
 
@@ -280,6 +303,7 @@ struct Pending {
 )]
 struct State {
     stamp: Stamp,
+    epoch_token: CancellationToken,
     share: Option<DesktopShare>,
     stream: Option<Uuid>,
     paused: bool,
@@ -355,6 +379,8 @@ impl State {
     }
 
     fn next_epoch(&mut self) {
+        self.epoch_token.cancel();
+        self.epoch_token = CancellationToken::new();
         self.stamp.epoch = self
             .stamp
             .epoch
@@ -393,6 +419,7 @@ impl DesktopController {
             frame_delivery: config.frame_delivery,
             state: Mutex::new(State {
                 stamp: Stamp { target, epoch: 0 },
+                epoch_token: CancellationToken::new(),
                 share: config.share,
                 stream: None,
                 paused: false,
@@ -418,7 +445,7 @@ impl DesktopController {
             )))
             .0,
             reports: watch::channel(None).0,
-            batch: tokio::sync::Mutex::new(()),
+            input: Arc::new(tokio::sync::Mutex::new(())),
         }))
     }
 
@@ -454,7 +481,7 @@ impl DesktopController {
     /// reference before calling other APIs or awaiting; prefer owned reports from
     /// [`Self::subscribe_input_reports`].
     #[must_use]
-    pub fn input_reports(&self) -> watch::Receiver<Option<ComputerBatch>> {
+    pub fn input_reports(&self) -> watch::Receiver<Option<InputSettlement>> {
         self.0.reports.subscribe()
     }
 
@@ -462,7 +489,22 @@ impl DesktopController {
         self.state().stamp
     }
 
-    pub(crate) fn response_basis(&self) -> (Stamp, Option<InputBasis>) {
+    fn granted(&self, share: &DesktopShare, action: Action) -> bool {
+        self.0
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant(share, action))
+    }
+
+    pub(crate) fn offers(&self, environment: &Environment, action: Action) -> bool {
+        let share = self.state().share.clone();
+        (!action.is_computer_mutation() || self.0.mode == DesktopMode::Control)
+            && share.as_ref().is_some_and(|share| {
+                self.granted(share, action) && environment.desktop_available(share.mount, action)
+            })
+    }
+
+    pub(crate) fn scope(&self) -> ControlScope {
         let mut state = self.state();
         Self::expire_pending(&mut state);
         let basis = state
@@ -473,31 +515,14 @@ impl DesktopController {
                 revision: state.basis_revision,
                 basis,
             })
-            .filter(|pin| state.require(pin).is_ok());
-        (state.stamp, basis)
-    }
-
-    fn granted(&self, share: &DesktopShare, action: Action) -> bool {
-        self.0
-            .grant
-            .as_ref()
-            .is_some_and(|grant| grant(share, action))
-    }
-
-    pub(crate) fn control_offered(&self, environment: &Environment) -> bool {
-        let share = self.state().share.clone();
-        self.0.mode == DesktopMode::Control
-            && share.as_ref().is_some_and(|share| {
-                [Action::DesktopObserve].into_iter().all(|action| {
-                    self.granted(share, action)
-                        && environment.desktop_available(share.mount, action)
-                }) && [Action::DesktopPointer, Action::DesktopKeyboard]
-                    .into_iter()
-                    .any(|action| {
-                        self.granted(share, action)
-                            && environment.desktop_available(share.mount, action)
-                    })
-            })
+            .filter(|basis| state.require(basis).is_ok());
+        ControlScope {
+            controller: self.clone(),
+            stamp: state.stamp,
+            share: state.share.clone(),
+            revoked: state.epoch_token.clone(),
+            basis,
+        }
     }
 
     /// Replace the share and revoke its input synchronously. Resume requires a new frame.
@@ -612,7 +637,7 @@ impl DesktopController {
         if size.contains(&0)
             || size.into_iter().max().unwrap_or_default() > u32::from(CAPTURE.max_long_edge)
             || jpeg.len() > MAX_JPEG
-            || jpeg_size(&jpeg) != Some(size)
+            || crate::environment::desktop::jpeg_size(&jpeg) != Some(size)
         {
             return Err(DesktopError::InvalidFrame);
         }
@@ -732,9 +757,9 @@ impl DesktopController {
             || frame.basis.as_ref().is_some_and(|basis| {
                 !share
                     .as_ref()
-                    .is_some_and(|share| self.granted(share, Action::DesktopObserve))
+                    .is_some_and(|share| self.granted(share, Action::ComputerObserve))
                     || !environment.is_some_and(|env| {
-                        env.verify_desktop(&basis.execution, Action::DesktopObserve)
+                        env.verify_desktop(&basis.execution, Action::ComputerObserve)
                             .is_ok()
                     })
             })
@@ -801,6 +826,10 @@ impl DesktopController {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep stream replacement and cleanup on one screen owner"
+    )]
     pub(crate) async fn screen(
         &self,
         environment: Option<Environment>,
@@ -816,18 +845,24 @@ impl DesktopController {
             if closed {
                 return Ok(());
             }
-            if let Some(share) = share {
-                let environment = environment.as_ref().ok_or(DesktopError::Unsupported)?;
-                if !self.granted(&share, Action::DesktopObserve) {
-                    return Err(DesktopError::Denied);
-                }
+            if let Some((share, environment)) = share
+                .zip(environment.as_ref())
+                .filter(|(share, _)| self.granted(share, Action::ComputerObserve))
+            {
                 let result = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Ok(()),
                     _ = selection.changed() => continue,
                     result = self.open_screen(environment, &share, &cancel) => result,
                 };
-                let (lease, mut stream) = result?;
+                let Ok((lease, mut stream)) = result else {
+                    // The native share can still admit keyboard, clipboard and cached
+                    // reference operations. Only the reserved `live` basis needs this stream.
+                    tokio::select! {
+                        () = cancel.cancelled() => return Ok(()),
+                        _ = selection.changed() => continue,
+                    }
+                };
                 let stream_id = Uuid::new_v4();
                 let changed = {
                     let mut state = self.state();
@@ -854,13 +889,13 @@ impl DesktopController {
                                     frame.geometry.verify(&share.display).and_then(|()| {
                                         environment.verify_desktop(
                                             &lease.evidence(),
-                                            Action::DesktopObserve,
+                                            Action::ComputerObserve,
                                         )
                                     });
                                 if let Err(error) = outcome {
                                     break Err(error.into());
                                 }
-                                if !self.granted(&share, Action::DesktopObserve) {
+                                if !self.granted(&share, Action::ComputerObserve) {
                                     break Err(DesktopError::Denied);
                                 }
                                 let size = frame.geometry.image_size;
@@ -890,7 +925,12 @@ impl DesktopController {
                 timeout(PORT_TIMEOUT, stream.close())
                     .await
                     .map_err(|_| DesktopError::InputBlocked)??;
-                result?;
+                if result.is_err() {
+                    tokio::select! {
+                        () = cancel.cancelled() => return Ok(()),
+                        _ = selection.changed() => (),
+                    }
+                }
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
@@ -910,7 +950,7 @@ impl DesktopController {
         cancel: &CancellationToken,
     ) -> Result<(Arc<DesktopLease>, Box<dyn ScreenStream>), DesktopError> {
         let lease = Arc::new(environment.open_desktop(share.mount, cancel).await?);
-        if !self.granted(share, Action::DesktopObserve) {
+        if !self.granted(share, Action::ComputerObserve) {
             return Err(DesktopError::Denied);
         }
         let stream = timeout(
@@ -924,59 +964,6 @@ impl DesktopController {
         Ok((lease, stream))
     }
 
-    pub(crate) async fn batch(
-        &self,
-        environment: Environment,
-        pin: Option<InputBasis>,
-        request: InputBatch,
-        cancel: CancellationToken,
-        authorize: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<ComputerBatch, DesktopError> {
-        if self.0.mode != DesktopMode::Control || !authorize() {
-            return Err(DesktopError::Denied);
-        }
-        if request.observation_id != "live" || !(1..=8).contains(&request.steps.len()) {
-            return Err(DesktopError::InvalidInput);
-        }
-        let (pin, share) = {
-            let state = self.state();
-            if state.blocked {
-                return Err(DesktopError::InputBlocked);
-            }
-            let pin = pin.ok_or(DesktopError::FrameRequired)?;
-            state.require(&pin)?;
-            (pin, state.share.clone().ok_or(DesktopError::Denied)?)
-        };
-        let owner = self.clone();
-        let cancel = cancel.child_token();
-        let _fence = cancel.clone().drop_guard();
-        // Own the native obligation beyond the execution owner's bounded drain. Dropping the
-        // caller stops new dispatch immediately, but must never drop a dispatched step's cleanup.
-        tokio::spawn(async move {
-            let _active = owner
-                .0
-                .batch
-                .try_lock()
-                .map_err(|_| DesktopError::InputBlocked)?;
-            owner
-                .run_batch(
-                    &environment,
-                    &share,
-                    &pin,
-                    request,
-                    cancel,
-                    authorize.as_ref(),
-                )
-                .await
-        })
-        .await
-        .map_err(|_| {
-            // Losing the owner does not prove that native input never crossed its permit.
-            self.block_input();
-            DesktopError::InputUnknown
-        })?
-    }
-
     fn block_input(&self) {
         let mut state = self.state();
         if !state.blocked {
@@ -987,197 +974,10 @@ impl DesktopController {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "native dispatch and its cleanup operate on the same pinned batch"
-    )]
-    async fn run_batch(
-        &self,
-        environment: &Environment,
-        share: &DesktopShare,
-        pin: &InputBasis,
-        request: InputBatch,
-        cancel: CancellationToken,
-        authorize: &(dyn Fn() -> bool + Sync),
-    ) -> Result<ComputerBatch, DesktopError> {
-        let basis = &pin.basis;
-        let inputs = request
-            .steps
-            .into_iter()
-            .map(|step| step.prepare(basis.geometry.image_size))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.check(environment, share, Action::DesktopObserve, pin)?;
-        for input in &inputs {
-            self.check(environment, share, input.action(), pin)?;
-        }
-        if cancel.is_cancelled() || !authorize() {
-            return Err(DesktopError::Denied);
-        }
-        let provider = basis.lease.execution();
-        let observation = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(DesktopError::StaleMount),
-            result = timeout(PORT_TIMEOUT, provider.computer_observe(&share.display, cancel.clone())) =>
-                result.map_err(|_| DesktopError::StaleMount)??,
-        };
-        if observation.geometry != basis.geometry || observation.id.is_empty() {
-            self.invalidate_basis(pin);
-            return Err(DesktopError::StaleMount);
-        }
-        let anchor = Instant::now();
-        let mut report = ComputerBatch {
-            completed_steps: 0,
-            stopped_before_step: None,
-            uncertain_step: None,
-            input_cleanup_complete: true,
-            reason: None,
-        };
-        let batch_guard = BatchGuard {
-            desktop: self,
-            dispatched: AtomicBool::new(false),
-        };
-        for (index, input) in inputs.iter().enumerate() {
-            let dispatched = AtomicBool::new(false);
-            let commit = |send: &mut crate::environment::desktop::Dispatch<'_>| {
-                if cancel.is_cancelled() || anchor.elapsed() >= ANCHOR_TTL {
-                    return Err(EnvironmentError::Stale);
-                }
-                if !authorize()
-                    || !self.granted(share, input.action())
-                    || !self.granted(share, Action::DesktopObserve)
-                {
-                    return Err(EnvironmentError::Denied);
-                }
-                environment.verify_desktop(&basis.execution, Action::DesktopObserve)?;
-                environment.verify_desktop(&basis.execution, input.action())?;
-                let state = self.state();
-                state.require(pin).map_err(|_| EnvironmentError::Stale)?;
-                dispatched.store(true, Ordering::Relaxed);
-                batch_guard.dispatched.store(true, Ordering::Relaxed);
-                send()
-            };
-            let result = if cancel.is_cancelled() || !authorize() {
-                Ok(Err(EnvironmentError::Denied))
-            } else if let Err(error) = self.check(environment, share, input.action(), pin) {
-                Ok(Err(match error {
-                    DesktopError::Denied => EnvironmentError::Denied,
-                    _ => EnvironmentError::Stale,
-                }))
-            } else {
-                timeout(
-                    PORT_TIMEOUT,
-                    provider.computer_step(
-                        &observation,
-                        input,
-                        InputPermit(&commit),
-                        cancel.clone(),
-                    ),
-                )
-                .await
-            };
-            let sent = dispatched.load(Ordering::Relaxed);
-            match (result, sent) {
-                (Ok(Ok(())), true) => report.completed_steps += 1,
-                (Ok(Err(EnvironmentError::EffectFailed)), true) => {
-                    report.reason = Some("desktop_step_failed");
-                    report.stopped_before_step =
-                        Some(index + 1).filter(|next| *next < inputs.len());
-                    break;
-                }
-                (_, true) => {
-                    report.uncertain_step = Some(index);
-                    report.reason = Some("desktop_input_unknown");
-                    report.stopped_before_step =
-                        Some(index + 1).filter(|next| *next < inputs.len());
-                    break;
-                }
-                (outcome, false) => {
-                    report.stopped_before_step = Some(index);
-                    report.reason = Some(match outcome {
-                        Ok(Err(EnvironmentError::Denied)) => "desktop_denied",
-                        Ok(Err(EnvironmentError::Unsupported)) => "desktop_unsupported",
-                        _ => {
-                            self.invalidate_basis(pin);
-                            "stale_mount"
-                        }
-                    });
-                    break;
-                }
-            }
-        }
-        if batch_guard.dispatched.load(Ordering::Relaxed) {
-            report.input_cleanup_complete = matches!(
-                timeout(PORT_TIMEOUT, provider.computer_cleanup(&observation)).await,
-                Ok(Ok(()))
-            );
-        }
-        if report.uncertain_step.is_some() || !report.input_cleanup_complete {
-            self.block_input();
-        }
-        batch_guard.dispatched.store(false, Ordering::Relaxed);
-        // Hold the admission permit through ordered publication. Reconciliation
-        // only uses the already settled state, so a woken observer can act now.
-        self.0.reports.send_replace(Some(report.clone()));
-        Ok(report)
-    }
-
     fn invalidate_basis(&self, pin: &InputBasis) {
         let mut state = self.state();
         if state.stamp == pin.stamp && state.basis_revision == pin.revision {
             state.reset_input();
-        }
-    }
-
-    fn check(
-        &self,
-        environment: &Environment,
-        share: &DesktopShare,
-        action: Action,
-        pin: &InputBasis,
-    ) -> Result<(), DesktopError> {
-        if !self.granted(share, action) {
-            return Err(DesktopError::Denied);
-        }
-        environment.verify_desktop(&pin.basis.execution, action)?;
-        self.state().require(pin)
-    }
-}
-
-// Bound the actual JPEG dimensions without decoding or buffering its pixels.
-fn jpeg_size(data: &[u8]) -> Option<[u32; 2]> {
-    let mut data = data.strip_prefix(&[0xff, 0xd8])?;
-    loop {
-        data = data.strip_prefix(&[0xff])?;
-        while let Some(rest) = data.strip_prefix(&[0xff]) {
-            data = rest;
-        }
-        let (&marker, segment) = data.split_first()?;
-        if matches!(marker, 0x00 | 0xd0..=0xda) {
-            return None;
-        }
-        let length = usize::from(u16::from_be_bytes(segment.get(..2)?.try_into().ok()?));
-        let (body, rest) = segment.split_at_checked(length)?;
-        if length < 2 {
-            return None;
-        }
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
-            let h = u16::from_be_bytes(body.get(3..5)?.try_into().ok()?);
-            let w = u16::from_be_bytes(body.get(5..7)?.try_into().ok()?);
-            return Some([w.into(), h.into()]);
-        }
-        data = rest;
-    }
-}
-
-struct BatchGuard<'a> {
-    desktop: &'a DesktopController,
-    dispatched: AtomicBool,
-}
-
-impl Drop for BatchGuard<'_> {
-    fn drop(&mut self) {
-        if self.dispatched.load(Ordering::Relaxed) {
-            self.desktop.block_input();
         }
     }
 }
@@ -1209,13 +1009,22 @@ mod tests {
             stream: Uuid::new_v4(),
             geometry: DisplayGeometry {
                 display: "main".into(),
-                origin: [0, 0],
-                extent: [2000, 1000],
+                evidence: crate::environment::desktop::FrameGeometry::Native {
+                    geometry: crate::environment::desktop::NativeGeometry {
+                        origin: [0, 0],
+                        extent: [2000, 1000],
+                    },
+                },
                 image_size: [20, 10],
             },
         };
         let mut new_basis = old_basis.clone();
-        new_basis.geometry.origin = [100, 0];
+        new_basis.geometry.evidence = crate::environment::desktop::FrameGeometry::Native {
+            geometry: crate::environment::desktop::NativeGeometry {
+                origin: [100, 0],
+                extent: [2000, 1000],
+            },
+        };
         let old_ack = InputReceipt::Item("old-layout".into());
         {
             let mut state = desktop.state();
@@ -1233,7 +1042,7 @@ mod tests {
                 deadline: Instant::now() + PORT_TIMEOUT,
             });
         }
-        let pin = desktop.response_basis().1.unwrap();
+        let pin = desktop.scope().basis.unwrap();
         assert_eq!(desktop.state().require(&pin), Ok(()));
 
         let revision = desktop
@@ -1243,7 +1052,7 @@ mod tests {
         // No hash or capture commit has run yet. The old permit and ACK must already be stale.
         assert_eq!(desktop.state().require(&pin), Err(DesktopError::StaleMount));
         desktop.acknowledge(&old_ack);
-        assert!(desktop.response_basis().1.is_none());
+        assert!(desktop.scope().basis.is_none());
         assert_eq!(desktop.state().require(&pin), Err(DesktopError::StaleMount));
 
         assert!(
@@ -1257,7 +1066,7 @@ mod tests {
                 })
                 .unwrap()
         );
-        assert!(desktop.response_basis().1.is_none());
+        assert!(desktop.scope().basis.is_none());
 
         // An ACK gap can leave an old-layout frame queued with no delivered, sending, or
         // pending basis. Once the layout changes again, the sender must not take that frame.

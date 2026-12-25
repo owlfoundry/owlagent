@@ -50,6 +50,9 @@ successful file change may project bounded metadata from the provider receipt; f
 unchanged operations do not establish an applied change. Observations do not reread the file
 or disclose original file text as change metadata.
 
+A denied or skipped call publishes its classified reply and remains not dispatched. Keep its
+classification distinct from system failure when projecting the [public display](15-ag-ui-stream-protocol-and-display.md#denied-and-skipped-replies).
+
 ### Terminal delivery
 
 After cause classification and all required cleanup attempts, a drained stream emits exactly

@@ -250,9 +250,14 @@ impl EnvironmentCallbacks {
             unsettled.insert(operation.clone(), invocation.clone());
         }
         let result = invocation
-            .dispatch(reviewed, false, cancel, operation.clone(), move || {
-                (permit.current)()
-            })
+            .dispatch(
+                reviewed,
+                false,
+                cancel,
+                operation.clone(),
+                None,
+                move || (permit.current)(),
+            )
             .await;
         let (result, disposition) = match result {
             ToolResult::Succeeded(Ok(content)) => {

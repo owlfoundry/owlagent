@@ -25,7 +25,7 @@ use crate::{
         Effect, ErrorKind, Limits, MIN_RESPONSE_BYTES, ProtocolError, Receipt, ReceiptOutcome,
         ReceiptStage, Session,
     },
-    transport::{self, Client, Reader, ReaderKind, Writer, session_from},
+    transport::{self, Client, DispatchGuard, Reader, ReaderKind, Writer, session_from},
 };
 
 const READINESS: &str = "environment.readiness";
@@ -980,35 +980,76 @@ impl ReadySession {
             .await
     }
 
+    /// Dispatch a terminal-evidence Computer mutation under a synchronous Host fence.
+    /// # Errors
+    /// Reports unsupported methods, refusal before dispatch, or transport/receipt failure.
+    pub async fn call_computer_mutation<P: Serialize>(
+        &self,
+        name: &str,
+        params: P,
+        guard: DispatchGuard,
+    ) -> Result<Value, transport::Error> {
+        self.methods().require(name)?;
+        if !self.0.active()
+            || !name.starts_with("computer.")
+            || !method(name).is_some_and(|method| {
+                method.replay_class == crate::inventory::ReplayClass::TerminalEvidence
+            })
+        {
+            return Err(transport::Error::NotAdmitted);
+        }
+        self.device()
+            .client
+            .guarded_call(self.selector(), name, params, guard)
+            .await
+    }
+
     /// # Errors
     /// Rejects a retired lease or failed native reader attachment.
     pub async fn reader(&self, handle: &str, kind: ReaderKind) -> Result<Reader, transport::Error> {
-        self.methods().require(match kind {
-            ReaderKind::File => "file.open_reader",
-            ReaderKind::Observation { .. } => "computer.observe",
-            ReaderKind::Screen { .. } => "computer.open_screen_stream",
-        })?;
+        self.methods().require(kind.open_method())?;
+        self.methods().require(kind.close_method())?;
         if !self.0.active() {
             return Err(transport::Error::Attachment);
         }
         self.device()
             .client
-            .reader(self.selector(), handle, kind, Some(self))
+            .reader(self.selector(), handle, kind, Some(self), false)
             .await
     }
 
-    /// Discard an issued file reader when data attachment did not succeed.
+    /// Attach a reader while the caller retains ownership of cleanup until success.
+    /// On failure or cancellation, the caller must await [`Self::discard_reader`].
+    ///
+    /// # Errors
+    /// Rejects a retired lease or failed native reader attachment.
+    pub async fn attach_claimed_reader(
+        &self,
+        handle: &str,
+        kind: ReaderKind,
+    ) -> Result<Reader, transport::Error> {
+        self.methods().require(kind.open_method())?;
+        self.methods().require(kind.close_method())?;
+        if !self.0.active() {
+            return Err(transport::Error::Attachment);
+        }
+        self.device()
+            .client
+            .reader(self.selector(), handle, kind, Some(self), true)
+            .await
+    }
+
+    /// Discard an issued file, image or screen reader when data attachment did not succeed.
     ///
     /// # Errors
     /// Reports an inactive Session, unrecognized handle or unconfirmed native cleanup.
     pub async fn discard_reader(&self, handle: &str) -> Result<(), transport::Error> {
-        self.methods().require("file.open_reader")?;
         if !self.0.active() {
             return Err(transport::Error::Attachment);
         }
         self.device()
             .client
-            .discard_reader(self.selector(), handle)
+            .discard_reader(self.selector(), handle, self.methods())
             .await
     }
 

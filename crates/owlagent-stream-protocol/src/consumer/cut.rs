@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ChildState, Entity, Family, Form, Grammar, Lifecycle, Owner, StreamError, invalid};
+use super::{
+    ChildState, Entity, Family, Form, Grammar, Lifecycle, Owner, ReplyEvidence, StreamError,
+    invalid,
+};
 use crate::wire::RunFinishedOutcome;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,10 +116,16 @@ impl Grammar {
         self.pending.get(&id.to_owned()).is_some()
     }
 
-    pub(crate) fn tool_reply(&self, id: &str) -> Option<(&str, bool)> {
-        self.replies
-            .get(&id.to_owned())
-            .map(|reply| (reply.message.as_str(), reply.failed))
+    pub(crate) fn tool_reply(&self, id: &str) -> Option<(&str, ReplyEvidence)> {
+        self.replies.get(&id.to_owned()).map(|reply| {
+            (
+                reply.message.as_str(),
+                ReplyEvidence {
+                    failed: reply.failed,
+                    outcome: reply.outcome,
+                },
+            )
+        })
     }
 
     pub(crate) fn projected_entities(&self) -> impl Iterator<Item = (bool, &str)> {

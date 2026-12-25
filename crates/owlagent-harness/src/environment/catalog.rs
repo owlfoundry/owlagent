@@ -16,19 +16,13 @@ use super::{
     Action, DiscoveredProcess, EnvironmentBinding, EnvironmentDescriptor, EnvironmentError,
     EnvironmentSource, EnvironmentUse, PathStyle, ProcessControl, ProcessOperation, Result,
     TargetEvidence,
+    computer::ComputerScope,
     path::AbsolutePath,
     readiness::{self, Lease, Ready, Status},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MountId(Uuid);
-
-#[cfg(feature = "realtime")]
-impl MountId {
-    pub(crate) const fn uuid(self) -> Uuid {
-        self.0
-    }
-}
 
 #[derive(Clone)]
 pub struct EnvironmentMount {
@@ -102,6 +96,7 @@ impl MountCatalog {
                 ..Table::default()
             })),
             ProcessScope::default(),
+            ComputerScope::default(),
         );
         let controller = EnvironmentController(owner.clone());
         (owner, controller)
@@ -325,7 +320,7 @@ impl EnvironmentController {
 }
 
 #[derive(Clone)]
-pub(crate) struct EnvironmentOwner(Arc<Mutex<Table>>, ProcessScope);
+pub(crate) struct EnvironmentOwner(Arc<Mutex<Table>>, ProcessScope, ComputerScope);
 
 impl EnvironmentOwner {
     fn lock(&self) -> MutexGuard<'_, Table> {
@@ -352,6 +347,7 @@ impl EnvironmentOwner {
             owner: self.clone(),
             borrow: None,
             processes: self.1.clone(),
+            computers: self.2.clone(),
         }
     }
 
@@ -630,6 +626,7 @@ pub struct Environment {
     owner: EnvironmentOwner,
     borrow: Option<Arc<Borrow>>,
     processes: ProcessScope,
+    pub(super) computers: ComputerScope,
 }
 
 struct Borrow {
@@ -805,7 +802,7 @@ impl DesktopLease {
 
 impl Environment {
     #[cfg(feature = "realtime")]
-    fn desktop_selector(&self, id: MountId) -> Result<Selector> {
+    pub(super) fn desktop_selector(&self, id: MountId) -> Result<Selector> {
         let table = self.owner.lock();
         let entry = table.get(id)?;
         Ok(Selector {
@@ -822,13 +819,46 @@ impl Environment {
     }
 
     #[cfg(feature = "realtime")]
+    pub(crate) fn commit_desktop_supplement(
+        &self,
+        mount: MountId,
+        actions: &[Action],
+        current: impl FnOnce() -> bool,
+        send: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let selector = self.desktop_selector(mount)?;
+        let roles = actions
+            .iter()
+            .map(|action| (*action, selector.clone()))
+            .collect::<Vec<_>>();
+        let routes = self.routes_checked(&roles, true, Some(mount))?;
+        for route in &routes {
+            route.authorize()?;
+        }
+        if !current() {
+            return Err(EnvironmentError::Denied);
+        }
+        // Like native input, use catalog -> desktop lock order and call Host grants
+        // before either lock. Unmount and share replacement are synchronous fences.
+        let table = self.owner.lock();
+        table.open()?;
+        for (role, route) in roles.iter().zip(&routes) {
+            let (_, ready) = self.resolve_ready(&table, role, route)?;
+            if !ready.actions.contains(&role.0) {
+                return Err(EnvironmentError::Unsupported);
+            }
+        }
+        send()
+    }
+
+    #[cfg(feature = "realtime")]
     pub(crate) async fn open_desktop(
         &self,
         mount: MountId,
         cancel: &CancellationToken,
     ) -> Result<DesktopLease> {
         let selector = self.desktop_selector(mount)?;
-        let action = Action::DesktopObserve;
+        let action = Action::ComputerObserve;
         let roles = [(action, selector)];
         let configured = self.routes(&roles, false)?;
         if configured[0].mount.id != mount {
@@ -885,6 +915,7 @@ impl Environment {
 
     pub(crate) fn for_run(mut self) -> Self {
         self.processes = ProcessScope::default();
+        self.computers = ComputerScope::default();
         self
     }
 
@@ -983,6 +1014,7 @@ impl Environment {
         Ok(Self {
             owner: self.owner.clone(),
             processes: self.processes.clone(),
+            computers: ComputerScope::default(),
             borrow: Some(Arc::new(Borrow {
                 ids,
                 default,
@@ -1295,6 +1327,27 @@ impl Environment {
                 lease: ready.lease(runtime),
             })
             .collect())
+    }
+
+    pub(super) fn commit_computer<T>(
+        &self,
+        pins: &[Pinned],
+        send: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        for pin in pins {
+            pin.route.authorize()?;
+        }
+        let table = self.owner.lock();
+        table.open()?;
+        for pin in pins {
+            let Status::Ready(ready) = &table.get(pin.route.mount.id)?.status else {
+                return Err(EnvironmentError::Stale);
+            };
+            if !Arc::ptr_eq(ready, &pin.lease.ready) || !ready.actions.contains(&pin.route.action) {
+                return Err(EnvironmentError::Stale);
+            }
+        }
+        send()
     }
 
     // A retained shell may outlive normal Run closure, but its exact route may not change.

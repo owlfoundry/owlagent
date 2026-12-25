@@ -1,8 +1,8 @@
+use super::reply_fields;
 use super::{
     BTreeMap, DisplayError, Frame, HashSet, Item, ItemChange, ItemId, ItemKind, ItemShape,
     ItemStatus, ItemValue, Plan, Value,
 };
-use super::{reply_status, tool_failed};
 use crate::wire::{Message, ToolCall};
 
 impl Frame<'_> {
@@ -54,8 +54,8 @@ impl Frame<'_> {
             if let Some(item) = self.fold.items.get(&key).filter(|item| item.is_visible()) {
                 present.insert(key);
                 let mut set = BTreeMap::new();
-                let status = self.snapshot_reply(&mut set, id, reply);
-                self.replace_fields(plan, item, status, set, |key| {
+                let status = self.snapshot_reply(&mut set, id, reply)?;
+                self.replace_fields(plan, item, Some(status), set, |key| {
                     key.starts_with("metadata.") || reply_supplement(key)
                 });
             }
@@ -120,18 +120,20 @@ impl Frame<'_> {
                 self.text("encrypted_value", value),
             );
         }
-        let mut status = reply.and_then(|reply| self.snapshot_reply(&mut set, &call.id, reply));
+        let mut status = reply
+            .map(|reply| self.snapshot_reply(&mut set, &call.id, reply))
+            .transpose()?;
         let item = self.fold.items.get(&key);
         if item.is_none_or(|item| !item.is_visible()) {
             set.insert("args_complete".into(), ItemValue::Json(Value::Bool(true)));
             status = Some(status.unwrap_or_else(|| {
-                if let Some((message_id, failed)) = self.fold.grammar.tool_reply(&call.id) {
+                if let Some((message_id, evidence)) = self.fold.grammar.tool_reply(&call.id) {
                     set.insert("result".into(), ItemValue::Omitted);
                     set.insert(
                         "result_message_id".into(),
                         ItemValue::Inline(message_id.into()),
                     );
-                    reply_status(failed)
+                    reply_fields(&mut set, evidence)
                 } else if self.fold.grammar.owner_is_closed(owner) {
                     ItemStatus::Interrupted
                 } else {
@@ -190,7 +192,7 @@ impl Frame<'_> {
         set: &mut BTreeMap<String, ItemValue>,
         call: &str,
         reply: &Message,
-    ) -> Option<ItemStatus> {
+    ) -> Result<ItemStatus, DisplayError> {
         let Message::Tool {
             id,
             content,
@@ -200,7 +202,7 @@ impl Frame<'_> {
             ..
         } = reply
         else {
-            return None;
+            unreachable!("snapshot reply must be a tool message");
         };
         set.extend(self.project_metadata(metadata.as_ref()));
         self.result_fields(set, id, content);
@@ -213,13 +215,11 @@ impl Frame<'_> {
                 self.text("result_encrypted_value", value),
             );
         }
-        let failed = tool_failed(metadata.as_ref(), error.as_deref())
-            || self
-                .fold
+        let evidence =
+            self.fold
                 .grammar
-                .tool_reply(call)
-                .is_some_and(|(_, failed)| failed);
-        Some(reply_status(failed))
+                .reply_evidence(call, metadata.as_ref(), error.as_deref())?;
+        Ok(reply_fields(set, evidence))
     }
 
     fn replace_message(&self, plan: &mut Plan, message: &Message) -> Result<ItemId, DisplayError> {

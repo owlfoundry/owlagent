@@ -1,6 +1,6 @@
 //! Trusted EIP stdio. Supply protocol stdout and stdin from the Host; keep stderr separate.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, future::poll_fn, pin::Pin, task::Poll};
 
 use bytes::Bytes;
 use tokio::io::{
@@ -9,7 +9,7 @@ use tokio::io::{
 
 use super::{
     Client, Config, Error,
-    framed::{Framed, ReadWire, Wire, WriteWire},
+    framed::{FirstWrite, Framed, ReadWire, Wire, WriteWire},
 };
 use crate::protocol::Limits;
 
@@ -149,7 +149,7 @@ fn headers(header: &[u8], limits: Limits) -> Result<(usize, bool), Error> {
 struct Writer<W>(W);
 
 impl<W: AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<W> {
-    async fn write(&mut self, packet: Wire) -> Result<(), Error> {
+    async fn write(&mut self, packet: Wire, begin: &mut FirstWrite<'_>) -> Result<(), Error> {
         let (body, content_type): (Bytes, &str) = match packet {
             Wire::Control(body) => (body, JSON),
             Wire::Binary(body) => (body, BINARY),
@@ -159,8 +159,23 @@ impl<W: AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<W> {
             "Content-Length: {}\r\nContent-Type: {content_type}\r\n\r\n",
             body.len()
         );
+        // A successful partial header write also starts an indivisible frame on a pipe.
+        // Pending preserves framing and permits another authority check on the next poll.
+        let written = poll_fn(|cx| {
+            let mut write = Poll::Pending;
+            begin(&mut || {
+                write = Pin::new(&mut self.0).poll_write(cx, header.as_bytes());
+                matches!(write, Poll::Ready(Ok(count)) if count != 0)
+            })?;
+            match write {
+                Poll::Ready(Ok(count)) if count != 0 => Poll::Ready(Ok(count)),
+                Poll::Ready(_) => Poll::Ready(Err(Error::Disconnected)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await?;
         self.0
-            .write_all(header.as_bytes())
+            .write_all(&header.as_bytes()[written..])
             .await
             .map_err(|_| Error::Disconnected)?;
         self.0
@@ -176,6 +191,82 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+
+    #[tokio::test]
+    async fn backpressured_first_pipe_write_rechecks_authority() {
+        use crate::{
+            protocol::{Outbound, RequestId, Route},
+            transport::{Carrier, Dispatch},
+        };
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+        use tokio::{sync::Notify, time::timeout};
+
+        let config = Config::default();
+        let (mut pipe, mut peer) = tokio::io::duplex(64);
+        let full = [0u8; 64];
+        pipe.write_all(&full).await.unwrap();
+        let (read, write) = tokio::io::split(pipe);
+        let carrier = Framed::start(
+            Reader {
+                input: BufReader::new(read),
+                limits: config.limits,
+                header: Vec::new(),
+            },
+            Writer(write),
+            config,
+        )
+        .unwrap();
+        let current = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(AtomicBool::new(false));
+        let checked = Arc::new(Notify::new());
+        let mut effect = carrier.control(
+            Outbound {
+                method: crate::inventory::method("computer.click").unwrap(),
+                route: Route {
+                    id: RequestId::Integer(1),
+                    session: None,
+                },
+                response_limit: 4096,
+                body: Bytes::from_static(b"unwritable while full"),
+                expected_device: None,
+                expected_generation: None,
+                required_methods: Vec::new(),
+            },
+            Dispatch {
+                guard: Some(Box::new({
+                    let (current, sent, checked) = (current.clone(), sent.clone(), checked.clone());
+                    move |send| {
+                        if current.load(Ordering::Acquire) {
+                            sent.store(send(), Ordering::Release);
+                            checked.notify_one();
+                        }
+                    }
+                })),
+                ..Dispatch::default()
+            },
+        );
+        tokio::select! {
+            result = &mut effect => panic!("finished while pipe was full: {result:?}"),
+            ready = timeout(Duration::from_secs(2), checked.notified()) => ready.unwrap(),
+        }
+        assert!(!sent.load(Ordering::Acquire));
+        current.store(false, Ordering::Release);
+        let mut drained = [1u8; 64];
+        peer.read_exact(&mut drained).await.unwrap();
+        assert_eq!(full, drained);
+        assert!(matches!(effect.await, Err(Error::NotAdmitted)));
+        assert!(
+            timeout(Duration::from_millis(50), peer.read_u8())
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn headers_have_one_canonical_length_and_no_authority_or_encodings() {

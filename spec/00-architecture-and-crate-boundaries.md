@@ -157,7 +157,9 @@ flowchart LR
 The composing capability translates arguments and publishes authorized output. The subsystem
 returns bytes and target evidence. [Browser scope](11-multi-browser-and-live-desktop.md) governs
 selection, page authority, human control and reference validity. A tunnel or Environment alias
-alone grants no browser access.
+alone grants no browser access. Optional native [Computer tools](09-environments-and-operations.md#computer-clipboard-and-accessibility)
+use Environment operations independently of CDP or duplex models. `realtime` adds the Live share,
+frame and control lifecycle; it reuses the Computer tools and their dispatch authority.
 
 ## Identity domains
 

@@ -62,25 +62,28 @@ mod native {
     };
 
     use bytes::Bytes;
+    use owlagent_core::{OperationId, TerminalEffectOutcome};
     use owlagent_model::{CancellationToken, ModelFuture, realtime::InputReceipt};
+    use serde_json::{Value, json};
     use tokio::{
         sync::{Semaphore, mpsc},
         time::{Instant, advance, timeout},
     };
 
     use super::super::{
-        DesktopController, DesktopError, DesktopMode, DesktopShare, InputBatch, InputStep,
-        LiveDesktopConfig, Point,
+        DesktopController, DesktopError, DesktopMode, DesktopShare, LiveDesktopConfig,
     };
     use crate::{
         checkpoint::PortableState,
         environment::{
-            Action, Environment, EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor,
+            AccessibilityMutationResult, AccessibilityRequest, Action, Environment,
+            EnvironmentBinding, EnvironmentCall, EnvironmentConnector, EnvironmentDescriptor,
             EnvironmentError, EnvironmentExecution, EnvironmentMount, EnvironmentOwner,
             EnvironmentSource, MountCatalog, PathStyle, Result, TargetEvidence,
             desktop::{
-                ComputerObservation, DesktopFrame, DisplayGeometry, InputPermit, NativeInput,
-                ScreenCapture, ScreenStream,
+                ComputerActionResult, ComputerAnchor, ComputerEffect, ComputerImage, ComputerInput,
+                ComputerReceipt, CoordinateSpace, DesktopFrame, DisplayGeometry, FrameGeometry,
+                InputPermit, ObservedComputer, ScreenCapture, ScreenStream,
             },
         },
         run::EgressPolicy,
@@ -95,7 +98,7 @@ mod native {
         pub(super) hold: AtomicBool,
         pub(super) panic_after_commit: AtomicBool,
         uncertain: AtomicBool,
-        cleanup_failed: AtomicBool,
+        pub(super) cleanup_failed: AtomicBool,
         pub(super) hold_cleanup: AtomicBool,
         pub(super) cleanups: AtomicUsize,
         pub(super) first: Semaphore,
@@ -105,6 +108,10 @@ mod native {
         pub(super) step_attempts: AtomicUsize,
         pub(super) hold_before_step: AtomicUsize,
         pub(super) before_step: Semaphore,
+        pub(super) accessibility: Mutex<Vec<Value>>,
+        pub(super) revoke_inspect_after_input: AtomicBool,
+        inspect_current: AtomicBool,
+        pub(super) observe_current: AtomicBool,
         frame_requests: Semaphore,
     }
 
@@ -123,9 +130,13 @@ mod native {
                 cwd: "/native".into(),
                 style: PathStyle::Posix,
                 actions: [
-                    Action::DesktopObserve,
-                    Action::DesktopPointer,
-                    Action::DesktopKeyboard,
+                    Action::ComputerObserve,
+                    Action::ComputerClick,
+                    Action::ComputerPressKeys,
+                    Action::ComputerTypeText,
+                    Action::ComputerA11YRoots,
+                    Action::ComputerA11YInspect,
+                    Action::ComputerAxValueStringSet,
                 ]
                 .into(),
                 shell_egress: EgressPolicy::Unrestricted,
@@ -153,10 +164,60 @@ mod native {
         }
     }
 
+    fn node() -> Value {
+        json!({"backend":"ax","backend_epoch":"current","node_handle":"private-native-handle"})
+    }
+
     impl EnvironmentExecution for Provider {
         fn descriptor(&self) -> EnvironmentDescriptor {
             EnvironmentSource::descriptor(self)
         }
+        fn read_accessibility(
+            &self,
+            request: AccessibilityRequest,
+            _: CancellationToken,
+        ) -> ModelFuture<'_, Result<Value>> {
+            Box::pin(async move {
+                assert_eq!(request.action(), Action::ComputerA11YRoots);
+                Ok(json!({"roots":[node()]}))
+            })
+        }
+
+        fn mutate_accessibility<'a>(
+            &'a self,
+            request: AccessibilityRequest,
+            operation: &'a OperationId,
+            permit: InputPermit,
+            _: CancellationToken,
+        ) -> ModelFuture<'a, Result<AccessibilityMutationResult>> {
+            Box::pin(async move {
+                assert_eq!(request.action(), Action::ComputerAxValueStringSet);
+                assert_eq!(request.arguments()["node"], node());
+                permit.commit(|| {
+                    self.0
+                        .accessibility
+                        .lock()
+                        .unwrap()
+                        .push(request.arguments().clone());
+                    Ok(())
+                })?;
+                if self.0.revoke_inspect_after_input.load(SeqCst) {
+                    self.0.inspect_current.store(false, SeqCst);
+                }
+                // A host adapter can return unsolicited readback. The common tool layer
+                // must fence projection even when the adapter does not.
+                Ok(AccessibilityMutationResult {
+                    receipt: ComputerReceipt {
+                        operation_id: operation.clone(),
+                        outcome: TerminalEffectOutcome::Succeeded,
+                    },
+                    effect: ComputerEffect::Executed,
+                    dispatch_complete: true,
+                    content: json!({"receipt":"original mutation", "observation":{"node":node()}}),
+                })
+            })
+        }
+
         fn open_screen_stream<'a>(
             &'a self,
             _: &'a str,
@@ -175,51 +236,69 @@ mod native {
                 Ok(Box::new(self.clone()) as _)
             })
         }
-        fn computer_observe<'a>(
+        fn observe_computer<'a>(
             &'a self,
-            _: &'a str,
+            _: Option<&'a str>,
+            _: u16,
             _: CancellationToken,
-        ) -> ModelFuture<'a, Result<ComputerObservation>> {
+        ) -> ModelFuture<'a, Result<ObservedComputer>> {
             Box::pin(async {
                 if self.0.hold_observe.swap(false, SeqCst) {
                     self.0.observing.add_permits(1);
                     self.0.release.acquire().await.unwrap().forget();
                 }
-                Ok(ComputerObservation {
-                    id: "opaque-observation".into(),
-                    geometry: self.0.geometry.lock().unwrap().clone(),
+                let geometry = self.0.geometry.lock().unwrap().clone();
+                Ok(ObservedComputer {
+                    anchor: ComputerAnchor {
+                        id: "opaque-observation".into(),
+                        target_id: geometry.display,
+                        native: native_geometry(geometry.evidence),
+                        image_size: geometry.image_size,
+                    },
+                    image: ComputerImage {
+                        jpeg: jpeg(0),
+                        size: geometry.image_size,
+                    },
                 })
             })
         }
-        fn computer_step<'a>(
+        fn input_computer<'a>(
             &'a self,
-            observation: &'a ComputerObservation,
-            input: &'a NativeInput,
-            permit: InputPermit<'a>,
+            anchor: Option<&'a ComputerAnchor>,
+            input: &'a ComputerInput,
+            operation: &'a OperationId,
+            permit: InputPermit,
             _: CancellationToken,
-        ) -> ModelFuture<'a, Result<()>> {
+        ) -> ModelFuture<'a, Result<ComputerActionResult>> {
             Box::pin(async move {
                 let step = self.0.step_attempts.fetch_add(1, SeqCst) + 1;
                 if step == self.0.hold_before_step.load(SeqCst) {
                     self.0.before_step.add_permits(1);
                     self.0.release.acquire().await.unwrap().forget();
                 }
-                if self.0.evicted.load(SeqCst)
-                    || self
-                        .0
-                        .expiry
-                        .lock()
-                        .unwrap()
-                        .is_some_and(|expiry| expiry <= Instant::now())
-                    || observation.geometry != *self.0.geometry.lock().unwrap()
-                {
-                    return Err(EnvironmentError::Stale);
+                if let Some(anchor) = anchor {
+                    let geometry = self.0.geometry.lock().unwrap();
+                    if self.0.evicted.load(SeqCst)
+                        || self
+                            .0
+                            .expiry
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|expires| expires <= Instant::now())
+                        || anchor.native != native_geometry(geometry.evidence)
+                        || anchor.target_id != geometry.display
+                    {
+                        return Err(EnvironmentError::Stale);
+                    }
                 }
                 permit.commit(|| {
-                    let NativeInput::Click { x, y } = input else {
-                        panic!("expected a click")
+                    let point = match input {
+                        ComputerInput::Click { point, .. } => (point.x, point.y),
+                        ComputerInput::PressKeys { .. } => (u32::MAX, u32::MAX),
+                        ComputerInput::TypeText { .. } => (u32::MAX, 0),
+                        _ => panic!("unexpected fixture action"),
                     };
-                    self.0.dispatched.lock().unwrap().push((*x, *y));
+                    self.0.dispatched.lock().unwrap().push(point);
                     Ok(())
                 })?;
                 assert!(
@@ -230,28 +309,33 @@ mod native {
                     self.0.first.add_permits(1);
                     self.0.release.acquire().await.unwrap().forget();
                 }
+                self.0.cleanups.fetch_add(1, SeqCst);
+                if self.0.hold_cleanup.load(SeqCst) {
+                    self.0.release.acquire().await.unwrap().forget();
+                }
                 if self.0.uncertain.load(SeqCst) {
-                    Err(EnvironmentError::Io)
+                    Err(EnvironmentError::UnknownEffect)
                 } else {
-                    Ok(())
+                    Ok(ComputerActionResult {
+                        receipt: ComputerReceipt {
+                            operation_id: operation.clone(),
+                            outcome: TerminalEffectOutcome::Succeeded,
+                        },
+                        effect: ComputerEffect::Executed,
+                        input_cleanup_complete: !self.0.cleanup_failed.load(SeqCst),
+                    })
                 }
             })
         }
-        fn computer_cleanup<'a>(
-            &'a self,
-            _: &'a ComputerObservation,
-        ) -> ModelFuture<'a, Result<()>> {
-            Box::pin(async {
-                self.0.cleanups.fetch_add(1, SeqCst);
-                if self.0.hold_cleanup.load(SeqCst) {
-                    std::future::pending::<()>().await;
-                }
-                if self.0.cleanup_failed.load(SeqCst) {
-                    Err(EnvironmentError::Io)
-                } else {
-                    Ok(())
-                }
-            })
+    }
+
+    fn native_geometry(
+        evidence: FrameGeometry,
+    ) -> Option<crate::environment::desktop::NativeGeometry> {
+        match evidence {
+            FrameGeometry::Native { geometry } => Some(geometry),
+            #[cfg(feature = "envd")]
+            FrameGeometry::Envd { .. } => None,
         }
     }
 
@@ -271,8 +355,6 @@ mod native {
         provider: Arc<Native>,
         frames: mpsc::Sender<DesktopFrame>,
         share: DesktopShare,
-        permission: Arc<AtomicBool>,
-        delivery: Arc<AtomicBool>,
         desktop: DesktopController,
         owner: EnvironmentOwner,
         screen: tokio::task::JoinHandle<std::result::Result<(), DesktopError>>,
@@ -285,14 +367,39 @@ mod native {
         pub(super) catalog: MountCatalog,
     }
 
+    fn native_mount(alias: &str, provider: Arc<Native>) -> EnvironmentMount {
+        let source = Provider(provider.clone());
+        let descriptor = EnvironmentSource::descriptor(&source);
+        EnvironmentMount {
+            alias: alias.into(),
+            working_directory: None,
+            ceiling: descriptor.actions,
+            binding: EnvironmentBinding {
+                target: descriptor.target,
+                configuration_revision: "cfg".into(),
+                authority_revision: "grant".into(),
+                authority: Arc::new(move |action| match action.action {
+                    Action::ComputerA11YInspect => provider.inspect_current.load(SeqCst),
+                    Action::ComputerObserve => provider.observe_current.load(SeqCst),
+                    _ => true,
+                }),
+            },
+            source: Arc::new(source),
+        }
+    }
+
     impl NativeFixture {
         pub(super) fn new() -> Self {
             let (frames, rx) = mpsc::channel(2);
             let provider = Arc::new(Native {
                 geometry: Mutex::new(DisplayGeometry {
                     display: "main".into(),
-                    origin: [-500, 10],
-                    extent: [2000, 1000],
+                    evidence: crate::environment::desktop::FrameGeometry::Native {
+                        geometry: crate::environment::desktop::NativeGeometry {
+                            origin: [-500, 10],
+                            extent: [2000, 1000],
+                        },
+                    },
                     image_size: [20, 10],
                 }),
                 frames: tokio::sync::Mutex::new(rx),
@@ -312,26 +419,14 @@ mod native {
                 step_attempts: AtomicUsize::new(0),
                 hold_before_step: AtomicUsize::new(0),
                 before_step: Semaphore::new(0),
+                accessibility: Mutex::default(),
+                revoke_inspect_after_input: AtomicBool::new(false),
+                inspect_current: AtomicBool::new(true),
+                observe_current: AtomicBool::new(true),
                 frame_requests: Semaphore::new(0),
             });
-            let source = Provider(provider.clone());
-            let descriptor = EnvironmentSource::descriptor(&source);
-            let catalog = MountCatalog::new(
-                [EnvironmentMount {
-                    alias: "desktop".into(),
-                    working_directory: None,
-                    ceiling: descriptor.actions,
-                    binding: EnvironmentBinding {
-                        target: descriptor.target,
-                        configuration_revision: "cfg".into(),
-                        authority_revision: "grant".into(),
-                        authority: Arc::new(|_| true),
-                    },
-                    source: Arc::new(source),
-                }],
-                None,
-            )
-            .unwrap();
+            let catalog =
+                MountCatalog::new([native_mount("desktop", provider.clone())], None).unwrap();
             let share = DesktopShare {
                 mount: catalog.mount_id("desktop").unwrap(),
                 display: "main".into(),
@@ -363,7 +458,7 @@ mod native {
                     .native_share(share.clone(), {
                         let permission = permission.clone();
                         Arc::new(move |_, action| {
-                            action == Action::DesktopObserve || permission.load(SeqCst)
+                            action == Action::ComputerObserve || permission.load(SeqCst)
                         })
                     })
                     .frame_delivery({
@@ -384,8 +479,6 @@ mod native {
                 provider,
                 frames,
                 share,
-                permission,
-                delivery,
                 desktop,
                 owner,
                 screen,
@@ -424,21 +517,6 @@ mod native {
             receipt
         }
 
-        async fn batch(
-            &self,
-            steps: Vec<InputStep>,
-        ) -> std::result::Result<super::super::ComputerBatch, DesktopError> {
-            self.desktop
-                .batch(
-                    self.env(),
-                    self.desktop.response_basis().1,
-                    batch(steps),
-                    CancellationToken::new(),
-                    Arc::new(|| true),
-                )
-                .await
-        }
-
         async fn finish(self) {
             self.desktop.close();
             self.screen.await.unwrap().unwrap();
@@ -453,368 +531,346 @@ mod native {
     }
 
     pub(super) fn jpeg(marker: u8) -> Bytes {
-        // SOI and SOF0 with a 20x10 image; the guard needs dimensions, not decompression.
-        Bytes::copy_from_slice(&[0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 0, 10, 0, 20, marker])
+        let image = include_bytes!("../environment/tests/fixtures/desktop.jpg");
+        let mut bytes = Vec::with_capacity(image.len() + 5);
+        bytes.extend_from_slice(&image[..2]);
+        bytes.extend_from_slice(&[0xff, 0xfe, 0, 3, marker]);
+        bytes.extend_from_slice(&image[2..]);
+        Bytes::from(bytes)
     }
 
-    fn click(x: u16) -> InputStep {
-        InputStep::Click {
-            at: Point { x, y: 500 },
-        }
+    use crate::realtime::desktop::ControlScope;
+    use crate::tools::registration::ToolResult;
+    use owlagent_core::{EffectDisposition, SafeFailure};
+
+    async fn click(environment: Environment, x: u32, control: ControlScope) -> ToolResult {
+        atomic(
+            Action::ComputerClick,
+            json!({"observation_id":"live","point":{"x":x,"y":500}}),
+            environment,
+            Some(&control),
+        )
+        .await
     }
 
-    fn batch(steps: Vec<InputStep>) -> InputBatch {
-        InputBatch {
-            observation_id: "live".into(),
-            steps,
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn native_input_requires_exact_confirmed_frame_and_validates_the_whole_batch() {
-        let desktop = Fixture::new();
-        let click_once = || vec![click(1000)];
-        assert_eq!(
-            desktop.batch(click_once()).await,
-            Err(DesktopError::FrameRequired)
-        );
-        desktop.desktop.offer_frame(jpeg(1), 20, 10).unwrap();
-        let hint = desktop.prepare_frame("hint").await;
-        desktop.desktop.acknowledge(&hint);
-        assert_eq!(
-            desktop.batch(click_once()).await,
-            Err(DesktopError::FrameRequired)
-        );
-        desktop.queue(2).await;
-        let trusted = desktop.prepare_frame("trusted").await;
-        desktop.desktop.acknowledge(&hint);
-        assert_eq!(
-            desktop.batch(click_once()).await,
-            Err(DesktopError::FrameRequired)
-        );
-        desktop.desktop.acknowledge(&trusted);
-        desktop.permission.store(false, SeqCst);
-        assert_eq!(desktop.batch(click_once()).await, Err(DesktopError::Denied));
-        desktop.permission.store(true, SeqCst);
-        assert_eq!(
-            desktop.batch(vec![click(500), click(1001)]).await,
-            Err(DesktopError::InvalidInput)
-        );
-        assert!(desktop.provider.dispatched.lock().unwrap().is_empty());
-        assert_eq!(
-            desktop.batch(click_once()).await.unwrap().completed_steps,
-            1
-        );
-        assert_eq!(*desktop.provider.dispatched.lock().unwrap(), [(19, 5)]);
-
-        let old_epoch = desktop.desktop.response_basis().1;
-        desktop.desktop.pause();
-        desktop.desktop.resume_control();
-        desktop.desktop.acknowledge(&trusted);
-        assert_eq!(
-            desktop
-                .desktop
-                .batch(
-                    desktop.env(),
-                    old_epoch,
-                    batch(click_once()),
-                    CancellationToken::new(),
-                    Arc::new(|| true)
-                )
-                .await,
-            Err(DesktopError::StaleMount)
-        );
-        assert_eq!(
-            desktop.batch(click_once()).await,
-            Err(DesktopError::FrameRequired)
-        );
-        desktop.queue(3).await;
-        let fresh = desktop.prepare_frame("new-epoch").await;
-        desktop.desktop.acknowledge(&fresh);
-        let old_share = desktop.desktop.response_basis().1;
-        desktop.desktop.select_share(Some(desktop.share.clone()));
-        assert_eq!(
-            desktop
-                .desktop
-                .batch(
-                    desktop.env(),
-                    old_share,
-                    batch(click_once()),
-                    CancellationToken::new(),
-                    Arc::new(|| true)
-                )
-                .await,
-            Err(DesktopError::StaleMount)
-        );
-
-        for (index, change_display) in [false, true].into_iter().enumerate() {
-            desktop.queue(4 + u8::try_from(index).unwrap()).await;
-            let fresh = desktop.prepare_frame(&format!("new-share-{index}")).await;
-            desktop.desktop.acknowledge(&fresh);
-            let original = desktop.provider.geometry.lock().unwrap().clone();
-            {
-                let mut geometry = desktop.provider.geometry.lock().unwrap();
-                if change_display {
-                    geometry.display = "other".into();
-                } else {
-                    geometry.origin[0] += 1;
-                }
+    async fn atomic(
+        action: Action,
+        args: serde_json::Value,
+        environment: Environment,
+        control: Option<&ControlScope>,
+    ) -> ToolResult {
+        let mut reviewed = match EnvironmentCall::computer(
+            crate::environment::ComputerCommand::Atomic(action),
+            &args,
+            CoordinateSpace::Pixels,
+            environment,
+            control,
+        ) {
+            Ok(reviewed) => reviewed,
+            Err(error) => return ToolResult::Failed(error),
+        };
+        let cancel = CancellationToken::new();
+        let _turn = if action.is_computer_mutation() {
+            match reviewed.computer_input_queue() {
+                Some(queue) => Some(queue.lock_owned().await),
+                None => None,
             }
-            assert_eq!(
-                desktop.batch(click_once()).await,
-                Err(DesktopError::StaleMount)
-            );
-            *desktop.provider.geometry.lock().unwrap() = original;
-        }
-        assert_eq!(desktop.provider.dispatched.lock().unwrap().len(), 1);
-        desktop.finish().await;
+        } else {
+            None
+        };
+        reviewed.ready(&cancel).await.unwrap();
+        reviewed.capture_sessions().unwrap();
+        let invocation = reviewed.invocation(false).unwrap();
+        let result = invocation
+            .dispatch(
+                reviewed,
+                false,
+                cancel,
+                OperationId::new(uuid::Uuid::new_v4().to_string()),
+                Some(InputPermit::new(|send| send())),
+                || true,
+            )
+            .await;
+        assert!(invocation.cleanup().await);
+        result
     }
 
-    async fn assert_old_basis_stays_invalid(
-        desktop: &Fixture,
-        old_basis: Option<super::super::desktop::InputBasis>,
-    ) {
-        assert_eq!(
-            desktop
-                .desktop
-                .batch(
-                    desktop.env(),
-                    old_basis,
-                    batch(vec![click(500)]),
-                    CancellationToken::new(),
-                    Arc::new(|| true)
-                )
-                .await,
-            Err(DesktopError::StaleMount)
-        );
-        assert!(desktop.provider.dispatched.lock().unwrap().is_empty());
-        assert_eq!(
-            desktop
-                .batch(vec![click(500)])
-                .await
-                .unwrap()
-                .completed_steps,
-            1
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fresh_ack_after_delivery_gap_does_not_reinstate_an_old_basis() {
-        let desktop = Fixture::new();
-        desktop.queue(1).await;
-        let receipt = desktop.prepare_frame("initial").await;
-        desktop.desktop.acknowledge(&receipt);
-        let admitted = desktop.desktop.response_basis().1;
-        desktop.queue(2).await;
-        let unconfirmed = desktop.prepare_frame("gap").await;
-        advance(Duration::from_secs(10)).await;
-        desktop.desktop.acknowledge(&unconfirmed);
-        desktop.queue(3).await;
-        let fresh = desktop.prepare_frame("fresh").await;
-        desktop.desktop.acknowledge(&fresh);
-        assert_old_basis_stays_invalid(&desktop, admitted).await;
-        desktop.finish().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn queued_capture_survives_the_previous_frames_ack_timeout() {
-        let desktop = Fixture::new();
-        desktop.queue(1).await;
-        let initial = desktop.prepare_frame("initial").await;
-        desktop.desktop.acknowledge(&initial);
-        let old_response = desktop
-            .desktop
-            .response_basis()
-            .1
-            .expect("trusted initial frame");
-        desktop.queue(2).await;
-        let lost = desktop.prepare_frame("lost-ack").await;
-        let sent_at = Instant::now();
-        // The third request is for the capture after `lost`. After it yields another
-        // frame, entering `next` once more proves the screen task has queued that frame.
-        desktop
-            .provider
-            .frame_requests
-            .acquire_many(3)
-            .await
-            .unwrap()
-            .forget();
-        desktop.queue(3).await;
-        desktop
-            .provider
-            .frame_requests
-            .acquire()
-            .await
-            .unwrap()
-            .forget();
-        assert!(sent_at.elapsed() < Duration::from_secs(10));
-
-        advance(Duration::from_secs(10)).await;
-        let recovered = desktop.prepare_frame("recovered").await;
-        desktop.desktop.acknowledge(&lost);
-        assert!(desktop.desktop.response_basis().1.is_none());
-        desktop.desktop.acknowledge(&recovered);
-        assert_old_basis_stays_invalid(&desktop, Some(old_response)).await;
-        desktop.finish().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn batch_revokes_remaining_steps_and_blocks_after_uncertain_cleanup() {
-        let desktop = Fixture::new();
-        desktop.queue(1).await;
-        let receipt = desktop.prepare_frame("before-pause").await;
-        desktop.desktop.acknowledge(&receipt);
-        desktop.provider.hold.store(true, SeqCst);
-        let running = tokio::spawn({
-            let control = desktop.desktop.clone();
-            let environment = desktop.env();
-            async move {
-                control
-                    .batch(
-                        environment,
-                        control.response_basis().1,
-                        batch(vec![click(500); 4]),
-                        CancellationToken::new(),
-                        Arc::new(|| true),
-                    )
-                    .await
-            }
-        });
-        desktop.provider.first.acquire().await.unwrap().forget();
-        desktop.desktop.pause();
-        desktop.provider.release.add_permits(1);
-        let report = running.await.unwrap().unwrap();
-        assert_eq!(
-            (
-                report.completed_steps,
-                report.stopped_before_step,
-                report.uncertain_step,
-                report.input_cleanup_complete
-            ),
-            (1, Some(1), None, true)
-        );
-        assert_eq!(desktop.provider.cleanups.load(SeqCst), 1);
-        desktop.desktop.resume_control();
-        assert_eq!(
-            desktop.batch(vec![click(500)]).await,
-            Err(DesktopError::FrameRequired)
-        );
-        desktop.queue(2).await;
-        let receipt = desktop.prepare_frame("after-pause").await;
-        desktop.desktop.acknowledge(&receipt);
-        desktop.provider.uncertain.store(true, SeqCst);
-        desktop.provider.cleanup_failed.store(true, SeqCst);
-        let report = desktop.batch(vec![click(500); 2]).await.unwrap();
-        assert_eq!(
-            (
-                report.completed_steps,
-                report.stopped_before_step,
-                report.uncertain_step,
-                report.input_cleanup_complete
-            ),
-            (0, Some(1), Some(0), false)
-        );
-        desktop.desktop.resume_control();
-        assert_eq!(
-            desktop.batch(vec![click(500)]).await,
-            Err(DesktopError::InputBlocked)
-        );
-        assert_eq!(desktop.provider.dispatched.lock().unwrap().len(), 2);
-        desktop.finish().await;
+    fn failed(result: ToolResult) -> SafeFailure {
+        let ToolResult::Failed(error) = result else {
+            panic!("expected failure")
+        };
+        error
     }
 
     #[tokio::test]
-    async fn input_report_can_be_reconciled_as_soon_as_it_is_observed() {
-        let desktop = Fixture::new();
-        desktop.queue(1).await;
-        let receipt = desktop.prepare_frame("before-reconcile").await;
-        desktop.desktop.acknowledge(&receipt);
-        desktop.provider.uncertain.store(true, SeqCst);
-        desktop.provider.cleanup_failed.store(true, SeqCst);
-        let observer = tokio::task::spawn_blocking({
-            let controller = desktop.desktop.clone();
-            let mut reports = controller.subscribe_input_reports();
-            let runtime = tokio::runtime::Handle::current();
-            move || {
-                let report = runtime.block_on(reports.changed()).unwrap();
-                assert_eq!(report.uncertain_step, Some(0));
-                assert!(!report.input_cleanup_complete);
-                controller.reconcile_input();
+    async fn keyboard_only_share_has_no_frame_but_can_dispatch() {
+        let NativeFixture {
+            provider,
+            share,
+            catalog,
+            ..
+        } = NativeFixture::new();
+        let (owner, _) = catalog.bind();
+        owner.stage(&BTreeMap::new()).unwrap();
+        owner.activate();
+        let desktop =
+            DesktopController::new(LiveDesktopConfig::new(DesktopMode::Control).native_share(
+                share,
+                Arc::new(|_, action| action != Action::ComputerObserve),
+            ));
+        let screen = tokio::spawn({
+            let desktop = desktop.clone();
+            let environment = owner.view();
+            async move {
+                desktop
+                    .screen(Some(environment), CancellationToken::new())
+                    .await
             }
         });
-        desktop.batch(vec![click(500)]).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), observer)
-            .await
-            .unwrap()
-            .unwrap();
-        desktop.desktop.resume_control();
+        tokio::task::yield_now().await;
+        assert!(!screen.is_finished());
+        let result = atomic(
+            Action::ComputerPressKeys,
+            json!({"keys":["enter"],"alias":"desktop"}),
+            owner.view(),
+            Some(&desktop.scope()),
+        )
+        .await;
+        assert!(matches!(result, ToolResult::Succeeded(Ok(_))));
+        assert_eq!(provider.frame_requests.available_permits(), 0);
+        assert_eq!(*provider.dispatched.lock().unwrap(), [(u32::MAX, u32::MAX)]);
         assert_eq!(
-            desktop.batch(vec![click(500)]).await,
-            Err(DesktopError::FrameRequired)
+            failed(click(owner.view(), 500, desktop.scope()).await).effect,
+            Some(EffectDisposition::NotDispatched)
         );
-        desktop.finish().await;
+        desktop.close();
+        screen.await.unwrap().unwrap();
+        owner.freeze();
+        assert_eq!(
+            owner.close(Instant::now() + Duration::from_secs(1)).await,
+            []
+        );
     }
 
-    #[test]
-    fn input_debug_redacts_keyboard_payloads() {
-        let input = InputBatch {
-            observation_id: "raw-observation".into(),
-            steps: vec![
-                InputStep::Text {
-                    text: "raw-text".into(),
-                },
-                InputStep::Key {
-                    key: "raw-key".into(),
-                },
+    #[tokio::test]
+    async fn explicit_mount_routes_keys_and_observations_stay_with_their_origin() {
+        let first = NativeFixture::new().provider;
+        let second = NativeFixture::new().provider;
+        let catalog = MountCatalog::new(
+            [
+                native_mount("first", first.clone()),
+                native_mount("second", second.clone()),
             ],
+            Some("first"),
+        )
+        .unwrap();
+        let first_mount = catalog.mount_id("first").unwrap();
+        let (owner, _) = catalog.bind();
+        owner.stage(&BTreeMap::new()).unwrap();
+        owner.activate();
+        let observation = atomic(
+            Action::ComputerObserve,
+            json!({"alias":"second"}),
+            owner.view(),
+            None,
+        )
+        .await;
+        let ToolResult::Succeeded(Ok(reply)) = observation else {
+            panic!("observation failed")
         };
-        let debug = format!("{input:?}");
-        assert!(!debug.contains("raw-"));
-        assert!(debug.contains("Text([REDACTED])") && debug.contains("Key([REDACTED])"));
+        let id = reply
+            .iter()
+            .find_map(|item| match item {
+                owlagent_core::Content::Structured { value, .. } => {
+                    value["observation_id"].as_str()
+                }
+                _ => None,
+            })
+            .expect("public reference");
+        assert_ne!(id, "opaque-observation");
+        assert!(matches!(
+            atomic(
+                Action::ComputerPressKeys,
+                json!({"keys":["tab"],"alias":"second"}),
+                owner.view(),
+                None
+            )
+            .await,
+            ToolResult::Succeeded(Ok(_))
+        ));
+        assert!(matches!(
+            atomic(
+                Action::ComputerClick,
+                json!({"observation_id":id,"point":{"x":7,"y":4}}),
+                owner.view(),
+                None
+            )
+            .await,
+            ToolResult::Succeeded(Ok(_))
+        ));
+        let desktop =
+            DesktopController::new(LiveDesktopConfig::new(DesktopMode::Control).native_share(
+                DesktopShare {
+                    mount: first_mount,
+                    display: "main".into(),
+                },
+                Arc::new(|_, _| true),
+            ));
+        assert_eq!(
+            failed(
+                atomic(
+                    Action::ComputerClick,
+                    json!({"observation_id":id,"point":{"x":7,"y":4}}),
+                    owner.view(),
+                    Some(&desktop.scope())
+                )
+                .await
+            )
+            .effect,
+            Some(EffectDisposition::NotDispatched)
+        );
+        assert!(first.dispatched.lock().unwrap().is_empty());
+        assert_eq!(
+            *second.dispatched.lock().unwrap(),
+            [(u32::MAX, u32::MAX), (7, 4)]
+        );
+        desktop.close();
+        owner.freeze();
+        assert_eq!(
+            owner.close(Instant::now() + Duration::from_secs(1)).await,
+            []
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn coalesces_frames_and_fences_delivery_and_provider_anchor_eviction() {
-        let desktop = Fixture::new();
-        desktop.queue(1).await;
-        let first = desktop.prepare_frame("first").await;
-        desktop.queue(2).await;
-        desktop.queue(3).await;
-        tokio::task::yield_now().await;
-        desktop.desktop.acknowledge(&first);
-        let frame = desktop.desktop.next_frame().await;
-        assert_eq!(frame.jpeg, jpeg(3));
-        desktop.delivery.store(false, SeqCst);
-        let stamp = frame.stamp;
-        let never = InputReceipt::Item("not-delivered".into());
-        desktop
-            .desktop
-            .commit_frame(Some(&desktop.env()), frame, &never, &mut || {
-                panic!("frame authorization revoked")
-            });
-        desktop.desktop.frame_finished(stamp, false);
-        desktop.desktop.acknowledge(&never);
-        desktop.delivery.store(true, SeqCst);
-        desktop.provider.evicted.store(true, SeqCst);
-        let report = desktop.batch(vec![click(500)]).await.unwrap();
+    async fn confirmed_basis_requires_native_ack_and_never_revives_after_epoch_change() {
+        let fixture = Fixture::new();
+        fixture.queue(1).await;
+        let first = fixture.prepare_frame("frame-first").await;
         assert_eq!(
-            (
-                report.completed_steps,
-                report.stopped_before_step,
-                report.reason
-            ),
-            (0, Some(0), Some("stale_mount"))
+            failed(click(fixture.env(), 500, fixture.desktop.scope()).await).code,
+            "desktop_frame_required"
         );
-        desktop.provider.evicted.store(false, SeqCst);
-        desktop.queue(4).await;
-        let receipt = desktop.prepare_frame("expires").await;
-        desktop.desktop.acknowledge(&receipt);
-        *desktop.provider.expiry.lock().unwrap() = Some(Instant::now() + Duration::from_secs(90));
-        advance(Duration::from_secs(90)).await;
-        let report = desktop.batch(vec![click(500)]).await.unwrap();
-        assert_eq!(report.stopped_before_step, Some(0));
-        assert!(desktop.provider.dispatched.lock().unwrap().is_empty());
-        desktop.finish().await;
+        fixture.desktop.acknowledge(&first);
+        let before_pause = fixture.desktop.scope();
+        assert!(matches!(
+            click(fixture.env(), 1000, before_pause.clone()).await,
+            ToolResult::Succeeded(Ok(_))
+        ));
+        assert_eq!(
+            fixture.provider.dispatched.lock().unwrap().as_slice(),
+            &[(19, 5)]
+        );
+        fixture.desktop.pause();
+        fixture.desktop.resume_control();
+        fixture.queue(2).await;
+        let second = fixture.prepare_frame("frame-second").await;
+        fixture.desktop.acknowledge(&second);
+        assert_eq!(
+            failed(click(fixture.env(), 500, before_pause).await).effect,
+            Some(EffectDisposition::NotDispatched)
+        );
+        fixture.desktop.select_share(Some(fixture.share.clone()));
+        assert!(
+            fixture
+                .desktop
+                .scope()
+                .check(Action::ComputerClick, true)
+                .is_err()
+        );
+        fixture.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_delivery_gap_does_not_revive_old_control_scope() {
+        let fixture = Fixture::new();
+        fixture.queue(1).await;
+        let first = fixture.prepare_frame("first").await;
+        fixture.desktop.acknowledge(&first);
+        let stale = fixture.desktop.scope();
+        fixture.queue(2).await;
+        let timed_out = fixture.prepare_frame("timed out").await;
+        advance(Duration::from_secs(11)).await;
+        assert!(
+            fixture
+                .desktop
+                .scope()
+                .check(Action::ComputerClick, true)
+                .is_err()
+        );
+        fixture.desktop.acknowledge(&timed_out);
+        fixture.queue(3).await;
+        let fresh = fixture.prepare_frame("fresh").await;
+        fixture.desktop.acknowledge(&fresh);
+        assert!(stale.check(Action::ComputerClick, true).is_err());
+        drop(stale);
+        assert!(
+            fixture
+                .desktop
+                .scope()
+                .check(Action::ComputerClick, true)
+                .is_ok()
+        );
+        fixture.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mutations_wait_fifo_and_revocation_fences_queued_actions() {
+        let fixture = Fixture::new();
+        fixture.queue(4).await;
+        let ack = fixture.prepare_frame("fifo").await;
+        fixture.desktop.acknowledge(&ack);
+        fixture.provider.hold.store(true, SeqCst);
+        let scope = fixture.desktop.scope();
+        let first = tokio::spawn(click(fixture.env(), 100, scope.clone()));
+        fixture.provider.first.acquire().await.unwrap().forget();
+        let next = tokio::spawn(click(fixture.env(), 200, scope));
+        tokio::task::yield_now().await;
+        assert_eq!(fixture.provider.step_attempts.load(SeqCst), 1);
+        fixture.desktop.pause();
+        fixture.provider.release.add_permits(1);
+        assert!(matches!(first.await.unwrap(), ToolResult::Succeeded(Ok(_))));
+        assert_eq!(
+            failed(next.await.unwrap()).effect,
+            Some(EffectDisposition::NotDispatched)
+        );
+        assert_eq!(
+            fixture.provider.dispatched.lock().unwrap().as_slice(),
+            &[(2, 5)]
+        );
+        fixture.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_native_cleanup_blocks_new_input_until_reconciled() {
+        let fixture = Fixture::new();
+        fixture.queue(3).await;
+        let ack = fixture.prepare_frame("cleanup").await;
+        fixture.desktop.acknowledge(&ack);
+        fixture.provider.cleanup_failed.store(true, SeqCst);
+        let failure = failed(click(fixture.env(), 500, fixture.desktop.scope()).await);
+        assert_eq!(failure.effect, Some(EffectDisposition::UnknownEffect));
+        let report = fixture.desktop.subscribe_input_reports().latest().unwrap();
+        assert_eq!(report.effect, EffectDisposition::UnknownEffect);
+        assert!(!report.result.unwrap().input_cleanup_complete);
+        fixture.desktop.resume_control();
+        assert!(
+            fixture
+                .desktop
+                .scope()
+                .check(Action::ComputerClick, false)
+                .is_err()
+        );
+        fixture.desktop.reconcile_input();
+        fixture.desktop.resume_control();
+        assert!(
+            fixture
+                .desktop
+                .scope()
+                .check(Action::ComputerClick, true)
+                .is_err()
+        );
+        fixture.finish().await;
     }
 }
 

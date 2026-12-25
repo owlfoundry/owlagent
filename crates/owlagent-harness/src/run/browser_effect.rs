@@ -97,6 +97,7 @@ impl BrowserOperation {
                         effect: operation.original.effect.clone(),
                         cancellation: operation.lease.cancellation().clone(),
                         browser: Some(begin),
+                        desktop: None,
                         #[cfg(feature = "mcp")]
                         lease: operation.lease.clone(),
                     }),

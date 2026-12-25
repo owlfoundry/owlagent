@@ -192,10 +192,40 @@ impl LiveCall {
     }
 }
 
+/// One image in a tool's structured reply, associated with its public geometry ID.
+#[derive(Clone)]
+pub struct RealtimeResultImage {
+    pub id: String,
+    pub mime: String,
+    pub bytes: Bytes,
+}
+
+/// Function output plus adapter-owned visual context. Images are never normal user input.
+pub struct RealtimeToolResult {
+    pub output: String,
+    pub images: Vec<RealtimeResultImage>,
+}
+
+impl From<String> for RealtimeToolResult {
+    fn from(output: String) -> Self {
+        Self {
+            output,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for RealtimeToolResult {
+    fn from(output: &str) -> Self {
+        output.to_owned().into()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResultSend {
     pub call: LiveCall,
     pub item_id: String,
+    pub supplement_item_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -578,10 +608,38 @@ impl RealtimeHandle {
     }
 
     /// Returns provider confirmation, pre-write rejection, or an unresolved send with its IDs.
-    pub async fn send_result(&self, call: LiveCall, output: String) -> ResultDelivery {
-        self.command(|reply| Command::Result(call, output, reply))
+    pub async fn send_result(&self, call: LiveCall, output: RealtimeToolResult) -> ResultDelivery {
+        self.send_guarded_result(call, output, || true).await
+    }
+
+    /// Recheck delivery authority immediately before the first write of each result item.
+    /// A refusal before the output is `NotSent`. A refusal after the output is `Unknown`
+    /// and ends the session without writing the remaining supplement or replaying the output.
+    pub async fn send_guarded_result(
+        &self,
+        call: LiveCall,
+        output: RealtimeToolResult,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ResultDelivery {
+        self.send_guarded_result_parts(call, output, current, |write| write())
             .await
-            .unwrap_or_else(|| ResultDelivery::NotSent(closed()))
+    }
+
+    /// Recheck `current` before either result item. The `supplement` guard authorizes
+    /// the visual item's synchronous first write by calling `write` before returning.
+    /// The guard must not block. Skipping `write` leaves a started result `Unknown`.
+    pub async fn send_guarded_result_parts(
+        &self,
+        call: LiveCall,
+        output: RealtimeToolResult,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+        supplement: impl FnOnce(&mut dyn FnMut()) + Send + 'static,
+    ) -> ResultDelivery {
+        self.command(|reply| {
+            Command::Result(call, output, Box::new(current), Box::new(supplement), reply)
+        })
+        .await
+        .unwrap_or_else(|| ResultDelivery::NotSent(closed()))
     }
 
     /// Wait for the named response's drain and any required truncate acknowledgement.

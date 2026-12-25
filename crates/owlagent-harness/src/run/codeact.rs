@@ -9,8 +9,9 @@ use std::{
 
 use futures_util::FutureExt;
 use owlagent_core::{
-    CallArguments, CallDisposition, CallReply, Content, EffectDisposition, OccurrenceId,
-    SafeFailure, TargetOccurrence, TerminalEffectOutcome, ToolCallPart, ToolReturnPart,
+    BytesValue, CallArguments, CallDisposition, CallReply, Content, EffectDisposition, MediaSource,
+    OccurrenceId, OperationId, SafeFailure, TargetOccurrence, TerminalEffectOutcome, ToolCallPart,
+    ToolReturnPart,
 };
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use super::{
     batch::{BatchUntil, FunctionState, PumpPhase, pump, reply_policy, resolve_tool},
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
-    execution::{Dispatch, DispatchContext, EffectSupervision, PreparedInvocation, returned},
+    execution::{Dispatch, DispatchContext, EffectSupervision, PreparedInvocation},
     pipeline::{self, PreparedCall, ReviewDecision},
 };
 use crate::{
@@ -47,6 +48,7 @@ use crate::{
 };
 
 const CLEANUP: Duration = Duration::from_secs(2);
+const STARTED_LEDGER_LIMIT: usize = 128;
 
 pub(super) type Requests = mpsc::Sender<CallbackRequest>;
 pub(super) type FinalOutput = Arc<Mutex<Option<Arc<CodeActOutput>>>>;
@@ -63,6 +65,7 @@ struct Invocation {
     bound: Arc<Bound>,
     sandbox: CancellationToken,
     cancel: CancellationToken,
+    revoked: Option<CancellationToken>,
     deadline: Instant,
     allow_output: bool,
     authorize: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -73,14 +76,32 @@ struct Invocation {
 #[derive(Default)]
 struct Admission {
     sealed: bool,
-    unknown: bool,
+    effects: CallbackEffects,
     exhausted: bool,
     attempts: usize,
     inflight: usize,
     traffic: usize,
     reserved: usize,
     printed: String,
+    supplement_bytes: usize,
+    supplements: BTreeMap<usize, Vec<Content>>,
+    started: BTreeMap<usize, StartedCallback>,
     final_output: Option<CodeActOutput>,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum CallbackEffects {
+    #[default]
+    Settled,
+    InputFrozen,
+    Unknown,
+}
+
+#[derive(Clone, Serialize)]
+struct StartedCallback {
+    ordinal: usize,
+    operation_id: OperationId,
+    effect: EffectDisposition,
 }
 
 pub(super) struct CallbackRequest {
@@ -88,6 +109,7 @@ pub(super) struct CallbackRequest {
     name: String,
     arguments: Value,
     sequence: usize,
+    screenshot_role: Option<&'static str>,
     reply: oneshot::Sender<Result<Value, SafeFailure>>,
     ticket: Ticket,
 }
@@ -152,7 +174,12 @@ impl Invocation {
             return Err(closed());
         }
         let attempt = (|| {
-            if state.attempts >= self.bound.limits.tool_calls {
+            let admission_limit = if self.revoked.is_some() {
+                self.bound.limits.tool_calls.min(STARTED_LEDGER_LIMIT)
+            } else {
+                self.bound.limits.tool_calls
+            };
+            if state.attempts >= admission_limit {
                 return Err(self.exhaust(state));
             }
             state.attempts += 1;
@@ -217,7 +244,7 @@ impl Invocation {
 
     fn unknown(&self) {
         let mut state = self.state.lock().expect("CodeAct admission");
-        state.unknown = true;
+        state.effects = CallbackEffects::Unknown;
         state.sealed = true;
         self.cancel.cancel();
         self.sandbox.cancel();
@@ -291,6 +318,7 @@ impl CodeActCallbacks {
                 name,
                 arguments,
                 sequence: state.attempts,
+                screenshot_role: None,
                 reply,
                 ticket: Ticket(scope.clone(), reserved),
             });
@@ -461,11 +489,30 @@ impl CallbackRequest {
             })
     }
 
-    pub(super) fn finish(mut self, result: Result<Value, SafeFailure>) {
+    pub(super) fn finish(self, result: Result<Value, SafeFailure>) {
+        self.finish_with_supplement(result, Vec::new());
+    }
+
+    fn finish_with_supplement(
+        mut self,
+        result: Result<Value, SafeFailure>,
+        supplement: Vec<Content>,
+    ) {
         let result = {
             let mut state = self.invocation.state.lock().expect("CodeAct admission");
             state.reserved -= std::mem::take(&mut self.ticket.1);
-            self.invocation.result(&mut state, result)
+            self.invocation.result(&mut state, result).and_then(|json| {
+                if !supplement.is_empty() {
+                    let bytes = compact_content_bytes(
+                        &supplement,
+                        self.invocation.bound.limits.output_bytes - state.supplement_bytes,
+                    )
+                    .ok_or_else(|| self.invocation.exhaust(&mut state))?;
+                    state.supplement_bytes += bytes;
+                    state.supplements.insert(self.sequence, supplement);
+                }
+                Ok(json)
+            })
         };
         let _ = self.reply.send(result);
         drop(self.ticket);
@@ -480,30 +527,77 @@ impl CallbackRequest {
     fn admission_failed(self, batch: &mut FunctionState, error: SafeFailure) {
         // A nested scope can expire without failing its enclosing Run. The driver reports
         // the Run's own cancellation/deadline separately when it settles the batch.
-        if self.invocation.current()
-            || !matches!(
-                error.code.as_str(),
-                "run_cancelled" | "run_deadline_elapsed"
-            )
+        if error.code != "codeact_control_revoked"
+            && (self.invocation.current()
+                || !matches!(
+                    error.code.as_str(),
+                    "run_cancelled" | "run_deadline_elapsed"
+                ))
         {
             batch.stop(error);
         }
         self.abort();
     }
 
-    pub(super) fn mark_unknown(&self) {
-        self.invocation.unknown();
+    fn reserve_started(&self, operation_id: OperationId) -> bool {
+        if self.invocation.revoked.is_none() {
+            return true;
+        }
+        let mut state = self.invocation.state.lock().expect("CodeAct admission");
+        state.started.insert(
+            self.sequence,
+            StartedCallback {
+                ordinal: self.sequence,
+                operation_id,
+                effect: EffectDisposition::UnknownEffect,
+            },
+        );
+        let reserved = ledger(state.started.values().map(|entry| StartedCallback {
+            effect: terminal(TerminalEffectOutcome::Succeeded),
+            ..entry.clone()
+        }));
+        if compact_content_bytes(&reserved, self.invocation.bound.limits.output_bytes).is_none() {
+            state.started.remove(&self.sequence);
+            self.invocation.exhaust(&mut state);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn observe_effect(&self, effect: EffectDisposition, input_frozen: bool) {
+        if self.invocation.revoked.is_some() {
+            let mut state = self.invocation.state.lock().expect("CodeAct admission");
+            if input_frozen && state.effects == CallbackEffects::Settled {
+                state.effects = CallbackEffects::InputFrozen;
+            }
+            if effect == EffectDisposition::NotDispatched {
+                state.started.remove(&self.sequence);
+            } else if let Some(callback) = state.started.get_mut(&self.sequence) {
+                callback.effect = effect;
+            }
+        }
+        if !input_frozen
+            && matches!(
+                effect,
+                EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
+            )
+        {
+            self.invocation.unknown();
+        }
     }
 
     pub(super) fn finish_reply(self, reply: Option<&CallReply>) {
-        let result = callback_result(reply, self.invocation.bound.limits.result_bytes);
-        if let Err(error) = &result
-            && error.code == "codeact_json_limit"
-        {
-            let mut state = self.invocation.state.lock().expect("CodeAct admission");
-            self.invocation.exhaust(&mut state);
+        let limits = self.invocation.bound.limits;
+        match callback_result(reply, self.screenshot_role, limits) {
+            Ok((json, supplement)) => self.finish_with_supplement(Ok(json), supplement),
+            Err(error) => {
+                if error.code == "codeact_json_limit" {
+                    let mut state = self.invocation.state.lock().expect("CodeAct admission");
+                    self.invocation.exhaust(&mut state);
+                }
+                self.finish(Err(error));
+            }
         }
-        self.finish(result);
     }
 }
 
@@ -528,6 +622,7 @@ pub(super) async fn approve(
     tokio::select! {
         biased;
         error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(error),
+        () = revoked(live.desktop_revocation()) => Err(fault("codeact_control_revoked")),
         accepted = approve(request) => {
             #[cfg(feature = "otel")]
             crate::otel::record_inline_approval(tool.and_then(crate::otel::Operation::context), accepted);
@@ -549,7 +644,7 @@ impl RunDriver {
         live: &LiveRun,
         state: &CapabilityState,
         batch: &mut FunctionState,
-        request: CallbackRequest,
+        mut request: CallbackRequest,
     ) -> Option<ModelFuture<'static, CallbackCompletion>> {
         let scope = request.invocation.clone();
         if !scope.current() || batch.stopped().is_some() {
@@ -571,6 +666,14 @@ impl RunDriver {
             request.finish(Err(fault("codeact_tool_unavailable")));
             return None;
         }
+        let tool = &target.candidate.tool;
+        request.screenshot_role = if tool.is_browser() {
+            Some("browser")
+        } else if tool.computer_coordinates().is_some() {
+            Some("computer")
+        } else {
+            None
+        };
         let mut occurrence = scope.parent.clone();
         occurrence
             .path
@@ -625,6 +728,11 @@ impl RunDriver {
                 if forwarded {
                     invocation.ordering = OrderingPolicy::BatchSequential;
                 }
+                let operation = invocation.effect.operation.clone();
+                if !request.reserve_started(operation) {
+                    request.finish(Err(fault("codeact_json_limit")));
+                    return None;
+                }
                 match Box::pin(self.admit_prepared(&nested_live, state, *invocation, Some(batch)))
                     .await
                 {
@@ -639,6 +747,7 @@ impl RunDriver {
                         }
                     })),
                     Err(error) => {
+                        request.observe_effect(EffectDisposition::NotDispatched, false);
                         request.admission_failed(batch, error);
                         None
                     }
@@ -664,15 +773,53 @@ impl RunDriver {
     }
 }
 
-fn callback_result(reply: Option<&CallReply>, max: usize) -> Result<Value, SafeFailure> {
+fn callback_result(
+    reply: Option<&CallReply>,
+    screenshot_role: Option<&'static str>,
+    limits: CodeActLimits,
+) -> Result<(Value, Vec<Content>), SafeFailure> {
     match reply {
         Some(CallReply::Return(ToolReturnPart {
             disposition: CallDisposition::Returned,
             content,
             ..
         })) => {
-            compact_content_bytes(content, max).ok_or_else(|| fault("codeact_json_limit"))?;
-            serde_json::to_value(content).map_err(|_| limit())
+            let mut result = Vec::new();
+            let mut supplement = Vec::new();
+            let mut previous = None;
+            for part in content {
+                match part {
+                    Content::Text(_) | Content::Structured { .. } => {
+                        result.push(part);
+                        previous = Some(part);
+                    }
+                    Content::Image {
+                        media_type,
+                        source: MediaSource::Bytes(BytesValue::Inline(bytes)),
+                        ..
+                    } if screenshot_role.is_some()
+                        && media_type == "image/jpeg"
+                        && !bytes.is_empty() =>
+                    {
+                        let Some(geometry @ Content::Structured { role, value }) = previous.take()
+                        else {
+                            return Err(fault("codeact_tool_result_unsupported"));
+                        };
+                        if screenshot_role != Some(role.as_str())
+                            || value.get("screenshot").and_then(Value::as_str).is_none()
+                        {
+                            return Err(fault("codeact_tool_result_unsupported"));
+                        }
+                        supplement.push(geometry.clone());
+                        supplement.push(part.clone());
+                    }
+                    _ => return Err(fault("codeact_tool_result_unsupported")),
+                }
+            }
+            compact_bytes(&result, limits.result_bytes)
+                .ok_or_else(|| fault("codeact_json_limit"))?;
+            let json = serde_json::to_value(result).map_err(|_| limit())?;
+            Ok((json, supplement))
         }
         Some(CallReply::Retry { .. }) => Err(fault("codeact_tool_arguments")),
         _ => Err(fault("codeact_tool_failed")),
@@ -735,6 +882,9 @@ impl RunDriver {
             return Ok(PreparedCall::Correct);
         };
         let scope = pipeline::target_scope(target);
+        if !run.live().response_guard()() {
+            return Ok(pipeline::denied(call, "codeact_control_revoked"));
+        }
         if target.permission == PermissionMode::Deny
             || !pipeline::passive_authority(run.live(), target, &scope)
         {
@@ -891,7 +1041,12 @@ impl RunDriver {
         };
         // A live batch is the only owner of tool review and BeforeEffect publication. Retain
         // only invocations whose callbacks are served wholly by the detached sandbox scope.
+        #[cfg(feature = "realtime")]
+        let foreground_only = live.realtime_fence.is_some();
+        #[cfg(not(feature = "realtime"))]
+        let foreground_only = false;
         let transferable = declaration.transferable
+            && !foreground_only
             && !source.allow_output
             && surface.codeact().eligible.is_empty();
         let release_at = declaration
@@ -901,6 +1056,7 @@ impl RunDriver {
         let check = Arc::new(pipeline::grant_guard(live, target, None));
         let cancellation = live.cancellation.clone();
         let check_dispatch = check.clone();
+        let revoked = live.desktop_revocation();
         let authority = live.authority.clone();
         let run = live.identity.clone();
         let ordering = live
@@ -942,6 +1098,7 @@ impl RunDriver {
                         bound: registration.bound.clone(),
                         sandbox,
                         cancel,
+                        revoked,
                         deadline: source.deadline,
                         allow_output: source.allow_output,
                         authorize,
@@ -1020,6 +1177,9 @@ async fn approve_source(
             return Err(SourceIssue::Denied("codeact_defer_unresolved"));
         }
     }
+    if !live.response_guard()() {
+        return Err(SourceIssue::Denied("codeact_control_revoked"));
+    }
     if !pipeline::passive_grant(live, target) {
         return Err(SourceIssue::Denied("tool_permission_denied"));
     }
@@ -1029,6 +1189,10 @@ async fn approve_source(
 #[expect(
     clippy::too_many_arguments,
     reason = "file preparation binds the exact reviewed call"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "source approval and exact program-read authority share one scope"
 )]
 async fn prepare_source(
     live: &LiveRun,
@@ -1066,9 +1230,14 @@ async fn prepare_source(
         )
         .ok_or_else(|| failure(fault("codeact_json_limit")))?;
         let file_cancel = live.cancellation.child_token();
-        pipeline::ready_environment(live, &mut environment)
-            .await
-            .map_err(failure)?;
+        tokio::select! {
+            biased;
+            () = revoked(live.desktop_revocation()) => return Err(failure(fault("codeact_control_revoked"))),
+            result = pipeline::ready_environment(live, &mut environment) => result.map_err(failure)?,
+        }
+        if !live.response_guard()() {
+            return Err(failure(fault("codeact_control_revoked")));
+        }
         let file_scope = environment.target(target.identity.clone());
         let authorize = live.authority.clone();
         let identity = live.identity.clone();
@@ -1102,6 +1271,7 @@ async fn prepare_source(
         let bytes = tokio::select! {
             biased;
             error = interrupted(&file_cancel, Some(deadline)) => Err(error),
+            () = revoked(live.desktop_revocation()) => Err(fault("codeact_control_revoked")),
             result = read => result.map_err(|error| error.safe()),
         };
         file_cancel.cancel();
@@ -1194,6 +1364,18 @@ impl Drop for InlineClaim {
     }
 }
 
+fn ledger(entries: impl IntoIterator<Item = impl Serialize>) -> Vec<Content> {
+    let entries: Vec<_> = entries.into_iter().collect();
+    if entries.is_empty() {
+        Vec::new()
+    } else {
+        vec![Content::Structured {
+            role: "codeact_started".into(),
+            value: json!(entries),
+        }]
+    }
+}
+
 async fn execute(
     claim: Option<InlineClaim>,
     source: Source,
@@ -1206,6 +1388,22 @@ async fn execute(
     let owner = scope.clone();
     let task = tokio::spawn(async move {
         let _hold = hold;
+        let watch_done = CancellationToken::new();
+        let _watch_done = watch_done.clone().drop_guard();
+        if let Some(revocation) = owner.revoked.clone() {
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = watch_done.cancelled() => (),
+                    () = revocation.cancelled() => {
+                        owner.seal();
+                        owner.cancel.cancel();
+                        owner.sandbox.cancel();
+                    }
+                }
+            });
+        }
         let result = evaluate(claim, source, &owner, output, stopping).await;
         owner.seal();
         result
@@ -1216,26 +1414,51 @@ async fn execute(
         result = &mut task => result.ok(),
         _ = &mut stop => tokio::time::timeout(CLEANUP, &mut task).await.ok().and_then(Result::ok),
     };
-    match result {
-        Some(Ok(content)) => EffectEvidence {
-            disposition: terminal(TerminalEffectOutcome::Succeeded),
-            reply: Some(Arc::new(CallReply::Return(ToolReturnPart {
-                call: key,
-                disposition: CallDisposition::Returned,
-                content,
-                annotations: BTreeMap::new(),
-            }))),
-        },
-        Some(Err(error)) if !scope.state.lock().expect("CodeAct admission").unknown => {
-            EffectEvidence {
-                disposition: terminal(TerminalEffectOutcome::Failed),
-                reply: Some(Arc::new(returned(key, CallDisposition::Failed(error)))),
-            }
-        }
+    let (effects, ledger) = {
+        let state = scope.state.lock().expect("CodeAct admission");
+        let ledger = ledger(state.started.values());
+        (state.effects, ledger)
+    };
+    let (disposition, outcome, mut content) = match (result, effects) {
+        #[cfg(feature = "realtime")]
+        (Some(_), CallbackEffects::InputFrozen) => (
+            EffectDisposition::UnknownEffect,
+            CallDisposition::Failed(crate::environment::input_frozen_failure()),
+            Vec::new(),
+        ),
+        (Some(Ok(content)), CallbackEffects::Settled) => (
+            terminal(TerminalEffectOutcome::Succeeded),
+            CallDisposition::Returned,
+            content,
+        ),
+        (Some(Err(error)), CallbackEffects::Settled) => (
+            terminal(TerminalEffectOutcome::Failed),
+            CallDisposition::Failed(error),
+            Vec::new(),
+        ),
         _ => {
             scope.unknown();
-            EffectEvidence::operation(EffectDisposition::UnknownEffect)
+            if ledger.is_empty() {
+                return EffectEvidence::operation(EffectDisposition::UnknownEffect);
+            }
+            let mut error = fault("codeact_callback_unknown_effect");
+            error.effect = Some(EffectDisposition::UnknownEffect);
+            (
+                EffectDisposition::UnknownEffect,
+                CallDisposition::Failed(error),
+                Vec::new(),
+            )
         }
+    };
+    content.extend(ledger);
+    EffectEvidence {
+        disposition,
+        reply: Some(Arc::new(CallReply::Return(ToolReturnPart {
+            call: key,
+            disposition: outcome,
+            content,
+            annotations: BTreeMap::new(),
+        }))),
     }
 }
 
@@ -1296,7 +1519,7 @@ async fn evaluate(
     scope.drain().await;
     let (result, selection) = {
         let mut state = scope.state.lock().expect("CodeAct admission");
-        if state.unknown {
+        if state.effects == CallbackEffects::Unknown {
             (Err(fault("codeact_callback_unknown_effect")), None)
         } else if state.exhausted {
             (Err(limit()), None)
@@ -1306,6 +1529,7 @@ async fn evaluate(
             (Ok(Vec::new()), Some(candidate))
         } else {
             let printed = std::mem::take(&mut state.printed);
+            let supplements = std::mem::take(&mut state.supplements);
             let result = evaluated.and_then(|value| {
                 let mut content = Vec::new();
                 if !printed.is_empty() {
@@ -1315,8 +1539,12 @@ async fn evaluate(
                     role: "codeact".into(),
                     value,
                 });
+                content.extend(supplements.into_values().flatten());
+                let unadorned = content.len();
+                content.extend(ledger(state.started.values()));
                 compact_content_bytes(&content, scope.bound.limits.output_bytes)
                     .ok_or_else(|| fault("codeact_json_limit"))?;
+                content.truncate(unadorned);
                 Ok(content)
             });
             (result, None)
@@ -1367,6 +1595,14 @@ async fn evaluate_source(
             scope.unknown();
             Err(fault("codeact_runtime_panic"))
         },
+    }
+}
+
+async fn revoked(token: Option<CancellationToken>) {
+    if let Some(token) = token {
+        token.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

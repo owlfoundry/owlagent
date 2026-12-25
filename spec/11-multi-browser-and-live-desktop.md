@@ -319,12 +319,15 @@ frame confirmed delivered on the current share and stream. Captured, skipped, re
 uncertain frames cannot replace that basis. A delivery gap that makes the current basis
 ambiguous suspends input until a fresh verified frame arrives.
 
-For `observation_id = "live"`, obtain a `computer.observe` input anchor on demand. Match the
-share, stream generation, mount execution, display identity, native origin and extent, delivered
-image dimensions and control epoch. A dimension mismatch returns `stale_mount`. Equal dimensions
-alone cannot authorize another display. Reuse an anchor for at most 90 seconds and only while
-the provider still recognizes it and all geometry and identity checks hold. Expiry, eviction,
-stream replacement or layout change requires a fresh compatible basis.
+A response captures its control epoch, optional native share and optional confirmed frame basis.
+Only `observation_id = "live"` requires that frame basis. Obtain a `computer.observe` anchor on
+demand and match the current share, stream, mount execution, display, acknowledged encoded
+size and control epoch. A Host-native frame also matches the anchor's native origin and extent.
+An Envd ESF1 frame binds the reader's original Session and display to the active stream and its
+acknowledged JPEG size. ESF1 has no per-frame native origin or extent; the daemon checks the
+native layout retained by `computer.observe` immediately before input. Equal image sizes alone
+never authorize a share. Reuse a live anchor for at most 90 seconds while its provider and
+captured basis remain current. Reject missing or conflicting evidence before dispatch.
 
 Each `normalized_1000` axis accepts integers from 0 through 1000. Map `v` into an image axis of
 positive `size` as `min(size - 1, floor(v * size / 1000))`. Reject out-of-range input. The
@@ -332,19 +335,27 @@ positive `size` as `min(size - 1, floor(v * size / 1000))`. Reject out-of-range 
 
 ### Input and overlays
 
-`computer_batch` admits 1–8 ordered steps for one share, control epoch, mount execution, mode
-and geometry. Validate the whole batch first and recheck authority before each native step.
-Barge-in, `yield_control`, pause, share reconfiguration or session close revokes queued steps,
-invalidates anchors and clears the overlay. Report `completed_steps`, `stopped_before_step`,
-any uncertain dispatched step and input cleanup independently. Resuming control requires a new
-epoch and fresh frame evidence.
+The [same atomic Computer tools](09-environments-and-operations.md#computer-clipboard-and-accessibility)
+use `normalized_1000` in Live. Native calls bind the captured share; an explicit alias must
+match it. A Run-local observation can supply coordinates without borrowing a new Live basis.
+Keyboard and clipboard calls need a share but no frame. Guide admits only reads and overlay.
 
-`OverlayCapability` exposes `overlay_set` for up to 16 boxes, ellipses, arrows, points or labels
+Control mutations on the same target enter a FIFO. Each dispatch rechecks authority, execution,
+control epoch and any required basis at the provider's send boundary. Barge-in, `yield_control`,
+pause, share change or close revokes queued work, invalidates anchors and clears the overlay.
+Calls revoked before dispatch report `NotDispatched`; the original owner settles already sent
+calls. Success requires a successful receipt, executed effect and confirmed input cleanup.
+Partial, unknown and incomplete cleanup freeze new mutations until `reconcile_input()` settles
+the original input. Recapture the control epoch and any required observation before reuse.
+
+The prepared Live surface exposes `overlay_set` for up to 16 boxes, ellipses, arrows, points or labels
 in `normalized_1000` coordinates. Publish full snapshots, including an empty clear, with a
 monotonic revision per share generation and a client-local TTL (default three seconds). Ignore
 older revisions and stale targets, including updates that arrive after a newer clear. A viewer
-drops expired overlays and clears on share change. Overlays stay out of desktop pixels and
-`HarnessState`.
+drops expired overlays and clears on share change. A Guide overlay can use a Host-pushed
+share without a native mount or a frame. Direct and CodeAct overlay updates use the same
+registration and epoch fence. A direct overlay result is transient, outside canonical history;
+overlays do not modify desktop pixels or `HarnessState`.
 
 ## Conformance vectors
 
@@ -364,5 +375,6 @@ drops expired overlays and clears on share change. Overlays stay out of desktop 
    another upload. Its files survive Run exit until the owning scope or lease releases them.
 8. **Inline child.** Delegate a separate scope on a shared page. Child navigation expires parent
    references but preserves the original cleanup owner and child observation provenance.
-9. **Live control.** Reject input from an unbound pushed frame or same-size replacement display.
-   Interrupt a four-step batch after step one. A delayed old overlay cannot undo the clear.
+9. **Live control.** Reject input from an unbound pushed frame or a same-size replacement display.
+   Interrupt one dispatched input and fence the next queued call. Preserve settlement and cleanup
+   evidence from the dispatched input. A delayed old overlay cannot undo the clear.

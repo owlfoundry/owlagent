@@ -190,21 +190,22 @@ impl Execution {
             )
             .await?;
         let handle = string(&opened, "reader")?;
-        let mut claim = ReaderClaim {
-            pending: Some((self.session.clone(), handle.to_owned())),
-            cleanup_failed: self.cleanup_failed.clone(),
-        };
+        let mut claim = ReaderClaim::new(
+            self.session.clone(),
+            handle.to_owned(),
+            self.cleanup_failed.clone(),
+        );
         let attach = async {
             self.verify_eip_path(path, &opened["info"]["path"])?;
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(EnvironmentError::Cancelled),
-                reader = self.session.reader(handle, ReaderKind::File) => reader.map_err(observation_error),
+                reader = self.session.attach_claimed_reader(handle, ReaderKind::File) => reader.map_err(observation_error),
             }
         }.await;
         let mut reader = match attach {
             Ok(reader) => {
-                claim.pending = None;
+                claim.attached();
                 reader
             }
             Err(error) => {
@@ -495,13 +496,28 @@ impl Execution {
     }
 }
 
-struct ReaderClaim {
+pub(super) struct ReaderClaim {
     pending: Option<(ReadySession, String)>,
     cleanup_failed: Arc<AtomicBool>,
 }
 
 impl ReaderClaim {
-    fn discard(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+    pub(super) fn new(
+        session: ReadySession,
+        handle: String,
+        cleanup_failed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            pending: Some((session, handle)),
+            cleanup_failed,
+        }
+    }
+
+    pub(super) fn attached(&mut self) {
+        self.pending = None;
+    }
+
+    pub(super) fn discard(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         let (session, handle) = self.pending.take()?;
         let failed = self.cleanup_failed.clone();
         Some(tokio::spawn(async move {

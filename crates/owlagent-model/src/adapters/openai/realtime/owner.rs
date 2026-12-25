@@ -24,9 +24,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{
     InputReceipt, LiveCall, NEXT_SESSION, OutputPart, PCM, Playback, QUEUE, RealtimeClose,
-    RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput, RealtimeSession, ResponseEnd,
-    ResponseOutcome, ResultDelivery, ResultSend, charge, closed, decode, read, supports,
-    suppress_flag,
+    RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput, RealtimeSession,
+    RealtimeToolResult, ResponseEnd, ResponseOutcome, ResultDelivery, ResultSend, charge, closed,
+    decode, read, supports, suppress_flag,
     wire::{self, ClientEvent, ClientItem, EventKind, Frame, InputContent, Item},
     write,
 };
@@ -46,6 +46,7 @@ use crate::{
 };
 
 type ImageGuard = Box<dyn FnOnce(&InputReceipt, &mut dyn FnMut() -> bool) + Send>;
+type SupplementGuard = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
 
 pub(super) enum Command {
     GuardedImage(
@@ -63,7 +64,13 @@ pub(super) enum Command {
         GenerationLimits,
         oneshot::Sender<Result<ModelCallId, EstablishError>>,
     ),
-    Result(LiveCall, String, oneshot::Sender<ResultDelivery>),
+    Result(
+        LiveCall,
+        RealtimeToolResult,
+        Box<dyn Fn() -> bool + Send + Sync>,
+        SupplementGuard,
+        oneshot::Sender<ResultDelivery>,
+    ),
 }
 
 pub(super) struct Interrupt {
@@ -114,6 +121,8 @@ struct AudioWrite {
 
 struct ResultAwaiting {
     evidence: ResultSend,
+    output_ack: bool,
+    supplement_ack: bool,
     reply: Option<oneshot::Sender<ResultDelivery>>,
     deadline: Instant,
 }
@@ -772,9 +781,10 @@ impl Owner {
                     self.send(input, reply, &io).await?;
                 }
             }
-            Command::Result(call, output, reply) => {
+            Command::Result(call, output, current, supplement, reply) => {
                 if !reply.is_closed() {
-                    self.send_result(call, &output, reply, &io).await?;
+                    self.send_result(call, &output, current.as_ref(), supplement, reply, &io)
+                        .await?;
                 }
             }
         }
@@ -977,13 +987,16 @@ impl Owner {
         result.map(|_| ())
     }
 
-    fn image(&self, id: &str, mime: &str, bytes: &Bytes) -> Result<String, SafeFailure> {
+    fn supports_image(&self, mime: &str, bytes: &Bytes) -> bool {
         let caps = &self.profile.capabilities;
-        if caps.media_bytes == Support::Yes
+        caps.media_bytes == Support::Yes
             && matches!(mime, "image/jpeg" | "image/png")
             && supports(caps.image_mime.as_ref(), mime)
             && !bytes.is_empty()
-        {
+    }
+
+    fn image(&self, id: &str, mime: &str, bytes: &Bytes) -> Result<String, SafeFailure> {
+        if self.supports_image(mime, bytes) {
             wire::image(id, mime, bytes, self.limits.event_bytes)
         } else {
             Err(projection_failure("unsupported_realtime_image"))
@@ -1090,10 +1103,16 @@ impl Owner {
         sent
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep per-item write authorization and the NotSent-to-Unknown transition together"
+    )]
     async fn send_result(
         &mut self,
         call: LiveCall,
-        output: &str,
+        result: &RealtimeToolResult,
+        current: &(dyn Fn() -> bool + Send + Sync),
+        guard: SupplementGuard,
         reply: oneshot::Sender<ResultDelivery>,
         io: &IoScope,
     ) -> Result<(), SafeFailure> {
@@ -1112,7 +1131,7 @@ impl Owner {
             item: ClientItem::FunctionCallOutput {
                 id: &item_id,
                 call_id: &call.provider_call_id,
-                output,
+                output: &result.output,
             },
         }
         .encode(self.limits.event_bytes);
@@ -1123,22 +1142,110 @@ impl Owner {
                 return Ok(());
             }
         };
-        io.run(async {
-            if self.dropped.is_cancelled() {
-                let _ = reply.send(ResultDelivery::NotSent(cancelled()));
-                return Err(cancelled());
+        let supplement = if result.images.is_empty() {
+            None
+        } else {
+            if result
+                .images
+                .iter()
+                .any(|image| !self.supports_image(&image.mime, &image.bytes))
+            {
+                let _ = reply.send(ResultDelivery::NotSent(projection_failure(
+                    "unsupported_realtime_image",
+                )));
+                return Ok(());
+            }
+            let id = self.item_id();
+            let limit = self
+                .limits
+                .event_bytes
+                .min(self.limits.total_bytes.saturating_sub(body.len()));
+            match wire::tool_supplement(
+                &id,
+                &item_id,
+                &call.provider_call_id,
+                &result.images,
+                limit,
+            ) {
+                Ok(wire) => Some((id, wire)),
+                Err(failure) => {
+                    let _ = reply.send(ResultDelivery::NotSent(failure));
+                    return Ok(());
+                }
+            }
+        };
+        let mut reply = Some(reply);
+        let send = async {
+            const REVOKED: &str = "realtime_result_revoked";
+            poll_fn(|cx| Pin::new(&mut self.socket).poll_ready(cx))
+                .await
+                .map_err(|_| protocol("realtime_write_failed"))?;
+            if self.dropped.is_cancelled()
+                || self.closing.is_cancelled()
+                || !current()
+                || reply.as_ref().is_none_or(oneshot::Sender::is_closed)
+            {
+                let _ = reply
+                    .take()
+                    .expect("unsent result reply")
+                    .send(ResultDelivery::NotSent(protocol(REVOKED)));
+                return Ok(());
             }
             self.result = Some(ResultAwaiting {
-                evidence: ResultSend { call, item_id },
-                reply: Some(reply),
+                evidence: ResultSend {
+                    call,
+                    item_id,
+                    supplement_item_id: None,
+                },
+                output_ack: false,
+                supplement_ack: supplement.is_none(),
+                reply: reply.take(),
                 deadline: Instant::now() + self.limits.deadline,
             });
+            Pin::new(&mut self.socket)
+                .start_send(Message::Text(body.into()))
+                .map_err(|_| protocol("realtime_write_failed"))?;
             self.socket
-                .send(Message::Text(body.into()))
+                .flush()
                 .await
-                .map_err(|_| protocol("realtime_write_failed"))
-        })
-        .await?
+                .map_err(|_| protocol("realtime_write_failed"))?;
+            if let Some((id, wire)) = supplement {
+                poll_fn(|cx| Pin::new(&mut self.socket).poll_ready(cx))
+                    .await
+                    .map_err(|_| protocol("realtime_write_failed"))?;
+                if self.dropped.is_cancelled() || self.closing.is_cancelled() || !current() {
+                    return Err(protocol(REVOKED));
+                }
+                let mut item = Some((id, Message::Text(wire.into())));
+                let mut started = None;
+                guard(&mut || {
+                    if !self.dropped.is_cancelled()
+                        && !self.closing.is_cancelled()
+                        && let Some((id, message)) = item.take()
+                    {
+                        self.result
+                            .as_mut()
+                            .expect("output was started")
+                            .evidence
+                            .supplement_item_id = Some(id);
+                        started = Some(Pin::new(&mut self.socket).start_send(message));
+                    }
+                });
+                started
+                    .ok_or_else(|| protocol(REVOKED))?
+                    .map_err(|_| protocol("realtime_write_failed"))?;
+                self.socket
+                    .flush()
+                    .await
+                    .map_err(|_| protocol("realtime_write_failed"))?;
+            }
+            Ok(())
+        };
+        let result = io.run(send).await.and_then(std::convert::identity);
+        if let (Some(reply), Err(failure)) = (reply, &result) {
+            let _ = reply.send(ResultDelivery::NotSent(failure.clone()));
+        }
+        result
     }
 
     fn enqueue(&mut self, event: RealtimeEvent, suppress: Option<Arc<AtomicBool>>) {
@@ -1347,7 +1454,14 @@ impl Owner {
                 && item.role.as_deref() == Some("user")
                 && let Some(id) = item.id
             {
-                self.input_ack(InputReceipt::Item(id.into_owned()));
+                if let Some(pending) = self.result.as_mut().filter(|pending| {
+                    pending.evidence.supplement_item_id.as_deref() == Some(id.as_ref())
+                }) {
+                    pending.supplement_ack = true;
+                    self.confirm_result();
+                } else {
+                    self.input_ack(InputReceipt::Item(id.into_owned()));
+                }
             }
             return Ok(());
         }
@@ -1362,20 +1476,30 @@ impl Owner {
         }
         let pending = self
             .result
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| protocol("realtime_result_ack_mismatch"))?;
         if pending.evidence.item_id != id || pending.evidence.call.provider_call_id != call {
             return Err(protocol("realtime_result_ack_mismatch"));
         }
-        if pending.reply.is_none() {
-            return Ok(());
+        pending.output_ack = true;
+        self.confirm_result();
+        Ok(())
+    }
+
+    fn confirm_result(&mut self) {
+        if !self.result.as_ref().is_some_and(|pending| {
+            pending.output_ack && pending.supplement_ack && pending.reply.is_some()
+        }) {
+            return;
         }
         let mut pending = self.result.take().expect("matched pending send");
-        self.calls.insert(pending.evidence.call.clone(), Some(id));
+        self.calls.insert(
+            pending.evidence.call.clone(),
+            Some(pending.evidence.item_id.clone()),
+        );
         if let Some(reply) = pending.reply.take() {
             let _ = reply.send(ResultDelivery::Confirmed(pending.evidence.clone()));
         }
-        Ok(())
     }
 
     fn input_ack(&mut self, receipt: InputReceipt) {

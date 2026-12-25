@@ -222,6 +222,21 @@ interrupt links, item correlation and every associated extension's `tool_call_id
 - An ordinary frontend call is the application's to answer. The producer leaves it unanswered.
   Gate publication of frontend proposals until the adapter can represent the whole turn.
 
+### Denied and skipped replies
+
+`Denied` and `Skipped` close their call with one standard `TOOL_CALL_RESULT` and mark the
+operation as not dispatched. The result carries `metadata["owlagent.tool_outcome"]` with
+`denied` or `skipped`; the reason remains in processable `content`. These classifications do
+not set `owlagent.system_failure`, manufacture a `SafeFailure`, or require a custom event.
+
+The consumer merges the classification for the same call, reply message and owner from live
+results and tool messages in snapshots. Omission preserves the accepted classification;
+conflicting classifications reject the update atomically. The display stores `result_outcome`
+independently of status: `denied` projects as `failed`, and `skipped` as `completed`.
+A result without classification retains the standard system-failure or error behavior. Resume
+checks both axes against the accepted reply fact, including replies whose content is omitted.
+Image and other custom supplements never settle a call.
+
 ### Turn mapping and preflight
 
 The [tool contract](05-tools-permissions-and-deferred.md#client-turns-and-interrupts) identifies
@@ -335,6 +350,7 @@ as their owner on the outer event.
 
 | Name                            | Carrier and meaning                                                |
 | ------------------------------- | ------------------------------------------------------------------ |
+| `owlagent.tool_outcome`         | Trusted tool-result metadata; `denied` or `skipped` classification |
 | `owlagent.system_failure`       | Trusted tool-result metadata; `true` marks a system failure        |
 | `owlagent.result_omitted`       | Terminal metadata; `true` marks an unrepresentable typed result    |
 | `owlagent.object_ref`           | Authorized media metadata containing a structured reference        |
