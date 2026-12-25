@@ -31,6 +31,8 @@ let bindings = bindings.with_browsers(catalog);
 
 构建智能体时注册 `ComputerTools`，再通过 `RunBindings::with_environment` 绑定宿主管理的挂载目录。工具列表取决于挂载提供的能力和当前授权。
 
+如果普通 Run 只注册了 `ComputerTools`，且有多个可见挂载但未设置默认挂载，宿主会在模型上下文中提供这些挂载的别名；发现桌面无需注册文件或命令工具。
+
 ```rust
 use std::sync::Arc;
 use owlagent::harness::{HarnessBuilder, environment::ComputerTools};

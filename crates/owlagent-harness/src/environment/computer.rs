@@ -738,6 +738,9 @@ pub(super) fn decode(
     if effective.keys().any(|key| !properties.contains_key(key)) {
         return Err(bad("unexpected field"));
     }
+    if effective.get("alias").is_some_and(Value::is_null) {
+        effective.remove("alias");
+    }
     for (field, property) in properties {
         if let Some(default) = property.get("default") {
             effective
@@ -918,7 +921,8 @@ fn contract(action: Action) -> (&'static str, Value) {
         &["left", "top", "right", "bottom"],
         Some("A nonempty, half-open box in the source observation's coordinate_space."),
     );
-    let alias = json!({"type":"string","minLength":1,"maxLength":256});
+    let mount_alias = json!({"type":["string","null"],"minLength":1,"maxLength":256});
+    let target_id = json!({"type":"string","minLength":1,"maxLength":256});
     let observation = json!({"type":"string","minLength":1,"maxLength":256,"description":"Opaque reference returned by observe; Live Control can also use live."});
     let long_edge =
         json!({"type":"integer","minimum":256,"maximum":2048,"default":DEFAULT_DIMENSION});
@@ -928,12 +932,12 @@ fn contract(action: Action) -> (&'static str, Value) {
     let (description, properties, required): (_, _, &[&str]) = match action {
         Action::ComputerDescribe => (
             "Describe displays, readiness and supported scroll units on one mount.",
-            json!({"alias":alias}),
+            json!({"alias":mount_alias}),
             &[],
         ),
         Action::ComputerObserve => (
             "Capture one bounded desktop screenshot and create a Run-local reference for its coordinates.",
-            json!({"alias":alias,"target_id":alias,"max_dimension":long_edge}),
+            json!({"alias":mount_alias,"target_id":target_id,"max_dimension":long_edge}),
             &[],
         ),
         Action::ComputerZoom => (
@@ -963,22 +967,22 @@ fn contract(action: Action) -> (&'static str, Value) {
         ),
         Action::ComputerTypeText => (
             "Type 1 to 16,384 UTF-8 bytes into the selected desktop's current focus.",
-            json!({"alias":alias,"text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES}}),
+            json!({"alias":mount_alias,"text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES}}),
             &["text"],
         ),
         Action::ComputerPressKeys => (
             "Press and release one chord of canonical lowercase physical keys on the selected mount.",
-            json!({"alias":alias,"keys":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":KEYS}}}),
+            json!({"alias":mount_alias,"keys":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":KEYS}}}),
             &["keys"],
         ),
         Action::ComputerReadClipboard => (
             "Read clipboard text without truncation; report if the clipboard is empty or not text.",
-            json!({"alias":alias,"max_bytes":{"type":"integer","minimum":1,"maximum":MAX_TEXT_BYTES,"default":MAX_TEXT_BYTES}}),
+            json!({"alias":mount_alias,"max_bytes":{"type":"integer","minimum":1,"maximum":MAX_TEXT_BYTES,"default":MAX_TEXT_BYTES}}),
             &[],
         ),
         Action::ComputerWriteClipboard => (
             "Replace clipboard text without pasting. Empty strings are allowed; NUL is not.",
-            json!({"alias":alias,"text":text}),
+            json!({"alias":mount_alias,"text":text}),
             &["text"],
         ),
         _ => unreachable!("registered computer action"),

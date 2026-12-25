@@ -25,6 +25,7 @@ use super::{
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
     execution::{Dispatch, DispatchContext, EffectSupervision, PreparedInvocation},
+    media::{GEOMETRY_ANNOTATION, callback_image_geometry},
     pipeline::{self, PreparedCall, ReviewDecision},
 };
 use crate::{
@@ -84,9 +85,21 @@ struct Admission {
     reserved: usize,
     printed: String,
     supplement_bytes: usize,
-    supplements: BTreeMap<usize, Vec<Content>>,
+    supplements: BTreeMap<usize, Supplement>,
     started: BTreeMap<usize, StartedCallback>,
     final_output: Option<CodeActOutput>,
+}
+
+#[derive(Default)]
+struct Supplement {
+    content: Vec<Content>,
+    geometry: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct Evaluation {
+    content: Vec<Content>,
+    annotations: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -490,21 +503,21 @@ impl CallbackRequest {
     }
 
     pub(super) fn finish(self, result: Result<Value, SafeFailure>) {
-        self.finish_with_supplement(result, Vec::new());
+        self.finish_with_supplement(result, Supplement::default());
     }
 
     fn finish_with_supplement(
         mut self,
         result: Result<Value, SafeFailure>,
-        supplement: Vec<Content>,
+        supplement: Supplement,
     ) {
         let result = {
             let mut state = self.invocation.state.lock().expect("CodeAct admission");
             state.reserved -= std::mem::take(&mut self.ticket.1);
             self.invocation.result(&mut state, result).and_then(|json| {
-                if !supplement.is_empty() {
+                if !supplement.content.is_empty() {
                     let bytes = compact_content_bytes(
-                        &supplement,
+                        &supplement.content,
                         self.invocation.bound.limits.output_bytes - state.supplement_bytes,
                     )
                     .ok_or_else(|| self.invocation.exhaust(&mut state))?;
@@ -777,15 +790,19 @@ fn callback_result(
     reply: Option<&CallReply>,
     screenshot_role: Option<&'static str>,
     limits: CodeActLimits,
-) -> Result<(Value, Vec<Content>), SafeFailure> {
+) -> Result<(Value, Supplement), SafeFailure> {
     match reply {
         Some(CallReply::Return(ToolReturnPart {
             disposition: CallDisposition::Returned,
             content,
+            annotations,
             ..
         })) => {
             let mut result = Vec::new();
-            let mut supplement = Vec::new();
+            let mut supplement = Supplement {
+                geometry: callback_image_geometry(screenshot_role, annotations),
+                ..Supplement::default()
+            };
             let mut previous = None;
             for part in content {
                 match part {
@@ -810,8 +827,8 @@ fn callback_result(
                         {
                             return Err(fault("codeact_tool_result_unsupported"));
                         }
-                        supplement.push(geometry.clone());
-                        supplement.push(part.clone());
+                        supplement.content.push(geometry.clone());
+                        supplement.content.push(part.clone());
                     }
                     _ => return Err(fault("codeact_tool_result_unsupported")),
                 }
@@ -1419,22 +1436,22 @@ async fn execute(
         let ledger = ledger(state.started.values());
         (state.effects, ledger)
     };
-    let (disposition, outcome, mut content) = match (result, effects) {
+    let (disposition, outcome, mut evaluation) = match (result, effects) {
         #[cfg(feature = "realtime")]
         (Some(_), CallbackEffects::InputFrozen) => (
             EffectDisposition::UnknownEffect,
             CallDisposition::Failed(crate::environment::input_frozen_failure()),
-            Vec::new(),
+            Evaluation::default(),
         ),
-        (Some(Ok(content)), CallbackEffects::Settled) => (
+        (Some(Ok(evaluation)), CallbackEffects::Settled) => (
             terminal(TerminalEffectOutcome::Succeeded),
             CallDisposition::Returned,
-            content,
+            evaluation,
         ),
         (Some(Err(error)), CallbackEffects::Settled) => (
             terminal(TerminalEffectOutcome::Failed),
             CallDisposition::Failed(error),
-            Vec::new(),
+            Evaluation::default(),
         ),
         _ => {
             scope.unknown();
@@ -1446,18 +1463,18 @@ async fn execute(
             (
                 EffectDisposition::UnknownEffect,
                 CallDisposition::Failed(error),
-                Vec::new(),
+                Evaluation::default(),
             )
         }
     };
-    content.extend(ledger);
+    evaluation.content.extend(ledger);
     EffectEvidence {
         disposition,
         reply: Some(Arc::new(CallReply::Return(ToolReturnPart {
             call: key,
             disposition: outcome,
-            content,
-            annotations: BTreeMap::new(),
+            content: evaluation.content,
+            annotations: evaluation.annotations,
         }))),
     }
 }
@@ -1468,7 +1485,7 @@ async fn evaluate(
     scope: &Arc<Invocation>,
     final_output: FinalOutput,
     stopping: oneshot::Sender<()>,
-) -> Result<Vec<Content>, SafeFailure> {
+) -> Result<Evaluation, SafeFailure> {
     let mut stopping = Some(stopping);
     if !scope.current() {
         return Err(closed());
@@ -1526,7 +1543,7 @@ async fn evaluate(
         } else if !(scope.authorize)() {
             (Err(closed()), None)
         } else if let Some(candidate) = state.final_output.take() {
-            (Ok(Vec::new()), Some(candidate))
+            (Ok(Evaluation::default()), Some(candidate))
         } else {
             let printed = std::mem::take(&mut state.printed);
             let supplements = std::mem::take(&mut state.supplements);
@@ -1539,13 +1556,16 @@ async fn evaluate(
                     role: "codeact".into(),
                     value,
                 });
-                content.extend(supplements.into_values().flatten());
+                let annotations = append_supplements(&mut content, supplements.into_values());
                 let unadorned = content.len();
                 content.extend(ledger(state.started.values()));
                 compact_content_bytes(&content, scope.bound.limits.output_bytes)
                     .ok_or_else(|| fault("codeact_json_limit"))?;
                 content.truncate(unadorned);
-                Ok(content)
+                Ok(Evaluation {
+                    content,
+                    annotations,
+                })
             });
             (result, None)
         }
@@ -1562,6 +1582,31 @@ async fn evaluate(
         *final_output.lock().expect("CodeAct final output") = Some(Arc::new(selection));
     }
     result
+}
+
+fn append_supplements(
+    content: &mut Vec<Content>,
+    supplements: impl Iterator<Item = Supplement>,
+) -> BTreeMap<String, Value> {
+    // Number images, not content parts: object capture may insert text metadata.
+    let mut image = 0;
+    let mut protected = BTreeMap::new();
+    for supplement in supplements {
+        for part in supplement.content {
+            if matches!(part, Content::Image { .. }) {
+                if let Some(geometry) = supplement.geometry {
+                    protected.insert(image, geometry);
+                }
+                image += 1;
+            }
+            content.push(part);
+        }
+    }
+    if protected.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(GEOMETRY_ANNOTATION.into(), json!(protected))])
+    }
 }
 
 async fn evaluate_source(

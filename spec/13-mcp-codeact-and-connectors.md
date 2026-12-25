@@ -89,14 +89,8 @@ Resolve the alias to the original unprefixed name and stable source. Apply
 CodeAct eligibility and [object disclosure](12-memory-objects-and-media.md) use that same target.
 A server cannot grant object export through its own annotations.
 
-Project direct and recovered tool completions through the same result boundary. Preserve only
-protocol content, `structuredContent` as untrusted application data, and `isError`. Keep content
-blocks in order if they omit `audience` or specify a valid audience that includes `assistant`.
-Drop user-only, empty, and malformed audiences. Keep protocol `_meta`, annotations, and unknown
-extensions out of model requests, retained results, public streams, and telemetry. A completed
-call can return an empty projected content array. Enforce permissions and size limits against
-the original result; task settlement verifies the original snapshot fingerprint before projection.
-JSON-RPC errors expose only safe error codes, never server-supplied messages or data.
+Project direct and recovered tool completions through the same
+[result boundary](#observation-and-settlement).
 
 Select the most specific permission rule first. Without a match select the configured default.
 An explicitly matched `inherit` selects source policy directly, not the next broader rule.
@@ -172,14 +166,17 @@ A receipt never substitutes for a durable task checkpoint.
 
 ### Observation and settlement
 
-Project MCP tool completion once, before constructing canonical model-visible content. Keep
-protocol content blocks in order; retain a block with no `audience` or a valid audience containing
-`assistant`. Drop user-only, empty or malformed audiences. Rebuild supported protocol block
-fields, omit `_meta` and non-content annotations, and preserve `structuredContent` as data,
-including its business keys. Keep `isError`; an all-hidden success remains a success with
-empty content. Private fields have no display, trace or retained-result consumer. Compare
-unaltered result fingerprints and enforce original-size and disclosure limits before projection.
-JSON-RPC faults reveal their safe code, not the remote error payload.
+Project direct and recovered MCP tool completions once, before constructing canonical
+model-visible content. Keep protocol content blocks in order; retain a block with no `audience`
+or a valid audience containing `assistant`. Drop user-only, empty or malformed audiences.
+Rebuild supported protocol block fields and preserve `structuredContent` as untrusted application
+data, including its business keys. Keep `isError`; an all-hidden success remains a success with
+empty content. Omit protocol `_meta`, non-content annotations and unknown extensions from model
+requests, retained results, public streams and telemetry.
+
+Enforce size and disclosure limits against the original result. Task settlement verifies the
+unaltered result fingerprint before projection. JSON-RPC faults reveal their safe code, not the
+remote error payload.
 
 Use `tasks/get` to observe the original task. A negotiated subscription can supply the same
 complete evidence through `notifications/tasks`. Verify identity and reject conflicting or
