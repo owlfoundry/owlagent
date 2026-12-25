@@ -211,6 +211,7 @@ pub struct RequestContext {
     pub prompt_cache_key: Option<String>,
     pub prompt_cache_retention: Option<PromptCacheRetention>,
     pub skill_sources: Vec<Arc<dyn SkillSource>>,
+    pub environment_skills: Vec<Arc<super::EnvironmentSkillSource>>,
     /// `None` keeps selected exact reread references from a compatible cut.
     pub selected_skills: Option<Vec<SkillSelection>>,
     pub skill_limits: SkillLimits,

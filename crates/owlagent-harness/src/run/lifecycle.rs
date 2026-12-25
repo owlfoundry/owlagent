@@ -1,6 +1,7 @@
 use std::{
     any::{Any, TypeId},
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -372,6 +373,7 @@ impl BindPlan {
             native_image_saver: bindings.native_image_saver,
             model_call_check: bindings.model_call_check,
             request_context: bindings.request_context,
+            skill_mounts: Arc::default(),
             compaction: bindings.compaction,
             model_recovery: bindings.model_recovery,
             reporters: bindings.reporters,

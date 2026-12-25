@@ -34,7 +34,7 @@ pub(super) struct Ready {
     pub(super) execution: Box<dyn EnvironmentExecution>,
     pub(super) actions: BTreeSet<Action>,
     pub(super) hard_deadline: bool,
-    pub(super) logical_cwd: AbsolutePath,
+    pub(super) cwd: AbsolutePath,
     pub(super) sequence: u64,
     leases: watch::Sender<LeaseCount>,
 }
@@ -219,14 +219,14 @@ async fn acquire(
     };
     let live = execution.descriptor();
     let actions: BTreeSet<_> = mount.actions.intersection(&live.actions).copied().collect();
-    let logical_cwd = (|| {
+    let cwd = (|| {
         let cwd = AbsolutePath::parse(live.style, &live.cwd).ok()?;
         if live.target != mount.config.binding.target
-            || live.style != mount.config.style
+            || live.style != mount.configured.style
             || AbsolutePath::parse(live.style, &live.root).as_ref() != Ok(&mount.native_root)
             || cwd.to_string() != live.cwd
             || mount
-                .native_cwd
+                .provider_cwd
                 .as_ref()
                 .is_some_and(|expected| &cwd != expected)
             || live.shell_egress != mount.configured.shell_egress
@@ -234,17 +234,15 @@ async fn acquire(
         {
             return None;
         }
-        mount
-            .logical_root
-            .append(cwd.suffix(&mount.native_root)?)
-            .ok()
+        cwd.suffix(&mount.native_root)?;
+        Some(cwd)
     })();
-    let cleanup = if let Some(logical_cwd) = logical_cwd {
+    let cleanup = if let Some(cwd) = cwd {
         let ready = Ready {
             execution,
             actions,
             hard_deadline: live.hard_deadline && mount.configured.hard_deadline,
-            logical_cwd,
+            cwd,
             sequence: 0,
             leases: watch::channel(LeaseCount::default()).0,
         };

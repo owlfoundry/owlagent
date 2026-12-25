@@ -115,24 +115,16 @@ impl Provider {
         }
     }
 
-    fn mount(&self, alias: &str, logical: &str) -> EnvironmentMount {
-        mount(Arc::new(self.clone()), alias, logical, logical)
+    fn mount(&self, alias: &str) -> EnvironmentMount {
+        mount(Arc::new(self.clone()), alias)
     }
 }
 
-fn mount(
-    source: Arc<dyn EnvironmentSource>,
-    alias: &str,
-    logical: &str,
-    cwd: &str,
-) -> EnvironmentMount {
+fn mount(source: Arc<dyn EnvironmentSource>, alias: &str) -> EnvironmentMount {
     let descriptor = source.descriptor();
     EnvironmentMount {
         alias: alias.into(),
-        logical_root: logical.into(),
-        native_root: descriptor.root,
-        cwd: cwd.into(),
-        style: descriptor.style,
+        working_directory: None,
         ceiling: descriptor.actions,
         binding: EnvironmentBinding {
             target: descriptor.target,
@@ -393,9 +385,118 @@ async fn call(view: Environment, action: Action, operands: Value) -> Result<Valu
 }
 
 #[tokio::test]
+async fn native_address_selects_only_the_explicit_alias_or_current_default() {
+    let a = Provider::new("a", &[Action::Stat]);
+    let b = Provider::new("b", &[Action::Stat]);
+    let (owner, control) = live([a.mount("a"), b.mount("b")], None);
+    let view = owner.view();
+    let path = "/native/shared/item";
+    for alias in [None, Some(""), Some("unknown")] {
+        assert_eq!(
+            call(
+                view.clone(),
+                Action::Stat,
+                json!({"path":path,"alias":alias})
+            )
+            .await,
+            Err(EnvironmentError::Selection)
+        );
+    }
+    let selected = call(view.clone(), Action::Stat, json!({"path":path,"alias":"b"}))
+        .await
+        .unwrap();
+    assert_eq!(selected["alias"], "b");
+    assert_eq!(selected["path"], path);
+    assert_eq!(a.record.opens.load(SeqCst), 0);
+    let a_id = view.outline().mounts[0].id;
+    let borrowed = view
+        .borrow(
+            BTreeSet::from([a_id]),
+            Some(a_id),
+            BTreeSet::from([Action::Stat]),
+        )
+        .unwrap();
+    assert_eq!(
+        call(
+            borrowed.clone(),
+            Action::Stat,
+            json!({"path":path,"alias":"b"})
+        )
+        .await,
+        Err(EnvironmentError::Selection)
+    );
+    assert_eq!(
+        call(borrowed.clone(), Action::Stat, json!({"path":path}))
+            .await
+            .unwrap()["alias"],
+        "a"
+    );
+    assert_eq!(
+        call(borrowed.clone(), Action::Stat, json!({"path":"/outside"})).await,
+        Err(EnvironmentError::InvalidPath)
+    );
+    control.set_default(Some("b")).unwrap();
+    let reviewed = prepare(view.clone(), Action::Stat, json!({"path":path}))
+        .await
+        .unwrap();
+    control.set_default(Some("a")).unwrap();
+    assert!(matches!(reviewed.pin(false), Err(EnvironmentError::Stale)));
+    control.unmount("a").unwrap();
+    assert!(view.outline().default_mount.is_none());
+    assert_eq!(
+        call(view, Action::Stat, json!({"path":path})).await,
+        Err(EnvironmentError::Selection)
+    );
+    assert_eq!(
+        call(borrowed, Action::Stat, json!({"path":path})).await,
+        Err(EnvironmentError::Selection)
+    );
+    close(&owner).await;
+}
+
+#[tokio::test]
+async fn skill_files_are_bound_to_the_captured_mount_even_with_same_named_siblings() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    for (root, marker) in [(&a, b"first"), (&b, b"other")] {
+        let dir = root.path().join(".agents/skills/example");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), marker).unwrap();
+    }
+    let (owner, control) = live([local_mount(&a, "a"), local_mount(&b, "b")], Some("a"));
+    let view = owner.view();
+    let cancel = CancellationToken::new();
+    let mut files = view
+        .skill_files(
+            Selector {
+                path: Some(".agents/skills".into()),
+                ..Selector::default()
+            },
+            12,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let (address, mount) = files.pop().unwrap();
+    assert_eq!(address.alias, "a");
+    let file = view.capture_skill_file(address, Some(mount)).unwrap();
+    file.stat(&view, &cancel).await.unwrap();
+    assert_eq!(
+        file.read(&view, &[], 64, &cancel, || true).await.unwrap(),
+        &b"first"[..]
+    );
+    control.replace(local_mount(&b, "a")).unwrap();
+    assert_eq!(
+        file.read(&view, &[], 64, &cancel, || true).await,
+        Err(EnvironmentError::Stale)
+    );
+    close(&owner).await;
+}
+
+#[tokio::test]
 async fn outline_revision_tracks_visible_content_not_hidden_catalog_mutations() {
     let provider = Provider::new("target", &[Action::Stat]);
-    let (owner, controller) = live([provider.mount("work", "/work")], None);
+    let (owner, controller) = live([provider.mount("work")], None);
     let parent = owner.view();
     let id = parent.outline().mounts[0].id;
     let borrowed = parent
@@ -414,14 +515,10 @@ async fn outline_revision_tracks_visible_content_not_hidden_catalog_mutations() 
     assert_eq!(ready.mounts[0].status, "live");
     assert_ne!(ready.revision, configured.revision);
     let parent_revision = parent.outline().revision;
-    controller
-        .mount(provider.mount("hidden", "/hidden"))
-        .unwrap();
+    controller.mount(provider.mount("hidden")).unwrap();
     assert_ne!(parent.outline().revision, parent_revision);
     assert_eq!(borrowed.outline().revision, ready.revision);
-    controller
-        .replace(provider.mount("hidden", "/other"))
-        .unwrap();
+    controller.replace(provider.mount("hidden")).unwrap();
     controller.set_default(Some("hidden")).unwrap();
     assert_eq!(borrowed.outline().revision, ready.revision);
     assert_eq!(
@@ -432,162 +529,12 @@ async fn outline_revision_tracks_visible_content_not_hidden_catalog_mutations() 
 }
 
 #[tokio::test]
-async fn defaults_shadow_and_exact_borrow_are_incarnation_scoped() {
-    let provider = Provider::new("target", &[Action::Stat]);
-    let (owner, control) = live([], None);
-    let view = owner.view();
-    let parent = control.mount(provider.mount("parent", "/work")).unwrap();
-    assert!(view.outline().default_mount.is_none());
-    control.set_default(Some("parent")).unwrap();
-    let child = control.mount(provider.mount("child", "/work/app")).unwrap();
-    let narrowed = view
-        .borrow(
-            BTreeSet::from([parent]),
-            Some(parent),
-            BTreeSet::from([Action::Stat]),
-        )
-        .unwrap();
-    assert_eq!(
-        call(narrowed.clone(), Action::Stat, json!({"path":"app2/file"}))
-            .await
-            .unwrap()["path"],
-        "/work/app2/file"
-    );
-    for path in ["/work/app/hidden", "app/hidden"] {
-        assert_eq!(
-            call(narrowed.clone(), Action::Stat, json!({"path":path})).await,
-            Err(EnvironmentError::Selection)
-        );
-    }
-    assert_eq!(
-        call(
-            view.clone(),
-            Action::Stat,
-            json!({"path":"/work/app/file","cwd":"/work","alias":"child"})
-        )
-        .await,
-        Err(EnvironmentError::Selection)
-    );
-    assert!(control.replace(provider.mount("child", "/work")).is_err());
-    control.unmount("child").unwrap();
-    assert_eq!(
-        call(
-            narrowed.clone(),
-            Action::Stat,
-            json!({"path":"/work/app/hidden"})
-        )
-        .await,
-        Err(EnvironmentError::Selection)
-    );
-    assert_eq!(
-        call(
-            view.clone(),
-            Action::Stat,
-            json!({"path":"/work/app/visible"})
-        )
-        .await
-        .unwrap()["path"],
-        "/work/app/visible"
-    );
-    let replacement = control.replace(provider.mount("parent", "/work")).unwrap();
-    assert_ne!(replacement, parent);
-    assert_ne!(replacement, child);
-    assert!(narrowed.outline().mounts.is_empty());
-    assert_eq!(view.outline().default_mount.as_deref(), Some("parent"));
-    control.set_default(None).unwrap();
-    assert_eq!(
-        call(view, Action::Stat, json!({"path":"file"})).await,
-        Err(EnvironmentError::Selection)
-    );
-    close(&owner).await;
-}
-
-#[test]
-fn initial_defaults_and_equivalent_windows_roots_are_validated_without_io() {
-    let mut provider = Provider::new("target", &[Action::Stat]);
-    provider.descriptor.style = PathStyle::Windows;
-    provider.descriptor.root = r"C:\Native".into();
-    provider.descriptor.cwd = "c:/native/".into();
-    let (owner, _) = catalog([provider.mount("one", "D:/Work")], None);
-    assert_eq!(owner.view().outline().default_mount.as_deref(), Some("one"));
-    let (owner, _) = catalog(
-        [
-            provider.mount("one", "D:/Work"),
-            provider.mount("two", "D:/Work2"),
-        ],
-        None,
-    );
-    assert!(owner.view().outline().default_mount.is_none());
-    assert!(
-        MountCatalog::new(
-            [
-                provider.mount("one", "d:/work/."),
-                provider.mount("two", r"D:\Work")
-            ],
-            None
-        )
-        .is_err()
-    );
-    assert!(
-        MountCatalog::new(
-            [
-                provider.mount("one", "//Server/Share/work"),
-                provider.mount("two", r"\\server\share\WORK")
-            ],
-            None
-        )
-        .is_err()
-    );
-    assert_eq!(provider.record.starts.load(SeqCst), 0);
-}
-
-#[tokio::test]
-async fn a_prospective_mount_cannot_shadow_an_existing_configured_cwd() {
-    let provider = Provider::new("target", &[Action::Stat]);
-    let mut parent_source = provider.clone();
-    parent_source.descriptor.cwd = "/native/core/src".into();
-    let mut parent = parent_source.mount("work", "/work");
-    parent.cwd = "/work/core/src".into();
-    let child = provider.mount("core", "/work/core");
-    assert!(matches!(
-        MountCatalog::new([parent.clone(), child.clone()], None),
-        Err(EnvironmentError::InvalidCatalog)
-    ));
-    let (owner, controller) = live([parent], None);
-    let revision = owner.view().outline().revision;
-    assert_eq!(
-        controller.mount(child),
-        Err(EnvironmentError::InvalidCatalog)
-    );
-    assert_eq!(owner.view().outline().revision, revision);
-    let extra = controller
-        .mount(provider.mount("elsewhere", "/other"))
-        .unwrap();
-    assert_ne!(owner.view().outline().revision, revision);
-    assert!(
-        owner
-            .view()
-            .outline()
-            .mounts
-            .iter()
-            .any(|mount| mount.id == extra)
-    );
-    assert_eq!(
-        call(owner.view(), Action::Stat, json!({"path":"x"}))
-            .await
-            .unwrap()["path"],
-        "/work/core/src/x"
-    );
-    close(&owner).await;
-}
-
-#[tokio::test]
 async fn retirement_cancels_the_flight_not_each_waiter() {
     for replace in [true, false] {
         let mut provider = Provider::new("cancellable", &[Action::Stat]);
         let started = Arc::new(Semaphore::new(0));
         provider.await_open_cancel = Some(started.clone());
-        let (owner, controller) = live([provider.mount("work", "/work")], None);
+        let (owner, controller) = live([provider.mount("work")], None);
         let mut reviewed = EnvironmentCall::decode(Action::Stat, &json!({"path":"x"}))
             .unwrap()
             .review(owner.view())
@@ -601,7 +548,7 @@ async fn retirement_cancels_the_flight_not_each_waiter() {
         assert_eq!(provider.record.open_cancellations.load(SeqCst), 0);
         if replace {
             let next = Provider::new("next", &[Action::Stat]);
-            controller.replace(next.mount("work", "/work")).unwrap();
+            controller.replace(next.mount("work")).unwrap();
         }
         close(&owner).await;
         assert_eq!(provider.record.open_cancellations.load(SeqCst), 1);
@@ -611,7 +558,7 @@ async fn retirement_cancels_the_flight_not_each_waiter() {
 #[tokio::test(start_paused = true)]
 async fn retirement_waits_for_ordinary_work_but_hands_off_to_retained_work() {
     let provider = Provider::new("target", &[Action::Shell]);
-    let (owner, _) = live([provider.mount("work", "/work")], None);
+    let (owner, _) = live([provider.mount("work")], None);
     let view = owner.view();
     let prepare_shell = || prepare(view.clone(), Action::Shell, json!({"command":"run"}));
     let ordinary = prepare_shell().await.unwrap().pin(false).unwrap();
@@ -632,7 +579,7 @@ async fn retirement_waits_for_ordinary_work_but_hands_off_to_retained_work() {
 async fn a_retired_mount_releases_run_processes_before_its_retained_execution_closes() {
     let mut provider = Provider::new("prior", &[Action::Shell, Action::Release]);
     provider.shell_process = true;
-    let (owner, controller) = live([provider.mount("work", "/work")], None);
+    let (owner, controller) = live([provider.mount("work")], None);
     let view = owner.view();
     let args = json!({"command":"fixture"});
     call(view.clone(), Action::Shell, args.clone())
@@ -645,7 +592,7 @@ async fn a_retired_mount_releases_run_processes_before_its_retained_execution_cl
         .unwrap();
     let finalizer = retained.retained_lease().unwrap();
     controller
-        .replace(Provider::new("new", &[Action::Shell]).mount("work", "/work"))
+        .replace(Provider::new("new", &[Action::Shell]).mount("work"))
         .unwrap();
     close(&owner).await;
     assert_eq!(provider.record.releases.load(SeqCst), 1);
@@ -660,7 +607,7 @@ async fn readiness_survives_all_cancelled_waiters_and_caches_failure() {
     let mut provider = Provider::new("target", &[Action::Stat]);
     let pause = Pause::new();
     provider.opening = Some(pause.clone());
-    let (owner, control) = live([provider.mount("work", "/work")], None);
+    let (owner, control) = live([provider.mount("work")], None);
     let view = owner.view();
     let tokens = [CancellationToken::new(), CancellationToken::new()];
     let arguments = json!({"path":"x"});
@@ -704,7 +651,7 @@ async fn readiness_survives_all_cancelled_waiters_and_caches_failure() {
     );
     let mut failed = Provider::new("broken", &[Action::Stat]);
     failed.fail_open = true;
-    control.replace(failed.mount("work", "/work")).unwrap();
+    control.replace(failed.mount("work")).unwrap();
     for _ in 0..2 {
         assert_eq!(
             call(view.clone(), Action::Stat, arguments.clone()).await,
@@ -721,12 +668,12 @@ async fn replacing_an_opening_mount_closes_the_late_execution_without_publishing
     let mut old = Provider::new("old", &[Action::Read]);
     let pause = Pause::new();
     old.opening = Some(pause.clone());
-    let (owner, control) = live([old.mount("work", "/work")], None);
+    let (owner, control) = live([old.mount("work")], None);
     let view = owner.view();
     let task = tokio::spawn(call(view.clone(), Action::Read, json!({"path":"x"})));
     pause.reached().await;
     let new = Provider::new("new", &[Action::Read]);
-    control.replace(new.mount("work", "/work")).unwrap();
+    control.replace(new.mount("work")).unwrap();
     pause.resume();
     assert_eq!(task.await.unwrap(), Err(EnvironmentError::Stale));
     assert_eq!(old.record.reads.load(SeqCst), 0);
@@ -742,22 +689,19 @@ async fn copy_checks_both_roles_before_read_and_pins_the_original_destination() 
     source.reading = Some(read.clone());
     let old = Provider::new("old", &[Action::CopyDestination]);
     let new = Provider::new("new", &[Action::CopyDestination]);
-    let (owner, control) = live(
-        [source.mount("src", "/src"), old.mount("dst", "/dst")],
-        None,
-    );
+    let (owner, control) = live([source.mount("src"), old.mount("dst")], None);
     let view = owner.view();
-    let args = json!({"path":"/src/f", "destination":{"path":"/dst/f"}});
+    let args = json!({"src":"/native/f", "src_alias":"src", "dst":"/native/f", "dst_alias":"dst"});
     let checked = prepare(view.clone(), Action::CopyDestination, args.clone())
         .await
         .unwrap();
-    control.replace(new.mount("dst", "/dst")).unwrap();
+    control.replace(new.mount("dst")).unwrap();
     assert!(matches!(checked.pin(false), Err(EnvironmentError::Stale)));
     assert_eq!(source.record.reads.load(SeqCst), 0);
-    control.replace(old.mount("dst", "/dst")).unwrap();
+    control.replace(old.mount("dst")).unwrap();
     let task = tokio::spawn(call(view, Action::CopyDestination, args));
     read.reached().await;
-    control.replace(new.mount("dst", "/dst")).unwrap();
+    control.replace(new.mount("dst")).unwrap();
     read.resume();
     assert_eq!(task.await.unwrap().unwrap()["bytes_written"], 3);
     assert_eq!(old.record.writes.load(SeqCst), 1);
@@ -773,12 +717,12 @@ async fn copy_reports_source_only_on_revocation_and_partial_destination_on_write
     let mut dest = Provider::new("destination", &[Action::CopyDestination]);
     dest.write_error = Some(EnvironmentError::PartialWrite);
     let allowed = Arc::new(AtomicBool::new(true));
-    let mut mount = dest.mount("dst", "/dst");
+    let mut mount = dest.mount("dst");
     let grant = allowed.clone();
     mount.binding.authority = Arc::new(move |_| grant.load(SeqCst));
-    let (owner, _) = live([source.mount("src", "/src"), mount], None);
+    let (owner, _) = live([source.mount("src"), mount], None);
     let view = owner.view();
-    let args = json!({"path":"/src/f", "destination":{"path":"/dst/f"}});
+    let args = json!({"src":"/native/f", "src_alias":"src", "dst":"/native/f", "dst_alias":"dst"});
     let task = tokio::spawn(call(view.clone(), Action::CopyDestination, args.clone()));
     read.reached().await;
     allowed.store(false, SeqCst);
@@ -803,7 +747,7 @@ async fn portable_snapshots_stay_inert_until_open_and_terminal_freezes_live_valu
         payload: BytesValue::Inline("opened".into()),
         refs: Vec::new(),
     });
-    let (owner, _) = live([provider.mount("store", "/store")], None);
+    let (owner, _) = live([provider.mount("store")], None);
     assert!(owner.snapshot().unwrap().is_empty());
     call(owner.view(), Action::Stat, json!({"path":"one"}))
         .await
@@ -811,18 +755,25 @@ async fn portable_snapshots_stay_inert_until_open_and_terminal_freezes_live_valu
     let opened = owner.snapshot().unwrap();
     close(&owner).await;
     assert_eq!(owner.snapshot().unwrap(), opened);
-    let (restored, controller) = catalog([provider.mount("store", "/store")], None);
+    let (restored, controller) = catalog([provider.mount("store")], None);
     let mut bad = opened.clone();
-    bad.get_mut("store").unwrap().version = 99;
+    bad.get_mut("store").unwrap().version = 1;
     assert_eq!(restored.stage(&bad), Err(EnvironmentError::State));
+    let (other, _) = catalog([provider.mount("other")], None);
+    assert_eq!(
+        other.stage(&BTreeMap::from([("other".into(), opened["store"].clone())])),
+        Err(EnvironmentError::State)
+    );
+    let mut override_cwd = provider.mount("store");
+    override_cwd.working_directory = Some("/native/elsewhere".into());
+    let (changed, _) = catalog([override_cwd], None);
+    assert_eq!(changed.stage(&opened), Err(EnvironmentError::State));
     assert!(restored.snapshot().unwrap().is_empty());
     restored.stage(&opened).unwrap();
     restored.activate();
     assert_eq!(restored.snapshot().unwrap(), opened);
     assert_eq!(provider.record.opens.load(SeqCst), 1);
-    controller
-        .replace(provider.mount("store", "/store"))
-        .unwrap();
+    controller.replace(provider.mount("store")).unwrap();
     assert!(restored.snapshot().unwrap().is_empty());
     close(&restored).await;
 }
@@ -842,14 +793,14 @@ async fn late_export_cannot_follow_the_alias_to_its_replacement() {
     });
     original.exporting = Some(pause.clone());
     let replacement = Provider::new("replacement", &[Action::Stat]);
-    let (owner, control) = live([original.mount("work", "/work")], None);
+    let (owner, control) = live([original.mount("work")], None);
     call(owner.view(), Action::Stat, json!({"path":"one"}))
         .await
         .unwrap();
     let source = owner.clone();
     let export = tokio::task::spawn_blocking(move || source.snapshot());
     pause.reached.acquire().await.unwrap().forget();
-    control.replace(replacement.mount("work", "/work")).unwrap();
+    control.replace(replacement.mount("work")).unwrap();
     release.send(()).unwrap();
     assert_eq!(export.await.unwrap().unwrap(), BTreeMap::new());
     assert_eq!(replacement.record.snapshots.load(SeqCst), 0);
@@ -863,7 +814,7 @@ async fn process_reference_is_invalid_in_another_run_and_after_replacement() {
         &[Action::Shell, Action::Inspect, Action::Release],
     );
     provider.shell_process = true;
-    let (owner, control) = live([provider.mount("work", "/work")], None);
+    let (owner, control) = live([provider.mount("work")], None);
     let view = owner.view();
     let started = call(view.clone(), Action::Shell, json!({"command":"fixture"}))
         .await
@@ -872,14 +823,14 @@ async fn process_reference_is_invalid_in_another_run_and_after_replacement() {
     let args = json!({"process_id": reference});
     let inspect = EnvironmentCall::decode(Action::Inspect, &args).unwrap();
     assert!(inspect.review(view.clone()).is_ok());
-    let (successor, _) = live([provider.mount("work", "/work")], None);
+    let (successor, _) = live([provider.mount("work")], None);
     assert!(matches!(
         EnvironmentCall::decode(Action::Inspect, &args)
             .unwrap()
             .review(successor.view()),
         Err(EnvironmentError::Stale)
     ));
-    control.replace(provider.mount("work", "/work")).unwrap();
+    control.replace(provider.mount("work")).unwrap();
     assert!(matches!(
         EnvironmentCall::decode(Action::Inspect, &args)
             .unwrap()
@@ -893,13 +844,13 @@ async fn process_reference_is_invalid_in_another_run_and_after_replacement() {
 #[tokio::test]
 async fn port_reads_are_neutral_and_separately_supported() {
     let provider = Provider::new("ports", &[Action::PortInspect, Action::PortWait]);
-    let (owner, _) = live([provider.mount("service", "/service")], None);
+    let (owner, _) = live([provider.mount("service")], None);
     let view = owner.view();
     assert_eq!(
         call(view.clone(), Action::PortInspect, json!({"port":8080}))
             .await
             .unwrap(),
-        json!({"port":8080,"listening":true,"timed_out":false})
+        json!({"alias":"service","port":8080,"listening":true,"timed_out":false})
     );
     assert_eq!(
         call(
@@ -909,124 +860,12 @@ async fn port_reads_are_neutral_and_separately_supported() {
         )
         .await
         .unwrap(),
-        json!({"port":8080,"listening":false,"timed_out":true})
+        json!({"alias":"service","port":8080,"listening":false,"timed_out":true})
     );
     assert_eq!(
         call(view, Action::Shell, json!({"command":"echo x"})).await,
         Err(EnvironmentError::Denied)
     );
-    close(&owner).await;
-}
-
-fn logical_native(path: &str) -> String {
-    if cfg!(windows) {
-        format!("Z:/{path}")
-    } else {
-        format!("/{path}")
-    }
-}
-
-#[tokio::test]
-async fn native_files_prune_shadowed_routes() {
-    use std::fs;
-    let parent = tempfile::tempdir().unwrap();
-    let child = tempfile::tempdir().unwrap();
-    fs::create_dir(parent.path().join("private")).unwrap();
-    fs::create_dir(parent.path().join("open")).unwrap();
-    fs::write(parent.path().join("open/a"), "a needle on one long line\n").unwrap();
-    fs::write(parent.path().join("private/deceptive"), "needle").unwrap();
-    fs::write(child.path().join("secret"), "needle").unwrap();
-    let root = parent.path().to_str().unwrap();
-    let child_root = child.path().to_str().unwrap();
-    let local = |root| Arc::new(direct_local::DirectLocal::new(root, root, None).unwrap());
-    let logical = logical_native("work");
-    let child_logical = format!("{logical}/private");
-    let (owner, _) = live(
-        [
-            mount(local(root), "main", &logical, &logical),
-            mount(local(child_root), "child", &child_logical, &child_logical),
-        ],
-        Some("main"),
-    );
-    let view = owner.view();
-    let parent_id = view
-        .outline()
-        .mounts
-        .iter()
-        .find(|m| m.alias == "main")
-        .unwrap()
-        .id;
-    let narrowed = view
-        .borrow(
-            BTreeSet::from([parent_id]),
-            Some(parent_id),
-            Action::ALL.iter().copied().collect(),
-        )
-        .unwrap();
-    assert_eq!(
-        call(
-            view.clone(),
-            Action::Stat,
-            json!({"path":format!("{child_logical}/secret")})
-        )
-        .await
-        .unwrap()["size"],
-        6
-    );
-    assert_eq!(
-        call(
-            narrowed.clone(),
-            Action::Stat,
-            json!({"path":"private/deceptive"})
-        )
-        .await,
-        Err(EnvironmentError::Selection)
-    );
-    assert_eq!(
-        call(
-            narrowed.clone(),
-            Action::Stat,
-            json!({"path":format!("{child_logical}/secret")})
-        )
-        .await,
-        Err(EnvironmentError::Selection)
-    );
-    let listing = call(narrowed.clone(), Action::List, json!({"recursive":true}))
-        .await
-        .unwrap();
-    assert_eq!(listing["entries"].as_array().unwrap().len(), 2);
-    let hits = call(
-        narrowed.clone(),
-        Action::Search,
-        json!({"literal":"needle","line_bytes":5,"limit":1}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(hits["has_more"], false);
-    assert_eq!(hits["matches"][0]["truncated"], true);
-    assert_eq!(
-        call(
-            narrowed.clone(),
-            Action::Search,
-            json!({"literal":"needle","regex":true})
-        )
-        .await,
-        Err(EnvironmentError::Unsupported)
-    );
-    assert_eq!(
-        call(
-            narrowed.clone(),
-            Action::Remove,
-            json!({"path": ".", "recursive":true})
-        )
-        .await,
-        Err(EnvironmentError::Denied)
-    );
-    call(narrowed.clone(), Action::Remove, json!({"path":"open/a"}))
-        .await
-        .unwrap();
-    assert!(!parent.path().join("open/a").exists());
-    assert!(parent.path().join("private/deceptive").exists());
     close(&owner).await;
 }
 
@@ -1038,8 +877,7 @@ async fn native_files_never_traverse_links() {
     fs::write(outside.path().join("sensitive"), "needle").unwrap();
     let root = parent.path().to_str().unwrap();
     let native = Arc::new(direct_local::DirectLocal::new(root, root, None).unwrap());
-    let logical = logical_native("work");
-    let (owner, _) = live([mount(native, "work", &logical, &logical)], None);
+    let (owner, _) = live([mount(native, "work")], None);
     let link = parent.path().join("link");
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
@@ -1092,8 +930,35 @@ async fn native_files_never_traverse_links() {
 fn local_mount(dir: &tempfile::TempDir, alias: &str) -> EnvironmentMount {
     let root = dir.path().to_str().unwrap();
     let source = Arc::new(direct_local::DirectLocal::new(root, root, None).unwrap());
-    let logical = logical_native(alias);
-    mount(source, alias, &logical, &logical)
+    mount(source, alias)
+}
+
+pub(super) fn assert_search_boundaries(
+    directory: &std::path::Path,
+    search: impl Fn(usize) -> Result<FileResponse>,
+) {
+    use std::fs;
+    fs::write(directory.join("01-nul"), b"needle\ntrailing NUL\0").unwrap();
+    fs::write(directory.join("02-utf8"), b"needle\ninvalid UTF-8 \xff").unwrap();
+    fs::write(directory.join("03-text"), "needle one\nneedle two\n").unwrap();
+    let first = search(0).unwrap();
+    assert!(
+        matches!(first, FileResponse::Matches { matches, has_more: true }
+        if matches.len() == 1 && matches[0].text == "needle one")
+    );
+    let second = search(1).unwrap();
+    assert!(
+        matches!(second, FileResponse::Matches { matches, has_more: false }
+        if matches.len() == 1 && matches[0].text == "needle two")
+    );
+    fs::write(directory.join("01-nul"), vec![0; 1024 * 1024]).unwrap();
+    fs::write(directory.join("02-utf8"), b"").unwrap();
+    fs::write(directory.join("03-text"), b"").unwrap();
+    assert!(
+        matches!(search(0).unwrap(), FileResponse::Matches { matches, has_more: false } if matches.is_empty())
+    );
+    fs::write(directory.join("03-text"), b"a").unwrap();
+    assert!(matches!(search(0), Err(EnvironmentError::Limit)));
 }
 
 #[tokio::test]
@@ -1129,7 +994,7 @@ async fn native_files_write_patch_move_and_copy_without_overwriting_by_default()
     call(
         view.clone(),
         Action::Move,
-        json!({"path":"original","destination":{"path":"dir/moved"}}),
+        json!({"src":"original","dst":"dir/moved"}),
     )
     .await
     .unwrap();
@@ -1138,7 +1003,7 @@ async fn native_files_write_patch_move_and_copy_without_overwriting_by_default()
         call(
             view.clone(),
             Action::Move,
-            json!({"path":"dir","destination":{"path":"dir/child"},"recursive":true})
+            json!({"src":"dir","dst":"dir/child","recursive":true})
         )
         .await,
         Err(EnvironmentError::InvalidPath)
@@ -1146,7 +1011,7 @@ async fn native_files_write_patch_move_and_copy_without_overwriting_by_default()
     call(
         view,
         Action::CopyDestination,
-        json!({"path":"dir/moved","destination":{"alias":"destination","path":"copy"}}),
+        json!({"src":"dir/moved","dst_alias":"destination","dst":"copy"}),
     )
     .await
     .unwrap();
@@ -1162,13 +1027,8 @@ async fn competing_native_moves_preserve_the_first_destination() {
     fs::write(dir.path().join("a"), b"a").unwrap();
     fs::write(dir.path().join("b"), b"b").unwrap();
     let (owner, _) = live([local_mount(&dir, "work")], None);
-    let move_to_same_destination = |name| {
-        call(
-            owner.view(),
-            Action::Move,
-            json!({"path":name,"destination":{"path":"out"}}),
-        )
-    };
+    let move_to_same_destination =
+        |name| call(owner.view(), Action::Move, json!({"src":name,"dst":"out"}));
     let (left, right) = tokio::join!(move_to_same_destination("a"), move_to_same_destination("b"));
     let (winner, loser) = if left.is_ok() {
         assert_eq!(right, Err(EnvironmentError::Conflict));
@@ -1232,9 +1092,9 @@ async fn native_list_rejects_unrepresentable_names() {
     created.unwrap();
     let root = invalid_parent.path().to_str().unwrap();
     let native = Arc::new(direct_local::DirectLocal::new(root, root, None).unwrap());
-    let (owner, _) = live([mount(native, "invalid", "/invalid", "/invalid")], None);
+    let (owner, _) = live([mount(native, "invalid")], None);
     assert_eq!(
-        call(owner.view(), Action::List, json!({"path":"/invalid"})).await,
+        call(owner.view(), Action::List, json!({"path":"."})).await,
         Err(EnvironmentError::Unrepresentable)
     );
     close(&owner).await;
@@ -1249,8 +1109,7 @@ async fn direct_local_rejects_restrictive_egress_initially_and_on_dynamic_mount(
         argv: Vec::new(),
     };
     let local = Arc::new(direct_local::DirectLocal::new(root, root, Some(shell)).unwrap());
-    let logical = logical_native("work");
-    let mount = mount(local, "native", &logical, &logical);
+    let mount = mount(local, "native");
     let (initial, _) = catalog([mount.clone()], None);
     let restrictive = BTreeSet::new();
     assert_eq!(

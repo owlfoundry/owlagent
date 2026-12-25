@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -12,7 +11,10 @@ use owlagent_model::{CancellationToken, ModelFuture};
 use serde_json::{Value, json};
 
 use crate::{
-    environment::{Action, Environment, EnvironmentCall, EnvironmentError},
+    environment::{
+        AbsolutePath, Action, Environment, EnvironmentCall, EnvironmentError, EnvironmentFileRef,
+        PathStyle,
+    },
     tools::{EffectTarget, registration::ToolResult},
 };
 
@@ -29,6 +31,8 @@ pub struct Authorization<'a> {
     pub callback: &'a Callback,
     pub action: Action,
     pub target: EffectTarget,
+    /// Resolved mount roles and operation parameters. Terminal process actions
+    /// include the Run-local `parameters.process_id` in this projection.
     pub operands: &'a Value,
 }
 
@@ -37,11 +41,26 @@ pub struct Permit {
     pub current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathUse {
+    Read,
+    Write,
+    Terminal,
+}
+
 pub trait EnvironmentHost: Send + Sync {
     fn permission(&self, callback: Callback) -> ModelFuture<'_, Option<String>>;
-    /// Maps a peer absolute path to an aggregate logical path. Scope and mount
-    /// incarnation are checked again by `Environment`; the peer never selects a mount.
-    fn map_path(&self, scope: &CallbackScope, path: &str) -> Option<String>;
+    /// Lexical style used by this peer. Local executable/session settings are separate.
+    fn peer_path_style(&self, _scope: &CallbackScope) -> PathStyle {
+        PathStyle::NATIVE
+    }
+    /// Map a validated peer path and exact callback use to a Host-selected mount.
+    fn map_path(
+        &self,
+        scope: &CallbackScope,
+        use_: PathUse,
+        path: &str,
+    ) -> Option<EnvironmentFileRef>;
     /// The trusted Host translates exactly the offered command, argv and env for
     /// its selected shell. There is no default shell quoting or env injection.
     fn terminal_command(&self, _callback: &Callback) -> Option<String> {
@@ -172,6 +191,17 @@ impl EnvironmentCallbacks {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn terminal_process(&self, id: &str) -> Option<String> {
+        self.terminals
+            .lock()
+            .expect("ACP terminals")
+            .values
+            .get(id)?
+            .process
+            .clone()
+    }
+
     async fn execute(
         &self,
         callback: &Callback,
@@ -191,13 +221,14 @@ impl EnvironmentCallbacks {
             .capture_sessions()
             .map_err(|error| map_error(&error))?;
         let target = reviewed.target(format!("acp/{}", action.name()));
+        let operands = reviewed.authorization_operands();
         let permit = self
             .host
             .authorize(Authorization {
                 callback,
                 action,
                 target,
-                operands: &args,
+                operands: &operands,
             })
             .await
             .ok_or(CallbackError::Denied)?;
@@ -264,23 +295,29 @@ impl EnvironmentCallbacks {
         result
     }
 
-    fn path(&self, callback: &Callback, key: &str) -> Result<String, CallbackError> {
-        let path = callback.params[key]
+    fn path(
+        &self,
+        callback: &Callback,
+        key: &str,
+        use_: PathUse,
+    ) -> Result<EnvironmentFileRef, CallbackError> {
+        let raw = callback.params[key]
             .as_str()
-            .filter(|path| Path::new(path).is_absolute())
             .ok_or(CallbackError::InvalidParameters)?;
+        let path = AbsolutePath::parse(self.host.peer_path_style(&callback.scope), raw)
+            .map_err(|_| CallbackError::InvalidParameters)?;
         self.host
-            .map_path(&callback.scope, path)
+            .map_path(&callback.scope, use_, &path.to_string())
             .ok_or(CallbackError::Denied)
     }
 
     async fn read(&self, callback: &Callback) -> Result<Value, CallbackError> {
-        let path = self.path(callback, "path")?;
+        let path = self.path(callback, "path", PathUse::Read)?;
         let read = self
             .execute(
                 callback,
                 Action::Read,
-                json!({"path":path,"limit":FILE_LIMIT}),
+                json!({"alias":path.alias,"path":path.path,"limit":FILE_LIMIT}),
             )
             .await?;
         if read["has_more"] != false {
@@ -304,7 +341,7 @@ impl EnvironmentCallbacks {
     }
 
     async fn terminal_create(&self, callback: &Callback) -> Result<Value, CallbackError> {
-        let cwd = self.path(callback, "cwd")?;
+        let cwd = self.path(callback, "cwd", PathUse::Terminal)?;
         let command = self
             .host
             .terminal_command(callback)
@@ -322,7 +359,7 @@ impl EnvironmentCallbacks {
             .execute(
                 callback,
                 Action::Shell,
-                json!({"cwd":cwd,"command":command}),
+                json!({"alias":cwd.alias,"cwd":cwd.path,"command":command}),
             )
             .await;
         let mut terminals = self.terminals.lock().expect("ACP terminals");
@@ -466,7 +503,7 @@ impl PromptCallbacks for EnvironmentCallbacks {
             match callback.method.as_str() {
                 "fs/read_text_file" => self.read(&callback).await,
                 "fs/write_text_file" => {
-                    let path = self.path(&callback, "path")?;
+                    let path = self.path(&callback, "path", PathUse::Write)?;
                     let content = callback.params["content"]
                         .as_str()
                         .filter(|text| text.len() <= FILE_LIMIT)
@@ -474,7 +511,7 @@ impl PromptCallbacks for EnvironmentCallbacks {
                     self.execute(
                         &callback,
                         Action::Write,
-                        json!({"path":path,"text":content,"overwrite":true}),
+                        json!({"alias":path.alias,"path":path.path,"text":content,"overwrite":true}),
                     )
                     .await?;
                     Ok(json!({}))

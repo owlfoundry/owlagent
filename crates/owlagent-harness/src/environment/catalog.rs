@@ -13,9 +13,10 @@ use uuid::Uuid;
 use crate::checkpoint::PortableState;
 
 use super::{
-    Action, EnvironmentBinding, EnvironmentDescriptor, EnvironmentError, EnvironmentSource,
-    EnvironmentUse, PathStyle, ProcessControl, ProcessOperation, Result, TargetEvidence,
-    path::{AbsolutePath, has_anchor},
+    Action, DiscoveredProcess, EnvironmentBinding, EnvironmentDescriptor, EnvironmentError,
+    EnvironmentSource, EnvironmentUse, PathStyle, ProcessControl, ProcessOperation, Result,
+    TargetEvidence,
+    path::AbsolutePath,
     readiness::{self, Lease, Ready, Status},
 };
 
@@ -32,11 +33,8 @@ impl MountId {
 #[derive(Clone)]
 pub struct EnvironmentMount {
     pub alias: String,
-    pub logical_root: String,
-    pub native_root: String,
-    /// Configured cwd in logical coordinates. An empty value uses the source default.
-    pub cwd: String,
-    pub style: PathStyle,
+    /// An absolute working directory override in the selected provider's native style.
+    pub working_directory: Option<String>,
     pub ceiling: BTreeSet<Action>,
     pub binding: EnvironmentBinding,
     pub source: Arc<dyn EnvironmentSource>,
@@ -49,7 +47,7 @@ pub struct MountCatalog {
 
 impl MountCatalog {
     /// # Errors
-    /// Rejects duplicate aliases or roots and invalid routes, descriptors or defaults.
+    /// Rejects duplicate aliases and invalid descriptors or defaults.
     pub fn new(
         mounts: impl IntoIterator<Item = EnvironmentMount>,
         default: Option<&str>,
@@ -61,7 +59,6 @@ impl MountCatalog {
                 return Err(EnvironmentError::InvalidCatalog);
             }
         }
-        validate_routes(index.values())?;
         let default = if let Some(alias) = default {
             if !index.contains_key(alias) {
                 return Err(EnvironmentError::InvalidCatalog);
@@ -116,41 +113,30 @@ pub(super) struct Mount {
     pub(super) config: EnvironmentMount,
     pub(super) configured: EnvironmentDescriptor,
     pub(super) actions: BTreeSet<Action>,
-    pub(super) logical_root: AbsolutePath,
-    pub(super) logical_cwd: Option<AbsolutePath>,
     pub(super) native_root: AbsolutePath,
-    pub(super) native_cwd: Option<AbsolutePath>,
+    pub(super) provider_cwd: Option<AbsolutePath>,
+    working_directory: Option<AbsolutePath>,
 }
 
 impl Mount {
     fn validate(config: EnvironmentMount) -> Result<Self> {
         let configured = config.source.descriptor();
-        let logical_root = AbsolutePath::parse(config.style, &config.logical_root)?;
-        let native_root = AbsolutePath::parse(config.style, &config.native_root)?;
-        let native_cwd = (!configured.cwd.is_empty())
-            .then(|| AbsolutePath::parse(config.style, &configured.cwd))
-            .transpose()?;
-        let logical_cwd = if config.cwd.is_empty() {
-            native_cwd
-                .as_ref()
-                .map(|cwd| {
-                    logical_root.append(
-                        cwd.suffix(&native_root)
-                            .ok_or(EnvironmentError::InvalidCatalog)?,
-                    )
-                })
-                .transpose()?
-        } else {
-            Some(AbsolutePath::parse(config.style, &config.cwd)?)
+        let style = configured.style;
+        let native_root = AbsolutePath::parse(style, &configured.root)?;
+        let parse_cwd = |raw: &str| {
+            let cwd = AbsolutePath::parse(style, raw)?;
+            if cwd.suffix(&native_root).is_none() {
+                return Err(EnvironmentError::InvalidCatalog);
+            }
+            Ok(cwd)
         };
-        let mapped = logical_cwd
-            .as_ref()
-            .map(|cwd| {
-                native_root.append(
-                    cwd.suffix(&logical_root)
-                        .ok_or(EnvironmentError::InvalidCatalog)?,
-                )
-            })
+        let provider_cwd = (!configured.cwd.is_empty())
+            .then(|| parse_cwd(&configured.cwd))
+            .transpose()?;
+        let working_directory = config
+            .working_directory
+            .as_deref()
+            .map(parse_cwd)
             .transpose()?;
         if config.alias.is_empty()
             || !config
@@ -161,9 +147,6 @@ impl Mount {
             || config.binding.configuration_revision.is_empty()
             || config.binding.authority_revision.is_empty()
             || configured.target != config.binding.target
-            || configured.style != config.style
-            || AbsolutePath::parse(configured.style, &configured.root)? != native_root
-            || mapped != native_cwd
         {
             return Err(EnvironmentError::InvalidCatalog);
         }
@@ -177,11 +160,23 @@ impl Mount {
             config,
             configured,
             actions,
-            logical_root,
-            logical_cwd,
             native_root,
-            native_cwd,
+            provider_cwd,
+            working_directory,
         })
+    }
+
+    pub(super) fn configured_cwd(&self) -> Option<&AbsolutePath> {
+        self.working_directory
+            .as_ref()
+            .or(self.provider_cwd.as_ref())
+    }
+
+    pub(super) fn working_directory_identity(&self) -> String {
+        let configuration = (&self.config.working_directory, &self.configured.cwd);
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&configuration).expect("cwd configuration"),
+        ))
     }
 
     fn check_egress(&self, egress: Option<&BTreeSet<String>>) -> Result<()> {
@@ -190,33 +185,6 @@ impl Mount {
         }
         Ok(())
     }
-
-    pub(super) fn map(&self, logical: &AbsolutePath) -> Result<AbsolutePath> {
-        self.native_root.append(
-            logical
-                .suffix(&self.logical_root)
-                .ok_or(EnvironmentError::InvalidPath)?,
-        )
-    }
-}
-
-fn validate_routes<'a>(mounts: impl IntoIterator<Item = &'a Arc<Mount>>) -> Result<()> {
-    let mounts: Vec<_> = mounts.into_iter().collect();
-    let mut roots = BTreeSet::new();
-    for mount in &mounts {
-        if !roots.insert(mount.logical_root.canonical())
-            || mounts.iter().any(|other| {
-                other.logical_root.depth() > mount.logical_root.depth()
-                    && mount
-                        .logical_cwd
-                        .as_ref()
-                        .is_some_and(|cwd| cwd.suffix(&other.logical_root).is_some())
-            })
-        {
-            return Err(EnvironmentError::InvalidCatalog);
-        }
-    }
-    Ok(())
 }
 
 struct Entry {
@@ -300,21 +268,6 @@ impl EnvironmentController {
         table.open()?;
         mount.check_egress(table.environment_egress.as_ref())?;
         if table.mounts.contains_key(alias) != replace {
-            return Err(EnvironmentError::InvalidCatalog);
-        }
-        validate_routes(
-            table
-                .mounts
-                .values()
-                .filter(|e| e.mount.config.alias != *alias)
-                .map(|e| &e.mount)
-                .chain(std::iter::once(&mount)),
-        )?;
-        if table.mounts.values().any(|entry| {
-            entry.mount.config.alias != *alias
-                && entry.mount.logical_root.depth() < mount.logical_root.depth()
-                && matches!(&entry.status, Status::Ready(ready) if ready.logical_cwd.suffix(&mount.logical_root).is_some())
-        }) {
             return Err(EnvironmentError::InvalidCatalog);
         }
         let old = table.mounts.insert(
@@ -408,20 +361,7 @@ impl EnvironmentOwner {
         mut ready: Ready,
     ) -> std::result::Result<Arc<Ready>, Box<Ready>> {
         let mut table = self.lock();
-        if table.closed
-            || table.get(id).is_err()
-            || table
-                .mounts
-                .values()
-                .filter(|entry| {
-                    ready
-                        .logical_cwd
-                        .suffix(&entry.mount.logical_root)
-                        .is_some()
-                })
-                .max_by_key(|entry| entry.mount.logical_root.depth())
-                .is_none_or(|entry| entry.mount.id != id)
-        {
+        if table.closed || table.get(id).is_err() {
             return Err(Box::new(ready));
         }
         table.sequence += 1;
@@ -472,7 +412,7 @@ impl EnvironmentOwner {
                 let binding = &mount.config.binding;
                 let state = states
                     .get(&mount.config.alias)
-                    .map(|state| unpack(binding, state))
+                    .map(|state| unpack(&mount, state))
                     .transpose()?;
                 source.validate_state(binding, state.as_ref())?;
                 Ok((mount.config.alias.clone(), state))
@@ -528,9 +468,7 @@ impl EnvironmentOwner {
                     } else {
                         inert
                     };
-                    state
-                        .map(|state| pack(&mount.config.binding, state))
-                        .transpose()
+                    state.map(|state| pack(&mount, state)).transpose()
                 })();
                 (mount.config.alias.clone(), mount.id, value)
             })
@@ -618,17 +556,32 @@ fn record_join(
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateBinding {
+    envelope_version: u8,
+    alias: String,
+    style: PathStyle,
+    root: String,
+    working_directory: Option<String>,
+    provider_cwd: Option<String>,
     target: TargetEvidence,
     configuration_revision: String,
     authority_revision: String,
     payload: BytesValue,
 }
 
-fn pack(binding: &EnvironmentBinding, state: PortableState) -> Result<PortableState> {
+const ENVIRONMENT_STATE_VERSION: u8 = 2;
+
+fn pack(mount: &Mount, state: PortableState) -> Result<PortableState> {
+    let binding = &mount.config.binding;
     if !matches!(state.payload, BytesValue::Inline(_)) {
         return Err(EnvironmentError::State);
     }
     let data = StateBinding {
+        envelope_version: ENVIRONMENT_STATE_VERSION,
+        alias: mount.config.alias.clone(),
+        style: mount.configured.style,
+        root: mount.native_root.to_string(),
+        working_directory: mount.working_directory.as_ref().map(ToString::to_string),
+        provider_cwd: mount.provider_cwd.as_ref().map(ToString::to_string),
         target: binding.target.clone(),
         configuration_revision: binding.configuration_revision.clone(),
         authority_revision: binding.authority_revision.clone(),
@@ -645,12 +598,19 @@ fn pack(binding: &EnvironmentBinding, state: PortableState) -> Result<PortableSt
     })
 }
 
-fn unpack(binding: &EnvironmentBinding, state: &PortableState) -> Result<PortableState> {
+fn unpack(mount: &Mount, state: &PortableState) -> Result<PortableState> {
+    let binding = &mount.config.binding;
     let BytesValue::Inline(bytes) = &state.payload else {
         return Err(EnvironmentError::State);
     };
     let data: StateBinding = serde_json::from_slice(bytes).map_err(|_| EnvironmentError::State)?;
-    if data.target != binding.target
+    if data.envelope_version != ENVIRONMENT_STATE_VERSION
+        || data.alias != mount.config.alias
+        || data.style != mount.configured.style
+        || data.root != mount.native_root.to_string()
+        || data.working_directory != mount.working_directory.as_ref().map(ToString::to_string)
+        || data.provider_cwd != mount.provider_cwd.as_ref().map(ToString::to_string)
+        || data.target != binding.target
         || data.configuration_revision != binding.configuration_revision
         || data.authority_revision != binding.authority_revision
         || !matches!(data.payload, BytesValue::Inline(_))
@@ -675,7 +635,6 @@ pub struct Environment {
 struct Borrow {
     ids: BTreeSet<MountId>,
     default: Option<MountId>,
-    boundaries: Vec<(AbsolutePath, MountId)>,
     ceiling: BTreeSet<Action>,
 }
 
@@ -718,9 +677,11 @@ pub struct MountOutline {
     #[serde(skip)]
     pub id: MountId,
     pub alias: String,
-    pub root: String,
+    pub default: bool,
+    pub path_style: PathStyle,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
+    pub working_directory: Option<String>,
+    pub actions_source: &'static str,
     pub status: &'static str,
     pub actions: BTreeSet<Action>,
 }
@@ -739,7 +700,7 @@ struct ProcessScopeState {
 struct ProcessReference {
     mount: MountId,
     native: String,
-    cwd: AbsolutePath,
+    cwd: Option<AbsolutePath>,
     ready: Weak<Ready>,
 }
 
@@ -747,23 +708,24 @@ struct ProcessReference {
 pub(super) struct Route {
     pub(super) mount: Arc<Mount>,
     pub(super) action: Action,
-    pub(super) logical: AbsolutePath,
-    pub(super) native: AbsolutePath,
-    pub(super) cwd: AbsolutePath,
-    pub(super) deferred_cwd: bool,
-    pub(super) deferred_path: bool,
+    pub(super) native: Option<AbsolutePath>,
+    pub(super) cwd: Option<AbsolutePath>,
+    // Operands that depend on the verified live default, even after resolution.
+    pub(super) relative_path: Option<String>,
+    pub(super) relative_cwd: Option<String>,
     pub(super) process: Option<String>,
 }
 
 impl Route {
     pub(super) fn authorize(&self) -> Result<()> {
         let binding = &self.mount.config.binding;
-        let logical = (!self.deferred_path).then(|| self.logical.to_string());
-        let native = (!self.deferred_path).then(|| self.native.to_string());
+        let path = self.native.as_ref().map(ToString::to_string);
+        let cwd = self.cwd.as_ref().map(ToString::to_string);
         if !(binding.authority)(EnvironmentUse {
             action: self.action,
-            logical_path: logical.as_deref(),
-            native_path: native.as_deref(),
+            alias: &self.mount.config.alias,
+            path: path.as_deref(),
+            cwd: cwd.as_deref(),
             target: &binding.target,
         }) {
             return Err(EnvironmentError::Denied);
@@ -774,30 +736,45 @@ impl Route {
     pub(super) fn same(&self, other: &Self) -> bool {
         self.mount.id == other.mount.id
             && self.action == other.action
-            && self.logical == other.logical
             && self.native == other.native
             && self.cwd == other.cwd
             && self.process == other.process
-            && self.deferred_cwd == other.deferred_cwd
-            && self.deferred_path == other.deferred_path
+            && self.relative_cwd == other.relative_cwd
+            && self.relative_path == other.relative_path
     }
 
     pub(super) fn matches_resolved(&self, actual: &Self) -> bool {
+        let matches = |before: Option<&AbsolutePath>,
+                       after: Option<&AbsolutePath>,
+                       relative: Option<&str>| {
+            if before.is_none() && relative.is_some() {
+                after.is_some()
+            } else {
+                before == after
+            }
+        };
         self.mount.id == actual.mount.id
             && self.action == actual.action
             && self.process == actual.process
-            && !actual.deferred_cwd
-            && (self.deferred_cwd || self.cwd == actual.cwd)
-            && (self.deferred_path
-                || self.logical == actual.logical && self.native == actual.native)
+            && self.relative_cwd == actual.relative_cwd
+            && self.relative_path == actual.relative_path
+            && matches(
+                self.cwd.as_ref(),
+                actual.cwd.as_ref(),
+                self.relative_cwd.as_deref(),
+            )
+            && matches(
+                self.native.as_ref(),
+                actual.native.as_ref(),
+                self.relative_path.as_deref(),
+            )
     }
 }
 
 #[derive(Clone)]
-pub(super) struct PinnedRoute {
+pub(super) struct Pinned {
     pub(super) route: Route,
     pub(super) lease: Lease,
-    pub(super) excluded: Vec<String>,
 }
 
 #[cfg(feature = "realtime")]
@@ -809,7 +786,7 @@ pub(crate) struct DesktopExecution {
 }
 
 #[cfg(feature = "realtime")]
-pub(crate) struct DesktopLease(PinnedRoute);
+pub(crate) struct DesktopLease(Pinned);
 
 #[cfg(feature = "realtime")]
 impl DesktopLease {
@@ -932,10 +909,21 @@ impl Environment {
                     MountOutline {
                         id: mount.id,
                         alias: mount.config.alias.clone(),
-                        root: mount.logical_root.to_string(),
-                        cwd: match &entry.status {
-                            Status::Ready(ready) => Some(ready.logical_cwd.to_string()),
-                            _ => mount.logical_cwd.as_ref().map(ToString::to_string),
+                        default: self.default(&table) == Some(mount.id),
+                        path_style: mount.configured.style,
+                        working_directory: mount
+                            .working_directory
+                            .as_ref()
+                            .or(mount.provider_cwd.as_ref())
+                            .or_else(|| match &entry.status {
+                                Status::Ready(ready) => Some(&ready.cwd),
+                                _ => None,
+                            })
+                            .map(ToString::to_string),
+                        actions_source: if matches!(entry.status, Status::Ready(_)) {
+                            "execution"
+                        } else {
+                            "configured"
                         },
                         status,
                         actions: self.entry_actions(entry).collect(),
@@ -998,10 +986,6 @@ impl Environment {
             borrow: Some(Arc::new(Borrow {
                 ids,
                 default,
-                boundaries: self
-                    .boundaries(&table)
-                    .map(|(p, id)| (p.clone(), id))
-                    .collect(),
                 ceiling: ceiling
                     .into_iter()
                     .filter(|action| self.action(*action))
@@ -1022,7 +1006,7 @@ impl Environment {
 
     fn default(&self, table: &Table) -> Option<MountId> {
         if let Some(b) = &self.borrow {
-            b.default
+            b.default.filter(|id| table.get(*id).is_ok())
         } else {
             table
                 .default
@@ -1032,49 +1016,34 @@ impl Environment {
         }
     }
 
-    fn boundaries<'a>(
-        &'a self,
-        table: &'a Table,
-    ) -> impl Iterator<Item = (&'a AbsolutePath, MountId)> {
-        // Current roots first; a current equal-length root supersedes an old reservation.
-        table
-            .mounts
-            .values()
-            .map(|entry| (&entry.mount.logical_root, entry.mount.id))
-            .chain(
-                self.borrow
-                    .iter()
-                    .flat_map(|b| b.boundaries.iter().map(|(path, id)| (path, *id))),
-            )
-    }
-
-    fn winner(&self, table: &Table, path: &AbsolutePath) -> Result<MountId> {
-        self.boundaries(table)
-            .filter(|(root, _)| path.suffix(root).is_some())
-            .min_by_key(|(root, _)| std::cmp::Reverse(root.depth()))
-            .map(|(_, id)| id)
-            .ok_or(EnvironmentError::Selection)
-    }
-
-    fn absolute(
+    fn select<'a>(
         &self,
-        table: &Table,
-        raw: Option<&str>,
-    ) -> Result<Option<(MountId, AbsolutePath)>> {
-        let Some(raw) = raw.filter(|raw| has_anchor(raw)) else {
-            return Ok(None);
-        };
-        let matching: Vec<_> = [PathStyle::Posix, PathStyle::Windows]
-            .into_iter()
-            .filter_map(|style| {
-                let path = AbsolutePath::parse(style, raw).ok()?;
-                Some((self.winner(table, &path).ok()?, path))
+        table: &'a Table,
+        selector: &Selector,
+        reference: Option<&ProcessReference>,
+    ) -> Result<&'a Entry> {
+        let explicit = selector
+            .alias
+            .as_ref()
+            .map(|alias| {
+                let entry = table.mounts.get(alias).ok_or(EnvironmentError::Selection)?;
+                if !self.visible(entry.mount.id) {
+                    return Err(EnvironmentError::Selection);
+                }
+                Ok(entry.mount.id)
             })
-            .collect();
-        if matching.len() != 1 {
-            return Err(EnvironmentError::Selection);
-        }
-        Ok(matching.into_iter().next())
+            .transpose()?;
+        let id = if let Some(reference) = reference {
+            if explicit.is_some_and(|id| id != reference.mount) || !self.visible(reference.mount) {
+                return Err(EnvironmentError::Selection);
+            }
+            reference.mount
+        } else {
+            explicit
+                .or_else(|| self.default(table))
+                .ok_or(EnvironmentError::Selection)?
+        };
+        table.get(id)
     }
 
     fn resolve(
@@ -1101,50 +1070,22 @@ impl Environment {
                 })
                 .transpose()?
         };
-        self.resolve_route(table, action, selector, reference.as_ref(), live, None)
+        let entry = self.select(table, selector, reference.as_ref())?;
+        let live_cwd = match &entry.status {
+            Status::Ready(ready) if live => Some(&ready.cwd),
+            _ => None,
+        };
+        self.resolve_operands(entry, action, selector, reference.as_ref(), live_cwd)
     }
 
-    fn resolve_route(
+    fn resolve_operands(
         &self,
-        table: &Table,
+        entry: &Entry,
         action: Action,
         selector: &Selector,
         reference: Option<&ProcessReference>,
-        live: bool,
-        reserved: Option<&PinnedRoute>,
+        live_cwd: Option<&AbsolutePath>,
     ) -> Result<Route> {
-        let absolute = self.absolute(table, selector.path.as_deref())?;
-        let cwd = self.absolute(table, selector.cwd.as_deref())?;
-        let alias = selector
-            .alias
-            .as_ref()
-            .map(|key| {
-                table
-                    .mounts
-                    .get(key)
-                    .map(|entry| entry.mount.id)
-                    .ok_or(EnvironmentError::Selection)
-            })
-            .transpose()?;
-        let selectors = [
-            alias,
-            absolute.as_ref().map(|(id, _)| *id),
-            cwd.as_ref().map(|(id, _)| *id),
-            reference.map(|r| r.mount),
-        ];
-        let id = selectors
-            .into_iter()
-            .flatten()
-            .next()
-            .or_else(|| self.default(table))
-            .ok_or(EnvironmentError::Selection)?;
-        if selectors.into_iter().flatten().any(|other| other != id)
-            || reserved.is_some_and(|reserved| reserved.route.mount.id != id)
-            || !self.visible(id)
-        {
-            return Err(EnvironmentError::Selection);
-        }
-        let entry = table.get(id)?;
         let mount = &entry.mount;
         if !self.action(action) || !mount.config.ceiling.contains(&action) {
             return Err(EnvironmentError::Denied);
@@ -1152,55 +1093,78 @@ impl Environment {
         if !mount.actions.contains(&action) {
             return Err(EnvironmentError::Unsupported);
         }
-        let default_cwd = reference
-            .map(|reference| &reference.cwd)
-            .or(mount.logical_cwd.as_ref())
-            .or_else(|| reserved.map(|reserved| &reserved.lease.ready.logical_cwd))
-            .or_else(|| match &entry.status {
-                Status::Ready(ready) if live => Some(&ready.logical_cwd),
-                _ => None,
-            });
-        let deferred_cwd = cwd.is_none() && default_cwd.is_none();
-        let deferred_path = absolute.is_none() && deferred_cwd;
-        // The root is used only to validate relative syntax before the live default is known.
-        let base = default_cwd.unwrap_or(&mount.logical_root);
-        let cwd = match (cwd, &selector.cwd) {
-            (Some((_, cwd)), _) => cwd,
-            (None, Some(cwd)) => base.join(cwd)?,
-            (None, None) => base.clone(),
+        let configured_cwd = mount.configured_cwd();
+        let resolve = |raw: &str| -> Result<_> {
+            let style = mount.configured.style;
+            let (absolute, relative) = if style.operand_is_anchored(raw) {
+                (Some(AbsolutePath::parse(style, raw)?), None)
+            } else {
+                let relative = style.relative(raw)?;
+                if let Some(base) = configured_cwd {
+                    (Some(base.join(&relative)?), None)
+                } else {
+                    (
+                        live_cwd.map(|base| base.join(&relative)).transpose()?,
+                        Some(relative),
+                    )
+                }
+            };
+            if absolute
+                .as_ref()
+                .is_some_and(|path| path.suffix(&mount.native_root).is_none())
+            {
+                return Err(EnvironmentError::InvalidPath);
+            }
+            Ok((absolute, relative))
         };
-        if reference.is_some_and(|reference| reference.cwd != cwd) {
-            return Err(EnvironmentError::Selection);
-        }
-        let logical = match (absolute, &selector.path) {
-            (Some((_, path)), _) => path,
-            (None, Some(path)) => cwd.join(path)?,
-            (None, None) => cwd.clone(),
+        let (cwd, relative_cwd) = if let Some(reference) = reference {
+            (reference.cwd.clone(), None)
+        } else if action == Action::Shell {
+            resolve(selector.cwd.as_deref().unwrap_or("."))?
+        } else {
+            (None, None)
         };
-        if !deferred_cwd && self.winner(table, &cwd)? != id
-            || !deferred_path && self.winner(table, &logical)? != id
-        {
-            return Err(EnvironmentError::Selection);
-        }
-        let native = mount.map(&logical)?;
+        let (native, relative_path) = selector
+            .path
+            .as_deref()
+            .map(resolve)
+            .transpose()?
+            .unwrap_or_default();
         Ok(Route {
             mount: mount.clone(),
             action,
-            logical,
             native,
             cwd,
-            deferred_cwd,
-            deferred_path,
+            relative_path,
+            relative_cwd,
             process: reference.map(|reference| reference.native.clone()),
         })
     }
 
     pub(super) fn routes(&self, roles: &[(Action, Selector)], live: bool) -> Result<Vec<Route>> {
+        self.routes_checked(roles, live, None)
+    }
+
+    pub(super) fn routes_checked(
+        &self,
+        roles: &[(Action, Selector)],
+        live: bool,
+        expected: Option<MountId>,
+    ) -> Result<Vec<Route>> {
         let table = self.owner.lock();
         table.open()?;
+        if let Some(id) = expected {
+            table.get(id)?;
+        }
         roles
             .iter()
-            .map(|(action, select)| self.resolve(&table, *action, select, live))
+            .map(|(action, select)| {
+                let route = self.resolve(&table, *action, select, live)?;
+                if expected.is_some_and(|id| route.mount.id != id) {
+                    return Err(EnvironmentError::Stale);
+                }
+                Ok(route)
+            })
             .collect()
     }
 
@@ -1222,11 +1186,10 @@ impl Environment {
         let waiting = {
             let mut table = self.owner.lock();
             table.open()?;
-            if !route.same(
-                &self
-                    .resolve(&table, action, selector, false)
-                    .map_err(|_| EnvironmentError::Stale)?,
-            ) {
+            let actual = self
+                .resolve(&table, action, selector, true)
+                .map_err(|_| EnvironmentError::Stale)?;
+            if !route.same(&actual) && !route.matches_resolved(&actual) {
                 return Err(EnvironmentError::Stale);
             }
             let entry = table
@@ -1308,7 +1271,7 @@ impl Environment {
         roles: &[(Action, Selector)],
         reviewed: &[Route],
         runtime: bool,
-    ) -> Result<Vec<PinnedRoute>> {
+    ) -> Result<Vec<Pinned>> {
         for route in reviewed {
             route.authorize()?;
         }
@@ -1322,23 +1285,14 @@ impl Environment {
                 if !ready.actions.contains(&role.0) {
                     return Err(EnvironmentError::Unsupported);
                 }
-                let excluded = self
-                    .boundaries(&table)
-                    .filter(|(_, id)| *id != actual.mount.id)
-                    .filter(|(path, _)| path.suffix(&actual.logical).is_some_and(|s| !s.is_empty()))
-                    .map(|(path, _)| actual.mount.map(path).map(|p| p.to_string()))
-                    .collect::<Result<BTreeSet<_>>>()?
-                    .into_iter()
-                    .collect();
-                Ok((actual, ready, excluded))
+                Ok((actual, ready))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(routes
             .into_iter()
-            .map(|(route, ready, excluded)| PinnedRoute {
+            .map(|(route, ready)| Pinned {
                 route,
                 lease: ready.lease(runtime),
-                excluded,
             })
             .collect())
     }
@@ -1348,12 +1302,21 @@ impl Environment {
     pub(super) fn pin_reserved_shell(
         &self,
         selector: &Selector,
-        reserved: &PinnedRoute,
-    ) -> Result<PinnedRoute> {
+        reserved: &Pinned,
+    ) -> Result<Pinned> {
         reserved.route.authorize()?;
         let table = self.owner.lock();
         let actual = self
-            .resolve_route(&table, Action::Shell, selector, None, false, Some(reserved))
+            .select(&table, selector, None)
+            .and_then(|entry| {
+                self.resolve_operands(
+                    entry,
+                    Action::Shell,
+                    selector,
+                    None,
+                    Some(&reserved.lease.ready.cwd),
+                )
+            })
             .map_err(|_| EnvironmentError::Stale)?;
         if !reserved.route.same(&actual) {
             return Err(EnvironmentError::Stale);
@@ -1361,34 +1324,23 @@ impl Environment {
         if !reserved.lease.ready.actions.contains(&Action::Shell) {
             return Err(EnvironmentError::Unsupported);
         }
-        Ok(PinnedRoute {
+        Ok(Pinned {
             route: actual,
             lease: reserved.lease.clone(),
-            excluded: reserved.excluded.clone(),
         })
     }
 
-    pub(super) fn project(route: &Route, excluded: &[String], native: &str) -> Result<String> {
-        let native = AbsolutePath::parse(route.native.style(), native)
+    pub(super) fn project(route: &Route, native: &str) -> Result<String> {
+        let native = AbsolutePath::parse(route.mount.configured.style, native)
             .map_err(|_| EnvironmentError::Unrepresentable)?;
-        let suffix = native
-            .suffix(&route.mount.native_root)
+        let requested = route
+            .native
+            .as_ref()
             .ok_or(EnvironmentError::Unrepresentable)?;
-        let logical = route
-            .mount
-            .logical_root
-            .append(suffix)
-            .map_err(|_| EnvironmentError::Unrepresentable)?;
-        if route.mount.map(&logical)? != native
-            || logical.suffix(&route.logical).is_none()
-            || excluded.iter().any(|excluded| {
-                AbsolutePath::parse(native.style(), excluded)
-                    .is_ok_and(|root| native.suffix(&root).is_some())
-            })
-        {
+        if native.suffix(&route.mount.native_root).is_none() || native.suffix(requested).is_none() {
             return Err(EnvironmentError::Unrepresentable);
         }
-        Ok(logical.to_string())
+        Ok(native.to_string())
     }
 
     pub(super) fn record_process(&self, route: &Route, native: String) -> Result<String> {
@@ -1415,6 +1367,53 @@ impl Environment {
             },
         );
         Ok(key)
+    }
+
+    pub(super) fn record_discovered(
+        &self,
+        pinned: &Pinned,
+        processes: &[DiscoveredProcess],
+    ) -> Result<Vec<String>> {
+        let mount = &pinned.route.mount;
+        let mut handles = BTreeSet::new();
+        let references = processes
+            .iter()
+            .map(|process| {
+                if process.handle.is_empty() || !handles.insert(&process.handle) {
+                    return Err(EnvironmentError::Io);
+                }
+                let cwd = process
+                    .cwd
+                    .as_deref()
+                    .map(|raw| AbsolutePath::parse(mount.configured.style, raw))
+                    .transpose()?;
+                if cwd
+                    .as_ref()
+                    .is_some_and(|cwd| cwd.suffix(&mount.native_root).is_none())
+                {
+                    return Err(EnvironmentError::Unrepresentable);
+                }
+                Ok((
+                    format!("process-{}", Uuid::new_v4()),
+                    ProcessReference {
+                        mount: mount.id,
+                        cwd,
+                        native: process.handle.clone(),
+                        ready: Arc::downgrade(&pinned.lease.ready),
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let table = self.owner.lock();
+        table.open()?;
+        table.get(mount.id)?;
+        let mut scope = self.processes.0.lock().expect("process scope");
+        if scope.closed {
+            return Err(EnvironmentError::Stale);
+        }
+        let keys = references.iter().map(|(key, _)| key.clone()).collect();
+        scope.references.extend(references);
+        Ok(keys)
     }
 
     pub(super) fn take_process(&self, reference: &str) -> bool {

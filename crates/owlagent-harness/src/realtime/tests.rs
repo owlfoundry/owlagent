@@ -319,10 +319,7 @@ mod native {
             let catalog = MountCatalog::new(
                 [EnvironmentMount {
                     alias: "desktop".into(),
-                    logical_root: "/desktop".into(),
-                    native_root: descriptor.root,
-                    cwd: "/desktop".into(),
-                    style: descriptor.style,
+                    working_directory: None,
                     ceiling: descriptor.actions,
                     binding: EnvironmentBinding {
                         target: descriptor.target,

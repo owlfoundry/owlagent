@@ -64,7 +64,9 @@ boundary. A revoked or replaced target fails the current dispatch.
 
 Read-only MCP Skill catalogs feed [Skill discovery](07-checkpoints-context-and-compaction.md).
 Apply the same discovery limits, retain source identity for rereads and project escaped,
-untrusted content. Skill text supplies neither executable Host code nor resource grants.
+untrusted content. [File Skill sources](09-environments-and-operations.md#file-skill-sources)
+use the authorized Environment view instead of MCP. Skill text supplies neither executable Host
+code nor resource grants.
 
 ### Tool names and permissions
 
@@ -209,10 +211,11 @@ credential access. It reaches Host services only through its admitted callback c
   retain temporary bindings until restart or Run exit. An unsuccessful feed clears them. A
   concurrent feed returns `busy` without evaluating source or resetting the active session,
   including when `restart` was requested or the first feed returned a receipt.
-- `run_program` reads bounded UTF-8 source through a pinned, authorized
-  [Environment file operation](09-environments-and-operations.md). Bind execution to the exact
-  admitted source and inputs. Each invocation starts a fresh session; independent programs can
-  overlap each other and an inline feed subject to ordinary sequencing.
+- `run_program(path, alias?, inputs?, allow_final_output?)` reads bounded, strictly UTF-8 source
+  through one authorized [Environment Stat and Read scope](09-environments-and-operations.md).
+  The alias selects only the source; nested calls each select their own target. Start evidence
+  records the effective `source_alias`, native source address and exact source hash. Each
+  invocation starts a fresh session, with no filename-extension constraint.
 - Root, child and forked Threads have separate sessions, catalogs and state owners. A new Run
   can restore explicit values but starts with fresh interpreter state.
 

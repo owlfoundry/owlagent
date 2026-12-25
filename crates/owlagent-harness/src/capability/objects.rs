@@ -122,12 +122,16 @@ struct StoreArgs {
     r#ref: Option<ObjectUri>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ImportArgs {
     pub(crate) path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) alias: Option<String>,
     #[serde(default)]
     media_type: Option<String>,
 }
@@ -224,8 +228,13 @@ impl BoundObjects {
         let mut store = if files {
             let mut properties = reference.clone();
             properties["path"] = json!({"type":"string", "minLength":1});
+            properties["alias"] = json!({"type":["string", "null"]});
             let mut d = declaration("asset_store", properties, &[]);
-            d.schema["oneOf"] = json!([{"required":["ref"]},{"required":["path"]}]);
+            d.version = "2".into();
+            d.schema["oneOf"] = json!([
+                {"required":["ref"],"not":{"anyOf":[{"required":["alias"]},{"required":["path"]}]}},
+                {"required":["path"],"not":{"required":["ref"]}},
+            ]);
             d
         } else {
             declaration("asset_store", reference, &["ref"])
@@ -238,8 +247,12 @@ impl BoundObjects {
         let mut registered = Tool::<()>::standalone(
             store,
             move |value| {
+                let has_alias = value.get("alias").is_some();
                 let args: StoreArgs = decode(value)?;
-                if args.r#ref.is_some() == args.path.is_some() || (!files && args.path.is_some()) {
+                if args.r#ref.is_some() == args.path.is_some()
+                    || (!files && args.path.is_some())
+                    || (has_alias && args.path.is_none())
+                {
                     return Err(validation_failure());
                 }
                 Ok::<_, SafeFailure>(args)
@@ -268,11 +281,12 @@ impl BoundObjects {
         }
         tools = tools.tool(registered);
         if files {
-            let d = declaration(
+            let mut d = declaration(
                 "asset_ref",
-                json!({"path":{"type":"string", "minLength":1}, "media_type":{"type":"string"}}),
+                json!({"path":{"type":"string", "minLength":1}, "alias":{"type":["string", "null"]}, "media_type":{"type":"string"}}),
                 &["path"],
             );
+            d.version = "2".into();
             let cap = d.max_result_bytes;
             let mut registered = Tool::<()>::standalone(
                 d,
@@ -381,10 +395,11 @@ impl ObjectImport {
         }
         let args: StoreArgs = decode(value.clone())?;
         match (args.r#ref, args.path) {
-            (Some(_), None) => Ok(None),
+            (Some(_), None) if value.get("alias").is_none() => Ok(None),
             (None, Some(path)) => {
                 let args = ImportArgs {
                     path,
+                    alias: args.alias,
                     media_type: None,
                 };
                 check_import(&args)?;
@@ -398,9 +413,12 @@ impl ObjectImport {
         &self,
         args: &ImportArgs,
         bytes: Bytes,
+        source: &crate::environment::EnvironmentFileRef,
         authorize: &(dyn Fn() -> bool + Send + Sync),
     ) -> ToolResult {
-        let bounded = |value| {
+        let bounded = |mut value: Value| {
+            value["alias"] = json!(source.alias);
+            value["path"] = json!(source.path);
             let content = content(value)?;
             crate::json_size::compact_bytes(&content, self.cap)
                 .ok_or_else(|| object_error("tool_result_too_large"))?;

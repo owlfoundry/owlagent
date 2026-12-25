@@ -176,14 +176,10 @@ fn local_mount(directory: &tempfile::TempDir) -> MountCatalog {
     let root = directory.path().to_str().unwrap();
     let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
-    let logical_root = if cfg!(windows) { "Z:/work" } else { "/work" };
     MountCatalog::new(
         [EnvironmentMount {
             alias: "work".into(),
-            logical_root: logical_root.into(),
-            native_root: descriptor.root,
-            cwd: logical_root.into(),
-            style: descriptor.style,
+            working_directory: None,
             ceiling: descriptor.actions,
             binding: EnvironmentBinding {
                 target: descriptor.target,

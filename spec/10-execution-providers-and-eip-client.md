@@ -231,7 +231,9 @@ sequenceDiagram
 `initialize` verifies expected Device identity and learns the generation and capabilities
 without opening a Session. Only an explicit trusted registration workflow omits expected
 identity. `session.open` checks the verified Device/generation, exact required methods,
-authorized configuration and resolved working directory. A configured directory is checked
+authorized configuration and resolved working directory. The host-facing path is native to the
+selected mount. Envd converts Windows drive and UNC paths to and from `/C:/…` and
+`/UNC/server/share/…` only at the EIP boundary. A configured Session directory is checked
 exactly. An external Envd mount can omit it and use the verified Session default at first
 admitted use. The Session path style governs conversion between Harness native lexical paths
 and EIP paths, including `/C:/...` and `/UNC/server/share/...` on Windows. A Session that
@@ -248,6 +250,12 @@ generation. Requests carry the matching `eip_owner_epoch`. On takeover, a strict
 fences old admissions and old attachment cleanup while allowing already admitted operations to
 settle. Stable Session configuration and target identity survive compatible attach; live
 transfer handles and pending response delivery do not.
+
+For bounded file reads, the Envd adapter clamps each requested range to the native transfer
+ceiling and verifies actual stream settlement. A range that fills the effective limit may
+require an explicit lookahead probe; an exact-fit file is valid. Whole-file consumers require
+complete, bounded bytes before publishing a result or beginning a destination mutation. Reader
+close, abandonment and sealed writer reauthorization keep their independent effect boundaries.
 
 ### Reattach, retire, and close
 

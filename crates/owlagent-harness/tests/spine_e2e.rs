@@ -429,6 +429,7 @@ impl SkillSource for FixtureSkill {
         _: Instant,
     ) -> ModelFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
         Box::pin(ready(Ok(vec![SkillMetadata {
+            location: None,
             reference: Self::reference(),
             name: "Fixture skill".into(),
             description: "Fixture skill metadata".into(),

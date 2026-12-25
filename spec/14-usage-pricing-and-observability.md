@@ -45,6 +45,11 @@ drop independently; they occupy no required position in the replayable sequence.
 owning stream follows [Run cancellation](03-run-driver-steering-and-recovery.md). Losing a
 separate display consumer leaves the owner intact.
 
+Environment observations use the authorized alias and canonical target-native operands. A
+successful file change may project bounded metadata from the provider receipt; failed and
+unchanged operations do not establish an applied change. Observations do not reread the file
+or disclose original file text as change metadata.
+
 ### Terminal delivery
 
 After cause classification and all required cleanup attempts, a drained stream emits exactly

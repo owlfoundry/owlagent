@@ -985,7 +985,6 @@ mod e2b {
             .files(
                 FileRequest {
                     path: "/app/file".into(),
-                    excluded: vec![],
                     operation: FileOperation::Write {
                         bytes: bytes::Bytes::from_static(b"\0\x80\xff"),
                         overwrite: false,
@@ -1066,7 +1065,6 @@ mod helper {
         fn execute(
             &self,
             path: &str,
-            excluded: &[&str],
             operation: FileOperation,
             prelude: &str,
         ) -> Result<FileResponse> {
@@ -1074,7 +1072,6 @@ mod helper {
                 &self.config,
                 &FileRequest {
                     path: self.child(path),
-                    excluded: excluded.iter().map(|x| self.child(x)).collect(),
                     operation,
                 },
             )?;
@@ -1083,7 +1080,7 @@ mod helper {
         }
 
         fn call(&self, path: &str, operation: FileOperation) -> Result<FileResponse> {
-            self.execute(path, &[], operation, "")
+            self.execute(path, operation, "")
         }
     }
 
@@ -1168,12 +1165,29 @@ mod helper {
     }
 
     #[test]
-    fn descriptor_paths_reject_links_fifo_invalid_names_and_prune_shadows() {
+    fn guest_search_matches_direct_local_binary_and_budget_semantics() {
+        let tree = Tree::new();
+        crate::environment::tests::assert_search_boundaries(tree.temp.path(), |offset| {
+            tree.call(
+                "",
+                FileOperation::Search {
+                    literal: "needle".into(),
+                    regex: false,
+                    offset,
+                    limit: 1,
+                    line_bytes: 64,
+                },
+            )
+        });
+    }
+
+    #[test]
+    fn descriptor_paths_reject_links_fifo_and_invalid_names() {
         let tree = Tree::new();
         fs::create_dir(tree.child("visible")).unwrap();
-        fs::create_dir(tree.child("visible/shadow")).unwrap();
+        fs::create_dir(tree.child("visible/nested")).unwrap();
         fs::write(tree.child("visible/file"), b"ok").unwrap();
-        symlink("/", tree.child("visible/shadow/link")).unwrap();
+        symlink("/", tree.child("visible/nested/link")).unwrap();
         symlink("visible", tree.child("link")).unwrap();
         assert!(
             LocalCommand::new("mkfifo")
@@ -1197,34 +1211,15 @@ mod helper {
         fs::write(
             tree.temp
                 .path()
-                .join("visible/shadow")
+                .join("visible/nested")
                 .join(OsString::from_vec(vec![0xff])),
             b"no",
         )
         .unwrap();
-        let page = tree
-            .execute("visible", &["visible/shadow"], list(0, 2), "")
-            .unwrap();
-        assert!(
-            matches!(page,FileResponse::Entries {entries,has_more:false} if entries.len()==1 && entries[0].path==tree.child("visible/file"))
-        );
         assert!(matches!(
             tree.call("visible", list(0, 20)),
             Err(Error::Unrepresentable)
         ));
-        let operations = [
-            FileOperation::Move {
-                destination: tree.child("dest"),
-                recursive: true,
-            },
-            FileOperation::Remove { recursive: true },
-        ];
-        for op in operations {
-            assert!(matches!(
-                tree.execute("visible", &["visible/shadow"], op, ""),
-                Err(Error::Denied)
-            ));
-        }
         assert!(matches!(
             tree.call("", FileOperation::Remove { recursive: true }),
             Err(Error::InvalidPath)
@@ -1415,7 +1410,7 @@ mod helper {
             overwrite: true,
         };
         assert!(matches!(
-            tree.execute("created", &[], request, fault),
+            tree.execute("created", request, fault),
             Err(Error::PartialWrite)
         ));
         assert_eq!(fs::read(tree.child("created")).unwrap(), b"");
@@ -1443,7 +1438,6 @@ mod helper {
         let tree = Tree::new();
         let request = FileRequest {
             path: tree.child("incomplete"),
-            excluded: vec![],
             operation: write(b"payload".to_vec()),
         };
         let Command {
@@ -1511,7 +1505,6 @@ mod helper {
                 .unwrap();
         let request = |operation| FileRequest {
             path: path.clone(),
-            excluded: vec![],
             operation,
         };
         let change = |old: &str, new: &str| {
@@ -1601,7 +1594,7 @@ mod helper {
         let tree = Tree::new();
         let limited = "import resource, signal\nsignal.signal(signal.SIGXFSZ, signal.SIG_IGN)\nresource.setrlimit(resource.RLIMIT_FSIZE, (1, 1))";
         assert!(matches!(
-            tree.execute("partial", &[], write(b"abc".to_vec()), limited),
+            tree.execute("partial", write(b"abc".to_vec()), limited),
             Err(Error::PartialWrite)
         ));
         assert_eq!(fs::read(tree.child("partial")).unwrap(), b"a");
@@ -1610,12 +1603,7 @@ mod helper {
         fs::write(tree.child("tree/b"), b"b").unwrap();
         let fault = "import os, errno\noriginal_unlink = os.unlink\ndef unlink(name, *, dir_fd):\n    if name == 'b':\n        raise OSError(errno.EIO, 'deterministic second-entry failure')\n    original_unlink(name, dir_fd=dir_fd)\nos.unlink = unlink";
         assert!(matches!(
-            tree.execute(
-                "tree",
-                &[],
-                FileOperation::Remove { recursive: true },
-                fault
-            ),
+            tree.execute("tree", FileOperation::Remove { recursive: true }, fault),
             Err(Error::PartialRemoval)
         ));
         assert!(!Path::new(&tree.child("tree/a")).exists());

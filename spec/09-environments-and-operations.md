@@ -1,81 +1,65 @@
 # Environments and operations
 
-An Environment catalog routes Run operations to exact Host-selected targets. A mount presents a
-logical route and permission ceiling over one execution source. Target selection, lazy
-preparation, operation authorization and native dispatch are separate transitions.
+An Environment catalog selects exact Host-bound execution targets by alias. Each mount exposes
+one execution source through a permission ceiling. Selection, lexical operand resolution, review,
+lazy preparation and pinned native dispatch are distinct transitions.
 
 [Execution providers and EIP client](10-execution-providers-and-eip-client.md) owns fixed-target
 access and native transport.
 [Execution ownership and effect recovery](06-execution-ownership-and-effect-recovery.md) owns
-execution transfer and effect intent. This chapter owns aggregate routing, scope and permission
-fencing, and the provider-neutral operation surfaces.
+execution transfer and effect intent. This chapter owns mount selection, permissions, and the
+provider-neutral operation surfaces.
 
 ## Catalog and identity
 
 | Value                          | Contract                                                                        |
 | ------------------------------ | ------------------------------------------------------------------------------- |
 | Alias                          | Public unique name within the Run's catalog                                     |
-| `default_mount`                | Optional selected alias for operations without an independent selector          |
-| Logical aggregate root         | Canonical route prefix for absolute paths used at the Harness boundary          |
-| Provider path style and cwd    | Native addressing and optional configured working directory for this mount      |
+| `default_mount`                | Optional selected alias for operations without an explicit alias or reference   |
+| Path style and root            | The source's native lexical rules and authorized containment boundary           |
+| `working_directory`            | Optional absolute native mount override, independent of the provider default    |
 | `MountId`                      | Run-local identity of one mounted incarnation                                   |
 | Target identity and generation | Provider-confirmed identity and incarnation of the authorized backing execution |
-| Permission ceiling             | Maximum allowed operation families and actions on this mount                    |
+| Permission ceiling             | Maximum allowed actions on this mount                                           |
 | `EnvironmentSource`            | Trusted, initially inert recipe for obtaining fixed-target access               |
 
 An empty initial catalog supports model-only work. At initial validation only, a sole mount
 becomes the default if none was supplied. An explicit default must name a registered mount.
-With multiple mounts an omitted default leaves unqualified operations unavailable. Exact
-selectors still work. Dynamic changes follow the explicit rules below.
+Dynamic changes preserve the existing default unless explicitly changed or removed.
 
-Catalog validation checks the complete set of aliases, roots, cwd and path styles, configured
-descriptors, and ceilings before publishing routes. An advertised descriptor says which actions
-can be prepared and how to address them. Published descriptors distinguish configured from live
-availability and omit secrets and private native handles. An inert mount can omit its working
-directory when the source resolves it during preparation. An outline omits an unknown default
-and shows the verified logical working directory once the mount is live. The root and working
-directory are routing inputs, not evidence of a filesystem or OS sandbox boundary.
+An outline reports alias, default selection, `path_style`, the effective `working_directory`
+when known, status and actions with configured or execution provenance. Static projection never
+opens a mount. The outline omits provider roots, credentials and internal identifiers.
 
-`MountId` changes when the same alias is replaced, even if a Host label and root are unchanged.
-It is not durable across Runs. The Host binds resource authority to a stable target identity,
-configuration revision, applicable generation, and fresh access policy; these facts cannot be
-recovered from a mounted string alias alone. A portable `EnvironmentState` is owned by the
-provider codec and never substitutes for a Host-authorized route.
+`MountId` changes when the same alias is replaced. It is not durable across Runs. A Host verifies
+stable target identity, configuration revision, applicable generation, and current access policy
+separately from the alias. The portable state envelope is keyed and bound to the alias and exact
+native configuration, target and authority revisions. Its Owl addressing version is independent
+of the provider codec version; an older logical-addressing envelope or a swapped member fails restore.
 
 ## Routing and pinned scopes
 
-1. A known process/observation reference routes to its captured incarnation. It cannot be
-   redirected by selecting another alias.
-2. Match each absolute logical path or absolute `cwd` against all route boundaries. Select the
-   longest complete component prefix before checking visibility, readiness or permissions.
-3. An explicit alias, reference and absolute selector for one role must agree on the same
-   incarnation. If none selects a mount, use the effective default or return a selection error.
-4. Resolve relative operands from the selected mount's working directory, or from an explicit
-   command `cwd` where accepted. A relative `cwd` uses the same mount default. When the default
-   is still unknown, Review and Ask capture the selected mount, validated relative operands and
-   action authorization without preparing it. The Host path check receives no absolute path for
-   a deferred operand and checks its exact paths once resolved.
-5. On admitted use, resolve remaining operands against the verified live working directory of
-   the captured mount. Recheck ownership by the longest-prefix route and exact path authority
-   before recording effect operands or pinning the execution. A changed winner fails the call;
-   it never redirects the reviewed request.
+1. A known process or observation reference selects its original incarnation. A conflicting
+   alias fails selection; hidden, stale or unusable references never select another mount.
+2. Otherwise an explicit alias selects one visible mount. Only an omitted or null alias selects
+   the view's default. Empty, unknown or hidden aliases and a missing default fail selection.
+   Absolute paths stay on that mount, even when another mount has an identical native root.
+3. Parse operands using the selected target's style and enforce the provider root. POSIX uses `/`
+   and case-sensitive components. Windows accepts either separator and uses target comparison
+   rules for drive, UNC and components. Display `C:/…` or `//server/share/…` with original spelling.
+   Fold repeated separators and `.`; reject empty input, NUL, `..`, drive-relative paths,
+   incomplete UNC and device namespaces. Shell scripts and argument vectors are not rewritten.
+4. Resolve relative paths against the mount override, then the configured provider default, then
+   the verified live default. An explicit shell `cwd` takes precedence; a relative `cwd` uses the
+   same base. The root is a containment boundary and does not provide a fallback working directory.
+5. If the base is unknown, review captures the mount and normalized relative operand without
+   preparing it. The Host receives no invented absolute address. On first authorized use, resolve
+   against the verified live default on that incarnation and authorize the exact action and native
+   operands before pinning. Replacement or default changes cannot redirect a reviewed operation.
 
-Preserve the root kind during normalization. POSIX components are case-sensitive. Windows
-routes compare drive letters, UNC server/share and components case-insensitively and accept
-both native separators. Preserve native spelling for I/O. Collapse repeated separators after
-recognizing the anchor, trailing separators and `.`. Reject empty operands, NUL, `..`,
-drive-relative paths, incomplete UNC anchors and ambiguous styles. Reject equivalent roots at
-registration. The selected provider's path style governs native addressing.
-
-A deeper route shadows its parent even when the child is unavailable, denied or hidden from a
-borrowed view. Preserve these exclusions in narrowed views without disclosing hidden mounts.
-A failed match or inaccessible winner stops selection. A lookup miss on a selected mount stays
-a lookup miss there. Shell runs on that mount alone.
-
-Map the logical suffix onto the captured provider root. Reproject returned paths through the
-inverse mapping. Listing, search and traversal exclude shadowed descendants. Expose only
-operands that round-trip to the same route and provider path; report an unrepresentable name
-instead of emitting a path that would select a different target.
+Returned stat, list and search paths use the selected style. Each returned address is checked
+against the provider boundary and requested entry or subtree and paired with the effective alias.
+A miss stays on the selected mount. Shell dispatch uses one mount.
 
 Borrowed views expose a subset of exact incarnations with their own allowed/default routing.
 They share readiness and operation scopes where explicitly permitted; they omit unselected
@@ -113,8 +97,8 @@ stateDiagram-v2
 context projection do not invoke it. Harness invokes it only for an admitted mount use and
 groups concurrent first uses into one readiness flight for that incarnation. The resulting
 connector opens an execution, verifies the exact target and live capability evidence, and
-requires a canonical absolute native `cwd` inside the native root. The working directory must
-match any configured default and map to a logical path that is not shadowed by a deeper mount.
+requires a canonical absolute native `cwd` inside the provider root. The live Session default
+matches any configured provider default; the independent mount override may differ.
 The aggregate publishes only the current incarnation and closes an invalid unpublished
 execution. The live descriptor can narrow the configured ceiling. Ready establishes a usable
 scope; each operation still requires authorization.
@@ -190,9 +174,14 @@ Across Runs, an explicit Host policy can retain an approval only under verified 
 configuration, and authority evidence and the same canonical action and operands. The Host
 checks current incarnation continuity and uses the new Run's scoped identity; it never compares
 Run-local `MountId` as a durable identifier. If evidence is absent or the backing binding
-changed, reapproval is required. Recovery never redirects a pending mutation to a new default
-mount. [Tools, permissions, and deferred calls](05-tools-permissions-and-deferred.md) owns the
-general policy gate; this chapter owns the Environment target binding.
+changed, reapproval is required. If approval captured a resolved address for a relative operand
+and the same binding opens lazily in the new Run, first verify the unchanged approved input and
+Host continuity. Then resolve the operand on that binding and compare its exact native address
+with the saved address before claiming the approval. Recovery never redirects a pending mutation
+to a new default mount. [Tools, permissions, and deferred calls](05-tools-permissions-and-deferred.md) owns the
+general policy gate; this chapter owns the Environment target binding. Owl versions pending
+Environment evidence and the affected tool declarations at the alias/native cut. A cut using
+logical operands cannot claim or dispatch new work. Completed history retains its recorded meaning.
 
 ## Files
 
@@ -202,6 +191,17 @@ does not authorize mutation. Directory traversal yields bounded deterministic pa
 selected provider semantics. Offset and cursor observations report what they actually returned.
 A clipped source line can be incomplete even when there are no more lines; pagination and
 truncation are distinct.
+
+File tools accept `path` and optional `alias`. `file_move` accepts `src` and `dst` under one
+selected alias. `file_copy` accepts `src`, `dst`, `src_alias`, `dst_alias` and optional `overwrite`.
+Each omitted alias independently selects the default, including the destination. Copy pins both
+roles before source I/O and rechecks authority immediately before the destination effect. Results
+include effective native addresses and aliases; transfer receipts also identify the destination.
+
+Direct Local and the Docker/E2B guest helper skip a whole candidate containing NUL or invalid
+UTF-8 before advancing match offsets or detecting `has_more`. Skipped bytes count against the
+1 MiB scan budget. Reaching that bound allows an EOF probe; further candidate data returns a
+limit error. Envd reports its native `file.search` paging without client-side filtering.
 
 Mutation receipts identify the authorized operation and report delivery/effect evidence.
 Upload/seal and commit are separate when the provider has a staging transfer; delivery of bytes
@@ -215,6 +215,24 @@ Page continuation expects the original query and a compatible live filesystem vi
 snapshot or a new capability. Media reads preserve the exact captured file scope and then hand
 detached content to the [media boundary](12-memory-objects-and-media.md), which grants no
 filesystem authority to a separate inference service.
+
+### File Skill sources
+
+A Host-configured Skill source discovers `.agents/skills` on the authorized view's default
+mount or uses explicit alias roots. It lists child directories and checks `SKILL.md` metadata
+on the same captured incarnation without reading its contents. The Host supplies an independently
+verified SHA-256 for each eligible `SKILL.md` at its canonical alias and native address. Files
+without a trusted digest are not cataloged. Size and timestamps are not content identity.
+
+The catalog shows the effective alias and native path. `SkillRef { source, id, revision }`
+binds the exact Host inventory entry, its content digest, and the configured mount identity.
+A read uses the exact inventory address without relying on the current catalog page or default
+mount. On the captured mount it checks that the file is `SKILL.md` in an immediate child of the
+configured source root. It checks the current binding and the Run's captured incarnation,
+rechecks the selected Skill and mount grants before reading and at each transfer step, and
+verifies the bounded bytes against the trusted digest before use. A fresh Run can rebind an unchanged source and
+reference. Within a Run, replacing a captured mount makes its references stale independently
+of catalog refreshes. An MCP source or a same-named directory cannot substitute for it.
 
 ## Shell and processes
 
@@ -260,9 +278,11 @@ stored path does not itself retain bytes.
   the actual start, any skipped interval, `next_offset` and the reason coverage ended. On a gap
   advance to the retained start, then past the source bytes represented, not the length of
   rendered text. Keep an incomplete UTF-8 suffix for the next page or report a decoding gap.
-  A page too small for the next character gives an explicit limit error. An unchanged offset
-  indicates a live wait or terminal boundary, never another immediately available empty page.
-  Content completeness is independent of transport closure and UTF-8 gaps. Envd reports EOF
+  A page too small for the next character gives an explicit limit error. Wait returns on actual
+  page advancement, exit or stream closure first observed during the wait, settlement, or timeout.
+  An incomplete UTF-8 suffix and an already observed exit while streams drain do not by themselves
+  produce another immediately available empty page. Content completeness is independent of
+  transport closure and UTF-8 gaps. Envd reports EOF
   when the producer finishes and the page reaches the retained tail, including truncated streams.
   Reads are non-consuming. Releasing a wait preserves process lifetime and the output budget.
 - Stdin writes and EOF are separate native controls; a signal reports its own acceptance without
@@ -282,7 +302,8 @@ handle as proof of survival.
 
 ## Ports
 
-Port operations inspect or wait for readiness on one selected target, optionally pinned by
+Port operations inspect or wait for readiness on one selected target, named by alias or default.
+The provider boundary can also pin an observation by
 process identity. A matching port observation is not command completion or proof of application
 behavior. A wait timeout bounds the observer only. Public exposure, URL allocation, external
 authentication, and durable proxy lifecycle are independent Host/provider operations.
@@ -368,8 +389,9 @@ absence, or authorization to provision a replacement.
 10. **Port and screen reads.** A listening port and current screen frame establish only their
     respective observation facts. Neither grants process, pointer, clipboard, or publication
     authority.
-11. **Shadowed mount.** Hide `/work/private` from a view of `/work`. An absolute path, a
-    relative path under that subtree and a parent traversal listing all preserve the exclusion.
+11. **Identical addresses.** Bind two sources with the same native root and path. An alias
+    picks only one source. Without a default, even an absolute path fails selection. A borrowed
+    view cannot use another alias and still enforces its own provider root.
 12. **Default transitions.** Start empty, mount one, select it, add a second and remove the
     selected mount. Both single-mount transitions leave the dynamic default unset.
 13. **Observation gap.** Drop a prefix and split a multibyte character across output pages.

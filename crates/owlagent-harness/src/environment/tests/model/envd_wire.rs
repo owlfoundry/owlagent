@@ -40,6 +40,7 @@ const SESSION: &str = "session-a";
 const CLOCK: &str = "2026-12-24T00:00:00Z";
 const FRAME: usize = 131_072;
 const FILE: &[u8] = b"wire bytes";
+const RUNNING_STDOUT_BYTES: usize = 32 * 1024;
 const SUCCEEDED: EffectDisposition = EffectDisposition::Terminal {
     outcome: TerminalEffectOutcome::Succeeded,
 };
@@ -78,7 +79,6 @@ enum Cwd {
     Drive,
     Unc,
     Outside,
-    Shadowed,
 }
 
 impl Cwd {
@@ -98,7 +98,6 @@ impl Cwd {
                 "/UNC/host/share/native/default",
             ),
             Self::Outside => (PathStyle::Posix, "/mount", "/native", "/outside"),
-            Self::Shadowed => (PathStyle::Posix, "/mount", "/native", "/native/shadowed"),
         }
     }
 }
@@ -110,6 +109,40 @@ enum Capture {
     Incomplete,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RangeEvent {
+    None,
+    Grow,
+    Revoke,
+    PauseAttach,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WaitPhase {
+    Running,
+    Exited,
+    TreeCleaned,
+}
+
+#[derive(Clone, Copy)]
+struct WaitStep {
+    stdout_tail: &'static [u8],
+    stderr_bytes: usize,
+    phase: WaitPhase,
+    stdout_closed: bool,
+    stderr_closed: bool,
+}
+
+impl WaitStep {
+    const RUNNING: Self = Self {
+        stdout_tail: b"",
+        stderr_bytes: 0,
+        phase: WaitPhase::Running,
+        stdout_closed: false,
+        stderr_closed: false,
+    };
+}
+
 #[derive(Clone, Copy)]
 struct Scenario {
     cwd: Cwd,
@@ -119,7 +152,9 @@ struct Scenario {
     lost_release: Option<&'static str>,
     terminal_cleanup: &'static str,
     capture: Capture,
-    pause_reader_attach: bool,
+    transfer_ceiling: usize,
+    range_event: RangeEvent,
+    wait_steps: &'static [WaitStep],
 }
 
 impl Default for Scenario {
@@ -132,7 +167,9 @@ impl Default for Scenario {
             lost_release: None,
             terminal_cleanup: "complete",
             capture: Capture::Full,
-            pause_reader_attach: false,
+            transfer_ceiling: 10_000_000,
+            range_event: RangeEvent::None,
+            wait_steps: &[],
         }
     }
 }
@@ -234,8 +271,8 @@ impl Wire {
     }
 }
 
-fn descriptor(cwd: Cwd, session: bool) -> Value {
-    let (style, _, _, path) = cwd.layout();
+fn descriptor(settings: Scenario, session: bool) -> Value {
+    let (style, _, _, path) = settings.cwd.layout();
     let mut value = json!({
         "device_id":ID, "generation":7, "path_style": style, "directory_discovery":false,
         "available_methods":METHODS.iter().map(|method| method.name).collect::<Vec<_>>(),
@@ -245,7 +282,7 @@ fn descriptor(cwd: Cwd, session: bool) -> Value {
         "limits":{"max_request_bytes":16384,"max_response_bytes":32768,"max_transfer_frame_bytes":FRAME,
             "max_concurrent_operations":32,"max_processes":16,"max_operation_duration_ms":30000,
             "max_output_preview_bytes":32768,"max_output_bytes_per_stream":100_000,
-            "max_concurrent_file_transfers":16,"max_file_transfer_bytes":10_000_000,"max_file_bytes":10_000_000}
+            "max_concurrent_file_transfers":16,"max_file_transfer_bytes":settings.transfer_ceiling,"max_file_bytes":10_000_000}
     });
     if session {
         value["session_id"] = json!(SESSION);
@@ -322,8 +359,11 @@ async fn serve(
     let mut start_request = Value::Null;
     let mut commit = Value::Null;
     let mut running = settings.start == Start::Running;
-    let length = if running { 32 * 1024 } else { 3 };
+    let length = if running { RUNNING_STDOUT_BYTES } else { 3 };
     let mut reader = 0;
+    let mut range: &[u8] = FILE;
+    let mut inspections = 0;
+    let mut wait_step = WaitStep::RUNNING;
     let mut reset = 0;
     let mut uploaded = Vec::new();
     let mut writer_path = Value::Null;
@@ -334,7 +374,7 @@ async fn serve(
             assert_eq!(frame.selectors.session(), SESSION);
             let writer = frame.selectors.handle() == "writer-a";
             match frame.kind {
-                Kind::Attach if !writer && settings.pause_reader_attach => {
+                Kind::Attach if !writer && settings.range_event == RangeEvent::PauseAttach => {
                     observed
                         .lock()
                         .unwrap()
@@ -344,8 +384,12 @@ async fn serve(
                 Kind::Attach => {
                     wire.frame(&frame, Kind::Attached, 0, Bytes::new()).await;
                     if !writer {
-                        wire.frame(&frame, Kind::Chunk, 0, Bytes::from_static(FILE))
-                            .await;
+                        if range.is_empty() {
+                            wire.frame(&frame, Kind::End, 0, Bytes::new()).await;
+                        } else {
+                            wire.frame(&frame, Kind::Chunk, 0, Bytes::from_static(range))
+                                .await;
+                        }
                     }
                 }
                 Kind::Chunk if writer => {
@@ -355,7 +399,7 @@ async fn serve(
                         .await;
                 }
                 Kind::Credit if !writer => {
-                    wire.frame(&frame, Kind::End, FILE.len() as u64, Bytes::new())
+                    wire.frame(&frame, Kind::End, range.len() as u64, Bytes::new())
                         .await;
                 }
                 Kind::End if writer => {
@@ -390,9 +434,9 @@ async fn serve(
         observed.lock().unwrap().push(request.clone());
         let result = match method {
             "initialize" => {
-                json!({"server":{"name":"a13n-envd","version":"1.1.0"},"descriptor":descriptor(settings.cwd,false)})
+                json!({"server":{"name":"a13n-envd","version":"1.1.0"},"descriptor":descriptor(settings,false)})
             }
-            "session.open" => json!({"descriptor":descriptor(settings.cwd,true)}),
+            "session.open" => json!({"descriptor":descriptor(settings,true)}),
             "environment.readiness" => {
                 json!({"ready":true,"device_id":ID,"generation":7,"session_id":SESSION})
             }
@@ -401,10 +445,26 @@ async fn serve(
             "file.stat" => json!({"info":file_info(&p["path"])}),
             "file.open_reader" => {
                 reader += 1;
-                json!({"reader":format!("reader-{reader}"),"info":file_info(&p["path"]),"expires_at":CLOCK})
+                let contents = if reader > 1 && settings.range_event == RangeEvent::Grow {
+                    &b"wire bytes!"[..]
+                } else {
+                    FILE
+                };
+                let offset = usize::try_from(p["byte_range"]["offset"].as_u64().unwrap())
+                    .unwrap()
+                    .min(contents.len());
+                let limit = usize::try_from(p["byte_range"]["length"].as_u64().unwrap()).unwrap();
+                assert!(limit <= settings.transfer_ceiling);
+                range = &contents[offset..offset.saturating_add(limit).min(contents.len())];
+                let mut info = file_info(&p["path"]);
+                info["size_bytes"] = json!(contents.len());
+                json!({"reader":format!("reader-{reader}"),"info":info,"expires_at":CLOCK})
             }
             "file.close_reader" => {
-                json!({"completion":{"produced_bytes":FILE.len(),"digest":{"algorithm":"sha256","value":hex::encode(Sha256::digest(FILE))}}})
+                if settings.range_event == RangeEvent::Revoke {
+                    allowed.store(false, SeqCst);
+                }
+                json!({"completion":{"produced_bytes":range.len(),"digest":{"algorithm":"sha256","value":hex::encode(Sha256::digest(range))}}})
             }
             "file.search" => {
                 let root = p["root"]["path"].as_str().unwrap();
@@ -499,7 +559,28 @@ async fn serve(
             }
             "process.inspect" | "process.wait" => {
                 assert_eq!(p["handle"], "process-a");
-                json!({"process":settings.process(running,length)})
+                if method == "process.inspect" {
+                    if let Some(step) = settings.wait_steps.get(inspections) {
+                        wait_step = *step;
+                    }
+                    inspections += 1;
+                }
+                let available = length + wait_step.stdout_tail.len();
+                let mut process =
+                    settings.process(running && wait_step.phase == WaitPhase::Running, available);
+                if running {
+                    if wait_step.phase == WaitPhase::Exited {
+                        process["status"]["cleanup"] = json!("pending");
+                    }
+                    process["output"]["stdout"] =
+                        settings.output("out-a", available, wait_step.stdout_closed);
+                }
+                process["output"]["stderr"] = output(
+                    "err-a",
+                    wait_step.stderr_bytes,
+                    !running || wait_step.stderr_closed,
+                );
+                json!({"process":process})
             }
             "process.signal" => {
                 assert_eq!(p["handle"], "process-a");
@@ -512,7 +593,7 @@ async fn serve(
             }
             "process.release" => {
                 assert_eq!(p["handle"], "process-a");
-                assert!(!running);
+                assert!(!running || wait_step.phase == WaitPhase::TreeCleaned);
                 process_released = true;
                 if settings.lost_release == Some(method) {
                     continue;
@@ -529,11 +610,28 @@ async fn serve(
             }
             "output.read" => {
                 let reference = p["reference"].as_str().unwrap();
-                let available = if reference == "out-a" { length } else { 0 };
+                let stdout = reference == "out-a";
+                let (available, closed) = if stdout {
+                    (
+                        length + wait_step.stdout_tail.len(),
+                        wait_step.stdout_closed,
+                    )
+                } else {
+                    (wait_step.stderr_bytes, wait_step.stderr_closed)
+                };
                 let offset = usize::try_from(p["start_offset"].as_u64().unwrap()).unwrap();
                 let len = (available - offset)
                     .min(usize::try_from(p["max_bytes"].as_u64().unwrap()).unwrap());
-                json!({"start_offset":offset,"next_offset":offset+len,"data":EncodedBytes(Bytes::from(vec![b'a';len])),"output":settings.output(reference,available,!running)})
+                let data = (offset..offset + len)
+                    .map(|index| {
+                        if stdout && index >= length {
+                            wait_step.stdout_tail[index - length]
+                        } else {
+                            b'a'
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                json!({"start_offset":offset,"next_offset":offset+len,"data":EncodedBytes(Bytes::from(data)),"output":settings.output(reference,available,!running || closed)})
             }
             "port.inspect" => {
                 json!({"observation":{"target":p["target"],"status":"listening","observed_at":CLOCK}})
@@ -622,7 +720,7 @@ impl Fixture {
     }
 
     fn mount(&self, actions: &[Action], commands: bool) -> EnvironmentMount {
-        let (style, logical, root, _) = self.scenario.cwd.layout();
+        let (style, _, root, _) = self.scenario.cwd.layout();
         let target = TargetEvidence {
             namespace: "envd".into(),
             target: ID.into(),
@@ -681,10 +779,7 @@ impl Fixture {
         let allowed = self.allowed.clone();
         EnvironmentMount {
             alias: "remote".into(),
-            logical_root: logical.into(),
-            native_root: root.into(),
-            cwd: String::new(),
-            style,
+            working_directory: None,
             ceiling: actions,
             binding: EnvironmentBinding {
                 target,
@@ -813,8 +908,21 @@ async fn loopback_lost_start_and_commit_use_original_ids_without_replaying_effec
             .0;
         let evidence: DurableEnvironmentEvidence =
             serde_json::from_value((*intent.effect.operands).clone()).unwrap();
-        assert_eq!(evidence.roles[0].logical_cwd, "/mount/default");
-        assert_eq!(evidence.roles[0].native_cwd, "/native/default");
+        if original["method"] == "process.start" {
+            assert_eq!(
+                evidence.roles[0].cwd,
+                Some(crate::environment::DurableOperand::Path(
+                    "/native/default".into()
+                ))
+            );
+        } else {
+            assert_eq!(
+                evidence.roles[0].path,
+                Some(crate::environment::DurableOperand::Path(
+                    "/native/default/written".into()
+                ))
+            );
+        }
         assert_eq!(evidence.roles[0].session.as_deref(), Some("gate-session"));
         assert_eq!(
             fixture
@@ -876,13 +984,17 @@ async fn loopback_windows_drive_and_unc_paths_round_trip_on_any_host() {
             None,
         );
         let view = owner.view();
-        assert_eq!(view.outline().mounts[0].cwd, None);
+        assert_eq!(view.outline().mounts[0].working_directory, None);
         let stat = call(view.clone(), Action::Stat, json!({"path":"File.TXT"}))
             .await
             .unwrap();
-        assert_eq!(stat["path"], r"M:\mount\default\File.TXT");
+        let (_, _, _, default) = cwd.layout();
+        let native = default
+            .strip_prefix("/UNC/")
+            .map_or_else(|| default[1..].to_string(), |unc| format!("//{unc}"));
+        assert_eq!(stat["path"], format!("{native}/File.TXT"));
         let listed = call(view.clone(), Action::List, json!({})).await.unwrap();
-        assert_eq!(listed["entries"][0]["path"], r"M:\mount\default\file");
+        assert_eq!(listed["entries"][0]["path"], format!("{native}/file"));
         let search = call(
             view.clone(),
             Action::Search,
@@ -892,7 +1004,7 @@ async fn loopback_windows_drive_and_unc_paths_round_trip_on_any_host() {
         .unwrap();
         assert_eq!(
             search["matches"][0],
-            json!({"path":r"M:\mount\default\file","line":1,"text":"é","truncated":true})
+            json!({"alias":"remote","path":format!("{native}/file"),"line":1,"text":"é","truncated":true})
         );
         assert_eq!(
             fixture.requests("file.search")[0]["params"]["max_line_length"],
@@ -905,7 +1017,7 @@ async fn loopback_windows_drive_and_unc_paths_round_trip_on_any_host() {
         let shell = call(
             view.clone(),
             Action::Shell,
-            json!({"command":"echo hi","cwd":r"M:\mount\override"}),
+            json!({"command":"echo hi","cwd":format!("{}/override", native.rsplit_once('/').unwrap().0)}),
         )
         .await
         .unwrap();
@@ -918,8 +1030,8 @@ async fn loopback_windows_drive_and_unc_paths_round_trip_on_any_host() {
             .unwrap();
         assert_eq!(port["listening"], true);
         assert_eq!(
-            view.outline().mounts[0].cwd.as_deref(),
-            Some(r"M:\mount\default")
+            view.outline().mounts[0].working_directory.as_deref(),
+            Some(native.as_str())
         );
         close(&owner).await;
         let (_, _, _, default) = cwd.layout();
@@ -959,8 +1071,12 @@ async fn loopback_ask_and_review_leave_unknown_defaults_inert_until_authorized()
         .as_ref()
         .unwrap()
         .roles[0];
-    assert_eq!(proposal.logical_path, "file");
-    assert_eq!(proposal.native_path, "");
+    assert_eq!(
+        proposal.path,
+        Some(crate::environment::DurableOperand::Deferred {
+            relative_to_working_directory: "file".into()
+        })
+    );
 
     let (mut barrier, pause) = StepBarrier::pair();
     let mut review = text(r#"{"risk":"low"}"#);
@@ -990,18 +1106,101 @@ async fn loopback_ask_and_review_leave_unknown_defaults_inert_until_authorized()
 }
 
 #[tokio::test]
+async fn loopback_mount_working_directory_is_independent_of_lazy_session_default() {
+    let fixture = Fixture::new(Scenario::default()).await;
+    let mut mount = fixture.mount(&[Action::Stat, Action::Shell], true);
+    mount.working_directory = Some("/native/override".into());
+    let (owner, _) = live([mount], None);
+    let view = owner.view();
+    assert_eq!(
+        view.outline().mounts[0].working_directory.as_deref(),
+        Some("/native/override")
+    );
+    assert_eq!(fixture.opened.load(SeqCst), 0);
+    let stat = call(view.clone(), Action::Stat, json!({"path":"file"}))
+        .await
+        .unwrap();
+    assert_eq!(stat["path"], "/native/override/file");
+    call(
+        view,
+        Action::Shell,
+        json!({"command":"literal command", "cwd":"child"}),
+    )
+    .await
+    .unwrap();
+    let starts = fixture.requests("process.start");
+    let request = &starts[0]["params"]["request"];
+    assert_eq!(request["cwd"]["path"], "/native/override/child");
+    assert_eq!(request["command"]["script"], "literal command");
+    assert_eq!(fixture.opened.load(SeqCst), 1);
+    close(&owner).await;
+}
+
+#[tokio::test]
+async fn loopback_range_ceiling_distinguishes_exact_fit_growth_and_revocation() {
+    for range_event in [RangeEvent::None, RangeEvent::Grow, RangeEvent::Revoke] {
+        let fixture = Fixture::new(Scenario {
+            transfer_ceiling: FILE.len(),
+            range_event,
+            ..Scenario::default()
+        })
+        .await;
+        let local = tempfile::tempdir().unwrap();
+        let (owner, _) = live(
+            [
+                fixture.mount(&[Action::CopySource], true),
+                local_mount(&local, "local"),
+            ],
+            None,
+        );
+        let result = call(
+            owner.view(),
+            Action::CopyDestination,
+            json!({
+                "src_alias":"remote", "src":"file", "dst_alias":"local", "dst":"copied",
+            }),
+        )
+        .await;
+        let requests = fixture.requests("file.open_reader");
+        assert_eq!(
+            requests[0]["params"]["byte_range"],
+            json!({"offset":0, "length":FILE.len()})
+        );
+        if range_event == RangeEvent::Revoke {
+            assert!(result.is_err());
+            assert_eq!(requests.len(), 1);
+        } else {
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[1]["params"]["byte_range"],
+                json!({"offset":FILE.len(), "length":1})
+            );
+            assert_eq!(fixture.requests("file.close_reader").len(), 2);
+            if range_event == RangeEvent::Grow {
+                assert_eq!(result, Err(EnvironmentError::Limit));
+            } else {
+                let change = result.unwrap();
+                assert_eq!(change["destination_alias"], "local");
+                assert_eq!(std::fs::read(local.path().join("copied")).unwrap(), FILE);
+            }
+        }
+        if range_event != RangeEvent::None {
+            assert!(!local.path().join("copied").exists());
+        }
+        close(&owner).await;
+    }
+}
+
+#[tokio::test]
 async fn loopback_closes_invalid_live_defaults_before_native_file_access() {
-    for cwd in [Cwd::Outside, Cwd::Shadowed] {
+    {
+        let cwd = Cwd::Outside;
         let fixture = Fixture::new(Scenario {
             cwd,
             ..Scenario::default()
         })
         .await;
-        let child = Provider::new("child", &[Action::Stat]).mount("child", "/mount/shadowed");
-        let (owner, _) = live(
-            [fixture.mount(&[Action::Stat], true), child],
-            Some("remote"),
-        );
+        let (owner, _) = live([fixture.mount(&[Action::Stat], true)], Some("remote"));
         assert_eq!(
             call(owner.view(), Action::Stat, json!({"path":"file"})).await,
             Err(EnvironmentError::Stale)
@@ -1133,6 +1332,213 @@ async fn loopback_signal_ack_is_not_exit_and_output_eof_is_at_the_retained_tail(
     assert_eq!(fixture.requests("output.release").len(), 2);
     execution.close().await.unwrap();
     fixture.unique_operations();
+}
+
+async fn start_public_wait(fixture: &Fixture) -> (Box<dyn EnvironmentExecution>, String) {
+    let execution = fixture.execution(&[Action::Shell, Action::Wait]).await;
+    let result = execution
+        .shell(
+            ShellRequest {
+                cwd: "/native/default".into(),
+                command: "long shell".into(),
+                hard_deadline: None,
+                foreground_wait: Some(Duration::ZERO),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    (execution, result.process.unwrap())
+}
+
+async fn public_wait(
+    execution: &dyn EnvironmentExecution,
+    handle: &str,
+    stdout_offset: u64,
+    wait: Duration,
+) -> ProcessObservation {
+    execution
+        .process(
+            ProcessControl {
+                process: handle.to_owned(),
+                operation: ProcessOperation::Wait {
+                    stdout_offset,
+                    stderr_offset: 0,
+                    max_bytes: 8192,
+                    wait,
+                },
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .observation
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn loopback_public_wait_returns_new_stderr_while_the_process_is_running() {
+    let fixture = Fixture::new(Scenario {
+        start: Start::Running,
+        wait_steps: &[
+            WaitStep::RUNNING,
+            WaitStep {
+                stderr_bytes: 1,
+                ..WaitStep::RUNNING
+            },
+        ],
+        ..Scenario::default()
+    })
+    .await;
+    let (execution, handle) = start_public_wait(&fixture).await;
+    let waited = public_wait(
+        &*execution,
+        &handle,
+        RUNNING_STDOUT_BYTES as u64,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(waited.exit.is_none());
+    assert_eq!(waited.stderr.unwrap().next_offset, 1);
+    assert_eq!(fixture.requests("process.inspect").len(), 2);
+    assert_eq!(fixture.requests("process.wait"), Vec::<Value>::new());
+    execution.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn loopback_public_wait_returns_only_when_split_utf8_can_advance() {
+    let fixture = Fixture::new(Scenario {
+        start: Start::Running,
+        wait_steps: &[
+            WaitStep::RUNNING,
+            WaitStep {
+                stdout_tail: b"\xe2\x82",
+                ..WaitStep::RUNNING
+            },
+            WaitStep {
+                stdout_tail: b"\xe2\x82\xac",
+                ..WaitStep::RUNNING
+            },
+        ],
+        ..Scenario::default()
+    })
+    .await;
+    let (execution, handle) = start_public_wait(&fixture).await;
+    let offset = RUNNING_STDOUT_BYTES as u64;
+    let waited = public_wait(&*execution, &handle, offset, Duration::from_secs(5)).await;
+    let stdout = waited.stdout.unwrap();
+    assert_eq!(
+        (stdout.text.as_str(), stdout.next_offset),
+        ("€", offset + 3)
+    );
+    assert!(!stdout.observation_closed);
+    assert_eq!(fixture.requests("process.inspect").len(), 3);
+    execution.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn loopback_public_wait_polls_and_times_out_with_an_incomplete_character() {
+    let fixture = Fixture::new(Scenario {
+        start: Start::Running,
+        wait_steps: &[WaitStep {
+            stdout_tail: b"\xe2\x82",
+            ..WaitStep::RUNNING
+        }],
+        ..Scenario::default()
+    })
+    .await;
+    let (execution, handle) = start_public_wait(&fixture).await;
+    let offset = RUNNING_STDOUT_BYTES as u64;
+    let poll = public_wait(&*execution, &handle, offset, Duration::ZERO).await;
+    assert_eq!(fixture.requests("process.inspect").len(), 1);
+    let wait = Duration::from_millis(65);
+    let started = tokio::time::Instant::now();
+    let waited = public_wait(&*execution, &handle, offset, wait).await;
+    assert!(started.elapsed() >= wait);
+    assert_eq!(waited, poll);
+    let stdout = waited.stdout.unwrap();
+    assert_eq!(stdout.next_offset, offset);
+    assert_eq!(stdout.observed_end, offset + 2);
+    assert_eq!(stdout.text, "");
+    assert!(!stdout.observation_closed);
+    execution.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn loopback_public_wait_wakes_once_per_exit_and_close_while_draining() {
+    const EXITED: WaitStep = WaitStep {
+        phase: WaitPhase::Exited,
+        ..WaitStep::RUNNING
+    };
+    const DRAINED: WaitStep = WaitStep {
+        stdout_tail: b"z",
+        ..EXITED
+    };
+    const STDOUT_CLOSED: WaitStep = WaitStep {
+        stdout_closed: true,
+        ..DRAINED
+    };
+    const BOTH_CLOSED: WaitStep = WaitStep {
+        stderr_closed: true,
+        ..STDOUT_CLOSED
+    };
+    let fixture = Fixture::new(Scenario {
+        start: Start::Running,
+        wait_steps: &[
+            WaitStep::RUNNING,
+            EXITED,
+            EXITED,
+            EXITED,
+            DRAINED,
+            DRAINED,
+            STDOUT_CLOSED,
+            STDOUT_CLOSED,
+            BOTH_CLOSED,
+            BOTH_CLOSED,
+            BOTH_CLOSED,
+            WaitStep {
+                phase: WaitPhase::TreeCleaned,
+                ..BOTH_CLOSED
+            },
+        ],
+        ..Scenario::default()
+    })
+    .await;
+    let (execution, handle) = start_public_wait(&fixture).await;
+    let observe = |offset| public_wait(&*execution, &handle, offset, Duration::from_secs(5));
+    let offset = RUNNING_STDOUT_BYTES as u64;
+
+    let exited = observe(offset).await;
+    assert!(exited.exit.is_some());
+    assert!(!exited.settled);
+    assert_eq!(exited.stdout.unwrap().next_offset, offset);
+    assert_eq!(fixture.requests("process.inspect").len(), 2);
+
+    let drained = observe(offset).await;
+    assert!(!drained.settled);
+    let tail = drained.stdout.unwrap();
+    assert_eq!((tail.text.as_str(), tail.next_offset), ("z", offset + 1));
+    assert!(!tail.observation_closed);
+    assert_eq!(fixture.requests("process.inspect").len(), 5);
+
+    let stdout_closed = observe(offset + 1).await;
+    assert!(!stdout_closed.settled);
+    assert!(stdout_closed.stdout.unwrap().observation_closed);
+    assert!(!stdout_closed.stderr.unwrap().observation_closed);
+    assert_eq!(fixture.requests("process.inspect").len(), 7);
+
+    let both_closed = observe(offset + 1).await;
+    assert!(!both_closed.settled);
+    assert!(both_closed.stderr.unwrap().observation_closed);
+    assert_eq!(fixture.requests("process.inspect").len(), 9);
+
+    let settled = observe(offset + 1).await;
+    assert!(settled.settled);
+    assert_eq!(fixture.requests("process.inspect").len(), 12);
+    let again = observe(offset + 1).await;
+    assert_eq!(again, settled);
+    assert_eq!(fixture.requests("process.inspect").len(), 13);
+    execution.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1523,7 +1929,7 @@ async fn loopback_truncated_and_incomplete_output_reach_the_retained_tail() {
 #[tokio::test]
 async fn loopback_cancel_after_reader_attach_awaits_one_reset_and_closes_cleanly() {
     let fixture = Fixture::new(Scenario {
-        pause_reader_attach: true,
+        range_event: RangeEvent::PauseAttach,
         ..Scenario::default()
     })
     .await;
@@ -1533,7 +1939,6 @@ async fn loopback_cancel_after_reader_attach_awaits_one_reset_and_closes_cleanly
         execution.files(
             FileRequest {
                 path: "/native/default/file".into(),
-                excluded: Vec::new(),
                 operation: FileOperation::Read {
                     offset: 0,
                     limit: 1024

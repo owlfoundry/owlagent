@@ -851,13 +851,9 @@ pub(super) fn local_mount(
     let root = directory.path().to_str().unwrap();
     let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
-    let logical_root = if cfg!(windows) { "Z:/work" } else { "/work" };
     EnvironmentMount {
         alias: "work".into(),
-        logical_root: logical_root.into(),
-        native_root: descriptor.root,
-        cwd: logical_root.into(),
-        style: descriptor.style,
+        working_directory: None,
         ceiling: descriptor.actions,
         binding: EnvironmentBinding {
             target: descriptor.target,
@@ -902,8 +898,12 @@ async fn local_asset_promotion_failure_preserves_import_and_unknown_effect() {
             .capability(Arc::new(capability.clone()))
             .build()
             .unwrap();
+        let sibling = tempfile::tempdir().unwrap();
+        std::fs::write(sibling.path().join("payload"), "wrong sibling").unwrap();
+        let mut selected = local_mount(&root);
+        selected.alias = "selected".into();
         let host = TestHost::new(model([
-            argument_turn("asset_store", &json!({"path":"payload"})),
+            argument_turn("asset_store", &json!({"alias":"selected","path":"payload"})),
             text("done"),
         ]))
         .with_execution(Arc::new(TestExecution::default()), false);
@@ -911,7 +911,9 @@ async fn local_asset_promotion_failure_preserves_import_and_unknown_effect() {
             .bindings()
             .0
             .with_owner_object_export(capability.owner().clone(), export.clone())
-            .with_environment(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
+            .with_environment(
+                MountCatalog::new([local_mount(&sibling), selected], Some("work")).unwrap(),
+            );
         let result = agent
             .run((), input(), bindings, RunOverrides::default())
             .await
@@ -934,6 +936,7 @@ async fn local_asset_promotion_failure_preserves_import_and_unknown_effect() {
                 panic!("partial import")
             };
             assert_eq!(value["promotion"], "failed");
+            assert_eq!(value["alias"], "selected");
             let reference = value["object"]["ref"].as_str().unwrap().parse().unwrap();
             assert_eq!(
                 (export.resolve)(&reference),

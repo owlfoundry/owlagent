@@ -17,8 +17,7 @@ use super::{
     execution::{public_call_proposals, returned, slot_reply},
     pipeline::{
         PreparedCall, bind_invocation, denied, failed, new_operation, occurrence,
-        passive_authority, plan_objects, ready_environment, review_environment, target_scope,
-        validate_local,
+        passive_authority, plan_objects, review_environment, target_scope, validate_local,
     },
 };
 use crate::{
@@ -157,7 +156,7 @@ impl RunDriver {
             target: target_scope(target),
             requested: environment.as_ref().map_or_else(
                 || redact(&proposal.requested),
-                ReviewedOperation::logical_operands,
+                ReviewedOperation::native_operands,
             ),
             normalized: if environment.is_some() {
                 None
@@ -587,7 +586,18 @@ impl RunDriver {
                 // approvals that would authorize new native work can open an environment.
                 let scope =
                     review_environment(live, entry.route.target, &plan.validated.effective)?;
-                if scope.as_ref().map(|scope| &scope.evidence) != entry.target.environment.as_ref()
+                let matches_approval = match (&scope, &entry.target.environment) {
+                    (None, None) => true,
+                    (Some(scope), Some(saved)) => scope.matches_approval(
+                        saved,
+                        covered(
+                            proposal_arguments(&entry.target.request.kind),
+                            &plan.validated.effective,
+                        ),
+                    ),
+                    _ => false,
+                };
+                if !matches_approval
                     || !environment_continuity(
                         sink.as_ref(),
                         &live.identity,
@@ -635,7 +645,21 @@ impl RunDriver {
             if let SettlementAction::Approve(plan) = &mut entry.action
                 && let Some(environment) = &mut plan.environment
             {
-                ready_environment(live, environment).await?;
+                environment
+                    .ready(&live.cancellation)
+                    .await
+                    .map_err(|error| error.safe())?;
+                if !entry
+                    .target
+                    .environment
+                    .as_ref()
+                    .is_some_and(|saved| environment.matches_approval(saved, false))
+                {
+                    return Err(deferred_failure("deferred_environment_changed"));
+                }
+                environment
+                    .capture_sessions()
+                    .map_err(|error| error.safe())?;
             }
         }
         Ok(plan)

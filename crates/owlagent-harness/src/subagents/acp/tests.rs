@@ -3,7 +3,10 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use owlagent_core::ThreadId;
 use owlagent_model::{CancellationToken, ModelFuture};
@@ -396,7 +399,9 @@ async fn bridge_alias_collision_and_withheld_route_do_not_dispatch() {
 
 struct TerminalHost {
     command: &'static str,
+    cwd: String,
     waiting: Arc<tokio::sync::Notify>,
+    controls: Arc<Mutex<Vec<(Action, Value)>>>,
 }
 
 impl environment::EnvironmentHost for TerminalHost {
@@ -404,25 +409,50 @@ impl environment::EnvironmentHost for TerminalHost {
         Box::pin(async { None })
     }
 
-    fn map_path(&self, _: &CallbackScope, path: &str) -> Option<String> {
-        matches!(path, "/work" | r"C:\work").then(|| "/work".into())
+    fn peer_path_style(&self, _: &CallbackScope) -> crate::environment::PathStyle {
+        crate::environment::PathStyle::Windows
     }
 
-    fn terminal_command(&self, _: &Callback) -> Option<String> {
-        Some(self.command.into())
+    fn map_path(
+        &self,
+        _: &CallbackScope,
+        use_: environment::PathUse,
+        path: &str,
+    ) -> Option<crate::environment::EnvironmentFileRef> {
+        (use_ == environment::PathUse::Terminal && path == "C:/work").then(|| {
+            crate::environment::EnvironmentFileRef {
+                alias: "work".into(),
+                path: self.cwd.clone(),
+            }
+        })
+    }
+
+    fn terminal_command(&self, callback: &Callback) -> Option<String> {
+        Some(
+            callback.params["command"]
+                .as_str()
+                .unwrap_or(self.command)
+                .into(),
+        )
     }
 
     fn authorize<'a>(
         &'a self,
         authorization: environment::Authorization<'a>,
     ) -> ModelFuture<'a, Option<environment::Permit>> {
-        Box::pin(async {
+        Box::pin(async move {
             if authorization.callback.method == "terminal/wait_for_exit"
-                && let Some(milliseconds) = authorization.operands["wait_ms"].as_u64()
+                && let Some(milliseconds) = authorization.operands["parameters"]["wait_ms"].as_u64()
                 && milliseconds > 0
             {
                 assert!(milliseconds <= 500);
                 self.waiting.notify_one();
+            }
+            if matches!(authorization.action, Action::Kill | Action::Release) {
+                self.controls
+                    .lock()
+                    .unwrap()
+                    .push((authorization.action, authorization.operands.clone()));
             }
             Some(environment::Permit {
                 operation: owlagent_core::OperationId::new(uuid::Uuid::new_v4().to_string()),
@@ -452,10 +482,7 @@ fn terminal_fixture(
     let descriptor = source.descriptor();
     let mount = EnvironmentMount {
         alias: "work".into(),
-        logical_root: "/work".into(),
-        cwd: "/work".into(),
-        native_root: descriptor.root,
-        style: descriptor.style,
+        working_directory: None,
         ceiling: descriptor.actions,
         binding: EnvironmentBinding {
             target: descriptor.target,
@@ -514,19 +541,21 @@ async fn long_terminal_pages_both_streams_and_waits_for_incomplete_utf8() {
     let (owner, callbacks) = terminal_fixture(
         source,
         TerminalHost {
+            cwd: root_str.into(),
             command: concat!(
                 "head -c 9000 /dev/zero | tr '\\000' x; printf '\\342\\202'; printf ini >&2; ",
                 "while [ ! -e continue ]; do sleep .05; done; ",
                 "printf '\\254end'; head -c 9000 /dev/zero | tr '\\000' y >&2; printf done >&2",
             ),
             waiting: waiting.clone(),
+            controls: Arc::default(),
         },
     );
     let scope = terminal_scope();
     let callback = |method, params| terminal_callback(&scope, method, params);
     tokio::time::timeout(Duration::from_secs(10), async {
         let started = std::time::Instant::now();
-        let created = callbacks.dispatch(callback("terminal/create", json!({"cwd":"/work","outputByteLimit":10000}))).await.unwrap();
+        let created = callbacks.dispatch(callback("terminal/create", json!({"cwd":r"C:\work\.","outputByteLimit":10000}))).await.unwrap();
         assert!(started.elapsed() >= Duration::from_secs(2));
         let terminal = json!({"terminalId":created["terminalId"]});
         let first = callbacks.dispatch(callback("terminal/output", terminal.clone())).await.unwrap();
@@ -562,7 +591,8 @@ struct SettledTerminal {
     // Match Envd's two foreground cases: an observation with no pages when the
     // wait budget expired, or a retained EOF that falls short of produced bytes.
     truncated: bool,
-    waits: Arc<std::sync::Mutex<Vec<(u64, u64, Duration)>>>,
+    waits: Arc<Mutex<Vec<(u64, u64, Duration)>>>,
+    controls: Arc<Mutex<Vec<(Action, String)>>>,
 }
 
 impl EnvironmentSource for SettledTerminal {
@@ -576,7 +606,7 @@ impl EnvironmentSource for SettledTerminal {
             style: PathStyle::Posix,
             root: "/native".into(),
             cwd: "/native".into(),
-            actions: [Action::Shell, Action::Wait, Action::Release].into(),
+            actions: [Action::Shell, Action::Wait, Action::Kill, Action::Release].into(),
             shell_egress: EgressPolicy::Unrestricted,
             hard_deadline: false,
         }
@@ -656,13 +686,13 @@ impl EnvironmentExecution for SettledTerminal {
 
     fn shell(
         &self,
-        _: ShellRequest,
+        request: ShellRequest,
         _: CancellationToken,
     ) -> ModelFuture<'_, crate::environment::Result<ProcessResult>> {
         let pages = self
             .truncated
             .then(|| [eof_page("out", 0, 8), eof_page("err", 0, 3)]);
-        Box::pin(async { Ok(settled_result(Some("retained".into()), pages)) })
+        Box::pin(async { Ok(settled_result(Some(request.command), pages)) })
     }
 
     fn process(
@@ -670,7 +700,6 @@ impl EnvironmentExecution for SettledTerminal {
         control: ProcessControl,
         _: CancellationToken,
     ) -> ModelFuture<'_, crate::environment::Result<ProcessResult>> {
-        assert_eq!(control.process, "retained");
         let pages = match control.operation {
             ProcessOperation::Wait {
                 stdout_offset,
@@ -678,6 +707,7 @@ impl EnvironmentExecution for SettledTerminal {
                 wait,
                 ..
             } => {
+                assert_eq!(control.process, "retained");
                 self.waits
                     .lock()
                     .unwrap()
@@ -688,11 +718,86 @@ impl EnvironmentExecution for SettledTerminal {
                     [eof_page("out", 0, 3), eof_page("err", 0, 3)]
                 })
             }
-            ProcessOperation::Release => None,
+            ProcessOperation::Kill | ProcessOperation::Release => {
+                let action = if matches!(control.operation, ProcessOperation::Kill) {
+                    Action::Kill
+                } else {
+                    Action::Release
+                };
+                self.controls
+                    .lock()
+                    .unwrap()
+                    .push((action, control.process));
+                None
+            }
             other => panic!("unexpected process operation {other:?}"),
         };
         Box::pin(async { Ok(settled_result(None, pages)) })
     }
+}
+
+#[tokio::test]
+async fn terminal_controls_authorize_exact_run_local_process_references() {
+    let projections = Arc::new(Mutex::new(Vec::new()));
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let cwd = "/native/work";
+    let (owner, callbacks) = terminal_fixture(
+        Arc::new(SettledTerminal {
+            truncated: false,
+            waits: Arc::default(),
+            controls: dispatched.clone(),
+        }),
+        TerminalHost {
+            cwd: cwd.into(),
+            command: "unused",
+            waiting: Arc::default(),
+            controls: projections.clone(),
+        },
+    );
+    let scope = terminal_scope();
+    let run = |method, params| callbacks.dispatch(terminal_callback(&scope, method, params));
+    let mut terminals = Vec::new();
+    for native in ["native-first", "native-second"] {
+        let created = run("terminal/create", json!({"cwd":"C:/work","command":native}))
+            .await
+            .unwrap();
+        let id = created["terminalId"].as_str().unwrap();
+        let reference = callbacks.terminal_process(id).unwrap();
+        assert!(reference.starts_with("process-"));
+        terminals.push((json!({"terminalId":id}), reference, native));
+    }
+    assert_ne!(terminals[0].1, terminals[1].1);
+
+    let order = [
+        ("terminal/kill", Action::Kill, 1),
+        ("terminal/kill", Action::Kill, 0),
+        ("terminal/release", Action::Release, 0),
+        ("terminal/release", Action::Release, 1),
+    ];
+    let mut expected_projections = Vec::new();
+    let mut expected_dispatch = Vec::new();
+    for (method, action, index) in order {
+        let (params, reference, native) = &terminals[index];
+        assert_eq!(run(method, params.clone()).await.unwrap(), json!({}));
+        expected_projections.push((
+            action,
+            json!({
+                "roles":[{"action":action,"alias":"work","path":null,"cwd":cwd}],
+                "parameters":{"process_id":reference},
+            }),
+        ));
+        expected_dispatch.push((action, (*native).into()));
+    }
+    assert_eq!(*projections.lock().unwrap(), expected_projections);
+    assert_eq!(*dispatched.lock().unwrap(), expected_dispatch);
+    callbacks.finish(&scope).await.unwrap();
+    owner.freeze();
+    assert_eq!(
+        owner
+            .close(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await,
+        [],
+    );
 }
 
 #[tokio::test]
@@ -708,20 +813,23 @@ async fn settled_terminal_with_retained_handle_still_fetches_missing_pages() {
 }
 
 async fn settled_output(truncated: bool, first: &str) {
-    let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let waits = Arc::new(Mutex::new(Vec::new()));
     let (owner, callbacks) = terminal_fixture(
         Arc::new(SettledTerminal {
             truncated,
             waits: waits.clone(),
+            controls: Arc::default(),
         }),
         TerminalHost {
-            command: "fixture",
+            cwd: "/native".into(),
+            command: "retained",
             waiting: Arc::default(),
+            controls: Arc::default(),
         },
     );
     let scope = terminal_scope();
     let run = |method, params| callbacks.dispatch(terminal_callback(&scope, method, params));
-    let peer_cwd = if cfg!(windows) { r"C:\work" } else { "/work" };
+    let peer_cwd = "C:/work";
     let created = run("terminal/create", json!({"cwd":peer_cwd}))
         .await
         .unwrap();

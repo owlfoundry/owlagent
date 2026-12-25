@@ -244,12 +244,14 @@ impl RunDriver {
             }
         }
         #[cfg(feature = "codeact")]
-        if inline
-            && let Some(reason) = approval.filter(|_| !browser)
-            && !super::codeact::approve(live, &occurrence, &scope, &validated.effective, reason)
-                .await?
-        {
-            return Ok(denied(call, "codeact_defer_unresolved"));
+        if inline && let Some(reason) = approval.filter(|_| !browser) {
+            let arguments = environment.as_ref().map_or_else(
+                || validated.effective.clone(),
+                crate::environment::ReviewedOperation::authorization_operands,
+            );
+            if !super::codeact::approve(live, &occurrence, &scope, &arguments, reason).await? {
+                return Ok(denied(call, "codeact_defer_unresolved"));
+            }
         }
         if let Some(reason) = approval.filter(|_| !browser && !local_approval) {
             #[cfg(feature = "realtime")]
@@ -321,18 +323,16 @@ impl RunDriver {
             Ok(plan) => plan,
             Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
         };
-        if let Some(environment) = &mut environment
-            && let Err(error) = ready_environment(live, environment).await
-        {
-            return Ok(PreparedCall::Reply(failed_error(call, error)));
-        }
         let inline_approval = if let Some((approve, reason)) = inline_approver
             .zip(approval)
             .filter(|_| !browser && !inline)
         {
             let proposal = crate::tools::ApprovalProposal {
                 requested: requested.clone(),
-                normalized: Some(validated.effective.clone()),
+                normalized: Some(environment.as_ref().map_or_else(
+                    || validated.effective.clone(),
+                    crate::environment::ReviewedOperation::authorization_operands,
+                )),
                 target: scope.clone(),
                 grant: candidate.tool.declaration.grant.clone(),
                 objects: json!(plan.evidence()),
@@ -360,6 +360,11 @@ impl RunDriver {
         } else {
             None
         };
+        if let Some(environment) = &mut environment
+            && let Err(error) = ready_environment(live, environment).await
+        {
+            return Ok(PreparedCall::Reply(failed_error(call, error)));
+        }
         #[cfg(feature = "otel")]
         if let Some(tool) = tool
             && candidate.tool.validator().is_some()
@@ -726,7 +731,7 @@ pub(super) fn review_environment(
     {
         let selector = crate::environment::Selector {
             alias: arguments
-                .get("environment")
+                .get("alias")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             path: arguments

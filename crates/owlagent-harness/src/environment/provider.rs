@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::{checkpoint::PortableState, run::EgressPolicy};
 
 use super::{
-    EnvironmentError, FileRequest, FileResponse, PathStyle, ProcessControl, ProcessResult, Result,
-    ShellRequest,
+    DiscoveredProcess, EnvironmentError, FileRequest, FileResponse, PathStyle, ProcessControl,
+    ProcessResult, Result, ShellRequest,
 };
 
 macro_rules! actions {
@@ -83,8 +83,9 @@ pub struct EnvironmentBinding {
 pub struct EnvironmentUse<'a> {
     pub action: Action,
     /// Absent while checking selection and action for a deferred path, before preparation.
-    pub logical_path: Option<&'a str>,
-    pub native_path: Option<&'a str>,
+    pub alias: &'a str,
+    pub path: Option<&'a str>,
+    pub cwd: Option<&'a str>,
     pub target: &'a TargetEvidence,
 }
 
@@ -263,6 +264,14 @@ pub trait EnvironmentExecution: Send + Sync {
             check_effect(&cancel, effect.authorized)?;
             self.process(request, cancel).await
         })
+    }
+
+    fn discover_processes(
+        &self,
+        _limit: usize,
+        _cancel: CancellationToken,
+    ) -> ModelFuture<'_, Result<Vec<DiscoveredProcess>>> {
+        unsupported()
     }
 
     fn inspect_port(

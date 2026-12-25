@@ -149,7 +149,6 @@ async fn exercise_running(execution: &dyn EnvironmentExecution, root: &str) {
     );
     let request = |operation| FileRequest {
         path: path.clone(),
-        excluded: vec![],
         operation,
     };
     let data = Bytes::from((0..=255).cycle().take(200_000).collect::<Vec<_>>());

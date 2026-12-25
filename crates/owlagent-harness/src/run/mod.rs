@@ -43,7 +43,8 @@ pub use recovery::{
     ModelRecoveryReason, VerifyModelRecovery,
 };
 pub use skills::{
-    SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision, SkillSelection, SkillSource,
+    EnvironmentSkillSource, SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision,
+    SkillSelection, SkillSource,
 };
 pub use step::{AttemptFacts, ModelRequestFacts, ModelResponseFacts, StepFacts};
 pub use stream::{HarnessRunStream, StreamTruncated};

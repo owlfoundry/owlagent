@@ -38,11 +38,6 @@ pub(super) struct Call {
 impl Call {
     pub fn new(config: &Config, request: &FileRequest) -> Result<Self> {
         let path = config.path(&request.path)?;
-        let excluded = request
-            .excluded
-            .iter()
-            .map(|p| config.path(p).map(|p| p.to_string()))
-            .collect::<Result<Vec<_>>>()?;
         let mut input = &[][..];
         let replacement;
         let (parameters, response) = match &request.operation {
@@ -129,7 +124,7 @@ impl Call {
         let command = command(
             config,
             &json!({
-                "root": config.descriptor.root, "path":path.to_string(), "excluded":excluded, "args":parameters,
+                "root": config.descriptor.root, "path":path.to_string(), "args":parameters,
             }),
             input,
         )?;
@@ -173,7 +168,7 @@ pub(super) fn probe(config: &Config) -> Result<(Command, Vec<u8>)> {
     let command = command(
         config,
         &json!({
-            "root": config.descriptor.root, "path":config.descriptor.cwd, "excluded":[],
+            "root": config.descriptor.root, "path":config.descriptor.cwd,
             "args":{"op":"probe", "shell":config.shell.as_ref().map(|shell| executable(&shell.executable))},
         }),
         &[],
@@ -190,6 +185,7 @@ enum Reply {
     Entries { entries: Vec<Entry>, has_more: bool },
     Matches { matches: Vec<Hit>, has_more: bool },
     Changed { bytes_written: Option<u64> },
+    Unchanged,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +252,7 @@ pub(super) fn response(shape: Shape, bytes: &[u8]) -> Option<Result<FileResponse
                 _ => return None,
             }));
         }
+        (Shape::Written, Reply::Unchanged) => FileResponse::Unchanged,
         (Shape::Stat, Reply::Stat { entry }) => FileResponse::Stat(entry.into()),
         (Shape::Bytes { offset, limit }, Reply::Bytes { data, has_more }) => {
             let data = STANDARD.decode(data).ok()?;
