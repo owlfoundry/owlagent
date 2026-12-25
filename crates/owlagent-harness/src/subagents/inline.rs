@@ -318,6 +318,7 @@ impl InlineRun {
         }
         let mut stream = self.stream(&invocation, &edge, context, &cancel)?;
         let mut drain = None;
+        let mut started = false;
         let terminal = loop {
             let event = if let Some(deadline) = drain {
                 tokio::time::timeout_at(deadline, stream.next())
@@ -341,7 +342,14 @@ impl InlineRun {
                     self.send(
                         ChildEvent {
                             header,
-                            observation,
+                            observation: if matches!(observation, HarnessObservation::RunStarted) {
+                                started = true;
+                                HarnessObservation::ChildStarted {
+                                    name: edge.name.clone(),
+                                }
+                            } else {
+                                observation
+                            },
                         },
                         &cancel,
                         &mut drain,
@@ -360,9 +368,17 @@ impl InlineRun {
         self.send(
             ChildEvent {
                 header: terminal.header,
-                observation: HarnessObservation::ChildFinished {
-                    disposition: result.outcome.disposition().clone(),
-                    execution_obligations: result.execution_obligations.clone(),
+                observation: if started {
+                    HarnessObservation::ChildFinished {
+                        disposition: result.outcome.disposition().clone(),
+                        execution_obligations: result.execution_obligations.clone(),
+                    }
+                } else {
+                    HarnessObservation::ChildPrestartFailed {
+                        name: edge.name.clone(),
+                        disposition: Box::new(result.outcome.disposition().clone()),
+                        execution_obligations: result.execution_obligations.clone(),
+                    }
                 },
             },
             &cancel,

@@ -136,19 +136,25 @@ impl RunMemory {
         }
     }
 
-    pub fn accept(&mut self) {
+    pub fn accept(&mut self, response: &owlagent_core::ResponseId) {
         let [files, records] = self
             .states()
             .map(|state| state.map_or_else(Vec::new, MemoryRuntime::accept));
         if !files.is_empty() {
             let (mounts, truncated) = report_limit(files);
-            self.observations
-                .push(HarnessObservation::MemoryContext { mounts, truncated });
+            self.observations.push(HarnessObservation::MemoryContext {
+                response: response.clone(),
+                mounts,
+                truncated,
+            });
         }
         if !records.is_empty() {
             let (mounts, truncated) = report_limit(records);
-            self.observations
-                .push(HarnessObservation::MemoryRecall { mounts, truncated });
+            self.observations.push(HarnessObservation::MemoryRecall {
+                response: response.clone(),
+                mounts,
+                truncated,
+            });
         }
         self.indices = [Vec::new(), Vec::new()];
     }

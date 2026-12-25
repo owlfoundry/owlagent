@@ -239,6 +239,9 @@ pub struct AcceptedFeedback {
 #[serde(deny_unknown_fields)]
 pub struct DeferredBatch {
     pub scope: HistoryScope,
+    /// Run that accepted this response, retained across subsequent settlement cuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin_run: Option<owlagent_core::RunId>,
     pub response_id: ResponseId,
     pub batch_id: BatchId,
     pub reason: NextModel,

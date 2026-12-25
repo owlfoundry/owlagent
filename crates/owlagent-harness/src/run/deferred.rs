@@ -10,11 +10,11 @@ use sha2::{Digest, Sha256};
 use time::Duration;
 
 use super::{
-    EnteredRun, RunIdentity, StepFacts,
+    EnteredRun, HarnessObservation, RunIdentity, StepFacts,
     batch::{FunctionState, reply_policy, resolved_tool, skipped},
     bindings::{LiveRun, check_running, interrupted},
     driver::{RunDriver, StepEnd, checkpoint_reason},
-    execution::{returned, slot_reply},
+    execution::{public_call_proposals, returned, slot_reply},
     pipeline::{
         PreparedCall, bind_invocation, denied, failed, new_operation, occurrence,
         passive_authority, plan_objects, ready_environment, review_environment, target_scope,
@@ -329,6 +329,7 @@ impl RunDriver {
         self.deferred
             .get_or_insert_with(|| DeferredBatch {
                 scope: self.identity.history.clone(),
+                origin_run: Some(self.identity.run_id.clone()),
                 response_id: response.id.clone(),
                 batch_id: BatchId::new(uuid::Uuid::new_v4().to_string()),
                 reason: checkpoint_reason(self.next_reason),
@@ -429,6 +430,24 @@ impl RunDriver {
         .await?;
         self.emit_started().await;
         self.open_deferred_frontier()?;
+        let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &self.history_evidence else {
+            unreachable!("validated deferred frontier");
+        };
+        let mut calls = public_call_proposals(&response, &surface);
+        calls.retain(|call| unanswered.iter().any(|slot| slot.key == call.key));
+        if !calls.is_empty() {
+            self.observed_calls
+                .extend(calls.iter().map(|call| call.key.clone()));
+            self.emit(
+                HarnessObservation::DeferredCallsResumed {
+                    origin_run: batch.origin_run.expect("authenticated cut supplies origin"),
+                    response: response.id.clone(),
+                    calls,
+                },
+                true,
+            )
+            .await;
+        }
         self.steering.phase(crate::steering::Phase::Batch);
         self.reconcile_execution(&live, &restore.frontier, restore.execution)
             .await?;

@@ -108,9 +108,7 @@ mod tests {
     #[cfg(all(feature = "realtime", feature = "stream-protocol"))]
     #[test]
     fn stream_projection_uses_the_harness_snapshot_type() {
-        let _: fn(
-            &super::harness::realtime::OverlaySnapshot,
-        ) -> super::stream_protocol::OverlayCustomEvent<'_> =
+        let _: fn(&super::harness::realtime::OverlaySnapshot) -> _ =
             super::stream_protocol::overlay_custom_event;
     }
 
@@ -118,8 +116,9 @@ mod tests {
     #[test]
     fn acp_projection_uses_the_harness_observation_type() {
         let _: fn(
+            &mut super::stream_protocol::acp::AcpRunStream,
             &super::harness::subagents::acp::Observation,
-        ) -> super::stream_protocol::AcpCustomEvent<'_> = super::stream_protocol::acp_custom_event;
+        ) -> _ = super::stream_protocol::acp::AcpRunStream::observe;
     }
 
     #[cfg(feature = "stream-protocol")]

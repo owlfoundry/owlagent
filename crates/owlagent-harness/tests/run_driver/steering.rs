@@ -942,7 +942,7 @@ async fn strict_preempt_settles_full_queue_before_the_consumer_resumes() {
     tokio::time::timeout(Duration::from_secs(1), blocked.notified())
         .await
         .unwrap();
-    assert_eq!(pulls.load(Ordering::SeqCst), 16);
+    assert_eq!(pulls.load(Ordering::SeqCst), super::BLOCKED_DELTAS);
     let handle = stream.steering();
     let receipt = handle
         .submit(

@@ -126,7 +126,68 @@ fn unanswered_index(slots: &[UnansweredCall], call: &CallKey) -> Result<usize, S
         .ok_or_else(|| state_failure("prepared_history_invalid"))
 }
 
+pub(super) fn public_call_proposals(
+    response: &owlagent_core::ModelResponse,
+    surface: &crate::tools::surface::PreparedSurface,
+) -> Vec<super::PublicCall> {
+    use super::PublicCall;
+    use super::PublicCallRoute;
+    use crate::tools::ExternalDelivery;
+    response
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            owlagent_core::ResponsePart::ToolCall(call) => {
+                let resolved = super::batch::resolve_tool(surface, call).ok().flatten();
+                let external = resolved
+                    .as_ref()
+                    .and_then(|(target, _, _)| target.candidate.tool.external_contract());
+                let route = match external.map(|(_, delivery)| delivery) {
+                    Some(ExternalDelivery::Blocking) => PublicCallRoute::BlockingExternal,
+                    Some(ExternalDelivery::Asynchronous) => PublicCallRoute::RetainedExternal,
+                    None => PublicCallRoute::Harness,
+                };
+                Some(PublicCall {
+                    key: call.key.clone(),
+                    name: call.tool_name.clone(),
+                    // Reviewer redaction is not an authorization for public display.
+                    arguments: None,
+                    route,
+                })
+            }
+            owlagent_core::ResponsePart::OutputCall(call) => Some(PublicCall {
+                key: call.key.clone(),
+                name: call.output_name.clone(),
+                arguments: None,
+                route: PublicCallRoute::Output,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 impl RunDriver {
+    pub(super) async fn observe_accepted_calls(
+        &mut self,
+        response: &owlagent_core::ModelResponse,
+        surface: &crate::tools::surface::PreparedSurface,
+    ) {
+        use super::HarnessObservation;
+        let calls = public_call_proposals(response, surface);
+        if !calls.is_empty() {
+            self.observed_calls
+                .extend(calls.iter().map(|call| call.key.clone()));
+            self.emit(
+                HarnessObservation::CallsAccepted {
+                    response: response.id.clone(),
+                    calls,
+                },
+                true,
+            )
+            .await;
+        }
+    }
+
     pub(super) fn append_accepted_response(&mut self, response: ModelResponse, batch: &CallBatch) {
         if !batch.slots().is_empty() {
             self.history_evidence = Some(FrontierEvidence::Interrupted {
@@ -586,7 +647,8 @@ impl RunDriver {
             completed_replies.partition_point(|prior| prior.call().ordinal < reply.call().ordinal);
         unanswered.remove(index);
         self.memory.fold(&mut reply);
-        completed_replies.insert(insert, reply);
+        completed_replies.insert(insert, reply.clone());
+        self.enqueue_reply(&reply);
         Ok(())
     }
 
@@ -658,6 +720,7 @@ impl RunDriver {
                     CallSlotKind::Function => slot_reply(live, open, None),
                 }
             };
+            self.enqueue_reply(&reply);
             parts.push(request_part(reply));
         }
         if completed.next().is_some() || unanswered.next().is_some() {

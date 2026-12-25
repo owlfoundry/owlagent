@@ -42,6 +42,7 @@ Use non-blocking telemetry callbacks and a bounded batch span processor in produ
 - **`owlagent-model`**: route-bound `ModelProfile` and `ProviderCatalog`, canonical `prepare` projection, pull-based `ModelStream`, OpenAI Responses (HTTP/WebSocket) and Chat Completions, Anthropic Messages, Google GenerateContent (GLA and Vertex), fallback and self-healing wrappers, optional `oauth` refresh/rotation, optional `realtime` duplex sessions, and `testing` fixtures.
 - **`owlagent-envd-client`**: EIP v1 client over HTTP, WebSocket, and stdio with embedded schema validation and bounded transfer streams.
 - **`owlagent-harness`**: `HarnessBuilder`, `Agent`, capability lifecycles, `RunDriver` and `HarnessRunStream`, usage recovery and reporting, `BoundarySink` checkpoints/restore/fork/withdrawal/compaction, tool registration/permissions/review/object references/deferred approvals and external execution/`ThreadOrdering`, strict Immediate Steering, and `testing` fixtures.
+- **`owlagent-stream-protocol`**: AG-UI 1.0 types, public Harness observation, stream validation, and custom event fragmentation.
 
 ## Reserved boundaries
 
@@ -49,6 +50,5 @@ The following module boundaries compile and reserve their public placement for t
 
 - `owlagent-storage::memory` (`FileMemoryStore` and `RecordMemoryStore`)
 - `owlagent-harness::subagents` (child runs and inline subagent snapshots)
-- `owlagent-stream-protocol` AG-UI 1.0 observer and incremental display projection
 
 Read [Architecture](architecture.md) to see how the eight crates divide ownership.

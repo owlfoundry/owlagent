@@ -31,7 +31,8 @@ mod stream;
 pub use compaction::CompactionBinding;
 pub use event::{
     BrowserHumanControlPhase, EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult,
-    HarnessRunResultEvent, MemoryDelivery, MemoryStatus, PatchStatus, RunInput,
+    HarnessRunResultEvent, MemoryDelivery, MemoryStatus, ModelPartKey, PatchStatus, PublicCall,
+    PublicCallRoute, PublicPartKind, PublicReply, PublicResultPart, RunInput,
 };
 pub use projection::{
     CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,

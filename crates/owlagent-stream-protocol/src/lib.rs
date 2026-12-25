@@ -1,52 +1,41 @@
 //! Process-local AG-UI 1.0 observations for the OwlAgent harness.
 //!
-//! This crate owns display projection. Hosts supply persistence and network transport.
+//! This crate owns wire projection. Hosts supply audience policy, persistence and transport.
+
+#[cfg(feature = "acp")]
+pub mod acp;
+pub mod consumer;
+pub mod extension;
+pub mod fragment;
+pub mod observer;
+pub mod processor;
+mod transaction;
+pub mod wire;
+
+pub use observer::{AguiObservationError, HarnessAguiObserver, HarnessAguiStreamObserver};
+pub use processor::AguiEventProcessor;
 
 /// Namespace reserved for OwlAgent-specific AG-UI `CUSTOM` event names.
 pub const CUSTOM_EVENT_PREFIX: &str = "owlagent.";
 
-/// Boundary for `HarnessAguiObserver` and `HarnessAguiStreamObserver`.
-pub mod observer {}
-
-/// Transient AG-UI `CUSTOM` event data for an authorized desktop viewer.
+/// Transient AG-UI `CUSTOM` event for an authorized desktop viewer.
+///
+/// # Errors
+/// Returns an error if the overlay cannot be serialized.
 #[cfg(feature = "realtime")]
-pub struct OverlayCustomEvent<'a> {
-    pub name: &'static str,
-    pub value: &'a owlagent_harness::realtime::OverlaySnapshot,
-}
-
-#[cfg(feature = "realtime")]
-#[must_use]
-pub const fn overlay_custom_event(
+pub fn overlay_custom_event(
     value: &owlagent_harness::realtime::OverlaySnapshot,
-) -> OverlayCustomEvent<'_> {
-    OverlayCustomEvent {
-        name: "owlagent.desktop.overlay",
-        value,
-    }
+) -> Result<wire::Event, serde_json::Error> {
+    Ok(wire::Event::Custom {
+        name: "owlagent.desktop.overlay".into(),
+        value: serde_json::to_value(value)?,
+        header: wire::BaseEvent::default(),
+        subagent_run_id: None,
+    })
 }
 
-/// Boundary for `DisplayFold`, incremental display item patches, and atomic `resume()`.
+/// Reserved boundary for the incremental display fold and continuation.
 pub mod display {}
-
-/// AG-UI custom projection of an external ACP observation. The adapter owns
-/// this namespace; neither the event name nor AG-UI metadata goes on ACP wire.
-#[cfg(feature = "acp")]
-pub struct AcpCustomEvent<'a> {
-    pub name: &'static str,
-    pub value: &'a owlagent_harness::subagents::acp::Observation,
-}
-
-#[cfg(feature = "acp")]
-#[must_use]
-pub const fn acp_custom_event(
-    value: &owlagent_harness::subagents::acp::Observation,
-) -> AcpCustomEvent<'_> {
-    AcpCustomEvent {
-        name: "owlagent.acp.observation",
-        value,
-    }
-}
 
 #[cfg(feature = "acp")]
 pub const ACP_MESSAGE_METADATA_KEY: &str = "owlagent.acp";
