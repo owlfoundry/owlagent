@@ -26,7 +26,8 @@ browser = ["owlagent-harness/browser"]
 prices = ["dep:owlagent-prices"]
 prices-refresh = ["prices", "owlagent-prices/refresh"]
 mem0 = ["owlagent-storage/mem0"]
-full = ["mem0", "stream-protocol", "envd-client", "oauth", "realtime", "docker", "e2b", "browser", "mcp", "codeact", "acp"]
+otel = ["owlagent-harness/otel"]
+full = ["mem0", "stream-protocol", "envd-client", "oauth", "realtime", "docker", "e2b", "browser", "mcp", "codeact", "acp", "otel"]
 
 [dependencies]
 owlagent-core.workspace = true

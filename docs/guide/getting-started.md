@@ -29,6 +29,12 @@ For EIP v1 execution, enable `envd-client` and bind `owlagent::harness::environm
 
 Enable `browser`, register `BrowserUseCapability`, and pass a Host-built `BrowserCatalog` through `RunBindings::with_browsers`. Add `envd-client` to bridge an authorized CDP tunnel with `EnvdSource`. The independent `realtime` feature enables Live Desktop; add `stream-protocol` to project overlays with `overlay_custom_event`.
 
+## Enable OpenTelemetry
+
+Enable the `otel` feature and register one `owlagent::harness::otel::OtelConfig` with `HarnessBuilder::otel`. Supply a Host tracer provider with `with_tracer_provider` and set `trace_level` to `Some(TraceLevel::Verbose)`, or supply a meter provider with `with_meter_provider` and set `metrics` to `Some(MetricsLevel::Standard)`. Both signals start off. Opt in to build-time environment settings with `read_env`; explicit selections take precedence.
+
+Use non-blocking telemetry callbacks and a bounded batch span processor in production. The Host owns exporter configuration, flushing, and shutdown. Start with structural trace data; use `CapturePolicy` to allow specific safe sources and `RunBindings::with_otel_content_limit` to narrow capture for a Run. Pass the operator request's `otel_link` to `RunBindings::with_otel_link` to correlate an independently scheduled child run.
+
 ## What is implemented
 
 - **`owlagent-core`**: typed thread, lineage, run, and call identifiers; canonical multimodal messages and history/frontier validation; usage accounting, context measurement, and catalog pricing.

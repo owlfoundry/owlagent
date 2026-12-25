@@ -179,22 +179,33 @@ impl InlineHost for InlineFixture {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    feature = "otel",
+    expect(
+        clippy::too_many_lines,
+        reason = "verify inline observation, checkpoint, and trace ordering together"
+    )
+)]
 async fn real_inline_children_claim_distinct_identities_and_forward_events_before_result() {
     let count = Arc::new(AtomicUsize::new(0));
     let approvals = Arc::new(AtomicUsize::new(0));
     let mut tool = ToolDeclaration::new("child_action", json!({"type":"object"}));
     tool.permission = PermissionMode::Ask;
+    #[cfg(feature = "otel")]
+    let (_provider, spans, config) = trace_fixture();
     let child = HarnessBuilder::<(), String>::new("leaf")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
-        .tool(counting_tool(tool, &count, true))
-        .build()
-        .unwrap();
+        .tool(counting_tool(tool, &count, true));
+    #[cfg(feature = "otel")]
+    let child = child.otel(config());
+    let child = child.build().unwrap();
     let parent = builder()
         .child(edge("one", &child))
-        .child(edge("two", &child))
-        .build()
-        .unwrap();
+        .child(edge("two", &child));
+    #[cfg(feature = "otel")]
+    let parent = parent.otel(config());
+    let parent = parent.build().unwrap();
     let mut turn = argument_turn("delegate", &json!({"name":"one","task":"first"}));
     turn.pop();
     turn.extend([
@@ -274,6 +285,47 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
         3,
         "parent and both children have independent ledgers"
     );
+    #[cfg(feature = "otel")]
+    {
+        let spans = spans.get_finished_spans().unwrap();
+        let runs: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "harness.run")
+            .collect();
+        assert_eq!(runs.len(), 3);
+        let roots: Vec<_> = runs
+            .iter()
+            .filter(|run| run.parent_span_id == opentelemetry::trace::SpanId::INVALID)
+            .collect();
+        assert_eq!(roots.len(), 1);
+        let root = roots[0];
+        let children: Vec<_> = runs
+            .iter()
+            .filter(|child| child.parent_span_id != opentelemetry::trace::SpanId::INVALID)
+            .collect();
+        assert_eq!(children.len(), 2);
+        let root_tools: std::collections::HashSet<_> = spans
+            .iter()
+            .filter(|span| {
+                span.name == "execute_tool" && span.parent_span_id == root.span_context.span_id()
+            })
+            .map(|span| span.span_context.span_id())
+            .collect();
+        let child_parents: std::collections::HashSet<_> =
+            children.iter().map(|child| child.parent_span_id).collect();
+        assert_eq!(child_parents, root_tools);
+        for child in children {
+            let tool = spans
+                .iter()
+                .find(|span| span.span_context.span_id() == child.parent_span_id)
+                .unwrap();
+            assert_eq!(tool.name, "execute_tool");
+            assert_eq!(tool.parent_span_id, root.span_context.span_id());
+            assert_eq!(child.span_context.trace_id(), root.span_context.trace_id());
+            assert!(child.links.is_empty());
+            assert!(tool.start_time <= child.start_time && child.end_time <= tool.end_time);
+        }
+    }
 }
 
 type Admitted = (
@@ -559,6 +611,8 @@ async fn exercise_independent_child(
     operator.head.lock().unwrap().replace(completed.clone());
     let resume = || subagents::Resume {
         plan: queued.plan.clone(),
+        #[cfg(feature = "otel")]
+        otel_link: None,
         definition: queued.definition.clone(),
         predecessor: subagents::Predecessor {
             execution: operator.initial.execution.clone(),
@@ -1525,4 +1579,124 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
     assert!(result.deferred.is_some());
     assert_eq!(dispatched.load(Ordering::SeqCst), 8);
     assert_eq!(not_approved.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "otel")]
+fn trace_fixture() -> (
+    opentelemetry_sdk::trace::SdkTracerProvider,
+    opentelemetry_sdk::trace::InMemorySpanExporter,
+    impl Fn() -> owlagent_harness::otel::OtelConfig,
+) {
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use owlagent_harness::otel::{OtelConfig, TraceLevel};
+    let spans = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let host = provider.clone();
+    (provider, spans, move || {
+        let mut config = OtelConfig::default().with_tracer_provider(host.clone());
+        config.trace_level = Some(TraceLevel::Verbose);
+        config
+    })
+}
+
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn real_async_submission_carries_only_a_detached_tool_link() {
+    use opentelemetry::trace::{SpanContext, SpanId, noop::NoopTracerProvider};
+    use owlagent_harness::otel::OtelConfig;
+    for (trace_parent, invalid_context) in [(true, false), (false, false), (false, true)] {
+        let (_provider, spans, config) = trace_fixture();
+        let child = HarnessBuilder::<(), String>::new("trace-child")
+            .default_dependencies(|| ())
+            .cost_policy(ModelCostPolicy::Disabled)
+            .otel(config())
+            .build()
+            .unwrap();
+        let parent = builder().child(edge("trace-child", &child));
+        let parent = if trace_parent {
+            parent.otel(config())
+        } else if invalid_context {
+            parent.otel(config().with_tracer_provider(NoopTracerProvider::new()))
+        } else {
+            parent.otel(OtelConfig::default())
+        }
+        .build()
+        .unwrap();
+        let host = TestHost::new(model([
+            argument_turn(
+                "delegate_async",
+                &json!({"name":"trace-child","task":"test"}),
+            ),
+            text("parent done"),
+        ]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+        let child_host = TestHost::new(model([text("child done")]));
+        let (bindings, _) = child_host.bindings();
+        let operator = Arc::new(OperatorFixture {
+            initial: subagents::Receipt {
+                execution: ExecutionId::new("job"),
+                thread: bindings.identity().history.thread_id.clone(),
+                run: bindings.identity().run_id.clone(),
+                resumed_from: None,
+            },
+            child_host,
+            queue: Mutex::default(),
+            head: Mutex::default(),
+            admissions: Mutex::default(),
+            waiting: Notify::new(),
+            cancelled: AtomicUsize::new(0),
+        });
+        let result = parent
+            .run(
+                (),
+                input(),
+                host.bindings().0.with_subagent_operator(operator.clone()),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.output.as_deref(), Some("parent done"));
+        let queued = operator.queue.lock().unwrap().take().unwrap();
+        let original = queued.otel_link;
+        assert_eq!(original.is_some(), trace_parent);
+        let link = if invalid_context {
+            Some(SpanContext::NONE)
+        } else {
+            original.clone()
+        };
+        let child_input = queued.plan.context.into_input(input().key);
+        let result = child
+            .run(
+                (),
+                child_input,
+                bindings.with_otel_link(link),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.output.as_deref(), Some("child done"));
+        let spans = spans.get_finished_spans().unwrap();
+        let child = spans
+            .iter()
+            .rev()
+            .find(|span| span.name == "harness.run")
+            .unwrap();
+        assert_eq!(child.parent_span_id, SpanId::INVALID);
+        if let Some(original) = original {
+            let tool = spans
+                .iter()
+                .find(|span| span.name == "execute_tool")
+                .unwrap();
+            assert_eq!(original.span_id(), tool.span_context.span_id());
+            assert_eq!(original.trace_id(), tool.span_context.trace_id());
+            assert_ne!(child.span_context.trace_id(), tool.span_context.trace_id());
+            assert_eq!(child.links.len(), 1);
+            assert_eq!(child.links[0].span_context, original);
+            assert_eq!(child.links[0].attributes, []);
+        } else {
+            assert!(child.links.is_empty());
+        }
+    }
 }

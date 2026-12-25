@@ -74,6 +74,56 @@ impl GenerationAdmission for ContinuationAdmission {
     }
 }
 
+#[cfg(feature = "otel")]
+pub(super) struct DispatchSpan {
+    operations: crate::otel::Operations,
+    chat: std::sync::OnceLock<crate::otel::DispatchStart>,
+}
+
+#[cfg(feature = "otel")]
+impl DispatchSpan {
+    pub(super) fn new(operations: crate::otel::Operations) -> Self {
+        Self {
+            operations,
+            chat: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn admitted(&self) {
+        self.chat.get_or_init(|| self.operations.mark_dispatch());
+    }
+}
+
+#[cfg(feature = "otel")]
+impl Drop for DispatchSpan {
+    fn drop(&mut self) {
+        if let Some(start) = self.chat.take() {
+            self.operations.finish_dispatch(start);
+        }
+    }
+}
+
+#[cfg(feature = "otel")]
+struct TracedAdmission<'a> {
+    gate: &'a GenerationGate<'a>,
+    dispatch: &'a DispatchSpan,
+}
+
+#[cfg(feature = "otel")]
+impl GenerationAdmission for TracedAdmission<'_> {
+    fn admit(
+        &self,
+        request: GenerationAdmissionRequest,
+    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+        Box::pin(async move {
+            // The gate's final checks have passed and its locks have been released.
+            let permit = self.gate.admit(request).await?;
+            self.dispatch.admitted();
+            Ok(permit)
+        })
+    }
+}
+
 impl RunDriver {
     #[expect(
         clippy::too_many_arguments,
@@ -88,6 +138,7 @@ impl RunDriver {
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
         purpose: GenerationPurpose<'_>,
+        #[cfg(feature = "otel")] parent_span: Option<&opentelemetry::Context>,
     ) -> Result<GenerationEnd, SafeFailure> {
         let continued = matches!(path, GenerationPath::ProviderContinuation(_));
         let totals = self.recovery.lock().totals();
@@ -102,7 +153,17 @@ impl RunDriver {
             return Err(crate::usage::usage_resume_required());
         }
         let result = self
-            .dispatch(run, &binding, reason, path, prepared, context, purpose)
+            .dispatch(
+                run,
+                &binding,
+                reason,
+                path,
+                prepared,
+                context,
+                purpose,
+                #[cfg(feature = "otel")]
+                parent_span,
+            )
             .await;
         if !matches!(result, Ok(GenerationEnd::Suspended(_))) {
             let mut ledger = self.recovery.lock();
@@ -133,6 +194,7 @@ impl RunDriver {
         prepared: PreparedModelRequest,
         context: Option<ContextBreakdown>,
         purpose: GenerationPurpose<'_>,
+        #[cfg(feature = "otel")] parent_span: Option<&opentelemetry::Context>,
     ) -> Result<GenerationEnd, SafeFailure> {
         let recovery = self.recovery.clone();
         let expected = GateExpectation {
@@ -194,11 +256,26 @@ impl RunDriver {
             }
         };
         let mut drain = Drain::new(parent, &cancellation, deadline);
+        #[cfg(feature = "otel")]
+        let dispatch = self
+            .otel
+            .as_ref()
+            .map(|otel| DispatchSpan::new(otel.operations(parent_span)));
+        #[cfg(feature = "otel")]
+        let traced = dispatch.as_ref().map(|dispatch| TracedAdmission {
+            gate: &gate,
+            dispatch,
+        });
         let admission: &dyn GenerationAdmission = if continued {
             &ContinuationAdmission
         } else {
             &gate
         };
+        #[cfg(feature = "otel")]
+        let admission = traced
+            .as_ref()
+            .filter(|_| !continued)
+            .map_or(admission, |traced| traced as &dyn GenerationAdmission);
         let established = drain
             .drive(model.model.stream(request, admission, cancellation.clone()))
             .await;
@@ -310,6 +387,10 @@ impl RunDriver {
                 );
             }
         };
+        #[cfg(feature = "otel")]
+        if continued && let Some(dispatch) = &dispatch {
+            dispatch.admitted();
+        }
         // Model owns continuation projection and transport verification. Until it opens
         // the stream, this successor has not crossed the observable startup boundary.
         if continued && let GenerationPurpose::Primary(cancel) = purpose {

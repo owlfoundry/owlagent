@@ -251,6 +251,8 @@ pub(crate) struct InlineParent {
 
 pub(crate) struct DelegationRun {
     pub(crate) command: Command,
+    #[cfg(feature = "otel")]
+    pub(crate) otel_link: Option<opentelemetry::trace::SpanContext>,
     pub(crate) caller: ParentCall,
     pub(crate) edge: Option<(ChildEdge, AppliedContext)>,
     pub(crate) inline: Option<InlineRun>,
@@ -265,12 +267,17 @@ impl DelegationRun {
         children: Children,
         checkpoint: crate::checkpoint::CheckpointHandle,
         events: mpsc::Sender<ChildEvent>,
+        #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Option<InlineRun> {
         Some(InlineRun {
             host: live.inline_host.clone()?,
             children,
             checkpoint,
             events,
+            #[cfg(feature = "otel")]
+            otel: tool
+                .filter(|tool| tool.context().is_some())
+                .map(|tool| (tool.span_context(), tool.ceiling())),
             live: InlineParent {
                 configuration: live.configuration.clone(),
                 reporters: live.reporters.clone(),
@@ -377,7 +384,14 @@ impl DelegationRun {
                     &operator,
                     caller,
                     key,
-                    operator.delegate(Delegate { plan, definition }).await,
+                    operator
+                        .delegate(Delegate {
+                            plan,
+                            definition,
+                            #[cfg(feature = "otel")]
+                            otel_link: self.otel_link,
+                        })
+                        .await,
                 )
                 .await
             }
@@ -393,6 +407,8 @@ impl DelegationRun {
                             definition,
                             plan,
                             predecessor: Predecessor { execution, cut },
+                            #[cfg(feature = "otel")]
+                            otel_link: self.otel_link,
                         })
                         .await,
                 )

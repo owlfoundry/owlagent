@@ -82,6 +82,13 @@ pub(crate) fn start<O>(
     project: fn(AcceptedOutput) -> O,
 ) -> HarnessRunStream<O> {
     let identity = bindings.identity.clone();
+    #[cfg(feature = "otel")]
+    let otel = definition
+        .0
+        .otel
+        .as_ref()
+        .filter(|signals| signals.tracing())
+        .map(|_| std::mem::take(&mut bindings.otel));
     #[cfg(any(test, feature = "testing"))]
     let prepared_fixture = bindings.prepared_fixture.take();
     let cancellation = bindings.cancellation.child_token();
@@ -122,6 +129,8 @@ pub(crate) fn start<O>(
         definition.clone(),
         identity,
         launch,
+        #[cfg(feature = "otel")]
+        otel,
         #[cfg(any(test, feature = "testing"))]
         prepared_fixture,
         cancellation.clone(),

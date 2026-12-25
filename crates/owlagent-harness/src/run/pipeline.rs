@@ -45,6 +45,13 @@ impl RunDriver {
         clippy::too_many_lines,
         reason = "keep permission, review, normalization and deferral in their dispatch order"
     )]
+    #[cfg_attr(
+        feature = "otel",
+        expect(
+            clippy::too_many_arguments,
+            reason = "retain the occurrence span across review and delegation"
+        )
+    )]
     pub(super) async fn prepare_call(
         &mut self,
         live: &LiveRun,
@@ -53,6 +60,7 @@ impl RunDriver {
         requested: Option<Value>,
         occurrence: TargetOccurrence,
         inline: bool,
+        #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Result<PreparedCall, SafeFailure> {
         let candidate = &target.candidate;
         let browser = candidate.tool.is_browser();
@@ -82,6 +90,10 @@ impl RunDriver {
         let passive = || passive_authority(live, target, &scope);
         if target.permission == PermissionMode::Deny || !passive() {
             return Ok(denied(call, "tool_permission_denied"));
+        }
+        #[cfg(feature = "otel")]
+        if let Some(tool) = tool {
+            tool.tool(&target.identity, None);
         }
         #[cfg(feature = "realtime")]
         if candidate.tool.is_desktop_batch() && target.permission == PermissionMode::Ask {
@@ -144,6 +156,8 @@ impl RunDriver {
                     &requested,
                     environment.as_ref(),
                     None,
+                    #[cfg(feature = "otel")]
+                    tool,
                 )
                 .await?
             {
@@ -194,6 +208,8 @@ impl RunDriver {
                         &validated.effective,
                         environment.as_ref(),
                         risk,
+                        #[cfg(feature = "otel")]
+                        tool,
                     )
                     .await?
                 {
@@ -350,6 +366,14 @@ impl RunDriver {
         } else {
             None
         };
+        #[cfg(feature = "otel")]
+        if let Some(tool) = tool
+            && candidate.tool.validator().is_some()
+            && validated.references.is_empty()
+            && candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER
+        {
+            tool.tool(&target.identity, Some(&validated.effective));
+        }
         let mut prepared = bind_invocation(
             live,
             target,
@@ -372,7 +396,14 @@ impl RunDriver {
             let authorize = std::mem::replace(&mut invocation.authorize, Box::new(|| false));
             invocation.authorize = Box::new(move || authorize() && (decision.current)());
         }
-        Ok(self.bind_delegation(live, target, outer, prepared))
+        Ok(self.bind_delegation(
+            live,
+            target,
+            outer,
+            prepared,
+            #[cfg(feature = "otel")]
+            tool,
+        ))
     }
 
     pub(super) fn bind_delegation(
@@ -381,6 +412,7 @@ impl RunDriver {
         target: &Target,
         outer: &ToolCallPart,
         mut prepared: PreparedCall,
+        #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> PreparedCall {
         let PreparedCall::Invoke(invocation) = &mut prepared else {
             return prepared;
@@ -419,8 +451,14 @@ impl RunDriver {
                         self.children.clone(),
                         self.boundary.handle.clone(),
                         self.child_events.0.clone(),
+                        #[cfg(feature = "otel")]
+                        tool,
                     )
                 })
+                .flatten(),
+            #[cfg(feature = "otel")]
+            otel_link: (!command.inline())
+                .then(|| tool.and_then(crate::otel::Operation::link))
                 .flatten(),
             command,
             edge,
@@ -448,6 +486,13 @@ impl RunDriver {
         prepared
     }
 
+    #[cfg_attr(
+        feature = "otel",
+        expect(
+            clippy::too_many_arguments,
+            reason = "review is scoped to the current tool occurrence"
+        )
+    )]
     pub(super) async fn review_arguments(
         &mut self,
         live: &LiveRun,
@@ -456,6 +501,7 @@ impl RunDriver {
         requested: &Value,
         environment: Option<&ReviewedOperation>,
         previous_risk: Option<Risk>,
+        #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Result<ReviewDecision, SafeFailure> {
         let arguments = match environment {
             Some(environment) => environment.review_operands(target.candidate.tool.shell_review()),
@@ -473,7 +519,13 @@ impl RunDriver {
                     .and_then(|reviewer| reviewer.task.clone()),
                 previous_risk,
             };
-            self.assess(live, &request).await?
+            self.assess(
+                live,
+                &request,
+                #[cfg(feature = "otel")]
+                tool,
+            )
+            .await?
         } else {
             None
         };
@@ -493,6 +545,7 @@ impl RunDriver {
         &mut self,
         live: &LiveRun,
         request: &ReviewRequest,
+        #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Result<Option<Risk>, SafeFailure> {
         let Some(reviewer) = &live.reviewer else {
             return Ok(None);
@@ -505,6 +558,11 @@ impl RunDriver {
         ) else {
             return Ok(None);
         };
+        #[cfg(feature = "otel")]
+        let review = self.otel_operation(
+            crate::otel::Kind::Review,
+            tool.and_then(crate::otel::Operation::context),
+        );
         let requirement = prepared.output().clone();
         let now = tokio::time::Instant::now().into_std();
         let review_deadline = now + reviewer.timeout.min(Duration::from_secs(30));
@@ -529,6 +587,8 @@ impl RunDriver {
                 occurrence: &request.occurrence,
                 deadline,
             },
+            #[cfg(feature = "otel")]
+            review.as_ref().and_then(crate::otel::Operation::context),
         ))
         .await;
         self.report_usage(

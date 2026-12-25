@@ -798,6 +798,10 @@ impl RunDriver {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "settle restored occurrences in their existing ordering"
+    )]
     async fn apply_deferred(
         &mut self,
         run: &mut EnteredRun,
@@ -822,6 +826,8 @@ impl RunDriver {
             let call = &entry.route.call.key;
             match entry.action {
                 SettlementAction::Reply(reply) => {
+                    #[cfg(feature = "otel")]
+                    let tool = self.otel_operation(crate::otel::Kind::Tool, None);
                     self.apply_prepared(
                         run,
                         surface,
@@ -829,10 +835,14 @@ impl RunDriver {
                         entry.route.target,
                         PreparedCall::Reply(reply),
                         &mut state,
+                        #[cfg(feature = "otel")]
+                        tool,
                     )
                     .await?;
                 }
                 SettlementAction::Reconcile => {
+                    #[cfg(feature = "otel")]
+                    let _tool = self.otel_operation(crate::otel::Kind::Tool, None);
                     let reply = slot_reply(live, self.unanswered_slot(call)?.clone(), None);
                     if unresolved_reply(&reply) {
                         unknown.get_or_insert("deferred_original_effect_unknown");
@@ -868,9 +878,29 @@ impl RunDriver {
             if boundary {
                 self.drain_batch(run, &mut state).await?;
             }
-            let prepared = self.bind_approval(live, &state, target, &route, accepted, *approval);
+            #[cfg(feature = "otel")]
+            let tool = self.otel_operation(crate::otel::Kind::Tool, None);
+            let prepared = self.bind_approval(
+                live,
+                &state,
+                target,
+                &route,
+                accepted,
+                *approval,
+                #[cfg(feature = "otel")]
+                tool.as_ref(),
+            );
             if let Err(error) = self
-                .apply_prepared(run, surface, route.call, route.target, prepared, &mut state)
+                .apply_prepared(
+                    run,
+                    surface,
+                    route.call,
+                    route.target,
+                    prepared,
+                    &mut state,
+                    #[cfg(feature = "otel")]
+                    tool,
+                )
                 .await
             {
                 state.stop(error);
@@ -884,6 +914,13 @@ impl RunDriver {
             .await
     }
 
+    #[cfg_attr(
+        feature = "otel",
+        expect(
+            clippy::too_many_arguments,
+            reason = "bind the restored approval to its foreground occurrence"
+        )
+    )]
     fn bind_approval(
         &mut self,
         live: &LiveRun,
@@ -892,6 +929,7 @@ impl RunDriver {
         route: &RestoredRoute<'_>,
         accepted: AcceptedFeedback,
         approval: ApprovalPlan,
+        #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> PreparedCall {
         let approval_check = AcceptedApproval {
             sink: live.checkpoint.sink.clone().expect("verified sink"),
@@ -919,6 +957,14 @@ impl RunDriver {
             } else if scope.generation.is_none() {
                 scope.generation = Some(target.incarnation.clone());
             }
+            #[cfg(feature = "otel")]
+            if let Some(tool) = tool {
+                let arguments = (route.target.candidate.tool.validator().is_some()
+                    && validated.references.is_empty()
+                    && route.target.candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER)
+                    .then_some(&validated.effective);
+                tool.tool(&route.target.identity, arguments);
+            }
             let prepared = bind_invocation(
                 live,
                 route.target,
@@ -934,7 +980,14 @@ impl RunDriver {
                 environment,
                 false,
             );
-            let prepared = self.bind_delegation(live, route.target, route.call, prepared);
+            let prepared = self.bind_delegation(
+                live,
+                route.target,
+                route.call,
+                prepared,
+                #[cfg(feature = "otel")]
+                tool,
+            );
             if let PreparedCall::Invoke(invocation) = &prepared {
                 let saved = self
                     .deferred

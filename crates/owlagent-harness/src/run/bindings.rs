@@ -204,6 +204,8 @@ pub(crate) struct ExecutionBindings {
 /// Live values consumed by exactly one binding. Borrowed resolution is used once; no
 /// resolver or catalog reference is retained in a definition or bound Run.
 pub struct RunBindings<'a> {
+    #[cfg(feature = "otel")]
+    pub(crate) otel: crate::otel::Binding,
     pub(crate) identity: RunIdentity,
     pub(crate) cancellation: CancellationToken,
     pub(crate) authority: Arc<RunAuthority>,
@@ -272,6 +274,8 @@ impl<'a> RunBindings<'a> {
         cancellation: CancellationToken,
     ) -> Self {
         Self {
+            #[cfg(feature = "otel")]
+            otel: crate::otel::Binding::default(),
             identity,
             cancellation,
             authority,
@@ -462,6 +466,34 @@ impl<'a> RunBindings<'a> {
     #[must_use]
     pub fn with_parent_configuration(mut self, parent: &'a RunConfiguration) -> Self {
         self.parent = Some(parent);
+        self
+    }
+
+    /// Parent this Run explicitly; ambient OpenTelemetry context is never consulted.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub fn with_otel_parent(mut self, parent: opentelemetry::Context) -> Self {
+        self.otel.lineage = crate::otel::Lineage::Parent(parent);
+        self
+    }
+
+    /// Start an independent Run with at most one link to its async delegating tool.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub fn with_otel_link(mut self, link: Option<opentelemetry::trace::SpanContext>) -> Self {
+        self.otel.lineage = crate::otel::Lineage::Async(link);
+        self
+    }
+
+    /// Narrows the Agent's configured capture level for the current Run.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub fn with_otel_content_limit(mut self, ceiling: crate::otel::TraceContent) -> Self {
+        self.otel.ceiling = Some(
+            self.otel
+                .ceiling
+                .map_or(ceiling, |previous| previous.min(ceiling)),
+        );
         self
     }
 

@@ -51,6 +51,8 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent-stream-protocol --features acp
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features realtime
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features otel
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features otel,realtime
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,envd
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features docker
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features e2b
@@ -61,6 +63,8 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent --features codeact,mcp
 	cargo check --lib --locked --no-default-features -p owlagent --features envd-client
 	cargo check --lib --locked --no-default-features -p owlagent --features realtime
+	cargo check --lib --locked --no-default-features -p owlagent --features otel
+	cargo check --lib --locked --no-default-features -p owlagent --features otel,realtime
 	cargo check --lib --locked --no-default-features -p owlagent --features browser,envd-client
 	cargo check --lib --locked --no-default-features -p owlagent --features realtime,stream-protocol
 	cargo check --lib --locked --no-default-features -p owlagent --features acp
@@ -96,6 +100,7 @@ rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features acp
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features realtime
+	cargo test --locked --no-default-features -p owlagent-harness --features otel --lib --test otel --test tools
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser,envd
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features docker
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features e2b
@@ -103,6 +108,7 @@ rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --lib --locked --no-default-features -p owlagent --features browser
 	cargo test --lib --locked --no-default-features -p owlagent --features envd-client
 	cargo test --lib --locked --no-default-features -p owlagent --features realtime
+	cargo test --lib --locked --no-default-features -p owlagent --features otel
 	cargo test --lib --locked --no-default-features -p owlagent --features browser,envd-client
 	cargo test --lib --locked --no-default-features -p owlagent --features realtime,stream-protocol
 	cargo test --lib --locked --no-default-features -p owlagent --features full
@@ -116,6 +122,21 @@ rust-test: ## Test workspace and isolated embedding combinations
 	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features full -e normal --prefix none --format '{p} [{f}]') && \
 	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-prices |^owlagent(-[^ ]+)? .*\[([^]]*,)?testing(,|\])'; then \
 	    echo 'full must not activate prices or OwlAgent testing features' >&2; exit 1; fi
+	@set -e; for package in owlagent-harness owlagent; do \
+	  off=$$(cargo tree --locked -p $$package --no-default-features --target all -e normal --prefix none --format '{p} [{f}]'); \
+	  on=$$(cargo tree --locked -p $$package --no-default-features --features otel --target all -e normal --prefix none --format '{p} [{f}]'); \
+	  if printf '%s\n' "$$off" | grep -Eq '^opentelemetry'; then \
+	    echo "$$package without features must not depend on OpenTelemetry" >&2; exit 1; fi; \
+	  if ! printf '%s\n' "$$on" | grep -Eq '^opentelemetry '; then \
+	    echo "$$package/otel must activate the OpenTelemetry API" >&2; exit 1; fi; \
+	  off=$$(printf '%s\n' "$$off" | sed 's/ (\*)$$//' | sort -u); \
+	  on=$$(printf '%s\n' "$$on" | sed -E '/^opentelemetry /d; /^owlagent(-harness)? /{ s/\[otel,/[/; s/,otel(,|\])/\1/; s/\[otel\]/[]/; }; s/ \(\*\)$$//' | sort -u); \
+	  if [ "$$off" != "$$on" ]; then \
+	    echo "$$package/otel must only add the OpenTelemetry API to normal dependencies" >&2; exit 1; fi; \
+	done
+	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features full -e normal --prefix none) && \
+	  printf '%s\n' "$$graph" | grep -Eq '^opentelemetry ' && \
+	  ! printf '%s\n' "$$graph" | grep -Eq '^opentelemetry[_-]'
 
 bench: ## Run the lightweight workspace performance benchmarks
 	cargo bench --workspace --all-features --locked

@@ -108,6 +108,9 @@ pub struct SubagentPlan {
 
 pub struct Delegate {
     pub plan: SubagentPlan,
+    /// Detached, process-local link for `RunBindings::with_otel_link`.
+    #[cfg(feature = "otel")]
+    pub otel_link: Option<opentelemetry::trace::SpanContext>,
     /// The exact approved process-local definition. Durable Hosts record a
     /// reconstruction keyed by `plan.definition` rather than serializing it.
     pub definition: AgentDefinition,
@@ -121,6 +124,9 @@ pub struct Predecessor {
 
 pub struct Resume {
     pub plan: SubagentPlan,
+    /// Detached, process-local link for `RunBindings::with_otel_link`.
+    #[cfg(feature = "otel")]
+    pub otel_link: Option<opentelemetry::trace::SpanContext>,
     pub definition: AgentDefinition,
     pub predecessor: Predecessor,
 }

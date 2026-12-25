@@ -30,6 +30,20 @@ observation and retains unconfirmed evidence for reconciliation. A post-run sess
 only on terminal delivery. Use `testing::TestHost` for in-memory admissions, holds and usage
 reporting with the model crate's deterministic fixtures.
 
+## OpenTelemetry
+
+Enable `otel` to configure traces and metrics through `HarnessBuilder::otel`. Both signals
+are off by default and use only the providers passed in `otel::OtelConfig`. Production Hosts
+must use non-blocking telemetry callbacks and bounded batch export. The Host owns the SDK,
+sampling and exporter lifecycle; the harness uses only the OpenTelemetry API.
+
+Capture is structure-only until the Host opts into individual sources in `otel::CapturePolicy`.
+Use `RunBindings::with_otel_parent` for explicit parenting and `with_otel_content_limit` to
+narrow content on a Run. An inline child inherits its delegating tool span. For an async child,
+pass the `Delegate::otel_link` or `Resume::otel_link` from the operator request to
+`RunBindings::with_otel_link` to start a new trace with a link. Link context is process-local;
+keep it out of serialized plans and checkpoints.
+
 ## Subagents and ACP
 
 Add a `subagents::ChildEdge` to `HarnessBuilder::child` to freeze a named child definition,
