@@ -5,7 +5,7 @@ description: Explore the OwlAgent Rust agent SDK, its eight crates, and the work
 hero:
   name: OwlAgent
   text: An embeddable Rust agent harness
-  tagline: Build on typed agent primitives today and follow the design for process-local execution, tools, and continuation.
+  tagline: Embed model calls, tools, and resumable agent runs in your Rust application.
   image:
     src: /favicon.svg
     alt: OwlFoundry crest
@@ -22,6 +22,8 @@ hero:
 features:
   - title: owlagent-core
     details: Shared identifiers, messages, usage, valuation, and error categories.
+  - title: owlagent-prices
+    details: Bundled model pricing and optional Host-triggered refresh.
   - title: owlagent-model
     details: Model contracts, provider adapters, and provider recovery.
   - title: owlagent-storage
@@ -33,5 +35,5 @@ features:
   - title: owlagent-stream-protocol
     details: Process-local AG-UI observations and display projection.
   - title: owlagent
-    details: A single facade with optional stream protocol and envd features.
+    details: A single SDK entry point with opt-in integrations.
 ---

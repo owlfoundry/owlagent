@@ -4,11 +4,11 @@ OwlAgent is an embeddable Rust agent SDK and harness. It gives a Rust host a pro
 
 The workspace implements core types, state and object storage, model adapters for OpenAI, Anthropic and Google, and a process-local harness for composition, runs, checkpoints, compaction, tools, deferred work and Immediate Steering. Multi-mount execution supports Direct Local and optional Envd, Docker and E2B sources.
 
-Enable `browser` for Host-scoped CDP tools; combine it with `envd-client` to use an authorized Envd CDP tunnel. The `realtime` feature adds duplex model sessions and Live Desktop. With `stream-protocol` enabled as well, Hosts can project desktop overlays as AG-UI `CUSTOM` events. The general AG-UI 1.0 observer and display projection, Agent memory stores and subagent orchestration remain reserved. See the [architecture specification](spec/00-architecture-and-crate-boundaries.md) for the full contracts.
+Enable `browser` for Host-scoped CDP tools; combine it with `envd-client` to use an authorized Envd CDP tunnel. The `realtime` feature adds duplex model sessions and Live Desktop. With `stream-protocol` enabled as well, Hosts can project desktop overlays as AG-UI `CUSTOM` events. Use `stream-protocol` for the AG-UI 1.0 observer and resumable display folding. The Harness includes file and record memory, Inline and Async subagents, and an external ACP client behind `acp`. See the [architecture specification](spec/00-architecture-and-crate-boundaries.md) for the full contracts.
 
-Enable `mcp` for Host-bound MCP 2026-07-28 tools, elicitation, tasks, and Skills. The `full` feature includes it. HTTP is available on all supported targets; the built-in stdio transport uses Unix process groups. Web and connector provider interfaces are available without extra features. See [MCP, CodeAct, and connectors](spec/13-mcp-codeact-and-connectors.md).
+Enable `mcp` for Host-bound MCP 2026-07-28 tools, elicitation, tasks, and Skills. The `full` feature includes it. HTTP is available on all supported targets; the built-in stdio transport uses Unix process groups. Enable `codeact` for a Host-supplied restricted runtime and `otel` for Host-bound OpenTelemetry. Web and connector provider interfaces are available without extra features. See [MCP, CodeAct, and connectors](spec/13-mcp-codeact-and-connectors.md).
 
-Enable `prices` for a bundled pricing catalog, or `prices-refresh` for Host-scheduled updates. Both are separate from `full`.
+Enable `prices` for a bundled pricing catalog or `prices-refresh` for Host-scheduled updates. `full` selects the twelve runtime integrations; choose pricing and the deterministic `testing` fixtures separately. See the [facade feature matrix](crates/owlagent/README.md#optional-features).
 
 Read the [English guide](https://owlagent-docs.owlfoundry.org/) or the [Simplified Chinese guide](https://owlagent-docs.owlfoundry.org/zh/).
 
@@ -37,16 +37,16 @@ flowchart TD
     stream --> harness
 ```
 
-| Crate                                                          | Owns                                                                                                                                                          |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories                                                                                          |
-| [`owlagent-prices`](crates/owlagent-prices/)                   | Bundled model pricing catalog and optional live refresh                                                                                                       |
-| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, and provider recovery                                                                                          |
-| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                                                                                                               |
-| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1                                                                                               |
-| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, and multi-mount environments                                                                               |
-| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | Desktop overlay projection and reserved AG-UI 1.0 observer and display boundaries                                                                             |
-| [`owlagent`](crates/owlagent/)                                 | SDK facade with optional `oauth`, `realtime`, `testing`, `envd-client`, `stream-protocol`, `browser`, `docker`, `e2b`, `prices`, `prices-refresh`, and `full` |
+| Crate                                                          | Owns                                                                                             |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| [`owlagent-core`](crates/owlagent-core/)                       | Shared identifiers, messages, usage, valuation, and error categories                             |
+| [`owlagent-prices`](crates/owlagent-prices/)                   | Bundled model pricing catalog and optional live refresh                                          |
+| [`owlagent-model`](crates/owlagent-model/)                     | Model interfaces, profiles, provider adapters, and provider recovery                             |
+| [`owlagent-storage`](crates/owlagent-storage/)                 | State, immutable objects, and memory boundaries                                                  |
+| [`owlagent-envd-client`](crates/owlagent-envd-client/)         | Client boundary for the Environment Interface Protocol (EIP) v1                                  |
+| [`owlagent-harness`](crates/owlagent-harness/)                 | Agent composition, run lifecycle, tools, steering, and multi-mount environments                  |
+| [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | AG-UI 1.0 observation, resumable display folding, and optional desktop overlay or ACP projection |
+| [`owlagent`](crates/owlagent/)                                 | SDK facade and feature forwarding; no optional features enabled by default                       |
 
 ## Design references
 

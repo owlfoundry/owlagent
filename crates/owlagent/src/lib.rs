@@ -4,9 +4,15 @@
 //! CDP tunnel. `envd-client` also enables the Envd environment execution source. `docker`
 //! and `e2b` enable their respective fixed-target execution sources.
 //!
-//! `realtime` enables duplex model sessions and Live Desktop. Combine it with `stream-protocol`
-//! for AG-UI `CUSTOM` desktop overlay projection. `stream-protocol` also exposes the AG-UI
-//! observer and detached display folding. `full` adds model OAuth to the curated integrations.
+//! The default build includes the core, model, storage, and Harness crates. `oauth` adds
+//! model authentication; `mem0` adds a record-memory adapter. `mcp`, `codeact`, and `acp`
+//! select separate tool and delegation boundaries; `otel` exposes Host-bound telemetry.
+//!
+//! `realtime` enables duplex model sessions and Live Desktop. `stream-protocol` exposes
+//! the AG-UI observer and detached display folding, with extra projections when `realtime`
+//! or `acp` is also enabled. `full` selects these integrations, the execution sources,
+//! and browser tools. Select `prices` (bundled catalog), `prices-refresh` (explicit HTTP
+//! refresh), and `testing` (deterministic model and Harness fixtures) separately.
 
 pub use owlagent_core as core;
 #[cfg(feature = "envd-client")]
@@ -21,6 +27,68 @@ pub use owlagent_stream_protocol as stream_protocol;
 
 #[cfg(test)]
 mod tests {
+    // `Into` could accept conversions between different types; this only accepts identity.
+    trait Same<T: ?Sized> {}
+    impl<T: ?Sized> Same<T> for T {}
+
+    fn same<Direct: ?Sized, Facade: ?Sized + Same<Direct>>() {}
+
+    #[test]
+    fn reexports_owning_crate_types_without_wrappers() {
+        same::<owlagent_model::ModelProfile, super::model::ModelProfile>();
+        same::<owlagent_harness::Agent<(), String>, super::harness::Agent<(), String>>();
+        same::<
+            owlagent_storage::reference::InMemoryStateBlobStore,
+            super::storage::reference::InMemoryStateBlobStore,
+        >();
+        #[cfg(feature = "envd-client")]
+        same::<owlagent_envd_client::session::Device, super::envd_client::session::Device>();
+        #[cfg(feature = "stream-protocol")]
+        {
+            same::<
+                owlagent_stream_protocol::HarnessAguiStreamObserver,
+                super::stream_protocol::HarnessAguiStreamObserver,
+            >();
+            same::<
+                owlagent_stream_protocol::display::DisplayFold,
+                super::stream_protocol::display::DisplayFold,
+            >();
+        }
+        #[cfg(feature = "prices")]
+        same::<owlagent_prices::CompileOptions, super::prices::CompileOptions>();
+        #[cfg(feature = "mem0")]
+        same::<
+            owlagent_storage::memory::mem0::Mem0RecordStore,
+            super::storage::memory::mem0::Mem0RecordStore,
+        >();
+        #[cfg(feature = "docker")]
+        same::<
+            owlagent_harness::environment::docker::DockerEnvironmentSource,
+            super::harness::environment::docker::DockerEnvironmentSource,
+        >();
+        #[cfg(feature = "e2b")]
+        same::<
+            owlagent_harness::environment::e2b::E2bEnvironmentSource,
+            super::harness::environment::e2b::E2bEnvironmentSource,
+        >();
+        #[cfg(feature = "mcp")]
+        same::<owlagent_harness::mcp::HttpBinding, super::harness::mcp::HttpBinding>();
+        #[cfg(feature = "codeact")]
+        same::<
+            dyn owlagent_harness::capability::CodeActRuntime,
+            dyn super::harness::capability::CodeActRuntime,
+        >();
+        #[cfg(feature = "acp")]
+        same::<owlagent_harness::subagents::acp::Client, super::harness::subagents::acp::Client>();
+        #[cfg(feature = "otel")]
+        same::<owlagent_harness::otel::OtelConfig, super::harness::otel::OtelConfig>();
+        #[cfg(feature = "testing")]
+        {
+            same::<owlagent_model::testing::ScriptedModel, super::model::testing::ScriptedModel>();
+            same::<owlagent_harness::testing::TestHost, super::harness::testing::TestHost>();
+        }
+    }
+
     #[test]
     fn exposes_shared_identifiers() {
         let thread: owlagent_core::ThreadId = super::core::ThreadId::new("thread-local");

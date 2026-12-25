@@ -75,9 +75,6 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent --features acp
 	cargo check --lib --locked --no-default-features -p owlagent --features acp,stream-protocol
 	cargo check --lib --locked --no-default-features -p owlagent --features acp,browser
-	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features acp -e normal --prefix none) && \
-	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-stream-protocol '; then \
-	    echo 'facade acp must not activate stream-protocol' >&2; exit 1; fi
 	@graph=$$(cargo tree --locked -p owlagent-harness --no-default-features --features acp -e normal --depth 1 --prefix none) && \
 	  if printf '%s\n' "$$graph" | grep -Eq '^reqwest '; then \
 	    echo 'harness acp must not activate its optional reqwest dependency' >&2; exit 1; fi
@@ -91,16 +88,29 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	@graph=$$(cargo tree --locked -p owlagent-prices --no-default-features -e normal --prefix none) && \
 	  if printf '%s\n' "$$graph" | grep -Eq '^(arc-swap|reqwest|tokio|owlagent-harness|owlagent-model|owlagent-storage) '; then \
 	    echo 'owlagent-prices without refresh must stay offline and core-only' >&2; exit 1; fi
-
-rust-test: ## Test workspace and isolated embedding combinations
-	cargo test --workspace --no-default-features --locked
-	cargo test --workspace --all-features --locked
-	cargo test --locked --no-default-features -p owlagent-storage --features mem0
-	cargo test --lib --test realtime --locked --no-default-features -p owlagent-model --features realtime
-	cargo test --locked --no-default-features -p owlagent-prices --features refresh
-	cargo test --locked --no-default-features -p owlagent-harness --features otel --lib --test otel
-	cargo test --locked --no-default-features -p owlagent-stream-protocol --features acp
-	cargo test --locked --no-default-features -p owlagent-stream-protocol --features realtime
+	cargo check --lib --locked --no-default-features -p owlagent --features oauth
+	cargo check --lib --locked --no-default-features -p owlagent --features mcp
+	cargo check --lib --locked --no-default-features -p owlagent --features testing
+	cargo check --lib --locked --no-default-features -p owlagent --features full,prices,testing
+	@set -e; \
+	  graph=$$(cargo tree --locked -p owlagent --no-default-features --target all -e normal --prefix none --format '{p} [{f}]'); \
+	  if printf '%s\n' "$$graph" | grep -Eq '^(owlagent-(envd-client|stream-protocol|prices)|opentelemetry[^ ]*) |^owlagent(-[^ ]+)? .*\[([^]]*,)?(acp|browser|codeact|docker|e2b|envd|mcp|mem0|oauth|otel|realtime|testing)(,|\])'; then \
+	    echo 'default facade must not select optional OwlAgent crates, features, or telemetry' >&2; exit 1; fi; \
+	  for feature in acp realtime; do \
+	    graph=$$(cargo tree --locked -p owlagent --no-default-features --features $$feature --target all -e normal --prefix none --format '{p} [{f}]'); \
+	    if printf '%s\n' "$$graph" | grep -Eq '^owlagent-stream-protocol '; then \
+	      echo "facade $$feature must not activate stream-protocol" >&2; exit 1; fi; \
+	    graph=$$(cargo tree --locked -p owlagent --no-default-features --features $$feature,stream-protocol --target all -e normal --prefix none --format '{p} [{f}]'); \
+	    if ! printf '%s\n' "$$graph" | grep -Eq "^owlagent-stream-protocol .*\[([^]]*,)?$$feature(,|\])"; then \
+	      echo "facade $$feature with stream-protocol must forward $$feature to owlagent-stream-protocol" >&2; exit 1; fi; \
+	  done
+	@set -e; \
+	  full=$$(cargo tree --locked -p owlagent --no-default-features --features full --target all -e normal --prefix depth --format '{p} [{f}]'); \
+	  expanded=$$(cargo tree --locked -p owlagent --no-default-features --features mem0,stream-protocol,envd-client,oauth,realtime,docker,e2b,browser,mcp,codeact,acp,otel --target all -e normal --prefix depth --format '{p} [{f}]'); \
+	  full=$$(printf '%s\n' "$$full" | sed '1s/,full,/,/'); \
+	  if [ "$$full" != "$$expanded" ]; then \
+	    echo 'full must match the explicit twelve-feature normal dependency graph' >&2; \
+	    exit 1; fi
 	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --prefix none --format '{p} [{f}]') && \
 	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-(stream-protocol|envd-client) |^owlagent-harness .*\[([^]]*,)?(browser|envd)(,|\])'; then \
 	    echo 'realtime alone must not activate stream-protocol, browser, or envd' >&2; exit 1; fi
@@ -119,9 +129,21 @@ rust-test: ## Test workspace and isolated embedding combinations
 	  if [ "$$off" != "$$on" ]; then \
 	    echo "$$package/otel must only add the OpenTelemetry API to normal dependencies" >&2; exit 1; fi; \
 	done
-	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features full -e normal --prefix none) && \
+	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features full --target all -e normal --prefix none --format '{p} [{f}]') && \
 	  printf '%s\n' "$$graph" | grep -Eq '^opentelemetry ' && \
 	  ! printf '%s\n' "$$graph" | grep -Eq '^opentelemetry[_-]'
+
+rust-test: ## Test workspace and isolated embedding combinations
+	cargo test --workspace --no-default-features --locked
+	cargo test --workspace --all-features --locked
+	cargo test --locked -p owlagent --no-default-features --test hosted_flow
+	cargo test --locked -p owlagent --no-default-features --features full,prices,testing --test full_host
+	cargo test --locked --no-default-features -p owlagent-storage --features mem0
+	cargo test --lib --test realtime --locked --no-default-features -p owlagent-model --features realtime
+	cargo test --locked --no-default-features -p owlagent-prices --features refresh
+	cargo test --locked --no-default-features -p owlagent-harness --features otel --lib --test otel
+	cargo test --locked --no-default-features -p owlagent-stream-protocol --features acp
+	cargo test --locked --no-default-features -p owlagent-stream-protocol --features realtime
 
 bench: ## Run the lightweight workspace performance benchmarks
 	cargo bench --workspace --all-features --locked

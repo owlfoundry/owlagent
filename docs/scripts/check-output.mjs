@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { glob, readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import mermaid from 'mermaid';
+import { createMarkdownRenderer } from 'vitepress';
 
 const dist = new URL('../.vitepress/dist/', import.meta.url);
 const origin = 'https://owlagent-docs.owlfoundry.org';
@@ -24,15 +28,56 @@ function checkAlternates(links, expected, context) {
   );
 }
 
+const source = new URL('../', import.meta.url);
+const markdown = await createMarkdownRenderer(fileURLToPath(source));
+mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });
+
+const pages = new Map();
+let diagrams = 0;
+for await (const relative of glob('**/*.md', {
+  cwd: fileURLToPath(source),
+  exclude: ['.vitepress', 'node_modules', 'public', 'scripts'],
+})) {
+  const file = relative.replaceAll('\\', '/');
+  const route = '/' + file.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '');
+  assert.ok(!pages.has(route), `Duplicate page route: ${route}`);
+  pages.set(route, file);
+
+  const tokens = markdown.parse(await readFile(new URL(file, source), 'utf8'), {});
+  for (const token of tokens) {
+    if (token.type !== 'fence' || token.info.trim().split(/\s+/, 1)[0] !== 'mermaid') continue;
+    try {
+      await mermaid.parse(token.content);
+      diagrams++;
+    } catch (cause) {
+      throw new Error(`Invalid Mermaid diagram at ${file}:${token.map[0] + 1}`, { cause });
+    }
+  }
+}
+assert.ok(pages.size > 0, 'No documentation page sources found');
+for (const route of pages.keys()) {
+  const counterpart = route.startsWith('/zh/') ? route.slice(3) : `/zh${route}`;
+  assert.ok(pages.has(counterpart), `Missing translated page ${counterpart} for ${route}`);
+}
+
+// VitePress obtains lastmod from history, which has no entry for new pages before their first commit.
+const committed = new Set(execFileSync('git', ['ls-tree', '-rz', '--name-only', 'HEAD', '--', 'docs/'], {
+  cwd: new URL('../', source), encoding: 'utf8',
+}).split('\0'));
+const built = new Map();
 const urls = new Set();
 for (const [, entry] of sitemap.matchAll(/<url>([\s\S]*?)<\/url>/g)) {
   const canonical = entry.match(/<loc>([^<>]+)<\/loc>/)?.[1];
   assert.ok(canonical?.startsWith(`${origin}/`), `Invalid sitemap URL: ${canonical}`);
   assert.ok(!urls.has(canonical), `Duplicate sitemap entry: ${canonical}`);
   urls.add(canonical);
-  assert.match(entry, /<lastmod>[^<>]+<\/lastmod>/, `Missing lastmod for ${canonical}`);
 
-  const route = new URL(canonical).pathname.slice(1);
+  const pathname = new URL(canonical).pathname;
+  assert.ok(pages.has(pathname), `Unexpected sitemap route: ${pathname}`);
+  if (committed.has(`docs/${pages.get(pathname)}`)) {
+    assert.match(entry, /<lastmod>[^<>]+<\/lastmod>/, `Missing lastmod for ${canonical}`);
+  }
+  const route = pathname.slice(1);
   const englishRoute = route.replace(/^zh\//, '');
   const english = `${origin}/${englishRoute}`;
   const chinese = `${origin}/zh/${englishRoute}`;
@@ -41,6 +86,7 @@ for (const [, entry] of sitemap.matchAll(/<url>([\s\S]*?)<\/url>/g)) {
 
   const html = await read(`${route}${route === '' || route.endsWith('/') ? 'index.html' : '.html'}`);
   assert.match(html, route.startsWith('zh/') ? /<html lang="zh-CN"/ : /<html lang="en-US"/);
+  built.set(pathname, html);
   const head = html.match(/<head>([\s\S]*?)<\/head>/)?.[1];
   assert.ok(head, `Missing HTML head for ${canonical}`);
   const links = attributes(head, 'link');
@@ -68,12 +114,26 @@ for (const [, entry] of sitemap.matchAll(/<url>([\s\S]*?)<\/url>/g)) {
     );
   }
 }
-for (const locale of ['', 'zh/']) {
-  for (const page of ['', 'guide/getting-started', 'guide/architecture']) {
-    const url = `${origin}/${locale}${page}`;
-    assert.ok(urls.has(url), `Missing sitemap entry for ${url}`);
+assert.deepEqual(urls, new Set([...pages.keys()].map((route) => new URL(route, origin).href)),
+  'The sitemap must contain exactly the paired documentation pages');
+
+const ids = new Map([...built].map(([route, html]) => [route, new Set(
+  [...html.matchAll(/<[a-z][^>]*\sid="([^"]+)"/g)].map(([, id]) => id),
+)]));
+for (const [from, html] of built) {
+  for (const { href } of attributes(html, 'a')) {
+    if (href === undefined) continue;
+    const target = new URL(href, new URL(from, origin));
+    if (target.origin !== origin) continue;
+    const route = decodeURIComponent(target.pathname)
+      .replace(/(^|\/)index\.html$/, '$1').replace(/\.html$/, '');
+    assert.ok(built.has(route), `Broken internal link on ${from}: ${href}`);
+    if (target.hash) {
+      assert.ok(ids.get(route).has(decodeURIComponent(target.hash.slice(1))),
+        `Broken anchor on ${from}: ${href}`);
+    }
   }
 }
 const notFound = await read('404.html');
 assert.doesNotMatch(notFound, /<link\b[^>]*\brel="canonical"|<link\b[^>]*\bhreflang=|<meta\b[^>]*\bproperty="og:/);
-console.log('Verified bilingual HTML metadata, production sitemap, and robots.txt');
+console.log(`Verified ${pages.size} bilingual pages, internal links and anchors, ${diagrams} Mermaid diagrams, sitemap, and robots.txt`);

@@ -38,5 +38,16 @@ owlagent-harness.workspace = true
 owlagent-stream-protocol = { workspace = true, optional = true }
 owlagent-envd-client = { workspace = true, optional = true }
 
+[dev-dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["net"] }
+
 [lints]
 workspace = true
+
+[[test]]
+name = "full_host"
+required-features = ["full", "prices", "testing"]

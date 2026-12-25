@@ -272,8 +272,12 @@ OWLAGENT_CHROMIUM=/path/to/chromium cargo test --locked --no-default-features \
 Enable `realtime` for Live Desktop over a duplex model session. The Host supplies the display
 share and authorized Environment input route. Browser bindings and desktop grants are separate.
 The facade combination `realtime,stream-protocol` projects `OverlaySnapshot` values to
-`owlagent.desktop.overlay` AG-UI `CUSTOM` events. The general AG-UI observer and display fold
-remain reserved in `owlagent-stream-protocol`.
+`owlagent.desktop.overlay` AG-UI `CUSTOM` events. Use `owlagent-stream-protocol` downstream for AG-UI 1.0 observation and resumable display
+folding. The Harness runs and publishes checkpoints independently of display.
+
+## MCP, CodeAct, and Host providers
+
+Enable `mcp` for `ContextualMcp` and bind an `McpHost` to discover and invoke tools under the selected account. Enable `codeact` for `CodeActCapability` and supply a `CodeActRuntime` for restricted execution and admitted callbacks. The base `web` and `connector` modules expose Host provider interfaces. See the [integration guide](https://owlagent-docs.owlfoundry.org/guide/tools-and-connectors) for bindings and settlement.
 
 ## Model tools and structured output
 
