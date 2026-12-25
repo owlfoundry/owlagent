@@ -249,7 +249,7 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
                 {
                     assert_eq!(parent_run, header.run_id);
                     assert_ne!(header.thread_id, child.thread_id);
-                    if *observation == HarnessObservation::RunStarted {
+                    if matches!(*observation, HarnessObservation::ChildStarted { .. }) {
                         assert!(child_ids.insert(child.thread_id.clone()));
                     }
                     if matches!(*observation, HarnessObservation::ChildFinished { .. }) {

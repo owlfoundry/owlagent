@@ -225,7 +225,14 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
         ..Default::default()
     };
     let (events, result) = drain(agent.stream((), input(), bindings, overrides)).await;
-    assert_eq!(events, [HarnessObservation::RunStarted]);
+    assert_eq!(
+        events,
+        [
+            HarnessObservation::RunStarted,
+            HarnessObservation::StepStarted { ordinal: 0 },
+            HarnessObservation::StepFinished { ordinal: 0 }
+        ]
+    );
     assert_eq!(failed(&result).code, "usage_limit_exceeded");
     assert_eq!(result.usage, owlagent_harness::run::BudgetUsage::default());
     assert_eq!(host.evidence().admissions.len(), 0);
@@ -234,7 +241,14 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
     host.reject_admission(true);
     let (events, result) =
         drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
-    assert_eq!(events, [HarnessObservation::RunStarted]);
+    assert_eq!(
+        events,
+        [
+            HarnessObservation::RunStarted,
+            HarnessObservation::StepStarted { ordinal: 0 },
+            HarnessObservation::StepFinished { ordinal: 0 }
+        ]
+    );
     assert_eq!(failed(&result).code, "model_call_check_failed");
     assert_eq!(host.evidence().admissions.len(), 1);
     assert_eq!(host.evidence().offers.len(), 0);
@@ -422,10 +436,18 @@ async fn failed_entry_only_unwinds_successfully_entered_owners() {
         ))
         .await;
         assert_eq!(failed(&result).code, phase);
-        assert_eq!(
-            events.len(),
-            usize::from(matches!(phase, "step_enter" | "attempt_enter"))
-        );
+        if matches!(phase, "step_enter" | "attempt_enter") {
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    HarnessObservation::RunStarted,
+                    HarnessObservation::StepStarted { ordinal: 0 },
+                    HarnessObservation::StepFinished { ordinal: 0 }
+                ]
+            ));
+        } else {
+            assert_eq!(events, []);
+        }
         assert_eq!(host.evidence().admissions.len(), 0);
         let log = a.log.lock().unwrap();
         if phase != "bind" {
@@ -845,6 +867,9 @@ async fn cancellation_in_the_provider_poll_keeps_the_final_usage_update() {
 
 // After consuming RunStarted, ModelRequest occupies one of the 16 queue slots.
 // The 16th text delta is pulled but cannot be enqueued without another consumer poll.
+// The unread queue starts with STEP, request and text-part start frames.
+const BLOCKED_DELTAS: usize = 14;
+
 fn backpressured_model(
     complete_replacement: bool,
 ) -> (FunctionModel, Arc<tokio::sync::Notify>, Arc<AtomicUsize>) {
@@ -875,7 +900,7 @@ fn backpressured_model(
                 kind: PartKind::Text,
             })
             .chain((0..256).map(move |_| {
-                if count.fetch_add(1, Ordering::SeqCst) == 15 {
+                if count.fetch_add(1, Ordering::SeqCst) + 1 == BLOCKED_DELTAS {
                     notify.notify_one();
                 }
                 ProviderEvent::PartDelta {
@@ -908,8 +933,10 @@ async fn dropping_a_blocked_stream_detaches_usage_and_cleans_up_without_its_cons
             ..
         })
     ));
-    blocked.notified().await;
-    assert_eq!(pulls.load(Ordering::SeqCst), 16);
+    tokio::time::timeout(Duration::from_secs(1), blocked.notified())
+        .await
+        .unwrap();
+    assert_eq!(pulls.load(Ordering::SeqCst), BLOCKED_DELTAS);
     assert_eq!(host.evidence().offers.len(), 0);
     drop(stream);
     host.wait_for_reports(1).await;
@@ -1544,8 +1571,10 @@ async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
             ..
         })
     ));
-    blocked.notified().await;
-    assert_eq!(pulls.load(Ordering::SeqCst), 16);
+    tokio::time::timeout(Duration::from_secs(1), blocked.notified())
+        .await
+        .unwrap();
+    assert_eq!(pulls.load(Ordering::SeqCst), BLOCKED_DELTAS);
     let handle = stream.steering();
     let offer = steering::offer("full-queue", HandoffMode::Queued);
     let guard_calls = AtomicUsize::new(0);

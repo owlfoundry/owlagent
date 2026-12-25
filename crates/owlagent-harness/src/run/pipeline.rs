@@ -286,10 +286,7 @@ impl RunDriver {
                 };
                 let wait = Arc::new(crate::capability::browser::BrowserWaitSlot::new(
                     self.browser_observations.0.clone(),
-                    outer.provider_call_id.as_ref().map_or_else(
-                        || format!("{}:{}", call.response_id.as_str(), call.ordinal),
-                        ToString::to_string,
-                    ),
+                    call.clone(),
                 ));
                 let declaration = &candidate.tool.declaration;
                 let export = live

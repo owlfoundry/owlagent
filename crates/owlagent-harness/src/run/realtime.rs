@@ -64,6 +64,9 @@ pub enum LiveOutput {
     Text { part: OutputPart, text: String },
     Audio { part: OutputPart, pcm16: Bytes },
     Transcript { part: OutputPart, text: String },
+    TextFinal { part: OutputPart, text: String },
+    TranscriptFinal { part: OutputPart, text: String },
+    AudioFinal { part: OutputPart },
 }
 
 /// Poll this stream while issuing input through its separate handle. The Run result uses
@@ -1131,8 +1134,11 @@ impl RunDriver {
             return Ok(());
         }
         if !response.parts.is_empty() {
-            self.memory.accept();
+            self.memory.accept(&response.id);
+            self.observe_accepted_calls(&response, &active.surface)
+                .await;
             self.append_accepted_response(response, &batch);
+            self.emit_memory().await;
         }
         self.emit(
             HarnessObservation::ModelResponse {
@@ -1305,12 +1311,20 @@ impl Active {
                 });
                 None
             }
-            RealtimeEvent::TextDone { part, text }
-            | RealtimeEvent::TranscriptDone { part, text }
+            RealtimeEvent::TextDone { part, text } if part.response == self.binding.response => {
+                self.parts
+                    .push(ResponsePart::Content(Content::Text(text.clone())));
+                Some(LiveOutput::TextFinal { part, text })
+            }
+            RealtimeEvent::TranscriptDone { part, text }
                 if part.response == self.binding.response =>
             {
-                self.parts.push(ResponsePart::Content(Content::Text(text)));
-                None
+                self.parts
+                    .push(ResponsePart::Content(Content::Text(text.clone())));
+                Some(LiveOutput::TranscriptFinal { part, text })
+            }
+            RealtimeEvent::AudioDone(part) if part.response == self.binding.response => {
+                Some(LiveOutput::AudioFinal { part })
             }
             RealtimeEvent::TextDelta { part, text } if part.response == self.binding.response => {
                 Some(LiveOutput::Text { part, text })

@@ -42,6 +42,7 @@ cargo test --workspace --all-features --locked
 - **`owlagent-model`**：路由绑定的 `ModelProfile` 与 `ProviderCatalog`、规范化请求投影 `prepare`、拉取式 `ModelStream`、OpenAI Responses（HTTP/WebSocket）与 Chat Completions、Anthropic Messages、Google GenerateContent（GLA 与 Vertex）、回退与自愈包装、可选的 `oauth` 令牌刷新轮转、可选的 `realtime` 全双工会话，以及 `testing` 测试模型。
 - **`owlagent-envd-client`**：覆盖 HTTP、WebSocket 与 stdio 传输的 EIP v1 客户端，内置 schema 校验与有界流式传输。
 - **`owlagent-harness`**：`HarnessBuilder` 与 `Agent` 组合、能力生命周期、`RunDriver` 与 `HarnessRunStream`、用量恢复与上报、`BoundarySink` 检查点/恢复/分叉/撤回/压缩、工具注册/权限/风控评审/对象引用/延迟审批与外部工具/`ThreadOrdering`、严格运行中干预（Immediate Steering），以及 `testing` 测试宿主。
+- **`owlagent-stream-protocol`**：AG-UI 1.0 类型、Harness 公开事件投影、流校验和自定义事件分片。
 
 ## 待实现边界
 
@@ -49,6 +50,5 @@ cargo test --workspace --all-features --locked
 
 - `owlagent-storage::memory`（`FileMemoryStore` 与 `RecordMemoryStore`）
 - `owlagent-harness::subagents`（子运行与子智能体快照）
-- `owlagent-stream-protocol` AG-UI 1.0 观察器与增量展示投影
 
 阅读[架构](architecture.md)，了解八个 crate 的职责划分。

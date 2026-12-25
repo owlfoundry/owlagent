@@ -109,7 +109,8 @@ pub(super) struct RunDriver {
     pub(super) usage_start: u64,
     continuation_usage: Option<(ContributionKey, Usage)>,
     pub(super) continuation_accounting: bool,
-    pub(super) public_parts: BTreeMap<owlagent_model::PartId, bool>,
+    pub(super) public_parts: BTreeMap<owlagent_model::PartId, super::generation::PublicPart>,
+    pub(super) observed_calls: BTreeSet<CallKey>,
 }
 
 impl RunDriver {
@@ -203,6 +204,7 @@ impl RunDriver {
             continuation_usage: None,
             continuation_accounting: false,
             public_parts: BTreeMap::new(),
+            observed_calls: BTreeSet::new(),
         }
     }
 
@@ -501,7 +503,10 @@ impl RunDriver {
         self.restore_observations = patch_observations;
         self.children.replace(state.children);
         self.companions = state.companions;
-        if let Some(deferred) = state.deferred {
+        if let Some(mut deferred) = state.deferred {
+            deferred
+                .origin_run
+                .get_or_insert_with(|| request.cut.run_id().clone());
             self.step_ordinal = deferred.ordinal;
             self.next_reason = deferred.reason.into();
             self.deferred = Some(deferred);
@@ -534,7 +539,19 @@ impl RunDriver {
             self.displayed = self.usage_start;
             self.reporting.uncertain = uncertain;
             self.continuation_usage = original;
-            self.public_parts = public_parts;
+            self.public_parts = public_parts
+                .into_iter()
+                .map(|(id, emitted)| {
+                    (
+                        id,
+                        super::generation::PublicPart {
+                            kind: super::PublicPartKind::Text,
+                            emitted,
+                            opened_here: false,
+                        },
+                    )
+                })
+                .collect();
         }
         if self.pending_native.is_none()
             && suspension.is_none()
@@ -764,6 +781,16 @@ impl RunDriver {
                 reason: self.next_reason,
                 disposition: None,
             };
+            let observed_step = self.started;
+            if observed_step {
+                self.emit(
+                    HarnessObservation::StepStarted {
+                        ordinal: u64::from(self.step_ordinal),
+                    },
+                    true,
+                )
+                .await;
+            }
             let mut entered = 0;
             let issue_base = self.issues.len();
             let result = match run.hooks(Entry::Step(&step), Some(&mut entered)).await {
@@ -780,6 +807,15 @@ impl RunDriver {
                 Some(self.disposition(result.as_ref().err().map(StepFailure::failure)));
             run.unwind(Exit::Step(&step), entered, &mut self.issues)
                 .await;
+            if observed_step {
+                self.emit(
+                    HarnessObservation::StepFinished {
+                        ordinal: u64::from(self.step_ordinal),
+                    },
+                    true,
+                )
+                .await;
+            }
             let reason = match result {
                 Err(StepFailure::Run(error)) => return Err(error),
                 Err(StepFailure::Model(failed)) => {
@@ -1146,7 +1182,12 @@ impl RunDriver {
                 self.history_evidence = Some(restore::suspension_tail(
                     &self.identity.history,
                     &suspension,
-                    std::mem::take(&mut self.public_parts),
+                    std::mem::take(&mut self.public_parts)
+                        .into_iter()
+                        .filter_map(|(id, part)| {
+                            (part.kind == super::PublicPartKind::Text).then_some((id, part.emitted))
+                        })
+                        .collect(),
                     restore::SuspendedRoutes {
                         digest: surface.route_digest(),
                         reason: checkpoint_reason(self.next_reason),
@@ -1424,7 +1465,8 @@ impl RunDriver {
                     Err(error) => Err(error),
                 };
                 if saved.is_ok() {
-                    self.commit_native_response(run.live(), response, &batch);
+                    self.commit_native_response(run.live(), response, &batch, surface)
+                        .await;
                 }
                 saved
             }
@@ -1438,6 +1480,9 @@ impl RunDriver {
                 self.append_interrupted_candidate(&candidate);
             }
         }
+        if decision.is_ok() {
+            self.emit_memory().await;
+        }
         self.emit(
             HarnessObservation::ModelResponse {
                 response: candidate.id.clone(),
@@ -1447,7 +1492,6 @@ impl RunDriver {
         )
         .await;
         decision?;
-        self.emit_memory().await;
         Ok(GenerationEnd::Complete(candidate, native_observed))
     }
 
@@ -1472,17 +1516,19 @@ impl RunDriver {
         self.save_native_images(run.live(), run.state(), &pending.call, &mut response)
             .await?;
         let parts = response.parts.clone();
-        self.commit_native_response(run.live(), response, &batch);
+        self.commit_native_response(run.live(), response, &batch, &surface)
+            .await;
         self.emit_memory().await;
         self.finish_response(run, &surface, &output, &parts, issue_base)
             .await
     }
 
-    fn commit_native_response(
+    async fn commit_native_response(
         &mut self,
         live: &LiveRun,
         response: ModelResponse,
         batch: &CallBatch,
+        surface: &PreparedSurface,
     ) {
         self.pending_native = None;
         self.extensions
@@ -1501,7 +1547,8 @@ impl RunDriver {
         {
             self.media.accepted_at = Some((response.id.clone(), OffsetDateTime::now_utc()));
         }
-        self.memory.accept();
+        self.memory.accept(&response.id);
+        self.observe_accepted_calls(&response, surface).await;
         self.append_accepted_response(response, batch);
     }
 
@@ -2046,10 +2093,16 @@ impl RunDriver {
     #[cfg(feature = "browser")]
     pub(super) fn emit_browser_observation(&mut self, observation: HarnessObservation) {
         let mut state = self.delivery.state();
-        if state.tail.is_empty()
-            && !self.cancellation.is_cancelled()
-            && let Ok(permit) = self.delivery.tx.try_reserve()
-        {
+        if self.cancellation.is_cancelled() {
+            return;
+        }
+        // A pending durable reply must keep its order, but need not block a live notice
+        // when the receiver has room for both.
+        while let Ok(permit) = self.delivery.tx.try_reserve() {
+            if let Some(buffered) = state.tail.pop_front() {
+                permit.send(buffered);
+                continue;
+            }
             permit.send((
                 header(
                     &self.identity,
@@ -2058,6 +2111,16 @@ impl RunDriver {
                 ),
                 observation,
             ));
+            break;
+        }
+    }
+
+    pub(super) fn enqueue_reply(&mut self, reply: &owlagent_core::CallReply) {
+        if self.observed_calls.remove(reply.call()) {
+            self.delivery.enqueue(
+                HarnessObservation::CallReplied(Box::new(reply.into())),
+                OffsetDateTime::now_utc(),
+            );
         }
     }
 

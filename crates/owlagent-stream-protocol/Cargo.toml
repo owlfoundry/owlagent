@@ -11,12 +11,26 @@ keywords = ["agent", "ag-ui", "streaming"]
 categories = ["encoding"]
 
 [features]
+default = []
 acp = ["owlagent-harness/acp"]
 realtime = ["owlagent-harness/realtime"]
 
 [dependencies]
+json-patch = { version = "6", default-features = false }
 owlagent-core.workspace = true
-owlagent-harness = { workspace = true, optional = true }
+owlagent-harness.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+insta.workspace = true
+jsonschema = { version = "0.67", default-features = false }
+owlagent-harness = { workspace = true, features = ["browser", "testing"] }
+owlagent-model = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

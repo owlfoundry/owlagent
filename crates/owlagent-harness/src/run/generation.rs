@@ -124,7 +124,142 @@ impl GenerationAdmission for TracedAdmission<'_> {
     }
 }
 
+pub(super) struct PublicPart {
+    pub(super) kind: super::PublicPartKind,
+    pub(super) emitted: bool,
+    pub(super) opened_here: bool,
+}
+
 impl RunDriver {
+    async fn observe_public_part(
+        &mut self,
+        binding: &GenerationBinding,
+        parts: &mut BTreeMap<owlagent_model::PartId, PublicPart>,
+        event: &ModelStreamEvent,
+    ) {
+        use super::{ModelPartKey, PublicPartKind};
+        let key = |part| ModelPartKey {
+            attempt: binding.attempt.clone(),
+            response: binding.response.clone(),
+            part,
+        };
+        match event {
+            ModelStreamEvent::PartStart { id, kind } => {
+                let kind = match kind {
+                    PartKind::Text => PublicPartKind::Text,
+                    PartKind::ReasoningSummary { .. } => PublicPartKind::Reasoning,
+                    PartKind::FunctionCall { .. } | PartKind::OutputCall { .. } => {
+                        PublicPartKind::ToolArguments
+                    }
+                    _ => return,
+                };
+                parts.insert(
+                    *id,
+                    PublicPart {
+                        kind,
+                        emitted: false,
+                        opened_here: true,
+                    },
+                );
+                self.emit(
+                    HarnessObservation::ModelPartStarted {
+                        key: key(*id),
+                        kind,
+                    },
+                    true,
+                )
+                .await;
+            }
+            ModelStreamEvent::PartDelta { id, delta } => {
+                let Some(part) = parts.get_mut(id) else {
+                    return;
+                };
+                match (part.kind, delta) {
+                    (PublicPartKind::Text | PublicPartKind::Reasoning, PartDelta::Text(delta)) => {
+                        part.emitted = true;
+                        part.opened_here = true;
+                        self.emit_public_delta(key(*id), part.kind, delta.clone())
+                            .await;
+                    }
+                    (PublicPartKind::ToolArguments, PartDelta::Arguments(delta)) => {
+                        part.emitted = true;
+                        part.opened_here = true;
+                        self.emit_argument_progress(key(*id), delta.len()).await;
+                    }
+                    _ => (),
+                }
+            }
+            ModelStreamEvent::PartEnd { id, value } => {
+                let Some(mut part) = parts.remove(id) else {
+                    return;
+                };
+                if !part.emitted {
+                    match (part.kind, value) {
+                        (
+                            PublicPartKind::Text | PublicPartKind::Reasoning,
+                            Some(PartValue::Text(text)),
+                        ) => {
+                            self.emit_public_delta(key(*id), part.kind, text.clone())
+                                .await;
+                            part.opened_here = true;
+                        }
+                        (PublicPartKind::ToolArguments, Some(PartValue::Arguments(text))) => {
+                            self.emit_argument_progress(key(*id), text.len()).await;
+                        }
+                        _ => (),
+                    }
+                }
+                // A restored part can finish without publishing anything in this Run.
+                if part.opened_here {
+                    self.emit(
+                        HarnessObservation::ModelPartFinished { key: key(*id) },
+                        true,
+                    )
+                    .await;
+                }
+            }
+            _ => (),
+        }
+    }
+
+    async fn emit_argument_progress(&mut self, key: super::ModelPartKey, bytes: usize) {
+        self.emit(
+            HarnessObservation::ToolArgumentsProgress { key, bytes },
+            true,
+        )
+        .await;
+    }
+
+    async fn emit_public_delta(
+        &mut self,
+        key: super::ModelPartKey,
+        kind: super::PublicPartKind,
+        delta: String,
+    ) {
+        let observation = if kind == super::PublicPartKind::Text {
+            HarnessObservation::ModelTextDelta {
+                attempt: key.attempt,
+                response: key.response,
+                part: key.part,
+                text: delta,
+            }
+        } else {
+            HarnessObservation::ModelPartDelta { key, delta }
+        };
+        self.emit(observation, true).await;
+    }
+
+    async fn finish_public_attempt(&mut self, binding: &GenerationBinding) {
+        self.emit(
+            HarnessObservation::ModelAttemptFinished {
+                attempt: binding.attempt.clone(),
+                response: binding.response.clone(),
+            },
+            true,
+        )
+        .await;
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "one shared primary and review generation path"
@@ -152,19 +287,18 @@ impl RunDriver {
         } else if !run.model_authorized() {
             return Err(crate::usage::usage_resume_required());
         }
-        let result = self
-            .dispatch(
-                run,
-                &binding,
-                reason,
-                path,
-                prepared,
-                context,
-                purpose,
-                #[cfg(feature = "otel")]
-                parent_span,
-            )
-            .await;
+        let result = Box::pin(self.dispatch(
+            run,
+            &binding,
+            reason,
+            path,
+            prepared,
+            context,
+            purpose,
+            #[cfg(feature = "otel")]
+            parent_span,
+        ))
+        .await;
         if !matches!(result, Ok(GenerationEnd::Suspended(_))) {
             let mut ledger = self.recovery.lock();
             let unresolved = ledger
@@ -447,53 +581,21 @@ impl RunDriver {
                 Err(error) => {
                     self.retain_unfenced(&expected);
                     self.model_cleanup(drain_failure());
-                    let mut ledger = recovery.lock();
-                    ledger.pending.accounting_gap = ledger.pending.provisional.take();
+                    {
+                        let mut ledger = recovery.lock();
+                        ledger.pending.accounting_gap = ledger.pending.provisional.take();
+                    }
+                    if primary {
+                        self.finish_public_attempt(binding).await;
+                    }
                     return Err(error);
                 }
             };
+            if primary {
+                self.observe_public_part(binding, &mut public_parts, &event)
+                    .await;
+            }
             let (usage_observed, metadata_changed) = match event {
-                ModelStreamEvent::PartStart {
-                    id,
-                    kind: PartKind::Text,
-                } if primary => {
-                    public_parts.insert(id, false);
-                    (false, false)
-                }
-                ModelStreamEvent::PartDelta {
-                    id,
-                    delta: PartDelta::Text(text),
-                } if primary => {
-                    if let Some(emitted) = public_parts.get_mut(&id) {
-                        *emitted = true;
-                        self.emit(
-                            HarnessObservation::ModelTextDelta {
-                                attempt: binding.attempt.clone(),
-                                part: id,
-                                text,
-                            },
-                            false,
-                        )
-                        .await;
-                    }
-                    (false, false)
-                }
-                ModelStreamEvent::PartEnd { id, value } if primary => {
-                    if public_parts.remove(&id) == Some(false)
-                        && let Some(PartValue::Text(text)) = value
-                    {
-                        self.emit(
-                            HarnessObservation::ModelTextDelta {
-                                attempt: binding.attempt.clone(),
-                                part: id,
-                                text,
-                            },
-                            false,
-                        )
-                        .await;
-                    }
-                    (false, false)
-                }
                 ModelStreamEvent::Usage(_) => (true, false),
                 ModelStreamEvent::Metadata { update, usage, .. } => {
                     // The Model has sanitized and applied this frame. Native effects remain
@@ -587,6 +689,9 @@ impl RunDriver {
                 },
             )
         };
+        if primary && !suspended {
+            self.finish_public_attempt(binding).await;
+        }
         match outcome.disposition {
             StreamDisposition::Completed(candidate) => {
                 final_record?;

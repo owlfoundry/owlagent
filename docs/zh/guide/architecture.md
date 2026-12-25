@@ -5,7 +5,7 @@ description: 查看八个 crate 的依赖图，了解执行框架、存储、远
 
 # 架构
 
-OwlAgent 将进程内的智能体执行与宿主负责的策略、凭据和持久化分离。核心类型、状态、对象与记忆存储、模型适配、EIP v1 客户端、多挂载执行（Direct Local 与可选的 Envd、Docker 和 E2B）、浏览器工具与 Live Desktop 已实现。子智能体以及通用 AG-UI 观察器和展示投影仍待实现。
+OwlAgent 将进程内的智能体执行与宿主负责的策略、凭据和持久化分离。核心类型、状态、对象与记忆存储、模型适配、EIP v1 客户端、多挂载执行（Direct Local 与可选的 Envd、Docker 和 E2B）、浏览器工具与 Live Desktop 已实现。流协议可将 Harness 的公开观察事件转换为 AG-UI 1.0。
 
 ## Crate 依赖
 
@@ -40,7 +40,7 @@ flowchart TD
 - **存储层（`owlagent-storage`）**：划分 `StateBlobStore`（私有续跑状态）、`ObjectStore`（不可变对象与 `owlagent-object://obj_*` 引用）、`FileMemoryStore`（带版本的文件树）和 `RecordMemoryStore`（可搜索的记录集合）；生产持久化由宿主提供。
 - **远程环境（`owlagent-envd-client`）**：实现基于 HTTP、WebSocket 与 stdio 的 EIP v1 客户端。`owlagent-harness::environment` 提供多挂载路由，内置 Direct Local 执行，支持对已有 Docker 容器和 E2B 沙箱启用原生执行，启用 `envd` 后可通过 `Envd` 执行源在获授权的 EIP v1 Session 中执行操作。
 - **执行框架（`owlagent-harness`）**：负责智能体组合、能力生命周期、运行循环、用量恢复、`BoundarySink` 检查点与压缩、工具权限/风控评审/延迟执行/`ThreadOrdering` 以及严格运行中干预。宿主负责准入、凭据、持久化与应用策略。启用 `browser` 后可绑定宿主授权的 CDP 浏览器目录，与 `envd` 同时启用时可接入 CDP 隧道。`realtime` 将 Live Desktop 接入双工模型会话，桌面输入由单独授权的 Environment 执行。
-- **流协议（`owlagent-stream-protocol`）**：启用 `realtime` 后可将 `OverlaySnapshot` 投影为 AG-UI `CUSTOM` 事件 `owlagent.desktop.overlay`。通用 AG-UI 1.0 观察器和展示投影仍待实现。该 crate 位于执行框架的下游，事件由宿主交付。
+- **流协议（`owlagent-stream-protocol`）**：将 Harness Run 及其内联子智能体的公开观察事件转换为 AG-UI 1.0。宿主负责交付事件，并将持久帧和工具调用关联一同记入日志。恢复延迟工具调用时，调用 `with_prior_calls` 传入原先尚未应答的关联，结果便会沿用接收方已看到的调用 ID。
 - **入口门面（`owlagent`）**：重导出核心 crate，提供可选 feature `oauth`、`realtime`、`testing`、`envd-client`、`stream-protocol`、`browser`、`docker`、`e2b` 和 `mem0`。`full` 一并启用以上集成，`testing` 除外。离线价格目录 `prices` 和宿主调度的 HTTPS 刷新 `prices-refresh` 需单独启用。
 
 完整的基线契约见[架构规范](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md)。

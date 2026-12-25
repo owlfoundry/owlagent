@@ -1,6 +1,6 @@
 use owlagent_core::{
-    CanonicalHistory, Content, InputKey, ModelAttemptId, ModelCallId, ResponseId, RunId, ThreadId,
-    UsageSnapshot,
+    CallArguments, CallDisposition, CallKey, CanonicalHistory, Content, InputKey, ModelAttemptId,
+    ModelCallId, ObjectRef, ResponseId, RunId, ThreadId, UsageSnapshot,
 };
 use owlagent_model::{NewGenerationReason, Transport};
 use time::OffsetDateTime;
@@ -26,6 +26,86 @@ pub struct EventHeader {
     pub occurred_at: OffsetDateTime,
 }
 
+/// Identity of a provisional provider part; provider call labels never identify canonical slots.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ModelPartKey {
+    pub attempt: ModelAttemptId,
+    pub response: ResponseId,
+    pub part: owlagent_model::PartId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicPartKind {
+    Text,
+    Reasoning,
+    ToolArguments,
+}
+
+/// The advertised delivery path, separate from approval, actual replies and execution state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicCallRoute {
+    Harness,
+    Output,
+    Frontend,
+    BlockingExternal,
+    RetainedExternal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicCall {
+    pub key: CallKey,
+    pub name: String,
+    pub arguments: Option<CallArguments>,
+    pub route: PublicCallRoute,
+}
+
+/// Displayable reply material. Never carries inline media bytes or storage locators.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PublicResultPart {
+    Text(String),
+    Structured(serde_json::Value),
+    Object(ObjectRef),
+    ImageOmitted,
+    MediaOmitted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicReply {
+    pub call: CallKey,
+    pub disposition: Option<CallDisposition>,
+    pub content: Vec<PublicResultPart>,
+}
+
+impl From<&owlagent_core::CallReply> for PublicReply {
+    fn from(reply: &owlagent_core::CallReply) -> Self {
+        let (disposition, content) = match reply {
+            owlagent_core::CallReply::Return(part) => {
+                (Some(part.disposition.clone()), &part.content)
+            }
+            owlagent_core::CallReply::Retry { content, .. } => (None, content),
+        };
+        Self {
+            call: reply.call().clone(),
+            disposition,
+            content: content
+                .iter()
+                .map(|part| match part {
+                    Content::Text(text)
+                    | Content::Speech {
+                        transcript: text, ..
+                    } => PublicResultPart::Text(text.clone()),
+                    Content::Structured { value, .. } => {
+                        PublicResultPart::Structured(value.clone())
+                    }
+                    Content::Object(reference) => PublicResultPart::Object(reference.clone()),
+                    Content::Image { .. } => PublicResultPart::ImageOmitted,
+                    _ => PublicResultPart::MediaOmitted,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Safe observations. Canonical replay parts and provider payload metadata stay in the driver.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HarnessObservation {
@@ -35,6 +115,14 @@ pub enum HarnessObservation {
         parent_run: RunId,
         header: EventHeader,
         observation: Box<HarnessObservation>,
+    },
+    ChildStarted {
+        name: String,
+    },
+    ChildPrestartFailed {
+        name: String,
+        disposition: Box<super::RunDisposition>,
+        execution_obligations: Vec<crate::tools::ExecutionObligation>,
     },
     ChildFinished {
         disposition: super::RunDisposition,
@@ -46,11 +134,48 @@ pub enum HarnessObservation {
         call_id: ModelCallId,
         transport: Option<Transport>,
     },
+    StepStarted {
+        ordinal: u64,
+    },
+    StepFinished {
+        ordinal: u64,
+    },
+    ModelPartStarted {
+        key: ModelPartKey,
+        kind: PublicPartKind,
+    },
     ModelTextDelta {
         attempt: ModelAttemptId,
+        response: ResponseId,
         part: owlagent_model::PartId,
         text: String,
     },
+    ModelPartDelta {
+        key: ModelPartKey,
+        delta: String,
+    },
+    ToolArgumentsProgress {
+        key: ModelPartKey,
+        bytes: usize,
+    },
+    ModelPartFinished {
+        key: ModelPartKey,
+    },
+    ModelAttemptFinished {
+        attempt: ModelAttemptId,
+        response: ResponseId,
+    },
+    CallsAccepted {
+        response: ResponseId,
+        calls: Vec<PublicCall>,
+    },
+    /// Unanswered calls from the authenticated deferred cut, before settlement.
+    DeferredCallsResumed {
+        origin_run: RunId,
+        response: ResponseId,
+        calls: Vec<PublicCall>,
+    },
+    CallReplied(Box<PublicReply>),
     ModelResponse {
         response: ResponseId,
         accepted: bool,
@@ -62,10 +187,12 @@ pub enum HarnessObservation {
         delay: std::time::Duration,
     },
     MemoryContext {
+        response: ResponseId,
         mounts: Vec<MemoryDelivery>,
         truncated: bool,
     },
     MemoryRecall {
+        response: ResponseId,
         mounts: Vec<MemoryDelivery>,
         truncated: bool,
     },
@@ -83,7 +210,7 @@ pub enum HarnessObservation {
     LiveOutput(crate::realtime::LiveOutput),
     BrowserHumanControl {
         browser_key: String,
-        tool_call_id: String,
+        call: CallKey,
         phase: BrowserHumanControlPhase,
     },
 }

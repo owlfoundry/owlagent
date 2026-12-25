@@ -405,15 +405,15 @@ async fn prepare_objects(
 pub(crate) struct BrowserWaitSlot {
     registration: Arc<Mutex<Option<WaitRegistration>>>,
     sender: mpsc::Sender<HarnessObservation>,
-    tool_call_id: String,
+    call: owlagent_core::CallKey,
 }
 
 impl BrowserWaitSlot {
-    pub fn new(sender: mpsc::Sender<HarnessObservation>, tool_call_id: String) -> Self {
+    pub fn new(sender: mpsc::Sender<HarnessObservation>, call: owlagent_core::CallKey) -> Self {
         Self {
             registration: Arc::default(),
             sender,
-            tool_call_id,
+            call,
         }
     }
 
@@ -461,7 +461,7 @@ impl BrowserWait for BrowserWaitSlot {
             };
             permit.send(HarnessObservation::BrowserHumanControl {
                 browser_key: key.into(),
-                tool_call_id: self.tool_call_id.clone(),
+                call: self.call.clone(),
                 phase,
             });
         }

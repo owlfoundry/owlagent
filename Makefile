@@ -48,7 +48,12 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,codeact
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features codeact,mcp
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features acp
+	cargo check --lib --locked --no-default-features -p owlagent-stream-protocol
 	cargo check --lib --locked --no-default-features -p owlagent-stream-protocol --features acp
+	cargo check --lib --locked --no-default-features -p owlagent-stream-protocol --features realtime
+	cargo check --lib --locked --all-features -p owlagent-stream-protocol
+	cargo check --lib --locked --no-default-features -p owlagent --features stream-protocol
+	cargo check --lib --locked --no-default-features -p owlagent --features acp,realtime,stream-protocol
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features otel
@@ -90,32 +95,12 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --workspace --no-default-features --locked
 	cargo test --workspace --all-features --locked
-	cargo test --locked --no-default-features -p owlagent-storage
 	cargo test --locked --no-default-features -p owlagent-storage --features mem0
 	cargo test --lib --test realtime --locked --no-default-features -p owlagent-model --features realtime
-	cargo test --lib --locked --no-default-features -p owlagent-envd-client
-	cargo test --lib --locked --no-default-features -p owlagent-harness
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features mcp
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features acp
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features envd
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features realtime
-	cargo test --locked --no-default-features -p owlagent-harness --features otel --lib --test otel --test tools
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser,envd
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features docker
-	cargo test --lib --locked --no-default-features -p owlagent-harness --features e2b
-	cargo test --lib --locked --no-default-features -p owlagent
-	cargo test --lib --locked --no-default-features -p owlagent --features browser
-	cargo test --lib --locked --no-default-features -p owlagent --features envd-client
-	cargo test --lib --locked --no-default-features -p owlagent --features realtime
-	cargo test --lib --locked --no-default-features -p owlagent --features otel
-	cargo test --lib --locked --no-default-features -p owlagent --features browser,envd-client
-	cargo test --lib --locked --no-default-features -p owlagent --features realtime,stream-protocol
-	cargo test --lib --locked --no-default-features -p owlagent --features full
-	cargo test --locked --no-default-features -p owlagent-prices
 	cargo test --locked --no-default-features -p owlagent-prices --features refresh
-	cargo test --lib --locked --no-default-features -p owlagent --features prices
-	cargo test --lib --locked --no-default-features -p owlagent --features prices-refresh
+	cargo test --locked --no-default-features -p owlagent-harness --features otel --lib --test otel
+	cargo test --locked --no-default-features -p owlagent-stream-protocol --features acp
+	cargo test --locked --no-default-features -p owlagent-stream-protocol --features realtime
 	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --prefix none --format '{p} [{f}]') && \
 	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-(stream-protocol|envd-client) |^owlagent-harness .*\[([^]]*,)?(browser|envd)(,|\])'; then \
 	    echo 'realtime alone must not activate stream-protocol, browser, or envd' >&2; exit 1; fi

@@ -1,0 +1,62 @@
+---
+source: crates/owlagent-stream-protocol/tests/wire.rs
+expression: "[&events[0], &events[1], &events[13], &events[30]]"
+---
+[
+  {
+    "type": "RUN_STARTED",
+    "threadId": "t",
+    "runId": "r",
+    "protocolVersion": "1.0"
+  },
+  {
+    "type": "RUN_FINISHED",
+    "threadId": "t",
+    "runId": "r",
+    "outcome": {
+      "type": "interrupt",
+      "interrupts": [
+        {
+          "id": "i",
+          "reason": "approval",
+          "toolCallId": "c"
+        }
+      ]
+    },
+    "usage": [
+      {
+        "provider": "fixture",
+        "model": "test",
+        "inputTokens": 0
+      }
+    ]
+  },
+  {
+    "type": "TOOL_CALL_RESULT",
+    "messageId": "result",
+    "toolCallId": "c",
+    "content": [
+      {
+        "type": "text",
+        "text": "ok"
+      },
+      {
+        "type": "image",
+        "source": {
+          "type": "url",
+          "value": "https://example.test/image"
+        }
+      }
+    ],
+    "role": "tool"
+  },
+  {
+    "type": "CUSTOM",
+    "timestamp": -9007199254740991,
+    "metadata": {
+      "nullable": null
+    },
+    "name": "fixture.test",
+    "value": null
+  }
+]
