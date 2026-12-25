@@ -7,8 +7,8 @@ use std::{
 };
 
 use owlagent_core::{
-    ErrorKind, FrontierEvidence, HistoryScope, LineageId, ModelCallId, ModelUsageRecord, RunId,
-    SafeFailure, ThreadId, UsageId, UsageScope, UsageSnapshot,
+    ErrorKind, FrontierEvidence, HistoryScope, LineageId, ModelCallId, ModelUsageRecord,
+    PrivateNetworkAccess, RunId, SafeFailure, ThreadId, UsageId, UsageScope, UsageSnapshot,
 };
 use owlagent_model::{
     AdmittedGeneration, BudgetDisposition, CancellationToken, GenerationAdmission,
@@ -71,6 +71,7 @@ pub struct TestHost {
     model: Arc<dyn Model>,
     state: Arc<HostState>,
     reporting: TestReporting,
+    private_network_access: Option<PrivateNetworkAccess>,
     checkpoints: Arc<super::TestCheckpoints>,
     execution: Option<(Arc<super::TestExecution>, bool)>,
 }
@@ -82,6 +83,7 @@ impl TestHost {
             model,
             state: Arc::new(HostState::default()),
             reporting: TestReporting::default(),
+            private_network_access: None,
             checkpoints: Arc::new(super::TestCheckpoints::default()),
             execution: None,
         }
@@ -96,6 +98,13 @@ impl TestHost {
     #[must_use]
     pub fn with_execution(mut self, execution: Arc<super::TestExecution>, retained: bool) -> Self {
         self.execution = Some((execution, retained));
+        self
+    }
+
+    /// Explicitly permit local transport for a fixture that owns its network targets.
+    #[must_use]
+    pub fn with_local_network(mut self) -> Self {
+        self.private_network_access = Some(PrivateNetworkAccess::AllowLocal);
         self
     }
 
@@ -145,6 +154,7 @@ impl TestHost {
         if let Some((execution, retained)) = &self.execution {
             bindings = execution.attach(bindings, *retained);
         }
+        bindings.host.limits.private_network_access = self.private_network_access;
         (bindings, token)
     }
 

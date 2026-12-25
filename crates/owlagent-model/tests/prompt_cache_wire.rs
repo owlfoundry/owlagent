@@ -104,6 +104,7 @@ fn profile(adapter: &str, family: &str, model_id: &str) -> ModelProfile {
 fn policy() -> EndpointPolicy {
     EndpointPolicy {
         allow_loopback_cleartext: true,
+        private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
         ..EndpointPolicy::default()
     }
 }

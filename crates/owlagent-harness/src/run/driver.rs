@@ -211,7 +211,10 @@ impl RunDriver {
     pub(super) async fn drive(mut self) {
         #[cfg(feature = "otel")]
         if let Some(signals) = &self.definition.0.otel {
-            self.otel = Some(signals.start(self.otel_binding.take().unwrap_or_default()));
+            self.otel = Some(signals.start(
+                self.otel_binding.take().unwrap_or_default(),
+                Some(self.identity.history.thread_id.as_str()),
+            ));
         }
         let (outcome, output) = Box::pin(self.execute()).await;
         self.steering.close();
@@ -1808,6 +1811,7 @@ impl RunDriver {
         let live = run.live();
         let options = ProjectionOptions {
             requested_id: live.configuration.model().id.clone(),
+            provider_file_authorizer: live.provider_file_authorizer.clone(),
             output,
             tools: surface.tools().to_vec(),
             ..Default::default()

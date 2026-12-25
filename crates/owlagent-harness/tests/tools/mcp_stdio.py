@@ -68,6 +68,30 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
         elif method == "resources/read":
             text = SKILL if TAMPERED == "0" else SKILL[:-1] + "!"
             result = {**CACHE, "contents": [{"uri": URI, "text": text}]}
+        elif method == "tools/call" and MODE == "rpc_error":
+            error = {"code": -32000, "message": "hidden-rpc-message", "data": "hidden-rpc-data"}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": error}), flush=True)
+            continue
+        elif method == "tools/call" and MODE in ("audience", "hidden", "tool_error"):
+            private = [
+                {"type": "text", "text": "hidden-user", "annotations": {"audience": ["user"]}},
+                {"type": "text", "text": "hidden-empty", "annotations": {"audience": []}},
+                {"type": "text", "text": "hidden-type", "annotations": {"audience": "assistant"}},
+                {"type": "text", "text": "hidden-mixed", "annotations": {"audience": ["assistant", False]}},
+            ]
+            public = [
+                {"type": "text", "text": "public-first", "_meta": "hidden-block"},
+                {"type": "text", "text": "public-assistant", "annotations": {"audience": ["assistant"]}},
+                {
+                    "type": "resource",
+                    "annotations": {"audience": ["user", "assistant"], "extra": "hidden-annotations"},
+                    "resource": {"uri": URI, "text": "public-resource", "_meta": "hidden-resource"},
+                },
+            ]
+            result = {**CACHE, "content": private, "isError": MODE == "tool_error", "_meta": "hidden-top"}
+            if MODE != "hidden":
+                result["content"] = public[:1] + private + public[1:]
+                result["structuredContent"] = {"_meta": "business-meta", "uri": "file:///business"}
         elif method == "tools/call" and MODE == "malformed":
             result = {"resultType": "complete", "content": [], "isError": "true"}
         elif method == "tools/call" and "requestState" not in request["params"]:

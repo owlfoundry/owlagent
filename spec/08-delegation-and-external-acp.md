@@ -88,6 +88,11 @@ control, and cleanup.
 
 ### Inline failure and suspension
 
+Inline children inherit the effective direct-network ceiling and can narrow it. Async plans
+carry the effective value for the Host's fresh authorization, including on recovery. Within a
+trace, an inline child uses the parent's authorized `session.id`, even for a different Thread.
+An asynchronous child receives only a span link and selects its own trace session.
+
 Inline delegation makes `deferred_tools_supported = false` non-overridable. A definition,
 inherited parent value, or bindings factory cannot enable deferred HITL suspension inside the
 inline stack. Tools requiring unsupported deferred feedback follow the tool preparation and

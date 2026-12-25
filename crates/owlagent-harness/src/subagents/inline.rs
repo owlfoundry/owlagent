@@ -242,10 +242,14 @@ pub(crate) struct InlineRun {
     pub(crate) events: mpsc::Sender<ChildEvent>,
     pub(crate) live: super::surface::InlineParent,
     #[cfg(feature = "otel")]
-    pub(crate) otel: Option<(
-        Option<opentelemetry::trace::SpanContext>,
-        crate::otel::TraceContent,
-    )>,
+    pub(crate) otel: Option<InlineTrace>,
+}
+
+#[cfg(feature = "otel")]
+pub(crate) struct InlineTrace {
+    pub(crate) parent: Option<opentelemetry::trace::SpanContext>,
+    pub(crate) ceiling: crate::otel::TraceContent,
+    pub(crate) session_id: Option<Arc<str>>,
 }
 
 impl InlineRun {
@@ -445,15 +449,15 @@ impl InlineRun {
         let mut bindings = self.host.bind(invocation)?;
         #[cfg(feature = "otel")]
         {
-            use opentelemetry::trace::TraceContextExt;
             bindings.otel.lineage = crate::otel::Lineage::Root;
-            if let Some((parent, ceiling)) = &self.otel {
-                bindings = bindings.with_otel_content_limit(*ceiling);
-                if let Some(parent) = parent {
-                    bindings = bindings.with_otel_parent(
-                        opentelemetry::Context::new().with_remote_span_context(parent.clone()),
-                    );
-                }
+            if let Some(trace) = &self.otel {
+                let ceiling = bindings
+                    .otel
+                    .ceiling
+                    .map_or(trace.ceiling, |child| child.min(trace.ceiling));
+                bindings = bindings.with_otel_content_limit(ceiling);
+                bindings.otel.lineage = crate::otel::Lineage::Inline(trace.parent.clone());
+                bindings.otel.session_id.clone_from(&trace.session_id);
             }
         }
         bindings.identity = invocation.child.clone();

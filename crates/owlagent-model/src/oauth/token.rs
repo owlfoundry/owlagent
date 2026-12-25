@@ -1,14 +1,19 @@
 use std::{
     collections::BTreeSet,
     fmt,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
+use owlagent_core::PrivateNetworkAccess;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 
-use crate::{ModelFuture, Transport};
+use crate::{
+    ModelFuture, Transport,
+    adapters::{GuardedResolver, check_literal, is_address_denied},
+};
 
 use super::{CredentialScope, CredentialSet, OAuthError, exact_url, valid_bearer};
 
@@ -56,6 +61,7 @@ impl TokenEndpoint {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RefreshFailure {
     RefreshNotDispatched,
+    AddressDenied,
     Rejected,
     /// A returned credential could not be attributed to the authorized identity.
     Incompatible,
@@ -88,12 +94,25 @@ pub struct BearerTokenExchange {
     client: Client,
     client_secret: Option<String>,
     response_bytes: usize,
+    access: PrivateNetworkAccess,
 }
 
 impl BearerTokenExchange {
     /// # Errors
     /// Rejects an empty secret, a zero response limit, or a client construction failure.
     pub fn new(client_secret: Option<String>, response_bytes: usize) -> Result<Self, OAuthError> {
+        Self::new_with_access(client_secret, response_bytes, PrivateNetworkAccess::Deny)
+    }
+
+    /// Bind this exchange to an explicit direct address ceiling.
+    ///
+    /// # Errors
+    /// Rejects an empty secret, a zero response limit, or a client construction failure.
+    pub fn new_with_access(
+        client_secret: Option<String>,
+        response_bytes: usize,
+        access: PrivateNetworkAccess,
+    ) -> Result<Self, OAuthError> {
         if client_secret.as_ref().is_some_and(String::is_empty) || response_bytes == 0 {
             return Err(OAuthError::Incompatible);
         }
@@ -101,12 +120,14 @@ impl BearerTokenExchange {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
+            .dns_resolver(Arc::new(GuardedResolver(access)))
             .build()
             .map_err(|_| OAuthError::NotDispatched)?;
         Ok(Self {
             client,
             client_secret,
             response_bytes,
+            access,
         })
     }
 }
@@ -118,6 +139,8 @@ impl RefreshExchange for BearerTokenExchange {
         current: &'a CredentialSet,
     ) -> ModelFuture<'a, Result<Replacement, RefreshFailure>> {
         Box::pin(async move {
+            check_literal(endpoint.parsed_url(), self.access)
+                .map_err(|_| RefreshFailure::AddressDenied)?;
             let Some(refresh_token) = current
                 .refresh_token()
                 .filter(|_| current.scope() == endpoint.scope())
@@ -138,11 +161,13 @@ impl RefreshExchange for BearerTokenExchange {
                 .form(&form)
                 .build()
                 .map_err(|_| RefreshFailure::RefreshNotDispatched)?;
-            let mut response = self
-                .client
-                .execute(request)
-                .await
-                .map_err(|_| RefreshFailure::Uncertain)?;
+            let mut response = self.client.execute(request).await.map_err(|error| {
+                if is_address_denied(&error) {
+                    RefreshFailure::AddressDenied
+                } else {
+                    RefreshFailure::Uncertain
+                }
+            })?;
             let status = response.status();
             if !matches!(
                 status,

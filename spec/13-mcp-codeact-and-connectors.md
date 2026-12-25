@@ -43,6 +43,7 @@ policy.
   trusted servers must keep descendants in that group. On close settle the owned process tree
   and report incomplete cleanup under its original owner. Targets without this process-group
   support use Streamable HTTP.
+
 - **Streamable HTTP.** Check `RunConfiguration.allowed_hosts`, endpoint trust and TLS policy on
   the initial request and before every redirect. Honor the Host's proxy routing, including
   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` where enabled. Strip authorization
@@ -50,6 +51,10 @@ policy.
   eligible proxy and any possible direct route, including `NO_PROXY` bypass. Do not replay a
   possibly dispatched mutation, a task-capable call, or a call carrying materialized objects
   to follow a redirect or recover a failed connection.
+
+  For each hop in normal work or recovery, select one route. Use validated DNS and literal
+  addresses for direct connections; use operator-side DNS for a configured proxy. A proxy failure
+  never falls through to direct, and `NO_PROXY` bypasses the proxy, not the address policy.
 
 Resolve contextual headers and transport options once for the logical Run. Reuse the binding
 across `ModelAttempt` retries, recheck current grants at dispatch and isolate other Runs.
@@ -83,6 +88,15 @@ Resolve the alias to the original unprefixed name and stable source. Apply
 `mcp/<source-id>/<native-name>` with each segment independently percent-encoded. Dispatch,
 CodeAct eligibility and [object disclosure](12-memory-objects-and-media.md) use that same target.
 A server cannot grant object export through its own annotations.
+
+Project direct and recovered tool completions through the same result boundary. Preserve only
+protocol content, `structuredContent` as untrusted application data, and `isError`. Keep content
+blocks in order if they omit `audience` or specify a valid audience that includes `assistant`.
+Drop user-only, empty, and malformed audiences. Keep protocol `_meta`, annotations, and unknown
+extensions out of model requests, retained results, public streams, and telemetry. A completed
+call can return an empty projected content array. Enforce permissions and size limits against
+the original result; task settlement verifies the original snapshot fingerprint before projection.
+JSON-RPC errors expose only safe error codes, never server-supplied messages or data.
 
 Select the most specific permission rule first. Without a match select the configured default.
 An explicitly matched `inherit` selects source policy directly, not the next broader rule.
@@ -157,6 +171,15 @@ respect its deadline. If observation must end, report the last evidence and unre
 A receipt never substitutes for a durable task checkpoint.
 
 ### Observation and settlement
+
+Project MCP tool completion once, before constructing canonical model-visible content. Keep
+protocol content blocks in order; retain a block with no `audience` or a valid audience containing
+`assistant`. Drop user-only, empty or malformed audiences. Rebuild supported protocol block
+fields, omit `_meta` and non-content annotations, and preserve `structuredContent` as data,
+including its business keys. Keep `isError`; an all-hidden success remains a success with
+empty content. Private fields have no display, trace or retained-result consumer. Compare
+unaltered result fingerprints and enforce original-size and disclosure limits before projection.
+JSON-RPC faults reveal their safe code, not the remote error payload.
 
 Use `tasks/get` to observe the original task. A negotiated subscription can supply the same
 complete evidence through `notifications/tasks`. Verify identity and reject conflicting or
@@ -268,6 +291,9 @@ its discovery, description and invocation controls for already prepared grouped 
 This enumerates the captured directory, not a way to load new tools. Resolve `(group, tool,
 arguments)` against that directory and check the real member's eligibility. Keep grouped
 members behind the proxy and enforce conservative sequential ordering for proxy dispatch.
+[Directory inspection](05-tools-permissions-and-deferred.md#discovery-and-forwarding) uses the
+same redacted definition view as the model batch. Callback pages fit both the configured result
+limit and the invocation's remaining traffic allowance after argument and reservation charges.
 
 Before each attempt reserve callback count, bytes and concurrency and check the parent tool-call
 limit. If the decision depends on pending callbacks, settle those reservations first. Apply the
@@ -332,6 +358,10 @@ Reject ambiguous rules, remote schema references and incompatible credential inp
 redirect, validate the destination against `RunConfiguration.allowed_hosts`, endpoint and TLS
 policy. Reject embedded credentials and HTTPS downgrade. Bound redirects, response bytes and
 deadlines. A required proxy failure cannot fall back to a direct connection.
+
+A Host provider receives the frozen direct-network ceiling and enforces it at connection time
+in addition to hostname and redirect checks. The same policy applies to separately acquired media;
+acquiring a URL does not grant end-to-end authorization for a remote scraper to fetch it.
 
 Under restrictive host policy withhold provider-native search. A remote scrape requires evidence
 that the service enforces the same destination and redirect restrictions downstream; checking

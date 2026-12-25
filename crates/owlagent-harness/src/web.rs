@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, pin::Pin, time::Instant};
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::StreamExt;
-use owlagent_core::{ErrorKind, SafeFailure};
+use owlagent_core::{ErrorKind, PrivateNetworkAccess, SafeFailure};
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::Serialize;
 use url::Url;
@@ -51,6 +51,8 @@ pub enum ScrapeRoute<'a> {
 
 pub struct WebRequest<'a> {
     pub allowed_hosts: Option<&'a BTreeSet<String>>,
+    /// Enforce this ceiling against all addresses from the DNS answer used to dial each hop.
+    pub private_network_access: PrivateNetworkAccess,
     pub deadline: Instant,
     pub max_bytes: usize,
     pub cancel: CancellationToken,
@@ -103,6 +105,7 @@ impl<'a> WebAccess<'a> {
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         WebRequest {
             allowed_hosts: self.limits.allowed_hosts.as_ref(),
+            private_network_access: self.limits.private_network_access.unwrap_or_default(),
             deadline: self
                 .limits
                 .deadline
@@ -124,10 +127,12 @@ impl<'a> WebAccess<'a> {
         }
         let endpoint = self.provider.search_endpoint().ok_or_else(denied)?;
         let url = egress::checked_url(endpoint, None).map_err(|_| denied())?;
-        if !self.provider.allows(&url) {
+        let policy = self.policy(cancel);
+        if owlagent_model::adapters::check_literal(&url, policy.private_network_access).is_err()
+            || !self.provider.allows(&url)
+        {
             return Err(denied());
         }
-        let policy = self.policy(cancel);
         let results = bounded(&policy, self.provider.search(query, &policy)).await?;
         json_size::compact_bytes(&results, policy.max_bytes).ok_or_else(unavailable)?;
         Ok(Untrusted::new(self.provider.source().into(), results))
@@ -156,12 +161,19 @@ impl<'a> WebAccess<'a> {
         let mut url = egress::checked_url(raw, policy.allowed_hosts).map_err(|_| denied())?;
         let route = self.provider.scrape_route().ok_or_else(denied)?;
         for hop in 0..=5 {
+            owlagent_model::adapters::check_literal(&url, policy.private_network_access)
+                .map_err(|_| denied())?;
             match route {
                 ScrapeRoute::HostChecked if self.provider.allows(&url) => (),
                 ScrapeRoute::Remote { service } => {
                     let service =
                         egress::checked_url(service, policy.allowed_hosts).map_err(|_| denied())?;
-                    if !self.provider.allows(&service)
+                    if owlagent_model::adapters::check_literal(
+                        &service,
+                        policy.private_network_access,
+                    )
+                    .is_err()
+                        || !self.provider.allows(&service)
                         || !self.provider.allows_downstream(&url, policy)
                     {
                         return Err(denied());

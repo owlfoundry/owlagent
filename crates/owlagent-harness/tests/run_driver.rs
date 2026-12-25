@@ -173,6 +173,35 @@ async fn driver_projects_definition_instructions_for_a_developer_only_route() {
 }
 
 #[tokio::test]
+async fn native_media_urls_are_checked_without_an_optional_media_projection() {
+    for url in [
+        "gs://test-bucket/private.pdf",
+        "https://GenerativeLanguage.GoogleAPIs.com.:443/v1beta/files/secret",
+        "https://bucket.storage.googleapis.com/private.pdf",
+    ] {
+        let model = Arc::new(ScriptedModel::from_steps([]));
+        let host = TestHost::new(model.clone());
+        let mut request = input();
+        request.content = vec![Content::Document {
+            media_type: "application/pdf".into(),
+            source: owlagent_core::MediaSource::Url(url.into()),
+            display_name: None,
+        }];
+        let bindings = host
+            .bindings()
+            .0
+            .with_provider_file_authorizer(Arc::new(|_, _, _| {
+                panic!("ordinary URL must not enter provider-file authorization");
+            }));
+        let (_, result) =
+            drain(text_agent().stream((), request, bindings, RunOverrides::default())).await;
+        assert_eq!(failed(&result).code, "invalid_media_url", "{url}");
+        assert_eq!(host.evidence().admissions.len(), 0);
+        assert_eq!(model.received().len(), 0);
+    }
+}
+
+#[tokio::test]
 async fn lazy_start_and_no_started_for_failed_preflight() {
     let host = TestHost::new(Arc::new(TestModel::new()));
     let agent = text_agent();
@@ -542,13 +571,14 @@ async fn native_json_contract_accepts_fragmented_google_wire_output() {
         GenerateContentOptions::default(),
         &EndpointPolicy {
             allow_loopback_cleartext: true,
+            private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
             ..Default::default()
         },
         TransportLimits::default(),
         auth,
     )
     .unwrap();
-    let host = TestHost::new(Arc::new(model));
+    let host = TestHost::new(Arc::new(model)).with_local_network();
     let agent = HarnessBuilder::new("wire")
         .output(OutputContract::new(
             OutputSchema::Json(schema),
@@ -1664,6 +1694,8 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
     assert!(result.output.is_none());
 }
 
+#[path = "run_driver/google_media.rs"]
+mod google_media;
 #[path = "run_driver/review.rs"]
 mod review;
 #[path = "run_driver/steering.rs"]

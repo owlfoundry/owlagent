@@ -71,6 +71,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
             deadline: Some(now + Duration::from_secs(60)),
             grants: Some(set(["x", "y"])),
             allowed_hosts: Some(set(["b", "c"])),
+            ..Default::default()
         })
         .build()
         .unwrap();
@@ -84,6 +85,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
             deadline: Some(now + Duration::from_secs(120)),
             grants: Some(set(["w", "x", "y"])),
             allowed_hosts: Some(set(["a", "b", "c"])),
+            private_network_access: Some(owlagent_core::PrivateNetworkAccess::AllowLocal),
         })
         .build()
         .unwrap();
@@ -105,6 +107,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
             grants: Some(set(["x", "y", "z"])),
             allowed_hosts: Some(set(["a", "b"])),
             deadline: Some(now + Duration::from_secs(90)),
+            private_network_access: Some(owlagent_core::PrivateNetworkAccess::AllowLocal),
         },
         mode: RunMode::InlineChild,
         deferred_tools_supported: true,
@@ -135,7 +138,8 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
             },
             deadline: Some(now + Duration::from_secs(60)),
             grants: Some(set(["x", "y"])),
-            allowed_hosts: Some(set(["b"]))
+            allowed_hosts: Some(set(["b"])),
+            private_network_access: Some(owlagent_core::PrivateNetworkAccess::Deny),
         }
     );
     let restricted = bind_child(RunOverrides {
@@ -149,6 +153,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
             deadline: Some(now + Duration::from_secs(30)),
             grants: Some(set([])),
             allowed_hosts: Some(set([])),
+            ..Default::default()
         },
         ..Default::default()
     })

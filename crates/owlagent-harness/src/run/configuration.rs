@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, time::Instant};
 
-use owlagent_core::{ErrorKind, ModelCostInput, ModelCostQuote, SafeFailure, Usage};
+use owlagent_core::{
+    ErrorKind, ModelCostInput, ModelCostQuote, PrivateNetworkAccess, SafeFailure, Usage,
+};
 use owlagent_model::{ModelProfileOverride, ModelSelector};
 
 use crate::{checkpoint::BoundaryKind, composition::ModelCostPolicy, failure};
@@ -76,6 +78,7 @@ pub struct RunLimits {
     pub deadline: Option<Instant>,
     pub grants: Option<BTreeSet<String>>,
     pub allowed_hosts: Option<BTreeSet<String>>,
+    pub private_network_access: Option<PrivateNetworkAccess>,
 }
 
 impl RunLimits {
@@ -84,6 +87,8 @@ impl RunLimits {
         self.deadline = earlier(self.deadline, other.deadline);
         restrict_set(&mut self.grants, other.grants.as_ref());
         restrict_set(&mut self.allowed_hosts, other.allowed_hosts.as_ref());
+        self.private_network_access =
+            earlier(self.private_network_access, other.private_network_access);
     }
 }
 
@@ -201,6 +206,11 @@ impl RunConfiguration {
     }
 
     #[must_use]
+    pub fn private_network_access(&self) -> PrivateNetworkAccess {
+        self.limits.private_network_access.unwrap_or_default()
+    }
+
+    #[must_use]
     pub fn mode(&self) -> RunMode {
         self.mode
     }
@@ -270,6 +280,12 @@ impl RunConfiguration {
             ));
         }
         let mut limits = definition.clone();
+        limits.private_network_access = earlier(
+            limits.private_network_access,
+            Some(host.limits.private_network_access.unwrap_or_else(|| {
+                parent.map_or(PrivateNetworkAccess::Deny, Self::private_network_access)
+            })),
+        );
         limits.intersect(&host.limits);
         if let Some(parent) = parent {
             limits.intersect(&parent.limits);

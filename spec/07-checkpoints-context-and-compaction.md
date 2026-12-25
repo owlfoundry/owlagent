@@ -70,6 +70,10 @@ A failed save cannot rewrite an emitted candidate or roll back a completed effec
 
 ### Publication and retention
 
+Checkpoints retain canonical media, not detached serving image markers. Resume uses the current
+provider file authorization and recreates the serving projection; it cannot use a changed media
+projection as the original suspended generation input.
+
 ```mermaid
 flowchart TD
     A[Producer emits detached candidate] --> B[Validate lineage, revision, and fence]

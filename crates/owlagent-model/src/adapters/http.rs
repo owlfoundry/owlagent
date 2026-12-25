@@ -19,7 +19,9 @@ use crate::{
 
 use super::{
     auth::{AuthSource, ScopedHeaders},
-    endpoint::{BoundEndpoint, EndpointPolicy, IoScope, scoped_client},
+    endpoint::{
+        BoundEndpoint, EndpointPolicy, IoScope, address_denied, is_address_denied, scoped_client,
+    },
     replay::ReplayAttempt,
     sse::SseReader,
 };
@@ -415,10 +417,13 @@ async fn execute_create(
     io.run(async {
         before_create().map_err(before_send)?;
         dispatch.mark_dispatch_possible();
-        client
-            .execute(request)
-            .await
-            .map_err(|error| ReadFailure::transport(&error).after_send())
+        client.execute(request).await.map_err(|error| {
+            if is_address_denied(&error) {
+                before_send(address_denied())
+            } else {
+                ReadFailure::transport(&error).after_send()
+            }
+        })
     })
     .await
     .map_err(|failure| {

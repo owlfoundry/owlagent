@@ -98,6 +98,13 @@ macro_rules! impl_wrapper {
             fn profile(&self) -> &ModelProfile {
                 self.0.routes[0].model.profile()
             }
+            fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
+                self.0
+                    .routes
+                    .iter()
+                    .filter_map(|route| route.model.private_network_access())
+                    .max()
+            }
             fn recovery_plan(&self) -> Option<&RecoveryPlan> {
                 Some(&self.0)
             }

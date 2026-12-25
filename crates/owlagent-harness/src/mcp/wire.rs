@@ -17,6 +17,7 @@ pub(super) const SKILLS: &str = "io.modelcontextprotocol/skills";
 #[derive(Clone, Copy)]
 pub(super) enum Fault {
     Refused,
+    AddressDenied { dispatched: bool },
     Disconnected,
     Invalid,
     Cancelled,

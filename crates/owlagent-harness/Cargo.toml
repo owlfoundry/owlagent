@@ -13,7 +13,7 @@ categories = ["asynchronous"]
 [features]
 default = []
 acp = []
-mcp = ["dep:reqwest"]
+mcp = ["dep:hyper-util", "dep:reqwest"]
 codeact = []
 testing = ["owlagent-model/testing"]
 envd = ["dep:owlagent-envd-client"]
@@ -30,6 +30,7 @@ bytes.workspace = true
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 url = "2.5"
 hex.workspace = true
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"], optional = true }
 sha2.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true

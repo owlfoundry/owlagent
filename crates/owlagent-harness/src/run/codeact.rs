@@ -261,10 +261,15 @@ impl CodeActCallbacks {
             let directory = scope.surface.codeact();
             let control = scope.surface.control(&name);
             if let Some(control) = control.filter(|control| *control != Control::Call) {
+                let budget = scope
+                    .bound
+                    .limits
+                    .result_bytes
+                    .min(scope.bound.limits.traffic_bytes - state.traffic - state.reserved);
                 let result = directory
                     .directory
-                    .query(control, Some(&CallArguments::Json(arguments)))
-                    .map_err(|_| fault("codeact_tool_unavailable"));
+                    .query(control, Some(&CallArguments::Json(arguments)), budget)
+                    .map_err(crate::tools::search::SearchError::failure);
                 return scope.result(&mut state, result);
             }
             let proxy = control == Some(Control::Call) && !directory.directory.is_empty();
@@ -508,6 +513,7 @@ pub(super) async fn approve(
     scope: &EffectTarget,
     arguments: &Value,
     reason: ApprovalReason,
+    #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
 ) -> Result<bool, SafeFailure> {
     let Some(approve) = &live.codeact_approval else {
         return Ok(false);
@@ -522,7 +528,11 @@ pub(super) async fn approve(
     tokio::select! {
         biased;
         error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(error),
-        accepted = approve(request) => Ok(accepted),
+        accepted = approve(request) => {
+            #[cfg(feature = "otel")]
+            crate::otel::record_inline_approval(tool.and_then(crate::otel::Operation::context), accepted);
+            Ok(accepted)
+        },
     }
 }
 
@@ -732,7 +742,7 @@ impl RunDriver {
         }
         #[cfg(feature = "otel")]
         if let Some(tool) = tool {
-            tool.tool(&target.identity, None);
+            tool.tool(&target.identity, target.candidate.owner.as_str(), None);
         }
         // Reserve before any reviewer barrier so a competing feed cannot wait out an
         // active session. Until dispatch, dropping the claim restores the previous session.
@@ -832,6 +842,8 @@ impl RunDriver {
                 approval,
                 limits,
                 deadline,
+                #[cfg(feature = "otel")]
+                tool,
             )),
         ))
         .await?
@@ -981,6 +993,7 @@ async fn approve_source(
     requested: &Value,
     environment: Option<&ReviewedOperation>,
     approval: Option<ApprovalReason>,
+    #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
 ) -> Result<(), SourceIssue> {
     if let Some(reason) = approval {
         let (scope, arguments) = environment.map_or_else(
@@ -992,9 +1005,17 @@ async fn approve_source(
                 )
             },
         );
-        if !approve(live, occurrence, &scope, &arguments, reason)
-            .await
-            .map_err(SourceIssue::Failed)?
+        if !approve(
+            live,
+            occurrence,
+            &scope,
+            &arguments,
+            reason,
+            #[cfg(feature = "otel")]
+            tool,
+        )
+        .await
+        .map_err(SourceIssue::Failed)?
         {
             return Err(SourceIssue::Denied("codeact_defer_unresolved"));
         }
@@ -1018,6 +1039,7 @@ async fn prepare_source(
     approval: Option<ApprovalReason>,
     limits: CodeActLimits,
     deadline: Instant,
+    #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
 ) -> Result<(Source, Option<Value>), SourceIssue> {
     let failure = SourceIssue::Failed;
     approve_source(
@@ -1027,6 +1049,8 @@ async fn prepare_source(
         &requested,
         environment.as_ref(),
         approval,
+        #[cfg(feature = "otel")]
+        tool,
     )
     .await?;
     let (source, file_evidence) = if let Some(mut environment) = environment {

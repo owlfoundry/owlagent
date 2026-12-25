@@ -1144,6 +1144,7 @@ async fn anthropic_wire_retains_the_prompt_for_ordinary_continuation_only() {
             MessagesOptions::default(),
             &EndpointPolicy {
                 allow_loopback_cleartext: true,
+                private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
                 ..Default::default()
             },
             TransportLimits::default(),
@@ -1154,8 +1155,9 @@ async fn anthropic_wire_retains_the_prompt_for_ordinary_continuation_only() {
             ),
         )
         .unwrap();
-        let host =
-            TestHost::new(Arc::new(model)).with_execution(Arc::new(TestExecution::default()), true);
+        let host = TestHost::new(Arc::new(model))
+            .with_local_network()
+            .with_execution(Arc::new(TestExecution::default()), true);
         let checks = Arc::new(AtomicUsize::new(0));
         let checked = checks.clone();
         let policy = ModelRecoveryPolicy {
@@ -1289,6 +1291,7 @@ async fn google_array_billing_failure_is_not_retried_under_recovery_policy() {
         GenerateContentOptions::default(),
         &EndpointPolicy {
             allow_loopback_cleartext: true,
+            private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
             ..Default::default()
         },
         TransportLimits::default(),
@@ -1299,7 +1302,7 @@ async fn google_array_billing_failure_is_not_retried_under_recovery_policy() {
         ),
     )
     .unwrap();
-    let host = TestHost::new(Arc::new(model));
+    let host = TestHost::new(Arc::new(model)).with_local_network();
     let policy = ModelRecoveryPolicy {
         initial_delay: Duration::ZERO,
         verify_effects: Some(Arc::new(|_, _| {

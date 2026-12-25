@@ -186,6 +186,10 @@ replaces stored metadata with the message.
 
 ## Tool calls and continuation input
 
+The stream observes the canonical tool reply. Private MCP audiences and protocol metadata
+removed by the [MCP result projection](13-mcp-codeact-and-connectors.md#observation-and-settlement)
+are unavailable to display adapters.
+
 ### From fragments to canonical calls
 
 Before [response acceptance](03-run-driver-steering-and-recovery.md), correlate provisional

@@ -637,6 +637,131 @@ async fn approval_compares_object_digest_without_reading_revoked_payload() {
 }
 
 #[tokio::test]
+async fn a_typed_tool_attachment_does_not_grant_model_disclosure() {
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.capabilities.provider_file = owlagent_model::Support::Yes;
+    profile.capabilities.document_mime = Some(BTreeSet::from(["application/pdf".into()]));
+    let file = Content::ProviderFile {
+        origin: profile.route.origin.clone(),
+        file_id: "tool-fixture-file".into(),
+        media_type: Some("application/pdf".into()),
+        display_name: None,
+    };
+    let agent = builder()
+        .output(OutputContract::text())
+        .tool(Tool::standalone(
+            ToolDeclaration::new("find_file", json!({"type":"object"})),
+            Ok::<_, SafeFailure>,
+            None,
+            |_: Value, _| Box::pin(async { Ok(()) }),
+            move |()| Ok(vec![file.clone()]),
+        ))
+        .build()
+        .unwrap();
+    for allow in [false, true] {
+        let model = Arc::new(
+            ScriptedModel::from_steps([turn(&[("find_file", json!({}))], false), text("done")])
+                .with_profile(profile.clone()),
+        );
+        let host =
+            TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+        let route = profile.route.clone();
+        let bindings = host.bindings().0;
+        let bindings = if allow {
+            bindings.with_provider_file_authorizer(Arc::new(move |actual, id, mime| {
+                *actual == route && id == "tool-fixture-file" && mime == "application/pdf"
+            }))
+        } else {
+            bindings
+        };
+        let result = agent
+            .run((), input(), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        if allow {
+            assert_eq!(result.output.as_deref(), Some("done"));
+            assert_eq!(model.received().len(), 2);
+        } else {
+            assert_eq!(failed(&result), "provider_file_not_authorized");
+            assert_eq!(model.received().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn resumed_generation_uses_current_provider_file_authority() {
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.capabilities.provider_file = owlagent_model::Support::Yes;
+    profile.capabilities.document_mime = Some(BTreeSet::from(["application/pdf".into()]));
+    let file = Content::ProviderFile {
+        origin: profile.route.origin.clone(),
+        file_id: "authorized-fixture-file".into(),
+        media_type: Some("application/pdf".into()),
+        display_name: None,
+    };
+    let agent = builder()
+        .output(OutputContract::text())
+        .tool(registered_external("external"))
+        .build()
+        .unwrap();
+    for allow_on_restore in [false, true] {
+        let model = Arc::new(
+            ScriptedModel::from_steps([turn(&[("external", json!({}))], false), text("done")])
+                .with_profile(profile.clone()),
+        );
+        let host = TestHost::new(model.clone());
+        let mut request_input = input();
+        request_input.content.push(file.clone());
+        let identity = profile.route.clone();
+        let issued = agent
+            .run(
+                (),
+                request_input,
+                fresh(&host).with_provider_file_authorizer(Arc::new(move |route, id, mime| {
+                    *route == identity
+                        && id == "authorized-fixture-file"
+                        && mime == "application/pdf"
+                })),
+                overrides(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
+        assert_eq!(model.received().len(), 1);
+        let cut = head(&host, &issued);
+        let feedback = request(&cut, |_| external_result(json!({"receipt":"later"})));
+        let decisions = Arc::new(AtomicUsize::new(0));
+        let authorize = {
+            let decisions = decisions.clone();
+            Arc::new(
+                move |_: &owlagent_model::ModelRoute, id: &str, mime: &str| {
+                    assert_eq!((id, mime), ("authorized-fixture-file", "application/pdf"));
+                    decisions.fetch_add(1, Ordering::SeqCst);
+                    allow_on_restore
+                },
+            )
+        };
+        let restored = agent
+            .run_from(
+                (),
+                feedback,
+                successor(&host, &cut).with_provider_file_authorizer(authorize),
+                overrides(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(decisions.load(Ordering::SeqCst), 0);
+        if allow_on_restore {
+            assert_eq!(restored.output.as_deref(), Some("done"));
+            assert_eq!(model.received().len(), 2);
+        } else {
+            assert_eq!(failed(&restored), "provider_file_not_authorized");
+            assert_eq!(model.received().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn expired_resolved_feedback_is_rejected_cancel_and_external_can_close() {
     let calls = Arc::new(AtomicUsize::new(0));
     let agent = builder()

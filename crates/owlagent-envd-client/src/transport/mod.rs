@@ -53,6 +53,8 @@ pub enum Error {
     Busy,
     #[error("invalid EIP endpoint or credential configuration")]
     Configuration,
+    #[error("direct connection address denied")]
+    AddressDenied,
     #[error("invalid or conflicting EIP attachment state")]
     Attachment,
     #[error("EIP carrier failed before request admission")]
@@ -85,6 +87,7 @@ impl Error {
             Self::Local(_)
             | Self::Busy
             | Self::Configuration
+            | Self::AddressDenied
             | Self::Attachment
             | Self::NotAdmitted
             | Self::Rejected => Effect::NotDispatched,

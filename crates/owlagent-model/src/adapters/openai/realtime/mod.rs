@@ -317,6 +317,11 @@ impl CodexLiveModel {
         &self.profile
     }
 
+    #[must_use]
+    pub const fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
+        self.endpoint.private_network_access
+    }
+
     /// Verify the actual fixed destination, including its port. A proxy needs a separate policy.
     pub fn permits_egress<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) -> bool {
         !self.endpoint.via_proxy()

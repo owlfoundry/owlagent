@@ -87,12 +87,28 @@ prepared tools, output requirements, effective settings, and request correlation
 The projection can adapt provider roles, wire IDs, schema syntax, and compatible replay groups.
 It preserves causal order, required content, call pairing, and the meaning of validation.
 
+`ProjectionOptions.provider_file_authorizer` is an optional, current Host check over the
+selected route, file ID and MIME type. Check locator shape, compatible origin and supported MIME
+before the callback; absence denies. Apply this to request parts, retained response content and
+transient instructions, including route changes and continuation. Ordinary media URLs use HTTP(S)
+without userinfo, fragments or credential-controlled provider storage hosts. Google lowers public
+HTTPS separately from native file locators; allow `gs://` only on Vertex, not Generative Language.
+The callback is process-local and is not part of a prepared request's value or digest.
+
+An SDK HTTP or WebSocket model reports its actual `EndpointPolicy.private_network_access`;
+wrappers report their widest built-in policy. The Harness rejects a transport wider than the
+Run ceiling before model connection, including auxiliary and live routes. The cleartext loopback
+gate is independent of address permission. A denied address grants no fallback or retry.
+
 Preparation verifies explicit instruction roles against the effective profile. Unspecified roles,
 including canonical instruction parts and `Prompted` guidance, use a declared `developer` role on
 OpenAI when available and a declared `system` role otherwise. `Prompted` adds one required static
 schema instruction. Within peers of the same authority and placement, transient instructions keep
 composition order within `Static`, `AppendOnChange`, then `Dynamic`. Overlay provenance follows the
-emitted order; canonical history and tool groups retain causal order.
+emitted order; canonical history and tool groups retain causal order. Google GLA and Vertex
+project a batch of call-bound replies as a dedicated `user` content entry in call order.
+Ordinary user, unbound retry, and continuation parts stay outside that entry, including
+when they share a canonical request or follow in the next request.
 
 An adapter can remove schema annotations that carry no validation semantics.
 If the provider enforces only a subset of constraints, local validation still enforces the full contract.
@@ -221,7 +237,8 @@ Preserve ordinary call names, arguments, results, portable summaries and output 
 When a required group cannot be projected safely, the request fails.
 
 Only the detached request changes. Canonical history, saved checkpoints and future projections
-retain their original values.
+retain their original values. With [duplicate image references](12-memory-objects-and-media.md#duplicate-image-references)
+enabled, the detached projection counts active inline images, not their textual references.
 
 ## Responses transport
 

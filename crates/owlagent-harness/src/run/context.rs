@@ -83,6 +83,7 @@ impl BindContext<'_> {
         Some(crate::capability::media::UrlFetchBinding {
             fetcher: self.live.media_url_fetcher.clone()?,
             allowed_hosts: self.configuration().limits().allowed_hosts.clone(),
+            private_network_access: self.configuration().private_network_access(),
         })
     }
 

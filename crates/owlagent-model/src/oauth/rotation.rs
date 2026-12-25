@@ -424,6 +424,10 @@ impl RotationOwner {
                 self.state().sdk_blocked = None;
                 return Err(OAuthError::NotDispatched);
             }
+            Err(RefreshFailure::AddressDenied) => {
+                self.state().sdk_blocked = Some(OAuthError::TargetDenied);
+                return Err(OAuthError::TargetDenied);
+            }
             Err(RefreshFailure::Rejected) => {
                 self.state().sdk_blocked = Some(OAuthError::Reauthenticate);
                 return Err(OAuthError::Reauthenticate);
@@ -561,6 +565,9 @@ impl RotationOwner {
             }
             Err(RefreshFailure::RefreshNotDispatched) => {
                 (Resolution::ReleaseNotDispatched, OAuthError::NotDispatched)
+            }
+            Err(RefreshFailure::AddressDenied) => {
+                (Resolution::ReleaseNotDispatched, OAuthError::TargetDenied)
             }
             Err(RefreshFailure::Rejected) => (Resolution::Retire, OAuthError::Reauthenticate),
             // A reply from a foreign identity cannot establish whether the old

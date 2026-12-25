@@ -152,7 +152,9 @@ connection authorization first; credentials and Session/transfer selectors never
 URLs, logs, or model context. No carrier falls back to another transport to replay outstanding
 operations. Reverse WebSocket role reversal changes who initiates the socket; Envd remains the
 protocol responder. HTTP transport authentication and Session ownership are independent of TCP
-pooling. Stdio EOF follows the owning daemon deployment's shutdown semantics, not proof of
+pooling. External HTTP Envd clients default to public-only direct addresses and require an explicit
+instance opt-in to reach a private network. Preconnected carriers, reverse WebSockets, managed EIP
+tunnels and Unix sockets retain their own transport ownership. Stdio EOF follows the owning daemon deployment's shutdown semantics, not proof of
 effect absence.
 
 ```mermaid

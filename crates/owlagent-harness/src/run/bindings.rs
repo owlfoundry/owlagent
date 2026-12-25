@@ -14,7 +14,7 @@ use owlagent_core::{ErrorKind, HistoryScope, ModelCallId, RetryHint, RunId, Safe
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
     GenerationBinding, Model, ModelFuture, ModelProfile, ModelRoute, ModelSelector,
-    NewGenerationReason, ProviderCatalog, RunModelResolver,
+    NewGenerationReason, ProviderCatalog, ProviderFileAuthorizer, RunModelResolver,
 };
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
 
@@ -132,12 +132,19 @@ impl<'a> ModelBinding<'a> {
     pub(crate) fn resolve(
         self,
         identity: &RunIdentity,
-        allowed_hosts: Option<&std::collections::BTreeSet<String>>,
+        configuration: &RunConfiguration,
         selector: ModelSelector,
         authority: &RunAuthority,
         profile_limits: &owlagent_model::ModelProfileOverride,
     ) -> Result<BoundModel, SafeFailure> {
-        if !self.egress.enforces(allowed_hosts) {
+        if !self
+            .egress
+            .enforces(configuration.limits().allowed_hosts.as_ref())
+            || self
+                .model
+                .private_network_access()
+                .is_some_and(|access| access > configuration.private_network_access())
+        {
             return Err(binding_failure(
                 "model_egress_unenforceable",
                 "The model adapter cannot enforce the effective egress limit.",
@@ -211,6 +218,7 @@ pub struct RunBindings<'a> {
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) model: ModelBinding<'a>,
     pub(crate) media_projection: Option<Arc<MediaProjection>>,
+    pub(crate) provider_file_authorizer: Option<Arc<ProviderFileAuthorizer>>,
     pub(crate) file_media_understanding: BTreeMap<MediaKind, FileMediaReader<'a>>,
     pub(crate) media_url_fetcher: Option<Arc<dyn MediaUrlFetcher>>,
     pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
@@ -281,6 +289,7 @@ impl<'a> RunBindings<'a> {
             authority,
             model,
             media_projection: None,
+            provider_file_authorizer: None,
             file_media_understanding: BTreeMap::new(),
             media_url_fetcher: None,
             native_image_saver: None,
@@ -311,6 +320,13 @@ impl<'a> RunBindings<'a> {
             environment: None,
             borrowed_environment: None,
         }
+    }
+
+    /// Bind current read-only authority for explicit provider-owned file locators.
+    #[must_use]
+    pub fn with_provider_file_authorizer(mut self, authorize: Arc<ProviderFileAuthorizer>) -> Self {
+        self.provider_file_authorizer = Some(authorize);
+        self
     }
 
     #[must_use]
@@ -469,6 +485,15 @@ impl<'a> RunBindings<'a> {
         self
     }
 
+    /// Set a Host-approved trace session identifier (up to 256 bytes, no control characters).
+    /// Invalid values are omitted. The effective trace policy still controls disclosure.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub fn with_otel_session_id(mut self, session_id: impl AsRef<str>) -> Self {
+        self.otel.session_id = crate::otel::valid_session_id(session_id.as_ref()).map(Arc::from);
+        self
+    }
+
     /// Parent this Run explicitly; ambient OpenTelemetry context is never consulted.
     #[cfg(feature = "otel")]
     #[must_use]
@@ -613,6 +638,7 @@ pub(crate) struct LiveRun {
     pub(crate) dependencies: DependencyValue,
     pub(crate) model: BoundModel,
     pub(crate) media_projection: Option<Arc<MediaProjection>>,
+    pub(crate) provider_file_authorizer: Option<Arc<ProviderFileAuthorizer>>,
     pub(crate) file_media_understanding: BTreeMap<MediaKind, BoundReader>,
     pub(crate) media_url_fetcher: Option<Arc<dyn MediaUrlFetcher>>,
     pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,

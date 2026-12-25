@@ -55,6 +55,7 @@ async fn capture(request: &PreparedModelRequest, provider: Provider) -> Value {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let policy = EndpointPolicy {
         allow_loopback_cleartext: true,
+        private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
         ..Default::default()
     };
     let limits = TransportLimits::default();
@@ -97,7 +98,7 @@ async fn capture(request: &PreparedModelRequest, provider: Provider) -> Value {
             .unwrap(),
         ),
     };
-    let host = TestHost::new(model.clone());
+    let host = TestHost::new(model.clone()).with_local_network();
     let profile = model.profile();
     let prepared = prepare(
         request.history(),

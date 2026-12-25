@@ -249,6 +249,11 @@ governs retained work, reconciliation, and replay eligibility.
 
 ## Trust and persistence
 
+The Host authorizes routes; SDK-owned direct network clients enforce the
+[connection address ceiling](02-sdk-composition-and-capabilities.md#binding-a-run).
+The core owns pure address classification. Each transport binds that classification to its actual
+DNS answers and dial, without introducing network dependencies into the core.
+
 Executable capabilities and adapters are trusted application code in the Host process.
 The Host selects that code. Tool descriptions, retrieved files, model output, external servers,
 and restored payloads are data subject to validation at their receiving boundary.

@@ -39,6 +39,8 @@ A recorded instruction preserves its source and scope when history is projected 
 A request can collect several admitted inputs. Each keeps its identity, order, and content boundaries.
 Consecutive requests are legal when their ordering respects outstanding calls.
 A provider that requires alternating roles receives a compatible projection with the same semantics.
+For [Google](04-models-providers-and-output.md#modelprofile-and-request-projection), call-bound
+replies keep a separate provider user entry from ordinary user or correction content.
 
 ## Content algebra
 
@@ -60,6 +62,10 @@ Binary content uses a declared media type and a byte value or an explicitly supp
 A URL is a locator. Passing a URL to a provider and fetching its bytes locally are different operations.
 The Host authorizes the selected route before either disclosure or retrieval.
 A filename, MIME type, or text resembling a URI never triggers a read by itself.
+Provider files retain their typed identity and declaring origin. Before disclosure, the selected
+model route must support that origin and media type, and the current Host binding must authorize
+the specific provider file. An ordinary URL never grants provider-file access. See
+[media disclosure](12-memory-objects-and-media.md#media-urls-and-provider-files).
 
 A multimodal user part can contain text, an image, and a further text instruction in that order.
 A tool return can contain structured status and several attachments.

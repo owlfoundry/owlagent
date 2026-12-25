@@ -80,6 +80,7 @@ fn policy(wire: &Wire) -> EndpointPolicy {
     EndpointPolicy {
         allowed_hosts: Some(vec![format!("127.0.0.1:{}", wire.port())]),
         allow_loopback_cleartext: true,
+        private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
         ..EndpointPolicy::default()
     }
 }
@@ -693,14 +694,19 @@ async fn google_dialects_paths_keys_media_schema_and_served_usage() {
                 source: MediaSource::Bytes(BytesValue::Inline(vec![1, 2, 3].into())),
                 detail: None,
             },
-            Content::Document {
-                media_type: "application/pdf".into(),
-                source: MediaSource::Url("gs://bucket/report.pdf".into()),
+            Content::ProviderFile {
+                origin: vertex_model.profile().route.origin.clone(),
+                file_id: "gs://bucket/report.pdf".into(),
+                media_type: Some("application/pdf".into()),
                 display_name: None,
             },
         ],
     )]));
     let mut plan = options();
+    let route = vertex_model.profile().route.clone();
+    plan.provider_file_authorizer = Some(Arc::new(move |candidate, id, mime| {
+        *candidate == route && id == "gs://bucket/report.pdf" && mime == "application/pdf"
+    }));
     plan.instructions
         .push(TransientInstruction::text("instructions").with_role("system"));
     let schema = json!({"type":"object"});
@@ -763,9 +769,10 @@ async fn google_dialects_paths_keys_media_schema_and_served_usage() {
             .is_compatible_with(&vertex_model.profile().route.origin)
     );
     assert_eq!(
-        run(&gla, &h, plan.clone()).await.unwrap_err().failure.code,
-        "unsupported_provider_projection"
+        prepare(&h, gla.profile(), plan.clone()).unwrap_err().code,
+        "unsupported_provider_file"
     );
+    assert_eq!(wire.accepts(), 1);
     run(&gla, &dialog(), plan.clone()).await.unwrap();
     let request = http(&wire, 1);
     assert_eq!(
@@ -787,6 +794,99 @@ async fn google_dialects_paths_keys_media_schema_and_served_usage() {
     assert_eq!(
         http(&wire, 2).json()["generationConfig"],
         json!({"maxOutputTokens":2048,"responseMimeType":"application/json","responseSchema":schema})
+    );
+}
+
+#[tokio::test]
+async fn google_provider_file_authority_is_route_specific_and_does_not_upgrade_urls() {
+    let wire = Wire::new([g_ok(), g_ok()]).await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let document = |source| Content::Document {
+        media_type: "application/pdf".into(),
+        source,
+        display_name: None,
+    };
+    let with = |content| {
+        let mut h = history();
+        h.messages.push(message(vec![user(1, vec![content])]));
+        h
+    };
+    let id = "https://generativelanguage.googleapis.com/v1beta/files/report";
+    let route = model.profile().route.clone();
+    let file = Content::ProviderFile {
+        origin: route.origin.clone(),
+        file_id: id.into(),
+        media_type: Some("application/pdf".into()),
+        display_name: None,
+    };
+    let h = with(file.clone());
+    assert_eq!(
+        prepare(&h, model.profile(), options()).unwrap_err().code,
+        "provider_file_not_authorized"
+    );
+    let mut plan = options();
+    plan.provider_file_authorizer = Some(Arc::new(move |candidate, locator, mime| {
+        *candidate == route && locator == id && mime == "application/pdf"
+    }));
+    let mut foreign = model.profile().route.origin.clone();
+    foreign.account = Some("foreign".into());
+    let mut forged = file;
+    let Content::ProviderFile { origin, .. } = &mut forged else {
+        unreachable!()
+    };
+    *origin = foreign;
+    assert_eq!(
+        prepare(&with(forged), model.profile(), plan.clone())
+            .unwrap_err()
+            .code,
+        "unsupported_provider_file"
+    );
+    for url in [
+        id,
+        "gs://bucket/report.pdf",
+        "s3://bucket/report.pdf",
+        "https://BUCKET.STORAGE.GOOGLEAPIS.COM.:443/report",
+        "https://@example.com/report",
+        "https://example.com/report#fragment",
+        "https://example.com\\report",
+        "https://exa\nmple.com/report",
+    ] {
+        assert_eq!(
+            prepare(
+                &with(document(MediaSource::Url(url.into()))),
+                model.profile(),
+                plan.clone()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_media_url"
+        );
+    }
+    assert_eq!(wire.accepts(), 0);
+    run(&model, &h, plan.clone()).await.unwrap();
+    let public = "https://storage.googleapis.com.example.com/report";
+    run(
+        &model,
+        &with(document(MediaSource::Url(public.into()))),
+        plan,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        http(&wire, 0).json()["contents"][0]["parts"][0]["fileData"]["fileUri"],
+        id
+    );
+    assert_eq!(
+        http(&wire, 1).json()["contents"][0]["parts"][0]["fileData"]["fileUri"],
+        public
+    );
+    assert_eq!(
+        prepare(&h, model.profile(), options()).unwrap_err().code,
+        "provider_file_not_authorized"
     );
 }
 
@@ -937,6 +1037,69 @@ async fn google_parallel_calls_keep_signature_on_original_part_and_pair_by_key()
         );
         assert!(!body.to_string().contains("thoughtSignature"));
         assert!(!body.to_string().contains("hidden thought"));
+    }
+}
+
+#[tokio::test]
+async fn google_keeps_tool_replies_separate_from_ordinary_user_parts() {
+    for deployment in [GoogleDeployment::GenerativeLanguage, vertex("us-central1")] {
+        let wire = Wire::new([g_parallel(true), g_ok(), g_ok(), g_ok()]).await;
+        let model = google(&wire, deployment, GenerateContentOptions::default());
+        let mut plan = options();
+        plan.tools.push(tool("lookup"));
+        let mut h = dialog();
+        let candidate = completed(run(&model, &h, plan.clone()).await.unwrap());
+        plan.replay = retain(&mut h, &candidate);
+        let mut replies = g_replies_for_parallel(&candidate);
+        replies.pop().unwrap();
+        let user = user(2, vec![Content::Text("tail user".into())]);
+        let retry = message(vec![RequestPart::RetryPrompt {
+            call: None,
+            source: owlagent_core::RetryPromptSource::Validator,
+            content: vec![Content::Text("next retry".into())],
+            annotations: Annotations::new(),
+        }]);
+        for (index, (tail, next)) in [(true, false), (false, true), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut h = h.clone();
+            let mut replies = replies.clone();
+            if tail {
+                replies.push(user.clone());
+            }
+            h.messages.push(message(replies));
+            if next {
+                h.messages.push(retry.clone());
+            }
+            run(&model, &h, plan.clone()).await.unwrap();
+            let body = http(&wire, index + 1).json();
+            let contents = body["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 4);
+            let calls = contents[1]["parts"].as_array().unwrap();
+            let replies = contents[2]["parts"].as_array().unwrap();
+            assert_eq!(contents[2]["role"], "user");
+            assert_eq!(replies.len(), 2);
+            for (call, reply) in calls
+                .iter()
+                .filter_map(|part| part.get("functionCall"))
+                .zip(replies)
+            {
+                assert_eq!(reply["functionResponse"]["id"], call["id"]);
+                assert_eq!(reply["functionResponse"]["name"], call["name"]);
+            }
+            let parts: Vec<_> = [(tail, "tail user"), (next, "next retry")]
+                .into_iter()
+                .filter(|(include, _)| *include)
+                .map(|(_, text)| json!({"text":text}))
+                .collect();
+            assert_eq!(contents[3], json!({"role":"user","parts":parts}));
+            assert!(
+                contents
+                    .iter()
+                    .all(|turn| !turn["parts"].as_array().unwrap().is_empty())
+            );
+        }
     }
 }
 

@@ -1051,11 +1051,12 @@ async fn http_peer(stream: TcpStream, state: &HttpState) {
 #[tokio::test]
 async fn http_loopback_method_body_integrity_and_independent_delete() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = http::connect(
+    let client = http::connect_with_access(
         &format!("http://{}", listener.local_addr().unwrap()),
         AUTH,
         false,
         config(),
+        owlagent_core::PrivateNetworkAccess::AllowLocal,
     )
     .unwrap();
     let state = std::sync::Arc::new(HttpState::default());
@@ -1139,7 +1140,16 @@ fn http_endpoint_policy_never_formats_credentials_or_urls() {
         assert_eq!(error.effect(), Effect::NotDispatched);
         assert!(!format!("{error:?} {error}").contains(AUTH));
     }
-    assert!(http::connect("http://10.0.0.2", AUTH, true, config()).is_ok());
+    assert!(
+        http::connect_with_access(
+            "http://10.0.0.2",
+            AUTH,
+            true,
+            config(),
+            owlagent_core::PrivateNetworkAccess::AllowLocal
+        )
+        .is_ok()
+    );
     assert!(http::connect("http://198.51.100.1", AUTH, true, config()).is_err());
 }
 

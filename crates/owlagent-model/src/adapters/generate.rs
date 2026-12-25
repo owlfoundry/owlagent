@@ -29,6 +29,10 @@ pub(super) struct HttpModel {
 }
 
 impl HttpModel {
+    pub const fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
+        self.connection.endpoint.private_network_access
+    }
+
     pub fn bind(
         mut profile: ModelProfile,
         url: &str,

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     OutputRequirement, PreparedModelRequest, ToolChoice, ToolKind,
-    projection::{projection_digest, projection_failure, validate_content},
+    projection::{projection_digest, projection_failure},
     stream::REPLAY_BINDING,
 };
 
@@ -44,12 +44,14 @@ pub(super) fn request(
         match message {
             Message::Request(request) => {
                 let (replies, parts) = batch(request, pending.len())?;
-                let mut user = pending
+                let replies = pending
                     .iter()
                     .zip(replies)
                     .map(|((call, id), reply)| settle(call, id.as_deref(), reply, deployment))
                     .collect::<Result<Vec<_>, _>>()?;
                 pending.clear();
+                push_user_parts(&mut contents, replies, true);
+                let mut user = Vec::new();
                 for part in parts {
                     let (instruction, content) = plain_part(part)?;
                     if instruction {
@@ -68,7 +70,7 @@ pub(super) fn request(
                         );
                     }
                 }
-                turn(&mut contents, "user", "parts", user, true);
+                push_user_parts(&mut contents, user, false);
             }
             Message::Response(response) => {
                 if !pending.is_empty() {
@@ -91,6 +93,14 @@ pub(super) fn request(
     }
     body["contents"] = json!(contents);
     Ok(body)
+}
+
+fn push_user_parts(contents: &mut Vec<Value>, parts: Vec<Value>, is_reply: bool) {
+    let merge = !is_reply
+        && contents.last().is_some_and(|previous| {
+            previous["role"] == "user" && previous["parts"][0].get("functionResponse").is_none()
+        });
+    turn(contents, "user", "parts", parts, merge);
 }
 
 fn configure(
@@ -218,8 +228,38 @@ pub(super) fn media_class(mime: &str) -> Option<&str> {
     }
 }
 
-fn file_allowed(uri: &str, deployment: &GoogleDeployment) -> bool {
-    (deployment.is_vertex() && authenticated_url(uri, "gs")) || authenticated_url(uri, "https")
+pub(crate) fn provider_file_allowed(uri: &str, mime: &str, vertex: bool) -> bool {
+    if media_class(mime).is_none()
+        || !uri.split_once("://").is_some_and(|(_, tail)| {
+            !tail.split('/').next().unwrap_or_default().is_empty()
+                && !tail.split('/').next().unwrap_or_default().contains('@')
+        })
+        || !(authenticated_url(uri, "https") || vertex && authenticated_url(uri, "gs"))
+    {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(uri) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let path = url.path().trim_start_matches('/');
+    if url.port().is_some() || url.query().is_some() || path.is_empty() {
+        return false;
+    }
+    let host = host.trim_end_matches('.');
+    if vertex {
+        url.scheme() == "gs"
+            || host == "storage.googleapis.com"
+            || host.ends_with(".storage.googleapis.com")
+    } else {
+        host == "generativelanguage.googleapis.com"
+            && path
+                .strip_prefix("v1beta/files/")
+                .or_else(|| path.strip_prefix("v1/files/"))
+                .is_some_and(super::segment)
+    }
 }
 
 fn wire_part(content: &Content, deployment: &GoogleDeployment) -> Result<Value, SafeFailure> {
@@ -247,7 +287,7 @@ fn wire_part(content: &Content, deployment: &GoogleDeployment) -> Result<Value, 
             file_id,
             media_type: Some(mime),
             ..
-        } if media_class(mime).is_some() && file_allowed(file_id, deployment) => {
+        } if provider_file_allowed(file_id, mime, deployment.is_vertex()) => {
             return Ok(json!({"fileData":{"mimeType":mime, "fileUri":file_id}}));
         }
         _ => return system_part(content),
@@ -259,7 +299,7 @@ fn wire_part(content: &Content, deployment: &GoogleDeployment) -> Result<Value, 
         MediaSource::Bytes(value) => {
             Ok(json!({"inlineData":{"mimeType":mime,"data":bytes(value)?}}))
         }
-        MediaSource::Url(uri) if file_allowed(uri, deployment) => {
+        MediaSource::Url(uri) if authenticated_url(uri, "https") => {
             Ok(json!({"fileData":{"mimeType":mime,"fileUri":uri}}))
         }
         MediaSource::Url(_) => Err(unsupported()),
@@ -317,10 +357,7 @@ fn assistant<'a>(
         let signature = signatures.get(&index);
         let mut call = None;
         let mut value = match part {
-            ResponsePart::Content(value) => {
-                validate_content(prepared.profile(), std::slice::from_ref(value))?;
-                wire_part(value, deployment)?
-            }
+            ResponsePart::Content(value) => wire_part(value, deployment)?,
             ResponsePart::ReasoningSummary { text, .. } => json!({"text":text}),
             ResponsePart::PrivateReasoning(reasoning) => {
                 let Some(thinking) = private(&reasoning.payload) else {

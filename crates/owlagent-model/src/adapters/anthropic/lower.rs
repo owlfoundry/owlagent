@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::{
     CacheTtl, InstructionStability, OutputRequirement, PreparedModelRequest, PromptCacheConfig,
     Support, ToolChoice, ToolKind,
-    projection::{projection_digest, projection_failure, validate_content},
+    projection::{projection_digest, projection_failure},
     stream::REPLAY_BINDING,
 };
 
@@ -399,10 +399,7 @@ fn assistant<'a>(
             continue;
         }
         let value = match part {
-            ResponsePart::Content(value) => {
-                validate_content(prepared.profile(), std::slice::from_ref(value))?;
-                block(value)?
-            }
+            ResponsePart::Content(value) => block(value)?,
             ResponsePart::ReasoningSummary { text, .. } => json!({"type":"text", "text":text}),
             ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_) => {
                 let call = Call::from_part(part)?;

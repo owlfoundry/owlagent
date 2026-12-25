@@ -243,7 +243,14 @@ async fn full_host_dispatches_mcp_and_codeact_as_separate_tools() {
             mcp.id().clone(),
             McpRunInput(Arc::new(LoopbackHost(address))),
         )
-        .with_codeact_runtime(runtime.clone());
+        .with_codeact_runtime(runtime.clone())
+        .with_host_configuration(owlagent::harness::run::HostConfiguration {
+            limits: owlagent::harness::run::RunLimits {
+                private_network_access: Some(owlagent::core::PrivateNetworkAccess::AllowLocal),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
     let result = agent
         .run((), input(), bindings, RunOverrides::default())
         .await

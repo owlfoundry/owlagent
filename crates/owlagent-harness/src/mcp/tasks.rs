@@ -489,13 +489,19 @@ impl Observer<'_> {
                 }
                 Wake::Cancelled(result) => {
                     cancelling = None;
+                    if matches!(result, Err(Fault::AddressDenied { .. })) {
+                        return self.address_denied();
+                    }
                     self.record.cancellation = Some(ack(&result));
                     self.save().await;
                     None
                 }
                 Wake::Updated(result) => {
                     updating = None;
-                    if let Some((keys, delivery)) = result {
+                    if matches!(result, Err(Fault::AddressDenied { .. })) {
+                        return self.address_denied();
+                    }
+                    if let Ok(Some((keys, delivery))) = result {
                         for key in keys {
                             self.record.inputs.get_mut(&key).expect("sent key").delivery =
                                 Some(delivery);
@@ -506,7 +512,10 @@ impl Observer<'_> {
                 }
                 Wake::Subscribed(frames) => {
                     subscribe = None;
-                    subscription = frames;
+                    subscription = match frames {
+                        Ok(frames) => frames,
+                        Err(_) => return self.address_denied(),
+                    };
                     None
                 }
                 Wake::Published(result) => {
@@ -529,11 +538,15 @@ impl Observer<'_> {
                     poll_at = self.next_poll();
                     match result {
                         Ok(value) if complete(&value) => Snapshot::read(&value, true),
+                        Err(Fault::AddressDenied { .. }) => return self.address_denied(),
                         Err(Fault::Rpc(-32602 | -32021)) => return self.lost(),
                         _ => None,
                     }
                 }
-                Wake::Frame(frame) => match frame.and_then(|value| {
+                Wake::Frame(Some(Err(Fault::AddressDenied { .. }))) => {
+                    return self.address_denied();
+                }
+                Wake::Frame(frame) => match frame.and_then(Result::ok).and_then(|value| {
                     subscription_frame(&value, &self.record.task_id, &mut acknowledged).ok()
                 }) {
                     Some(Some(snapshot)) => Snapshot::read(&snapshot, true),
@@ -630,17 +643,23 @@ impl Observer<'_> {
             .min((remaining / 2).max(Duration::from_millis(50)))
     }
 
-    async fn subscribe(server: &Server, task_id: String, deadline: Instant) -> Option<Frames> {
+    async fn subscribe(
+        server: &Server,
+        task_id: String,
+        deadline: Instant,
+    ) -> Result<Option<Frames>, Fault> {
         let request = server.client.message(
             "subscriptions/listen",
             json!({"notifications":{"taskIds":[task_id]}}),
             server.caps(true),
         );
         let id = request.id;
-        let frames = tokio::time::timeout_at(deadline.into(), server.client.open(request))
-            .await
-            .ok()?
-            .ok()?;
+        let frames =
+            match tokio::time::timeout_at(deadline.into(), server.client.open(request)).await {
+                Ok(Ok(frames)) => frames,
+                Ok(Err(error @ Fault::AddressDenied { .. })) => return Err(error),
+                _ => return Ok(None),
+            };
         let frames = frames.filter_map(move |frame| async move {
             // Stdio multiplexes streams. Route notifications only to the original subscription ID.
             let belongs = |frame: &Value| {
@@ -653,7 +672,7 @@ impl Observer<'_> {
                 frame => Some(frame),
             }
         });
-        Some(Box::pin(frames))
+        Ok(Some(Box::pin(frames)))
     }
 
     async fn offer(
@@ -752,15 +771,16 @@ impl Observer<'_> {
         responses: Map<String, Value>,
         deadline: Instant,
         io: &CancellationToken,
-    ) -> Option<(Vec<String>, Delivery)> {
-        let host = server.host.interactions()?;
-        let task = scope.task.as_ref()?;
+    ) -> Result<Option<(Vec<String>, Delivery)>, Fault> {
+        let (Some(host), Some(task)) = (server.host.interactions(), scope.task.as_ref()) else {
+            return Ok(None);
+        };
         if !answers
             .iter()
             .filter(|answer| responses.contains_key(&answer.key))
             .all(|answer| offered.answer(host, &scope, answer).is_some())
         {
-            return None;
+            return Ok(None);
         }
         let keys = responses.keys().cloned().collect();
         let result = server
@@ -772,7 +792,10 @@ impl Observer<'_> {
                 io,
             )
             .await;
-        Some((keys, ack(&result)))
+        if let Err(error @ Fault::AddressDenied { .. }) = result {
+            return Err(error);
+        }
+        Ok(Some((keys, ack(&result))))
     }
 
     fn terminal(&self, terminal: Terminal) -> TaskSettlement {
@@ -800,6 +823,14 @@ impl Observer<'_> {
         }
     }
 
+    fn address_denied(&self) -> TaskSettlement {
+        TaskSettlement::SupervisionLost(failed(
+            self.call.clone(),
+            "address_denied",
+            EffectDisposition::UnknownEffect,
+        ))
+    }
+
     fn lost(&self) -> TaskSettlement {
         TaskSettlement::SupervisionLost(failed(
             self.call.clone(),
@@ -818,17 +849,17 @@ enum PreparedAnswers {
 enum Wake {
     Cancel,
     Cancelled(Result<Value, Fault>),
-    Updated(Option<(Vec<String>, Delivery)>),
-    Subscribed(Option<Frames>),
+    Updated(Result<Option<(Vec<String>, Delivery)>, Fault>),
+    Subscribed(Result<Option<Frames>, Fault>),
     Published(Option<Offered>),
     Poll,
     Polled(Result<Value, Fault>),
-    Frame(Option<Value>),
+    Frame(Option<Result<Value, Fault>>),
     Answers(Result<Vec<Answer>, SafeFailure>),
 }
 
-async fn next_frame(frames: &mut Option<Frames>) -> Option<Value> {
-    frames.as_mut()?.next().await?.ok()
+async fn next_frame(frames: &mut Option<Frames>) -> Option<Result<Value, Fault>> {
+    frames.as_mut()?.next().await
 }
 async fn await_in_flight<F: Future>(future: &mut Option<std::pin::Pin<Box<F>>>) -> F::Output {
     future.as_mut().expect("active future").await
@@ -941,9 +972,12 @@ impl ToolCompletion {
         {
             return failed(call, "mcp_result_unavailable", effect);
         }
+        let Ok(result) = model_result(self.value) else {
+            return failed(call, "mcp_result_unavailable", effect);
+        };
         let source = format!("mcp/{}", binding.source);
         let projected =
-            serde_json::to_string(&Untrusted::new(source, self.value)).expect("JSON result");
+            serde_json::to_string(&Untrusted::new(source, result)).expect("JSON result");
         let error = self.is_error.then(|| {
             failure(
                 ErrorKind::ToolOrExecution,
@@ -953,6 +987,72 @@ impl ToolCompletion {
         });
         evidence(call, effect, error, vec![Content::Text(projected)])
     }
+}
+
+fn model_result(mut raw: Value) -> Result<Value, ()> {
+    let blocks = std::mem::take(raw["content"].as_array_mut().ok_or(())?);
+    let mut content = Vec::with_capacity(blocks.len());
+    for mut block in blocks {
+        if !assistant_audience(&block) {
+            continue;
+        }
+        let fields: &[&str] = match block["type"].as_str() {
+            Some("text") => &["text"],
+            Some("image" | "audio") => &["data", "mimeType"],
+            Some("resource_link") => &["uri", "name", "title", "description", "mimeType"],
+            Some("resource") => &[],
+            _ => return Err(()),
+        };
+        let mut projected = take_strings(&mut block, fields);
+        projected.insert("type".into(), block["type"].take());
+        match projected["type"].as_str() {
+            Some("resource") => {
+                let resource =
+                    take_strings(&mut block["resource"], &["uri", "mimeType", "text", "blob"]);
+                projected.insert("resource".into(), Value::Object(resource));
+            }
+            Some("resource_link") if block["size"].is_u64() => {
+                projected.insert("size".into(), block["size"].take());
+            }
+            _ => {}
+        }
+        content.push(Value::Object(projected));
+    }
+    let mut result =
+        json!({"content":content, "isError":raw["isError"].as_bool().unwrap_or(false)});
+    if let Some(structured) = raw
+        .as_object_mut()
+        .and_then(|raw| raw.remove("structuredContent"))
+    {
+        result["structuredContent"] = structured;
+    }
+    Ok(result)
+}
+
+fn take_strings(value: &mut Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter()
+        .filter_map(|&key| {
+            let field = value.get_mut(key).filter(|field| field.is_string())?;
+            Some((key.into(), field.take()))
+        })
+        .collect()
+}
+
+fn assistant_audience(block: &Value) -> bool {
+    let Some(annotations) = block.get("annotations") else {
+        return true;
+    };
+    let Some(annotations) = annotations.as_object() else {
+        return false;
+    };
+    annotations.get("audience").is_none_or(|audience| {
+        audience.as_array().is_some_and(|audience| {
+            audience
+                .iter()
+                .all(|entry| matches!(entry.as_str(), Some("user" | "assistant")))
+                && audience.iter().any(|entry| entry == "assistant")
+        })
+    })
 }
 
 fn valid_content_block(block: &Value) -> bool {
@@ -1067,6 +1167,18 @@ impl super::catalog::Registration {
             let result = match reply {
                 Ok(result) => result,
                 Err(Fault::Refused) => return failed(call, "mcp_request_refused", stop),
+                Err(Fault::AddressDenied { dispatched }) => {
+                    return evidence(
+                        call,
+                        if dispatched {
+                            EffectDisposition::UnknownEffect
+                        } else {
+                            stop
+                        },
+                        Some(super::address_denied()),
+                        Vec::new(),
+                    );
+                }
                 Err(Fault::Rpc(_)) => return failed(call, "mcp_rpc_error", failed_effect()),
                 Err(_) => {
                     return failed(call, "mcp_effect_unknown", EffectDisposition::UnknownEffect);
@@ -1171,6 +1283,10 @@ impl super::catalog::Registration {
 /// # Errors
 /// Refuses an invalid owner association or an unavailable/corrupt execution record. A known
 /// task outside its original scope settles as lost with unknown effect, never as cancelled.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the recovered task's association and lease checks with its settlement"
+)]
 pub async fn await_original_task(
     host: Arc<dyn McpHost>,
     journal: &dyn McpSupervision,
@@ -1213,17 +1329,19 @@ pub async fn await_original_task(
                 record.binding.source,
                 record.binding.account
             ])));
+    let mut failure_code = "mcp_supervision_lost";
     if valid && OffsetDateTime::now_utc() < record.valid_before() {
         let deadline = to_instant(record.valid_before());
         let end = lease
             .deadline()
             .map_or(deadline, |owner| deadline.min(owner));
-        if let Ok(server) = Server::connect(
+        match Server::connect(
             host.clone(),
             run,
             &record.binding.source,
             limits,
             run_limits.allowed_hosts.clone(),
+            run_limits.private_network_access.unwrap_or_default(),
             Some(end),
             &CancellationToken::new(),
             Some(super::RecoveryScope {
@@ -1233,22 +1351,25 @@ pub async fn await_original_task(
             }),
         )
         .await
-            && server.tasks
         {
-            return Ok(Observer {
-                server: &server,
-                lease,
-                association,
-                record,
-                journal: Some(journal),
-                call,
-                grant: &|| true,
-                max_result: 64 * 1024,
-                disclosure: &|_| true,
-                release: None,
+            Ok(server) if server.tasks => {
+                return Ok(Observer {
+                    server: &server,
+                    lease,
+                    association,
+                    record,
+                    journal: Some(journal),
+                    call,
+                    grant: &|| true,
+                    max_result: 64 * 1024,
+                    disclosure: &|_| true,
+                    release: None,
+                }
+                .run()
+                .await);
             }
-            .run()
-            .await);
+            Err(error) if error.code == "address_denied" => failure_code = "address_denied",
+            _ => (),
         }
     }
     if let Some(interactions) = host.interactions() {
@@ -1267,7 +1388,7 @@ pub async fn await_original_task(
     }
     let settlement = TaskSettlement::SupervisionLost(failed(
         call,
-        "mcp_supervision_lost",
+        failure_code,
         EffectDisposition::UnknownEffect,
     ));
     if lease.is_current() {
@@ -1333,6 +1454,39 @@ mod tests {
                 .reduce(terminal("task"), created + time::Duration::milliseconds(20)),
             Reduction::Terminal(Terminal::Failed(-32000))
         ));
+        let wire = |meta: &str| {
+            json!({"taskId":"task", "status":"completed", "ttlMs":100,
+                "createdAt":"1970-01-01T00:00:00Z", "lastUpdatedAt":"1970-01-01T00:00:00.010Z",
+                "result":{"content":[{"type":"text","text":"hidden-user","annotations":{"audience":["user"]}}],"_meta":meta}
+            })
+        };
+        let original = wire("first-private-value");
+        let call = CallKey {
+            response_id: owlagent_core::ResponseId::new("response"),
+            ordinal: 0,
+        };
+        let ordinary = ToolCompletion::read(original["result"].clone())
+            .unwrap()
+            .project(call.clone(), &record.binding, 8192, &|value| {
+                value["_meta"] == "first-private-value"
+            });
+        let mut retained = record.clone();
+        let Reduction::Terminal(Terminal::Complete(result)) =
+            retained.reduce(Snapshot::read(&original, true).unwrap(), created)
+        else {
+            panic!("expected terminal result");
+        };
+        let recovered = result.project(call, &retained.binding, 8192, &|_| true);
+        assert_eq!(ordinary.disposition, recovered.disposition);
+        assert_eq!(ordinary.reply, recovered.reply);
+        assert!(matches!(
+            retained.reduce(
+                Snapshot::read(&wire("conflicting-private-value"), true).unwrap(),
+                created
+            ),
+            Reduction::Rejected
+        ));
+
         let mut no_ttl = record;
         no_ttl.ttl_ms = None;
         assert!(matches!(

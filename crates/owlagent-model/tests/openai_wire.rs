@@ -83,6 +83,7 @@ fn profile(name: &str) -> ModelProfile {
 fn policy() -> EndpointPolicy {
     EndpointPolicy {
         allow_loopback_cleartext: true,
+        private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
         ..EndpointPolicy::default()
     }
 }
@@ -2914,6 +2915,65 @@ async fn mislabeled_sse_and_bom_json_never_allow_availability_fallback() {
         assert_eq!(http_requests(&primary).len(), attempt);
         assert_eq!(alternate.accepts(), 0);
     }
+}
+
+#[tokio::test]
+async fn denied_dns_never_retries_or_falls_back_to_http_or_another_model() {
+    let primary = Wire::new([]).await;
+    let alternate = Wire::new([simple()]).await;
+    let endpoint = primary
+        .http("/gateway/responses")
+        .replace("127.0.0.1", "localhost");
+    let websocket_url = primary
+        .ws("/gateway/responses")
+        .replace("127.0.0.1", "localhost");
+    let primary_model = OpenAiResponses::bind(
+        profile("primary"),
+        &endpoint,
+        ResponsesOptions {
+            websocket_url: Some(websocket_url),
+            transport: ResponsesTransport::PreferWsAllowHttp,
+            ..ResponsesOptions::default()
+        },
+        &EndpointPolicy {
+            allow_loopback_cleartext: true,
+            ..EndpointPolicy::default()
+        },
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    let fallback = ModelFallback::new(
+        Arc::new(primary_model),
+        [Arc::new(responses(
+            &alternate,
+            "alternate",
+            ResponsesOptions::default(),
+        )) as Arc<dyn Model>],
+        &projector(history(), options()),
+    )
+    .unwrap();
+    let admission = Admission::default();
+    let result = fallback
+        .stream(
+            request(fallback.profile(), 1),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await;
+    let Err(error) = result else {
+        panic!("private DNS answer reached model dispatch");
+    };
+    assert_eq!(error.failure.code, "address_denied");
+    assert_eq!(
+        error.evidence.unwrap().dispatch,
+        DispatchEvidence::NotDispatched
+    );
+    assert!(error.reuse.is_none());
+    assert!(error.failure.retry_hint.is_none());
+    assert_eq!(admission.calls(), 1);
+    assert_eq!(primary.accepts(), 0);
+    assert_eq!(alternate.accepts(), 0);
 }
 
 #[tokio::test]

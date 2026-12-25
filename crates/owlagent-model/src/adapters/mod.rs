@@ -18,3 +18,5 @@ pub mod openai;
 
 pub use auth::{AuthSource, CallbackAuth, ScopedHeaders, StaticApiKey};
 pub use endpoint::{AuthorizedTarget, EndpointPolicy, TransportLimits};
+#[doc(hidden)]
+pub use endpoint::{GuardedResolver, check_literal, is_address_denied};

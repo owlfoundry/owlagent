@@ -1313,6 +1313,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "hex",
+ "hyper-util",
  "image",
  "opentelemetry",
  "opentelemetry_sdk",

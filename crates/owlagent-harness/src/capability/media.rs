@@ -82,6 +82,8 @@ pub struct MediaProjection {
     pub file_understanding: Option<FileUnderstanding>,
     pub content: ContentFilter,
     pub images: Option<ImageFilter>,
+    /// Reference repeated ordinary inline images in the detached serving request.
+    pub reference_duplicate_images: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -169,13 +171,14 @@ pub enum MediaUrlHop {
 }
 
 pub trait MediaUrlFetcher: Send + Sync {
-    /// Check the current endpoint policy, including DNS/address resolution (for example,
-    /// a private-address ban). The same policy must be enforced at connection time.
-    fn allows(&self, url: &Url) -> bool;
-    /// Request exactly one authorized hop. Never follow redirects automatically.
+    /// Check the current endpoint authority and ability to enforce the address ceiling.
+    fn allows(&self, url: &Url, access: owlagent_core::PrivateNetworkAccess) -> bool;
+    /// Request exactly one hop, validating the DNS answer actually used for the connection.
+    /// Never follow redirects automatically.
     fn fetch<'a>(
         &'a self,
         url: &'a Url,
+        access: owlagent_core::PrivateNetworkAccess,
         cancel: CancellationToken,
     ) -> ModelFuture<'a, Result<MediaUrlHop, SafeFailure>>;
 }
@@ -184,6 +187,7 @@ pub trait MediaUrlFetcher: Send + Sync {
 pub(crate) struct UrlFetchBinding {
     pub(crate) fetcher: Arc<dyn MediaUrlFetcher>,
     pub(crate) allowed_hosts: Option<BTreeSet<String>>,
+    pub(crate) private_network_access: owlagent_core::PrivateNetworkAccess,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -275,10 +279,19 @@ impl UrlFetchBinding {
     async fn follow(&self, raw: &str, cancel: CancellationToken) -> Result<Content, SafeFailure> {
         let mut url = checked_url(raw, self.allowed_hosts.as_ref())?;
         for hop in 0..=5 {
-            if youtube(&url) || !self.fetcher.allows(&url) {
+            if youtube(&url)
+                || owlagent_model::validate_media_url(url.as_str()).is_err()
+                || owlagent_model::adapters::check_literal(&url, self.private_network_access)
+                    .is_err()
+                || !self.fetcher.allows(&url, self.private_network_access)
+            {
                 return Err(media_error("media_url_denied"));
             }
-            match self.fetcher.fetch(&url, cancel.clone()).await? {
+            match self
+                .fetcher
+                .fetch(&url, self.private_network_access, cancel.clone())
+                .await?
+            {
                 MediaUrlHop::Redirect(next) if hop < 5 => {
                     if next.len() > 4096 {
                         return Err(media_error("media_url_denied"));
@@ -354,14 +367,17 @@ mod tests {
     }
 
     impl MediaUrlFetcher for Redirect {
-        fn allows(&self, url: &Url) -> bool {
+        fn allows(&self, url: &Url, access: owlagent_core::PrivateNetworkAccess) -> bool {
+            assert_eq!(access, owlagent_core::PrivateNetworkAccess::Deny);
             url.host_str() == Some("allowed.example")
         }
         fn fetch<'a>(
             &'a self,
             url: &'a Url,
+            access: owlagent_core::PrivateNetworkAccess,
             _: CancellationToken,
         ) -> ModelFuture<'a, Result<MediaUrlHop, SafeFailure>> {
+            assert_eq!(access, owlagent_core::PrivateNetworkAccess::Deny);
             self.calls.lock().unwrap().push(url.to_string());
             Box::pin(async { Ok(MediaUrlHop::Redirect(self.target.into())) })
         }
@@ -382,6 +398,7 @@ mod tests {
             let binding = UrlFetchBinding {
                 fetcher: fetcher.clone(),
                 allowed_hosts: None,
+                private_network_access: owlagent_core::PrivateNetworkAccess::Deny,
             };
             let result = binding
                 .acquire("https://allowed.example/initial", CancellationToken::new())

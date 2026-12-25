@@ -448,6 +448,8 @@ impl RunDriver {
                     .is_some_and(|hosts| {
                         !start.model.permits_egress(hosts.iter().map(String::as_str))
                     })
+                || start.model.private_network_access()
+                    > live.configuration.private_network_access()
             {
                 return Err(live_error("realtime_profile_denied"));
             }

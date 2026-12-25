@@ -78,6 +78,8 @@ impl GenerationAdmission for ContinuationAdmission {
 pub(super) struct DispatchSpan {
     operations: crate::otel::Operations,
     chat: std::sync::OnceLock<crate::otel::DispatchStart>,
+    first_chunk: std::sync::OnceLock<f64>,
+    reasoning_tokens: Option<u64>,
 }
 
 #[cfg(feature = "otel")]
@@ -86,11 +88,19 @@ impl DispatchSpan {
         Self {
             operations,
             chat: std::sync::OnceLock::new(),
+            first_chunk: std::sync::OnceLock::new(),
+            reasoning_tokens: None,
         }
     }
 
     pub(super) fn admitted(&self) {
         self.chat.get_or_init(|| self.operations.mark_dispatch());
+    }
+
+    fn chunk(&self) {
+        if let Some(start) = self.chat.get() {
+            self.first_chunk.get_or_init(|| start.elapsed());
+        }
     }
 }
 
@@ -98,7 +108,8 @@ impl DispatchSpan {
 impl Drop for DispatchSpan {
     fn drop(&mut self) {
         if let Some(start) = self.chat.take() {
-            self.operations.finish_dispatch(start);
+            self.operations
+                .finish_dispatch(start, self.first_chunk.take(), self.reasoning_tokens);
         }
     }
 }
@@ -128,6 +139,32 @@ pub(super) struct PublicPart {
     pub(super) kind: super::PublicPartKind,
     pub(super) emitted: bool,
     pub(super) opened_here: bool,
+}
+
+#[cfg(feature = "otel")]
+fn public_chunk(
+    parts: &BTreeMap<owlagent_model::PartId, PublicPart>,
+    event: &ModelStreamEvent,
+) -> bool {
+    use super::PublicPartKind::{Reasoning, Text, ToolArguments};
+    match event {
+        ModelStreamEvent::PartDelta { id, delta } => {
+            parts.get(id).is_some_and(|part| match (part.kind, delta) {
+                (Text | Reasoning, PartDelta::Text(value))
+                | (ToolArguments, PartDelta::Arguments(value)) => !value.is_empty(),
+                _ => false,
+            })
+        }
+        ModelStreamEvent::PartEnd { id, value } => parts.get(id).is_some_and(|part| {
+            !part.emitted
+                && match (part.kind, value) {
+                    (Text | Reasoning, Some(PartValue::Text(value)))
+                    | (ToolArguments, Some(PartValue::Arguments(value))) => !value.is_empty(),
+                    _ => false,
+                }
+        }),
+        _ => false,
+    }
 }
 
 impl RunDriver {
@@ -175,13 +212,17 @@ impl RunDriver {
                     return;
                 };
                 match (part.kind, delta) {
-                    (PublicPartKind::Text | PublicPartKind::Reasoning, PartDelta::Text(delta)) => {
+                    (PublicPartKind::Text | PublicPartKind::Reasoning, PartDelta::Text(delta))
+                        if !delta.is_empty() =>
+                    {
                         part.emitted = true;
                         part.opened_here = true;
                         self.emit_public_delta(key(*id), part.kind, delta.clone())
                             .await;
                     }
-                    (PublicPartKind::ToolArguments, PartDelta::Arguments(delta)) => {
+                    (PublicPartKind::ToolArguments, PartDelta::Arguments(delta))
+                        if !delta.is_empty() =>
+                    {
                         part.emitted = true;
                         part.opened_here = true;
                         self.emit_argument_progress(key(*id), delta.len()).await;
@@ -391,7 +432,7 @@ impl RunDriver {
         };
         let mut drain = Drain::new(parent, &cancellation, deadline);
         #[cfg(feature = "otel")]
-        let dispatch = self
+        let mut dispatch = self
             .otel
             .as_ref()
             .map(|otel| DispatchSpan::new(otel.operations(parent_span)));
@@ -592,6 +633,12 @@ impl RunDriver {
                 }
             };
             if primary {
+                #[cfg(feature = "otel")]
+                if let Some(dispatch) = &dispatch
+                    && public_chunk(&public_parts, &event)
+                {
+                    dispatch.chunk();
+                }
                 self.observe_public_part(binding, &mut public_parts, &event)
                     .await;
             }
@@ -631,6 +678,10 @@ impl RunDriver {
             }
         }
         let outcome = model.collect().await;
+        #[cfg(feature = "otel")]
+        if let Some(dispatch) = &mut dispatch {
+            dispatch.reasoning_tokens = outcome.evidence.usage.usage.counts.reasoning_tokens;
+        }
         if record_failure {
             self.primary_work.failed = !continued
                 && matches!(outcome.disposition, StreamDisposition::Interrupted { .. })

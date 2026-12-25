@@ -612,6 +612,58 @@ async fn lazy_poll_and_synchronous_bind_failure_keep_explicit_parent() {
 }
 
 #[tokio::test]
+async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
+    for expected in [None, Some(0), Some(3), Some(u64::MAX)] {
+        let (provider, exporter) = tracer();
+        let agent = builder()
+            .otel(trace_config(provider.clone()))
+            .build()
+            .unwrap();
+        let mut script = text("done");
+        script.insert(
+            0,
+            Step::Emit(ProviderEvent::Usage(UsageUpdate {
+                position: 1,
+                mode: UsageUpdateMode::Cumulative,
+                usage: RequestUsage {
+                    counts: Usage {
+                        reasoning_tokens: expected,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            })),
+        );
+        let host = TestHost::new(model([script]));
+        let run = agent
+            .run(
+                (),
+                input(vec![Content::Text("request".into())]),
+                host.bindings().0.with_otel_session_id("host-trace-session"),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
+        let spans = exporter.get_finished_spans().unwrap();
+        let chat = span_named(&spans, "gen_ai.chat");
+        assert_eq!(
+            attr(chat, "session.id"),
+            Some(&Attribute::from("host-trace-session"))
+        );
+        assert!(
+            matches!(attr(chat, "gen_ai.response.time_to_first_chunk"), Some(Attribute::F64(time)) if *time >= 0.0)
+        );
+        assert_eq!(
+            attr(chat, "gen_ai.usage.reasoning.output_tokens").cloned(),
+            expected
+                .and_then(|n| i64::try_from(n).ok())
+                .map(Attribute::from)
+        );
+    }
+}
+
+#[tokio::test]
 async fn refused_admission_has_an_attempt_but_no_dispatched_chat() {
     let (provider, exporter) = tracer();
     let agent = builder()

@@ -7,6 +7,7 @@ mod error;
 mod history;
 mod id;
 mod message;
+mod network;
 mod pricing;
 mod usage;
 
@@ -31,6 +32,7 @@ pub use message::{
     PrivateReasoningPart, ProviderOrigin, PublicEncryptedReasoning, RequestPart, ResponsePart,
     ResponseStatus, RetryPromptSource, ThoughtSignaturePart, ToolCallPart, ToolReturnPart,
 };
+pub use network::{AddressDenied, PrivateNetworkAccess};
 pub use pricing::{
     CurrencyCode, CurrencyCodeError, DecimalValueError, DimensionTariff, ModelCostInput,
     ModelCostQuote, NonNegativeDecimal, PricingBand, PricingCatalog, PricingDecline,

@@ -1,11 +1,30 @@
-use std::time::Duration;
+use std::{error::Error, io, sync::Arc, time::Duration};
+
+use owlagent_core::{AddressDenied, PrivateNetworkAccess};
 
 use reqwest::{
     Client, StatusCode, Url,
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{self, HeaderMap, HeaderValue},
 };
 
 use crate::{CompileError, DEFAULT_SOURCE_URL, DataFormat};
+
+struct MirrorResolver(PrivateNetworkAccess);
+
+impl Resolve for MirrorResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let access = self.0;
+        Box::pin(async move {
+            let answers: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if answers.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "empty DNS result").into());
+            }
+            access.check_resolved(&answers)?;
+            Ok(Box::new(answers.into_iter()) as Addrs)
+        })
+    }
+}
 
 pub(super) const MAX_BODY: usize = 4 * 1024 * 1024;
 
@@ -22,6 +41,8 @@ pub enum RefreshError {
     InvalidUrl,
     #[error("could not initialize the pricing HTTP client")]
     Client,
+    #[error(transparent)]
+    AddressDenied(#[from] AddressDenied),
     #[error("pricing HTTP request or response body failed")]
     Transport,
     #[error("unexpected pricing HTTP status {0}")]
@@ -67,6 +88,18 @@ impl HttpPriceSource {
     /// # Errors
     /// Rejects an invalid mirror URL or an unavailable HTTP client.
     pub fn new(url: &str, format: DataFormat) -> Result<Self, RefreshError> {
+        Self::new_with_access(url, format, PrivateNetworkAccess::Deny)
+    }
+
+    /// Bind an HTTPS mirror and explicit direct network ceiling.
+    ///
+    /// # Errors
+    /// Rejects an invalid or denied URL or an unavailable HTTP client.
+    pub fn new_with_access(
+        url: &str,
+        format: DataFormat,
+        access: PrivateNetworkAccess,
+    ) -> Result<Self, RefreshError> {
         let authority = url
             .strip_prefix("https://")
             .ok_or(RefreshError::InvalidUrl)?
@@ -85,13 +118,25 @@ impl HttpPriceSource {
         {
             return Err(RefreshError::InvalidUrl);
         }
-        Self::build(url, format, true)
+        Self::build(url, format, true, access)
     }
 
-    fn build(url: Url, format: DataFormat, https_only: bool) -> Result<Self, RefreshError> {
+    fn build(
+        url: Url,
+        format: DataFormat,
+        https_only: bool,
+        access: PrivateNetworkAccess,
+    ) -> Result<Self, RefreshError> {
+        if let Some(ip) = url
+            .host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
+        {
+            access.check(ip)?;
+        }
         let client = Client::builder()
             .https_only(https_only)
             .no_proxy()
+            .dns_resolver(Arc::new(MirrorResolver(access)))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_gzip()
@@ -116,6 +161,7 @@ impl HttpPriceSource {
             Url::parse(&format!("http://{addr}/prices")).unwrap(),
             format,
             false,
+            PrivateNetworkAccess::AllowLocal,
         )
         .unwrap()
     }
@@ -135,7 +181,15 @@ impl HttpPriceSource {
         if let Some(validator) = previous {
             request = request.header(header::IF_NONE_MATCH, &validator.etag);
         }
-        let mut response = request.send().await.map_err(|_| RefreshError::Transport)?;
+        let mut response = request.send().await.map_err(|error| {
+            if std::iter::successors(error.source(), |source| (*source).source())
+                .any(<dyn std::error::Error>::is::<AddressDenied>)
+            {
+                AddressDenied.into()
+            } else {
+                RefreshError::Transport
+            }
+        })?;
         match response.status() {
             StatusCode::NOT_MODIFIED => {
                 let Some(previous) = previous else {
@@ -183,6 +237,27 @@ impl HttpPriceSource {
         }
         Ok(Fetch::Body { bytes, validator })
     }
+}
+
+#[test]
+fn private_mirror_needs_explicit_instance_access_and_metadata_stays_denied() {
+    let url = "https://127.0.0.1/prices.json";
+    assert!(matches!(
+        HttpPriceSource::new(url, DataFormat::V2),
+        Err(RefreshError::AddressDenied(_))
+    ));
+    assert!(
+        HttpPriceSource::new_with_access(url, DataFormat::V2, PrivateNetworkAccess::AllowLocal)
+            .is_ok()
+    );
+    assert!(matches!(
+        HttpPriceSource::new_with_access(
+            "https://169.254.169.254/data",
+            DataFormat::V2,
+            PrivateNetworkAccess::AllowLocal
+        ),
+        Err(RefreshError::AddressDenied(_))
+    ));
 }
 
 fn opaque_tag(etag: &HeaderValue) -> &[u8] {

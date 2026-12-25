@@ -1,7 +1,10 @@
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, error::Error, fmt, io, net::IpAddr, sync::Arc, time::Duration};
 
-use owlagent_core::{ProviderOrigin, SafeFailure};
-use reqwest::{Proxy, Url};
+use owlagent_core::{AddressDenied, PrivateNetworkAccess, ProviderOrigin, SafeFailure};
+use reqwest::{
+    Proxy, Url,
+    dns::{Addrs, Name, Resolve, Resolving},
+};
 use tokio::time::Instant;
 
 use crate::{
@@ -14,6 +17,7 @@ use crate::{
 pub struct EndpointPolicy {
     pub allowed_hosts: Option<Vec<String>>,
     pub allow_loopback_cleartext: bool,
+    pub private_network_access: PrivateNetworkAccess,
     /// An explicit HTTP(S) proxy. The environment and system proxy settings are ignored.
     pub proxy: Option<String>,
     /// Host-bound non-secret parameters, e.g. Azure `api-version`. The URL itself cannot contain a query.
@@ -82,6 +86,7 @@ pub(super) struct BoundEndpoint {
     pub(super) target: AuthorizedTarget,
     pub(super) limits: TransportLimits,
     via_proxy: bool,
+    pub(super) private_network_access: PrivateNetworkAccess,
 }
 
 pub(crate) fn exact_url(
@@ -156,6 +161,12 @@ impl BoundEndpoint {
             return Err(projection_failure("invalid_transport_limits"));
         }
         let mut url = exact_url(raw, transport, policy.allow_loopback_cleartext)?;
+        let direct_access = if policy.proxy.is_some() {
+            PrivateNetworkAccess::AllowLocal
+        } else {
+            policy.private_network_access
+        };
+        check_literal(&url, direct_access).map_err(|_| address_denied())?;
         if policy
             .allowed_hosts
             .as_ref()
@@ -177,6 +188,7 @@ impl BoundEndpoint {
             },
             limits,
             via_proxy: policy.proxy.is_some(),
+            private_network_access: policy.private_network_access,
         })
     }
 
@@ -221,6 +233,59 @@ pub(super) fn host_ceiling(candidate: &str, target: &Url) -> bool {
     })
 }
 
+/// DNS resolver for SDK-owned direct connections. The returned numeric addresses
+/// are the exact candidates the HTTP connector may dial.
+#[doc(hidden)]
+pub struct GuardedResolver(pub PrivateNetworkAccess);
+
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let access = self.0;
+        Box::pin(async move {
+            let answers = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            approved_answers(access, answers)
+        })
+    }
+}
+
+fn approved_answers(
+    access: PrivateNetworkAccess,
+    answers: Vec<std::net::SocketAddr>,
+) -> Result<Addrs, Box<dyn Error + Send + Sync>> {
+    if answers.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "empty DNS result").into());
+    }
+    access.check_resolved(&answers)?;
+    Ok(Box::new(answers.into_iter()))
+}
+
+/// Check a literal (which bypasses the DNS resolver) at the connection boundary.
+///
+/// # Errors
+/// Rejects a literal forbidden by the supplied address ceiling.
+#[doc(hidden)]
+pub fn check_literal(url: &Url, access: PrivateNetworkAccess) -> Result<(), AddressDenied> {
+    if let Some(ip) = url
+        .host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+    {
+        access.check(ip)?;
+    }
+    Ok(())
+}
+
+/// Detect a policy refusal through the transport's error wrappers.
+#[doc(hidden)]
+#[must_use]
+pub fn is_address_denied(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| (*error).source())
+        .any(<dyn std::error::Error>::is::<AddressDenied>)
+}
+
+pub(super) fn address_denied() -> SafeFailure {
+    projection_failure("address_denied")
+}
+
 pub(super) fn scoped_client(
     policy: &EndpointPolicy,
     transport: Transport,
@@ -243,6 +308,8 @@ pub(super) fn scoped_client(
             return Err(invalid());
         }
         builder = builder.proxy(Proxy::all(url).map_err(|_| invalid())?);
+    } else {
+        builder = builder.dns_resolver(Arc::new(GuardedResolver(policy.private_network_access)));
     }
     builder.build().map_err(|_| invalid())
 }
@@ -276,5 +343,107 @@ impl IoScope {
             () = tokio::time::sleep_until(self.deadline) => Err(protocol("provider_deadline_exceeded")),
             result = operation => Ok(result),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::SocketAddr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    use super::*;
+
+    struct Answers {
+        access: PrivateNetworkAccess,
+        addresses: Vec<SocketAddr>,
+        calls: AtomicUsize,
+    }
+
+    impl Resolve for Answers {
+        fn resolve(&self, name: Name) -> Resolving {
+            assert_eq!(name.as_str(), "dial.fixture.test");
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let result = approved_answers(self.access, self.addresses.clone());
+            Box::pin(async { result })
+        }
+    }
+
+    #[tokio::test]
+    async fn production_address_gate_binds_the_numeric_connection_without_rewriting_host() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://dial.fixture.test:{}/sample", address.port());
+        let denied = Arc::new(Answers {
+            access: PrivateNetworkAccess::Deny,
+            addresses: vec!["8.8.8.8:0".parse().unwrap(), address],
+            calls: AtomicUsize::new(0),
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .dns_resolver(denied.clone())
+            .build()
+            .unwrap();
+        let error = client.get(&url).send().await.unwrap_err();
+        assert!(is_address_denied(&error));
+        assert_eq!(denied.calls.load(Ordering::Relaxed), 1);
+        assert!(
+            timeout(Duration::from_millis(10), listener.accept())
+                .await
+                .is_err()
+        );
+
+        let allowed = Arc::new(Answers {
+            access: PrivateNetworkAccess::AllowLocal,
+            addresses: vec![address],
+            calls: AtomicUsize::new(0),
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .dns_resolver(allowed.clone())
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                assert!(
+                    String::from_utf8(request)
+                        .unwrap()
+                        .to_ascii_lowercase()
+                        .contains(&format!("host: dial.fixture.test:{}\r\n", address.port()))
+                );
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        for _ in 0..2 {
+            assert!(
+                timeout(Duration::from_secs(2), client.get(&url).send())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+        }
+        server.await.unwrap();
+        assert_eq!(allowed.calls.load(Ordering::Relaxed), 2);
     }
 }
