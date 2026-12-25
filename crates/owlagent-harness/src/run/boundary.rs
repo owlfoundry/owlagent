@@ -20,6 +20,12 @@ use crate::{
 
 const BOUNDARY_BUDGET: Duration = Duration::from_secs(5);
 
+fn has_child_blobs(state: &HarnessState) -> bool {
+    state.children.iter().any(|child| {
+        !child.refs.is_empty() || matches!(child.payload, owlagent_core::BytesValue::Ref(_))
+    })
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct BoundaryBindings {
     pub(crate) sink: Option<Arc<dyn BoundarySink>>,
@@ -184,7 +190,7 @@ impl BoundaryDelivery {
         };
         let local_external =
             run.configuration.checkpoint_blobs == super::CheckpointBlobs::RequireStore;
-        let externalize = bindings.sink.is_some() || local_external;
+        let externalize = bindings.sink.is_some() || local_external || has_child_blobs(&state);
         let deadline = Instant::now() + BOUNDARY_BUDGET;
         let seal = async {
             let refs = blobs::seal(
@@ -228,7 +234,7 @@ impl BoundaryDelivery {
                 );
             }
         };
-        let local_store = if bindings.sink.is_none() && local_external && !cut.refs().is_empty() {
+        let local_store = if bindings.sink.is_none() && externalize && !cut.refs().is_empty() {
             bindings.store.clone()
         } else {
             None

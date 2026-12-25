@@ -12,6 +12,7 @@ categories = ["asynchronous"]
 
 [features]
 default = []
+acp = ["owlagent-harness/acp", "owlagent-stream-protocol?/acp"]
 mcp = ["owlagent-harness/mcp"]
 codeact = ["owlagent-harness/codeact"]
 testing = ["owlagent-model/testing", "owlagent-harness/testing"]
@@ -25,7 +26,7 @@ browser = ["owlagent-harness/browser"]
 prices = ["dep:owlagent-prices"]
 prices-refresh = ["prices", "owlagent-prices/refresh"]
 mem0 = ["owlagent-storage/mem0"]
-full = ["mem0", "stream-protocol", "envd-client", "oauth", "realtime", "docker", "e2b", "browser", "mcp", "codeact"]
+full = ["mem0", "stream-protocol", "envd-client", "oauth", "realtime", "docker", "e2b", "browser", "mcp", "codeact", "acp"]
 
 [dependencies]
 owlagent-core.workspace = true

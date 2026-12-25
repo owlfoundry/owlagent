@@ -34,7 +34,10 @@ pub mod tools;
 pub mod steering;
 
 /// Boundary for child runs and subagent snapshots.
-pub mod subagents {}
+pub mod subagents;
+
+#[cfg(any(feature = "mcp", feature = "acp"))]
+mod rpc_stdio;
 
 /// Boundary for the multi-mount `EnvironmentConnector` and `EnvironmentExecution` facade.
 pub mod environment;

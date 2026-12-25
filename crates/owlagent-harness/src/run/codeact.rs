@@ -568,6 +568,7 @@ impl RunDriver {
         // admitted effects. Queued callbacks stay queued until this review/approval ends.
         let mut corrections = std::mem::take(&mut self.tool_corrections);
         let prepared = pump(
+            self.child_pump(),
             live,
             Some(batch),
             &mut corrections,
@@ -759,6 +760,7 @@ impl RunDriver {
                 // completions while it is borrowed, then resume admitting callbacks.
                 let mut corrections = std::mem::take(&mut self.tool_corrections);
                 let reviewed = Box::pin(pump(
+                    self.child_pump(),
                     run.live(),
                     Some(batch),
                     &mut corrections,
@@ -923,6 +925,7 @@ impl RunDriver {
             browser_wait: None,
             ordering: declaration.ordering,
             transferable,
+            wait_mode: super::execution::WaitMode::Owner,
             release_at,
             enclosing: None,
             materialize,

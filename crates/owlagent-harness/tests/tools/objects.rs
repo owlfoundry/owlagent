@@ -842,7 +842,9 @@ fn dynamic_export(store: Arc<dyn ObjectStore>) -> ObjectExport {
     }
 }
 
-fn local_mount(directory: &tempfile::TempDir) -> owlagent_harness::environment::EnvironmentMount {
+pub(super) fn local_mount(
+    directory: &tempfile::TempDir,
+) -> owlagent_harness::environment::EnvironmentMount {
     use owlagent_harness::environment::{
         EnvironmentBinding, EnvironmentMount, EnvironmentSource, direct_local::DirectLocal,
     };

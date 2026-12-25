@@ -89,6 +89,7 @@ impl TestInvocation {
             effect,
             ordering,
             transferable: false,
+            wait_mode: crate::run::execution::WaitMode::Owner,
             release_at: None,
             enclosing: None,
             materialize: Box::new(move || {

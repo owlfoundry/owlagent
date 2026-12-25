@@ -112,6 +112,13 @@ pub struct AgentContext<'a> {
 }
 
 impl AgentContext<'_> {
+    pub(crate) fn subagent_support(&self) -> (bool, bool) {
+        (
+            self.live.inline_host.is_some(),
+            self.live.subagent_operator.is_some(),
+        )
+    }
+
     #[cfg(feature = "mcp")]
     pub(crate) fn mcp_supervision(&self) -> Option<std::sync::Arc<dyn crate::mcp::McpSupervision>> {
         self.live.execution.runtime.as_ref()?.mcp_supervision()

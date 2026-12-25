@@ -102,6 +102,34 @@ pub struct PassiveChild {
 }
 
 impl PassiveChild {
+    pub(crate) async fn decode(
+        value: &PortableState,
+        store: Option<&dyn StateBlobStore>,
+    ) -> Result<Self, SafeFailure> {
+        decode_child(value, store).await.map_err(|_| invalid())
+    }
+
+    pub(crate) async fn capture(
+        cut: &CheckpointCandidate,
+        store: Option<&dyn StateBlobStore>,
+    ) -> Result<Self, SafeFailure> {
+        let state = cut.state();
+        if !state.environments.is_empty()
+            || !matches!(&state.frontier, Frontier::Terminal { disposition: crate::run::RunDisposition::Completed, cleanup } if cleanup.is_empty())
+        {
+            return Err(invalid());
+        }
+        complete(state, cut.incorporated_inputs(), None)?;
+        validate_children(state, store).await?;
+        blobs::verify_refs(store, cut.refs())
+            .await
+            .map_err(|_| invalid())?;
+        Ok(Self {
+            state: state.clone(),
+            incorporated_inputs: cut.incorporated_inputs().to_vec(),
+        })
+    }
+
     /// # Errors
     /// Fails when the child has an invalid frontier or a conflicting blob closure.
     pub fn encode(&self) -> Result<PortableState, SafeFailure> {

@@ -1,0 +1,755 @@
+#[cfg(unix)]
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use std::{sync::Arc, time::Duration};
+
+use owlagent_core::ThreadId;
+use owlagent_model::{CancellationToken, ModelFuture};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::mpsc,
+};
+
+#[cfg(unix)]
+use tokio::sync::Notify;
+
+use crate::{
+    checkpoint::PortableState,
+    environment::{
+        Action, EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor,
+        EnvironmentExecution, EnvironmentMount, EnvironmentOwner, EnvironmentSource, MountCatalog,
+        NativeExit, OutputPage, PathStyle, ProcessControl, ProcessObservation, ProcessOperation,
+        ProcessResult, ProcessTreeCleanup, ShellRequest, TargetEvidence,
+    },
+    run::EgressPolicy,
+};
+
+use super::{
+    bridge::{Bridge, BridgeError, DispatchTool, ToolCall, ToolDispatcher, ToolSpec, alias},
+    *,
+};
+
+fn setup() -> SessionSetup {
+    SessionSetup {
+        key: AssociationKey {
+            thread: ThreadId::new("thread"),
+            peer: "peer".into(),
+            configuration: "v1".into(),
+        },
+        existing: None,
+        cwd: std::env::current_dir().unwrap(),
+        mcp_servers: Vec::new(),
+        capabilities: ClientCapabilities::default(),
+        authenticate: None,
+        profile: Profile::default(),
+    }
+}
+
+fn prompt(observations: mpsc::Sender<Observation>) -> Prompt {
+    Prompt {
+        content: vec![json!({"type":"text","text":"work"})],
+        timeout: Duration::from_secs(2),
+        callbacks: None,
+        bridge: None,
+        observations,
+    }
+}
+
+async fn recv(reader: &mut (impl AsyncBufRead + Unpin)) -> Value {
+    crate::rpc_stdio::read_frame(reader, 64 * 1024)
+        .await
+        .unwrap()
+}
+
+async fn send(writer: &mut (impl AsyncWrite + Unpin), frame: &Value) {
+    writer
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn handshake(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    meta: &Value,
+) {
+    let hello = recv(reader).await;
+    assert_eq!(hello["method"], "initialize");
+    assert_eq!(hello["params"]["protocolVersion"].as_u64(), Some(1));
+    send(
+        writer,
+        &reply(
+            hello["id"].clone(),
+            json!({"protocolVersion":1, "_meta":meta}),
+        ),
+    )
+    .await;
+    let new = recv(reader).await;
+    assert_eq!(new["method"], "session/new");
+    send(
+        writer,
+        &reply(new["id"].clone(), json!({"sessionId":"root"})),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn duplex_faults_retire_the_original_prompt_without_replay() {
+    for fault in ["disconnect", "no_terminal", "steering_unknown"] {
+        let (host, peer) = tokio::io::duplex(16 * 1024);
+        let mut client = Client::connected(host, Limits::default());
+        let mut setup = setup();
+        setup.profile = Profile {
+            steering: true,
+            text_steering: Some("_legacy/text".into()),
+            ..Profile::default()
+        };
+        let (started, seen) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(peer);
+            let mut read = BufReader::new(read);
+            handshake(
+                &mut read,
+                &mut write,
+                &json!({"owlagent":{"steering":true,"textSteering":"_legacy/text"}}),
+            )
+            .await;
+            let request = recv(&mut read).await;
+            assert_eq!(request["method"], "session/prompt");
+            started.send(()).unwrap();
+            if fault == "disconnect" {
+                return;
+            }
+            if fault == "steering_unknown" {
+                let command = recv(&mut read).await;
+                assert_eq!(command["method"], "_session/steering");
+                send(
+                    &mut write,
+                    &error(command["id"].clone(), -32603, "injected uncertain result"),
+                )
+                .await;
+            }
+            // No fallback, replacement prompt, or steering replay before close.
+            assert!(
+                crate::rpc_stdio::read_frame(&mut read, 64 * 1024)
+                    .await
+                    .is_err()
+            );
+        });
+        client.open(setup).await.unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let (controls, steer) = PromptControls::new(CancellationToken::new());
+        let mut first = prompt(tx.clone());
+        first.timeout = Duration::from_millis(250);
+        let (result, evidence) = tokio::join!(client.prompt(first, controls), async {
+            seen.await.unwrap();
+            if fault == "steering_unknown" {
+                Some(
+                    steer
+                        .send(vec![json!({"type":"text","text":"new input"})])
+                        .await,
+                )
+            } else {
+                None
+            }
+        });
+        assert_eq!(result, Err(AcpError::Unknown));
+        if fault == "steering_unknown" {
+            assert_eq!(evidence, Some(SteeringEvidence::Unknown));
+        }
+        let (controls, _) = PromptControls::new(CancellationToken::new());
+        assert_eq!(
+            client.prompt(prompt(tx), controls).await,
+            Err(AcpError::Unknown)
+        );
+        client.close().await.unwrap();
+        task.await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+struct Approvals {
+    entered: AtomicUsize,
+    notify: Notify,
+    release: Notify,
+}
+
+#[cfg(unix)]
+impl PromptCallbacks for Approvals {
+    fn permission(&self, _callback: Callback) -> ModelFuture<'_, Option<String>> {
+        Box::pin(async {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_one();
+            self.release.notified().await;
+            Some("yes".into())
+        })
+    }
+
+    fn dispatch(&self, _: Callback) -> ModelFuture<'_, Result<Value, CallbackError>> {
+        Box::pin(async { panic!("late callbacks cannot dispatch") })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_stdio_load_cancel_drain_and_reap_group() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("surviving-descendant");
+    let mut client = Client::stdio(
+        StdioBinding {
+            executable: PathBuf::from("/usr/bin/env"),
+            arguments: vec![
+                "python3".into(),
+                "-c".into(),
+                include_str!("peer.py").into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            environment: [("PATH".into(), std::env::var("PATH").unwrap())].into(),
+            working_directory: directory.path().to_path_buf(),
+        },
+        Limits {
+            cleanup: Duration::from_secs(1),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let mut setup = setup();
+    setup.existing = Some(Association {
+        key: setup.key.clone(),
+        session_id: "root".into(),
+    });
+    setup.capabilities.read_text_file = true;
+    setup.profile.ordered_prompt_boundary = true;
+    client.open(setup).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let approvals = Arc::new(Approvals {
+        entered: AtomicUsize::new(0),
+        notify: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut first = prompt(tx.clone());
+    first.callbacks = Some(approvals.clone());
+    let cancel = CancellationToken::new();
+    let (controls, _) = PromptControls::new(cancel.clone());
+    let stop = tokio::select! {
+        stop = client.prompt(first, controls) => stop,
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("stdio prompt timed out"),
+        () = async {
+            while approvals.entered.load(Ordering::SeqCst) != 2 { approvals.notify.notified().await; }
+            cancel.cancel();
+            // Release only after the peer saw both original cancellations and sent its tail.
+            let event = rx.recv().await.expect("tail update");
+            assert_eq!(event.update["sessionUpdate"], "usage_update");
+            approvals.release.notify_waiters();
+            std::future::pending::<()>().await;
+        } => unreachable!(),
+    };
+    assert_eq!(stop, Ok(StopReason::Cancelled));
+    if let Ok(event) = rx.try_recv() {
+        assert_eq!(event.update["sessionUpdate"], "usage_update");
+    }
+    // The acknowledged boundary admits standard untagged second-turn traffic.
+    let (tx, mut next_updates) = mpsc::channel(4);
+    let mut next = prompt(tx);
+    next.callbacks = Some(Arc::new(NextRead));
+    let (controls, _) = PromptControls::new(CancellationToken::new());
+    assert_eq!(client.prompt(next, controls).await, Ok(StopReason::EndTurn));
+    assert_eq!(
+        next_updates.try_recv().unwrap().update["content"]["text"],
+        "next"
+    );
+    assert!(next_updates.try_recv().is_err());
+    client.close().await.unwrap();
+    // Start the marker attempt only after close, so a delayed peer cannot create
+    // a marker before the client has had the opportunity to reap the group.
+    std::fs::write(marker.with_extension("trigger"), b"").unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!marker.exists(), "the process group left a live descendant");
+}
+
+#[cfg(unix)]
+struct NextRead;
+
+#[cfg(unix)]
+impl PromptCallbacks for NextRead {
+    fn permission(&self, _: Callback) -> ModelFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn dispatch(&self, callback: Callback) -> ModelFuture<'_, Result<Value, CallbackError>> {
+        Box::pin(async move {
+            assert_eq!(callback.request_id, "standard");
+            assert_eq!(callback.params["path"], "/next");
+            Ok(json!({"content":"next"}))
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelled_turn_without_boundary_retires_before_writing_another_prompt() {
+    for negotiate in [false, true] {
+        let (host, peer) = tokio::io::duplex(16 * 1024);
+        let mut client = Client::connected(host, Limits::default());
+        let mut setup = setup();
+        setup.profile.ordered_prompt_boundary = negotiate;
+        let (started, seen) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(peer);
+            let mut read = BufReader::new(read);
+            handshake(
+                &mut read,
+                &mut write,
+                &json!({"owlagent":{"orderedPromptBoundary":negotiate}}),
+            )
+            .await;
+            let first = recv(&mut read).await;
+            assert_eq!(first["method"], "session/prompt");
+            started.send(()).unwrap();
+            assert_eq!(recv(&mut read).await["method"], "session/cancel");
+            send(
+                &mut write,
+                &reply(first["id"].clone(), json!({"stopReason":"cancelled"})),
+            )
+            .await;
+            assert!(
+                crate::rpc_stdio::read_frame(&mut read, 64 * 1024)
+                    .await
+                    .is_err(),
+                "a second prompt was sent across an ambiguous boundary"
+            );
+        });
+        client.open(setup).await.unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let (controls, _) = PromptControls::new(cancel.clone());
+        let (result, ()) = tokio::join!(client.prompt(prompt(tx.clone()), controls), async {
+            seen.await.unwrap();
+            cancel.cancel();
+        });
+        assert_eq!(result, Ok(StopReason::Cancelled));
+        let (controls, _) = PromptControls::new(CancellationToken::new());
+        assert_eq!(
+            client.prompt(prompt(tx), controls).await,
+            Err(AcpError::Unknown)
+        );
+        client.close().await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
+struct NoDispatch;
+impl ToolDispatcher for NoDispatch {
+    fn dispatch(&self, _: DispatchTool) -> ModelFuture<'_, Result<Value, CallbackError>> {
+        panic!("unadmitted route dispatched")
+    }
+}
+
+#[tokio::test]
+async fn bridge_alias_collision_and_withheld_route_do_not_dispatch() {
+    let long = "x".repeat(55);
+    let tool = |name: String, identity: &str| ToolSpec {
+        name,
+        identity: identity.into(),
+        description: "fixture".into(),
+        input_schema: json!({"type":"object"}),
+    };
+    let short = alias(&long);
+    assert_eq!(short.len(), 45);
+    assert!(matches!(
+        Bridge::new(vec![tool(long.clone(), "a"), tool(short.clone(), "b")]),
+        Err(BridgeError::AliasCollision)
+    ));
+    let bridge = Bridge::new(vec![tool(long, "a")]).unwrap();
+    let scope = CallbackScope {
+        incarnation: Uuid::new_v4(),
+        session_id: "root".into(),
+        prompt_request: 3,
+        scope_id: Uuid::new_v4(),
+    };
+    bridge
+        .activate(scope.clone(), Vec::new(), Arc::new(NoDispatch))
+        .unwrap();
+    assert_eq!(bridge.list(Some(&scope)), []);
+    let call = |name| ToolCall {
+        name,
+        arguments: json!({}),
+        metadata: Value::Null,
+    };
+    assert_eq!(
+        bridge.call(&scope, call(short)).await.unwrap()["isError"],
+        true
+    );
+    assert_eq!(
+        bridge.call(&scope, call("missing".into())).await,
+        Err(CallbackError::InvalidParameters)
+    );
+    let mut child = scope.clone();
+    child.session_id = "child".into();
+    assert_eq!(
+        bridge.call(&child, call("missing".into())).await,
+        Err(CallbackError::Denied)
+    );
+}
+
+struct TerminalHost {
+    command: &'static str,
+    waiting: Arc<tokio::sync::Notify>,
+}
+
+impl environment::EnvironmentHost for TerminalHost {
+    fn permission(&self, _: Callback) -> ModelFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn map_path(&self, _: &CallbackScope, path: &str) -> Option<String> {
+        matches!(path, "/work" | r"C:\work").then(|| "/work".into())
+    }
+
+    fn terminal_command(&self, _: &Callback) -> Option<String> {
+        Some(self.command.into())
+    }
+
+    fn authorize<'a>(
+        &'a self,
+        authorization: environment::Authorization<'a>,
+    ) -> ModelFuture<'a, Option<environment::Permit>> {
+        Box::pin(async {
+            if authorization.callback.method == "terminal/wait_for_exit"
+                && let Some(milliseconds) = authorization.operands["wait_ms"].as_u64()
+                && milliseconds > 0
+            {
+                assert!(milliseconds <= 500);
+                self.waiting.notify_one();
+            }
+            Some(environment::Permit {
+                operation: owlagent_core::OperationId::new(uuid::Uuid::new_v4().to_string()),
+                current: Arc::new(|| true),
+            })
+        })
+    }
+
+    fn settle(
+        &self,
+        _: owlagent_core::OperationId,
+        disposition: owlagent_core::EffectDisposition,
+    ) -> ModelFuture<'_, ()> {
+        Box::pin(async move {
+            assert!(matches!(
+                disposition,
+                owlagent_core::EffectDisposition::Terminal { .. }
+            ));
+        })
+    }
+}
+
+fn terminal_fixture(
+    source: Arc<dyn EnvironmentSource>,
+    host: TerminalHost,
+) -> (EnvironmentOwner, environment::EnvironmentCallbacks) {
+    let descriptor = source.descriptor();
+    let mount = EnvironmentMount {
+        alias: "work".into(),
+        logical_root: "/work".into(),
+        cwd: "/work".into(),
+        native_root: descriptor.root,
+        style: descriptor.style,
+        ceiling: descriptor.actions,
+        binding: EnvironmentBinding {
+            target: descriptor.target,
+            configuration_revision: "v1".into(),
+            authority_revision: "v1".into(),
+            authority: Arc::new(|_| true),
+        },
+        source,
+    };
+    let (owner, _) = MountCatalog::new([mount], None).unwrap().bind();
+    owner.stage(&std::collections::BTreeMap::new()).unwrap();
+    owner.activate();
+    let callbacks = environment::EnvironmentCallbacks::new(owner.view(), Arc::new(host));
+    (owner, callbacks)
+}
+
+fn terminal_scope() -> CallbackScope {
+    CallbackScope {
+        incarnation: uuid::Uuid::new_v4(),
+        session_id: "root".into(),
+        prompt_request: 1,
+        scope_id: uuid::Uuid::new_v4(),
+    }
+}
+
+fn terminal_callback(scope: &CallbackScope, method: &str, params: Value) -> Callback {
+    Callback {
+        scope: scope.clone(),
+        request_id: json!(method),
+        method: method.into(),
+        params,
+        admissions: CancellationToken::new(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn long_terminal_pages_both_streams_and_waits_for_incomplete_utf8() {
+    use crate::environment::direct_local::{DirectLocal, NativeShell};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let root_str = root.to_str().unwrap();
+    let source = Arc::new(
+        DirectLocal::new(
+            root_str,
+            root_str,
+            Some(NativeShell {
+                executable: PathBuf::from("/bin/sh"),
+                argv: vec!["-c".into()],
+            }),
+        )
+        .unwrap(),
+    );
+    let waiting = Arc::new(Notify::new());
+    let (owner, callbacks) = terminal_fixture(
+        source,
+        TerminalHost {
+            command: concat!(
+                "head -c 9000 /dev/zero | tr '\\000' x; printf '\\342\\202'; printf ini >&2; ",
+                "while [ ! -e continue ]; do sleep .05; done; ",
+                "printf '\\254end'; head -c 9000 /dev/zero | tr '\\000' y >&2; printf done >&2",
+            ),
+            waiting: waiting.clone(),
+        },
+    );
+    let scope = terminal_scope();
+    let callback = |method, params| terminal_callback(&scope, method, params);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let started = std::time::Instant::now();
+        let created = callbacks.dispatch(callback("terminal/create", json!({"cwd":"/work","outputByteLimit":10000}))).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let terminal = json!({"terminalId":created["terminalId"]});
+        let first = callbacks.dispatch(callback("terminal/output", terminal.clone())).await.unwrap();
+        assert_eq!(first, json!({"output":format!("{}ini", "x".repeat(9000)), "truncated":false, "exitStatus":null}));
+        assert_eq!(callbacks.dispatch(callback("terminal/output", terminal.clone())).await.unwrap(), first);
+        let (exit, ()) = tokio::join!(
+            callbacks.dispatch(callback("terminal/wait_for_exit", terminal.clone())),
+            async {
+                // Only complete the character once ACP offers a bounded wait at the old cursor.
+                waiting.notified().await;
+                std::fs::write(root.join("continue"), b"").unwrap();
+            },
+        );
+        let exit = exit.unwrap();
+        assert_eq!(exit["exitCode"], 0);
+        let complete = callbacks.dispatch(callback("terminal/output", terminal)).await.unwrap();
+        assert_eq!(complete["output"], format!("{}€endini{}done", "x".repeat(987), "y".repeat(9000)));
+        assert_eq!(complete["truncated"], true);
+        assert_eq!(complete["exitStatus"], exit);
+        callbacks.finish(&scope).await.unwrap();
+    }).await.unwrap();
+    owner.freeze();
+    assert_eq!(
+        owner
+            .close(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await,
+        [],
+    );
+}
+
+#[derive(Clone)]
+struct SettledTerminal {
+    // Match Envd's two foreground cases: an observation with no pages when the
+    // wait budget expired, or a retained EOF that falls short of produced bytes.
+    truncated: bool,
+    waits: Arc<std::sync::Mutex<Vec<(u64, u64, Duration)>>>,
+}
+
+impl EnvironmentSource for SettledTerminal {
+    fn descriptor(&self) -> EnvironmentDescriptor {
+        EnvironmentDescriptor {
+            target: TargetEvidence {
+                namespace: "test".into(),
+                target: "terminal".into(),
+                generation: "1".into(),
+            },
+            style: PathStyle::Posix,
+            root: "/native".into(),
+            cwd: "/native".into(),
+            actions: [Action::Shell, Action::Wait, Action::Release].into(),
+            shell_egress: EgressPolicy::Unrestricted,
+            hard_deadline: false,
+        }
+    }
+
+    fn validate_state(
+        &self,
+        _: &EnvironmentBinding,
+        _: Option<&PortableState>,
+    ) -> crate::environment::Result<()> {
+        Ok(())
+    }
+
+    fn ensure_ready(
+        &self,
+        _: Option<PortableState>,
+        _: CancellationToken,
+    ) -> ModelFuture<'_, crate::environment::Result<Box<dyn EnvironmentConnector>>> {
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn EnvironmentConnector>) })
+    }
+}
+
+impl EnvironmentConnector for SettledTerminal {
+    fn open(
+        self: Box<Self>,
+        _: CancellationToken,
+    ) -> ModelFuture<'static, crate::environment::Result<Box<dyn EnvironmentExecution>>> {
+        Box::pin(async move { Ok(self as Box<dyn EnvironmentExecution>) })
+    }
+}
+
+fn eof_page(text: &str, offset: u64, observed_end: u64) -> OutputPage {
+    let next_offset = offset + text.len() as u64;
+    OutputPage {
+        requested_offset: offset,
+        start_offset: offset,
+        next_offset,
+        retained_start: 0,
+        observed_end,
+        omitted_before_bytes: 0,
+        decode_gap_bytes: 0,
+        observation_closed: true,
+        content_complete: next_offset == observed_end,
+        eof: true,
+        text: text.into(),
+    }
+}
+
+fn settled_result(process: Option<String>, pages: Option<[OutputPage; 2]>) -> ProcessResult {
+    let (stdout, stderr) = pages.map_or((None, None), |[out, err]| (Some(out), Some(err)));
+    ProcessResult {
+        process,
+        accepted: true,
+        observation: Some(ProcessObservation {
+            exit: Some(NativeExit {
+                success: true,
+                code: Some(0),
+                signal: None,
+                signal_name: None,
+                phase: Some("exited".into()),
+                termination_reason: None,
+            }),
+            stdout,
+            stderr,
+            stdin_open: false,
+            settled: true,
+            child_reaped: true,
+            process_tree_cleanup: ProcessTreeCleanup::Verified,
+        }),
+    }
+}
+
+impl EnvironmentExecution for SettledTerminal {
+    fn descriptor(&self) -> EnvironmentDescriptor {
+        EnvironmentSource::descriptor(self)
+    }
+
+    fn shell(
+        &self,
+        _: ShellRequest,
+        _: CancellationToken,
+    ) -> ModelFuture<'_, crate::environment::Result<ProcessResult>> {
+        let pages = self
+            .truncated
+            .then(|| [eof_page("out", 0, 8), eof_page("err", 0, 3)]);
+        Box::pin(async { Ok(settled_result(Some("retained".into()), pages)) })
+    }
+
+    fn process(
+        &self,
+        control: ProcessControl,
+        _: CancellationToken,
+    ) -> ModelFuture<'_, crate::environment::Result<ProcessResult>> {
+        assert_eq!(control.process, "retained");
+        let pages = match control.operation {
+            ProcessOperation::Wait {
+                stdout_offset,
+                stderr_offset,
+                wait,
+                ..
+            } => {
+                self.waits
+                    .lock()
+                    .unwrap()
+                    .push((stdout_offset, stderr_offset, wait));
+                Some(if self.truncated {
+                    [eof_page("", 3, 8), eof_page("", 3, 3)]
+                } else {
+                    [eof_page("out", 0, 3), eof_page("err", 0, 3)]
+                })
+            }
+            ProcessOperation::Release => None,
+            other => panic!("unexpected process operation {other:?}"),
+        };
+        Box::pin(async { Ok(settled_result(None, pages)) })
+    }
+}
+
+#[tokio::test]
+async fn truncated_eof_can_stop_before_the_observed_end() {
+    settled_output(true, "terminal/output").await;
+}
+
+#[tokio::test]
+async fn settled_terminal_with_retained_handle_still_fetches_missing_pages() {
+    for first in ["terminal/output", "terminal/wait_for_exit"] {
+        settled_output(false, first).await;
+    }
+}
+
+async fn settled_output(truncated: bool, first: &str) {
+    let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (owner, callbacks) = terminal_fixture(
+        Arc::new(SettledTerminal {
+            truncated,
+            waits: waits.clone(),
+        }),
+        TerminalHost {
+            command: "fixture",
+            waiting: Arc::default(),
+        },
+    );
+    let scope = terminal_scope();
+    let run = |method, params| callbacks.dispatch(terminal_callback(&scope, method, params));
+    let peer_cwd = if cfg!(windows) { r"C:\work" } else { "/work" };
+    let created = run("terminal/create", json!({"cwd":peer_cwd}))
+        .await
+        .unwrap();
+    let params = json!({"terminalId":created["terminalId"]});
+    let exit = json!({"exitCode":0,"signal":null});
+    let page = json!({"output":"outerr","truncated":truncated,"exitStatus":exit});
+    let first_result = run(first, params.clone()).await.unwrap();
+    assert_eq!(
+        first_result,
+        if first == "terminal/output" {
+            page.clone()
+        } else {
+            exit.clone()
+        }
+    );
+    assert_eq!(
+        run("terminal/wait_for_exit", params.clone()).await.unwrap(),
+        exit
+    );
+    assert_eq!(run("terminal/output", params).await.unwrap(), page);
+    let offset = if truncated { 3 } else { 0 };
+    assert_eq!(*waits.lock().unwrap(), [(offset, offset, Duration::ZERO)]);
+    callbacks.finish(&scope).await.unwrap();
+    owner.freeze();
+    assert_eq!(
+        owner
+            .close(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await,
+        []
+    );
+}

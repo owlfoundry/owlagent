@@ -106,6 +106,14 @@ mod tests {
             super::stream_protocol::overlay_custom_event;
     }
 
+    #[cfg(all(feature = "acp", feature = "stream-protocol"))]
+    #[test]
+    fn acp_projection_uses_the_harness_observation_type() {
+        let _: fn(
+            &super::harness::subagents::acp::Observation,
+        ) -> super::stream_protocol::AcpCustomEvent<'_> = super::stream_protocol::acp_custom_event;
+    }
+
     #[cfg(feature = "stream-protocol")]
     #[test]
     fn stream_feature_exposes_custom_event_namespace() {

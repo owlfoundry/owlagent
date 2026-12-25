@@ -30,6 +30,16 @@ pub struct EventHeader {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HarnessObservation {
     RunStarted,
+    /// Child observations have their own header while the enclosing event is sequenced by the root.
+    Child {
+        parent_run: RunId,
+        header: EventHeader,
+        observation: Box<HarnessObservation>,
+    },
+    ChildFinished {
+        disposition: super::RunDisposition,
+        execution_obligations: Vec<crate::tools::ExecutionObligation>,
+    },
     SteeringAccepted(crate::steering::SteeringReceipt),
     ModelRequest {
         attempt: ModelAttemptId,

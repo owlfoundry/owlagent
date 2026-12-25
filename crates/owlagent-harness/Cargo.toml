@@ -12,6 +12,7 @@ categories = ["asynchronous"]
 
 [features]
 default = []
+acp = []
 mcp = ["dep:reqwest"]
 codeact = []
 testing = ["owlagent-model/testing"]

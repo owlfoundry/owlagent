@@ -47,6 +47,8 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features codeact
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,codeact
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features codeact,mcp
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features acp
+	cargo check --lib --locked --no-default-features -p owlagent-stream-protocol --features acp
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser,envd
@@ -61,6 +63,15 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo check --lib --locked --no-default-features -p owlagent --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent --features browser,envd-client
 	cargo check --lib --locked --no-default-features -p owlagent --features realtime,stream-protocol
+	cargo check --lib --locked --no-default-features -p owlagent --features acp
+	cargo check --lib --locked --no-default-features -p owlagent --features acp,stream-protocol
+	cargo check --lib --locked --no-default-features -p owlagent --features acp,browser
+	@graph=$$(cargo tree --locked -p owlagent --no-default-features --features acp -e normal --prefix none) && \
+	  if printf '%s\n' "$$graph" | grep -Eq '^owlagent-stream-protocol '; then \
+	    echo 'facade acp must not activate stream-protocol' >&2; exit 1; fi
+	@graph=$$(cargo tree --locked -p owlagent-harness --no-default-features --features acp -e normal --depth 1 --prefix none) && \
+	  if printf '%s\n' "$$graph" | grep -Eq '^reqwest '; then \
+	    echo 'harness acp must not activate its optional reqwest dependency' >&2; exit 1; fi
 	cargo check --lib --locked --no-default-features -p owlagent --features full
 	cargo check --lib --locked --no-default-features -p owlagent --features docker
 	cargo check --lib --locked --no-default-features -p owlagent --features e2b
@@ -82,6 +93,7 @@ rust-test: ## Test workspace and isolated embedding combinations
 	cargo test --lib --locked --no-default-features -p owlagent-harness
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features mcp
+	cargo test --lib --locked --no-default-features -p owlagent-harness --features acp
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features envd
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features realtime
 	cargo test --lib --locked --no-default-features -p owlagent-harness --features browser,envd

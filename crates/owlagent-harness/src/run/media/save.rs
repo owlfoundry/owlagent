@@ -128,6 +128,7 @@ impl RunDriver {
                         browser_wait: None,
                         ordering: OrderingPolicy::Independent,
                         transferable: false,
+                        wait_mode: crate::run::execution::WaitMode::Owner,
                         release_at: None,
                         enclosing: None,
                         materialize: Box::new(move || {

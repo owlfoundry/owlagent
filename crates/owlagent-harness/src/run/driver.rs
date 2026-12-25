@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -67,22 +67,19 @@ pub(super) struct RunDriver {
     memory_input: Option<InputKey>,
     pub(super) pending_native: Option<Box<PendingNativeResponse>>,
     terminal_public_history: Option<CanonicalHistory>,
-    tx: mpsc::Sender<Observed>,
+    pub(super) delivery: Delivery,
     #[cfg(feature = "browser")]
     pub(super) browser_observations: (
         mpsc::Sender<HarnessObservation>,
         mpsc::Receiver<HarnessObservation>,
     ),
     finish: oneshot::Sender<Finished>,
-    pub(super) sequence: u64,
-    tail: VecDeque<Observed>,
     restore_observations: Vec<HarnessObservation>,
     started: bool,
-    attempt_delivery: Option<CancellationToken>,
     pub(super) reporting: Reporting,
     pub(super) displayed: u64,
     pub(super) boundary: BoundaryDelivery,
-    pub(super) steering: AdmissionOwner,
+    pub(super) steering: std::sync::Arc<AdmissionOwner>,
     pub(super) retries: u32,
     recovery_streak: u32,
     pub(super) primary_work: PrimaryWork,
@@ -98,7 +95,11 @@ pub(super) struct RunDriver {
     companions: Vec<BlobRef>,
     pub(super) extensions: BTreeMap<String, serde_json::Value>,
     pub(super) context: Option<crate::checkpoint::ContextState>,
-    children: Vec<crate::checkpoint::PortableState>,
+    pub(super) children: crate::subagents::Children,
+    pub(super) child_events: (
+        mpsc::Sender<crate::subagents::ChildEvent>,
+        Arc<tokio::sync::Mutex<mpsc::Receiver<crate::subagents::ChildEvent>>>,
+    ),
     continuation: Option<RestoringGeneration>,
     projection_selection: Option<super::projection::ProjectionSelection>,
     pub(super) usage_start: u64,
@@ -131,6 +132,16 @@ impl RunDriver {
             messages: Vec::new(),
         };
         let deadline = launch.as_ref().ok().and_then(Launch::deadline);
+        let steering = Arc::new(steering);
+        let delivery = Delivery {
+            state: Arc::default(),
+            identity: identity.clone(),
+            cancellation: cancellation.clone(),
+            deadline,
+            tx,
+            steering: steering.clone(),
+        };
+        let (child_tx, child_rx) = mpsc::channel(16);
         Self {
             definition,
             identity,
@@ -148,15 +159,12 @@ impl RunDriver {
             media: super::media::MediaState::default(),
             pending_native: None,
             terminal_public_history: None,
-            tx,
+            delivery,
             #[cfg(feature = "browser")]
             browser_observations: mpsc::channel(16),
             finish,
-            sequence: 0,
-            tail: VecDeque::new(),
             restore_observations: Vec::new(),
             started: false,
-            attempt_delivery: None,
             reporting: Reporting::default(),
             displayed: 0,
             boundary: BoundaryDelivery::new(checkpoint),
@@ -176,7 +184,8 @@ impl RunDriver {
             companions: Vec::new(),
             extensions: BTreeMap::new(),
             context: None,
-            children: Vec::new(),
+            children: crate::subagents::Children::default(),
+            child_events: (child_tx, Arc::new(tokio::sync::Mutex::new(child_rx))),
             continuation: None,
             projection_selection: None,
             memory: super::memory::RunMemory::default(),
@@ -213,11 +222,7 @@ impl RunDriver {
                 .public_requests()
         });
         let event = HarnessRunResultEvent {
-            header: header(
-                &self.identity,
-                &mut self.sequence,
-                OffsetDateTime::now_utc(),
-            ),
+            header: self.delivery.next_header(OffsetDateTime::now_utc()),
             result: HarnessRunResult {
                 outcome,
                 output,
@@ -239,13 +244,15 @@ impl RunDriver {
                 deferred,
             },
         };
-        drop(self.tx);
-        let _ = self.finish.send(Finished {
-            tail: self.tail,
-            event,
-        });
+        let tail = self.delivery.take_tail();
+        drop(self.delivery);
+        let _ = self.finish.send(Finished { tail, event });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered owner lifecycle through terminal publication and retirement"
+    )]
     async fn execute(&mut self) -> (RunOutcome, Option<AcceptedOutput>) {
         let launched = match self.launch.take().expect("drive once") {
             Ok(Launch::Fresh(bound, input)) => Box::pin(self.start_fresh(*bound, input)).await,
@@ -343,6 +350,13 @@ impl RunDriver {
             let _ = self.save(&live, outcome.state(), frontier).await;
             outcome.cancel_if_clean(&self.cancellation);
             outcome.add_cleanup(std::mem::take(&mut self.issues));
+        }
+        if !self.children.release_pins(&self.boundary.handle).await {
+            outcome.add_cleanup(vec![CleanupIssue {
+                owner: CapabilityId::new(crate::subagents::DELEGATION_OWNER),
+                required: true,
+                failure: state_failure("child_pin_retirement_unsettled"),
+            }]);
         }
         (outcome, output)
     }
@@ -449,7 +463,7 @@ impl RunDriver {
             .await?;
         self.context = state.context;
         self.restore_observations = patch_observations;
-        self.children = state.children;
+        self.children.replace(state.children);
         self.companions = state.companions;
         if let Some(deferred) = state.deferred {
             self.step_ordinal = deferred.ordinal;
@@ -651,7 +665,7 @@ impl RunDriver {
         state.pending_native.clone_from(&self.pending_native);
         state.last_response_at.clone_from(&self.media.accepted_at);
         state.context.clone_from(&self.context);
-        state.children.clone_from(&self.children);
+        state.children = self.children.snapshot();
         state.companions.clone_from(&self.companions);
         Ok((Box::new(state), inputs.incorporated))
     }
@@ -663,7 +677,7 @@ impl RunDriver {
     ) -> Result<Option<PublicationReceipt>, SafeFailure> {
         match self
             .boundary
-            .deliver(live, state, incorporated, self.sequence, None)
+            .deliver(live, state, incorporated, self.delivery.sequence(), None)
             .await
         {
             Ok(receipt) => Ok(receipt),
@@ -859,7 +873,7 @@ impl RunDriver {
         let mut entered = 0;
         let issue_base = self.issues.len();
         let attempt_cancel = self.cancellation.child_token();
-        self.attempt_delivery = Some(attempt_cancel.clone());
+        self.delivery.state().attempt = Some(attempt_cancel.clone());
         // A continuation is not active until the provider opens it with the rebound proof.
         if !matches!(path, GenerationPath::ProviderContinuation(_)) {
             self.steering.phase(Phase::Attempt {
@@ -930,7 +944,7 @@ impl RunDriver {
             )
             .await;
         }
-        self.attempt_delivery = None;
+        self.delivery.state().attempt = None;
         let accepted = match accepted {
             Err(_)
                 if preempted
@@ -1942,6 +1956,13 @@ impl RunDriver {
         }
     }
 
+    pub(super) fn child_pump(&self) -> ChildPump {
+        ChildPump {
+            delivery: self.delivery.clone(),
+            rx: self.child_events.1.clone(),
+        }
+    }
+
     pub(super) async fn emit(&mut self, observation: HarnessObservation, required: bool) {
         self.emit_steering().await;
         self.emit_raw(observation, required).await;
@@ -1957,14 +1978,15 @@ impl RunDriver {
 
     #[cfg(feature = "browser")]
     pub(super) fn emit_browser_observation(&mut self, observation: HarnessObservation) {
-        if self.tail.is_empty()
+        let mut state = self.delivery.state();
+        if state.tail.is_empty()
             && !self.cancellation.is_cancelled()
-            && let Ok(permit) = self.tx.try_reserve()
+            && let Ok(permit) = self.delivery.tx.try_reserve()
         {
             permit.send((
                 header(
                     &self.identity,
-                    &mut self.sequence,
+                    &mut state.sequence,
                     OffsetDateTime::now_utc(),
                 ),
                 observation,
@@ -1973,39 +1995,140 @@ impl RunDriver {
     }
 
     async fn emit_raw(&mut self, observation: HarnessObservation, required: bool) {
-        let occurred_at = OffsetDateTime::now_utc();
-        loop {
-            // A full observer queue must not prevent an already committed attempt handoff.
-            // The old attempt retains required observations until its producer has drained.
-            let reserved = tokio::select! {
-                biased;
-                _ = interrupted(&self.cancellation, self.deadline) => None,
-                () = async {
-                    if let Some(attempt) = &self.attempt_delivery {
-                        attempt.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => None,
-                permit = self.tx.reserve() => permit.ok(),
+        self.delivery.emit(observation, required).await;
+    }
+}
+
+#[derive(Default)]
+struct DeliveryState {
+    sequence: u64,
+    tail: VecDeque<Observed>,
+    attempt: Option<CancellationToken>,
+}
+
+/// Shared only between phases of the root driver, never with a child task. Root
+/// events keep one sequence even when a pending review or ACK borrows the driver.
+#[derive(Clone)]
+pub(super) struct Delivery {
+    state: Arc<Mutex<DeliveryState>>,
+    identity: RunIdentity,
+    cancellation: CancellationToken,
+    deadline: Option<Instant>,
+    tx: mpsc::Sender<Observed>,
+    steering: Arc<AdmissionOwner>,
+}
+
+impl Delivery {
+    fn state(&self) -> std::sync::MutexGuard<'_, DeliveryState> {
+        self.state.lock().expect("observation delivery")
+    }
+
+    pub(super) fn sequence(&self) -> u64 {
+        self.state().sequence
+    }
+
+    fn next_header(&self, at: OffsetDateTime) -> EventHeader {
+        header(&self.identity, &mut self.state().sequence, at)
+    }
+
+    fn take_tail(&self) -> VecDeque<Observed> {
+        std::mem::take(&mut self.state().tail)
+    }
+
+    fn enqueue(&self, observation: HarnessObservation, at: OffsetDateTime) {
+        let mut state = self.state();
+        let header = header(&self.identity, &mut state.sequence, at);
+        state.tail.push_back((header, observation));
+    }
+
+    async fn reserve(&self) -> Option<mpsc::Permit<'_, Observed>> {
+        let attempt = self.state().attempt.clone();
+        tokio::select! {
+            biased;
+            _ = interrupted(&self.cancellation, self.deadline) => None,
+            () = async {
+                if let Some(attempt) = attempt {
+                    attempt.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => None,
+            permit = self.tx.reserve() => permit.ok(),
+        }
+    }
+
+    async fn flush(&self) {
+        while !self.state().tail.is_empty() {
+            let Some(permit) = self.reserve().await else {
+                break;
             };
-            let Some(permit) = reserved else { break };
-            if let Some(buffered) = self.tail.pop_front() {
+            if let Some(buffered) = self.state().tail.pop_front() {
+                permit.send(buffered);
+            }
+        }
+    }
+
+    async fn emit(&self, observation: HarnessObservation, required: bool) {
+        let at = OffsetDateTime::now_utc();
+        // A full observer queue must not prevent a committed handoff. Required
+        // observations remain in the old attempt's final tail if delivery stops.
+        while let Some(permit) = self.reserve().await {
+            let mut state = self.state();
+            if let Some(buffered) = state.tail.pop_front() {
                 permit.send(buffered);
                 continue;
             }
-            permit.send((
-                header(&self.identity, &mut self.sequence, occurred_at),
-                observation,
-            ));
+            permit.send((header(&self.identity, &mut state.sequence, at), observation));
             return;
         }
         if required {
-            self.tail.push_back((
-                header(&self.identity, &mut self.sequence, occurred_at),
-                observation,
-            ));
+            self.enqueue(observation, at);
         }
+    }
+}
+
+pub(super) struct ChildPump {
+    delivery: Delivery,
+    rx: Arc<tokio::sync::Mutex<mpsc::Receiver<crate::subagents::ChildEvent>>>,
+}
+
+impl ChildPump {
+    pub(super) async fn forward(&self) {
+        self.delivery.flush().await;
+        let event = self.rx.lock().await.recv().await;
+        if let Some(event) = event {
+            self.forward_event(event).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    pub(super) async fn drain_ready(&self) {
+        loop {
+            let event = self.rx.lock().await.try_recv();
+            let Ok(event) = event else { break };
+            self.forward_event(event).await;
+        }
+    }
+
+    async fn forward_event(&self, event: crate::subagents::ChildEvent) {
+        // No await between receipt and enqueue: leaving a wait phase cannot drop
+        // an already received child event even if external delivery is blocked.
+        for receipt in self.delivery.steering.drain_observations() {
+            self.delivery.enqueue(
+                HarnessObservation::SteeringAccepted(receipt),
+                OffsetDateTime::now_utc(),
+            );
+        }
+        self.delivery.enqueue(
+            HarnessObservation::Child {
+                parent_run: self.delivery.identity.run_id.clone(),
+                header: event.header,
+                observation: Box::new(event.observation),
+            },
+            OffsetDateTime::now_utc(),
+        );
+        self.delivery.flush().await;
     }
 }
 

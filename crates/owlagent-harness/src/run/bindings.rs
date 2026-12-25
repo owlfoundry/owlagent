@@ -218,6 +218,9 @@ pub struct RunBindings<'a> {
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
+    pub(crate) inline_approver: Option<Arc<crate::subagents::InlineApprover>>,
+    pub(crate) inline_host: Option<Arc<dyn crate::subagents::InlineHost>>,
+    pub(crate) subagent_operator: Option<crate::subagents::Operator>,
     pub(crate) execution: ExecutionBindings,
     pub(crate) dependencies: Option<DependencyValue>,
     pub(crate) host: HostConfiguration,
@@ -283,6 +286,9 @@ impl<'a> RunBindings<'a> {
             model_recovery: None,
             reporters: Reporters::default(),
             checkpoint: BoundaryBindings::default(),
+            inline_approver: None,
+            inline_host: None,
+            subagent_operator: None,
             execution: ExecutionBindings::default(),
             #[cfg(any(test, feature = "testing"))]
             prepared_fixture: None,
@@ -411,6 +417,27 @@ impl<'a> RunBindings<'a> {
     #[must_use]
     pub fn with_thread_ordering(mut self, ordering: Arc<ThreadOrdering>) -> Self {
         self.execution.ordering = Some(ordering);
+        self
+    }
+
+    #[must_use]
+    pub fn with_inline_approver(mut self, approve: Arc<crate::subagents::InlineApprover>) -> Self {
+        self.inline_approver = Some(approve);
+        self
+    }
+
+    #[must_use]
+    pub fn with_inline_host(mut self, host: Arc<dyn crate::subagents::InlineHost>) -> Self {
+        self.inline_host = Some(host);
+        self
+    }
+
+    #[must_use]
+    pub fn with_subagent_operator(
+        mut self,
+        operator: Arc<dyn crate::subagents::SubagentOperator>,
+    ) -> Self {
+        self.subagent_operator = Some(operator);
         self
     }
 
@@ -562,6 +589,9 @@ pub(crate) struct LiveRun {
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
     pub(crate) checkpoint: BoundaryBindings,
+    pub(crate) inline_approver: Option<Arc<crate::subagents::InlineApprover>>,
+    pub(crate) inline_host: Option<Arc<dyn crate::subagents::InlineHost>>,
+    pub(crate) subagent_operator: Option<crate::subagents::Operator>,
     pub(crate) execution: ExecutionBindings,
     pub(crate) reviewer: Option<ToolReviewer>,
     #[cfg(feature = "codeact")]

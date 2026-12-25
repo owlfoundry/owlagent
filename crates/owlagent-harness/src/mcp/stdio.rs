@@ -26,7 +26,7 @@ mod native {
     use futures_util::stream;
     use serde_json::{Value, json};
     use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncWriteExt, BufReader},
         process::Command,
         sync::{broadcast, mpsc, oneshot, watch},
     };
@@ -44,10 +44,6 @@ mod native {
     }
 
     impl Stdio {
-        #[expect(
-            clippy::too_many_lines,
-            reason = "own native stdin, drains and process-group reaping together"
-        )]
         pub fn start(binding: StdioBinding, limits: &McpLimits) -> Result<Self, Fault> {
             if !binding.executable.is_absolute()
                 || binding
@@ -91,24 +87,11 @@ mod native {
                 stdin.shutdown().await
             });
             let mut output = tokio::spawn(async move {
-                let mut line = Vec::new();
                 loop {
-                    let chunk = stdout.fill_buf().await.ok()?;
-                    if chunk.is_empty() {
-                        return None::<()>;
-                    }
-                    let end = chunk.iter().position(|b| *b == b'\n');
-                    let count = end.unwrap_or(chunk.len());
-                    if count > max_frame - line.len() {
-                        return None;
-                    }
-                    line.extend_from_slice(&chunk[..count]);
-                    stdout.consume(count + usize::from(end.is_some()));
-                    if end.is_none() {
-                        continue;
-                    }
-                    let frame = serde_json::from_slice::<Value>(&line).ok()?;
-                    line.clear();
+                    let Ok(frame) = crate::rpc_stdio::read_frame(&mut stdout, max_frame).await
+                    else {
+                        break;
+                    };
                     if let Some(id) = frame["id"].as_u64() {
                         if let Some(sender) = readers.lock().expect("MCP routes").get(&id) {
                             let _ = sender.try_send(frame);
@@ -135,10 +118,13 @@ mod native {
                 }
                 let target = format!("-{pid}");
                 // Keep the leader unreaped until after the group signal to fence PID reuse.
-                let _ = signal("-TERM", &target).await;
+                let _ = crate::rpc_stdio::signal("-TERM", &target).await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let killed = signal("-KILL", &target).await;
-                let gone = killed || !signal("-0", &target).await;
+                let killed = crate::rpc_stdio::signal("-KILL", &target)
+                    .await
+                    .unwrap_or(false);
+                let gone =
+                    killed || matches!(crate::rpc_stdio::signal("-0", &target).await, Ok(false));
                 if !gone {
                     let _ = child.start_kill();
                 }
@@ -209,17 +195,6 @@ mod native {
                 .await
                 .is_ok_and(|result| *result == Some(true))
         }
-    }
-
-    async fn signal(kind: &str, target: &str) -> bool {
-        Command::new("/bin/kill")
-            .args([kind, "--", target])
-            .stdin(Pipe::null())
-            .stdout(Pipe::null())
-            .stderr(Pipe::null())
-            .status()
-            .await
-            .is_ok_and(|status| status.success())
     }
 
     struct Route {
