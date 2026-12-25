@@ -2,14 +2,55 @@ import { defineConfig, type HeadConfig } from "vitepress";
 
 const origin = "https://owlagent-docs.owlfoundry.org";
 const github = "https://github.com/owlfoundry/owlagent";
-const en = [
-  { text: "Getting started", link: "/guide/getting-started" },
-  { text: "Architecture", link: "/guide/architecture" },
+type Locale = "en" | "zh";
+type Label = Record<Locale, string>;
+
+const guideGroups: { title: Label; pages: { slug: string; title: Label }[] }[] = [
+  {
+    title: { en: "Start here", zh: "开始使用" },
+    pages: [
+      { slug: "getting-started", title: { en: "Getting started", zh: "快速入门" } },
+      { slug: "architecture", title: { en: "Architecture", zh: "架构" } },
+      { slug: "features", title: { en: "Feature matrix", zh: "Feature 矩阵" } },
+    ],
+  },
+  {
+    title: { en: "Embedding", zh: "嵌入应用" },
+    pages: [
+      { slug: "host-runs", title: { en: "Host runs", zh: "宿主运行" } },
+      { slug: "models-and-testing", title: { en: "Models and testing", zh: "模型与测试" } },
+      { slug: "environments", title: { en: "Environments", zh: "执行环境" } },
+      { slug: "browser-and-realtime", title: { en: "Browser and Live Desktop", zh: "浏览器与实时桌面" } },
+    ],
+  },
+  {
+    title: { en: "Capabilities", zh: "能力集成" },
+    pages: [
+      { slug: "memory-objects-media", title: { en: "Memory, objects, and media", zh: "记忆、对象与媒体" } },
+      { slug: "tools-and-connectors", title: { en: "Tools and connectors", zh: "工具与连接器" } },
+      { slug: "subagents", title: { en: "Subagents", zh: "子智能体" } },
+    ],
+  },
+  {
+    title: { en: "Observing runs", zh: "运行观测" },
+    pages: [
+      { slug: "usage-and-pricing", title: { en: "Usage and pricing", zh: "用量与计价" } },
+      { slug: "observability", title: { en: "Observability", zh: "可观测性" } },
+      { slug: "stream-and-display", title: { en: "Stream and display", zh: "流与展示" } },
+    ],
+  },
 ];
-const zh = [
-  { text: "快速入门", link: "/zh/guide/getting-started" },
-  { text: "架构", link: "/zh/guide/architecture" },
-];
+
+function guideNavigation(locale: Locale) {
+  const prefix = locale === "zh" ? "/zh/guide/" : "/guide/";
+  return guideGroups.map(({ title, pages }) => ({
+    text: title[locale],
+    items: pages.map(({ slug, title }) => ({ text: title[locale], link: prefix + slug })),
+  }));
+}
+
+const en = guideNavigation("en");
+const zh = guideNavigation("zh");
 
 export default defineConfig({
   title: "OwlAgent",
@@ -80,7 +121,7 @@ export default defineConfig({
       description: "可嵌入 Rust 应用的智能体 SDK 与执行框架",
       themeConfig: {
         nav: zh,
-        sidebar: [{ text: "指南", items: zh }],
+        sidebar: zh,
         outline: { label: "页面导航" },
         docFooter: { prev: "上一页", next: "下一页" },
         lastUpdated: { text: "最后更新" },
@@ -107,7 +148,7 @@ export default defineConfig({
   themeConfig: {
     logo: "/favicon.svg",
     nav: en,
-    sidebar: [{ text: "Guide", items: en }],
+    sidebar: en,
     lastUpdated: { text: "Last updated" },
     socialLinks: [{ icon: "github", link: github }],
     search: {

@@ -5,7 +5,7 @@ description: 了解 OwlAgent Rust 智能体 SDK 的八个 crate、架构边界�
 hero:
   name: OwlAgent
   text: 可嵌入 Rust 应用的智能体框架
-  tagline: 从类型化的基础组件入手，了解进程内执行、工具调用和状态恢复的设计。
+  tagline: 在 Rust 应用中嵌入模型调用、工具执行和可续跑的智能体。
   image:
     src: /favicon.svg
     alt: OwlFoundry 徽标
@@ -22,6 +22,8 @@ hero:
 features:
   - title: owlagent-core
     details: 统一标识符、消息、用量、计价与错误分类。
+  - title: owlagent-prices
+    details: 内置模型价格目录，以及由宿主显式触发的价格刷新。
   - title: owlagent-model
     details: 模型接口、供应商适配与供应商请求恢复。
   - title: owlagent-storage
@@ -33,5 +35,5 @@ features:
   - title: owlagent-stream-protocol
     details: 进程内 AG-UI 事件与展示状态投影。
   - title: owlagent
-    details: 统一入口，可按 feature 启用流协议与 envd 客户端。
+    details: 统一 SDK 入口，按需启用集成。
 ---

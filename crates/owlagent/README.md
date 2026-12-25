@@ -1,26 +1,25 @@
 # owlagent
 
-The ergonomic facade for the OwlAgent SDK and process-local harness.
-
-By default, `owlagent` re-exports the core workspace crates:
-
-- `core` (`owlagent-core`): identifiers, canonical messages, history validation, usage, and pricing
-- `storage` (`owlagent-storage`): continuation state blobs, immutable objects, and reference stores
-- `model` (`owlagent-model`): provider-neutral model streaming, OpenAI, Anthropic, and Google adapters
-- `harness` (`owlagent-harness`): agent composition, run driver, checkpoints, compaction, tools, and Immediate Steering
+OwlAgent embeds a process-local agent harness in a Rust Host. With `default = []`, the facade reexports `core` for shared values, `model` for provider-neutral model streams, `storage` for state, objects and memory, and `harness` for Agent composition, runs and tools. These are the same types as in the owning crates.
 
 ## Optional features
 
-| Feature           | Enables                                                                                     |
-| ----------------- | ------------------------------------------------------------------------------------------- |
-| `oauth`           | `owlagent-model/oauth` for scoped Bearer refresh and token rotation                         |
-| `realtime`        | Duplex model sessions and Live Desktop through `harness::realtime`                          |
-| `testing`         | `owlagent-model/testing` and `owlagent-harness/testing` deterministic models and test hosts |
-| `envd-client`     | `envd_client` and the EIP v1 execution source `harness::environment::envd::Envd`            |
-| `stream-protocol` | `stream_protocol`, with desktop overlay projection when combined with `realtime`            |
-| `browser`         | Host-scoped CDP tools; combine with `envd-client` for the Envd CDP tunnel bridge            |
-| `docker`          | Fixed-target Docker execution through `harness::environment::docker`                        |
-| `e2b`             | Fixed-target E2B execution through `harness::environment::e2b`                              |
-| `full`            | All of the above except `testing`                                                           |
+| Feature           | Adds                                                                             |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `acp`             | External ACP client; ACP projection when `stream-protocol` is present.           |
+| `browser`         | Host-scoped CDP operations; combine with `envd-client` for the Envd CDP tunnel.  |
+| `codeact`         | `run_code` and the Host-supplied `CodeActRuntime` boundary.                      |
+| `docker`, `e2b`   | Independent execution sources for existing Docker containers and E2B sandboxes.  |
+| `envd-client`     | `envd_client` reexport and the EIP v1 Environment source.                        |
+| `mcp`             | Host-bound MCP 2026-07-28 integration.                                           |
+| `mem0`            | Mem0 record-memory adapters.                                                     |
+| `oauth`           | Host-bound OAuth authentication and token refresh for model requests.            |
+| `otel`            | OpenTelemetry API and Host-bound Harness observation hooks.                      |
+| `realtime`        | Duplex models and Live Desktop; overlay projection with `stream-protocol`.       |
+| `stream-protocol` | `stream_protocol` reexport: AG-UI 1.0 observer and resumable `DisplayFold`.      |
+| `prices`          | `prices` reexport: offline bundled pricing catalog and compiler.                 |
+| `prices-refresh`  | `prices` and explicit HTTP catalog refresh.                                      |
+| `testing`         | Model and Harness fixtures behind their respective `testing` modules.            |
+| `full`            | All twelve runtime integrations above; pricing and testing are separate opt-ins. |
 
-The environment module provides multi-mount routing, built-in Direct Local execution, and optional fixed-target Docker and E2B providers. Subagents, memory stores, and the general AG-UI 1.0 observer and display projection remain reserved. See the [OwlAgent architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for crate ownership and implementation scope.
+The default Harness includes Direct Local execution, file and record memory, Inline and Async subagent boundaries, and Host-bound Web and Connector interfaces. See the [embedding guide](https://owlagent-docs.owlfoundry.org/guide/getting-started) for a runnable Host and the [feature matrix](https://owlagent-docs.owlfoundry.org/guide/features) for forwarding details.
