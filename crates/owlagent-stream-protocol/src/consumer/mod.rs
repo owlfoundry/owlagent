@@ -1,10 +1,15 @@
 //! Consumer pipeline and shared single-Thread sequence grammar.
 
 mod chunk;
+mod cut;
 mod document;
+
+pub(crate) use cut::{DisplayFinish, RunPhase};
+pub(crate) use document::tool_failed;
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -30,42 +35,45 @@ pub enum StreamError {
 type Owner = Option<String>;
 type Key = (Family, String);
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 enum Family {
     Message,
     Tool,
     Span,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum Form {
     Explicit,
     Chunk,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Shape {
-    role: Option<&'static str>,
+    role: Option<String>,
     name: Option<String>,
     parent: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Entity {
     owner: Owner,
     shape: Shape,
     form: Option<Form>,
     open: bool,
+    // In a display cut, keep the first explicit opening even after the call is answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_open: Option<usize>,
     document: Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Child {
     parent: Owner,
     state: ChildState,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum ChildState {
     Open,
     Suspended {
@@ -75,7 +83,7 @@ enum ChildState {
     Closed,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 enum Lifecycle {
     #[default]
     Idle,
@@ -85,23 +93,41 @@ enum Lifecycle {
     },
     Finished,
     Failed,
+    FailedAfterFinish,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    message: String,
+    owner: Owner,
+    failed: bool,
+    projected: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Grammar {
+    #[serde(skip)]
+    display: bool,
     lifecycle: Lifecycle,
     thread: Option<String>,
     runs: Journal<String, ()>,
     entities: Journal<Key, Entity>,
     order: Vec<String>,
+    #[serde(skip)]
     order_before_snapshot: Option<Vec<String>>,
     steps: Journal<(Owner, String), ()>,
     pending: Journal<String, usize>,
     next_call: usize,
-    replies: Journal<String, (String, Owner)>,
+    replies: Journal<String, Reply>,
+    display_finish: Option<DisplayFinish>,
     children: Journal<String, Child>,
+    // Display cuts consume explicit projected frames; shorthand lanes belong to the decoder.
+    #[serde(skip)]
     lanes: Journal<Owner, chunk::Lane>,
     state: Value,
+    #[serde(skip)]
     state_before: Option<Value>,
 }
 
@@ -185,6 +211,7 @@ impl Grammar {
             self.order.len(),
             self.next_call,
         );
+        let display_finish = self.display_finish.clone();
         let mut output = Consumed {
             events: Vec::new(),
             warnings: Vec::new(),
@@ -206,6 +233,7 @@ impl Grammar {
                         },
                         form: None,
                         open: false,
+                        first_open: None,
                         document: Value::Null,
                     },
                 );
@@ -234,6 +262,7 @@ impl Grammar {
             self.replies.rollback();
             self.next_call = next_call;
             self.lifecycle = lifecycle;
+            self.display_finish = display_finish;
             self.thread = thread;
             if let Some(state) = self.state_before.take() {
                 self.state = state;
@@ -539,16 +568,26 @@ impl Grammar {
                     }
                     _ => self.verify_interrupts(run_id, &[])?,
                 }
+                if self.display {
+                    self.display_finish = Some(DisplayFinish::from_outcome(outcome.as_ref()));
+                }
                 self.lifecycle = Lifecycle::Finished;
             }
             Event::RunError { usage, .. } => {
-                match self.lifecycle {
-                    Lifecycle::Failed => return Err(invalid("duplicate terminal error")),
-                    Lifecycle::Finished => *usage = None,
-                    Lifecycle::Open { .. } => self.abandon(),
-                    Lifecycle::Idle => (),
-                }
-                self.lifecycle = Lifecycle::Failed;
+                self.lifecycle = match self.lifecycle {
+                    Lifecycle::Failed | Lifecycle::FailedAfterFinish => {
+                        return Err(invalid("duplicate terminal error"));
+                    }
+                    Lifecycle::Finished => {
+                        *usage = None;
+                        Lifecycle::FailedAfterFinish
+                    }
+                    Lifecycle::Open { .. } => {
+                        self.abandon();
+                        Lifecycle::Failed
+                    }
+                    Lifecycle::Idle => Lifecycle::Failed,
+                };
             }
             _ => return Ok(false),
         }

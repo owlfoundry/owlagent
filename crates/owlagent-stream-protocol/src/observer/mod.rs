@@ -42,18 +42,7 @@ pub enum AguiObservationError {
 type Error = AguiObservationError;
 type Owner = Option<String>;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct ScopedCall {
-    pub run: RunId,
-    pub call: CallKey,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CallAssociation {
-    pub thread: ThreadId,
-    pub source: ScopedCall,
-    pub tool_call_id: String,
-}
+pub use crate::correlation::{CallAssociation, ScopedCall};
 
 #[derive(Debug, Default)]
 pub struct ObservationBatch {

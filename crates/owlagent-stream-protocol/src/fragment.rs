@@ -19,6 +19,10 @@ pub fn is_transient(event: &Event) -> bool {
         "owlagent.harness.tool_progress" | "owlagent.browser.human_control" | "owlagent.desktop.overlay"))
 }
 
+pub(crate) fn is_fragment(event: &Event) -> bool {
+    matches!(event, Event::Custom { name, .. } if name == FRAGMENT_NAME)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FragmentError {
     #[error("custom event exceeds its byte budget")]
@@ -109,7 +113,7 @@ pub fn fragment(event: Event, sequence: u64, ordinal: usize) -> Result<Vec<Event
         .collect()
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct AssemblyKey {
     pub producer: String,
     pub run: String,
@@ -132,12 +136,23 @@ struct Slice {
     data: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Assembly {
     owner: Option<String>,
     count: u32,
     next: u32,
     text: String,
 }
+
+pub(crate) struct PreparedSlice {
+    key: AssemblyKey,
+    owner: Option<String>,
+    slice: Slice,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AssemblyCut(Vec<(AssemblyKey, Assembly)>);
 
 #[derive(Default)]
 pub struct CustomEventAssembler {
@@ -168,23 +183,45 @@ impl CustomEventAssembler {
         } else {
             Vec::new()
         };
+        if !is_fragment(&frame) {
+            return Ok(AssemblyObservation {
+                event: Some(frame),
+                gaps,
+            });
+        }
+        match self.prepare(producer, run, &frame) {
+            Ok((event, slice)) => {
+                self.commit_slice(slice);
+                Ok(AssemblyObservation { event, gaps })
+            }
+            Err(gap) => {
+                if let Some(key) = &gap.key {
+                    self.remove(key);
+                }
+                Err(gap)
+            }
+        }
+    }
+
+    // Display combines assembly and folding in one frame transaction. Preparing does not
+    // touch the accumulated prefix; only a completing slice copies/decodes the group.
+    pub(crate) fn prepare(
+        &self,
+        producer: &str,
+        run: &str,
+        frame: &Event,
+    ) -> Result<(Option<Event>, Option<PreparedSlice>), FragmentGap> {
         let Event::Custom {
             name,
             value,
             subagent_run_id,
             ..
-        } = &frame
+        } = frame
         else {
-            return Ok(AssemblyObservation {
-                event: Some(frame),
-                gaps,
-            });
+            return Ok((Some(frame.clone()), None));
         };
         if name != FRAGMENT_NAME {
-            return Ok(AssemblyObservation {
-                event: Some(frame),
-                gaps,
-            });
+            return Ok((Some(frame.clone()), None));
         }
         let key = value
             .get("id")
@@ -195,79 +232,138 @@ impl CustomEventAssembler {
                 run: run.into(),
                 id: id.into(),
             });
-        let result = self.append(key.as_ref(), subagent_run_id.as_ref(), value, &frame);
-        result
-            .map(|event| AssemblyObservation { event, gaps })
-            .map_err(|reason| {
-                if let Some(key) = &key {
-                    self.remove(key);
-                }
-                FragmentGap { key, reason }
-            })
-    }
-
-    fn append(
-        &mut self,
-        key: Option<&AssemblyKey>,
-        owner: Option<&String>,
-        value: &serde_json::Value,
-        frame: &Event,
-    ) -> Result<Option<Event>, &'static str> {
-        let key = key.ok_or("missing ID")?;
-        if serde_json::to_vec(frame)
-            .map_err(|_| "invalid envelope")?
-            .len()
-            > FRAME_BYTES
-        {
-            return Err("envelope exceeds limit");
-        }
-        let slice = Slice::deserialize(value).map_err(|_| "invalid fragment fields")?;
-        if slice.count == 0 || slice.index >= slice.count || slice.data.is_empty() {
-            return Err("invalid index, count, or empty data");
-        }
-        if self.bytes + slice.data.len() > ASSEMBLY_BYTES {
-            return Err("assembly byte limit");
-        }
-        if !self.pending.contains_key(key) {
-            if slice.index != 0 {
-                return Err("missing initial fragment");
+        let prepare = || {
+            let key = key.as_ref().ok_or("missing ID")?;
+            if serde_json::to_vec(frame)
+                .map_err(|_| "invalid envelope")?
+                .len()
+                > FRAME_BYTES
+            {
+                return Err("envelope exceeds limit");
             }
-            if self.pending.len() == MAX_ASSEMBLIES {
+            let slice = Slice::deserialize(value).map_err(|_| "invalid fragment fields")?;
+            if slice.count == 0 || slice.index >= slice.count || slice.data.is_empty() {
+                return Err("invalid index, count, or empty data");
+            }
+            if self.bytes + slice.data.len() > ASSEMBLY_BYTES {
+                return Err("assembly byte limit");
+            }
+            let prior = self.pending.get(key);
+            if let Some(prior) = prior {
+                if prior.next != slice.index
+                    || prior.count != slice.count
+                    || prior.owner != *subagent_run_id
+                {
+                    return Err("conflicting owner, count or index");
+                }
+            } else if slice.index != 0 {
+                return Err("missing initial fragment");
+            } else if self.pending.len() == MAX_ASSEMBLIES {
                 return Err("concurrent assembly limit");
             }
-            self.pending.insert(
-                key.clone(),
-                Assembly {
-                    owner: owner.cloned(),
-                    count: slice.count,
-                    next: 0,
-                    text: String::new(),
-                },
-            );
+            let event = if slice.index + 1 == slice.count {
+                let text = if let Some(prior) = prior {
+                    let mut text = String::with_capacity(prior.text.len() + slice.data.len());
+                    text.push_str(&prior.text);
+                    text.push_str(&slice.data);
+                    text
+                } else {
+                    slice.data.clone()
+                };
+                let event: Event =
+                    serde_json::from_str(&text).map_err(|_| "invalid original JSON")?;
+                if !matches!(&event, Event::Custom { name, .. } if name != FRAGMENT_NAME)
+                    || is_transient(&event)
+                    || event.owner() != subagent_run_id.as_deref()
+                {
+                    return Err("original is not a matching durable custom event");
+                }
+                Some(event)
+            } else {
+                None
+            };
+            Ok((
+                event,
+                Some(PreparedSlice {
+                    key: key.clone(),
+                    owner: subagent_run_id.clone(),
+                    slice,
+                }),
+            ))
+        };
+        prepare().map_err(|reason| FragmentGap { key, reason })
+    }
+
+    pub(crate) fn commit_slice(&mut self, slice: Option<PreparedSlice>) {
+        let Some(PreparedSlice { key, owner, slice }) = slice else {
+            return;
+        };
+        if slice.index + 1 == slice.count {
+            self.remove(&key);
+        } else {
+            self.bytes += slice.data.len();
+            let assembly = self.pending.entry(key).or_insert_with(|| Assembly {
+                owner,
+                count: slice.count,
+                next: 0,
+                text: String::new(),
+            });
+            assembly.next += 1;
+            assembly.text.push_str(&slice.data);
         }
-        let assembly = self.pending.get_mut(key).ok_or("missing assembly")?;
-        if assembly.next != slice.index
-            || assembly.count != slice.count
-            || assembly.owner.as_ref() != owner
-        {
-            return Err("conflicting owner, count or index");
+    }
+
+    pub(crate) fn has_owner(&self, owner: Option<&str>) -> bool {
+        self.pending
+            .values()
+            .any(|entry| entry.owner.as_deref() == owner)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(crate) fn cut(&self) -> AssemblyCut {
+        AssemblyCut(
+            self.pending
+                .iter()
+                .map(|(key, assembly)| (key.clone(), assembly.clone()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn restore(
+        cut: AssemblyCut,
+        producer: &str,
+        run: &str,
+        watermark: u64,
+        owner_is_open: impl Fn(Option<&str>) -> bool,
+    ) -> Result<Self, FragmentGap> {
+        let mut assembler = Self::default();
+        for (key, assembly) in cut.0 {
+            assembler.bytes = assembler.bytes.saturating_add(assembly.text.len());
+            if key.producer != producer
+                || key.run != run
+                || key.id.is_empty()
+                || assembly.next == 0
+                || assembly.next >= assembly.count
+                || u64::from(assembly.next) > watermark
+                || assembly.text.len() < assembly.next as usize
+                || assembly.text.len() > (assembly.next as usize).saturating_mul(FRAME_BYTES)
+                || !serde_json::from_str::<serde_json::Value>(&assembly.text)
+                    .is_err_and(|err| err.is_eof())
+                || !owner_is_open(assembly.owner.as_deref())
+                || assembler.bytes > ASSEMBLY_BYTES
+                || assembler.pending.len() >= MAX_ASSEMBLIES
+                || assembler.pending.insert(key.clone(), assembly).is_some()
+            {
+                return Err(FragmentGap {
+                    key: Some(key),
+                    reason: "invalid restored assembly",
+                });
+            }
         }
-        self.bytes += slice.data.len();
-        assembly.next += 1;
-        assembly.text.push_str(&slice.data);
-        if assembly.next != assembly.count {
-            return Ok(None);
-        }
-        let assembly = self.remove(key).ok_or("missing assembly")?;
-        let event: Event =
-            serde_json::from_str(&assembly.text).map_err(|_| "invalid original JSON")?;
-        if !matches!(&event, Event::Custom { name, .. } if name != FRAGMENT_NAME)
-            || is_transient(&event)
-            || event.owner() != owner.map(String::as_str)
-        {
-            return Err("original is not a matching durable custom event");
-        }
-        Ok(Some(event))
+        Ok(assembler)
     }
 
     fn remove(&mut self, key: &AssemblyKey) -> Option<Assembly> {

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 /// An undo journal for the keys touched by one input batch. Large untouched state stays put.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Journal<K, V> {
     values: BTreeMap<K, V>,
     undo: BTreeMap<K, Option<V>>,
@@ -50,5 +51,30 @@ impl<K: Ord + Clone, V: Clone> Journal<K, V> {
                 self.values.remove(&key);
             }
         }
+    }
+}
+
+impl<K: serde::Serialize, V: serde::Serialize> serde::Serialize for Journal<K, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.values.iter())
+    }
+}
+
+impl<'de, K, V> serde::Deserialize<'de> for Journal<K, V>
+where
+    K: Ord + serde::Deserialize<'de>,
+    V: serde::Deserialize<'de>,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        let entries = Vec::<(K, V)>::deserialize(reader)?;
+        let len = entries.len();
+        let values: BTreeMap<_, _> = entries.into_iter().collect();
+        if values.len() != len {
+            return Err(serde::de::Error::custom("duplicate journal key"));
+        }
+        Ok(Self {
+            values,
+            undo: BTreeMap::new(),
+        })
     }
 }

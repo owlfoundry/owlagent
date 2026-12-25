@@ -3,11 +3,13 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use crate::wire::{
-    BaseEvent, Event, Message, PatchOperation, ReasoningEncryptedValueSubtype, TextMessageRole,
-    WireWarning,
+    BaseEvent, Event, Message, Metadata, PatchOperation, ReasoningEncryptedValueSubtype,
+    TextMessageRole, WireWarning,
 };
 
-use super::{Consumed, Entity, Family, Form, Grammar, Key, Owner, Shape, StreamError, invalid};
+use super::{
+    Consumed, Entity, Family, Form, Grammar, Key, Owner, Reply, Shape, StreamError, invalid,
+};
 
 impl Grammar {
     #[allow(
@@ -33,12 +35,12 @@ impl Grammar {
                 name,
                 ..
             } => {
-                details.role = Some(text_role(role.unwrap_or_default()));
+                details.role = Some(text_role(role.unwrap_or_default()).into());
                 details.name.clone_from(name);
                 (Family::Message, message_id, Change::Open)
             }
             Event::ReasoningMessageStart { message_id, .. } => {
-                details.role = Some("reasoning");
+                details.role = Some("reasoning".into());
                 (Family::Message, message_id, Change::Open)
             }
             Event::ReasoningStart { message_id, .. } => (Family::Span, message_id, Change::Open),
@@ -53,7 +55,7 @@ impl Grammar {
                     if self
                         .entities
                         .get(&(Family::Message, parent.clone()))
-                        .is_none_or(|parent| parent.shape.role != Some("assistant"))
+                        .is_none_or(|parent| parent.shape.role.as_deref() != Some("assistant"))
                     {
                         return Err(invalid("tool parent is not an assistant message"));
                     }
@@ -102,12 +104,19 @@ impl Grammar {
                 if tool.open || self.replies.get(tool_call_id).is_some() {
                     return Err(invalid("incomplete or answered tool call"));
                 }
-                self.record_reply(tool_call_id, message_id, &owner)?;
+                self.record_reply(
+                    tool_call_id,
+                    message_id,
+                    &owner,
+                    tool_failed(event.base().metadata.as_ref(), None),
+                )?;
                 let mut message = new_message(message_id, "tool", &owner);
-                message["content"] = serde_json::to_value(content)?;
+                if !self.display {
+                    message["content"] = serde_json::to_value(content)?;
+                    merge_metadata(&mut message, event.base());
+                }
                 message["toolCallId"] = tool_call_id.clone().into();
-                merge_metadata(&mut message, event.base());
-                details.role = Some("tool");
+                details.role = Some("tool".into());
                 self.order.push(message_id.clone());
                 self.entities.insert(
                     key,
@@ -116,6 +125,7 @@ impl Grammar {
                         shape: details,
                         form: None,
                         open: false,
+                        first_open: None,
                         document: message,
                     },
                 );
@@ -138,9 +148,11 @@ impl Grammar {
                     {
                         return Err(invalid("encrypted artifact has conflicting owner"));
                     }
-                    entity.document["encryptedValue"] = encrypted_value.clone().into();
-                    if family == Family::Tool {
-                        self.sync_tool(entity_id, false)?;
+                    if !self.display {
+                        entity.document["encryptedValue"] = encrypted_value.clone().into();
+                        if family == Family::Tool {
+                            self.sync_tool(entity_id, false)?;
+                        }
                     }
                 } else {
                     output
@@ -173,11 +185,13 @@ impl Grammar {
                 Change::Append(_, r) | Change::Close(r) => r,
                 Change::Open => false,
             };
-            if family == Family::Message && reasoning != (entity.shape.role == Some("reasoning")) {
+            if family == Family::Message
+                && reasoning != (entity.shape.role.as_deref() == Some("reasoning"))
+            {
                 return Err(invalid("continuation uses the wrong message family"));
             }
             match update {
-                Change::Append(delta, _) => {
+                Change::Append(delta, _) if !self.display => {
                     let slot = if family == Family::Tool {
                         "arguments"
                     } else {
@@ -197,17 +211,32 @@ impl Grammar {
                     *target = text;
                 }
                 Change::Close(_) => entity.open = false,
-                Change::Open => (),
+                Change::Open | Change::Append(..) => (),
             }
-            merge_metadata(&mut entity.document, event.base());
+            if !self.display {
+                merge_metadata(&mut entity.document, event.base());
+            }
         }
         if family == Family::Tool {
             let opening = matches!(update, Change::Open);
             if opening && self.pending.get(id).is_none() && self.replies.get(id).is_none() {
+                let next = self
+                    .next_call
+                    .checked_add(1)
+                    .ok_or(invalid("tool call counter exhausted"))?;
+                if self.display {
+                    let call = self
+                        .entities
+                        .get_mut(&key)
+                        .ok_or(invalid("missing opened call"))?;
+                    call.first_open = Some(self.next_call);
+                }
                 self.pending.insert(id.clone(), self.next_call);
-                self.next_call += 1;
+                self.next_call = next;
             }
-            self.sync_tool(id, opening)?;
+            if !self.display {
+                self.sync_tool(id, opening)?;
+            }
         }
         Ok(true)
     }
@@ -230,10 +259,12 @@ impl Grammar {
             }
             entity.form = Some(form);
             entity.open = true;
-            merge_metadata(&mut entity.document, base);
+            if !self.display {
+                merge_metadata(&mut entity.document, base);
+            }
         } else {
             let (family, id) = &key;
-            let mut document = if let Some(role) = shape.role {
+            let mut document = if let Some(role) = shape.role.as_deref() {
                 self.order.push(id.clone());
                 let mut message = new_message(id, role, &owner);
                 message["content"] = "".into();
@@ -246,7 +277,9 @@ impl Grammar {
             } else {
                 json!({})
             };
-            merge_metadata(&mut document, base);
+            if !self.display {
+                merge_metadata(&mut document, base);
+            }
             self.entities.insert(
                 key,
                 Entity {
@@ -254,6 +287,7 @@ impl Grammar {
                     shape,
                     form: Some(form),
                     open: true,
+                    first_open: None,
                     document,
                 },
             );
@@ -293,24 +327,25 @@ impl Grammar {
         call: &str,
         message: &str,
         owner: &Owner,
+        failed: bool,
     ) -> Result<(), StreamError> {
-        if self
-            .replies
-            .get(&call.to_owned())
-            .is_some_and(|prior| prior.0 != message || &prior.1 != owner)
-        {
+        let call = call.to_owned();
+        let prior = self.replies.get(&call);
+        if prior.is_some_and(|prior| prior.message != message || &prior.owner != owner) {
             return Err(invalid("conflicting tool reply"));
         }
-        if self
-            .entities
-            .get(&(Family::Tool, call.into()))
-            .is_some_and(|tool| tool.open)
-        {
+        let tool = self.entities.get(&(Family::Tool, call.clone()));
+        if tool.is_some_and(|tool| tool.open) {
             return Err(invalid("tool reply has an open call"));
         }
-        self.pending.remove(&call.to_owned());
-        self.replies
-            .insert(call.into(), (message.into(), owner.clone()));
+        let reply = Reply {
+            message: message.into(),
+            owner: owner.clone(),
+            failed: failed || prior.is_some_and(|prior| prior.failed),
+            projected: self.display && tool.is_some(),
+        };
+        self.pending.remove(&call);
+        self.replies.insert(call, reply);
         Ok(())
     }
 
@@ -338,7 +373,7 @@ impl Grammar {
             } => {
                 let key = (Family::Message, message_id.clone());
                 if let Some(entity) = self.entities.get_mut(&key) {
-                    if entity.shape.role != Some("activity") {
+                    if entity.shape.role.as_deref() != Some("activity") {
                         return Err(invalid("activity ID collides with a message"));
                     }
                     if *replace != Some(false) {
@@ -364,12 +399,13 @@ impl Grammar {
                         Entity {
                             owner,
                             shape: Shape {
-                                role: Some("activity"),
+                                role: Some("activity".into()),
                                 name: None,
                                 parent: None,
                             },
                             form: None,
                             open: false,
+                            first_open: None,
                             document,
                         },
                     );
@@ -384,7 +420,7 @@ impl Grammar {
                 let entry = self
                     .entities
                     .get_mut(&(Family::Message, message_id.clone()))
-                    .filter(|e| e.shape.role == Some("activity"));
+                    .filter(|e| e.shape.role.as_deref() == Some("activity"));
                 if let Some(entry) = entry {
                     if event
                         .owner()
@@ -424,7 +460,7 @@ impl Grammar {
             .any(|m| matches!(m, Message::Reasoning { .. }));
         let mut ids = BTreeSet::new();
         for message in messages {
-            let document = serde_json::to_value(message)?;
+            let mut document = serde_json::to_value(message)?;
             let id = document["id"]
                 .as_str()
                 .ok_or(invalid("missing snapshot ID"))?
@@ -443,16 +479,27 @@ impl Grammar {
             };
             let owner = document["subagentRunId"].as_str().map(str::to_owned);
             let shape = Shape {
-                role: Some(role),
+                role: Some(role.into()),
                 name: document["name"].as_str().map(str::to_owned),
                 parent: None,
             };
+            if self.display && role != "activity" {
+                document
+                    .as_object_mut()
+                    .expect("typed message object")
+                    .retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "id" | "role" | "name" | "subagentRunId" | "toolCallId"
+                        )
+                    });
+            }
             let key = (Family::Message, id.clone());
             if let Some(prior) = self.entities.get_mut(&key) {
                 if prior.open && (prior.owner != owner || prior.shape != shape) {
                     return Err(invalid("snapshot changed open message identity"));
                 }
-                if prior.shape.role == Some("tool")
+                if prior.shape.role.as_deref() == Some("tool")
                     && (role != "tool" || prior.document["toolCallId"] != document["toolCallId"])
                 {
                     return Err(invalid("snapshot changed tool reply identity"));
@@ -469,6 +516,7 @@ impl Grammar {
                         shape,
                         form: None,
                         open: false,
+                        first_open: None,
                         document,
                     },
                 );
@@ -481,7 +529,7 @@ impl Grammar {
             .filter_map(|id| {
                 let key = (Family::Message, id.clone());
                 let entity = self.entities.get(&key)?;
-                match entity.shape.role {
+                match entity.shape.role.as_deref() {
                     Some("activity") if !has_activity => None,
                     Some("reasoning") if !has_reasoning => None,
                     _ => Some((key, entity.open)),
@@ -526,7 +574,11 @@ impl Grammar {
                         name: Some(call.function.name.clone()),
                         parent: Some(id.clone()),
                     };
-                    let document = serde_json::to_value(call)?;
+                    let document = if self.display {
+                        Value::Null
+                    } else {
+                        serde_json::to_value(call)?
+                    };
                     if let Some(prior) = self.entities.get_mut(&key) {
                         if prior.owner != *subagent_run_id
                             || prior.shape.name != shape.name
@@ -549,6 +601,7 @@ impl Grammar {
                                 shape,
                                 form: None,
                                 open: false,
+                                first_open: None,
                                 document,
                             },
                         );
@@ -557,6 +610,13 @@ impl Grammar {
             }
         }
         self.index_replies(messages)?;
+        if self.display {
+            for id in &ids {
+                if let Some(reply) = self.replies.get_mut(id) {
+                    reply.projected = true;
+                }
+            }
+        }
         let removed: Vec<_> = self
             .entities
             .iter()
@@ -569,7 +629,11 @@ impl Grammar {
             if open || self.pending.get(&key.1).is_some() {
                 return Err(invalid("snapshot removed an open or pending call"));
             }
-            self.entities.remove(&key);
+            // A display tombstone does not keep a snapshot-only call in the live grammar.
+            // Answered calls keep their settled display identity and reply facts.
+            if !self.display || self.replies.get(&key.1).is_none() {
+                self.entities.remove(&key);
+            }
         }
         Ok(())
     }
@@ -580,14 +644,28 @@ impl Grammar {
                 id,
                 subagent_run_id,
                 tool_call_id,
+                error,
+                metadata,
                 ..
             } = message
             {
-                self.record_reply(tool_call_id, id, subagent_run_id)?;
+                self.record_reply(
+                    tool_call_id,
+                    id,
+                    subagent_run_id,
+                    tool_failed(metadata.as_ref(), error.as_deref()),
+                )?;
             }
         }
         Ok(())
     }
+}
+
+pub(crate) fn tool_failed(metadata: Option<&Metadata>, error: Option<&str>) -> bool {
+    error.is_some()
+        || metadata.is_some_and(|metadata| {
+            metadata.get("owlagent.system_failure") == Some(&Value::Bool(true))
+        })
 }
 
 enum Change<'a> {
