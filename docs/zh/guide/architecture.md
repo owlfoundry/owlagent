@@ -5,21 +5,42 @@ description: 查看八个 crate 的依赖图，了解执行框架、存储、远
 
 # 架构
 
-OwlAgent 将智能体嵌入 Rust 宿主。Harness 驱动单次运行；宿主决定哪些请求可以进入，绑定获准使用的资源，并提交持久状态。Thread 是由宿主管理、跨多次运行延续的会话谱系。
+构建一次智能体定义，独立运行两次。基础执行框架负责任务调度，宿主管理身份、授权和存储事务。下面沿用[快速入门](./getting-started)里的 `prompt()`、`testing` 功能和导入语句。
+
+## 固定行为，逐次绑定资源
+
+```rust
+let agent: Agent<(), String> = HarnessBuilder::new("repeat")
+    .cost_policy(ModelCostPolicy::Disabled)
+    .text_output()
+    .build().unwrap();
+let host = TestHost::new(Arc::new(TestModel::new()));
+for _ in 0..2 {
+    let (bindings, _) = host.bindings();
+    let result = agent.run((), prompt(), bindings, Default::default()).await.unwrap();
+    println!("{}", result.output.unwrap());
+}
+```
+
+`build()` 固定输出契约和能力集合。每次调用 `bindings()` 都会分配新的会话、谱系、运行标识和取消令牌。程序应输出两次 `Test response 0`，两次运行不会读取对方的历史。要从已提交的检查点续跑，使用 [run_from](./host-runs)。
+
+::: warning 构建失败
+每个定义必须选择一种计价策略。无需计价时也要指定 `Disabled`。缺少策略或重复注册会在构建时失败，模型还没开始运行。
+:::
 
 ## Crate 依赖
 
-箭头指向依赖，虚线表示可选依赖。流协议依赖 Harness，展示处理位于执行链路的下游。
+箭头指向依赖项，虚线表示按功能启用的依赖。除统一入口外，图中省略了 `owlagent-` 前缀。
 
-```mermaid
+```mermaid 观察器依赖执行框架；宿主可以单独运行智能体。
 flowchart TD
-    facade[owlagent] --> core[owlagent-core]
-    facade --> model[owlagent-model]
-    facade --> storage[owlagent-storage]
-    facade --> harness[owlagent-harness]
-    facade -.-> stream[owlagent-stream-protocol]
-    facade -.-> envd[owlagent-envd-client]
-    facade -.-> prices[owlagent-prices]
+    facade[owlagent] --> core[core]
+    facade --> model[model]
+    facade --> storage[storage]
+    facade --> harness[harness]
+    facade -.-> stream[stream-protocol]
+    facade -.-> envd[envd-client]
+    facade -.-> prices[prices]
     prices --> core
     model --> core
     storage --> core
@@ -32,8 +53,6 @@ flowchart TD
     stream --> harness
 ```
 
-## 职责边界
-
 | Crate                      | 职责                                                   |
 | -------------------------- | ------------------------------------------------------ |
 | `owlagent`                 | SDK 统一导出与 [feature 选择](./features)。            |
@@ -45,4 +64,4 @@ flowchart TD
 | `owlagent-stream-protocol` | AG-UI 1.0 投影与独立的展示折叠。                       |
 | `owlagent-prices`          | 可选的目录编译器、内置价格与显式刷新。                 |
 
-[宿主运行](./host-runs)介绍权限与持久化，[流与展示](./stream-and-display)介绍公开观察链路。完整架构见[已接受的规范](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md)。
+下一步：[核对功能依赖](./features)。

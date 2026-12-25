@@ -5,19 +5,68 @@ description: Expose local functions and external capabilities under separate Hos
 
 # Tools and connectors
 
-Register `Tool::standalone` with a schema, decoder, async handler and result projection. The Harness authorizes the resolved target and drives the call; a Host can review, approve, deny or defer it. See [Host runs](./host-runs) for ownership and settlement.
+Expose a Rust function to an agent, then decide which remote tools and callbacks may join it. The base build supports local tools, Web and Connector interfaces. The host supplies authorization, execution ordering, and an effect gate. The example uses `serde_json` and a `HarnessBuilder<(), String>` with a cost policy.
 
-## MCP and CodeAct
+## Register a local function
 
-| Integration    | Feature and minimal binding                                                                                                                                                                                       | Verify                                                                                                                                                                   |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| MCP 2026-07-28 | Enable `mcp`, register `ContextualMcp`, and bind `McpRunInput` with a `McpHost`. Resolve an HTTP binding or supported stdio process, supply a `SchemaCompiler`, and grant each server tool by its bound identity. | Follow server discovery, catalog and tool-call evidence. Elicitation answers or a task cancellation acknowledgement do not settle the tool; observe its terminal result. |
-| CodeAct        | Enable `codeact`, register `CodeActCapability`, and bind `CodeActRuntime` with `with_codeact_runtime`. Mark a specific local tool `CodeActToolPolicy::Inline` to permit the inline callback path.                 | Check the chosen runner, callback admissions, bounded outputs and session close. The Host's runtime enforces limits and supplies the interpreter if one is needed.       |
+```rust
+use owlagent::{core::Content, harness::tools::{Tool, ToolDeclaration}};
+use serde_json::{Value, json};
 
-The `full_host` test sends MCP over an exact loopback route with proxies disabled and invokes `run_code` separately with a single authorized callback. An MCP Tool and a CodeAct callback have different admission paths.
+let ping = Tool::standalone(
+    ToolDeclaration::new("ping", json!({"type":"object", "properties":{}})),
+    Ok::<Value, _>,
+    None,
+    |_, _| Box::pin(async { Ok(()) }),
+    |()| Ok(vec![Content::Text("pong".into())]),
+);
+let agent = builder.tool(ping).build()?;
+```
 
-## Bind Web and Connector providers
+Ask the model to call `ping` with `{}`. The projected tool reply contains `pong`. Inspect the tool result separately from the final model answer.
 
-These are base interfaces. Implement `WebProvider` and use `WebAccess` for declared search and scrape operations. Check outbound hops and redirects under the Run's allowed-hosts, proxy and TLS policy. Project source-attributed results as untrusted data.
+```mermaid Discovery shows a redacted definition. Execution still requires a grant for the original target.
+flowchart TD
+    D[Discovery] --> T[Resolved tool]
+    T --> A[Host grant]
+    A --> R[Tool result]
+```
 
-Use `Connector::new` with a `ConnectorProvider`, `ConnectorHost` and offline schema compiler. Pin the setup identity, account and approved catalog version across lookups. Before a tool dispatch recheck its grant; when ingesting a webhook, verify the original envelope and deduplicate its scoped event identity before delivery. The Host provides the actual transport and persistence.
+For a large definition, call `describe_tool` with `group`, `name`, and an RFC 6901 `pointer` such as `/schema/properties/key`. Selection runs on a redacted copy and does not follow `$ref`. Oversized objects and arrays return child pointers; long strings page by Unicode scalar offset. Pass the returned `scope` and `next_offset` as the next request's `scope` and `offset`.
+
+## Bind MCP and CodeAct independently
+
+Enable `mcp` for `ContextualMcp` and a host-supplied `McpRunInput` with transport, grants, and a schema compiler. Enable `codeact` for `CodeActCapability` and an `Arc<dyn CodeActRuntime>`.
+
+Use a dedicated local run for this example. The host has approved the MCP loopback endpoint `127.0.0.1` and prepared `local_run_policy` for this run. Intersect its allowed hosts with the loopback address and bind the configuration once:
+
+```rust
+use owlagent::{
+    core::PrivateNetworkAccess,
+    harness::{capability::Capability, run::HostConfiguration},
+};
+
+let mut host: HostConfiguration = local_run_policy;
+let loopback = "127.0.0.1";
+match &mut host.limits.allowed_hosts {
+    Some(hosts) => hosts.retain(|name| name == loopback),
+    None => host.limits.allowed_hosts = Some([loopback.to_owned()].into()),
+}
+host.limits.private_network_access.get_or_insert(PrivateNetworkAccess::AllowLocal);
+let bindings = bindings
+    .with_input(mcp.id().clone(), mcp_input)
+    .with_codeact_runtime(runtime)
+    .with_host_configuration(host);
+```
+
+- **MCP:** Only blocks without `audience` or with a valid audience including `assistant` reach the model. User-only, empty, and malformed audiences are dropped. Protocol `_meta` stays out of model content; `structuredContent` remains application data.
+- **CodeAct:** `run_code` executes supplied source. For `run_program`, use `{"alias":"review","path":"report.py"}`. The alias selects only the UTF-8 program source. Nested calls select their own mounts and require their own grants. Permit inline callbacks explicitly with `CodeActToolPolicy::Inline`.
+- **Web and connectors:** Bind `WebProvider` for search or retrieval. Bind `ConnectorProvider` and `ConnectorHost` to a pinned account and catalog. Verify webhook envelopes and deduplicate events before delivery.
+
+::: warning Direct network access
+`with_host_configuration` replaces the entire host configuration. Do not overwrite existing host restrictions, budgets, grants, or required checks with `HostConfiguration::default()`.
+
+Direct connections default to `PrivateNetworkAccess::Deny`. `AllowLocal` applies to the entire run, not just one MCP server. The example preserves an explicit `Deny` and keeps loopback blocked if the original allowlist excluded it. Cloud metadata addresses remain blocked. Recheck redirects and resolved addresses before connecting.
+:::
+
+Next: [delegate a scoped task](./subagents).

@@ -5,18 +5,44 @@ description: 按需启用统一入口的 feature，了解每项集成的依赖�
 
 # Feature 矩阵
 
-`owlagent` 的 `default = []`。使用 `default-features = false` 时可用 `core`、`model`、`storage` 和 `harness` 四个基础模块。根据宿主能绑定和授权的资源启用集成。
+先从宿主需要的最小功能集开始。`default = []` 已提供 `core`、`model`、`storage` 和 `harness`。Hosted Flow 可直接绑定自己的模型、工具和检查点提交端。用[功能选配器](/zh/#features)生成依赖声明。
+
+## 接入 Envd 浏览器
+
+已有获准使用 CDP 隧道的 EIP v1 会话时，同时启用两个功能：
 
 ```toml
-# 在 OwlAgent 工作区内使用基础模块和浏览器功能。
-owlagent = { path = "crates/owlagent", default-features = false, features = ["browser"] }
+[dependencies]
+owlagent = { git = "https://github.com/owlfoundry/owlagent", default-features = false, features = ["browser", "envd-client"] }
 ```
+
+```rust
+use owlagent::{
+    envd_client::tunnel::Browser,
+    harness::browser::EnvdSource,
+};
+
+fn cdp_source(tunnel: Browser) -> EnvdSource {
+    EnvdSource::new(tunnel, None)
+}
+```
+
+两个功能齐全时可以导入这些类型。去掉 `envd-client` 后，浏览器模块仍在，但 `EnvdSource` 不可用。宿主还需提供获准的隧道并绑定浏览器访问范围。
+
+```mermaid 两项功能共同启用隧道适配器，实际访问由宿主授权。
+flowchart TD
+    B[browser] --> A[EnvdSource]
+    E[envd-client] --> A
+    A --> C[浏览器目录]
+```
+
+## 功能对照表
 
 | 统一入口的 feature | 新增或转发的能力                                                                                   | 宿主提供                                  |
 | ------------------ | -------------------------------------------------------------------------------------------------- | ----------------------------------------- |
 | `acp`              | `harness::subagents::acp`；启用流协议时弱转发到 `stream_protocol::acp`                             | ACP 传输、会话权限和回调                  |
 | `browser`          | `harness::browser` 和 CDP 工具                                                                     | 浏览器目录、受限传输与审批策略            |
-| `codeact`          | `harness::capability::codeact` 和 `run_code`                                                       | 有界运行时与获准的回调                    |
+| `codeact`          | `harness::capability::codeact` 和 `run_code`, `run_program`                                        | 有界运行时与获准的回调                    |
 | `docker`           | `harness::environment::docker`                                                                     | 已固定目标的现有容器                      |
 | `e2b`              | `harness::environment::e2b`                                                                        | 已固定目标的现有沙箱                      |
 | `envd-client`      | 导出 `envd_client`，转发 Harness 的 `envd`                                                         | EIP 会话、目标和资源权限                  |
@@ -31,6 +57,15 @@ owlagent = { path = "crates/owlagent", default-features = false, features = ["br
 | `testing`          | 模型和 Harness 的测试夹具模块                                                                      | 脚本输入和测试状态                        |
 | `full`             | 恰好包含 `acp,browser,codeact,docker,e2b,envd-client,mcp,mem0,oauth,otel,realtime,stream-protocol` | 按单次运行实际需要绑定能力                |
 
-`acp` 和 `realtime` 只在同时启用 `stream-protocol` 时增加流投影。Envd CDP 隧道需要 `browser,envd-client`。`prices`、`prices-refresh` 和 `testing` 独立于 `full`，需要单独启用。Cargo 的 `--all-features` 会选择指定包的所有 feature。
+## 验证依赖隔离
 
-用 `cargo tree --locked -p owlagent --no-default-features -e normal --format '{p} [{f}]'` 查看正常依赖，追加 `--features realtime` 即可检查弱转发是否保持观察器未启用。feature 统一只改变可用代码，具体运行访问哪些资源由[宿主绑定](./host-runs)决定。
+在 OwlAgent 仓库根目录执行以下命令：
+
+```bash
+cargo tree --locked -p owlagent --no-default-features -e normal --format '{p} [{f}]'
+cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --format '{p} [{f}]'
+```
+
+两份依赖图里都不应出现 `owlagent-stream-protocol`。`realtime` 和 `acp` 仅在单独启用流协议后才增加对应投影。`full` 不含计价和测试，`prices-refresh` 已包含 `prices`。
+
+下一步：[绑定运行权限](./host-runs)。

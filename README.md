@@ -1,41 +1,103 @@
-# OwlAgent
+<!-- rumdl-disable MD033 MD041 -->
+<p align="center"><img src="docs/public/favicon.svg" width="56" height="56" alt=""></p>
+<h1 align="center">OwlAgent</h1>
 
-OwlAgent is an embeddable Rust agent SDK and harness. It gives a Rust host a process-local home for model calls, tools, agent runs, and continuation state. The host owns application policy, durable storage, and any network surface it exposes.
+<p align="center">An embeddable Rust SDK for model calls, tools, and resumable agent runs. Your app owns permissions and durable state.</p>
 
-The workspace implements core types, state and object storage, model adapters for OpenAI, Anthropic and Google, and a process-local harness for composition, runs, checkpoints, compaction, tools, deferred work and Immediate Steering. Multi-mount execution supports Direct Local and optional Envd, Docker and E2B sources.
+<p align="center">
+  <a href="https://github.com/owlfoundry/owlagent/actions/workflows/ci.yml"><img src="https://github.com/owlfoundry/owlagent/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://owlagent-docs.owlfoundry.org/"><img src="https://img.shields.io/badge/docs-owlagent--docs.owlfoundry.org-0f766e" alt="Documentation"></a>
+  <a href="https://github.com/owlfoundry/owlagent"><img src="https://img.shields.io/badge/source-Git-0f766e" alt="Source: Git"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--3--Clause-0f766e" alt="BSD 3-Clause"></a>
+</p>
 
-Enable `browser` for Host-scoped CDP tools; combine it with `envd-client` to use an authorized Envd CDP tunnel. The `realtime` feature adds duplex model sessions and Live Desktop. With `stream-protocol` enabled as well, Hosts can project desktop overlays as AG-UI `CUSTOM` events. Use `stream-protocol` for the AG-UI 1.0 observer and resumable display folding. The Harness includes file and record memory, Inline and Async subagents, and an external ACP client behind `acp`. See the [architecture specification](spec/00-architecture-and-crate-boundaries.md) for the full contracts.
+<p align="center"><a href="https://owlagent-docs.owlfoundry.org/zh/">简体中文文档</a></p>
+<!-- rumdl-enable MD033 MD041 -->
 
-Enable `mcp` for Host-bound MCP 2026-07-28 tools, elicitation, tasks, and Skills. The `full` feature includes it. HTTP is available on all supported targets; the built-in stdio transport uses Unix process groups. Enable `codeact` for a Host-supplied restricted runtime and `otel` for Host-bound OpenTelemetry. Web and connector provider interfaces are available without extra features. See [MCP, CodeAct, and connectors](spec/13-mcp-codeact-and-connectors.md).
+## Quickstart
 
-Enable `prices` for a bundled pricing catalog or `prices-refresh` for Host-scheduled updates. `full` selects the twelve runtime integrations; choose pricing and the deterministic `testing` fixtures separately. See the [facade feature matrix](crates/owlagent/README.md#optional-features).
+Run a deterministic agent without a provider account. Use stable Rust and add the Git dependency with the `testing` feature:
 
-Read the [English guide](https://owlagent-docs.owlfoundry.org/) or the [Simplified Chinese guide](https://owlagent-docs.owlfoundry.org/zh/).
+```bash
+cargo new hello-owl
+cd hello-owl
+cargo add --git https://github.com/owlfoundry/owlagent owlagent --no-default-features --features testing
+cargo add tokio --features rt,macros
+```
 
-## Crates
+Replace `src/main.rs` with:
 
-An arrow points from a crate to a dependency. Dashed arrows represent optional dependencies.
+```rust
+use owlagent::{
+    core::{Content, InputId, InputKey, InputSource},
+    harness::{
+        Agent, HarnessBuilder, RunInput, composition::ModelCostPolicy,
+        testing::TestHost,
+    },
+    model::testing::TestModel,
+};
+use std::sync::Arc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let agent: Agent<(), String> = HarnessBuilder::new("hello")
+        .cost_policy(ModelCostPolicy::Disabled)
+        .text_output()
+        .build()
+        .unwrap();
+
+    let model = TestModel::new()
+        .custom_output("Hello from OwlAgent".into());
+    let (bindings, _) = TestHost::new(Arc::new(model)).bindings();
+    let result = agent
+        .run((), prompt(), bindings, Default::default())
+        .await
+        .unwrap();
+    println!("{}", result.output.unwrap());
+}
+
+fn prompt() -> RunInput {
+    RunInput {
+        key: InputKey {
+            source: InputSource::new("cli"),
+            input_id: InputId::new("greeting"),
+        },
+        content: vec![Content::Text("Say hello".into())],
+    }
+}
+```
+
+Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies the response; the harness still prepares the input and runs the agent. [Replace the test host](https://owlagent-docs.owlfoundry.org/guide/getting-started) with your model, identity, and authorization callback.
+
+## Why OwlAgent
+
+- **Reuse a definition across requests.** Build one typed `Agent`, then bind a principal, model, and scoped tools for each run. Choose OpenAI, Anthropic, Google, or your own model.
+- **Keep recovery in your application.** Commit checkpoints in your storage transaction. Reconcile an interrupted tool call against its original owner before retrying work.
+- **Choose where work runs.** Address local files or remote environments by alias. Grant a browser session independently of a file mount.
+- **Serve a separate view for each audience.** Filter AG-UI events and restore a display from its journal without calling the model again.
 
 ```mermaid
-flowchart TD
-    facade[owlagent] --> core[owlagent-core]
-    facade --> model[owlagent-model]
-    facade --> storage[owlagent-storage]
-    facade --> harness[owlagent-harness]
-    facade -.-> stream[owlagent-stream-protocol]
-    facade -.-> envd[owlagent-envd-client]
-    facade -.-> prices[owlagent-prices]
-    prices --> core
-    model --> core
-    storage --> core
-    envd --> core
-    harness --> core
-    harness --> model
-    harness --> storage
-    harness -.-> envd
-    stream --> core
-    stream --> harness
+flowchart LR
+    H[Host authority] -->|Scoped bindings| R[Harness execution]
+    R -->|Checkpoint candidate| H
+    R -->|Observations| V[Optional AG-UI display]
 ```
+
+Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/architecture) or the [runtime contracts](spec/README.md).
+
+## Choose features
+
+| Scenario                                                | Facade features               |
+| ------------------------------------------------------- | ----------------------------- |
+| Host-bound model, tools, and checkpoint sink            | None                          |
+| Local model fixtures                                    | `testing`                     |
+| Browser over an Envd tunnel                             | `browser`, `envd-client`      |
+| Duplex session with overlay events                      | `realtime`, `stream-protocol` |
+| All runtime integrations with offline pricing and tests | `full`, `prices`, `testing`   |
+
+[Generate Cargo.toml](https://owlagent-docs.owlfoundry.org/#features) or see the [complete feature table](crates/owlagent/README.md#optional-features). `prices-refresh` adds explicit HTTP refresh and includes `prices`.
+
+## Crates
 
 | Crate                                                          | Owns                                                                                             |
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -61,6 +123,7 @@ flowchart TD
 ```bash
 make install
 make rust-check rust-test
+make docs-install docs-check
 make docs-dev
 make check
 ```

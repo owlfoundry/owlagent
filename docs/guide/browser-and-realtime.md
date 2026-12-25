@@ -5,18 +5,61 @@ description: Bind scoped browsers, authorize human control, and connect a duplex
 
 # Browser and Live Desktop
 
-Browser tools operate on Host-bound CDP pages. Live Desktop pairs a duplex model with a display share and authorized input route. Their feature flags and grants are independent.
+Use `browser` with a host-owned `Arc<BrowserScope>` for CDP tools and `realtime` with an `Arc<CodexLiveModel>` for duplex sessions. Browser and desktop grants are separate. Guidance alone needs no native desktop mount.
 
-## Bind browser tools
+## Scope browser access
 
-1. Enable `browser`, register `BrowserUseCapability`, and supply a `BrowserCatalog` through `with_browsers`. Bind one or more opaque browser keys to lazy CDP sources. Choose a default or require explicit keys when several browsers are present.
-2. Apply the binding's file and human-control policies. The browser Host owns network isolation. Add `envd-client` to adapt an admitted EIP `a13n.cdp.v1` tunnel through `EnvdSource`; keep that tunnel scoped to the original Device authority.
-3. Observe a page before acting. Navigation, page programming, or human control can invalidate old element or screenshot references. During a takeover, use handback evidence before resuming; use a fresh observation for the next action.
+Register `BrowserUseCapability` when building the agent. The host controls browser network isolation, allowed tabs, file access, and human takeover. Bind a key to the authorized scope:
 
-## Bind Live Desktop
+```rust
+use owlagent::harness::browser::{BrowserBinding, BrowserCatalog};
 
-Enable `realtime` and call `Agent::live` with the Run bindings, an `Arc<CodexLiveModel>`, and an `Option<LiveDesktopConfig>`. Pass `Some(config)` to attach desktop support. The Host continuously polls the returned `LiveSession` to the terminal event and uses `session.handle()` to obtain a `LiveHandle` for input and control. The Harness connects and closes the underlying `RealtimeSession`.
+let catalog = BrowserCatalog::new(
+    vec![BrowserBinding::new("review", scope)],
+    Some("review".into()),
+)?;
+let bindings = bindings.with_browsers(catalog);
+```
 
-Bind a display source and the appropriate Environment grants in the Host. Use Guide mode for overlays and Control mode only with admitted input authority. Keep the frame and overlay anchor together; confirm visible completion separately from the remote input receipt.
+One browser becomes the default. With multiple keys, set a default or pass an explicit browser key. To connect remotely, combine `envd-client` and `browser`, adapt an admitted `a13n.cdp.v1` tunnel using [EnvdSource::new](./features), and scope it to the original Device.
 
-Enable `stream-protocol` alongside `realtime` to project `OverlaySnapshot` to `owlagent.desktop.overlay` AG-UI `CUSTOM` events. Consume them as display evidence in the [stream pipeline](./stream-and-display).
+::: warning Human control
+Stop issuing actions during takeover. Wait for handback and observe again: element and screenshot references from before the handoff may be stale.
+:::
+
+## Run a live session
+
+`LiveDesktopConfig::new(DesktopMode::Guide)` enables guidance without sharing frames or granting control. Pass `None` as the last argument to `agent.live` to omit desktop support. To supply frames, choose one source:
+
+- **Native share:** Set `native` to `Some((share, grant))`. A `DesktopShare` identifies the authorized mount and display; an `Arc<DesktopGrant>` checks observation access. Set `frame` to `None`.
+- **Host push:** Set `native` to `None` and `frame` to `Some((jpeg, w, h))`. Supply the JPEG as `bytes::Bytes` and its actual width and height as `u32` values.
+
+```rust
+use owlagent::harness::realtime::{DesktopMode, LiveDesktopConfig, LiveHandle, LiveSession};
+
+let guide = LiveDesktopConfig::new(DesktopMode::Guide);
+let config = match native {
+    Some((share, grant)) => guide.native_share(share, grant),
+    None => guide,
+};
+let session: LiveSession<String> = agent.live(
+    (), input, bindings, Default::default(), live_model, Some(config),
+);
+let handle: LiveHandle = session.handle();
+if let (Some(desktop), Some((jpeg, w, h))) = (handle.desktop(), frame) {
+    let queued = desktop.offer_frame(jpeg, w, h)?;
+    println!("Frame queued: {queued}");
+}
+let result = session.collect().await?;
+```
+
+```mermaid The handle carries input. Polling the session drives the run to its terminal result.
+flowchart TD
+    H[LiveHandle] --> S[LiveSession]
+    S --> R[Run result]
+    S --> D[Desktop overlays]
+```
+
+A queued frame is not a delivery receipt. For continuous input, pass the handle to an input task while `collect()` drives the session to a terminal result or `StreamTruncated`. Host-pushed images support guidance only. Control also requires a separate input grant and a confirmed frame tied to the native target.
+
+With `stream-protocol`, project an `OverlaySnapshot` as the `owlagent.desktop.overlay` custom event in [AG-UI](./stream-and-display).

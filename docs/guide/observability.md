@@ -5,18 +5,42 @@ description: Inject trace and metric providers, control capture, and inspect act
 
 # Observability
 
-**Feature:** `otel`. OwlAgent exposes OpenTelemetry API types through `harness::otel::api`. The Host configures its providers, exporter, sampling and capture policy. Attach an `OtelConfig` to the Agent builder before `build`:
+Connect a run to an existing request trace. Enable `otel`. The host supplies its tracer provider, an OpenTelemetry parent `Context`, a safe session ID, and the exporter and sampling policy. API types are available under `owlagent::harness::otel::api`.
+
+## Attach the provider before build
+
+Use a builder with a cost policy. Configure trace detail separately from content capture, then pass the parent on each run:
 
 ```rust
-use owlagent::harness::otel::{OtelConfig, TraceLevel};
+use owlagent::harness::otel::{OtelConfig, TraceContent, TraceLevel};
 
 let mut otel = OtelConfig::default().with_tracer_provider(host_tracer_provider);
 otel.trace_level = Some(TraceLevel::Verbose);
+otel.trace_content = Some(TraceContent::Standard);
 let agent = builder.otel(otel).build()?;
+let bindings = bindings
+    .with_otel_parent(parent_context)
+    .with_otel_session_id("review-session-42");
+let result = agent.run((), input, bindings, Default::default()).await?;
 ```
 
-Add a meter through `with_meter_provider` and a metrics level when needed. Use `RunBindings::with_otel_parent` to attach an existing Host trace context. Begin with metadata and enable only fields approved for your destination through `CapturePolicy` and the selected `TraceContent` level. The dependency graph adds the API; the Host decides whether to use the OpenTelemetry SDK or another provider implementation.
+Look for `harness.run` under the parent trace and `execute_tool` for an actual invocation. `Standard` and `Full` allow a bounded `session.id`; the fallback is a valid thread ID. It never becomes a metric dimension. For metrics, supply `with_meter_provider` and set `metrics` to `Some(MetricsLevel::Standard)`.
 
-## Verify the path you instrument
+```mermaid The host supplies context and providers. Capture policy limits what reaches the exporter.
+flowchart TD
+    H[Parent context] --> R[Run span]
+    R --> C[Capture policy]
+    C --> E[Host exporter]
+```
 
-Inspect `harness.run` for the outer Run and `execute_tool` for actual tool execution. Trace and metric signals are operational observations. Reconcile spend with the [usage snapshot](./usage-and-pricing), durable success with the Host's [checkpoint receipt](./host-runs), and user-facing progress with [AG-UI](./stream-and-display). The `full_host` fixture injects a counting tracer without an exporter or global provider and checks that the Run and tool spans are requested.
+## Interpret model and approval signals
+
+- **TTFT:** `gen_ai.response.time_to_first_chunk` measures seconds to the first nonempty public content chunk or atomic value. Metadata, usage, and private replay frames do not stop the timer.
+- **Reasoning:** `gen_ai.usage.reasoning.output_tokens` records a reported count, including zero. Missing evidence leaves the attribute absent.
+- **Decisions:** Accepted review and approval decisions emit fixed labels. Reasons, parameters, and approver identities stay private.
+
+::: warning Export boundary
+`TraceContent::None` suppresses session correlation. For content capture, allow only classified fields through `CapturePolicy`. Keep credentials, private reasoning, and checkpoint bytes out of telemetry. A span is not a commit receipt.
+:::
+
+Next: [build a user-facing event stream](./stream-and-display).

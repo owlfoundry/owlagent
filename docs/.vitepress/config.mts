@@ -101,12 +101,14 @@ export default defineConfig({
     },
   },
   markdown: {
+    theme: { light: "github-light-high-contrast", dark: "github-dark-high-contrast" },
     config(markdown) {
       const fence = markdown.renderer.rules.fence;
       markdown.renderer.rules.fence = (tokens, index, options, env, renderer) => {
         const token = tokens[index];
         if (token.info.trim().split(/\s+/, 1)[0] === "mermaid") {
-          return `<MermaidDiagram encoded="${encodeURIComponent(token.content)}"></MermaidDiagram>`;
+          const caption = markdown.utils.escapeHtml(token.info.trim().slice("mermaid".length).trim());
+          return `<MermaidDiagram caption="${caption}" encoded="${encodeURIComponent(token.content)}"></MermaidDiagram>`;
         }
         return fence?.(tokens, index, options, env, renderer) ?? "";
       };
@@ -120,7 +122,11 @@ export default defineConfig({
       link: "/zh/",
       description: "可嵌入 Rust 应用的智能体 SDK 与执行框架",
       themeConfig: {
-        nav: zh,
+        nav: [
+          { text: "指南", link: "/zh/guide/getting-started" },
+          { text: "功能选配", link: "/zh/#features" },
+          { text: "规范", link: `${github}/tree/main/spec` },
+        ],
         sidebar: zh,
         outline: { label: "页面导航" },
         docFooter: { prev: "上一页", next: "下一页" },
@@ -147,7 +153,11 @@ export default defineConfig({
   },
   themeConfig: {
     logo: "/favicon.svg",
-    nav: en,
+    nav: [
+      { text: "Guide", link: "/guide/getting-started" },
+      { text: "Features", link: "/#features" },
+      { text: "Spec", link: `${github}/tree/main/spec` },
+    ],
     sidebar: en,
     lastUpdated: { text: "Last updated" },
     socialLinks: [{ icon: "github", link: github }],

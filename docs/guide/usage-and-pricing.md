@@ -5,9 +5,9 @@ description: Inspect usage evidence, apply a bundled tariff, and explicitly refr
 
 # Usage and pricing
 
-**Features:** Base for metering and core valuation; `prices` for the offline catalog and `prices-refresh` for explicit HTTP refresh. Choose a `ModelCostPolicy` on the Agent. For Host admission before provider dispatch, pass an `Arc<dyn model::GenerationAdmission>` to `RunBindings::with_model_call_check`. On success, `admit` returns an `AdmittedGeneration` with an optional `RequestBudget`. The budget callback receives the generation disposition, and the Host can reconcile unacknowledged work by call ID.
+Authorize each generation before dispatch and calculate its cost from a fixed catalog. The base harness meters usage. Enable `prices` for the offline catalog and provide `admission: Arc<dyn GenerationAdmission>` from your host.
 
-## Pin and inspect a valuation
+## Pin prices to a definition
 
 ```rust
 use owlagent::{harness::{HarnessBuilder, composition::ModelCostPolicy}, prices};
@@ -16,12 +16,39 @@ let catalog = prices::bundled();
 let agent = HarnessBuilder::<(), String>::new("metered")
     .cost_policy(ModelCostPolicy::Catalog(catalog.clone()))
     .build()?;
+let bindings = bindings.with_model_call_check(admission);
+let result = agent.run((), input, bindings, Default::default()).await?;
 ```
 
-Read `result.usage_snapshot.records` for provider, served model, normalized counters and valuation. The `full_host` test checks the Harness valuation of a scripted `openai/gpt-5.3` generation for `ModelCostQuote::Applied` with the pinned catalog revision. Cache count `Some(0)` means a measured zero; `None` means unknown. Declined or failed valuation has no amount. Host reporters can publish deltas or full snapshots and deduplicate by contribution identity and revision across recovery.
+The host's `GenerationAdmission::admit` may reject dispatch or return an `AdmittedGeneration` with an optional `RequestBudget`. Reconcile uncertain settlement by model call ID. Read `result.usage_snapshot.records` for the served model, usage counters, and valuation.
 
-The base facade also accepts a Host-built `core::PricingCatalog` or a `ModelCostPolicy::VersionedCustom` policy. Give a custom policy a stable revision when it must survive checkpoint recovery, and test exact decimal amounts as in `hosted_flow`.
+```mermaid Admission precedes dispatch. The selected catalog prices the reported usage.
+flowchart TD
+    A[Host admission] --> D[Dispatch]
+    D --> U[Usage record]
+    C[Pinned catalog] --> U
+```
 
-## Refresh and override explicitly
+`Some(0)` is a measured zero. `None` means the counter is unknown. A declined quote carries no amount. For a host tariff that must survive recovery, use `ModelCostPolicy::VersionedCustom` with a stable revision.
 
-With `prices-refresh`, build a Host-owned `PriceUpdater` and configure an `HttpPriceSource` for the desired feed and HTTP policy. Schedule `updater.refresh(&source).await` in the Host: conditional validation uses the source ETag when available; unchanged or failed refresh leaves the usable snapshot in place. Use `PriceOverlay` with `set_overlay` to override selected model keys and `PriceHandle::snapshot()` to read the atomic effective catalog. Pin its revision for new Agent definitions and keep an admitted Run on its original revision.
+## Refresh on your schedule
+
+Enable `prices-refresh` instead of `prices`. Keep one updater in the host so conditional requests can reuse its ETag. Run the refresh step only when scheduled:
+
+```rust
+use owlagent::{
+    core::PrivateNetworkAccess,
+    prices::{DEFAULT_SOURCE_URL, DataFormat, HttpPriceSource, PriceUpdater},
+};
+
+let mut updater = PriceUpdater::new(Default::default())?;
+let source = HttpPriceSource::new_with_access(
+    DEFAULT_SOURCE_URL, DataFormat::V2, PrivateNetworkAccess::Deny,
+)?;
+let snapshot = updater.refresh(&source).await?;
+println!("{}", snapshot.revision);
+```
+
+A failed refresh leaves the previous snapshot available. Pin `snapshot.catalog.clone()` for new definitions and keep admitted runs on their original revision. For an approved private HTTPS mirror, set `PrivateNetworkAccess::AllowLocal` explicitly; metadata addresses remain off limits. Apply host overrides via `set_overlay`.
+
+Next: [trace generation latency](./observability).

@@ -5,11 +5,9 @@ description: 通过 OwlAgent 统一接口运行第一个 Rust 智能体，并在
 
 # 快速入门
 
-`Agent` 定义行为。每次启动时，宿主为本次运行绑定模型、权限和身份。示例使用 `testing` 提供的内存模型，无需供应商账号。
+在新的 Rust 项目里运行一个文本智能体。`testing` 提供内存中的测试宿主和模型。Cargo 下载依赖后，运行程序无需联网、配置凭据或启动数据库。
 
-## 运行最小宿主
-
-使用[工作区的 Rust 工具链](https://github.com/owlfoundry/owlagent/blob/main/rust-toolchain.toml)，创建二进制项目并添加统一入口和 Tokio：
+## 运行离线示例
 
 ```bash
 cargo new hello-owl
@@ -18,86 +16,75 @@ cargo add --git https://github.com/owlfoundry/owlagent owlagent --no-default-fea
 cargo add tokio --features rt,macros
 ```
 
-将以下代码保存到 `src/main.rs`：
+将 `src/main.rs` 替换为：
 
 ```rust
-use std::sync::Arc;
-
 use owlagent::{
-    core::{Content, HistoryScope, InputId, InputKey, InputSource, LineageId, RunId, ThreadId},
+    core::{Content, InputId, InputKey, InputSource},
     harness::{
-        Agent, HarnessBuilder, RunInput,
-        composition::ModelCostPolicy,
-        run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunIdentity, RunOverrides},
+        Agent, HarnessBuilder, RunInput, composition::ModelCostPolicy,
+        testing::TestHost,
     },
-    model::{
-        CancellationToken, FinishReason, PartKind, PartValue, ProviderEvent,
-        testing::{ScriptedModel, Step},
-    },
+    model::testing::TestModel,
 };
+use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let agent: Agent<(), String> = HarnessBuilder::new("greeting")
+    let agent: Agent<(), String> = HarnessBuilder::new("hello")
         .cost_policy(ModelCostPolicy::Disabled)
         .text_output()
         .build()
         .unwrap();
-    let model = ScriptedModel::from_steps([vec![
-        Step::Emit(ProviderEvent::PartStart {
-            id: 0,
-            kind: PartKind::Text,
-        }),
-        Step::Emit(ProviderEvent::PartEnd {
-            id: 0,
-            value: Some(PartValue::Text("Hello from OwlAgent".into())),
-        }),
-        Step::Emit(ProviderEvent::Finished {
-            reason: FinishReason::Stop,
-            safe_detail: None,
-        }),
-    ]]);
-    let bindings = RunBindings::new(
-        RunIdentity {
-            history: HistoryScope {
-                thread_id: ThreadId::new("example-thread"),
-                lineage_id: LineageId::new("example-lineage"),
-            },
-            run_id: RunId::new("example-run"),
-            principal: "example-user".into(),
-        },
-        ModelBinding::new(Arc::new(model), EgressPolicy::LocalOnly),
-        Arc::new(|_, _| true),
-        CancellationToken::new(),
-    );
-    let input = RunInput {
-        key: InputKey {
-            source: InputSource::new("example"),
-            input_id: InputId::new("hello"),
-        },
-        content: vec![Content::Text("Say hello".into())],
-    };
+
+    let model = TestModel::new()
+        .custom_output("Hello from OwlAgent".into());
+    let (bindings, _) = TestHost::new(Arc::new(model)).bindings();
     let result = agent
-        .run((), input, bindings, RunOverrides::default())
+        .run((), prompt(), bindings, Default::default())
         .await
         .unwrap();
-    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
     println!("{}", result.output.unwrap());
+}
+
+fn prompt() -> RunInput {
+    RunInput {
+        key: InputKey {
+            source: InputSource::new("cli"),
+            input_id: InputId::new("greeting"),
+        },
+        content: vec![Content::Text("Say hello".into())],
+    }
 }
 ```
 
-运行 `cargo run`，程序会输出 `Hello from OwlAgent`。`RunBindings::new` 接收运行身份、模型、授权回调和取消令牌。示例中的放行回调只用于测试；实际应用应按操作检查当前权限。`Agent::run` 返回终态结果；需要处理过程观察时使用 `Agent::stream`。
+执行 `cargo run`，终端应输出一行 `Hello from OwlAgent`。修改 `custom_output` 就能更换答复。只改提示词，结果不会变：这里验证的是运行流程，模型回复由测试代码指定。
 
-## 验证嵌入边界
-
-在 OwlAgent 仓库根目录运行：
-
-```bash
-cargo test --locked -p owlagent --no-default-features --test hosted_flow
-cargo test --locked -p owlagent --no-default-features --features full,prices,testing --test full_host
+```mermaid 测试宿主绑定本地模型，智能体返回字符串。
+flowchart TD
+    H[TestHost] --> B[运行绑定]
+    B --> A[Agent::run]
+    A --> O[String]
 ```
 
-- `hosted_flow` 在不启用任何可选 feature 的情况下构建，验证本地工具、精确计价以及含私有重放数据的检查点提交。
-- `full_host` 覆盖本地执行、对象与记忆、Inline 委派、计价、OpenTelemetry、AG-UI 展示续接、本地回环 MCP 和宿主提供的 CodeAct 回调，不依赖供应商凭据或外部服务。
+## 换成应用自己的绑定
 
-接下来按需选择 [feature](./features)，再为应用配置[宿主授权和检查点发布](./host-runs)。
+保留 `agent` 和 `prompt()`，把测试模型和宿主替换为应用提供的 `RunIdentity`、进程内模型 `Arc<dyn Model>` 和实时授权回调。使用联网模型时，应选择与实际出站行为相符的策略。
+
+```rust
+use owlagent::{
+    harness::run::{EgressPolicy, ModelBinding, RunBindings},
+    model::CancellationToken,
+};
+
+let bindings = RunBindings::new(
+    identity,
+    ModelBinding::new(model, EgressPolicy::LocalOnly),
+    authority,
+    CancellationToken::new(),
+);
+```
+
+`TestHost` 会放行测试操作。生产环境应在 `authority` 中拒绝越权操作，并先核对 `result.outcome.disposition()` 再取输出。运行被拒绝时可能没有文本，直接 `unwrap()` 会触发 panic。
+
+[hosted_flow.rs](https://github.com/owlfoundry/owlagent/blob/main/crates/owlagent/tests/hosted_flow.rs) 展示了关闭所有可选功能的完整宿主。下一步：[复用智能体](./architecture)或[选择集成](./features)。

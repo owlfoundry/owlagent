@@ -5,18 +5,53 @@ description: 绑定有版本的记忆、导入智能体对象，并将媒体投�
 
 # 记忆、对象与媒体
 
-**Feature：**基础版本提供记忆、对象和媒体；`mem0` 提供 Mem0 记录存储。资源绑定到所属能力。宿主另用私有检查点存储保存执行状态。
+把 `review` 挂载里的文件交给模型，后续通过引用复用不可变对象。基础版本已包含记忆、对象存储接口和媒体投影。宿主提供限定范围的存储、带授权与发布解析回调的 `ObjectExport`，以及[挂载目录](./environments)。
 
-## 加载记忆并导出对象
+## 导入文件
 
-1. 注册 `FileMemoryCapability`，通过 `with_input(memory.owner().clone(), mounts)` 传入 `FileMemoryMounts`。为挂载设置获准的存储与访问模式。`always_load` 选择文件，将其作为有大小限制的不可信上下文，在新普通输入的首次请求前提供。写入文件时核对已观察到的版本；可见范围变化时更换 cursor key。
-2. 对可搜索、按需召回的记忆使用 `RecordMemoryCapability` 和 `RecordMemoryMounts`。启用 `mem0` 后可以为 Platform 或 OSS 绑定 `Mem0RecordStore`。共享命名空间提供搜索、列表和新增；更新和删除需要能强制实施范围约束的后端。
-3. 注册 `ObjectStoreCapability`，通过 `with_owner_object_export` 绑定限定范围的 `ObjectStore` 和 `ObjectExport`。将获准访问的环境路径传给 `asset_ref`。返回的 `owlagent-object://obj_*` URI 经过所属能力的发布器和解析器，定位到存储中的不可变字节。按保留策略延长需要长期保存的对象的生命周期。
+分别用 `objects` 和 `memory` 注册 `ObjectStoreCapability` 和 `FileMemoryCapability`。给记忆能力传入 `FileMemoryMounts`，给对象能力绑定导出接口：
 
-派发时，仅声明支持对象引用的工具参数位可使用引用。读取任何字节前先授权具体用途。对象 URI、目录范围和实际字节应与工具的公开摘要分别验证。
+```rust
+let bindings = bindings
+    .with_input(memory.owner().clone(), memory_mounts)
+    .with_owner_object_export(objects.owner().clone(), export);
+let (bindings, controller) = bindings.with_environment(catalog);
+```
 
-## 投影媒体并保留原始历史
+调用 `asset_ref` 时传入：
 
-通过 `RunBindings::with_media_projection` 设置服务模型限制。例如设置 `ContentFilter.max_media_items = Some(0)` 和 `lossy = true`，预备请求会用省略提示替代媒体，检查点历史仍保存原始媒体。用 `with_file_media_understanding` 绑定独立授权和计量的读取模型；`MediaUrlCapability` 可绑定单跳抓取器；宿主能够核对发布结果时，还可绑定原生图片保存器。
+```json
+{"alias":"review","path":"notes.txt","media_type":"text/plain"}
+```
 
-`full_host` 比较预备请求与已提交的规范历史：文件记忆只注入请求，媒体根据限制省略，`asset_ref` 返回的引用仍能读回原始文件。
+将返回的 `owlagent-object://obj_…` URI 传给支持引用的工具字段，由同一对象能力解析。每次使用前都要先授权；拒绝时不能读取任何载荷字节。
+
+`always_load` 会在新请求中注入有大小限制的文件记忆。写入时带上读到的版本。可搜索的记录使用 `RecordMemoryCapability`，接入 Mem0 时启用 `mem0`。检查点私有数据另存到 `StateBlobStore`。
+
+## 减少重复图片传输
+
+```rust
+use owlagent::harness::capability::media::MediaProjection;
+
+let bindings = bindings
+    .with_provider_file_authorizer(authorize_file)
+    .with_media_projection(MediaProjection {
+        reference_duplicate_images: true,
+        ..Default::default()
+    });
+```
+
+启用 `reference_duplicate_images` 后，第一张普通内联图片会获得 `[image:img-N]` 标记。预备请求中后续相同的图片改用引用，原始历史仍保留完整字节。可用于操作的截图和 URL 不参与去重。
+
+```mermaid 投影只改变模型收到的请求，历史仍保留原始数据。
+flowchart TD
+    H[原始历史] --> P[媒体投影]
+    P --> M[模型请求]
+    H --> C[检查点]
+```
+
+::: danger 切换路由后重新授权
+即使没调用 `with_media_projection`，媒体 URL 中的内嵌凭据、片段标识和需要供应商凭据的存储主机也会被拒绝。`ProviderFile` 先校验格式和来源，再由 `Arc<ProviderFileAuthorizer>` 核对路由、文件 ID 和 MIME 类型。未配置授权回调时拒绝发送。
+:::
+
+下一步：[按权限开放工具](./tools-and-connectors)。

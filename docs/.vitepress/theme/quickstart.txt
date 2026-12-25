@@ -1,0 +1,37 @@
+use owlagent::{
+    core::{Content, InputId, InputKey, InputSource},
+    harness::{
+        Agent, HarnessBuilder, RunInput, composition::ModelCostPolicy,
+        testing::TestHost,
+    },
+    model::testing::TestModel,
+};
+use std::sync::Arc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let agent: Agent<(), String> = HarnessBuilder::new("hello")
+        .cost_policy(ModelCostPolicy::Disabled)
+        .text_output()
+        .build()
+        .unwrap();
+
+    let model = TestModel::new()
+        .custom_output("Hello from OwlAgent".into());
+    let (bindings, _) = TestHost::new(Arc::new(model)).bindings();
+    let result = agent
+        .run((), prompt(), bindings, Default::default())
+        .await
+        .unwrap();
+    println!("{}", result.output.unwrap());
+}
+
+fn prompt() -> RunInput {
+    RunInput {
+        key: InputKey {
+            source: InputSource::new("cli"),
+            input_id: InputId::new("greeting"),
+        },
+        content: vec![Content::Text("Say hello".into())],
+    }
+}

@@ -5,25 +5,52 @@ description: Journal processed OwlAgent observations and restore a stable displa
 
 # Stream and display
 
-**Feature:** `stream-protocol`; add `acp` or `realtime` for their projections. The Host drains `Agent::stream` into `HarnessAguiStreamObserver::observe` and calls `finish` after the root terminal. For a single Run without descendants, `HarnessAguiObserver` is also available. Attach an `AguiEventProcessor` before observation to enforce audience visibility and redact allowed fields.
+Rebuild a viewer's tool progress after reconnecting without running the tool twice. Enable `stream-protocol`. Supply a `DisplayIdentity`, a replay-stable `AguiEventProcessor` for this audience, and a host journal. The example uses `futures-util` to drain a text agent's stream.
 
-## Journal visible frames and associations
+## Project before storing
 
-Give each processed durable frame its own contiguous journal number, even when one observation produces several frames. Persist each tool association beside its corresponding frame. Send transient events only to live viewers. The source watermark describes the Harness observations represented by the batch, while your journal number describes one delivered frame.
+```rust
+use futures_util::StreamExt;
+use owlagent::stream_protocol::HarnessAguiStreamObserver;
 
-```mermaid
-flowchart LR
-    Run[Harness stream] --> Project[AG-UI observer and audience processor]
-    Project --> Journal[Durable frames and associations]
-    Project --> Live[Live transient delivery]
-    Journal --> Fold[DisplayFold]
-    Fold --> Items[Items and ordered patches]
+let mut observer = HarnessAguiStreamObserver::new(
+    display.thread.clone(), display.run.clone(),
+).with_processor(audience);
+let mut stream = agent.stream((), input, bindings, Default::default());
+let (mut frames, mut calls) = (Vec::new(), Vec::new());
+while let Some(item) = stream.next().await {
+    let batch = observer.observe(&item)?;
+    frames.extend(batch.durable);
+    calls.extend(batch.associations);
+}
+observer.finish()?;
 ```
 
-## Resume one audience's display
+The vectors illustrate collection in memory. In a service, number each processed durable frame consecutively and persist its `FrameCorrelation` alongside it. Match `ToolCallStart` by tool call ID to the corresponding association. One observation may produce several frames; a source watermark cannot serve as their journal number. Deliver transient events only to live viewers.
 
-1. Start `DisplayFold::new` with a `DisplayIdentity` covering the Thread, Run, producer incarnation, audience, processor version and retention policy. Apply numbered frames with `FramePosition::Durable` and their `FrameCorrelation`. The fold produces ordered `ItemPatch` changes with stable identities and ordinals.
-2. Persist `snapshot()` and its journal watermark. On reconnect, create a fold for the same identity and call `resume(snapshot, expected)`. Use `ResumeExpected` from the Host's retained journal and content policy, not from values copied out of the supplied snapshot.
-3. Feed only frames after the cut. The `full_host` fixture snapshots while a tool item is in progress and tests exact equality with an uninterrupted fold, including IDs, ordinals, status and content. Display recovery does not reexecute the Run.
+```mermaid The observer filters for one audience before frames enter that audience's journal.
+flowchart TD
+    S[Run stream] --> A[Audience processor]
+    A --> J[Durable journal]
+    A --> L[Live only]
+    J --> F[DisplayFold]
+```
 
-For a new Run restoring deferred execution, pass prior unanswered associations with `with_prior_calls` so the audience sees the original tool IDs. Publish `PendingInteractions` separately as a full Host replacement, and route feedback to the MCP owner. The [execution checkpoint](./host-runs) remains independent of the display snapshot.
+## Resume strictly after the snapshot
+
+Use a `DisplayFold` that has applied the first `n` durable frames, numbered from 1. Save `prefix.snapshot()` with the journal watermark. On reconnect, reconstruct `expected: ResumeExpected` from trusted host data: identity, watermark, matching frame and correlation if retained, time, and content availability. Here `suffix` contains `(u64, Event, FrameCorrelation)` tuples starting at `n + 1`.
+
+```rust
+use owlagent::stream_protocol::display::{DisplayFold, FramePosition};
+
+let snapshot = prefix.snapshot();
+let mut restored = DisplayFold::new(display.clone());
+restored.resume(snapshot, expected)?;
+for (position, frame, correlation) in suffix {
+    restored.apply(FramePosition::Durable(position), frame, &correlation)?;
+}
+```
+
+Compare `restored.items()` to an uninterrupted fold. IDs, ordinals, status, and content should match even when a tool was in progress at the cut. Reject a mismatched audience, producer incarnation, processor version, or retention version. Never derive the expected identity from the submitted snapshot.
+
+For deferred work in a successor run, use `with_prior_calls` to carry unanswered associations. `realtime` and `acp` add optional projections. Next: [restore execution from a host checkpoint](./host-runs).

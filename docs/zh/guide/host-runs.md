@@ -5,29 +5,51 @@ description: 通过 OwlAgent 的宿主接口绑定权限、提交检查点，并
 
 # 宿主运行
 
-**Feature：**基础能力。将 `RunIdentity`、`ModelBinding`、实时授权回调与取消令牌交给 `RunBindings::new`。使用 `with_input` 或专用方法绑定各能力的资源。`run` 收集结果，`stream` 可持续读取直到根运行终态。参见[快速入门](./getting-started)。
+在运行中追加指令，再从已提交的检查点续跑。基础版本即可。先准备[运行绑定](./getting-started)、私有 `StateBlobStore` 和宿主实现的 `BoundarySink`。
 
-## 接纳输入与工具执行
+## 在运行中接纳输入
 
-- 通过活动运行的 steering 句柄发送 Immediate Steering 请求。接纳边界会记录输入，输入可能在后续模型请求中生效。同步的 `before_accept` 是宿主最后一次策略检查，不执行 I/O。排队输入与本轮干预各有独立的结算路径。
-- 用 `ToolPermissions` 声明工具权限，通过审批或审查绑定处理需要当场决策的调用。对于延后审批，保存请求，并在续跑时将反馈与已发布的检查点、进度边界和请求逐一匹配。审批决定与工具实际执行结果应分别确认。
-- `ThreadOrdering` 绑定到同一 Thread，`EffectGate` 授权具体操作。工具可在当前运行结束后继续执行时，绑定 `ToolExecutionRuntime`。接收凭据用于证明或转移执行所有权；向原执行方查询证据，确认保留任务和结果未知的操作。
+用 `selection` 记录会话范围、写入者 epoch 和起始版本，`compatibility` 记录定义与输出版本。运行任务持续消费事件流；另一个输入任务用 `SteeringAdmission` 和 `SteeringOptions` 调用 `submit`。
 
-## 发布与恢复
+```rust
+let bindings = bindings
+    .with_boundary_sink(sink)
+    .with_publication_selection(selection)
+    .with_checkpoint_compatibility(compatibility)
+    .with_checkpoint_store(store);
+let stream = agent.stream((), input, bindings, Default::default());
+let steering = stream.steering();
 
-1. 用 `PublicationSelection` 捕获选定的历史与写入者 epoch。绑定 `BoundarySink`，用 `CheckpointCompatibility` 指定定义和输出版本，并通过 `with_checkpoint_store` 绑定私有 `StateBlobStore`。
-2. 在一次宿主事务内核对检查点、当前写入者和进度边界。提交后返回 `PublicationReceipt::for_cut`。提交结果不明时按原检查点身份查询，确认前继续保留其引用的字节。
-3. 用 `stream_from` 或 `run_from` 启动后继运行，传入 `RestoreRequest`、当前 `RestoreAuthority` 和新运行的绑定。再次授权派发前，先重接或核对已接纳工作。分别检查已提交的边界和运行结果。
-
-```mermaid
-flowchart LR
-    Input[接纳的输入] --> Driver[运行驱动器]
-    Driver --> Cut[候选检查点]
-    Cut --> Sink[宿主发布接口]
-    Sink --> Head[已提交检查点与凭据]
-    Head --> Successor[获准的后继运行]
+// In the input task, while the run task drains `stream`:
+let receipt = steering.submit(offer, options, before_accept).await?;
 ```
 
-## 按边界压缩历史
+`before_accept` 是接纳前最后一次同步权限检查。它可以拒绝输入，但不能执行 I/O 或重入当前运行。回执只能确认已接纳；要判断哪次模型请求实际收到了指令，还要查看投递记录。
 
-绑定 `CompactionBinding`，在满足条件的进度边界生成压缩历史。按 `CompactionBasis` 提交替换：捕获的范围和依赖必须仍然有效。保留已接纳操作的证据和必要上下文；宿主可拒绝过期替换，并单独观测压缩发布。展示续接使用[独立日志](./stream-and-display)。
+## 提交检查点并续跑
+
+在 `BoundarySink::publish` 中，用同一笔事务核对写入者、选定版本和执行进度，再保存检查点。版本提交成功后才返回 `Publication::Committed(PublicationReceipt::for_cut(&cut, revision))`。回执丢失时，通过 `BoundarySink::reconcile` 查询原检查点，核对完成前保留它引用的私有数据。
+
+```mermaid 宿主先提交候选检查点，再授权后继运行。
+flowchart TD
+    C[候选检查点] --> S[宿主事务]
+    S --> R[提交回执]
+    R --> N[后继运行]
+```
+
+选取允许追加输入的已提交检查点，为后继运行准备新的 `successor` 绑定，接入兼容的存储和新的写入者选择，再提供当前的 `RestoreAuthority`：
+
+```rust
+use owlagent::harness::checkpoint::RestoreRequest;
+
+let mut request = RestoreRequest::new(committed_cut);
+request.input = Some(next_input);
+let bindings = successor.with_restore_authority(restore_authority);
+let result = agent.run_from((), request, bindings, Default::default()).await?;
+```
+
+::: danger 工具执行结果不明
+审批通过只说明允许执行。再次派发前，要通过原来的 `ToolExecutionRuntime` 和 `EffectGate` 核对实际结果。延后审批的回复必须匹配已发布的请求和执行进度。
+:::
+
+参见[完整提交端实现](https://github.com/owlfoundry/owlagent/blob/main/crates/owlagent/tests/hosted_flow.rs)。下一步：[检查模型实际收到的请求](./models-and-testing)。
