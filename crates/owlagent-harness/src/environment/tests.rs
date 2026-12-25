@@ -184,9 +184,90 @@ impl EnvironmentConnector for Provider {
     }
 }
 
+fn desktop_jpeg() -> bytes::Bytes {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+        .encode_image(&image::RgbImage::new(320, 200))
+        .unwrap();
+    bytes.into()
+}
+
 impl EnvironmentExecution for Provider {
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.descriptor.clone()
+    }
+    fn observe_computer<'a>(
+        &'a self,
+        target: Option<&'a str>,
+        _: u16,
+        _: CancellationToken,
+    ) -> ModelFuture<'a, Result<desktop::ObservedComputer>> {
+        Box::pin(async move {
+            let target_id = self.descriptor.target.target.clone();
+            assert!(target.is_none_or(|target| target == target_id));
+            let image = desktop::ComputerImage {
+                jpeg: desktop_jpeg(),
+                size: [320, 200],
+            };
+            Ok(desktop::ObservedComputer {
+                anchor: desktop::ComputerAnchor {
+                    id: "capture".into(),
+                    target_id,
+                    image_size: image.size,
+                    native: None,
+                },
+                image,
+            })
+        })
+    }
+    fn input_computer<'a>(
+        &'a self,
+        anchor: Option<&'a desktop::ComputerAnchor>,
+        input: &'a desktop::ComputerInput,
+        operation: &'a OperationId,
+        permit: desktop::InputPermit,
+        _: CancellationToken,
+    ) -> ModelFuture<'a, Result<desktop::ComputerActionResult>> {
+        Box::pin(async move {
+            assert!(anchor.is_none());
+            assert!(
+                matches!(input, desktop::ComputerInput::PressKeys { keys } if keys == &["enter"])
+            );
+            permit.commit(|| Ok(()))?;
+            Ok(desktop::ComputerActionResult {
+                receipt: desktop::ComputerReceipt {
+                    operation_id: operation.clone(),
+                    outcome: owlagent_core::TerminalEffectOutcome::Succeeded,
+                },
+                effect: desktop::ComputerEffect::Executed,
+                input_cleanup_complete: true,
+            })
+        })
+    }
+    fn read_computer_clipboard(
+        &self,
+        _: usize,
+        _: CancellationToken,
+    ) -> ModelFuture<'_, Result<desktop::ClipboardRead>> {
+        Box::pin(async {
+            Ok(desktop::ClipboardRead::Text {
+                text: self.descriptor.target.target.clone(),
+            })
+        })
+    }
+    fn read_accessibility(
+        &self,
+        request: AccessibilityRequest,
+        _: CancellationToken,
+    ) -> ModelFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            assert!(request.arguments().get("alias").is_none());
+            assert!(matches!(
+                request.action(),
+                Action::ComputerA11YDescribe | Action::ComputerA11YRoots
+            ));
+            Ok(json!({"target": self.descriptor.target.target}))
+        })
     }
     fn effect_session(&self) -> Option<&str> {
         self.effect_session.as_deref()

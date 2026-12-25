@@ -1776,5 +1776,6 @@ async fn stopped_envd_target_fails_readiness_without_replacing_it_or_admitting_a
     assert_eq!(gate.gate_records().as_slice(), &[]);
 }
 
+mod desktop;
 #[cfg(feature = "envd")]
 mod envd_wire;

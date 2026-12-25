@@ -8,6 +8,8 @@ mod human_control;
 mod scope;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "codeact"))]
+pub(crate) use tests::screenshot_fixture;
 mod tools;
 mod transport;
 mod uploads;

@@ -101,7 +101,27 @@ mod save;
 
 pub(super) use save::{KEY as NATIVE_IMAGES_ANNOTATION, needs_native_save, output_digest};
 
-const GEOMETRY_ANNOTATION: &str = "owlagent.media_geometry";
+pub(super) const GEOMETRY_ANNOTATION: &str = "owlagent.media_geometry";
+const BROWSER_GEOMETRY: &str = "browser";
+const PIXEL_GEOMETRY: &str = "pixel";
+
+/// Preserve protection only for native screenshot targets admitted by `CodeAct`.
+#[cfg(feature = "codeact")]
+pub(super) fn callback_image_geometry(
+    screenshot_role: Option<&str>,
+    annotations: &BTreeMap<String, Value>,
+) -> Option<&'static str> {
+    match screenshot_role {
+        Some("computer") => Some(PIXEL_GEOMETRY),
+        Some("browser")
+            if annotations.get(GEOMETRY_ANNOTATION).and_then(Value::as_str)
+                == Some(BROWSER_GEOMETRY) =>
+        {
+            Some(BROWSER_GEOMETRY)
+        }
+        _ => None,
+    }
+}
 
 #[cfg(feature = "browser")]
 pub(super) fn browser_geometry(output: &crate::browser::BrowserOutput) -> BTreeMap<String, Value> {
@@ -110,7 +130,7 @@ pub(super) fn browser_geometry(output: &crate::browser::BrowserOutput) -> BTreeM
         && output.value["viewport"].is_object()
         && output.value["visual_action"] == true
     {
-        BTreeMap::from([(GEOMETRY_ANNOTATION.into(), json!("browser"))])
+        BTreeMap::from([(GEOMETRY_ANNOTATION.into(), json!(BROWSER_GEOMETRY))])
     } else {
         BTreeMap::new()
     }
@@ -777,30 +797,37 @@ fn media_items(history: &CanonicalHistory) -> Vec<Item> {
         match message {
             Message::Request(request) => {
                 for (j, part) in request.parts.iter().enumerate() {
-                    let (content, geometry, required) = match part {
-                        RequestPart::ToolReturn(reply) => (
-                            &reply.content,
-                            screenshot(calls.get(&reply.call).copied(), &reply.annotations),
-                            false,
-                        ),
-                        RequestPart::Instructions { content, .. } => {
-                            (content, Geometry::Ordinary, true)
+                    let (content, required, role) = match part {
+                        RequestPart::ToolReturn(reply) => {
+                            let tool = calls.get(&reply.call).copied();
+                            let mut image = 0;
+                            for (k, value) in reply.content.iter().enumerate() {
+                                let geometry = if matches!(value, Content::Image { .. }) {
+                                    let geometry = screenshot(tool, &reply.annotations, image);
+                                    image += 1;
+                                    geometry
+                                } else {
+                                    Geometry::Ordinary
+                                };
+                                add(j, k, value, geometry, false, MediaRole::ToolReturn);
+                            }
+                            continue;
                         }
-                        RequestPart::UserInput { content, .. }
-                        | RequestPart::RetryPrompt { content, .. } => {
-                            (content, Geometry::Ordinary, false)
+                        RequestPart::Instructions { content, .. } => {
+                            (content, true, MediaRole::Other)
+                        }
+                        RequestPart::UserInput { content, .. } => {
+                            (content, false, MediaRole::UserInput)
+                        }
+                        RequestPart::RetryPrompt { content, .. } => {
+                            (content, false, MediaRole::Other)
                         }
                         RequestPart::Continuation { context, .. } => {
-                            (context, Geometry::Ordinary, true)
+                            (context, true, MediaRole::Other)
                         }
                     };
-                    let role = match part {
-                        RequestPart::UserInput { .. } => MediaRole::UserInput,
-                        RequestPart::ToolReturn(_) => MediaRole::ToolReturn,
-                        _ => MediaRole::Other,
-                    };
                     for (k, value) in content.iter().enumerate() {
-                        add(j, k, value, geometry, required, role);
+                        add(j, k, value, Geometry::Ordinary, required, role);
                     }
                 }
             }
@@ -822,13 +849,19 @@ fn media_items(history: &CanonicalHistory) -> Vec<Item> {
     items
 }
 
-fn screenshot(tool: Option<&str>, annotations: &BTreeMap<String, Value>) -> Geometry {
+fn screenshot(tool: Option<&str>, annotations: &BTreeMap<String, Value>, image: usize) -> Geometry {
     if tool.is_none() {
         return Geometry::Ordinary;
     }
-    match annotations.get(GEOMETRY_ANNOTATION).and_then(Value::as_str) {
-        Some("browser") => Geometry::Browser,
-        Some("pixel") => Geometry::Pixel,
+    let geometry = annotations.get(GEOMETRY_ANNOTATION).and_then(|value| {
+        // The Harness records nested protection independently of the runner's display name.
+        value
+            .as_str()
+            .or_else(|| value.get(image.to_string()).and_then(Value::as_str))
+    });
+    match geometry {
+        Some(BROWSER_GEOMETRY) => Geometry::Browser,
+        Some(PIXEL_GEOMETRY) => Geometry::Pixel,
         _ if tool == Some("computer_observe") => Geometry::Pixel,
         _ => Geometry::Ordinary,
     }

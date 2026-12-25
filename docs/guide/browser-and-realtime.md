@@ -31,6 +31,8 @@ Stop issuing actions during takeover. Wait for handback and observe again: eleme
 
 Register `ComputerTools` when building the agent, then bind a host-managed mount catalog with `RunBindings::with_environment`. The available tools follow the mounted provider's capabilities and current grants.
 
+In an ordinary Run that registers only `ComputerTools`, if several mounts are visible and none is the default, the Host supplies their aliases in the model context; desktop discovery does not require file or command tools.
+
 ```rust
 use std::sync::Arc;
 use owlagent::harness::{HarnessBuilder, environment::ComputerTools};

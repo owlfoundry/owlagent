@@ -1160,6 +1160,29 @@ fn fixture_catalog(scope: &Arc<BrowserScope>) -> BrowserCatalog {
     BrowserCatalog::new(vec![BrowserBinding::new("fixture", scope.clone())], None).unwrap()
 }
 
+#[cfg(feature = "codeact")]
+pub(crate) fn screenshot_fixture(
+    jpeg: &[u8],
+) -> (BrowserCatalog, [tokio::task::JoinHandle<()>; 2]) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (transport, commands, replies) = carrier(None);
+    let source = Source::new(transport);
+    source.ready.notify_one();
+    let scope = BrowserScope::new(BrowserRuntime::new(source), TabAccess::Global, vec![]);
+    let wire = replies.clone();
+    let (report, mut captures) = mpsc::channel(1);
+    let fixture = tokio::spawn(upload_responder(commands, replies, report));
+    let data = json!({"data": STANDARD.encode(jpeg)});
+    let screenshot = tokio::spawn(async move {
+        while let Some(command) = captures.recv().await {
+            assert_eq!(command["method"], "Page.captureScreenshot");
+            acknowledge(&wire, &command, data.clone()).await;
+        }
+    });
+    (fixture_catalog(&scope), [fixture, screenshot])
+}
+
 async fn prepare_private_browser_records(scope: &Arc<BrowserScope>, wire: &mpsc::Sender<String>) {
     let primer = BrowserRun::new(Arc::new(fixture_catalog(scope)), "primer".into());
     let execute = |tool, args| {
