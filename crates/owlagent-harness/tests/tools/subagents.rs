@@ -192,7 +192,7 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
     let mut tool = ToolDeclaration::new("child_action", json!({"type":"object"}));
     tool.permission = PermissionMode::Ask;
     #[cfg(feature = "otel")]
-    let (_provider, spans, config) = trace_fixture();
+    let (_provider, spans, config) = super::trace_fixture();
     let child = HarnessBuilder::<(), String>::new("leaf")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
@@ -1186,13 +1186,12 @@ fn delegate_turn(sibling: Option<&str>) -> Vec<Step> {
 }
 
 #[tokio::test]
-async fn inline_ask_refuses_requested_external_but_approves_local_work() {
-    external_during_inline_approval(PermissionMode::Ask, false).await;
-}
-
-#[tokio::test]
-async fn inline_review_to_ask_refuses_normalized_external_but_approves_local_work() {
-    external_during_inline_approval(PermissionMode::Review, true).await;
+async fn inline_approval_refuses_external_work_and_approves_local_work() {
+    for (permission, effective_external) in
+        [(PermissionMode::Ask, false), (PermissionMode::Review, true)]
+    {
+        external_during_inline_approval(permission, effective_external).await;
+    }
 }
 
 async fn external_during_inline_approval(permission: PermissionMode, effective_external: bool) {
@@ -1232,18 +1231,17 @@ async fn external_during_inline_approval(permission: PermissionMode, effective_e
         .build()
         .unwrap();
     let parent = builder().child(edge("one", &child)).build().unwrap();
-    let request = if effective_external {
+    let external = if effective_external {
         json!({"normalize":true})
     } else {
         json!({"external":true})
     };
-    let mut turns = vec![argument_turn("child_action", &request)];
-    if permission == PermissionMode::Review {
-        turns.push(text(r#"{"risk":"high","reason":"require approval"}"#));
-    }
-    turns.push(argument_turn("child_action", &json!({})));
-    if permission == PermissionMode::Review {
-        turns.push(text(r#"{"risk":"high","reason":"require approval"}"#));
+    let mut turns = Vec::new();
+    for request in [external, json!({})] {
+        turns.push(argument_turn("child_action", &request));
+        if permission == PermissionMode::Review {
+            turns.push(text(r#"{"risk":"high","reason":"require approval"}"#));
+        }
     }
     turns.push(text("child completed"));
     let child_model = model(turns);
@@ -1582,32 +1580,12 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
 }
 
 #[cfg(feature = "otel")]
-fn trace_fixture() -> (
-    opentelemetry_sdk::trace::SdkTracerProvider,
-    opentelemetry_sdk::trace::InMemorySpanExporter,
-    impl Fn() -> owlagent_harness::otel::OtelConfig,
-) {
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
-    use owlagent_harness::otel::{OtelConfig, TraceLevel};
-    let spans = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(spans.clone())
-        .build();
-    let host = provider.clone();
-    (provider, spans, move || {
-        let mut config = OtelConfig::default().with_tracer_provider(host.clone());
-        config.trace_level = Some(TraceLevel::Verbose);
-        config
-    })
-}
-
-#[cfg(feature = "otel")]
 #[tokio::test]
 async fn real_async_submission_carries_only_a_detached_tool_link() {
     use opentelemetry::trace::{SpanContext, SpanId, noop::NoopTracerProvider};
     use owlagent_harness::otel::OtelConfig;
     for (trace_parent, invalid_context) in [(true, false), (false, false), (false, true)] {
-        let (_provider, spans, config) = trace_fixture();
+        let (_provider, spans, config) = super::trace_fixture();
         let child = HarnessBuilder::<(), String>::new("trace-child")
             .default_dependencies(|| ())
             .cost_policy(ModelCostPolicy::Disabled)

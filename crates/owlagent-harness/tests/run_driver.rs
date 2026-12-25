@@ -1,3 +1,6 @@
+#[path = "common/http.rs"]
+mod http;
+
 use std::{
     collections::BTreeSet,
     sync::{
@@ -464,27 +467,6 @@ async fn failed_entry_only_unwinds_successfully_entered_owners() {
     }
 }
 
-async fn read_wire_request(socket: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> Value {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-
-    let mut length = None;
-    loop {
-        let mut line = String::new();
-        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some((key, value)) = line.split_once(':')
-            && key.eq_ignore_ascii_case("content-length")
-        {
-            length = Some(value.trim().parse::<usize>().unwrap());
-        }
-    }
-    let mut request = vec![0; length.unwrap()];
-    socket.read_exact(&mut request).await.unwrap();
-    serde_json::from_slice(&request).unwrap()
-}
-
 async fn google_json_wire(expected: Value) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::{
         io::{AsyncWriteExt, BufReader},
@@ -496,7 +478,7 @@ async fn google_json_wire(expected: Value) -> (String, tokio::task::JoinHandle<(
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
-        let request = read_wire_request(&mut socket).await;
+        let request = http::request_body(&mut socket, None).await;
         assert_eq!(
             request["generationConfig"]["responseMimeType"],
             "application/json"

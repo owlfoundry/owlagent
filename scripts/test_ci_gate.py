@@ -32,17 +32,22 @@ def test_dispatches_expensive_checks_only_for_relevant_inputs():
 def test_native_matrix_is_scoped_only_on_pull_requests():
     cases = {
         "Cargo.lock": True,
-        "crates/owlagent-envd-client/tests/session.rs": True,
+        "crates/owlagent-envd-client/tests/carriers.rs": True,
         "crates/owlagent-storage/src/lib.rs": True,
-        "crates/owlagent-harness/src/browser/session.rs": True,
-        "crates/owlagent-harness/src/process.rs": True,
+        "crates/owlagent-harness/src/browser/transport.rs": True,
+        "crates/owlagent-harness/src/environment/direct_local/process.rs": True,
+        "crates/owlagent-harness/src/mcp/stdio.rs": True,
+        "crates/owlagent-harness/src/subagents/acp/transport.rs": True,
+        "crates/owlagent-harness/src/rpc_stdio.rs": True,
+        "crates/owlagent-harness/src/subagents/inline.rs": False,
         "crates/owlagent-core/src/lib.rs": False,
         "crates/owlagent-model/src/lib.rs": False,
         "crates/owlagent-stream-protocol/src/lib.rs": False,
         "crates/owlagent/src/lib.rs": False,
-        "crates/owlagent-harness/src/steering.rs": False,
+        "crates/owlagent-harness/src/steering/admission.rs": False,
     }
     for path, native_on_pr in cases.items():
+        assert (SCRIPT.parent.parent / path).is_file(), path
         assert GATE.select_checks({path}, "pull_request") == {
             "rust": True, "docs": False, "package": True, "native_platforms": native_on_pr,
         }, path

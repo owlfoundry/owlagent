@@ -30,6 +30,8 @@ mod codeact;
 mod deferred;
 #[path = "tools/effects.rs"]
 mod effects;
+#[path = "common/feedback.rs"]
+mod feedback;
 #[cfg(all(feature = "mcp", unix))]
 #[path = "tools/mcp.rs"]
 mod mcp;
@@ -152,6 +154,26 @@ fn output_contract() -> OutputContract<String> {
         },
         |_| None,
     )
+}
+
+#[cfg(feature = "otel")]
+fn trace_fixture() -> (
+    opentelemetry_sdk::trace::SdkTracerProvider,
+    opentelemetry_sdk::trace::InMemorySpanExporter,
+    impl Fn() -> owlagent_harness::otel::OtelConfig,
+) {
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use owlagent_harness::otel::{OtelConfig, TraceLevel};
+    let spans = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let host = provider.clone();
+    (provider, spans, move || {
+        let mut config = OtelConfig::default().with_tracer_provider(host.clone());
+        config.trace_level = Some(TraceLevel::Verbose);
+        config
+    })
 }
 
 fn builder() -> HarnessBuilder<(), String> {

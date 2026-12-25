@@ -33,15 +33,20 @@ rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 	cargo clippy --workspace --lib --no-default-features --locked -- -D warnings
+	cargo check --lib --locked --no-default-features -p owlagent-core
+	cargo check --lib --locked --no-default-features -p owlagent-envd-client
 	cargo check --lib --locked --no-default-features -p owlagent-storage
 	cargo check --lib --locked --no-default-features -p owlagent-storage --features mem0
 	cargo check --lib --locked --no-default-features -p owlagent --features mem0
 	@graph=$$(cargo tree --locked -p owlagent-storage --no-default-features -e normal --prefix none) && \
 	  if printf '%s\n' "$$graph" | grep -Eq '^reqwest '; then \
 	    echo 'default owlagent-storage must not activate reqwest' >&2; exit 1; fi
+	cargo check --lib --locked --no-default-features -p owlagent-model
+	cargo check --lib --locked --no-default-features -p owlagent-model --features testing
 	cargo check --lib --locked --no-default-features -p owlagent-model --features oauth
 	cargo check --lib --locked --no-default-features -p owlagent-model --features realtime
 	cargo check --lib --locked --no-default-features -p owlagent-harness
+	cargo check --lib --locked --no-default-features -p owlagent-harness --features testing
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features browser
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features mcp
 	cargo check --lib --locked --no-default-features -p owlagent-harness --features codeact

@@ -369,53 +369,42 @@ async fn metrics_only_observes_final_classification_and_balances_cancelled_runs(
     );
     metrics.active(0);
 
-    let agent = builder()
-        .otel(metrics.config())
-        .capability(Arc::new(FailureHook {
-            id: CapabilityId::new("bind-fault"),
-            bind: true,
-        }))
-        .build()
-        .unwrap();
-    let host = TestHost::new(model([]));
-    let failed = agent
-        .run(
-            (),
-            input(vec![Content::Text("request".into())]),
-            host.bindings().0,
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        failed.outcome.disposition(),
-        RunDisposition::Failed(_)
-    ));
-    assert_eq!(host.evidence().admissions.len(), 0);
-
-    let agent = builder()
-        .otel(metrics.config())
-        .capability(Arc::new(FailureHook {
-            id: CapabilityId::new("cleanup-fault"),
-            bind: false,
-        }))
-        .build()
-        .unwrap();
-    let host = TestHost::new(model([text("accepted-before-cleanup")]));
-    let failed = agent
-        .run(
-            (),
-            input(vec![Content::Text("request".into())]),
-            host.bindings().0,
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        failed.outcome.disposition(),
-        RunDisposition::Failed(_)
-    ));
-    assert!(failed.public_view.is_none());
+    for (id, bind, steps) in [
+        ("bind-fault", true, vec![]),
+        (
+            "cleanup-fault",
+            false,
+            vec![text("accepted-before-cleanup")],
+        ),
+    ] {
+        let agent = builder()
+            .otel(metrics.config())
+            .capability(Arc::new(FailureHook {
+                id: CapabilityId::new(id),
+                bind,
+            }))
+            .build()
+            .unwrap();
+        let host = TestHost::new(model(steps));
+        let failed = agent
+            .run(
+                (),
+                input(vec![Content::Text("request".into())]),
+                host.bindings().0,
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(failed.outcome.disposition(), RunDisposition::Failed(_)),
+            "{id}"
+        );
+        if bind {
+            assert_eq!(host.evidence().admissions.len(), 0);
+        } else {
+            assert!(failed.public_view.is_none());
+        }
+    }
     metrics.active(0);
     let attempts = std::cell::RefCell::new(Vec::new());
     let durations = std::cell::RefCell::new(Vec::new());

@@ -363,47 +363,68 @@ fn counted_output(checked: Arc<AtomicUsize>) -> OutputContract<String> {
     )
 }
 
+fn five_byte_results() -> CodeActLimits {
+    CodeActLimits {
+        result_bytes: 5,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn first_codeact_output_uses_the_existing_validator_and_single_function_reply() {
-    let validations = Arc::new(AtomicUsize::new(0));
-    let contract = counted_output(validations.clone());
-    let mut args = inline(&json!([
-        {"op":"call","name":"fail_target","denied":true},
-        {"op":"submit","value":"first"},
-        {"op":"submit","value":"second","denied":true}
-    ]));
-    args["allow_final_output"] = Value::Bool(true);
-    let host = TestHost::new(model([argument_turn("run_code", &args)]))
-        .with_execution(Arc::new(TestExecution::default()), false);
-    let agent = builder()
-        .output(contract)
-        .tool(Tool::standalone(
-            eligible("fail_target"),
-            Ok,
-            None,
-            |_: Value, _| Box::pin(async { Err(failure("target_failed")) }),
-            |()| Ok(Vec::new()),
-        ))
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
-        .build()
-        .unwrap();
-    let runtime = Arc::new(Runtime::default());
-    let result = agent
-        .run(
-            (),
-            input(),
-            host.bindings().0.with_codeact_runtime(runtime),
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        validations.load(Ordering::SeqCst),
-        1,
-        "{:?}",
-        result.outcome.disposition()
-    );
-    assert_eq!(reply_group(&result, 0).len(), 1);
+    for catch_failure in [true, false] {
+        let validations = Arc::new(AtomicUsize::new(0));
+        let mut instructions = Vec::new();
+        if catch_failure {
+            instructions.push(json!({"op":"call","name":"fail_target","denied":true}));
+        }
+        instructions.extend([
+            json!({"op":"submit","value":"first"}),
+            json!({"op":"submit","value":"second","denied":true}),
+        ]);
+        let mut args = inline(&json!(instructions));
+        args["allow_final_output"] = Value::Bool(true);
+        let host = TestHost::new(model([argument_turn("run_code", &args)]))
+            .with_execution(Arc::new(TestExecution::default()), false);
+        let mut agent = builder().output(counted_output(validations.clone()));
+        if catch_failure {
+            agent = agent.tool(Tool::standalone(
+                eligible("fail_target"),
+                Ok,
+                None,
+                |_: Value, _| Box::pin(async { Err(failure("target_failed")) }),
+                |()| Ok(Vec::new()),
+            ));
+        }
+        let capability = CodeActCapability::new([CodeActRunner::Inline]);
+        let capability = if catch_failure {
+            capability
+        } else {
+            capability.with_limits(five_byte_results())
+        };
+        let result = agent
+            .capability(Arc::new(capability))
+            .build()
+            .unwrap()
+            .run(
+                (),
+                input(),
+                host.bindings()
+                    .0
+                    .with_codeact_runtime(Arc::new(Runtime::default())),
+                RunOverrides::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.output.as_deref(),
+            Some("first"),
+            "{:?}",
+            result.outcome.disposition()
+        );
+        assert_eq!(validations.load(Ordering::SeqCst), 1);
+        assert_eq!(reply_group(&result, 0).len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1137,39 +1158,28 @@ async fn oversized_callback_errors_and_results_seal_the_invocation() {
     for (instructions, limits) in [
         (
             json!([{"op":"submit","value":"not allowed","denied":true}]),
-            CodeActLimits {
-                result_bytes: 5,
-                ..Default::default()
-            },
+            five_byte_results(),
         ),
         (
             json!([{"op":"store","key":"x","value":1},{"op":"store","key":"y","value":2}]),
             CodeActLimits {
-                result_bytes: 5,
                 state_entries: 1,
-                ..Default::default()
+                ..five_byte_results()
             },
         ),
         (
             json!([{"op":"store","key":"x","value":"large"},{"op":"load","key":"x"}]),
-            CodeActLimits {
-                result_bytes: 5,
-                ..Default::default()
-            },
+            five_byte_results(),
         ),
         (
             json!([{"op":"call","name":"absent","denied":true}]),
-            CodeActLimits {
-                result_bytes: 5,
-                ..Default::default()
-            },
+            five_byte_results(),
         ),
         (
             json!([{"op":"burst","name":"target","exhaust":false}]),
             CodeActLimits {
-                result_bytes: 5,
                 concurrency: 1,
-                ..Default::default()
+                ..five_byte_results()
             },
         ),
         (
@@ -1672,42 +1682,6 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
     assert_eq!(disposition(&group[2]), &CallDisposition::Returned);
     assert_eq!(model.received().len(), 3);
     assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn late_submission_cannot_charge_or_discard_the_first_output() {
-    let validations = Arc::new(AtomicUsize::new(0));
-    let mut args = inline(&json!([
-        {"op":"submit","value":"first"},
-        {"op":"submit","value":"second","denied":true}
-    ]));
-    args["allow_final_output"] = Value::Bool(true);
-    let host = TestHost::new(model([argument_turn("run_code", &args)]))
-        .with_execution(Arc::new(TestExecution::default()), false);
-    let agent = builder()
-        .output(counted_output(validations.clone()))
-        .capability(Arc::new(
-            CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
-                result_bytes: 5,
-                ..Default::default()
-            }),
-        ))
-        .build()
-        .unwrap();
-    let result = agent
-        .run(
-            (),
-            input(),
-            host.bindings()
-                .0
-                .with_codeact_runtime(Arc::new(Runtime::default())),
-            RunOverrides::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.output.as_deref(), Some("first"));
-    assert_eq!(validations.load(Ordering::SeqCst), 1);
-    assert_eq!(reply_group(&result, 0).len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -12,8 +12,8 @@ NATIVE_PR_INPUTS = (
     *WORKSPACE_INPUTS,
     "crates/owlagent-envd-client/*", "crates/owlagent-storage/*",
     "crates/owlagent-harness/src/env*", "crates/owlagent-harness/src/browser*",
-    "crates/owlagent-harness/src/mcp*", "crates/owlagent-harness/src/acp*",
-    "crates/owlagent-harness/src/process*",
+    "crates/owlagent-harness/src/mcp*", "crates/owlagent-harness/src/subagents/acp/*",
+    "crates/owlagent-harness/src/rpc_stdio.rs",
 )
 PACKAGE_INPUTS = (
     *WORKSPACE_INPUTS, "crates/*", "LICENSE", ".gitignore", ".gitattributes", "scripts/release/*",

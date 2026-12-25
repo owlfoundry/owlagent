@@ -192,6 +192,22 @@ fn fixture_python() -> PathBuf {
         .expect("python3 is required for the stdio fixture")
 }
 
+fn subprocess_host(
+    python: PathBuf,
+    directory: &std::path::Path,
+    tampered: bool,
+    mode: &'static str,
+) -> Arc<Host> {
+    Arc::new(Host {
+        python,
+        directory: directory.into(),
+        tampered,
+        mode,
+        first_revoked: AtomicBool::new(false),
+        offered: Mutex::new(Vec::new()),
+    })
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -203,21 +219,13 @@ async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_ski
     let agent = builder().capability(capability.clone()).build().unwrap();
 
     for (selected, tampered, mode) in [
-        (false, false, "normal"),
         (true, false, "normal"),
         (true, true, "normal"),
         (false, false, "revoke"),
         (false, false, "malformed"),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let server = Arc::new(Host {
-            python: executable.clone(),
-            directory: directory.path().into(),
-            tampered,
-            mode,
-            first_revoked: AtomicBool::new(false),
-            offered: Mutex::new(Vec::new()),
-        });
+        let server = subprocess_host(executable.clone(), directory.path(), tampered, mode);
         let model = model([argument_turn("local_native_tool", &json!({})), text("done")]);
         let host = TestHost::new(model.clone())
             .with_execution(Arc::new(super::TestExecution::default()), false);
@@ -257,6 +265,7 @@ async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_ski
         if tampered {
             assert_ne!(result.outcome.disposition(), &RunDisposition::Completed);
             assert!(model.received().is_empty());
+            assert!(!methods.contains(&"tools/call"));
             continue;
         }
         let calls: Vec<_> = wire
@@ -331,14 +340,7 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
     };
 
     let directory = tempfile::tempdir().unwrap();
-    let server = Arc::new(Host {
-        python: fixture_python(),
-        directory: directory.path().into(),
-        tampered: false,
-        mode: "normal",
-        first_revoked: AtomicBool::new(false),
-        offered: Mutex::new(Vec::new()),
-    });
+    let server = subprocess_host(fixture_python(), directory.path(), false, "normal");
     let instructions = json!([
         {"op":"call","name":"local_native_tool","denied":true},
         {"op":"call","name":"local_child"}

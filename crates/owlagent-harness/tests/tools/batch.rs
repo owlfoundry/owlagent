@@ -67,14 +67,8 @@ async fn independent_group_drains_to_foreground_but_thread_barrier_waits_for_com
     let builder = builder();
     #[cfg(feature = "otel")]
     let (builder, _provider, spans) = {
-        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
-        use owlagent_harness::otel::{OtelConfig, TraceLevel};
-        let spans = InMemorySpanExporter::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(spans.clone())
-            .build();
-        let mut config = OtelConfig::default().with_tracer_provider(provider.clone());
-        config.trace_level = Some(TraceLevel::Verbose);
+        let (provider, spans, config) = super::trace_fixture();
+        let mut config = config();
         config
             .capture
             .tools

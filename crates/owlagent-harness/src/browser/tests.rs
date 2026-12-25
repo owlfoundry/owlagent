@@ -2760,27 +2760,39 @@ async fn settle_unknown_peer(
     .unwrap();
 }
 
+fn ready_global_scope(transport: Arc<Carrier>) -> Arc<BrowserScope> {
+    let source = Source::new(transport);
+    source.ready.notify_one();
+    BrowserScope::new(BrowserRuntime::new(source), TabAccess::Global, vec![])
+}
+
+fn browser_execution_host(
+    calls: &[(&str, Value)],
+    execution: &Arc<crate::testing::TestExecution>,
+) -> crate::testing::TestHost {
+    use owlagent_model::testing::ScriptedModel;
+    crate::testing::TestHost::new(Arc::new(ScriptedModel::from_steps([
+        tool_steps(calls),
+        finish_steps(),
+    ])))
+    .with_execution(execution.clone(), true)
+}
+
 fn wait_args(timeout: f64) -> Value {
     json!({"condition":{"kind":"text","text":"wait-fixture"},"timeout":timeout})
 }
 
 #[tokio::test(start_paused = true)]
 async fn real_run_wait_binds_before_polling_and_stops_at_navigation_unknown_or_timeout() {
-    use crate::{
-        run::RunOverrides,
-        testing::{TestExecution, TestHost},
-    };
+    use crate::{run::RunOverrides, testing::TestExecution};
     use owlagent_core::{EffectDisposition, TerminalEffectOutcome};
-    use owlagent_model::testing::ScriptedModel;
     for reason in [
         "reference_unavailable",
         "browser_effect_not_authorized",
         "browser_deadline",
     ] {
         let (transport, commands, wire) = carrier(None);
-        let source = Source::new(transport);
-        source.ready.notify_one();
-        let scope = BrowserScope::new(BrowserRuntime::new(source), TabAccess::Global, vec![]);
+        let scope = ready_global_scope(transport);
         let (sent, mut reads) = mpsc::channel(4);
         let fixture = tokio::spawn(upload_responder(commands, wire.clone(), sent));
         let (peer_binding, peer, mut peer_commands, _peer_wire) = blocked_peer();
@@ -2797,11 +2809,7 @@ async fn real_run_wait_binds_before_polling_and_stops_at_navigation_unknown_or_t
         }
         let catalog = BrowserCatalog::new(bindings, Some("fixture".into())).unwrap();
         let execution = Arc::new(TestExecution::default());
-        let model = Arc::new(ScriptedModel::from_steps([
-            tool_steps(&calls),
-            finish_steps(),
-        ]));
-        let host = TestHost::new(model).with_execution(execution.clone(), true);
+        let host = browser_execution_host(&calls, &execution);
         let bindings = host.bindings().0.with_browsers(catalog);
         let ordering = bindings.execution.ordering.clone().unwrap();
         let browser = async {
@@ -3168,27 +3176,17 @@ async fn real_run_rechecks_upload_disclosure_after_the_last_object_read() {
 
 #[tokio::test(start_paused = true)]
 async fn real_run_wait_keeps_acknowledged_and_inflight_read_evidence_on_takeover() {
-    use crate::{
-        run::RunOverrides,
-        testing::{TestExecution, TestHost},
-    };
+    use crate::{run::RunOverrides, testing::TestExecution};
     use owlagent_core::{EffectDisposition, TerminalEffectOutcome};
-    use owlagent_model::testing::ScriptedModel;
     for sent_evaluate in [false, true] {
         let block = (!sent_evaluate).then(|| Arc::new(Notify::new()));
         let (transport, commands, wire) = carrier_for(block, Some("Runtime.evaluate"));
-        let source = Source::new(transport.clone());
-        source.ready.notify_one();
-        let runtime = BrowserRuntime::new(source);
-        let scope = BrowserScope::new(runtime.clone(), TabAccess::Global, vec![]);
+        let scope = ready_global_scope(transport.clone());
+        let runtime = scope.runtime.clone();
         let (sent, mut reads) = mpsc::channel(1);
         let fixture = tokio::spawn(upload_responder(commands, wire.clone(), sent));
         let execution = Arc::new(TestExecution::default());
-        let model = Arc::new(ScriptedModel::from_steps([
-            tool_steps(&[("browser_wait", wait_args(4.))]),
-            finish_steps(),
-        ]));
-        let host = TestHost::new(model).with_execution(execution.clone(), true);
+        let host = browser_execution_host(&[("browser_wait", wait_args(4.))], &execution);
         let bindings = host.bindings().0.with_browsers(fixture_catalog(&scope));
         let intervene = async {
             let query = if sent_evaluate {
@@ -3253,24 +3251,17 @@ async fn real_run_wait_keeps_acknowledged_and_inflight_read_evidence_on_takeover
 async fn real_run_url_wait_matches_a_route_change_in_the_same_document() {
     use crate::{
         run::RunOverrides,
-        testing::{GateFault, TestExecution, TestHost},
+        testing::{GateFault, TestExecution},
     };
-    use owlagent_model::testing::ScriptedModel;
     let (transport, commands, wire) = carrier(None);
-    let source = Source::new(transport);
-    source.ready.notify_one();
-    let runtime = BrowserRuntime::new(source);
-    let scope = BrowserScope::new(runtime.clone(), TabAccess::Global, vec![]);
+    let scope = ready_global_scope(transport);
+    let runtime = scope.runtime.clone();
     let (sent, mut reads) = mpsc::channel(1);
     let fixture = tokio::spawn(upload_responder(commands, wire.clone(), sent));
     let execution = Arc::new(TestExecution::default());
     execution.fault_gate(GateFault::Pause);
     let args = json!({"condition":{"kind":"url","text":"#destination"},"timeout":2});
-    let model = Arc::new(ScriptedModel::from_steps([
-        tool_steps(&[("browser_wait", args)]),
-        finish_steps(),
-    ]));
-    let host = TestHost::new(model).with_execution(execution.clone(), true);
+    let host = browser_execution_host(&[("browser_wait", args)], &execution);
     let bindings = host.bindings().0.with_browsers(fixture_catalog(&scope));
     let route = async {
         tokio::time::timeout(Duration::from_secs(1), execution.wait_for_gate())

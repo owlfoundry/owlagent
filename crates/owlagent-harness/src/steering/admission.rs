@@ -28,13 +28,6 @@ type Submission = (InputSource, SubmissionId);
 pub(crate) enum WaitKind {
     Blocker,
     Runtime,
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "observation is reserved for bounded non-execution waits"
-        )
-    )]
     Observation,
 }
 
@@ -222,13 +215,6 @@ impl AdmissionOwner {
     }
 
     /// Bounded observation with an independent yield signal; never calls runtime cancellation.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "used when a capability supplies an interruptible observation"
-        )
-    )]
     pub(crate) async fn observe<T>(
         &self,
         deadline: Instant,
@@ -483,10 +469,6 @@ impl Drop for AdmissionOwner {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "used by bounded interruptible observations")
-)]
 pub(crate) enum ObservationEnd {
     Yielded,
     RunCancelled,

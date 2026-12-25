@@ -1408,6 +1408,42 @@ fn repair_group(next: &mut Prepared, target: PartTarget, rejection: Rejection) -
 }
 
 #[cfg(test)]
+#[test]
+fn protected_headers_reject_defaults_and_allowlisted_overrides_without_leaking_values() {
+    for name in [
+        "x-Goog-Api-Key",
+        "Host",
+        "OpenAI-Project",
+        "Anthropic-Beta",
+        "Sec-WebSocket-Protocol",
+        "Transfer-Encoding",
+        "x-codex-turn-state",
+        "x-goog-request-params",
+        "X-Vertex-Ai-Llm-Request-Type",
+        "X-Vertex-AI-LLM-Shared-Request-Type",
+        "authorization",
+        "anthropic-version",
+        "x-goog-user-project",
+        "x-vertex-ai-endpoint-id",
+    ] {
+        let headers = BTreeMap::from([(name.into(), "secret".into())]);
+        for (defaults, overrides) in [
+            (headers.clone(), BTreeMap::new()),
+            (BTreeMap::new(), headers),
+        ] {
+            let policy = HeaderPolicy {
+                defaults,
+                allowlisted: BTreeSet::from([name.into()]),
+                ..HeaderPolicy::default()
+            };
+            let error = merge_headers(policy, &BTreeSet::new(), overrides).unwrap_err();
+            assert_eq!(error.code, "protected_model_header", "{name}");
+            assert!(!format!("{error:?}").contains("secret"));
+        }
+    }
+}
+
+#[cfg(test)]
 mod digest_tests {
     use super::*;
     use crate::{AdmittedGeneration, GenerationBinding, PreDispatchReuseProof};

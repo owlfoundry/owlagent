@@ -346,13 +346,13 @@ async fn two_turn_golden_arrays_for_all_routes() {
     let history = dialog();
     let mut first = history.clone();
     first.messages.truncate(1);
-    for (provider, fixture) in [
-        ("http", RESPONSE_SSE),
-        ("ws", RESPONSE_WS),
-        ("chat", CHAT),
-        ("anthropic", ANTHROPIC),
-        ("gla", GLA),
-        ("vertex", VERTEX),
+    for (provider, fixture, reads, writes, input) in [
+        ("http", RESPONSE_SSE, Some(18), Some(7), Some(30)),
+        ("ws", RESPONSE_WS, Some(18), Some(7), Some(30)),
+        ("chat", CHAT, Some(0), Some(7), Some(30)),
+        ("anthropic", ANTHROPIC, Some(20), Some(7), Some(30)),
+        ("gla", GLA, None, None, None),
+        ("vertex", VERTEX, Some(0), None, Some(30)),
     ] {
         let wire = if provider == "ws" {
             Wire::new([Action::websocket(vec![ws_frames(true), ws_frames(false)])]).await
@@ -383,25 +383,9 @@ async fn two_turn_golden_arrays_for_all_routes() {
                 .await
                 .unwrap();
             let usage = &candidate.usage.counts;
-            assert_eq!(
-                usage.cache_write_tokens,
-                match provider {
-                    "http" | "ws" | "chat" | "anthropic" => Some(7),
-                    _ => None,
-                },
-                "{provider}"
-            );
-            assert_eq!(
-                usage.cache_read_tokens,
-                match provider {
-                    "http" | "ws" => Some(18),
-                    "chat" | "vertex" => Some(0),
-                    "anthropic" => Some(20),
-                    _ => None,
-                },
-                "{provider}"
-            );
-            assert_eq!(usage.input_tokens, (provider != "gla").then_some(30));
+            assert_eq!(usage.cache_write_tokens, writes, "{provider}");
+            assert_eq!(usage.cache_read_tokens, reads, "{provider}");
+            assert_eq!(usage.input_tokens, input, "{provider}");
             if matches!(provider, "chat" | "gla" | "vertex") {
                 assert_eq!(candidate.parts, [ResponsePart::Content(text("café"))]);
             }
@@ -520,10 +504,10 @@ async fn responses_retention_matrix_keeps_only_the_attested_input_prefix() {
             (Locator::Conversation, 0),
             (Locator::Conversation, 2),
         ] {
-            for change in ["local", "static", "baseline", "history"] {
-                if change == "history" && through == 0 {
-                    continue;
-                }
+            for change in ["local", "static", "baseline", "history"]
+                .into_iter()
+                .filter(|change| retention_case(ws, locator, through, change))
+            {
                 let wire = Wire::new([if ws {
                     Action::websocket(vec![ws_frames(true)])
                 } else {
@@ -606,6 +590,20 @@ async fn responses_retention_matrix_keeps_only_the_attested_input_prefix() {
             }
         }
     }
+}
+
+fn retention_case(ws: bool, locator: Locator, through: usize, change: &str) -> bool {
+    if change == "history" && through == 0 {
+        return false;
+    }
+    // HTTP covers every rejected mutation. On WS, one rejection per explicit locator
+    // complements the successful and automatic fallback paths.
+    !ws || locator == Locator::Automatic
+        || change == "local"
+        || matches!(
+            (locator, through, change),
+            (Locator::Predecessor, 2, "history") | (Locator::Conversation, 2, "baseline")
+        )
 }
 
 fn assert_responses_create(body: &Value, locator: Locator, through: usize, change: &str) {

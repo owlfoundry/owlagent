@@ -5,7 +5,7 @@ description: Choose how child Agents execute, who owns their work, and how the H
 
 # Subagents
 
-**Features:** Inline and Host-managed Async are available in the base build. For either mode, declare a `ChildEdge` with the child definition, compatibility, and a Host-defined `authority` selector. The Harness passes the selector to the Host in `SubagentPlan`. Enable `acp` for a separate external ACP v1 client.
+**Features:** Inline and Host-managed Async are available in the base build. For either mode, declare a `ChildEdge` with the child definition, compatibility, and a Host-defined `authority` selector. The Harness passes the selector to the Host as `InlineInvocation.authority` for Inline calls and as `SubagentPlan.authority` for Async calls. Enable `acp` for a separate external ACP v1 client.
 
 | Mode   | Host binding and entry points                                                                                                                                                                                | Observe                                                                                                                                                                                           |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

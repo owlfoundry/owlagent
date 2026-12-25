@@ -1,3 +1,5 @@
+mod schema;
+
 use std::collections::BTreeSet;
 
 use owlagent_stream_protocol::{
@@ -8,9 +10,6 @@ use serde_json::{Value, json};
 
 #[test]
 fn all_standard_events_are_official_schema_values() {
-    let schema: Value =
-        serde_json::from_str(include_str!("fixtures/agui-1.0/schema.json")).unwrap();
-    let validator = jsonschema::draft202012::new(&schema).unwrap();
     let wire = [
         json!({"type":"RUN_STARTED","threadId":"t","runId":"r","protocolVersion":"1.0"}),
         json!({"type":"RUN_FINISHED","threadId":"t","runId":"r","outcome":{"type":"interrupt","interrupts":[{"id":"i","reason":"approval","toolCallId":"c"}]},"usage":[{"provider":"fixture","model":"test","inputTokens":0}]}),
@@ -44,30 +43,24 @@ fn all_standard_events_are_official_schema_values() {
         json!({"type":"RAW","source":"native","event":null}),
         json!({"type":"CUSTOM","name":"fixture.test","value":null,"timestamp":-9_007_199_254_740_991_i64,"metadata":{"nullable":null}}),
     ];
-    let events: Vec<Event> = wire
+    let actual: BTreeSet<_> = wire
         .iter()
-        .map(|value| serde_json::from_value(value.clone()).unwrap())
+        .map(|fixture| {
+            let (event, warnings) = decode_event(fixture.clone(), |_| Ok(())).unwrap();
+            assert!(warnings.is_empty(), "{fixture}: {warnings:?}");
+            let event = event.unwrap();
+            assert_eq!(&schema::assert_event(&event), fixture, "{}", event.kind());
+            event.kind()
+        })
         .collect();
-    let actual: BTreeSet<_> = events.iter().map(Event::kind).collect();
-    let expected: BTreeSet<_> = schema["$defs"]["EventType"]["enum"]
+    let expected: BTreeSet<_> = schema::SCHEMA["$defs"]["EventType"]["enum"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|v| v.as_str().unwrap())
+        .map(|value| value.as_str().unwrap())
         .collect();
     assert_eq!(actual, expected);
-    assert_eq!(events.len(), expected.len());
-    for (event, expected) in events.iter().zip(&wire) {
-        let value = serde_json::to_value(event).unwrap();
-        assert_eq!(&value, expected, "{}", event.kind());
-        if let Err(error) = validator.validate(&value) {
-            panic!("{}: {error}", event.kind());
-        }
-    }
-    insta::assert_json_snapshot!(
-        "representative_wire",
-        [&events[0], &events[1], &events[13], &events[30]]
-    );
+    assert_eq!(wire.len(), expected.len());
 }
 
 #[test]

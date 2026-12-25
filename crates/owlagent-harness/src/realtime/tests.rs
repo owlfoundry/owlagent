@@ -573,26 +573,16 @@ mod native {
         desktop.finish().await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn fresh_ack_after_delivery_gap_does_not_reinstate_an_old_basis() {
-        let desktop = Fixture::new();
-        desktop.queue(1).await;
-        let receipt = desktop.prepare_frame("initial").await;
-        desktop.desktop.acknowledge(&receipt);
-        let admitted = desktop.desktop.response_basis().1;
-        desktop.queue(2).await;
-        let unconfirmed = desktop.prepare_frame("gap").await;
-        advance(Duration::from_secs(10)).await;
-        desktop.desktop.acknowledge(&unconfirmed);
-        desktop.queue(3).await;
-        let fresh = desktop.prepare_frame("fresh").await;
-        desktop.desktop.acknowledge(&fresh);
+    async fn assert_old_basis_stays_invalid(
+        desktop: &Fixture,
+        old_basis: Option<super::super::desktop::InputBasis>,
+    ) {
         assert_eq!(
             desktop
                 .desktop
                 .batch(
                     desktop.env(),
-                    admitted,
+                    old_basis,
                     batch(vec![click(500)]),
                     CancellationToken::new(),
                     Arc::new(|| true)
@@ -609,6 +599,23 @@ mod native {
                 .completed_steps,
             1
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fresh_ack_after_delivery_gap_does_not_reinstate_an_old_basis() {
+        let desktop = Fixture::new();
+        desktop.queue(1).await;
+        let receipt = desktop.prepare_frame("initial").await;
+        desktop.desktop.acknowledge(&receipt);
+        let admitted = desktop.desktop.response_basis().1;
+        desktop.queue(2).await;
+        let unconfirmed = desktop.prepare_frame("gap").await;
+        advance(Duration::from_secs(10)).await;
+        desktop.desktop.acknowledge(&unconfirmed);
+        desktop.queue(3).await;
+        let fresh = desktop.prepare_frame("fresh").await;
+        desktop.desktop.acknowledge(&fresh);
+        assert_old_basis_stays_invalid(&desktop, admitted).await;
         desktop.finish().await;
     }
 
@@ -650,28 +657,7 @@ mod native {
         desktop.desktop.acknowledge(&lost);
         assert!(desktop.desktop.response_basis().1.is_none());
         desktop.desktop.acknowledge(&recovered);
-        assert_eq!(
-            desktop
-                .desktop
-                .batch(
-                    desktop.env(),
-                    Some(old_response),
-                    batch(vec![click(500)]),
-                    CancellationToken::new(),
-                    Arc::new(|| true)
-                )
-                .await,
-            Err(DesktopError::StaleMount)
-        );
-        assert!(desktop.provider.dispatched.lock().unwrap().is_empty());
-        assert_eq!(
-            desktop
-                .batch(vec![click(500)])
-                .await
-                .unwrap()
-                .completed_steps,
-            1
-        );
+        assert_old_basis_stays_invalid(&desktop, Some(old_response)).await;
         desktop.finish().await;
     }
 

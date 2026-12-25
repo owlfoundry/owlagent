@@ -886,7 +886,7 @@ impl RunDriver {
             .release_after
             .filter(|_| transferable)
             .and_then(|delay| tokio::time::Instant::now().into_std().checked_add(delay));
-        let check = Arc::new(grant_guard(live, target));
+        let check = Arc::new(pipeline::grant_guard(live, target, None));
         let cancellation = live.cancellation.clone();
         let check_dispatch = check.clone();
         let authority = live.authority.clone();
@@ -968,26 +968,6 @@ impl RunDriver {
     }
 }
 
-fn grant_guard(live: &LiveRun, target: &Target) -> impl Fn() -> bool + use<> {
-    let current = live.response_guard();
-    let authorize = live.authority.clone();
-    let identity = live.identity.clone();
-    let owner = target.candidate.owner.clone();
-    let grant = target.candidate.tool.declaration.grant.clone();
-    move || {
-        current()
-            && grant.as_deref().is_none_or(|grant| {
-                authorize(
-                    &identity,
-                    RunUse::Grant {
-                        owner: &owner,
-                        grant,
-                    },
-                )
-            })
-    }
-}
-
 enum SourceIssue {
     Correct,
     Denied(&'static str),
@@ -1042,7 +1022,7 @@ async fn prepare_source(
         let file_scope = environment.target(target.identity.clone());
         let authorize = live.authority.clone();
         let identity = live.identity.clone();
-        let grant_current = grant_guard(live, target);
+        let grant_current = pipeline::grant_guard(live, target, None);
         let check = move || {
             grant_current()
                 && ["environment.file.stat", "environment.file.read"]

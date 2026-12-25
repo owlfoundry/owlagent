@@ -358,6 +358,20 @@ impl owlagent_model::Model for WrongTransport {
     }
 }
 
+fn assert_rejected_restore<O>(
+    result: &owlagent_harness::HarnessRunResult<O>,
+    model: &ScriptedModel,
+    case: &str,
+) {
+    assert!(
+        matches!(result.outcome.disposition(), RunDisposition::Failed(_)),
+        "{case}"
+    );
+    assert!(result.history.messages.is_empty(), "{case}");
+    assert!(result.checkpoint.latest_candidate().is_none(), "{case}");
+    assert_eq!(model.received().len(), 1, "{case}");
+}
+
 #[tokio::test]
 async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_new_dispatch() {
     use owlagent_harness::checkpoint::CheckpointCompatibility;
@@ -447,14 +461,8 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
                 }
             }
         };
-        assert!(
-            matches!(result.outcome.disposition(), RunDisposition::Failed(_)),
-            "{case}"
-        );
+        assert_rejected_restore(&result, &model, case);
         assert!(!started, "{case}");
-        assert_eq!(result.history.messages.as_slice(), []);
-        assert!(result.checkpoint.latest_candidate().is_none(), "{case}");
-        assert_eq!(model.received().len(), 1, "{case}");
         assert_eq!(host.evidence().admissions.len(), 1, "{case}");
         assert_eq!(host.checkpoints().retained().len(), 3, "{case}");
     }
@@ -710,15 +718,14 @@ async fn detached_usage_cursor_and_hold_must_match_before_reattachment() {
         assert!(
             matches!(result.outcome.disposition(), RunDisposition::Failed(f) if f.code == "usage_resume_required")
         );
-        assert!(result.checkpoint.latest_candidate().is_none());
-        assert_eq!(result.history.messages.as_slice(), []);
-        assert_eq!(model.received().len(), 1);
+        assert_rejected_restore(&result, &model, field);
         let evidence = host.evidence();
-        assert_eq!(evidence.admissions.len(), 1);
-        assert_eq!(evidence.settlements.len(), 1);
+        assert_eq!(evidence.admissions.len(), 1, "{field}");
+        assert_eq!(evidence.settlements.len(), 1, "{field}");
         assert_eq!(
             evidence.writers[&cut.usage_snapshot().scope.usage_id],
-            *cut.run_id()
+            *cut.run_id(),
+            "{field}"
         );
     }
 }

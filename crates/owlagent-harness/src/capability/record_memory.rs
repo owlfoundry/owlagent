@@ -7,7 +7,9 @@ use owlagent_core::SafeFailure;
 use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError,
-    memory::record::{MemoryRecord, RecordMemoryStore},
+    memory::record::{
+        MAX_RECORD_PAGE_LIMIT, MAX_RECORD_SEARCH_LIMIT, MemoryRecord, RecordMemoryStore,
+    },
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -208,9 +210,13 @@ impl BoundRecords {
             .ok_or_else(|| store_error(StoreError::Denied, false))?;
         let field = |key| args[key].as_str().expect("validated memory argument");
         let limit = |default, max| {
-            let limit = args["limit"].as_u64().unwrap_or(default);
+            let limit = match args["limit"].as_u64() {
+                Some(value) => usize::try_from(value)
+                    .map_err(|_| store_error(StoreError::InvalidLimit, false))?,
+                None => default,
+            };
             if (1..=max).contains(&limit) {
-                Ok(usize::try_from(limit).expect("bounded"))
+                Ok(limit)
             } else {
                 Err(store_error(StoreError::InvalidLimit, false))
             }
@@ -218,11 +224,11 @@ impl BoundRecords {
         let store = &mount.store;
         let value = match op {
             Operation::Search => {
-                json!({"records": store.search(field("query"), limit(5, 20)?).await.map_err(|error| store_error(error, false))?})
+                json!({"records": store.search(field("query"), limit(5, MAX_RECORD_SEARCH_LIMIT)?).await.map_err(|error| store_error(error, false))?})
             }
             Operation::List => {
                 let page = store
-                    .list(args["cursor"].as_str(), limit(20, 100)?)
+                    .list(args["cursor"].as_str(), limit(20, MAX_RECORD_PAGE_LIMIT)?)
                     .await
                     .map_err(|error| store_error(error, false))?;
                 json!({"records": page.records, "next": page.next})

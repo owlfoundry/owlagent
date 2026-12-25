@@ -44,6 +44,9 @@ pub(crate) struct Guards {
 
 impl Guards {
     pub fn accepts(&self, incoming: &FileDependencies) -> bool {
+        if self.active.len() + self.pending.len() + incoming.len() <= MAX_READ_SET {
+            return true;
+        }
         self.active
             .keys()
             .chain(self.pending.keys())

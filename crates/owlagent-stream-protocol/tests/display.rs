@@ -998,7 +998,7 @@ fn cut_rejects_inconsistent_tool_pending_reply_and_settlement_facts() {
 }
 
 #[test]
-fn external_and_omitted_tool_result_metadata_never_appear_in_the_cut() {
+fn tool_argument_and_result_cuts_preserve_only_projected_metadata() {
     let scope = identity();
     let mut fold = DisplayFold::new(scope.clone());
     send(&mut fold, 1, begin());
@@ -1010,12 +1010,24 @@ fn external_and_omitted_tool_result_metadata_never_appear_in_the_cut() {
     send(
         &mut fold,
         3,
+        event(
+            json!({"type":"TOOL_CALL_ARGS","toolCallId":"call","delta":"{}","metadata":{"marker":"args-secret"}}),
+        ),
+    );
+    assert!(
+        !serde_json::to_string(&fold.snapshot())
+            .unwrap()
+            .contains("args-secret")
+    );
+    send(
+        &mut fold,
+        4,
         event(json!({"type":"TOOL_CALL_END","toolCallId":"call"})),
     );
     let ref_ = reference(&scope, "ref", true);
-    fold.apply(FramePosition::Durable(4), event(json!({
+    fold.apply(FramePosition::Durable(5), event(json!({
         "type":"TOOL_CALL_RESULT","toolCallId":"call","messageId":"reply","content":"failed",
-        "metadata":{"owlagent.system_failure":true, "foo":"external-secret", "large":"omitted-secret".repeat(FIELD_CHARS / 10)}
+        "metadata":{"owlagent.system_failure":true, "foo":"external-secret", "large":"omitted-secret".repeat(FIELD_CHARS / 10), "marker":"unprojected-secret", ("k".repeat(120)):"long-key-secret"}
     })), &FrameCorrelation {
         content_refs: [("metadata.foo".into(), ref_.clone())].into(),
         ..FrameCorrelation::default()
@@ -1027,11 +1039,22 @@ fn external_and_omitted_tool_result_metadata_never_appear_in_the_cut() {
     assert_eq!(fold.items()[0].data["metadata.large"], ItemValue::Omitted);
     let cut = fold.snapshot();
     let encoded = serde_json::to_string(&cut).unwrap();
-    assert!(!encoded.contains("external-secret"));
-    assert!(!encoded.contains("omitted-secret"));
+    for secret in [
+        "args-secret",
+        "external-secret",
+        "omitted-secret",
+        "unprojected-secret",
+        "long-key-secret",
+    ] {
+        assert!(!encoded.contains(secret), "{secret}");
+    }
+    assert_eq!(
+        fold.items()[0].data["result"],
+        ItemValue::Inline("failed".into())
+    );
     fold.resume(
         cut,
-        expected(&scope, Some(4), &|_| ContentAvailability::Available),
+        expected(&scope, Some(5), &|_| ContentAvailability::Available),
     )
     .unwrap();
     assert_eq!(fold.items()[0].status, ItemStatus::Failed);
@@ -1123,50 +1146,6 @@ fn field_only_references_cannot_bind_to_multiple_snapshot_targets() {
     )
     .unwrap();
     assert_eq!(fold.items()[0].data["content"], ItemValue::Reference(ref_));
-}
-
-#[test]
-fn filtered_tool_metadata_is_excluded_from_watermark_evidence() {
-    let scope = identity();
-    let mut fold = DisplayFold::new(scope.clone());
-    send(&mut fold, 1, begin());
-    send(
-        &mut fold,
-        2,
-        event(json!({"type":"TOOL_CALL_START","toolCallId":"call","toolCallName":"fetch"})),
-    );
-    send(
-        &mut fold,
-        3,
-        event(
-            json!({"type":"TOOL_CALL_ARGS","toolCallId":"call","delta":"{}","metadata":{"marker":"args-secret"}}),
-        ),
-    );
-    assert!(
-        !serde_json::to_string(&fold.snapshot())
-            .unwrap()
-            .contains("args-secret")
-    );
-    send(
-        &mut fold,
-        4,
-        event(json!({"type":"TOOL_CALL_END","toolCallId":"call"})),
-    );
-    send(
-        &mut fold,
-        5,
-        event(json!({
-            "type":"TOOL_CALL_RESULT","toolCallId":"call","messageId":"reply","content":"done",
-            "metadata":{"marker":"unprojected-secret", ("k".repeat(120)):"long-key-secret"}
-        })),
-    );
-    let serialized = serde_json::to_string(&fold.snapshot()).unwrap();
-    assert!(!serialized.contains("unprojected-secret"));
-    assert!(!serialized.contains("long-key-secret"));
-    assert_eq!(
-        fold.items()[0].data["result"],
-        ItemValue::Inline("done".into())
-    );
 }
 
 #[test]

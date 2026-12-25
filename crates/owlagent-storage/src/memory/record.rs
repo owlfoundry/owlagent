@@ -21,6 +21,8 @@ pub struct RecordSupport {
     pub delete: bool,
 }
 
+pub const MAX_RECORD_SEARCH_LIMIT: usize = 20;
+pub const MAX_RECORD_PAGE_LIMIT: usize = 100;
 pub const MAX_RECORD_CHARS: usize = 8000;
 
 /// # Errors

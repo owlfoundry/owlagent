@@ -1107,7 +1107,7 @@ async fn anthropic_wire_retains_the_prompt_for_ordinary_continuation_only() {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
-            let initial = read_wire_request(&mut socket).await;
+            let initial = http::request_body(&mut socket, None).await;
             match mode {
                 AnthropicReplacement::Verified => {
                     let error = r#"{"error":{"type":"overloaded_error"}}"#;
@@ -1130,7 +1130,7 @@ async fn anthropic_wire_retains_the_prompt_for_ordinary_continuation_only() {
             drop(socket);
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
-            let replacement = read_wire_request(&mut socket).await;
+            let replacement = http::request_body(&mut socket, None).await;
             anthropic_replacement_reply(socket.get_mut(), "finished", "end_turn", None).await;
             (initial, replacement)
         });
@@ -1275,7 +1275,7 @@ async fn google_array_billing_failure_is_not_retried_under_recovery_policy() {
         );
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
-        assert!(read_wire_request(&mut socket).await["contents"].is_array());
+        assert!(http::request_body(&mut socket, None).await["contents"].is_array());
         socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
         listener
     });

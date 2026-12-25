@@ -1399,7 +1399,6 @@ name = "owlagent-stream-protocol"
 version = "0.0.0-dev"
 dependencies = [
  "futures-util",
- "insta",
  "json-patch",
  "jsonschema",
  "owlagent-core",
