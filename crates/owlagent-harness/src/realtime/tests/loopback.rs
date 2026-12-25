@@ -1122,14 +1122,10 @@ mod codeact_response {
         let root = directory.path().to_str().unwrap();
         let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
         let descriptor = source.descriptor();
-        let logical = if cfg!(windows) { "Z:/work" } else { "/work" };
         MountCatalog::new(
             [EnvironmentMount {
                 alias: "work".into(),
-                logical_root: logical.into(),
-                native_root: descriptor.root,
-                cwd: logical.into(),
-                style: descriptor.style,
+                working_directory: None,
                 ceiling: descriptor.actions,
                 binding: EnvironmentBinding {
                     target: descriptor.target,

@@ -601,6 +601,7 @@ pub(crate) struct BoundReader {
 pub(crate) struct LiveRun {
     #[cfg(feature = "codeact")]
     pub(crate) codeact: Option<Arc<crate::capability::codeact::Bound>>,
+    pub(super) skill_mounts: Arc<super::skills::SkillMounts>,
     pub(crate) identity: RunIdentity,
     pub(crate) cancellation: CancellationToken,
     #[cfg(feature = "realtime")]

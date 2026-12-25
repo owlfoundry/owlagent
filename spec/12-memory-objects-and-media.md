@@ -59,14 +59,15 @@ compact reference metadata beside native media, preserving its order and screens
 Capture operates on supplied bytes. If the Host rejects the size, mark capture unavailable and
 keep the original content usable. URL acquisition is a separate operation.
 
-| Tool                             | Contract                                                   |
-| -------------------------------- | ---------------------------------------------------------- |
-| `asset_ref(path, media_type?)`   | Import an authorized regular Environment file as temporary |
-| `asset_store(ref?, path?)`       | Promote one reference or import and promote one file       |
-| `asset_info(ref)`                | Return metadata and the canonical reference                |
-| `asset_list(offset=0, limit=50)` | Return a bounded metadata page                             |
-| `asset_delete(ref)`              | Delete from the bound catalog                              |
+| Tool                                   | Contract                                                   |
+| -------------------------------------- | ---------------------------------------------------------- |
+| `asset_ref(path, alias?, media_type?)` | Import an authorized regular Environment file as temporary |
+| `asset_store(ref?, path?, alias?)`     | Promote one reference or import and promote one file       |
+| `asset_info(ref)`                      | Return metadata and the canonical reference                |
+| `asset_list(offset=0, limit=50)`       | Return a bounded metadata page                             |
+| `asset_delete(ref)`                    | Delete from the bound catalog                              |
 
+An alias selects the source of a path import only. Reference-only promotion rejects `alias`.
 `asset_store` requires exactly one input. Imports pin an authorized
 [Environment file scope](09-environments-and-operations.md) through acquisition. Management
 tools consume references directly and report partial import or promotion effects separately.

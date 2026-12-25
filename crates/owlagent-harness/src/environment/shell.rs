@@ -78,3 +78,11 @@ pub struct ProcessResult {
     pub observation: Option<ProcessObservation>,
     pub accepted: bool,
 }
+
+/// A provider-owned observation discovered on this execution. Successful discovery opens an
+/// observation that the provider can release independently of its process lifetime.
+pub struct DiscoveredProcess {
+    pub handle: String,
+    pub cwd: Option<String>,
+    pub observation: ProcessObservation,
+}

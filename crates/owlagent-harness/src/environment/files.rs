@@ -10,11 +10,18 @@ pub(super) fn page_limit(limit: usize) -> Result<usize> {
     Ok(limit)
 }
 
-/// Native, already scoped operands. Providers must prune `excluded` before descending.
+/// A file address in an authorized Environment view.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentFileRef {
+    pub alias: String,
+    pub path: String,
+}
+
+/// Native operands within one provider execution scope.
 #[derive(Clone, Debug)]
 pub struct FileRequest {
     pub path: String,
-    pub excluded: Vec<String>,
     pub operation: FileOperation,
 }
 
@@ -109,4 +116,28 @@ pub enum FileResponse {
     Changed {
         bytes_written: Option<u64>,
     },
+    Unchanged,
+}
+
+/// Bounded metadata about an applied change. It contains no file content.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AppliedFileChange {
+    pub action: FileChangeAction,
+    pub alias: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub bytes_written: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeAction {
+    Write,
+    Patch,
+    Move,
+    Copy,
+    Remove,
 }

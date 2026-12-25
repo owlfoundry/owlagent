@@ -281,10 +281,13 @@ impl Capability for CodeActCapability {
                     json!({"type":"object","properties":{"code":{"type":"string"},"restart":{"type":"boolean"},"allow_final_output":{"type":"boolean"}},"required":["code"],"additionalProperties":false})
                 }
                 CodeActRunner::Program => {
-                    json!({"type":"object","properties":{"path":{"type":"string"},"environment":{"type":"string"},"inputs":{},"allow_final_output":{"type":"boolean"}},"required":["path"],"additionalProperties":false})
+                    json!({"type":"object","properties":{"path":{"type":"string"},"alias":{"type":["string","null"]},"inputs":{},"allow_final_output":{"type":"boolean"}},"required":["path"],"additionalProperties":false})
                 }
             };
             let mut declaration = ToolDeclaration::new(runner.name(), schema);
+            if runner == CodeActRunner::Program {
+                declaration.version = "2".into();
+            }
             declaration.description = Some(match runner {
                 CodeActRunner::Inline => "Evaluate restricted source in this Run's inline session.",
                 CodeActRunner::Program => "Read authorized UTF-8 program source and evaluate it in a fresh restricted session.",

@@ -204,13 +204,9 @@ fn local_mount(directory: &tempfile::TempDir) -> EnvironmentMount {
     let root = directory.path().to_str().unwrap();
     let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
-    let logical_root = if cfg!(windows) { "Z:/work" } else { "/work" };
     EnvironmentMount {
         alias: "work".into(),
-        logical_root: logical_root.into(),
-        native_root: descriptor.root,
-        cwd: logical_root.into(),
-        style: descriptor.style,
+        working_directory: None,
         ceiling: descriptor.actions,
         binding: EnvironmentBinding {
             target: descriptor.target,
@@ -557,8 +553,8 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
     .unwrap();
     std::fs::write(replacement.path().join("large"), " ".repeat(300)).unwrap();
     let runtime = Arc::new(Runtime::default());
-    let args = json!({"path":"valid","environment":"work","inputs":{"value":1}});
-    let invalid = json!({"path":"large","environment":"work"});
+    let args = json!({"path":"valid","alias":"work","inputs":{"value":1}});
+    let invalid = json!({"path":"large","alias":"work"});
     let host = TestHost::new(model([
         vec![
             call(0, "run_program", false),
@@ -641,14 +637,15 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
         );
     }
     assert!(!replace.load(Ordering::SeqCst));
-    for index in [1, 2] {
-        assert!(matches!(
-            disposition(&reply_group(&result, index)[0]),
-            CallDisposition::Failed(_)
-        ));
+    // Replacement during the read-authority callback happens after pin. The third
+    // invocation therefore reads the original lease's failing program, not the replacement.
+    for (index, code) in [(1, "codeact_script_failed"), (2, "environment_limit")] {
+        assert!(
+            matches!(disposition(&reply_group(&result, index)[0]), CallDisposition::Failed(error) if error.code == code)
+        );
     }
-    assert_eq!(runtime.opened.load(Ordering::SeqCst), 2);
-    assert_eq!(runtime.closed.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.opened.load(Ordering::SeqCst), 3);
+    assert_eq!(runtime.closed.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -1333,7 +1330,7 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
                 &inline(&json!([{"op":"wait"},{"op":"call","name":"child"}])),
             ),
             call(1, "run_program", false),
-            close(1, &json!({"path":"script","environment":"work"})),
+            close(1, &json!({"path":"script","alias":"work"})),
             finish(FinishReason::ToolRequest),
         ]];
         let (mut review, pause) = StepBarrier::pair();

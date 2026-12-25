@@ -155,7 +155,7 @@ async fn shell_review_without_a_safe_projection_uses_the_failure_policy() {
             .checkpoint_bindings()
             .0
             .with_tool_reviewer(ToolReviewer::default())
-            .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+            .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
         let runner = builder()
             .capability(Arc::new(EnvironmentTools::default()))
             .tool_permissions(ToolPermissions {
@@ -230,7 +230,7 @@ async fn review_assesses_host_shell_projection_and_redacted_structured_file_argu
         .checkpoint_bindings()
         .0
         .with_tool_reviewer(ToolReviewer::default())
-        .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = builder()
         .capability(Arc::new(
             EnvironmentTools::default().with_shell_review_projection(|command| {
@@ -252,7 +252,7 @@ async fn review_assesses_host_shell_projection_and_redacted_structured_file_argu
     let shell = serde_json::to_string(received[1].0.history()).unwrap();
     for field in [
         "roles",
-        "/work",
+        "/native",
         "command_projection",
         "print-fixture",
         "execution_timeout_ms",
@@ -260,14 +260,14 @@ async fn review_assesses_host_shell_projection_and_redacted_structured_file_argu
     ] {
         assert!(shell.contains(field), "missing {field}: {shell}");
     }
-    for private in ["/native", CREDENTIAL_COMMAND, "fixture-private-token"] {
+    for private in [CREDENTIAL_COMMAND, "fixture-private-token"] {
         assert!(!shell.contains(private));
     }
     let write = serde_json::to_string(received[3].0.history()).unwrap();
-    for field in ["roles", "/work/draft", "overwrite", "true", "bytes", "13"] {
+    for field in ["roles", "/native/draft", "overwrite", "true", "bytes", "13"] {
         assert!(write.contains(field), "missing {field}: {write}");
     }
-    assert!(!write.contains("private-draft") && !write.contains("/native"));
+    assert!(!write.contains("private-draft") && !write.contains("fixture-private-token"));
     let history = serde_json::to_string(&head(&host, &result).state().history).unwrap();
     assert!(history.contains("tool_review_denied"), "{history}");
     assert_eq!(provider.record.shells.load(SeqCst), 0);
@@ -289,14 +289,14 @@ async fn shell_retires_after_dispatch_without_claiming_it_never_ran() {
     let (bindings, control) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (_result, ()) = tokio::join!(
         Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
         async {
             pause.reached().await;
             control
-                .replace(Provider::new("new", &[Action::Shell]).mount("work", "/work"))
+                .replace(Provider::new("new", &[Action::Shell]).mount("work"))
                 .unwrap();
             pause.resume();
         }
@@ -326,7 +326,7 @@ async fn review_cannot_redirect_to_new_incarnation() {
         .checkpoint_bindings()
         .0
         .with_tool_reviewer(ToolReviewer::default())
-        .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let agent = agent(PermissionMode::Review);
     let (result, ()) = tokio::join!(
         Box::pin(agent.run((), input(), bindings, RunOverrides::default())),
@@ -335,9 +335,7 @@ async fn review_cannot_redirect_to_new_incarnation() {
                 .await
                 .unwrap()
                 .unwrap();
-            controller
-                .replace(replacement.mount("work", "/work"))
-                .unwrap();
+            controller.replace(replacement.mount("work")).unwrap();
             assert!(review.release());
         }
     );
@@ -353,7 +351,7 @@ async fn review_cannot_redirect_to_new_incarnation() {
     assert!(
         !serde_json::to_string(model.received()[0].0.history())
             .unwrap()
-            .contains("/native")
+            .contains("target-epoch")
     );
 }
 
@@ -362,7 +360,7 @@ async fn revoked_during_gate_is_not_dispatched() {
     let provider = Provider::new("work", &[Action::Write]);
     let allowed = Arc::new(AtomicBool::new(true));
     let permission = allowed.clone();
-    let mut mount = provider.mount("work", "/work");
+    let mut mount = provider.mount("work");
     mount.binding.authority = Arc::new(move |_| permission.load(SeqCst));
     let execution = Arc::new(TestExecution::default());
     execution.fault_gate(GateFault::PauseBeforeClaim);
@@ -409,7 +407,7 @@ async fn invalid_file_pages_do_not_prepare_or_contact_the_provider() {
         let (bindings, _) = host
             .checkpoint_bindings()
             .0
-            .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+            .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
         let result = Box::pin(agent(PermissionMode::Allow).run(
             (),
             input(),
@@ -448,7 +446,7 @@ async fn pinned_model_write_rechecks_revocation_after_the_native_write_queue() {
         let allowed = allowed.clone();
         let entered = AtomicBool::new(false);
         move |use_| {
-            let path = use_.native_path.unwrap_or_default();
+            let path = use_.path.unwrap_or_default();
             if path.ends_with("first")
                 && std::thread::current().id() != model_thread
                 && !entered.swap(true, SeqCst)
@@ -502,6 +500,7 @@ enum ResumeVariation {
     NoContinuity,
     Default,
     Generation,
+    WorkingDirectory,
     Override,
     CopyDestination,
     ReplayUnknown,
@@ -514,6 +513,7 @@ async fn deferred_requires_identical_durable_routes_and_explicit_continuity_befo
         ResumeVariation::NoContinuity,
         ResumeVariation::Default,
         ResumeVariation::Generation,
+        ResumeVariation::WorkingDirectory,
         ResumeVariation::Override,
         ResumeVariation::CopyDestination,
         ResumeVariation::ReplayUnknown,
@@ -525,8 +525,7 @@ async fn deferred_requires_identical_durable_routes_and_explicit_continuity_befo
 fn assert_redacted(result: &HarnessRunResult<String>) {
     let public = serde_json::to_string(result.deferred.as_ref().unwrap()).unwrap();
     assert!(
-        !public.contains("/native")
-            && !public.contains("same-host-token")
+        !public.contains("same-host-token")
             && !public.contains("target-epoch")
             && !public.contains("private")
     );
@@ -539,7 +538,7 @@ async fn approval_round_trip(variation: ResumeVariation) {
     let copy = matches!(variation, ResumeVariation::CopyDestination);
     let name = if copy { "file_copy" } else { "file_write" };
     let args = if copy {
-        json!({"path":"/work/x","destination":{"path":"/other/x"}})
+        json!({"src":"/native/x","src_alias":"work","dst":"/native/x","dst_alias":"other"})
     } else {
         json!({"path":"file","text":"private"})
     };
@@ -550,14 +549,8 @@ async fn approval_round_trip(variation: ResumeVariation) {
         .set_deferred_incarnation("same-host-token");
     host.checkpoints()
         .allow_deferred_environment_continuity(!matches!(variation, ResumeVariation::NoContinuity));
-    let original_catalog = MountCatalog::new(
-        [
-            original.mount("work", "/work"),
-            other.mount("other", "/other"),
-        ],
-        Some("work"),
-    )
-    .unwrap();
+    let original_catalog =
+        MountCatalog::new([original.mount("work"), other.mount("other")], Some("work")).unwrap();
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
@@ -595,11 +588,11 @@ async fn approval_round_trip(variation: ResumeVariation) {
     } else {
         "work"
     };
-    let catalog = MountCatalog::new(
-        [next.mount("work", "/work"), other.mount("other", "/other")],
-        Some(default),
-    )
-    .unwrap();
+    let mut successor = next.mount("work");
+    if matches!(variation, ResumeVariation::WorkingDirectory) {
+        successor.working_directory = Some("/native/other-cwd".into());
+    }
+    let catalog = MountCatalog::new([successor, other.mount("other")], Some(default)).unwrap();
     let (bindings, _) = host
         .successor_bindings(&cut)
         .unwrap()
@@ -628,6 +621,112 @@ async fn approval_round_trip(variation: ResumeVariation) {
         assert_eq!(original.record.writes.load(SeqCst), 0);
         assert_eq!(other.record.writes.load(SeqCst), 0);
         assert_eq!(original.record.reads.load(SeqCst), 0);
+    }
+}
+
+struct CwdOnOpen(Provider);
+
+impl EnvironmentSource for CwdOnOpen {
+    fn descriptor(&self) -> EnvironmentDescriptor {
+        let mut descriptor = self.0.descriptor.clone();
+        descriptor.cwd.clear();
+        descriptor
+    }
+
+    fn validate_state(
+        &self,
+        binding: &EnvironmentBinding,
+        state: Option<&PortableState>,
+    ) -> Result<()> {
+        self.0.validate_state(binding, state)
+    }
+
+    fn ensure_ready(
+        &self,
+        state: Option<PortableState>,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+        self.0.ensure_ready(state, cancel)
+    }
+}
+
+#[tokio::test]
+async fn deferred_approval_recovers_hot_cwd_only_when_the_cold_target_matches() {
+    for (cwd, continuity, succeeds) in [
+        ("/native/hot", true, true),
+        ("/native/drifted", true, false),
+        ("/native/hot", false, false),
+    ] {
+        let mut original = Provider::new("same-target", &[Action::Stat, Action::Write]);
+        original.descriptor.cwd = "/native/hot".into();
+        let mut next = Provider::new("same-target", &[Action::Stat, Action::Write]);
+        next.descriptor.cwd = cwd.into();
+        let catalog = |provider: &Provider| {
+            MountCatalog::new([mount(Arc::new(CwdOnOpen(provider.clone())), "work")], None).unwrap()
+        };
+        let gate = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([
+            tool("file_stat", &json!({"path":"/native/marker"})),
+            tool("file_write", &json!({"path":"file","text":"fixture"})),
+            text("done"),
+        ]))
+        .with_execution(gate.clone(), false);
+        host.checkpoints().set_deferred_incarnation("host");
+        host.checkpoints()
+            .allow_deferred_environment_continuity(continuity);
+        let runner = builder()
+            .capability(Arc::new(EnvironmentTools::default()))
+            .tool_permissions(ToolPermissions {
+                default: PermissionMode::Allow,
+                rules: [("tool/environment/file_write".into(), PermissionMode::Ask)].into(),
+            })
+            .build()
+            .unwrap();
+        let (bindings, _) = host
+            .checkpoint_bindings()
+            .0
+            .with_host_configuration(host_config())
+            .with_environment(catalog(&original));
+        let initial = runner
+            .run((), input(), bindings, overrides())
+            .await
+            .unwrap();
+        assert_eq!(initial.outcome.disposition(), &RunDisposition::Suspended);
+        assert_eq!(original.record.opens.load(SeqCst), 1);
+        assert_eq!(original.record.writes.load(SeqCst), 0);
+        let cut = head(&host, &initial);
+        let saved = cut.state().deferred.as_ref().unwrap().targets[0]
+            .environment
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            saved.roles[0].path,
+            Some(DurableOperand::Path("/native/hot/file".into())),
+        );
+        let (bindings, _) = host
+            .successor_bindings(&cut)
+            .unwrap()
+            .0
+            .with_host_configuration(host_config())
+            .with_environment(catalog(&next));
+        let result = runner
+            .run_from((), approved(&cut, None), bindings, overrides())
+            .await
+            .unwrap();
+        assert_eq!(next.record.opens.load(SeqCst), usize::from(continuity));
+        assert_eq!(host.checkpoints().deferred_claims(), usize::from(succeeds));
+        assert_eq!(next.record.writes.load(SeqCst), usize::from(succeeds));
+        if succeeds {
+            assert_eq!(result.output.as_deref(), Some("done"));
+            let evidence = gate.gate_records().into_iter().find_map(|(record, _)| {
+                let evidence: DurableEnvironmentEvidence =
+                    serde_json::from_value((*record.effect.operands).clone()).ok()?;
+                (evidence.action == Action::Write).then_some(evidence)
+            });
+            assert_eq!(evidence.unwrap().roles[0].path, saved.roles[0].path);
+        } else {
+            assert_eq!(failed(&result), "deferred_environment_changed");
+        }
     }
 }
 
@@ -680,9 +779,10 @@ async fn enter_failure_closes_successful_acquisitions_in_reverse() {
     second.record = first.record.clone();
     let model = model([]);
     let host = TestHost::new(model.clone());
-    let (bindings, _) = host.bindings().0.with_environment(
-        MountCatalog::new([first.mount("a", "/a"), second.mount("b", "/b")], None).unwrap(),
-    );
+    let (bindings, _) = host
+        .bindings()
+        .0
+        .with_environment(MountCatalog::new([first.mount("a"), second.mount("b")], None).unwrap());
     let agent = builder()
         .capability(Arc::new(EnterEnvironment {
             id: CapabilityId::new("a-enter"),
@@ -717,7 +817,7 @@ async fn terminal_checkpoint_exports_before_close_and_restore_validates_blob() {
         text("done"),
     ]))
     .with_execution(execution, false);
-    let mount = provider.mount("work", "/work");
+    let mount = provider.mount("work");
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
@@ -767,7 +867,7 @@ impl CopyFixture {
         let host = TestHost::new(model([
             tool(
                 "file_copy",
-                &json!({"path":"x","destination":{"path":"/output/x"},"overwrite":true}),
+                &json!({"src":"x","dst":"/native/x","dst_alias":"destination","overwrite":true}),
             ),
             text("done"),
         ]))
@@ -786,10 +886,10 @@ impl CopyFixture {
     }
 
     fn catalog(&self) -> MountCatalog {
-        let mut src = self.source.mount("source", "/work");
-        src.cwd = "/work/current".into();
+        let mut src = self.source.mount("source");
+        src.working_directory = Some("/native/current".into());
         src.binding.configuration_revision = "source-config".into();
-        let mut dst = self.destination.mount("destination", "/output");
+        let mut dst = self.destination.mount("destination");
         dst.binding.authority_revision = "destination-grant".into();
         MountCatalog::new([src, dst], Some("source")).unwrap()
     }
@@ -873,32 +973,26 @@ async fn gate_and_before_effect_share_both_canonical_copy_roles() {
                 .as_slice(),
             std::slice::from_ref(&effect.operation)
         );
+        assert_eq!(source.alias, "source");
+        assert_eq!(source.root, "/native");
         assert_eq!(
-            (
-                source.alias.as_str(),
-                source.logical_root.as_str(),
-                source.logical_path.as_str(),
-                source.logical_cwd.as_str()
-            ),
-            ("source", "/work", "/work/current/x", "/work/current")
+            source.path,
+            Some(super::super::DurableOperand::Path(
+                "/native/current/x".into()
+            ))
         );
-        assert_eq!(
-            (
-                source.native_root.as_str(),
-                source.native_path.as_str(),
-                source.native_cwd.as_str()
-            ),
-            ("/native", "/native/current/x", "/native/current")
-        );
+        assert_eq!(source.cwd, None);
         assert_eq!(source.target, fixture.source.descriptor.target);
         assert_eq!(source.configuration_revision, "source-config");
         assert_eq!(source.authority_revision, "grant");
         assert_eq!(destination.target, fixture.destination.descriptor.target);
-        assert_eq!(destination.logical_path, "/output/x");
-        assert_eq!(destination.native_path, "/native/x");
+        assert_eq!(
+            destination.path,
+            Some(super::super::DurableOperand::Path("/native/x".into()))
+        );
         assert_eq!(destination.configuration_revision, "cfg");
         assert_eq!(destination.authority_revision, "destination-grant");
-        assert_eq!(effect.proposal["requested"]["path"], "x");
+        assert_eq!(effect.proposal["requested"]["src"], "x");
         let before = fixture
             .host
             .checkpoints()
@@ -947,7 +1041,7 @@ async fn nested_borrow_uses_parent_execution_without_exporting_it() {
         payload: BytesValue::Inline("parent state".into()),
         refs: Vec::new(),
     });
-    let (owner, _) = live([provider.mount("work", "/work")], None);
+    let (owner, _) = live([provider.mount("work")], None);
     let parent = owner.view();
     let id = parent.outline().mounts[0].id;
     let child = parent
@@ -1058,7 +1152,7 @@ async fn assert_release_cleanup_failure(error: EnvironmentError, code: &str) {
     let mut provider = Provider::new("parent", &[Action::Shell, Action::Release]);
     provider.shell_process = true;
     provider.release_error = Some(error);
-    let (owner, _) = live([provider.mount("work", "/work")], None);
+    let (owner, _) = live([provider.mount("work")], None);
     let parent = owner.view();
     let id = parent.outline().mounts[0].id;
     let narrowed = parent
@@ -1113,7 +1207,7 @@ async fn borrowed_run_processes_stay_private_poll_past_barriers_and_release_on_e
         ],
     );
     provider.shell_process = true;
-    let (owner, _) = live([provider.mount("work", "/work")], None);
+    let (owner, _) = live([provider.mount("work")], None);
     let parent = owner.view();
     let id = parent.outline().mounts[0].id;
     let narrowed = parent
@@ -1192,7 +1286,7 @@ async fn borrowed_run_processes_stay_private_poll_past_barriers_and_release_on_e
 async fn checkpoint_restore_never_rebinds_a_borrowed_process_reference() {
     let mut provider = Provider::new("parent", &[Action::Shell, Action::Inspect, Action::Release]);
     provider.shell_process = true;
-    let (owner, _) = live([provider.mount("work", "/work")], None);
+    let (owner, _) = live([provider.mount("work")], None);
     let parent = owner.view();
     let id = parent.outline().mounts[0].id;
     let borrowed = parent
@@ -1275,7 +1369,7 @@ async fn retained_shell_at_gate(change: GateChange) {
     let replacement = Provider::new("replacement", &[Action::Shell]);
     let allowed = Arc::new(AtomicBool::new(true));
     let grant = allowed.clone();
-    let mut mount = provider.mount("work", "/work");
+    let mut mount = provider.mount("work");
     mount.binding.authority = Arc::new(move |_| grant.load(SeqCst));
     let execution = Arc::new(TestExecution::default());
     execution.fault_gate(GateFault::PauseBeforeClaim);
@@ -1296,9 +1390,7 @@ async fn retained_shell_at_gate(change: GateChange) {
             match change {
                 GateChange::None => (),
                 GateChange::Replace => {
-                    controller
-                        .replace(replacement.mount("work", "/work"))
-                        .unwrap();
+                    controller.replace(replacement.mount("work")).unwrap();
                 }
                 GateChange::Unmount => {
                     controller.unmount("work").unwrap();
@@ -1408,7 +1500,7 @@ async fn retained_shell_round_trip(
     let (bindings, controller) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
         Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
@@ -1476,7 +1568,7 @@ async fn before_effect_cancellation_keeps_no_dispatch_proof_despite_failed_reser
             required_boundaries: BTreeSet::from([BoundaryKind::BeforeEffect]),
             ..HostConfiguration::default()
         })
-        .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let cancel = bindings.cancellation.clone();
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
@@ -1540,7 +1632,7 @@ async fn native_result_arriving_during_cancelled_cleanup_updates_the_original_ga
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
         Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
@@ -1589,7 +1681,7 @@ async fn cancelled_retained_close_waits_for_cleanup_and_keeps_timeout_and_late_f
     let (bindings, controller) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work", "/work")], None).unwrap());
+        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
         Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
@@ -1661,11 +1753,8 @@ async fn stopped_envd_target_fails_readiness_without_replacing_it_or_admitting_a
         }),
     )
     .unwrap();
-    let catalog = MountCatalog::new(
-        [mount(Arc::new(provider), "stopped", "/work", "/work")],
-        Some("stopped"),
-    )
-    .unwrap();
+    let catalog =
+        MountCatalog::new([mount(Arc::new(provider), "stopped")], Some("stopped")).unwrap();
     let gate = Arc::new(TestExecution::default());
     let host = TestHost::new(model([
         tool("file_stat", &json!({"path":"file"})),

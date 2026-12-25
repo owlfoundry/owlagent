@@ -14,7 +14,7 @@ An Environment is a Run's catalog of scoped execution mounts. Register `Environm
 | Docker       | `docker`       | Selected endpoint and fixed existing container.                                                                                                          |
 | E2B          | `e2b`          | Account and fixed existing sandbox.                                                                                                                      |
 
-Each mount declares allowed actions and an authority revision. Resolve a logical path and alias before dispatch, pin the target and normalized operands for compound work, and recheck the same target at approval. A successful binding can still expose only a subset of files, process control, port inspection, or computer and clipboard actions. Inspect the live descriptor instead of assuming readiness from the feature flag.
+Each mount declares allowed actions and an authority revision. Select an explicit alias or the configured default, then resolve the path in the selected target’s native style. Compound work pins its targets and normalized operands; approval rechecks the same targets. A successful binding can still expose only a subset of files, process control, port inspection, or computer and clipboard actions. Inspect the live descriptor instead of assuming readiness from the feature flag.
 
 ## Remote execution evidence
 

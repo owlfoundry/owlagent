@@ -84,24 +84,22 @@ impl LocalFiles {
         check_effect(cancel, authorized)?;
         let expand = matches!(request.operation, FileOperation::Write { .. });
         let (path, meta) = self.checked(&request.path, expand)?;
-        let excluded = request
-            .excluded
-            .iter()
-            .map(|p| AbsolutePath::parse(PathStyle::NATIVE, p))
-            .collect::<Result<Vec<_>>>()?;
         match request.operation {
             FileOperation::Stat => Ok(FileResponse::Stat(entry(
                 &path,
                 &meta.expect("checked entry"),
             )?)),
             FileOperation::Read { offset, limit } | FileOperation::Stream { offset, limit } => {
+                if limit == 0 {
+                    return Err(EnvironmentError::Limit);
+                }
                 read(&path, meta.as_ref(), offset, limit)
             }
             FileOperation::List {
                 recursive,
                 offset,
                 limit,
-            } => list(&path, &excluded, cancel, recursive, offset, limit),
+            } => list(&path, cancel, recursive, offset, limit),
             FileOperation::Search {
                 literal,
                 regex,
@@ -112,9 +110,7 @@ impl LocalFiles {
                 if regex {
                     return Err(EnvironmentError::Unsupported);
                 }
-                search(
-                    &path, &excluded, cancel, &literal, offset, limit, line_bytes,
-                )
+                search(&path, cancel, &literal, offset, limit, line_bytes)
             }
             FileOperation::Write { bytes, overwrite } => {
                 write(&path, meta.as_ref(), &bytes, overwrite, cancel, authorized)
@@ -134,7 +130,7 @@ impl LocalFiles {
                 if meta.as_ref().is_some_and(Metadata::is_dir) && destination.starts_with(&path) {
                     return Err(EnvironmentError::InvalidPath);
                 }
-                prepare_tree(&path, &excluded, cancel, recursive, meta.as_ref())?;
+                prepare_tree(&path, cancel, recursive, meta.as_ref())?;
                 check_effect(cancel, authorized)?;
                 fs::rename(path, destination).map_err(|_| EnvironmentError::UnknownEffect)?;
                 Ok(FileResponse::Changed {
@@ -143,7 +139,7 @@ impl LocalFiles {
             }
             FileOperation::Remove { recursive } => {
                 self.not_root(&path)?;
-                let tree = prepare_tree(&path, &excluded, cancel, recursive, meta.as_ref())?;
+                let tree = prepare_tree(&path, cancel, recursive, meta.as_ref())?;
                 for (index, (path, metadata)) in tree.into_iter().rev().enumerate() {
                     check_effect(cancel, authorized).map_err(|error| {
                         if index == 0 {
@@ -269,7 +265,7 @@ fn read(path: &Path, meta: Option<&Metadata>, offset: u64, limit: usize) -> Resu
     let Some(meta) = meta.filter(|meta| meta.is_file()) else {
         return Err(EnvironmentError::InvalidPath);
     };
-    if limit == 0 || limit > MAX_IO {
+    if limit > MAX_IO {
         return Err(EnvironmentError::Limit);
     }
     if offset > meta.len() {
@@ -358,6 +354,9 @@ fn patch(
     if text.len() - old.len() + new.len() > MAX_IO {
         return Err(EnvironmentError::Limit);
     }
+    if old == new {
+        return Ok(FileResponse::Unchanged);
+    }
     let mut changed = text.to_owned();
     changed.replace_range(start..start + old.len(), new);
     write(path, meta, changed.as_bytes(), true, cancel, authorized)
@@ -365,7 +364,6 @@ fn patch(
 
 fn descendants(
     path: &Path,
-    excluded: &[AbsolutePath],
     recursive: bool,
     cancel: &CancellationToken,
     mut visit: impl FnMut(PathBuf, Metadata) -> Result<bool>,
@@ -399,14 +397,7 @@ fn descendants(
             PathStyle::NATIVE
                 .component(name)
                 .map_err(|_| EnvironmentError::Unrepresentable)?;
-            let child = entry.path();
-            let lexical = AbsolutePath::parse(
-                PathStyle::NATIVE,
-                child.to_str().ok_or(EnvironmentError::Unrepresentable)?,
-            )?;
-            if !excluded.iter().any(|root| lexical.suffix(root).is_some()) {
-                children.push(child);
-            }
+            children.push(entry.path());
         }
         children.sort_unstable();
         stack.extend(children.into_iter().rev().map(|path| (path, depth + 1)));
@@ -416,18 +407,14 @@ fn descendants(
 
 fn prepare_tree(
     path: &Path,
-    excluded: &[AbsolutePath],
     cancel: &CancellationToken,
     recursive: bool,
     meta: Option<&Metadata>,
 ) -> Result<Vec<(PathBuf, Metadata)>> {
-    if !excluded.is_empty() {
-        return Err(EnvironmentError::Denied);
-    }
     let meta = meta.ok_or(EnvironmentError::NotFound)?;
     let mut tree = vec![(path.to_path_buf(), meta.clone())];
     if meta.is_dir() {
-        descendants(path, excluded, recursive, cancel, |path, child| {
+        descendants(path, recursive, cancel, |path, child| {
             if !recursive {
                 return Err(EnvironmentError::Unsupported);
             }
@@ -443,7 +430,6 @@ fn prepare_tree(
 
 fn list(
     path: &Path,
-    excluded: &[AbsolutePath],
     cancel: &CancellationToken,
     recursive: bool,
     offset: usize,
@@ -458,7 +444,7 @@ fn list(
     let mut entries = Vec::new();
     let mut skipped = 0;
     let mut has_more = false;
-    descendants(path, excluded, recursive, cancel, |path, meta| {
+    descendants(path, recursive, cancel, |path, meta| {
         if skipped < offset {
             skipped += 1;
         } else if entries.len() == limit {
@@ -474,7 +460,6 @@ fn list(
 
 fn search(
     path: &Path,
-    excluded: &[AbsolutePath],
     cancel: &CancellationToken,
     literal: &str,
     offset: usize,
@@ -507,6 +492,9 @@ fn search(
             return Err(EnvironmentError::Limit);
         };
         remaining -= data.len();
+        if data.contains(&0) {
+            return Ok(true);
+        }
         let Ok(text) = std::str::from_utf8(&data) else {
             return Ok(true);
         };
@@ -538,9 +526,24 @@ fn search(
     };
     let meta = checked_metadata(path)?;
     if meta.is_dir() {
-        descendants(path, excluded, true, cancel, check)?;
+        descendants(path, true, cancel, check)?;
     } else {
         check(path.to_path_buf(), meta)?;
     }
     Ok(FileResponse::Matches { matches, has_more })
+}
+
+#[test]
+fn search_excludes_binary_candidates_before_paging_and_bounds_eof_probe() {
+    let root = tempfile::tempdir().unwrap();
+    super::super::tests::assert_search_boundaries(root.path(), |offset| {
+        search(
+            root.path(),
+            &CancellationToken::new(),
+            "needle",
+            offset,
+            1,
+            64,
+        )
+    });
 }

@@ -909,11 +909,10 @@ async fn inline_environment_cannot_follow_a_replaced_mount() {
                 &json!({"name":"one","task":"probe"}),
             ))
             .collect(),
-        stat(if cfg!(windows) {
-            "Z:/work/canary"
-        } else {
-            "/work/canary"
-        }),
+        argument_turn(
+            "file_stat",
+            &json!({"alias":"work","path":replacement.path().join("canary").to_str().unwrap()}),
+        ),
         text("root done"),
     ]))
     .with_execution(Arc::new(TestExecution::default()), false);

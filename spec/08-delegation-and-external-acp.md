@@ -293,10 +293,13 @@ Follow the [ACP prompt turn](https://agentclientprotocol.com/protocol/v1/prompt-
 ### Callback authority and Host tools
 
 The client matches the peer's paths against an authorized aggregate view using
-[Environments and operations](09-environments-and-operations.md). The Host configures the path
-correspondence. Terminal selectors are prompt-scoped; bounded output and truncation are reported
-independently of completion. Missing filesystem, terminal, approval, or elicitation authority
-does not escalate to the resident peer's own placement authority.
+[Environments and operations](09-environments-and-operations.md). The Host validates the peer's absolute path in the peer style and maps the callback scope and
+read, write or terminal action to an authorized Environment `{alias, path}` reference. Mount
+selection belongs to the Host. The Environment validates the mapped path in the selected target
+style and fences the exact mount through dispatch. Terminal control authorization receives the
+resolved Run-local `process-*` reference alongside the selected alias and native `cwd`. The
+provider-native handle stays inside the pinned execution. The local executable and ACP session
+`cwd` remain Host-local paths.
 
 The Host tool bridge snapshots discovery metadata for setup and idle use. During a prompt,
 `tools/list` reflects its prepared catalog. `tools/call` requires an admitted root prompt,

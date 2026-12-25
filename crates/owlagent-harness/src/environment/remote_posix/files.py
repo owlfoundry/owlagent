@@ -143,9 +143,11 @@ def patch(parent, name, input_bytes, old_length):
     start = text.find(old)
     if start < 0 or text.find(old, start + 1) >= 0:
         raise Refused("conflict")
-    changed = (text[:start] + new + text[start + len(old) :]).encode("utf-8")
-    if len(changed) > MAX_IO:
+    if old == new:
+        return {"kind": "unchanged"}
+    if len(data) - old_length + len(input_bytes) - old_length > MAX_IO:
         raise Refused("limit")
+    changed = (text[:start] + new + text[start + len(old) :]).encode("utf-8")
     return write(parent, name, changed, True, existing=True)
 
 
@@ -159,8 +161,7 @@ def entry(path, info):
 
 
 class Walk:
-    def __init__(self, excluded, recursive):
-        self.excluded = excluded
+    def __init__(self, recursive):
         self.recursive = recursive
         self.count = 0
 
@@ -171,12 +172,11 @@ class Walk:
                 self.count += 1
                 if self.count > MAX_ENTRIES:
                     raise Refused("limit")
-                if path + (child.name,) not in self.excluded:
-                    if len(path) >= MAX_DEPTH:
-                        raise Refused("limit")
-                    if child.name.encode("utf-8") != os.fsencode(child.name):
-                        raise Refused("unrepresentable")
-                    names.append(child.name)
+                if len(path) >= MAX_DEPTH:
+                    raise Refused("limit")
+                if child.name.encode("utf-8") != os.fsencode(child.name):
+                    raise Refused("unrepresentable")
+                names.append(child.name)
         return sorted(names)
 
     def descend(self, parent, path):
@@ -189,11 +189,11 @@ class Walk:
                     yield from self.descend(subdir, child)
 
 
-def observations(parent, name, path, info, excluded, args, input_bytes):
+def observations(parent, name, path, info, args, input_bytes):
     search = args["op"] == "search"
     if stat.S_ISDIR(info.st_mode):
         with fd(os.open(name, DIR, dir_fd=parent)) as base:
-            walk = Walk(excluded, search or args["recursive"])
+            walk = Walk(search or args["recursive"])
             # Keep each parent descriptor alive while consuming its entries.
             with closing(walk.descend(base, path)) as entries:
                 return page(entries, search, args, input_bytes)
@@ -225,6 +225,8 @@ def page(entries, search, args, input_bytes):
             if len(raw) > remaining:
                 raise Refused("limit")
             remaining -= len(raw)
+            if b"\0" in raw:
+                continue
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -255,7 +257,7 @@ def result_page(search, hits, more):
 def require_tree(parent, name, path, info, recursive):
     if stat.S_ISDIR(info.st_mode):
         with fd(os.open(name, DIR, dir_fd=parent)) as base:
-            with closing(Walk(set(), recursive).descend(base, path)) as entries:
+            with closing(Walk(recursive).descend(base, path)) as entries:
                 for _, _, _, child_info in entries:
                     require_regular_or_directory(child_info)
                     if not recursive:
@@ -294,16 +296,11 @@ def perform(request, input_bytes):
     args = request["args"]
     op = args["op"]
     root, path = components(request["root"]), components(request["path"])
-    excluded = {components(item) for item in request["excluded"]}
     if not beneath(path, root):
         raise Refused("invalid_path")
-    if any(beneath(path, hidden) for hidden in excluded):
-        raise Refused("denied")
     if op in ("move", "remove"):
         if path == root:
             raise Refused("invalid_path")
-        if any(beneath(hidden, path) for hidden in excluded):
-            raise Refused("denied")
     rel = path[len(root) :]
     with fd(os.open("/", DIR)) as anchor:
         with directory(anchor, root) as base:
@@ -330,21 +327,19 @@ def perform(request, input_bytes):
                 if op == "patch":
                     return patch(parent, name, input_bytes, args["old_length"])
                 if op in ("list", "search"):
-                    return observations(parent, name, path, info, excluded, args, input_bytes)
+                    return observations(parent, name, path, info, args, input_bytes)
                 recursive = args["recursive"]
                 require_tree(parent, name, path, info, recursive)
                 if op == "move":
                     dest = components(args["destination"])
                     if not beneath(dest, root) or beneath(dest, path) or dest == root:
                         raise Refused("invalid_path")
-                    if any(beneath(dest, hidden) or beneath(hidden, dest) for hidden in excluded):
-                        raise Refused("denied")
                     with directory(base, dest[len(root) : -1]) as dest_parent:
                         rename(parent, name, dest_parent, dest[-1])
                 elif op == "remove":
                     removed = []
                     try:
-                        delete(parent, name, path, Walk(set(), recursive), recursive, removed)
+                        delete(parent, name, path, Walk(recursive), recursive, removed)
                     except (OSError, Refused, UnicodeError) as error:
                         if removed:
                             raise Refused("partial_removal") from error

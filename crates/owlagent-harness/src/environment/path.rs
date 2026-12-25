@@ -1,4 +1,4 @@
-//! Lexical routing paths, independent of the host's native path parser.
+//! Target-native lexical paths, independent of the host's native path parser.
 
 use std::fmt;
 
@@ -20,11 +20,26 @@ impl PathStyle {
         Self::Posix
     };
 
-    const fn separator(self) -> char {
+    pub(crate) fn operand_is_anchored(self, value: &str) -> bool {
         match self {
-            Self::Posix => '/',
-            Self::Windows => '\\',
+            Self::Posix => value.starts_with('/'),
+            Self::Windows => {
+                value.starts_with(['/', '\\'])
+                    || matches!(value.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+            }
         }
+    }
+
+    pub(crate) fn relative(self, value: &str) -> Result<String> {
+        if value.is_empty() || self.operand_is_anchored(value) {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        let parts = segments(self, value)?;
+        Ok(if parts.is_empty() {
+            ".".into()
+        } else {
+            parts.join("/")
+        })
     }
 
     fn separates(self, c: char) -> bool {
@@ -34,7 +49,14 @@ impl PathStyle {
     pub(crate) fn key(self, component: &str) -> String {
         match self {
             Self::Posix => component.to_owned(),
-            Self::Windows => component.to_uppercase(),
+            Self::Windows => component
+                .chars()
+                .map(|c| {
+                    let mut upper = c.to_uppercase();
+                    let first = upper.next().unwrap_or(c);
+                    if upper.next().is_none() { first } else { c }
+                })
+                .collect(),
         }
     }
 
@@ -151,7 +173,7 @@ impl AbsolutePath {
     }
 
     pub(crate) fn join(&self, relative: &str) -> Result<Self> {
-        if relative.is_empty() || has_anchor(relative) {
+        if relative.is_empty() || self.style().operand_is_anchored(relative) {
             return Err(EnvironmentError::InvalidPath);
         }
         let mut next = self.clone();
@@ -159,26 +181,16 @@ impl AbsolutePath {
         Ok(next)
     }
 
-    pub(crate) fn append(&self, suffix: &[String]) -> Result<Self> {
+    pub(crate) fn join_component(&self, name: &str) -> Result<Self> {
+        self.style().component(name)?;
         let mut path = self.clone();
-        for name in suffix {
-            self.style().component(name)?;
-        }
-        path.extend(suffix.iter().map(String::as_str));
+        path.extend([name]);
         Ok(path)
     }
 
     pub(crate) fn suffix(&self, root: &Self) -> Option<&[String]> {
         (self.anchor_key == root.anchor_key && self.keys.starts_with(&root.keys))
             .then(|| &self.segments[root.keys.len()..])
-    }
-
-    pub(crate) fn depth(&self) -> usize {
-        self.segments.len()
-    }
-
-    pub(crate) fn canonical(&self) -> String {
-        self.style().key(&self.to_string())
     }
 
     fn extend<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
@@ -193,23 +205,16 @@ impl fmt::Display for AbsolutePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.anchor {
             Anchor::Posix => f.write_str("/")?,
-            Anchor::Drive(drive) => write!(f, "{drive}:\\")?,
-            Anchor::Unc(server, share) => write!(f, "\\\\{server}\\{share}\\")?,
-        }
-        let mut parts = self.segments.iter();
-        if let Some(first) = parts.next() {
-            f.write_str(first)?;
-            for name in parts {
-                write!(f, "{}{name}", self.style().separator())?;
+            Anchor::Drive(drive) => write!(f, "{drive}:/")?,
+            Anchor::Unc(server, share) => {
+                write!(f, "//{server}/{share}")?;
+                if !self.segments.is_empty() {
+                    f.write_str("/")?;
+                }
             }
         }
-        Ok(())
+        f.write_str(&self.segments.join("/"))
     }
-}
-
-pub(crate) fn has_anchor(value: &str) -> bool {
-    value.starts_with(['/', '\\'])
-        || matches!(value.as_bytes(), [b, b':', ..] if b.is_ascii_alphabetic())
 }
 
 fn segments(style: PathStyle, value: &str) -> Result<Vec<&str>> {
@@ -256,6 +261,25 @@ mod tests {
         assert_eq!(
             app.join("./src//main").unwrap().to_string(),
             "/work/app/src/main"
+        );
+        assert_eq!(
+            Path::parse(Windows, r"c:\Work\App").unwrap().to_string(),
+            "c:/Work/App"
+        );
+        assert_eq!(
+            Path::parse(Windows, r"\\Server\Share\App")
+                .unwrap()
+                .to_string(),
+            "//Server/Share/App"
+        );
+        assert_eq!(
+            app.join(r"C:folder").unwrap().to_string(),
+            "/work/app/C:folder"
+        );
+        assert_eq!(app.join(r"\name").unwrap().to_string(), r"/work/app/\name");
+        assert_ne!(
+            Path::parse(Windows, "C:/Straße").unwrap(),
+            Path::parse(Windows, "C:/STRASSE").unwrap()
         );
         for value in [
             r"C:work",

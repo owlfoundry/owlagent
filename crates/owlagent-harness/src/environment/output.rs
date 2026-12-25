@@ -56,7 +56,7 @@ impl OutputBuffer {
 
     pub fn close(&mut self, eof: bool) {
         self.closed = true;
-        self.eof = eof;
+        self.eof |= eof;
     }
 
     /// # Errors
@@ -198,6 +198,17 @@ mod tests {
         assert_eq!(stdout.page(7, 4).unwrap().next_offset, 11);
         assert_eq!(stderr.page(0, 4).unwrap().text, "ror!");
         assert_eq!(stdout.page(13, 5), Err(EnvironmentError::InvalidOffset));
+    }
+
+    #[test]
+    fn producer_eof_remains_confirmed_after_repeated_cleanup() {
+        let mut output = OutputBuffer::new(10);
+        output.append(b"tail");
+        output.close(true);
+        let terminal = output.page(4, 10).unwrap();
+        assert!(terminal.eof);
+        output.close(false);
+        assert_eq!(output.page(4, 10).unwrap(), terminal);
     }
 
     #[test]

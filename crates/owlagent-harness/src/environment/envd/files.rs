@@ -33,11 +33,8 @@ impl Execution {
         cancel: &CancellationToken,
         effect: EffectContext<'_>,
     ) -> Result<FileResponse> {
-        let FileRequest {
-            path,
-            excluded,
-            operation,
-        } = request;
+        let FileRequest { path, operation } = request;
+        authorize(cancel, effect)?;
         match operation {
             FileOperation::Stat => {
                 self.require(Action::Stat)?;
@@ -50,7 +47,7 @@ impl Execution {
                 }) {
                     return Err(EnvironmentError::Unsupported);
                 }
-                self.read(&path, offset, limit, cancel).await
+                self.read(&path, offset, limit, cancel, effect).await
             }
             FileOperation::List {
                 recursive,
@@ -58,15 +55,8 @@ impl Execution {
                 limit,
             } => {
                 self.require(Action::List)?;
-                self.list(
-                    &path,
-                    &excluded,
-                    recursive,
-                    offset,
-                    page_limit(limit)?,
-                    cancel,
-                )
-                .await
+                self.list(&path, recursive, offset, page_limit(limit)?, cancel, effect)
+                    .await
             }
             FileOperation::Search {
                 literal,
@@ -79,9 +69,6 @@ impl Execution {
                 let limit = page_limit(limit)?;
                 if line_bytes == 0 {
                     return Err(EnvironmentError::Limit);
-                }
-                if !excluded.is_empty() {
-                    return Err(EnvironmentError::Unsupported);
                 }
                 let path = to_eip_path(self.descriptor.style, &path)?;
                 self.search(json!({"root": {"path": path}, "mode": if regex { "regex" } else { "literal" }, "query": literal,
@@ -99,10 +86,7 @@ impl Execution {
                 recursive,
             } => {
                 self.require(Action::Move)?;
-                if !excluded.is_empty()
-                    || !recursive
-                        && self.stat(&path, cancel).await?.entry.kind == FileKind::Directory
-                {
+                if !recursive && self.stat(&path, cancel).await?.entry.kind == FileKind::Directory {
                     return Err(EnvironmentError::Unsupported);
                 }
                 let style = self.descriptor.style;
@@ -115,9 +99,6 @@ impl Execution {
             }
             FileOperation::Remove { recursive } => {
                 self.require(Action::Remove)?;
-                if !excluded.is_empty() {
-                    return Err(EnvironmentError::Denied);
-                }
                 let kind = self.stat(&path, cancel).await?.kind;
                 let mut params = json!({"context": {}, "path": {"path": to_eip_path(self.descriptor.style, &path)?}, "expected_kind": kind});
                 if recursive {
@@ -160,11 +141,47 @@ impl Execution {
         offset: u64,
         limit: usize,
         cancel: &CancellationToken,
+        effect: EffectContext<'_>,
     ) -> Result<FileResponse> {
-        let bound = limit.checked_add(1).ok_or(EnvironmentError::Limit)?;
-        if bound as u64 > self.native_limit("max_file_transfer_bytes") {
+        let ceiling =
+            usize::try_from(self.native_limit("max_file_transfer_bytes")).unwrap_or(usize::MAX);
+        if limit == 0 || ceiling == 0 {
             return Err(EnvironmentError::Limit);
         }
+        let bound = limit.saturating_add(1).min(ceiling);
+        let (mut data, size) = self.read_range(path, offset, bound, cancel).await?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(EnvironmentError::Limit)?;
+        let has_more = if data.len() > limit || size.is_some_and(|size| size > end) {
+            true
+        } else if !data.is_empty() && (data.len() == bound || size.is_none()) {
+            // The native ceiling can consume the lookahead byte. An explicit range probe
+            // distinguishes a file that fits exactly from a longer or growing source.
+            authorize(cancel, effect)?;
+            let (probe, size) = self.read_range(path, end, 1, cancel).await?;
+            !probe.is_empty() || size.is_some_and(|size| size > end)
+        } else {
+            false
+        };
+        data.truncate(limit);
+        let next_offset = offset
+            .checked_add(data.len() as u64)
+            .ok_or(EnvironmentError::Limit)?;
+        Ok(FileResponse::Bytes {
+            data,
+            next_offset,
+            has_more,
+        })
+    }
+
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        bound: usize,
+        cancel: &CancellationToken,
+    ) -> Result<(Bytes, Option<u64>)> {
         let opened = self
             .observe(
                 "file.open_reader",
@@ -240,33 +257,22 @@ impl Execution {
             }
             observation_error(error)
         })?;
-        let mut bytes = aggregate.map_or(first, BytesMut::freeze);
-        let has_more = bytes.len() > limit;
-        bytes.truncate(limit);
-        let next_offset = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or(EnvironmentError::Limit)?;
-        Ok(FileResponse::Bytes {
-            data: bytes,
-            next_offset,
-            has_more,
-        })
+        Ok((
+            aggregate.map_or(first, BytesMut::freeze),
+            opened["info"]["size_bytes"].as_u64(),
+        ))
     }
 
     async fn list(
         &self,
         path: &str,
-        excluded: &[String],
         recursive: bool,
         mut offset: usize,
         limit: usize,
         cancel: &CancellationToken,
+        effect: EffectContext<'_>,
     ) -> Result<FileResponse> {
         let style = self.descriptor.style;
-        let excluded = excluded
-            .iter()
-            .map(|path| AbsolutePath::parse(style, path))
-            .collect::<Result<Vec<_>>>()?;
         let mut directories = VecDeque::from([path.to_owned()]);
         let mut entries = Vec::new();
         let mut budget = WALK_PAGES;
@@ -277,6 +283,7 @@ impl Execution {
             let parent = AbsolutePath::parse(style, &directory)?;
             let mut page = 0_u64;
             loop {
+                authorize(cancel, effect)?;
                 budget = budget.checked_sub(1).ok_or(EnvironmentError::Limit)?;
                 let response = self.observe("file.list", json!({"path": {"path": to_eip_path(style, &directory)?}, "offset": page, "max_results": PAGE_ENTRIES, "include_hidden": true}), cancel).await?;
                 let batch = response["entries"]
@@ -296,12 +303,9 @@ impl Execution {
                     let child = AbsolutePath::parse(style, &entry.path)?;
                     let relative = string(value, "relative_path")?;
                     if child.suffix(&parent).is_none_or(|suffix| suffix.len() != 1)
-                        || parent.append(&[relative.to_owned()])? != child
+                        || parent.join_component(relative)? != child
                     {
                         return Err(EnvironmentError::Unrepresentable);
-                    }
-                    if excluded.iter().any(|root| child.suffix(root).is_some()) {
-                        continue;
                     }
                     if offset == 0 && entries.len() == limit {
                         return Ok(FileResponse::Entries {

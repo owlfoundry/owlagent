@@ -60,6 +60,7 @@ impl McpSkills {
         normalized.sort_by(|a, b| a["uri"].as_str().cmp(&b["uri"].as_str()));
         let revision = fingerprint(&json!([id, frontmatter, normalized]));
         Some(SkillMetadata {
+            location: None,
             reference: SkillRef {
                 source: self.source.clone(),
                 id: id.into(),

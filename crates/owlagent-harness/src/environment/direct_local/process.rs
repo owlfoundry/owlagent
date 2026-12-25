@@ -622,10 +622,7 @@ mod tests {
         let desc = source.descriptor();
         EnvironmentMount {
             alias: "work".into(),
-            logical_root: native.into(),
-            cwd: native.into(),
-            native_root: native.into(),
-            style: desc.style,
+            working_directory: None,
             ceiling: desc.actions,
             binding: EnvironmentBinding {
                 target: desc.target,
@@ -871,9 +868,17 @@ mod tests {
             .unwrap();
         let page = late.stdout.unwrap();
         assert_eq!(page.text, "tail");
-        assert!(page.observation_closed);
+        assert!(page.observation_closed && page.eof);
         assert!(!late.stderr.unwrap().observation_closed);
         assert_eq!(late.process_tree_cleanup, ProcessTreeCleanup::Unverified);
+        // A deadline races with an already-published EOF; its cleanup does not revoke EOF.
+        let finishing = tokio::spawn(std::future::pending());
+        drain(&process, tokio::time::Instant::now(), finishing, true).await;
+        let settled = control(&processes, "fixture", wait())
+            .await
+            .observation
+            .unwrap();
+        assert!(settled.stdout.unwrap().eof);
     }
 
     #[tokio::test]

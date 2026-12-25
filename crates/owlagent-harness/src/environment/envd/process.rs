@@ -212,18 +212,20 @@ impl Execution {
                 stderr_offset,
                 max_bytes,
                 wait,
-            } => {
-                self.require(Action::Wait)?;
-                let initial = self.inspect(&handle, cancel).await?;
-                let native = self.wait_for(&handle, initial, Some(wait), cancel).await?;
-                (
-                    true,
-                    Some(
-                        self.with_outputs(&native, stdout_offset, stderr_offset, max_bytes, cancel)
-                            .await?,
-                    ),
-                )
-            }
+            } => (
+                true,
+                Some(
+                    self.wait_with_outputs(
+                        &handle,
+                        (stdout_offset, stderr_offset),
+                        max_bytes,
+                        wait,
+                        cancel,
+                        effect,
+                    )
+                    .await?,
+                ),
+            ),
             ProcessOperation::Input(data) => {
                 self.require(Action::Input)?;
                 let bytes = data.len() as u64;
@@ -330,6 +332,72 @@ impl Execution {
         let native = result["process"].take();
         self.check_process(&native, handle)?;
         Ok(native)
+    }
+
+    async fn wait_with_outputs(
+        &self,
+        handle: &str,
+        (stdout, stderr): (u64, u64),
+        max_bytes: usize,
+        wait: Duration,
+        cancel: &CancellationToken,
+        effect: EffectContext<'_>,
+    ) -> Result<ProcessObservation> {
+        self.require(Action::Wait)?;
+        authorize(cancel, effect)?;
+        let mut native = self.inspect(handle, cancel).await?;
+        let initially_exited = phase_terminal(&native);
+        let [stdout_closed, stderr_closed] =
+            ["stdout", "stderr"].map(|lane| native["output"][lane]["producer_complete"] == true);
+        let until = deadline(Some(wait))?.expect("bounded public wait");
+        authorize(cancel, effect)?;
+        let mut latest = self
+            .with_outputs(&native, stdout, stderr, max_bytes, cancel)
+            .await?;
+        loop {
+            if latest.settled
+                || (latest.exit.is_some() && !initially_exited)
+                || page_progress(latest.stdout.as_ref(), stdout_closed)
+                || page_progress(latest.stderr.as_ref(), stderr_closed)
+                || Instant::now() >= until
+            {
+                break;
+            }
+            // EIP process.wait observes exit/cleanup, not output progress. Inspect both
+            // streams within the same wait deadline, without consuming their output.
+            let pause = until.min(Instant::now() + Duration::from_millis(20));
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(EnvironmentError::Cancelled),
+                () = time::sleep_until(pause) => (),
+            }
+            if pause == until {
+                break;
+            }
+            let refresh = async {
+                authorize(cancel, effect)?;
+                let next = self.inspect(handle, cancel).await?;
+                authorize(cancel, effect)?;
+                latest = if next["output"] == native["output"] {
+                    // An unchanged snapshot still carries new exit or cleanup evidence.
+                    let mut current = observation(&next);
+                    current.stdout = latest.stdout.take();
+                    current.stderr = latest.stderr.take();
+                    current
+                } else {
+                    self.with_outputs(&next, stdout, stderr, max_bytes, cancel)
+                        .await?
+                };
+                native = next;
+                Ok(())
+            };
+            match time::timeout_at(until, refresh).await {
+                Ok(result) => result?,
+                Err(_) => break,
+            }
+        }
+        authorize(cancel, effect)?;
+        Ok(latest)
     }
 
     async fn wait_for(
@@ -719,6 +787,12 @@ fn deadline(wait: Option<Duration>) -> Result<Option<Instant>> {
             .ok_or(EnvironmentError::Limit)
     })
     .transpose()
+}
+
+fn page_progress(page: Option<&OutputPage>, initially_closed: bool) -> bool {
+    page.is_some_and(|page| {
+        page.next_offset != page.requested_offset || (page.observation_closed && !initially_closed)
+    })
 }
 
 fn phase_terminal(native: &Value) -> bool {

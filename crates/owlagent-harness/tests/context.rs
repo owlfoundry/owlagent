@@ -413,6 +413,7 @@ impl SkillSource for Skills {
             .unwrap()
             .push(format!("catalog:{}", self.source));
         Box::pin(std::future::ready(Ok(vec![SkillMetadata {
+            location: None,
             reference: self.reference(),
             name: "skill".into(),
             description: "metadata".into(),

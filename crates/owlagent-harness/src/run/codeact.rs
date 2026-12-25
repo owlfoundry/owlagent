@@ -683,8 +683,8 @@ struct InlineArgs {
 #[serde(deny_unknown_fields)]
 struct ProgramArgs {
     path: String,
-    #[serde(default, rename = "environment")]
-    _environment: Option<String>,
+    #[serde(default, rename = "alias")]
+    _alias: Option<String>,
     #[serde(default)]
     inputs: Value,
     #[serde(default)]
@@ -974,6 +974,37 @@ enum SourceIssue {
     Failed(SafeFailure),
 }
 
+async fn approve_source(
+    live: &LiveRun,
+    target: &Target,
+    occurrence: &TargetOccurrence,
+    requested: &Value,
+    environment: Option<&ReviewedOperation>,
+    approval: Option<ApprovalReason>,
+) -> Result<(), SourceIssue> {
+    if let Some(reason) = approval {
+        let (scope, arguments) = environment.map_or_else(
+            || (pipeline::target_scope(target), requested.clone()),
+            |file| {
+                (
+                    file.target(target.identity.clone()),
+                    json!({"source":file.authorization_operands(),"arguments":requested}),
+                )
+            },
+        );
+        if !approve(live, occurrence, &scope, &arguments, reason)
+            .await
+            .map_err(SourceIssue::Failed)?
+        {
+            return Err(SourceIssue::Denied("codeact_defer_unresolved"));
+        }
+    }
+    if !pipeline::passive_grant(live, target) {
+        return Err(SourceIssue::Denied("tool_permission_denied"));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "file preparation binds the exact reviewed call"
@@ -988,21 +1019,16 @@ async fn prepare_source(
     limits: CodeActLimits,
     deadline: Instant,
 ) -> Result<(Source, Option<Value>), SourceIssue> {
-    let proposed_scope = environment.as_ref().map_or_else(
-        || pipeline::target_scope(target),
-        |file| file.target(target.identity.clone()),
-    );
     let failure = SourceIssue::Failed;
-    if let Some(reason) = approval
-        && !approve(live, occurrence, &proposed_scope, &requested, reason)
-            .await
-            .map_err(failure)?
-    {
-        return Err(SourceIssue::Denied("codeact_defer_unresolved"));
-    }
-    if !pipeline::passive_grant(live, target) {
-        return Err(SourceIssue::Denied("tool_permission_denied"));
-    }
+    approve_source(
+        live,
+        target,
+        occurrence,
+        &requested,
+        environment.as_ref(),
+        approval,
+    )
+    .await?;
     let (source, file_evidence) = if let Some(mut environment) = environment {
         let Ok(args) = serde_json::from_value::<ProgramArgs>(requested) else {
             return Err(SourceIssue::Correct);
@@ -1038,7 +1064,11 @@ async fn prepare_source(
                         )
                     })
         };
-        let evidence = json!(environment.evidence);
+        let evidence = json!({
+            "source_alias": environment.evidence.roles[0].alias,
+            "path": environment.evidence.roles[0].path,
+            "authority": environment.evidence,
+        });
         let read = environment.read_program(
             limits.source_bytes,
             pipeline::new_operation(),

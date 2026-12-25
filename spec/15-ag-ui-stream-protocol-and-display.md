@@ -292,6 +292,10 @@ Preserve required references, interrupt coverage and usage. If hiding an entity 
 orphan, conceal an actionable obligation or break grammar, reject the projection atomically.
 A display redaction never changes the operands the Host reviews or executes.
 
+Environment tool results retain the effective alias and native path; transfer results also
+identify the destination alias and path. A projected file-change fact reports a successful
+receipt and adds no authority, hidden provider identity, or original file content.
+
 ## OwlAgent namespace registry
 
 The following registry separates event names, metadata and stored state. OwlAgent-owned segments

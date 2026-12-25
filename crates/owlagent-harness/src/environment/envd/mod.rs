@@ -96,6 +96,7 @@ impl Envd {
             }
             d.cwd = cwd.to_string();
         } else if !d.cwd.is_empty() {
+            d.cwd = AbsolutePath::parse(d.style, &d.cwd)?.to_string();
             config.policy.configuration["working_directory"] = json!(to_eip_path(d.style, &d.cwd)?);
         }
         if !d.cwd.is_empty()
@@ -119,19 +120,14 @@ impl Envd {
     }
 }
 
-// Harness paths use the routed namespace's native lexical rules; EIP always uses `/` separators.
+// EIP encodes drive and UNC anchors with protocol prefixes.
 fn to_eip_path(style: PathStyle, path: &str) -> Result<String> {
     let path = AbsolutePath::parse(style, path)?.to_string();
     Ok(match style {
         PathStyle::Posix => path,
-        PathStyle::Windows => {
-            let slash = path.replace('\\', "/");
-            if let Some(share) = slash.strip_prefix("//") {
-                format!("/UNC/{share}")
-            } else {
-                format!("/{slash}")
-            }
-        }
+        PathStyle::Windows => path
+            .strip_prefix("//")
+            .map_or_else(|| format!("/{path}"), |share| format!("/UNC/{share}")),
     })
 }
 
@@ -146,10 +142,9 @@ fn from_eip_path(style: PathStyle, path: &str) -> Result<AbsolutePath> {
     if style == PathStyle::Posix {
         return AbsolutePath::parse(style, path);
     }
-    let native = path.strip_prefix("/UNC/").map_or_else(
-        || path[1..].replace('/', "\\"),
-        |share| format!("\\\\{}", share.replace('/', "\\")),
-    );
+    let native = path
+        .strip_prefix("/UNC/")
+        .map_or_else(|| path[1..].to_owned(), |share| format!("//{share}"));
     AbsolutePath::parse(style, &native).map_err(|_| EnvironmentError::Unrepresentable)
 }
 

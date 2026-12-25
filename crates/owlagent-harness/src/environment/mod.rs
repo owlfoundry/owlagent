@@ -25,8 +25,12 @@ pub use catalog::{
     Environment, EnvironmentController, EnvironmentMount, EnvironmentOutline, MountCatalog,
     MountId, MountOutline, Selector,
 };
-pub use files::{FileEntry, FileKind, FileOperation, FileRequest, FileResponse, SearchHit};
+pub use files::{
+    AppliedFileChange, EnvironmentFileRef, FileChangeAction, FileEntry, FileKind, FileOperation,
+    FileRequest, FileResponse, SearchHit,
+};
 pub use output::{OutputBuffer, OutputPage};
+pub(crate) use path::AbsolutePath;
 pub use path::PathStyle;
 pub use provider::{
     Action, EffectContext, EnvironmentAuthority, EnvironmentBinding, EnvironmentConnector,
@@ -34,8 +38,8 @@ pub use provider::{
     PortObservation, PortRequest, TargetEvidence,
 };
 pub use shell::{
-    NativeExit, ProcessControl, ProcessObservation, ProcessOperation, ProcessResult,
-    ProcessTreeCleanup, ShellRequest,
+    DiscoveredProcess, NativeExit, ProcessControl, ProcessObservation, ProcessOperation,
+    ProcessResult, ProcessTreeCleanup, ShellRequest,
 };
 pub use tools::EnvironmentTools;
 
@@ -44,9 +48,11 @@ pub(crate) use catalog::EnvironmentOwner;
 pub(crate) use catalog::{DesktopExecution, DesktopLease};
 #[cfg(feature = "acp")]
 pub(crate) use tools::EnvironmentInvocation;
-pub(crate) use tools::{EnvironmentCall, ReviewedOperation, ShellReviewProjection};
+pub(crate) use tools::{
+    CapturedSkillFile, EnvironmentCall, ReviewedOperation, ShellReviewProjection,
+};
 // Public opaque type used by DeferredBinding; only the Harness produces it.
-pub use tools::{DurableEnvironmentEvidence, DurableRole};
+pub use tools::{DurableEnvironmentEvidence, DurableOperand, DurableRole};
 
 use owlagent_core::{EffectDisposition, ErrorKind, SafeFailure, TerminalEffectOutcome};
 
