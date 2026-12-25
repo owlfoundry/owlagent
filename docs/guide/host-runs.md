@@ -5,29 +5,51 @@ description: Bind authority, publish Run checkpoints, and recover work safely th
 
 # Host runs
 
-**Feature:** Base. Supply `RunIdentity`, `ModelBinding`, a current-authority callback and a cancellation token to `RunBindings::new`. Bind per-owner resources with `with_input` or the dedicated binding method. Use `run` to collect a result or drain `stream` to the root terminal. The [quickstart](./getting-started) shows both entry points.
+Accept another instruction while a run is active, then resume from a committed checkpoint. No optional features are required. Start with [RunBindings](./getting-started), a private `StateBlobStore`, and a host implementation of `BoundarySink`.
 
-## Admit input and tool work
+## Admit input to a running agent
 
-- Send Immediate Steering through the active Run's steering handle. An accepted input is recorded at the admission boundary and may take effect in a later request. The `before_accept` guard is synchronous; use it for the last Host policy check, without I/O. Queued input and current-turn steering have distinct settlement paths.
-- Describe tool permission with `ToolPermissions`; use the approval or reviewer binding for the decisions you want to handle in-line. For deferred approval, persist the request and match resumed feedback to the exact published cut, frontier and request. Confirm the resulting tool disposition separately from the decision.
-- Bind `ThreadOrdering` to the same Thread and `EffectGate` to the exact authorized operation. Bind `ToolExecutionRuntime` when a Tool may outlive the coordinating Run. A receipt transfers or proves ownership; use original-owner evidence to settle a retained effect, including an unknown outcome.
+Capture the history scope, writer epoch, and base revision in `selection`. Supply the definition and output revisions in `compatibility`. Keep polling the stream in the run task while a separate input task calls `submit` with a `SteeringAdmission` and `SteeringOptions`.
 
-## Publish and restore
+```rust
+let bindings = bindings
+    .with_boundary_sink(sink)
+    .with_publication_selection(selection)
+    .with_checkpoint_compatibility(compatibility)
+    .with_checkpoint_store(store);
+let stream = agent.stream((), input, bindings, Default::default());
+let steering = stream.steering();
 
-1. Capture `PublicationSelection` for the selected history and writer epoch. Bind a `BoundarySink`, compatible definition/output revisions via `CheckpointCompatibility`, and a private `StateBlobStore` via `with_checkpoint_store`.
-2. Compare the cut to the current writer and frontier in one Host transaction. Commit it and return `PublicationReceipt::for_cut`. Reconcile an ambiguous write using its original cut identity and keep referenced bytes pinned while the outcome is open.
-3. Start a successor with `stream_from` or `run_from`, a `RestoreRequest`, a current `RestoreAuthority`, and bindings for the successor. Reattach or reconcile admitted work before authorizing another dispatch. Observe the committed boundary and the outcome separately.
-
-```mermaid
-flowchart LR
-    Input[Admitted input] --> Driver[Run driver]
-    Driver --> Cut[Checkpoint candidate]
-    Cut --> Sink[Host boundary sink]
-    Sink --> Head[Committed cut and receipt]
-    Head --> Successor[Authorized successor Run]
+// In the input task, while the run task drains `stream`:
+let receipt = steering.submit(offer, options, before_accept).await?;
 ```
 
-## Compact history deliberately
+`before_accept` is the final synchronous policy check. It may reject the offer; it must not perform I/O or reenter the run. A receipt records admission. Look for delivery evidence before telling the user which model request saw the input.
 
-Install a `CompactionBinding` to build a compacted history at an eligible frontier. Commit the replacement against its `CompactionBasis`: the same captured scope and dependencies must still hold. Preserve retained effect evidence and required context; the Host can reject stale replacements and observe compaction as its own publication. Display continuations have a [separate journal](./stream-and-display).
+## Commit a cut and continue
+
+In `BoundarySink::publish`, check the current writer, selection, and frontier in the same transaction that stores the cut. Return `Publication::Committed(PublicationReceipt::for_cut(&cut, revision))` only after that revision commits. If the response is lost, use `BoundarySink::reconcile` on the original cut and retain its referenced blobs.
+
+```mermaid The host commits a candidate before authorizing a successor.
+flowchart TD
+    C[Candidate] --> S[Host transaction]
+    S --> R[Receipt]
+    R --> N[Successor]
+```
+
+For a committed cut that can accept new input, prepare fresh `successor` bindings with compatible storage and a new writer selection. Supply current `RestoreAuthority`:
+
+```rust
+use owlagent::harness::checkpoint::RestoreRequest;
+
+let mut request = RestoreRequest::new(committed_cut);
+request.input = Some(next_input);
+let bindings = successor.with_restore_authority(restore_authority);
+let result = agent.run_from((), request, bindings, Default::default()).await?;
+```
+
+::: danger An uncertain tool effect
+An approval permits work; it does not establish completion. Reconcile with the original `ToolExecutionRuntime` and `EffectGate` before dispatching again. Keep deferred feedback tied to the exact published request and frontier.
+:::
+
+Compare the [complete sink implementation](https://github.com/owlfoundry/owlagent/blob/main/crates/owlagent/tests/hosted_flow.rs). Next: [test the prepared model request](./models-and-testing).

@@ -5,14 +5,54 @@ description: Choose how child Agents execute, who owns their work, and how the H
 
 # Subagents
 
-**Features:** Inline and Host-managed Async are available in the base build. For either mode, declare a `ChildEdge` with the child definition, compatibility, and a Host-defined `authority` selector. The Harness passes the selector to the Host as `InlineInvocation.authority` for Inline calls and as `SubagentPlan.authority` for Async calls. Enable `acp` for a separate external ACP v1 client.
+Delegate a read-only task while keeping the child's authority explicit. Inline and Async are in the base build. Prepare a built `child`, a parent builder with a cost policy, and host implementations of `InlineHost` and `SubagentOperator` for the modes you use.
 
-| Mode   | Host binding and entry points                                                                                                                                                                                | Observe                                                                                                                                                                                           |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Inline | Bind `InlineHost` with `with_inline_host`. Claim a child identity and supply its scoped resources and model. Use `delegate` with the child name and task, and `resume_subagent` with the returned reference. | The parent observes child events and receives the inline reference and result.                                                                                                                    |
-| Async  | Bind `SubagentOperator` with `with_subagent_operator`. Use `delegate_async` to start work and `resume_subagent_async` with the execution and exact retained cut to continue.                                 | Acceptance carries an execution identity. Use `subagent_info` to read its disposition or `subagent_wait` to observe it for a bounded interval. Recover against the same identity on lost contact. |
-| ACP    | Create a `subagents::acp::Client` over an authorized duplex stream or supported stdio. Call `open`, `prompt`, and `close` through the client.                                                                | Observe prompt, steering, and cancellation evidence from the bound session. Scope callback authority to the current session, including after an authorized reattachment.                          |
+## Pick the execution owner
 
-`with_subagent_operator` alone exposes only the Async tools. When both bindings are present, `delegate` still runs Inline; use `delegate_async` to ask the operator to admit separate work.
+```rust
+use owlagent::harness::{checkpoint::CheckpointCompatibility, subagents::ChildEdge};
 
-For the minimal local example, `full_host` builds an Inline child definition, binds a `ScriptedModel` through `RunBindings::new` with the child's identity, and delegates exactly once. The parent and child model requests can be inspected separately. For displays, use [AG-UI stream observation](./stream-and-display); an ACP prompt projection also requires `stream-protocol`.
+let edge = ChildEdge::new(
+    "reader", child.definition().clone(),
+    CheckpointCompatibility {
+        definition: "reader-v1".into(), output: "text-v1".into(),
+    },
+    "reports-read",
+);
+let parent = builder.child(edge).build()?;
+let bindings = bindings
+    .with_inline_host(inline_host)
+    .with_subagent_operator(operator);
+```
+
+`ChildEdge.authority` is a host-defined selector. Resolve `reports-read` to current grants when constructing child bindings. Reject an unknown or revoked selector instead of passing the parent's credentials through.
+
+```mermaid One edge selects the child policy. Either the inline host or the async operator owns execution.
+flowchart TD
+    E[ChildEdge] -->|delegate| I[InlineInvocation]
+    E -->|delegate_async| P[SubagentPlan]
+    I --> H[InlineHost]
+    P --> O[SubagentOperator]
+```
+
+- **Inline:** `InlineInvocation.authority` carries the selector. Claim the child identity and bind its scoped model and resources. `delegate` returns a result and an inline reference for `resume_subagent`.
+- **Async:** `SubagentPlan.authority` goes to the operator. `delegate_async` returns an accepted execution identity. Inspect `subagent_info` or `subagent_wait` for completion. After lost contact, look up the same identity; `resume_subagent_async` needs the retained cut.
+
+## Map an external ACP path
+
+Enable `acp` for `subagents::acp::Client`. Open an authorized session, send `prompt`, and call `close` when done. For environment callbacks, implement `EnvironmentHost::map_path`. After validating the active session and peer path style, a read-only mapping can end with:
+
+```rust
+use owlagent::harness::{
+    environment::EnvironmentFileRef, subagents::acp::environment::PathUse,
+};
+
+(use_ == PathUse::Read && path == "/reports/summary.txt").then(|| EnvironmentFileRef {
+    alias: "review".into(),
+    path: "/srv/review/summary.txt".into(),
+})
+```
+
+This maps exactly one read to a native file on `review`. Other paths and writes return `None`. Recheck callback authority even after session reattachment.
+
+Next: [meter each generation](./usage-and-pricing) or [project ACP events](./stream-and-display).

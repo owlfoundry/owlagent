@@ -5,18 +5,44 @@ description: Select facade features and see which integrations, crate reexports,
 
 # Feature matrix
 
-`owlagent` ships `default = []`. Start with `default-features = false` for the base `core`, `model`, `storage`, and `harness` modules. Add features for the integrations your Host can bind and authorize.
+Choose the smallest build that supports your host. `default = []` includes `core`, `model`, `storage`, and `harness`. A Hosted Flow can bind its own model, tools, and checkpoint sink with this base. Use the [feature picker](/#features) to generate a manifest.
+
+## Add an Envd browser
+
+For an already authorized EIP v1 session with a CDP tunnel, select both features:
 
 ```toml
-# In the OwlAgent workspace, a checkout of core and browser support only.
-owlagent = { path = "crates/owlagent", default-features = false, features = ["browser"] }
+[dependencies]
+owlagent = { git = "https://github.com/owlfoundry/owlagent", default-features = false, features = ["browser", "envd-client"] }
 ```
+
+```rust
+use owlagent::{
+    envd_client::tunnel::Browser,
+    harness::browser::EnvdSource,
+};
+
+fn cdp_source(tunnel: Browser) -> EnvdSource {
+    EnvdSource::new(tunnel, None)
+}
+```
+
+The import works with both features. Remove `envd-client` and the browser module still exists, but `EnvdSource` does not. Your host must supply the admitted tunnel and bind a browser scope.
+
+```mermaid Both features enable the tunnel adapter. Only a host grant permits use.
+flowchart TD
+    B[browser] --> A[EnvdSource]
+    E[envd-client] --> A
+    A --> C[Browser catalog]
+```
+
+## Feature matrix
 
 | Facade feature    | Adds or forwards                                                                                  | Host supplies                                        |
 | ----------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | `acp`             | `harness::subagents::acp`; weak forwarding to `stream_protocol::acp`                              | ACP transport, session authority, callbacks          |
 | `browser`         | `harness::browser` and CDP tools                                                                  | Browser catalog, scoped transports, approval policy  |
-| `codeact`         | `harness::capability::codeact` and `run_code`                                                     | Bounded runtime and approved callbacks               |
+| `codeact`         | `harness::capability::codeact` and `run_code`, `run_program`                                      | Bounded runtime and approved callbacks               |
 | `docker`          | `harness::environment::docker`                                                                    | A pinned existing container                          |
 | `e2b`             | `harness::environment::e2b`                                                                       | A pinned existing sandbox                            |
 | `envd-client`     | Reexports `envd_client`; forwards Harness `envd`                                                  | EIP session, target and resource authority           |
@@ -31,6 +57,15 @@ owlagent = { path = "crates/owlagent", default-features = false, features = ["br
 | `testing`         | Model and Harness fixture modules                                                                 | Scripted test inputs and fixture state               |
 | `full`            | Exactly `acp,browser,codeact,docker,e2b,envd-client,mcp,mem0,oauth,otel,realtime,stream-protocol` | Bind only the capabilities a Run uses                |
 
-`acp` and `realtime` add their stream projections only if `stream-protocol` is also enabled. The Envd CDP tunnel requires `browser,envd-client`. Select `prices`, `prices-refresh`, or `testing` separately from `full`. Cargo's `--all-features` selects every feature of the selected packages.
+## Verify isolation
 
-Inspect the normal dependency graph with `cargo tree --locked -p owlagent --no-default-features -e normal --format '{p} [{f}]'`; append `--features realtime` to see weak forwarding without the observer. Feature unification makes code available; the Host's [Run bindings](./host-runs) determine which resources a particular Run can use.
+Run these in the OwlAgent checkout, not the consumer crate:
+
+```bash
+cargo tree --locked -p owlagent --no-default-features -e normal --format '{p} [{f}]'
+cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --format '{p} [{f}]'
+```
+
+Neither graph should include `owlagent-stream-protocol`. `realtime` and `acp` add projections only when that dependency is enabled separately. `full` excludes prices and testing. `prices-refresh` includes `prices`.
+
+Next: [supply run authority](./host-runs).

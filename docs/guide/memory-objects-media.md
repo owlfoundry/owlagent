@@ -5,18 +5,53 @@ description: Bind versioned memory, import Agent objects, and project media into
 
 # Memory, objects, and media
 
-**Features:** Base for memory, objects and media; `mem0` for Mem0 record storage. Bind resources to the owning capability. Private checkpoint blobs are a separate Host store for execution state.
+Give a model a file from the `review` mount and reuse its immutable reference. The base build includes memory, object storage interfaces, and media projection. The host supplies a scoped store, an `ObjectExport` with authorization, publication and resolution callbacks, and the [mount catalog](./environments).
 
-## Load memory and export an object
+## Import one file
 
-1. Register `FileMemoryCapability` and pass `FileMemoryMounts` to `with_input(memory.owner().clone(), mounts)`. Set the mount's authorized store and access mode. `always_load` selects paths to deliver as bounded, untrusted context before the first request for new ordinary input. File writes use observed versions; advance the cursor key when the visible scope changes.
-2. Use `RecordMemoryCapability` and `RecordMemoryMounts` for searchable records and optional recall. With `mem0`, bind `Mem0RecordStore` for Platform or OSS. Shared namespaces expose search, list and add; use a backend that enforces scope for update or delete.
-3. Register `ObjectStoreCapability` and bind a scoped `ObjectStore` and `ObjectExport` through `with_owner_object_export`. Give `asset_ref` a path on an authorized Environment mount. The returned `owlagent-object://obj_*` URI resolves through the owner's publisher and resolver to its immutable stored bytes. Use the retention policy to promote what should outlive temporary storage.
+Register `ObjectStoreCapability` as `objects` and `FileMemoryCapability` as `memory`. Pass a `FileMemoryMounts` value for the memory owner and the export for the object owner:
 
-At dispatch, an object reference may be used only in a tool slot that declares reference support. Authorize the exact use before any payload read. Check the returned URI, catalog scope and object bytes independently of the tool's public summary.
+```rust
+let bindings = bindings
+    .with_input(memory.owner().clone(), memory_mounts)
+    .with_owner_object_export(objects.owner().clone(), export);
+let (bindings, controller) = bindings.with_environment(catalog);
+```
 
-## Project media without rewriting history
+Call `asset_ref` with this input:
 
-Set serving limits via `RunBindings::with_media_projection`. For example, set `ContentFilter.max_media_items = Some(0)` and `lossy = true` to project an omission marker while preserving the original media in the checkpoint history. Offer a separately authorized and metered reader with `with_file_media_understanding`, a single-hop fetcher for `MediaUrlCapability`, or a native image saver when the Host can reconcile publication.
+```json
+{"alias":"review","path":"notes.txt","media_type":"text/plain"}
+```
 
-The `full_host` test compares a prepared request with the committed canonical history: file memory appears only in the request, media is omitted under the selected serving limit, and `asset_ref` resolves back to the original file bytes.
+Use the returned `owlagent-object://obj_…` URI in a tool field that accepts references. Resolve it through the same owner. Authorize each use before reading payload bytes. A denied use must read zero bytes.
+
+`always_load` adds bounded file memory to a fresh request; use observed versions for writes. Use `RecordMemoryCapability` for searchable records and `mem0` for the optional Mem0 adapter. Keep private checkpoint blobs in a separate `StateBlobStore`.
+
+## Avoid sending the same image twice
+
+```rust
+use owlagent::harness::capability::media::MediaProjection;
+
+let bindings = bindings
+    .with_provider_file_authorizer(authorize_file)
+    .with_media_projection(MediaProjection {
+        reference_duplicate_images: true,
+        ..Default::default()
+    });
+```
+
+With `reference_duplicate_images` enabled, the first ordinary inline image gets an `[image:img-N]` marker. Matching later images refer to that anchor in the prepared request. The canonical bytes stay intact. Actionable screenshots and URLs are excluded.
+
+```mermaid Projection changes what the model sees while original bytes remain in history.
+flowchart TD
+    H[Canonical history] --> P[Media projection]
+    P --> M[Model request]
+    H --> C[Checkpoint]
+```
+
+::: danger Check disclosure on every route
+Even without `with_media_projection`, media URLs reject embedded credentials, fragments, and credential-controlled provider storage hosts. A `ProviderFile` uses a separate route, file ID, and MIME check after format and origin validation. Supply `Arc<ProviderFileAuthorizer>` or access is denied.
+:::
+
+Next: [expose tools under scoped grants](./tools-and-connectors).

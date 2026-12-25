@@ -5,25 +5,52 @@ description: 记录处理后的 OwlAgent 观察事件，使用获授权的快照
 
 # 流与展示
 
-**Feature：**`stream-protocol`；需要相应投影时再开启 `acp` 或 `realtime`。宿主将 `Agent::stream` 的输出逐项交给 `HarnessAguiStreamObserver::observe`，读取根运行终态后调用 `finish`。只观察单次运行时也可用 `HarnessAguiObserver`。观察前安装 `AguiEventProcessor`，按受众控制可见性并脱敏允许处理的字段。
+用户重连后恢复工具进度，无需再次执行工具。启用 `stream-protocol`，由宿主提供 `DisplayIdentity`、对同一受众回放结果稳定的 `AguiEventProcessor` 和事件日志。下例用 `futures-util` 消费文本智能体的事件流。
 
-## 记录可见帧和关联信息
+## 先筛选，再入库
 
-为处理后的每个持久帧分配连续编号；一次观察产生多帧时也逐帧编号。工具关联与对应帧一同持久化。临时事件只投递给当前在线的观察者。源端水位表示批次覆盖了哪些 Harness 观察，日志编号则定位单个交付帧。
+```rust
+use futures_util::StreamExt;
+use owlagent::stream_protocol::HarnessAguiStreamObserver;
 
-```mermaid
-flowchart LR
-    Run[Harness 运行流] --> Project[AG-UI 观察器和受众处理器]
-    Project --> Journal[持久帧与关联信息]
-    Project --> Live[实时临时事件]
-    Journal --> Fold[DisplayFold]
-    Fold --> Items[条目与有序补丁]
+let mut observer = HarnessAguiStreamObserver::new(
+    display.thread.clone(), display.run.clone(),
+).with_processor(audience);
+let mut stream = agent.stream((), input, bindings, Default::default());
+let (mut frames, mut calls) = (Vec::new(), Vec::new());
+while let Some(item) = stream.next().await {
+    let batch = observer.observe(&item)?;
+    frames.extend(batch.durable);
+    calls.extend(batch.associations);
+}
+observer.finish()?;
 ```
 
-## 续接同一受众的展示
+示例用两个向量收集结果。实际服务应为处理后的每个持久帧连续编号，并在同一位置保存 `FrameCorrelation`。按工具调用 ID 将 `ToolCallStart` 与对应的关联记录配对。一条观察事件可能产生多个帧，不能把来源水位当成帧序号。临时事件只发给在线用户。
 
-1. 创建 `DisplayFold`，通过 `DisplayIdentity` 指定 Thread、Run、生产者实例、受众、处理器版本与保留策略。用 `FramePosition::Durable` 和同位置的 `FrameCorrelation` 应用编号帧。折叠输出有序的 `ItemPatch`，保持身份与序号稳定。
-2. 保存 `snapshot()` 和日志水位。重连后，为同一身份创建折叠器并调用 `resume(snapshot, expected)`。从宿主保留的日志和内容策略构造 `ResumeExpected`，不从待验证的快照反推预期条件。
-3. 仅投喂快照切点之后的帧。`full_host` 在工具条目仍执行时保存快照，验证续接后的 ID、序号、状态和内容与连续折叠完全一致。恢复展示时不重复执行运行。
+```mermaid 观察器按受众筛选事件，再写入该受众的日志。
+flowchart TD
+    S[运行事件流] --> A[受众处理器]
+    A --> J[持久日志]
+    A --> L[仅实时投递]
+    J --> F[DisplayFold]
+```
 
-新运行恢复延后执行时，用 `with_prior_calls` 提供尚未收到答复的原始关联，保留受众已看到的工具 ID。宿主单独全量替换 `PendingInteractions`，并把反馈送到 MCP 所有者。[执行检查点](./host-runs)与展示快照分别保存和恢复。
+## 从快照之后的第一帧续接
+
+假设 `prefix` 已按从 1 开始的序号处理完前 `n` 个持久帧。将 `prefix.snapshot()` 和日志水位一起保存。重连时，宿主根据可信数据构造 `expected: ResumeExpected`：身份、水位、仍保留的水位帧和关联记录、当前时间及内容可用性。下例中的 `suffix` 从 `n + 1` 开始，每项是 `(u64, Event, FrameCorrelation)`。
+
+```rust
+use owlagent::stream_protocol::display::{DisplayFold, FramePosition};
+
+let snapshot = prefix.snapshot();
+let mut restored = DisplayFold::new(display.clone());
+restored.resume(snapshot, expected)?;
+for (position, frame, correlation) in suffix {
+    restored.apply(FramePosition::Durable(position), frame, &correlation)?;
+}
+```
+
+将 `restored.items()` 与不中断处理的结果对比。即使保存快照时工具尚在执行，恢复后的条目 ID、顺序、状态和内容也应一致。受众、生产者实例、处理器版本或保留策略版本不匹配时拒绝恢复。预期身份必须由宿主提供，不能从待验证的快照中读取。
+
+后继运行接续延后任务时，用 `with_prior_calls` 补入尚未答复的调用关联。`realtime` 和 `acp` 各自增加可选投影。下一步：[从宿主检查点恢复执行](./host-runs)。

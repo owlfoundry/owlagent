@@ -5,11 +5,9 @@ description: Run a first Rust Agent through the OwlAgent facade and verify the l
 
 # Getting started
 
-An `Agent` describes behavior. A Host binds a model, authority, and a Run identity each time it starts the Agent. This example uses `testing` for an in-memory model and runs without a provider account.
+Run a text agent in a new Rust binary. The `testing` feature supplies an in-memory host and model. Once Cargo has fetched dependencies, the program needs no network, credentials, or database.
 
-## Run a minimal Host
-
-Use the [workspace Rust toolchain](https://github.com/owlfoundry/owlagent/blob/main/rust-toolchain.toml) and add the facade and Tokio to a binary crate:
+## Run the offline example
 
 ```bash
 cargo new hello-owl
@@ -18,86 +16,75 @@ cargo add --git https://github.com/owlfoundry/owlagent owlagent --no-default-fea
 cargo add tokio --features rt,macros
 ```
 
-Save this as `src/main.rs`:
+Replace `src/main.rs` with this program:
 
 ```rust
-use std::sync::Arc;
-
 use owlagent::{
-    core::{Content, HistoryScope, InputId, InputKey, InputSource, LineageId, RunId, ThreadId},
+    core::{Content, InputId, InputKey, InputSource},
     harness::{
-        Agent, HarnessBuilder, RunInput,
-        composition::ModelCostPolicy,
-        run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunIdentity, RunOverrides},
+        Agent, HarnessBuilder, RunInput, composition::ModelCostPolicy,
+        testing::TestHost,
     },
-    model::{
-        CancellationToken, FinishReason, PartKind, PartValue, ProviderEvent,
-        testing::{ScriptedModel, Step},
-    },
+    model::testing::TestModel,
 };
+use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let agent: Agent<(), String> = HarnessBuilder::new("greeting")
+    let agent: Agent<(), String> = HarnessBuilder::new("hello")
         .cost_policy(ModelCostPolicy::Disabled)
         .text_output()
         .build()
         .unwrap();
-    let model = ScriptedModel::from_steps([vec![
-        Step::Emit(ProviderEvent::PartStart {
-            id: 0,
-            kind: PartKind::Text,
-        }),
-        Step::Emit(ProviderEvent::PartEnd {
-            id: 0,
-            value: Some(PartValue::Text("Hello from OwlAgent".into())),
-        }),
-        Step::Emit(ProviderEvent::Finished {
-            reason: FinishReason::Stop,
-            safe_detail: None,
-        }),
-    ]]);
-    let bindings = RunBindings::new(
-        RunIdentity {
-            history: HistoryScope {
-                thread_id: ThreadId::new("example-thread"),
-                lineage_id: LineageId::new("example-lineage"),
-            },
-            run_id: RunId::new("example-run"),
-            principal: "example-user".into(),
-        },
-        ModelBinding::new(Arc::new(model), EgressPolicy::LocalOnly),
-        Arc::new(|_, _| true),
-        CancellationToken::new(),
-    );
-    let input = RunInput {
-        key: InputKey {
-            source: InputSource::new("example"),
-            input_id: InputId::new("hello"),
-        },
-        content: vec![Content::Text("Say hello".into())],
-    };
+
+    let model = TestModel::new()
+        .custom_output("Hello from OwlAgent".into());
+    let (bindings, _) = TestHost::new(Arc::new(model)).bindings();
     let result = agent
-        .run((), input, bindings, RunOverrides::default())
+        .run((), prompt(), bindings, Default::default())
         .await
         .unwrap();
-    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
     println!("{}", result.output.unwrap());
+}
+
+fn prompt() -> RunInput {
+    RunInput {
+        key: InputKey {
+            source: InputSource::new("cli"),
+            input_id: InputId::new("greeting"),
+        },
+        content: vec![Content::Text("Say hello".into())],
+    }
 }
 ```
 
-Run `cargo run`. The program prints `Hello from OwlAgent`. `RunBindings::new` supplies the identity, model, authority callback, and cancellation token; the permissive callback applies only to this fixture. A real Host evaluates current authority for the requested operation. `Agent::run` returns the terminal result; use `Agent::stream` to consume intermediate observations.
+Run `cargo run`. Expect one line: `Hello from OwlAgent`. Change `custom_output` to change the reply. Changing the prompt alone keeps the scripted answer: this checks the run path, not model quality.
 
-## Verify the embedding boundaries
-
-Run these from an OwlAgent repository checkout:
-
-```bash
-cargo test --locked -p owlagent --no-default-features --test hosted_flow
-cargo test --locked -p owlagent --no-default-features --features full,prices,testing --test full_host
+```mermaid The test host binds a local model; the agent returns typed text.
+flowchart TD
+    H[TestHost] --> B[Run bindings]
+    B --> A[Agent::run]
+    A --> O[String]
 ```
 
-- `hosted_flow` builds with no optional features. Its Host binds a local tool, exact valuation, and a committed checkpoint with private replay bytes.
-- `full_host` exercises Local execution, object and memory bindings, Inline delegation, pricing, OpenTelemetry, AG-UI display continuation, loopback MCP, and a Host-owned CodeAct callback. It needs no provider credentials or external services.
+## Supply your own bindings
 
-Choose [features](./features), then add [Host authority and checkpoint publication](./host-runs) for your application.
+Keep `agent` and `prompt()`. Replace the fixture setup with your application's `RunIdentity`, an `Arc<dyn Model>` for an in-process model, and a current authority callback. Use a matching egress policy for network adapters.
+
+```rust
+use owlagent::{
+    harness::run::{EgressPolicy, ModelBinding, RunBindings},
+    model::CancellationToken,
+};
+
+let bindings = RunBindings::new(
+    identity,
+    ModelBinding::new(model, EgressPolicy::LocalOnly),
+    authority,
+    CancellationToken::new(),
+);
+```
+
+`TestHost` grants fixture access. In production reject unauthorized operations in `authority`, and inspect `result.outcome.disposition()` before consuming optional output. A denied run may have no text to unwrap.
+
+See [hosted_flow.rs](https://github.com/owlfoundry/owlagent/blob/main/crates/owlagent/tests/hosted_flow.rs) for a complete host with no optional features. Next: [reuse an agent](./architecture) or [pick integrations](./features).

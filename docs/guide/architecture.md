@@ -5,21 +5,42 @@ description: Follow the eight-crate dependency graph and see how OwlAgent separa
 
 # Architecture
 
-OwlAgent runs an Agent inside a Rust Host. The Harness drives one Run; the Host chooses whose work is admitted, binds authorized resources, and commits durable state. A Thread is the Host-owned conversation lineage across Runs.
+Build a definition once and start two independent runs. The base harness owns execution. The host owns identities, grants, and the storage transaction. This example reuses `prompt()` and the `testing` imports from [Getting started](./getting-started).
+
+## Freeze behavior, bind per run
+
+```rust
+let agent: Agent<(), String> = HarnessBuilder::new("repeat")
+    .cost_policy(ModelCostPolicy::Disabled)
+    .text_output()
+    .build().unwrap();
+let host = TestHost::new(Arc::new(TestModel::new()));
+for _ in 0..2 {
+    let (bindings, _) = host.bindings();
+    let result = agent.run((), prompt(), bindings, Default::default()).await.unwrap();
+    println!("{}", result.output.unwrap());
+}
+```
+
+`build()` freezes the output contract and capabilities. `bindings()` allocates fresh thread, lineage, run, and cancellation identities. Expect `Test response 0` twice; neither call reads the other's history. To continue a committed run, use [run_from](./host-runs).
+
+::: warning Definition error
+Choose exactly one cost policy, even if it is `Disabled`. Omitting it or registering two policies fails at build time, before a model can run.
+:::
 
 ## Crate dependencies
 
-Arrows point to dependencies. Dashed arrows are optional. The stream protocol depends on the Harness so display processing stays downstream of execution.
+Each arrow points to a dependency. Dashed edges require features. Labels omit the `owlagent-` prefix except for the facade.
 
-```mermaid
+```mermaid The observer depends on the harness. A host can run without a display.
 flowchart TD
-    facade[owlagent] --> core[owlagent-core]
-    facade --> model[owlagent-model]
-    facade --> storage[owlagent-storage]
-    facade --> harness[owlagent-harness]
-    facade -.-> stream[owlagent-stream-protocol]
-    facade -.-> envd[owlagent-envd-client]
-    facade -.-> prices[owlagent-prices]
+    facade[owlagent] --> core[core]
+    facade --> model[model]
+    facade --> storage[storage]
+    facade --> harness[harness]
+    facade -.-> stream[stream-protocol]
+    facade -.-> envd[envd-client]
+    facade -.-> prices[prices]
     prices --> core
     model --> core
     storage --> core
@@ -32,8 +53,6 @@ flowchart TD
     stream --> harness
 ```
 
-## Ownership boundaries
-
 | Crate                      | Responsibility                                                                       |
 | -------------------------- | ------------------------------------------------------------------------------------ |
 | `owlagent`                 | Reexports and [feature selection](./features).                                       |
@@ -45,4 +64,4 @@ flowchart TD
 | `owlagent-stream-protocol` | AG-UI 1.0 projection and detached display folding.                                   |
 | `owlagent-prices`          | Optional catalog compiler, bundled prices, and explicit refresh.                     |
 
-Start with [Host runs](./host-runs) for authority and persistence or [stream and display](./stream-and-display) for the public observation path. The [accepted specification](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) defines the complete architecture.
+Next: [check the feature graph](./features).
