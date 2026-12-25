@@ -15,8 +15,8 @@ use owlagent_model::{
     adapters::{AuthSource, EndpointPolicy, StaticApiKey, TransportLimits, openai::ModelAffinity},
     realtime::{
         CodexLiveModel, InputReceipt, LiveCall, OutputMode, Playback, RealtimeBinding,
-        RealtimeConfig, RealtimeEvent, RealtimeInput, RealtimeSession, ResponseEnd,
-        ResponseOutcome, ResultDelivery,
+        RealtimeConfig, RealtimeEvent, RealtimeInput, RealtimeResultImage, RealtimeSession,
+        RealtimeToolResult, ResponseEnd, ResponseOutcome, ResultDelivery,
     },
 };
 use serde_json::{Value, json};
@@ -1030,6 +1030,175 @@ async fn result_requires_both_ack_identifiers_and_reconnect_never_replays() {
         reconnected.close().await;
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn tool_result_authority_is_checked_at_each_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    for allowed_writes in [0, 1] {
+        let listener = listen().await;
+        let model = model(&listener, limits());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener).await;
+            ready(&mut ws).await;
+            created(&mut ws, "provider").await;
+            emit(
+                &mut ws,
+                json!({"type":"response.output_item.done","response_id":"provider","item":{
+                    "id":"function","type":"function_call","status":"completed","call_id":"call",
+                    "name":"tool","arguments":"{\"x\":42}"
+                }}),
+            )
+            .await;
+            done(&mut ws, "provider", "completed").await;
+            if allowed_writes == 1 {
+                let output = recv(&mut ws, "conversation.item.create").await;
+                assert_eq!(output["item"]["type"], "function_call_output");
+            }
+            assert!(next_text(&mut ws).await.is_none());
+        });
+        let mut session = connect(
+            &model,
+            tools_config(),
+            Arc::new(Admission::default()),
+            CancellationToken::new(),
+        )
+        .await;
+        let handle = session.handle();
+        handle
+            .create_response(binding(1), GenerationLimits::default())
+            .await
+            .unwrap();
+        let call = call_event(&mut session).await;
+        assert_eq!(outcome(&mut session).await.end, ResponseEnd::Completed);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let current = checks.clone();
+        let result = handle
+            .send_guarded_result(
+                call,
+                RealtimeToolResult {
+                    output: "one output".into(),
+                    images: vec![RealtimeResultImage {
+                        id: "s1".into(),
+                        mime: "image/jpeg".into(),
+                        bytes: Bytes::from_static(b"\x01\x02\x03"),
+                    }],
+                },
+                move || current.fetch_add(1, SeqCst) < allowed_writes,
+            )
+            .await;
+        if allowed_writes == 0 {
+            assert!(
+                matches!(result, ResultDelivery::NotSent(error) if error.code == "realtime_result_revoked")
+            );
+        } else {
+            assert!(
+                matches!(result, ResultDelivery::Unknown(evidence) if evidence.supplement_item_id.is_none())
+            );
+        }
+        assert_eq!(checks.load(SeqCst), allowed_writes + 1);
+        session.close().await;
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tool_images_follow_their_result_and_require_a_separate_ack_without_user_input() {
+    let listener = listen().await;
+    let model = model(&listener, limits());
+    let (seen, output_ack) = oneshot::channel();
+    let (send_media_ack, media_ack) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener).await;
+        ready(&mut ws).await;
+        created(&mut ws, "provider").await;
+        emit(&mut ws, json!({"type":"response.output_item.done","response_id":"provider","item":{"id":"function","type":"function_call","status":"completed","call_id":"call","name":"tool","arguments":"{\"x\":42}"}})).await;
+        done(&mut ws, "provider", "completed").await;
+        let output = recv(&mut ws, "conversation.item.create").await;
+        assert_eq!(output["item"]["type"], "function_call_output");
+        assert_eq!(output["item"]["output"], r#"{"image":"s1"}"#);
+        let supplement = recv(&mut ws, "conversation.item.create").await;
+        assert_eq!(supplement["previous_item_id"], output["item"]["id"]);
+        assert_eq!(supplement["item"]["role"], "user");
+        let content = &supplement["item"]["content"];
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("function call call")
+        );
+        assert_eq!(content[1]["text"], "Tool image ID: s1");
+        assert_eq!(content[2]["image_url"], "data:image/jpeg;base64,AQID");
+        assert_eq!(content[3]["text"], "Tool image ID: s2");
+        assert_eq!(content[4]["image_url"], "data:image/jpeg;base64,BAUG");
+        emit(
+            &mut ws,
+            json!({"type":"conversation.item.added","item":output["item"]}),
+        )
+        .await;
+        seen.send(()).unwrap();
+        media_ack.await.unwrap();
+        let ack = json!({"id":supplement["item"]["id"],"type":"message","role":"user"});
+        emit(
+            &mut ws,
+            json!({"type":"conversation.item.added","item":ack}),
+        )
+        .await;
+        emit(&mut ws, json!({"type":"conversation.item.done","item":ack})).await;
+        assert!(next_text(&mut ws).await.is_none());
+    });
+    let mut session = connect(
+        &model,
+        tools_config(),
+        Arc::new(Admission::default()),
+        CancellationToken::new(),
+    )
+    .await;
+    let handle = session.handle();
+    handle
+        .create_response(binding(1), GenerationLimits::default())
+        .await
+        .unwrap();
+    let call = call_event(&mut session).await;
+    assert_eq!(outcome(&mut session).await.end, ResponseEnd::Completed);
+    let reply = RealtimeToolResult {
+        output: r#"{"image":"s1"}"#.into(),
+        images: [("s1", b"\x01\x02\x03"), ("s2", b"\x04\x05\x06")]
+            .into_iter()
+            .map(|(id, bytes)| RealtimeResultImage {
+                id: id.into(),
+                mime: "image/jpeg".into(),
+                bytes: Bytes::from_static(bytes),
+            })
+            .collect(),
+    };
+    let mut sending = Box::pin(handle.send_result(call.clone(), reply));
+    tokio::select! {
+        result = &mut sending => panic!("tool result settled before image: {result:?}"),
+        ack = output_ack => ack.unwrap(),
+    }
+    assert!(
+        timeout(Duration::from_millis(30), &mut sending)
+            .await
+            .is_err()
+    );
+    send_media_ack.send(()).unwrap();
+    let ResultDelivery::Confirmed(evidence) = sending.await else {
+        panic!("tool image was not confirmed")
+    };
+    assert!(evidence.supplement_item_id.is_some());
+    assert!(matches!(
+        handle.send_result(call, "do not replay".into()).await,
+        ResultDelivery::NotSent(_)
+    ));
+    assert!(
+        timeout(Duration::from_millis(30), session.next())
+            .await
+            .is_err()
+    );
+    session.close().await;
+    server.await.unwrap();
 }
 
 #[tokio::test]

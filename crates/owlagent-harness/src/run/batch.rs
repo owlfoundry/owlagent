@@ -819,6 +819,12 @@ impl RunDriver {
     }
 }
 
+fn input_frozen(reply: Option<&CallReply>) -> bool {
+    matches!(reply, Some(CallReply::Return(part)) if matches!(&part.disposition,
+        CallDisposition::Failed(error) if error.code == crate::environment::INPUT_FROZEN
+            && error.effect == Some(EffectDisposition::UnknownEffect)))
+}
+
 pub(super) fn reply_policy(target: &Target) -> ReplyPolicy {
     let declaration = &target.candidate.tool.declaration;
     ReplyPolicy {
@@ -888,12 +894,10 @@ impl FunctionState {
             policy,
             evidence,
         } = completed;
-        if matches!(
+        request.observe_effect(
             evidence.disposition,
-            EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
-        ) {
-            request.mark_unknown();
-        }
+            input_frozen(evidence.reply.as_deref()),
+        );
         if let Some(reply) = evidence.reply {
             self.complete_callback(request, &policy, &reply);
         } else if policy.required {
@@ -1049,10 +1053,17 @@ impl FunctionState {
                 evidence.disposition,
                 EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
             ));
-        let reply = if unknown {
+        // The general ledger marks every unresolved disposition Unowned. The exact
+        // original completion can still prove that only the Desktop input needs
+        // Host reconciliation; an owner loss never produces this reply.
+        let recoverable_input =
+            input_frozen(evidence.reply.as_deref()) && input_frozen(Some(&reply));
+        let reply = if unknown && !recoverable_input {
             let mut failure = unresolved_effect();
             failure.effect = Some(EffectDisposition::UnknownEffect);
             self.stop(failure);
+            reply
+        } else if recoverable_input {
             reply
         } else {
             self.fold_reply(corrections, &policy, reply)

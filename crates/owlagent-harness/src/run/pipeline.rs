@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     checkpoint::EffectFrontier,
-    environment::{EnvironmentCall, EnvironmentError, ReviewedOperation},
+    environment::{ComputerCommand, EnvironmentCall, EnvironmentError, ReviewedOperation},
     failure,
     tools::{
         ApprovalReason, Assessment, DeferWhen, DeferredTarget, EffectEvidence, EffectOwner,
@@ -72,32 +72,31 @@ impl RunDriver {
         } else {
             "approval_unsupported"
         };
-        let inline_approver = live.inline_approver.as_ref().filter(|_| inline_child);
+        let computer = candidate.tool.computer_coordinates().is_some();
+        let inline_approver = live
+            .inline_approver
+            .as_ref()
+            .filter(|_| inline_child || computer);
         let local_approval = inline || inline_approver.is_some();
         let call = &outer.key;
         let scope = target_scope(target);
-        #[cfg(feature = "realtime")]
-        let scope = if candidate.tool.is_desktop_batch() {
-            let Some(desktop) = &live.realtime_desktop else {
-                return Ok(PreparedCall::Reply(failed_error(
-                    call,
-                    super::realtime::desktop_failure(crate::realtime::DesktopError::FrameRequired),
-                )));
-            };
-            desktop.basis.effect_target(scope.surface)
-        } else {
-            scope
-        };
-        let passive = || passive_authority(live, target, &scope);
-        if target.permission == PermissionMode::Deny || !passive() {
+        if target.permission == PermissionMode::Deny
+            || !(if computer {
+                passive_grant(live, target)
+            } else {
+                passive_authority(live, target, &scope)
+            })
+        {
             return Ok(denied(call, "tool_permission_denied"));
         }
         #[cfg(feature = "otel")]
         if let Some(tool) = tool {
             tool.tool(&target.identity, candidate.owner.as_str(), None);
         }
-        #[cfg(feature = "realtime")]
-        if candidate.tool.is_desktop_batch() && target.permission == PermissionMode::Ask {
+        if computer
+            && ((target.permission == PermissionMode::Ask && !local_approval)
+                || candidate.tool.declaration.defer)
+        {
             return Ok(denied(call, "approval_unsupported"));
         }
         if target.permission == PermissionMode::Ask
@@ -118,6 +117,15 @@ impl RunDriver {
             || scope.clone(),
             |environment| environment.target(target.identity.clone()),
         );
+        let accessibility_method = environment
+            .as_ref()
+            .and_then(ReviewedOperation::accessibility_action)
+            .map(crate::environment::Action::name);
+        let method = accessibility_method.unwrap_or(candidate.tool.declaration.name.as_str());
+        let passive = || passive_effect(live, target, &scope, method);
+        if computer && !passive() {
+            return Ok(denied(call, "tool_permission_denied"));
+        }
         if target.permission == PermissionMode::Ask && !browser && !local_approval {
             return self
                 .prepare_approval(
@@ -186,7 +194,12 @@ impl RunDriver {
             }
         }
         // The only call to the local schema/typed decoder. `bind` carries that instance of A.
-        let Ok(validated) = validate_local(live, target, requested.clone()) else {
+        let effective = environment
+            .as_ref()
+            .and_then(ReviewedOperation::computer_arguments)
+            .unwrap_or(&requested)
+            .clone();
+        let Ok(validated) = validate_local(live, target, effective) else {
             return Ok(PreparedCall::Correct);
         };
         let effective_deferral = (inline_call && requested != validated.effective)
@@ -264,8 +277,7 @@ impl RunDriver {
             }
         }
         if let Some(reason) = approval.filter(|_| !browser && !local_approval) {
-            #[cfg(feature = "realtime")]
-            if candidate.tool.is_desktop_batch() {
+            if computer {
                 return Ok(denied(call, "approval_unsupported"));
             }
             return self
@@ -523,7 +535,9 @@ impl RunDriver {
         #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Result<ReviewDecision, SafeFailure> {
         let arguments = match environment {
-            Some(environment) => environment.review_operands(target.candidate.tool.shell_review()),
+            Some(environment) => {
+                environment.review_operands(requested, target.candidate.tool.shell_review())
+            }
             None => Some((target.candidate.tool.redact)(requested)),
         };
         let risk = if let Some(arguments) = arguments {
@@ -724,12 +738,16 @@ pub(super) fn target_scope(target: &Target) -> EffectTarget {
 }
 
 pub(super) fn passive_authority(live: &LiveRun, target: &Target, scope: &EffectTarget) -> bool {
+    passive_effect(live, target, scope, &target.candidate.tool.declaration.name)
+}
+
+fn passive_effect(live: &LiveRun, target: &Target, scope: &EffectTarget, method: &str) -> bool {
     passive_grant(live, target)
         && (live.authority)(
             &live.identity,
             RunUse::Effect {
                 target: scope,
-                method: &target.candidate.tool.declaration.name,
+                method,
                 execution: None,
             },
         )
@@ -790,13 +808,35 @@ pub(super) fn review_environment(
             .map(Some)
             .map_err(|error| error.safe());
     }
-    let Some(action) = target.candidate.tool.environment_action() else {
+    let action = target.candidate.tool.environment_action();
+    let facet = target.candidate.tool.accessibility_facet();
+    if action.is_none() && facet.is_none() {
         return Ok(None);
-    };
+    }
     let environment = live
         .environment_for(&target.candidate.owner)
         .ok_or_else(|| EnvironmentError::Denied.safe())?;
-    EnvironmentCall::decode(action, arguments)
+    if let Some(coordinates) = target.candidate.tool.computer_coordinates() {
+        #[cfg(feature = "realtime")]
+        if live.realtime_fence.is_some() && live.realtime_desktop.is_none() {
+            return Err(EnvironmentError::Denied.safe());
+        }
+        let command = if let Some(facet) = facet {
+            ComputerCommand::Accessibility(facet)
+        } else {
+            ComputerCommand::Atomic(action.expect("registered Computer action"))
+        };
+        return EnvironmentCall::computer(
+            command,
+            arguments,
+            coordinates,
+            environment,
+            #[cfg(feature = "realtime")]
+            live.realtime_desktop.as_ref(),
+        )
+        .map(Some);
+    }
+    EnvironmentCall::decode(action.expect("ordinary Environment action"), arguments)
         .and_then(|call| call.review(environment))
         .map(Some)
         .map_err(|error| error.safe())
@@ -820,6 +860,10 @@ pub(super) fn validate_local(
     arguments: Value,
 ) -> Result<ValidatedInvocation, SafeFailure> {
     let tool = &target.candidate.tool;
+    #[cfg(feature = "realtime")]
+    if tool.is_live_overlay() {
+        return super::realtime::validate_overlay(live, target, arguments);
+    }
     #[cfg(feature = "mcp")]
     if let Some(registration) = tool.mcp() {
         return registration.validate(arguments);
@@ -831,9 +875,9 @@ pub(super) fn validate_local(
             .validate(&arguments)
             .map_err(crate::capability::browser::browser_failure)?;
     }
-    let adapter = tool.environment_action().is_some() || tool.is_browser();
-    #[cfg(feature = "realtime")]
-    let adapter = adapter || tool.is_desktop_batch();
+    let adapter = tool.environment_action().is_some()
+        || tool.accessibility_facet().is_some()
+        || tool.is_browser();
     if adapter {
         // Trusted adapters consume the effective arguments without a generic tool binder.
         return Ok(ValidatedInvocation {
@@ -913,28 +957,9 @@ pub(super) fn bind_invocation(
     let candidate = &target.candidate;
     let d = &candidate.tool.declaration;
     let call = &outer.key;
-    #[cfg(feature = "realtime")]
-    let desktop = if candidate.tool.is_desktop_batch() {
-        let Some(desktop) = live.realtime_desktop.clone() else {
-            return denied(call, "desktop_frame_required");
-        };
-        let Ok(batch) =
-            serde_json::from_value::<crate::realtime::InputBatch>(validated.effective.clone())
-        else {
-            return PreparedCall::Correct;
-        };
-        Some((desktop, batch))
-    } else {
-        None
-    };
     let operands = match &environment {
-        Some(environment) => json!(environment.evidence),
+        Some(environment) => environment.effect_operands(),
         None => validated.effective,
-    };
-    #[cfg(feature = "realtime")]
-    let operands = match &desktop {
-        Some((desktop, _)) => desktop.basis.effect_operands(&operands),
-        None => operands,
     };
     let effect = EffectFrontier {
         owner: EffectOwner::Tool {
@@ -944,7 +969,10 @@ pub(super) fn bind_invocation(
         target: environment.as_ref().map_or(scope, |environment| {
             environment.target(target.identity.clone())
         }),
-        method: d.name.clone(),
+        method: environment
+            .as_ref()
+            .and_then(ReviewedOperation::accessibility_action)
+            .map_or_else(|| d.name.clone(), |action| action.name().to_owned()),
         operands: Arc::new(operands),
         proposal: Arc::new(json!({ "outer": outer, "requested": requested })),
         decision: Arc::new(
@@ -992,9 +1020,19 @@ pub(super) fn bind_invocation(
     let cleanup = environment
         .as_ref()
         .map(|(_, invocation)| invocation.clone());
+    let computer_mutation = environment
+        .as_ref()
+        .is_some_and(|(operation, _)| operation.is_computer_mutation());
+    #[cfg(feature = "realtime")]
+    let input_queue = environment
+        .as_ref()
+        .and_then(|(operation, _)| operation.computer_input_queue());
+    #[cfg(not(feature = "realtime"))]
+    let input_queue = None;
     let current_authorization = authorize.clone();
     let environment_check = environment
         .as_ref()
+        .filter(|_| !computer_mutation)
         .map(|(environment, invocation)| environment.dispatch_check(invocation.clone()));
     #[cfg(feature = "browser")]
     let browser_wait = validated
@@ -1020,6 +1058,7 @@ pub(super) fn bind_invocation(
                     move |DispatchContext {
                               effect,
                               cancellation,
+                              desktop,
                               ..
                           }| {
                         // Pin (or recheck a reserved shell) synchronously at the send boundary.
@@ -1028,6 +1067,7 @@ pub(super) fn bind_invocation(
                             effect.owner.execution().is_some(),
                             cancellation,
                             effect.operation.clone(),
+                            desktop,
                             move || {
                                 current_authorization()
                                     && environment_authority(
@@ -1036,7 +1076,9 @@ pub(super) fn bind_invocation(
                                     )
                             },
                         );
-                        Box::pin(async move { result(call, completion.await, &encoded) })
+                        Box::pin(async move {
+                            result(call, completion.await, &encoded, computer_mutation)
+                        })
                     },
                 );
                 return Ok(dispatch);
@@ -1069,29 +1111,7 @@ pub(super) fn bind_invocation(
                                     max_result_bytes,
                                 ),
                                 &encoded,
-                            )
-                        })
-                            as owlagent_model::ModelFuture<'static, EffectEvidence>
-                    },
-                ) as Dispatch);
-            }
-            #[cfg(feature = "realtime")]
-            if let Some((desktop, batch)) = desktop {
-                return Ok(Box::new(
-                    move |DispatchContext {
-                              cancellation,
-                              effect,
-                              ..
-                          }| {
-                        let authorize = Arc::new(move || {
-                            current_authorization()
-                                && environment_authority(&environment_caller, effect.as_run_use())
-                        });
-                        Box::pin(async move {
-                            result(
-                                call,
-                                desktop.invoke(batch, cancellation, authorize).await,
-                                &encoded,
+                                false,
                             )
                         })
                             as owlagent_model::ModelFuture<'static, EffectEvidence>
@@ -1154,12 +1174,16 @@ pub(super) fn bind_invocation(
                 .ok_or_else(crate::tools::registration::validation_failure)?;
             let execute = bind(&encoded)?;
             Ok(Box::new(move |DispatchContext { cancellation, .. }| {
-                Box::pin(async move { result(call, execute(cancellation).await, &encoded) })
+                Box::pin(async move { result(call, execute(cancellation).await, &encoded, false) })
                     as owlagent_model::ModelFuture<'static, EffectEvidence>
             }) as Dispatch)
         }) as owlagent_model::ModelFuture<'static, Result<Dispatch, SafeFailure>>
     });
-    let supervision = EffectSupervision::Ordinary;
+    let supervision = if computer_mutation {
+        EffectSupervision::ComputerMutation(input_queue)
+    } else {
+        EffectSupervision::Ordinary
+    };
     #[cfg(feature = "mcp")]
     let supervision = if mcp_supervised {
         EffectSupervision::Mcp
@@ -1284,7 +1308,12 @@ fn result_annotations(result: &ToolResult) -> BTreeMap<String, Value> {
     }
 }
 
-fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> EffectEvidence {
+fn result(
+    call: CallKey,
+    result: ToolResult,
+    encoded: &EncodedObjects,
+    desktop_owner: bool,
+) -> EffectEvidence {
     let succeeded = EffectDisposition::Terminal {
         outcome: TerminalEffectOutcome::Succeeded,
     };
@@ -1341,8 +1370,11 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
             (succeeded, CallDisposition::Failed(error), Vec::new())
         }
         ToolResult::Partial(error, content) => (
-            EffectDisposition::Terminal {
-                outcome: TerminalEffectOutcome::Failed,
+            match error.effect {
+                Some(effect @ EffectDisposition::Terminal { .. }) => effect,
+                _ => EffectDisposition::Terminal {
+                    outcome: TerminalEffectOutcome::Failed,
+                },
             },
             CallDisposition::Failed(error),
             if encoded.permits_disclosure(&content) {
@@ -1352,7 +1384,9 @@ fn result(call: CallKey, result: ToolResult, encoded: &EncodedObjects) -> Effect
             },
         ),
         ToolResult::Failed(error) => match error.effect {
-            Some(EffectDisposition::Dispatched | EffectDisposition::UnknownEffect) => {
+            Some(EffectDisposition::Dispatched | EffectDisposition::UnknownEffect)
+                if !desktop_owner || error.code != crate::environment::INPUT_FROZEN =>
+            {
                 return EffectEvidence::operation(EffectDisposition::UnknownEffect);
             }
             _ => (

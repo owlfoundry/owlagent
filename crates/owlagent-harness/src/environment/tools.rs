@@ -25,6 +25,8 @@ use super::{
     FileEntry, FileOperation, FileRequest, FileResponse, PortRequest, ProcessControl,
     ProcessResult, Result, Selector, ShellRequest, TargetEvidence,
     catalog::{Pinned, Route},
+    computer::{self, ComputerOperation},
+    desktop::CoordinateSpace,
     files::page_limit,
     shell::ProcessOperation,
 };
@@ -101,6 +103,7 @@ impl Capability for EnvironmentTools {
             let tools = Action::ALL
                 .iter()
                 .copied()
+                .filter(|action| !action.is_computer())
                 .filter(|action| match action {
                     Action::CopySource => false,
                     Action::CopyDestination => has(Action::CopySource) && has(*action),
@@ -356,10 +359,7 @@ fn schema(action: Action) -> Schema {
                 &[],
             ),
             Action::CopySource => ("Unavailable as a standalone action.", &[], &[]),
-            #[cfg(feature = "realtime")]
-            Action::DesktopObserve | Action::DesktopPointer | Action::DesktopKeyboard => {
-                unreachable!("desktop actions are not EnvironmentTools")
-            }
+            _ => unreachable!("computer actions are registered separately"),
         };
     let name = if action == Action::CopyDestination {
         "file_copy"
@@ -625,6 +625,7 @@ pub(crate) struct EnvironmentCall {
 }
 
 enum Operation {
+    Computer(Box<ComputerOperation>),
     File(FileOperation),
     Import(
         crate::capability::objects::ObjectImport,
@@ -643,6 +644,140 @@ enum Operation {
 }
 
 impl EnvironmentCall {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bind all operands and grants before resolving desktop readiness"
+    )]
+    pub(crate) fn computer(
+        command: computer::ComputerCommand,
+        arguments: &Value,
+        coordinates: CoordinateSpace,
+        view: Environment,
+        #[cfg(feature = "realtime")] control: Option<&crate::realtime::desktop::ControlScope>,
+    ) -> std::result::Result<ReviewedOperation, SafeFailure> {
+        let (action, decoded, access_mount, required) = match command {
+            computer::ComputerCommand::Atomic(action) => (
+                action,
+                computer::decode(action, arguments)?,
+                None,
+                Vec::new(),
+            ),
+            computer::ComputerCommand::Accessibility(facet) => {
+                let prepared = super::accessibility::prepare(facet, arguments, &view.computers.1)?;
+                let action = prepared.action();
+                let mount = prepared.mount;
+                let required = prepared.required.clone();
+                let decoded = computer::DecodedComputer {
+                    alias: prepared.alias.clone(),
+                    reference: prepared.observation.clone(),
+                    task: computer::ComputerTask::Accessibility(prepared),
+                    effective: arguments.clone(),
+                };
+                (action, decoded, mount, required)
+            }
+        };
+        #[cfg(feature = "realtime")]
+        let live_anchor = control.is_some() && decoded.reference.as_deref() == Some("live");
+        #[cfg(not(feature = "realtime"))]
+        let live_anchor = false;
+        let reference = decoded
+            .reference
+            .as_deref()
+            .filter(|_| !live_anchor)
+            .map(|id| view.computers.get(id))
+            .transpose()
+            .map_err(|error| error.safe())?;
+        if let Some(reference) = &reference
+            && (access_mount.is_some_and(|mount| mount != reference.mount)
+                || decoded
+                    .alias
+                    .as_ref()
+                    .is_some_and(|alias| *alias != reference.alias))
+        {
+            return Err(EnvironmentError::Stale.safe());
+        }
+        let expected = reference
+            .as_ref()
+            .map(|reference| reference.mount)
+            .or(access_mount);
+        let selector = Selector {
+            alias: reference
+                .as_ref()
+                .map(|reference| reference.alias.clone())
+                .or(decoded.alias.clone()),
+            ..Selector::default()
+        };
+        #[cfg(feature = "realtime")]
+        let (decoded, selector, expected, coordinates, live) = if let Some(control) = control {
+            let mut decoded = decoded;
+            let share = control
+                .share
+                .as_ref()
+                .ok_or_else(|| EnvironmentError::Denied.safe())?;
+            let scoped = view
+                .desktop_selector(share.mount)
+                .map_err(|error| error.safe())?;
+            if expected.is_some_and(|mount| mount != share.mount)
+                || selector.alias.is_some() && selector.alias != scoped.alias
+                || reference.as_ref().is_some_and(|reference| {
+                    reference.stamp != Some(control.stamp)
+                        || reference.anchor.target_id != share.display
+                })
+            {
+                return Err(EnvironmentError::Stale.safe());
+            }
+            control
+                .check(action, live_anchor)
+                .map_err(crate::run::realtime::desktop_failure)?;
+            for action in &required {
+                control
+                    .check(*action, false)
+                    .map_err(crate::run::realtime::desktop_failure)?;
+            }
+            if let computer::ComputerTask::Observe { target, .. } = &mut decoded.task {
+                if target
+                    .as_ref()
+                    .is_some_and(|target| target != &share.display)
+                {
+                    return Err(EnvironmentError::Denied.safe());
+                }
+                *target = Some(share.display.clone());
+                decoded.effective["target_id"] = json!(share.display);
+            }
+            (
+                decoded,
+                scoped,
+                Some(share.mount),
+                CoordinateSpace::Normalized1000,
+                Some(computer::LiveComputerOperation {
+                    control: control.clone(),
+                    live_anchor,
+                }),
+            )
+        } else {
+            (decoded, selector, expected, coordinates, None)
+        };
+        let operation = Operation::Computer(Box::new(ComputerOperation {
+            task: decoded.task,
+            reference,
+            coordinates,
+            scope: view.computers.clone(),
+            #[cfg(feature = "realtime")]
+            live,
+        }));
+        Self {
+            action,
+            roles: std::iter::once(action)
+                .chain(required)
+                .map(|action| (action, selector.clone()))
+                .collect(),
+            operation,
+            parameters: decoded.effective,
+        }
+        .review_checked(view, expected)
+        .map_err(|error| error.safe())
+    }
+
     pub(crate) fn program(selector: Selector, limit: usize) -> Self {
         Self {
             action: Action::Read,
@@ -1167,6 +1302,21 @@ impl ReviewedOperation {
         Ok(())
     }
 
+    pub(crate) fn is_computer_mutation(&self) -> bool {
+        matches!(self.operation, Operation::Computer(_)) && self.roles[0].0.is_computer_mutation()
+    }
+
+    #[cfg(feature = "realtime")]
+    pub(crate) fn computer_input_queue(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        if let Operation::Computer(computer) = &self.operation {
+            return computer
+                .live
+                .as_ref()
+                .map(|live| live.control.input_queue());
+        }
+        None
+    }
+
     pub(crate) fn dispatch_check(
         &self,
         invocation: EnvironmentInvocation,
@@ -1225,8 +1375,31 @@ impl ReviewedOperation {
         operands
     }
 
+    pub(crate) fn effect_operands(&self) -> Value {
+        let evidence = json!(self.evidence);
+        #[cfg(feature = "realtime")]
+        if let Operation::Computer(operation) = &self.operation
+            && let Some(live) = &operation.live
+        {
+            return json!({"environment":evidence,"desktop": live.control.evidence(live.live_anchor)});
+        }
+        evidence
+    }
+
+    pub(crate) fn accessibility_action(&self) -> Option<Action> {
+        self.evidence
+            .action
+            .accessibility_method()
+            .map(|_| self.evidence.action)
+    }
+
+    pub(crate) fn computer_arguments(&self) -> Option<&Value> {
+        matches!(&self.operation, Operation::Computer(_)).then_some(&self.evidence.parameters)
+    }
+
     pub(crate) fn review_operands(
         &self,
+        requested: &Value,
         shell_review: Option<&ShellReviewProjection>,
     ) -> Option<Value> {
         let mut arguments = self.native_operands();
@@ -1239,18 +1412,33 @@ impl ReviewedOperation {
             return Some(arguments);
         }
         let private: &[&str] = match self.evidence.action {
-            Action::Write | Action::Input => &["text"],
+            Action::Write
+            | Action::Input
+            | Action::ComputerTypeText
+            | Action::ComputerWriteClipboard => &["text"],
+            Action::ComputerPressKeys => &["keys"],
             Action::Patch => &["old", "new"],
             Action::Search => &["literal"],
             _ => &[],
         };
-        arguments["parameters"] = match self.evidence.parameters.as_object() {
+        let parameters = if matches!(&self.operation, Operation::Computer(_)) {
+            requested
+        } else {
+            &self.evidence.parameters
+        };
+        arguments["parameters"] = match parameters.as_object() {
             Some(parameters) => Value::Object(
                 parameters
                     .iter()
                     .map(|(key, value)| {
-                        let projected = if private.contains(&key.as_str()) {
-                            json!({"bytes": value.as_str().map_or(0, str::len)})
+                        let projected = if key == "request" && self.accessibility_action().is_some_and(Action::is_computer_mutation) {
+                            super::accessibility::review_request(value)
+                        } else if private.contains(&key.as_str()) {
+                            if let Some(items) = value.as_array() {
+                                json!({"bytes": items.iter().filter_map(Value::as_str).map(str::len).sum::<usize>(), "count": items.len()})
+                            } else {
+                                json!({"bytes": value.as_str().map_or(0, str::len)})
+                            }
                         } else {
                             value.clone()
                         };
@@ -1258,7 +1446,7 @@ impl ReviewedOperation {
                     })
                     .collect(),
             ),
-            None => self.evidence.parameters.clone(),
+            None => parameters.clone(),
         };
         Some(arguments)
     }
@@ -1381,6 +1569,7 @@ impl EnvironmentInvocation {
         runtime: bool,
         cancel: CancellationToken,
         operation_id: OperationId,
+        desktop: Option<super::desktop::InputPermit>,
         authority: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ModelFuture<'static, ToolResult> {
         let mut state = self.0.lock().expect("environment invocation");
@@ -1406,13 +1595,16 @@ impl EnvironmentInvocation {
         call.effect = Some((operation_id, Box::new(authority)));
         let (send, receive) = oneshot::channel();
         state.pending.operation = Some(state.executor.spawn(async move {
-            let result = if matches!(&call.operation, Operation::Import(..)) {
-                call.run_import(cancel).await
-            } else {
-                match call.run(cancel).await {
+            let result = match &call.operation {
+                Operation::Import(..) => call.run_import(cancel).await,
+                Operation::Computer(_) => call
+                    .run_computer(cancel, desktop)
+                    .await
+                    .unwrap_or_else(ToolResult::Failed),
+                _ => match call.run(cancel).await {
                     Ok(value) => ToolResult::Succeeded(content(&value)),
                     Err(error) => ToolResult::Failed(error.safe()),
-                }
+                },
             };
             let _ = send.send(result);
         }));
@@ -1576,6 +1768,33 @@ impl PinnedCall {
         Ok(bytes)
     }
 
+    async fn run_computer(
+        self,
+        cancel: CancellationToken,
+        desktop: Option<super::desktop::InputPermit>,
+    ) -> std::result::Result<ToolResult, SafeFailure> {
+        let Operation::Computer(computer) = self.operation else {
+            unreachable!()
+        };
+        let (operation, authority) = self.effect.expect("owned computer operation");
+        let view = self.view.clone();
+        let check = self.pinned.clone();
+        let cancellation = cancel.clone();
+        computer
+            .run(
+                self.view,
+                self.pinned,
+                operation,
+                cancel,
+                desktop,
+                move || {
+                    super::provider::check_effect(&cancellation, &authority)?;
+                    view.commit_computer(&check, || Ok(()))
+                },
+            )
+            .await
+    }
+
     async fn run_import(self, cancel: CancellationToken) -> ToolResult {
         let Operation::Import(import, args) = self.operation else {
             unreachable!()
@@ -1656,7 +1875,9 @@ impl PinnedCall {
             authorized: &*authorize,
         };
         match self.operation {
-            Operation::Import(..) => unreachable!("imports use the typed adapter"),
+            Operation::Import(..) | Operation::Computer(_) => {
+                unreachable!("typed adapters run before value projection")
+            }
             Operation::File(operation) => {
                 let response = execution
                     .files_for_owned(

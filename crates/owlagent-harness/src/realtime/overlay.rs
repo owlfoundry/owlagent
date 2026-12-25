@@ -73,7 +73,7 @@ impl OverlayItem {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayUpdate {
     pub items: Vec<OverlayItem>,

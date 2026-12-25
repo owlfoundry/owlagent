@@ -6,8 +6,8 @@ mod overlay;
 pub use crate::run::realtime::{LiveHandle, LiveOutput, LiveSession};
 
 pub use desktop::{
-    ComputerBatch, DesktopController, DesktopGrant, DesktopMode, DesktopShare, FrameDelivery,
-    InputBatch, InputReportSubscription, InputStep, LiveDesktopConfig,
+    DesktopController, DesktopGrant, DesktopMode, DesktopShare, FrameDelivery,
+    InputReportSubscription, InputSettlement, LiveDesktopConfig,
 };
 pub use overlay::{
     OverlayCapability, OverlayItem, OverlaySnapshot, OverlaySubscription, OverlayTarget,

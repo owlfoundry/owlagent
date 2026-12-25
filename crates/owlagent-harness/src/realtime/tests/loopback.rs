@@ -16,13 +16,13 @@ use owlagent_model::{
     NewGenerationReason, Support,
     adapters::{EndpointPolicy, StaticApiKey, TransportLimits},
     realtime::CodexLiveModel,
-    testing::ScriptedModel,
+    testing::{ScriptedModel, Step},
 };
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, oneshot},
-    time::{advance, timeout},
+    time::timeout,
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
@@ -30,11 +30,14 @@ use crate::{
     HarnessBuilder,
     capability::{Capability, CapabilityId},
     composition::{ModelCostPolicy, OutputContract},
-    environment::desktop::DesktopFrame,
+    environment::{
+        Action, ComputerTools,
+        desktop::{DesktopFrame, FrameGeometry, NativeGeometry},
+    },
     failure,
     realtime::{
-        ComputerBatch, DesktopController, DesktopMode, LiveDesktopConfig, LiveHandle, LiveSession,
-        OverlayItem, OverlayUpdate, Point,
+        DesktopController, DesktopMode, InputSettlement, LiveDesktopConfig, LiveHandle,
+        LiveSession, OverlayItem, OverlayUpdate, Point,
     },
     run::{
         AgentContext, AttemptFacts, ContextContribution, HarnessRunEvent, HarnessRunResult,
@@ -69,6 +72,22 @@ fn live_with(
     configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
     bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
 ) -> (TestHost, CancellationToken, LiveSession<String>) {
+    let (host, cancel, session, _) = live_script(listener, desktop, configure, bind, Vec::new());
+    (host, cancel, session)
+}
+
+fn live_script(
+    listener: &TcpListener,
+    desktop: LiveDesktopConfig,
+    configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
+    bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
+    review_steps: Vec<Vec<Step>>,
+) -> (
+    TestHost,
+    CancellationToken,
+    LiveSession<String>,
+    Arc<ScriptedModel>,
+) {
     let profile = ModelProfile {
         route: ModelRoute {
             model_id: "live-fixture".into(),
@@ -86,6 +105,8 @@ fn live_with(
         capabilities: ModelCapabilities {
             duplex: Support::Yes,
             function_tools: Support::Yes,
+            instruction_roles: Some(["system".into(), "developer".into()].into()),
+            in_memory: Support::Yes,
             media_bytes: Support::Yes,
             image_mime: Some(["image/jpeg".into()].into()),
             ..ModelCapabilities::default()
@@ -107,11 +128,10 @@ fn live_with(
     )
     .unwrap();
     let execution = Arc::new(TestExecution::default());
-    let host = TestHost::new(Arc::new(
-        ScriptedModel::from_steps([]).with_profile(profile),
-    ))
-    .with_local_network()
-    .with_execution(execution.clone(), true);
+    let script = Arc::new(ScriptedModel::from_steps(review_steps).with_profile(profile));
+    let host = TestHost::new(script.clone())
+        .with_local_network()
+        .with_execution(execution.clone(), true);
     let agent = configure(
         HarnessBuilder::new("realtime-loopback")
             .default_dependencies(|| ())
@@ -139,7 +159,7 @@ fn live_with(
         Arc::new(model),
         Some(desktop),
     );
-    (host, cancellation, session)
+    (host, cancellation, session, script)
 }
 
 fn write_tool(invoked: Arc<AtomicUsize>) -> Tool<()> {
@@ -333,6 +353,14 @@ impl NativeSession {
         configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
         bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
     ) -> Self {
+        Self::new_with_script(configure, bind, Vec::new()).await.0
+    }
+
+    async fn new_with_script(
+        configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
+        bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
+        review_steps: Vec<Vec<Step>>,
+    ) -> (Self, Arc<ScriptedModel>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let NativeFixture {
             provider,
@@ -340,27 +368,31 @@ impl NativeSession {
             share,
             catalog,
         } = NativeFixture::new();
-        let (_, cancel, session) = live_with(
+        let (_, cancel, session, script) = live_script(
             &listener,
             LiveDesktopConfig::new(DesktopMode::Control).native_share(share, Arc::new(|_, _| true)),
-            configure,
+            |builder| configure(builder.capability(Arc::new(ComputerTools::default()))),
             move |bindings, execution| bind(bindings.with_environment(catalog).0, execution),
+            review_steps,
         );
         let handle = session.handle();
         let desktop = handle.desktop().unwrap();
         let terminal = tokio::spawn(terminal(session));
         let (peer, config) = handshake(&listener).await;
-        assert!(names(&config).any(|name| name == "computer_batch"));
+        assert!(names(&config).any(|name| name == "computer_click"));
         handle.ready().await.unwrap();
-        Self {
-            peer,
-            handle,
-            desktop,
-            cancel,
-            terminal,
-            native: provider,
-            frames,
-        }
+        (
+            Self {
+                peer,
+                handle,
+                desktop,
+                cancel,
+                terminal,
+                native: provider,
+                frames,
+            },
+            script,
+        )
     }
 
     async fn frame(&mut self, marker: u8) {
@@ -374,12 +406,18 @@ impl NativeSession {
             .unwrap();
         ack_image(&mut self.peer).await;
         // Peer writes are not acceptance. Wait for the harness's acknowledged trusted basis.
-        eventually(|| self.desktop.response_basis().1.is_some()).await;
+        eventually(|| {
+            self.desktop
+                .scope()
+                .check(Action::ComputerClick, true)
+                .is_ok()
+        })
+        .await;
     }
 
-    async fn propose(&mut self, tag: &str, batch: &Value) {
+    async fn propose(&mut self, tag: &str, arguments: &Value) {
         begin(&self.handle, &mut self.peer, tag).await;
-        call(&mut self.peer, tag, "computer_batch", batch).await;
+        call(&mut self.peer, tag, "computer_click", arguments).await;
     }
 
     async fn done(&mut self, tag: &str) -> String {
@@ -455,8 +493,18 @@ async fn result(peer: &mut Peer, tag: &str) -> String {
     output["item"]["output"].as_str().unwrap().to_owned()
 }
 
-fn clicks(count: usize) -> Value {
-    json!({"observation_id":"live", "steps": vec![json!({"type":"click","at":{"x":500,"y":500}}); count]})
+fn click() -> Value {
+    json!({"observation_id":"live","point":{"x":500,"y":500}})
+}
+
+fn move_display(native: &Native, offset: i32) {
+    let mut geometry = native.geometry.lock().unwrap();
+    geometry.evidence = FrameGeometry::Native {
+        geometry: NativeGeometry {
+            origin: [-500 + offset, 10],
+            extent: [2000, 1000],
+        },
+    };
 }
 
 #[tokio::test]
@@ -469,8 +517,8 @@ async fn response_cannot_borrow_new_geometry_or_promote_an_untrusted_frame() {
             live.desktop.offer_frame(jpeg(1), 20, 10).unwrap();
             ack_image(&mut live.peer).await;
         }
-        live.propose("old", &clicks(1)).await;
-        live.native.geometry.lock().unwrap().origin[0] += 120;
+        live.propose("old", &click()).await;
+        move_display(&live.native, 120);
         live.frame(2).await;
         let failure = live.done("old").await;
         assert!(
@@ -491,16 +539,20 @@ async fn response_cannot_borrow_new_geometry_or_promote_an_untrusted_frame() {
 async fn geometry_epoch_does_not_revive_but_same_geometry_refresh_is_compatible() {
     let mut live = NativeSession::new(|builder| builder, |bindings, _| bindings).await;
     live.frame(1).await;
-    live.propose("old", &clicks(1)).await;
-    live.native.geometry.lock().unwrap().origin[0] += 120;
+    live.propose("old", &click()).await;
+    move_display(&live.native, 120);
     live.frame(2).await;
-    live.native.geometry.lock().unwrap().origin[0] -= 120;
+    move_display(&live.native, 0);
     live.frame(3).await;
     assert!(live.done("old").await.contains("stale_mount"));
     assert!(live.native.dispatched.lock().unwrap().is_empty());
-    live.propose("current", &clicks(1)).await;
+    live.propose("current", &click()).await;
     live.frame(4).await;
-    assert!(live.done("current").await.contains("\"completed_steps\":1"));
+    assert!(
+        live.done("current")
+            .await
+            .contains("\"input_cleanup_complete\":true")
+    );
     assert_eq!(*live.native.dispatched.lock().unwrap(), [(10, 5)]);
     live.close().await;
 }
@@ -522,7 +574,7 @@ async fn reached(barrier: &Semaphore) {
         .forget();
 }
 
-async fn wait_report(desktop: &DesktopController) -> ComputerBatch {
+async fn wait_report(desktop: &DesktopController) -> InputSettlement {
     let mut reports = desktop.subscribe_input_reports();
     if let Some(report) = reports.latest() {
         return report;
@@ -534,7 +586,7 @@ async fn wait_report(desktop: &DesktopController) -> ComputerBatch {
 }
 
 #[tokio::test]
-async fn peer_eof_fences_the_remaining_steps_before_draining_native_cleanup() {
+async fn peer_eof_fences_a_waiting_input_before_its_permit() {
     let mut live = NativeSession::new(|builder| builder, |bindings, _| bindings).await;
     live.frame(1).await;
     let target = live.desktop.target();
@@ -544,10 +596,9 @@ async fn peer_eof_fences_the_remaining_steps_before_draining_native_cleanup() {
         .overlay_set(target, overlay_point())
         .unwrap();
     assert_eq!(overlays.changed().await.unwrap().items.len(), 1);
-    // Step 1 completes, then step 2 enters the provider but has not committed a send.
-    live.native.hold_before_step.store(2, SeqCst);
-    live.propose("batch", &clicks(4)).await;
-    finish_named(&mut live.peer, "batch").await;
+    live.native.hold_before_step.store(1, SeqCst);
+    live.propose("waiting", &click()).await;
+    finish_named(&mut live.peer, "waiting").await;
     reached(&live.native.before_step).await;
     drop(live.peer);
     assert_eq!(
@@ -558,24 +609,11 @@ async fn peer_eof_fences_the_remaining_steps_before_draining_native_cleanup() {
             .items,
         []
     );
-    assert_eq!(
-        live.desktop.overlay().overlay_set(target, overlay_point()),
-        Err(crate::realtime::DesktopError::Closed)
-    );
     live.native.release.add_permits(1);
     let report = wait_report(&live.desktop).await;
-    assert_eq!(
-        (
-            report.completed_steps,
-            report.stopped_before_step,
-            report.uncertain_step,
-            report.input_cleanup_complete
-        ),
-        (1, Some(1), None, true)
-    );
-    assert_eq!(*live.native.dispatched.lock().unwrap(), [(10, 5)]);
-    assert_eq!(live.native.cleanups.load(SeqCst), 1);
-    assert_eq!(live.native.step_attempts.load(SeqCst), 2);
+    assert_eq!(report.effect, EffectDisposition::NotDispatched);
+    assert!(live.native.dispatched.lock().unwrap().is_empty());
+    assert_eq!(live.native.cleanups.load(SeqCst), 0);
     assert!(matches!(
         live.terminal.await.unwrap().outcome.disposition(),
         RunDisposition::Failed(_)
@@ -614,7 +652,7 @@ impl EffectGate for RecordingGate {
 }
 
 #[tokio::test]
-async fn exact_native_effect_authority_reaches_observe_and_each_input_permit() {
+async fn exact_native_effect_authority_reaches_observe_and_input_permit() {
     for during_observe in [true, false] {
         let allowed = Arc::new(AtomicBool::new(true));
         let intents = Arc::new(Mutex::new(Vec::<EffectIntent>::new()));
@@ -626,15 +664,15 @@ async fn exact_native_effect_authority_reaches_observe_and_each_input_permit() {
                     bindings.with_effect_gate(Arc::new(RecordingGate { execution, intents })),
                     Arc::new(move |_, usage| match usage {
                         RunUse::Effect {
-                            method: "computer_batch",
+                            method: "computer_click",
                             target,
                             execution: None,
                         } => {
-                            assert_eq!(target.surface, "tool/native/computer_batch");
+                            assert_eq!(target.surface, "tool/computer/computer_click");
                             assert_eq!(target.provider.as_deref(), Some("test"));
                             assert_eq!(target.device.as_deref(), Some("desktop"));
                             assert_eq!(target.generation.as_deref(), Some("execution"));
-                            assert!(target.session.as_deref().unwrap().ends_with(":main"));
+                            assert_eq!(target.session, None);
                             allowed.load(SeqCst)
                         }
                         _ => true, // Native display and tool grants stay current.
@@ -649,11 +687,11 @@ async fn exact_native_effect_authority_reaches_observe_and_each_input_permit() {
             &live.native.observing
         } else {
             // Stop inside the second provider call, after dispatch preparation and before commit.
-            live.native.hold_before_step.store(2, SeqCst);
+            live.native.hold_before_step.store(1, SeqCst);
             &live.native.before_step
         };
         begin(&live.handle, &mut live.peer, "effect").await;
-        call(&mut live.peer, "effect", "computer_batch", &clicks(4)).await;
+        call(&mut live.peer, "effect", "computer_click", &click()).await;
         finish_named(&mut live.peer, "effect").await;
         reached(wait).await;
         {
@@ -661,33 +699,483 @@ async fn exact_native_effect_authority_reaches_observe_and_each_input_permit() {
             assert_eq!(intents.len(), 1);
             let effect = &intents[0].effect;
             let proof = &effect.operands["desktop"];
-            assert!(
-                effect
-                    .target
-                    .session
-                    .as_ref()
-                    .unwrap()
-                    .starts_with(proof["mount"].as_str().unwrap())
+            let basis = &proof["basis"];
+            assert!(basis["sequence"].is_number());
+            assert_eq!(proof["target"], "main");
+            assert_eq!(basis["geometry"]["geometry"]["origin"], json!([-500, 10]));
+            assert_eq!(basis["geometry"]["geometry"]["extent"], json!([2000, 1000]));
+            assert_eq!(basis["image_size"], json!([20, 10]));
+            assert_eq!(
+                effect.operands["environment"]["parameters"]["point"],
+                click()["point"]
             );
-            assert!(proof["execution_sequence"].is_number());
-            assert_eq!(proof["display"], "main");
-            assert_eq!(proof["origin"], json!([-500, 10]));
-            assert_eq!(proof["extent"], json!([2000, 1000]));
-            assert_eq!(proof["image_size"], json!([20, 10]));
-            assert_eq!(effect.operands["batch"], clicks(4));
         }
         allowed.store(false, SeqCst);
         live.native.release.add_permits(1);
         let output = result(&mut live.peer, "effect").await;
-        assert!(output.contains("desktop_denied"), "{output}");
-        let report = wait_report(&live.desktop).await;
-        let expected = usize::from(!during_observe);
-        assert_eq!(report.completed_steps, expected);
-        assert_eq!(report.stopped_before_step, Some(expected));
-        assert_eq!(live.native.dispatched.lock().unwrap().len(), expected);
-        assert_eq!(live.native.cleanups.load(SeqCst), expected);
+        assert!(output.contains("environment_action_denied"), "{output}");
+        assert_eq!(
+            wait_report(&live.desktop).await.effect,
+            EffectDisposition::NotDispatched
+        );
+        assert!(live.native.dispatched.lock().unwrap().is_empty());
+        assert_eq!(live.native.cleanups.load(SeqCst), 0);
         live.close().await;
     }
+}
+
+struct DispatchGate {
+    execution: Arc<TestExecution>,
+    current: Arc<AtomicBool>,
+    expiration: Option<Arc<Mutex<Option<tokio::time::Instant>>>>,
+    delay_click: bool,
+    click_waiting: Semaphore,
+    allow_click: Semaphore,
+    typed: AtomicBool,
+}
+
+impl DispatchGate {
+    fn new(execution: Arc<TestExecution>) -> Self {
+        Self {
+            execution,
+            current: Arc::new(AtomicBool::new(true)),
+            expiration: None,
+            delay_click: false,
+            click_waiting: Semaphore::new(0),
+            allow_click: Semaphore::new(0),
+            typed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl EffectGate for DispatchGate {
+    fn before_effect<'a>(
+        &'a self,
+        intent: &'a EffectIntent,
+    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+        Box::pin(async move {
+            if intent.effect.method == "computer_click" && self.delay_click {
+                self.click_waiting.add_permits(1);
+                self.allow_click.acquire().await.unwrap().forget();
+            }
+            if intent.effect.method == "computer_type_text" {
+                self.typed.store(true, SeqCst);
+            }
+            let reserved = self.execution.before_effect(intent).await?;
+            if !matches!(reserved, GateDecision::Permit(_)) {
+                return Ok(reserved);
+            }
+            let until = tokio::time::Instant::now()
+                + if self.expiration.is_some() {
+                    Duration::from_millis(800)
+                } else {
+                    LIMIT
+                };
+            if let Some(expiration) = &self.expiration {
+                *expiration.lock().unwrap() = Some(until);
+            }
+            let current = self.current.clone();
+            Ok(GateDecision::Permit(crate::tools::EffectPermit::issue(
+                intent.clone(),
+                until.into_std(),
+                move || current.load(SeqCst),
+            )))
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        intent: &'a EffectIntent,
+        evidence: EffectEvidence,
+    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        self.execution.record(intent, evidence)
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        caller: &'a RunIdentity,
+        intent: &'a EffectIntent,
+    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+        self.execution.reconcile(caller, intent)
+    }
+}
+
+#[tokio::test]
+async fn provider_wait_preserves_the_inline_decision_and_original_effect_permit() {
+    for revoke in ["approval", "gate", "expiry"] {
+        let approval = Arc::new(AtomicBool::new(true));
+        let current = Arc::new(AtomicBool::new(true));
+        let expiration = Arc::new(Mutex::new(None));
+        let mut live = NativeSession::new(
+            |builder| {
+                builder.tool_permissions(ToolPermissions {
+                    default: PermissionMode::Allow,
+                    rules: [("tool/computer/computer_click".into(), PermissionMode::Ask)].into(),
+                })
+            },
+            |bindings, execution| {
+                let mut gate = DispatchGate::new(execution);
+                gate.current = current.clone();
+                gate.expiration = (revoke == "expiry").then(|| expiration.clone());
+                let approval = approval.clone();
+                bindings
+                    .with_effect_gate(Arc::new(gate))
+                    .with_inline_approver(Arc::new(move |_| {
+                        let approval = approval.clone();
+                        Box::pin(async move {
+                            Some(crate::subagents::InlineApproval {
+                                decision_ref: "click-approval".into(),
+                                current: Arc::new(move || approval.load(SeqCst)),
+                            })
+                        })
+                    }))
+            },
+        )
+        .await;
+        live.frame(1).await;
+        live.native.hold_before_step.store(1, SeqCst);
+        live.propose("fenced", &click()).await;
+        finish_named(&mut live.peer, "fenced").await;
+        reached(&live.native.before_step).await;
+        match revoke {
+            "approval" => approval.store(false, SeqCst),
+            "gate" => current.store(false, SeqCst),
+            _ => {
+                let expires = expiration.lock().unwrap().unwrap();
+                tokio::time::sleep_until(expires).await;
+            }
+        }
+        live.native.release.add_permits(1);
+        let output = result(&mut live.peer, "fenced").await;
+        assert!(
+            output.contains("environment_action_denied"),
+            "{revoke}: {output}"
+        );
+        assert_eq!(
+            wait_report(&live.desktop).await.effect,
+            EffectDisposition::NotDispatched
+        );
+        assert!(live.native.dispatched.lock().unwrap().is_empty());
+        assert_eq!(live.native.cleanups.load(SeqCst), 0);
+        live.close().await;
+    }
+}
+
+#[tokio::test]
+async fn live_input_fifo_is_reserved_before_the_effect_gate() {
+    let execution = Arc::new(TestExecution::default());
+    let mut gate = DispatchGate::new(execution);
+    gate.delay_click = true;
+    let gate = Arc::new(gate);
+    let mut live = NativeSession::new(
+        |builder| builder,
+        |bindings, _| bindings.with_effect_gate(gate.clone()),
+    )
+    .await;
+    live.frame(1).await;
+    live.propose("ordered", &click()).await;
+    emit(
+        &mut live.peer,
+        json!({"type":"response.output_item.done","response_id":"ordered","item":{
+            "id":"type-item","type":"function_call","status":"completed","call_id":"call-type",
+            "name":"computer_type_text","arguments":json!({"text":"after click"}).to_string()
+        }}),
+    )
+    .await;
+    finish_named(&mut live.peer, "ordered").await;
+    reached(&gate.click_waiting).await;
+    assert!(
+        timeout(
+            Duration::from_millis(75),
+            eventually(|| gate.typed.load(SeqCst))
+        )
+        .await
+        .is_err()
+    );
+    assert!(live.native.dispatched.lock().unwrap().is_empty());
+    gate.allow_click.add_permits(1);
+    result(&mut live.peer, "ordered").await;
+    result(&mut live.peer, "type").await;
+    assert_eq!(
+        *live.native.dispatched.lock().unwrap(),
+        [(10, 5), (u32::MAX, 0)]
+    );
+    live.close().await;
+}
+
+#[tokio::test]
+async fn checked_input_cleanup_recovers_control_in_the_same_live_session() {
+    let mut live = NativeSession::new(|builder| builder, |bindings, _| bindings).await;
+    live.frame(1).await;
+    let previous = live.desktop.scope().revoked;
+    live.native.cleanup_failed.store(true, SeqCst);
+    live.propose("uncertain", &click()).await;
+    assert!(
+        live.done("uncertain")
+            .await
+            .contains("computer_input_frozen")
+    );
+    let unknown = wait_report(&live.desktop).await;
+    assert_eq!(unknown.effect, EffectDisposition::UnknownEffect);
+    assert!(!unknown.result.unwrap().input_cleanup_complete);
+    assert!(previous.is_cancelled());
+    live.desktop.resume_control();
+    assert!(
+        live.desktop
+            .scope()
+            .check(Action::ComputerClick, true)
+            .is_err()
+    );
+
+    live.native.cleanup_failed.store(false, SeqCst);
+    live.desktop.reconcile_input();
+    live.desktop.resume_control();
+    assert!(
+        live.desktop
+            .scope()
+            .check(Action::ComputerClick, true)
+            .is_err()
+    );
+    live.frame(2).await;
+    live.propose("resumed", &click()).await;
+    assert!(
+        live.done("resumed")
+            .await
+            .contains("input_cleanup_complete")
+    );
+    assert_eq!(*live.native.dispatched.lock().unwrap(), [(10, 5), (10, 5)]);
+    assert_eq!(
+        live.close().await.outcome.disposition(),
+        &RunDisposition::Completed
+    );
+}
+
+#[tokio::test]
+async fn desktop_supplement_requires_the_original_share_and_current_observe_grant() {
+    for revoke_grant in [true, false] {
+        let entered = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let mut live = NativeSession::new(
+            |builder| {
+                let mut declaration = ToolDeclaration::new(
+                    "wait_for_host",
+                    json!({"type":"object","additionalProperties":false}),
+                );
+                // This boundary drains the prior screenshot call before the tool starts.
+                declaration.ordering = crate::tools::OrderingPolicy::BatchSequential;
+                let (entered, release) = (entered.clone(), release.clone());
+                builder.tool(Tool::<()>::standalone(
+                    declaration,
+                    Ok::<Value, _>,
+                    None,
+                    move |_, _| {
+                        let (entered, release) = (entered.clone(), release.clone());
+                        Box::pin(async move {
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                            Ok(())
+                        })
+                    },
+                    |()| Ok(vec![Content::Text("released".into())]),
+                ))
+            },
+            |bindings, _| bindings,
+        )
+        .await;
+        begin(&live.handle, &mut live.peer, "capture").await;
+        call(&mut live.peer, "capture", "computer_observe", &json!({})).await;
+        emit(
+            &mut live.peer,
+            json!({"type":"response.output_item.done","response_id":"capture","item":{
+                "id":"wait-item","type":"function_call","status":"completed","call_id":"call-wait",
+                "name":"wait_for_host","arguments":"{}"
+            }}),
+        )
+        .await;
+        finish_named(&mut live.peer, "capture").await;
+        reached(&entered).await;
+        if revoke_grant {
+            live.native.observe_current.store(false, SeqCst);
+        } else {
+            live.desktop.select_share(None);
+        }
+        release.add_permits(1);
+
+        // RunUse::Model and the response fence stayed current, so the JSON arrives.
+        // The separate visual item must not leave the adapter, and neither may replay.
+        let output = receive(&mut live.peer, "conversation.item.create").await;
+        assert_eq!(output["item"]["type"], "function_call_output");
+        assert_eq!(output["item"]["call_id"], "call-capture");
+        assert!(
+            output["item"]["output"]
+                .as_str()
+                .unwrap()
+                .contains("screenshot")
+        );
+        assert!(next(&mut live.peer).await.is_none());
+        let terminal = live.terminal.await.unwrap();
+        assert!(matches!(
+            terminal.outcome.disposition(),
+            RunDisposition::Failed(error) if error.code == "realtime_result_unknown"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn accessibility_review_redacts_exact_operands_and_readback_requires_current_inspect() {
+    use owlagent_core::{CallDisposition, ToolReturnPart};
+    use owlagent_model::{FinishReason, PartKind, PartValue, ProviderEvent};
+
+    let low_risk = |_| {
+        vec![
+            Step::Emit(ProviderEvent::PartStart {
+                id: 1,
+                kind: PartKind::Text,
+            }),
+            Step::Emit(ProviderEvent::PartEnd {
+                id: 1,
+                value: Some(PartValue::Text(r#"{"risk":"low"}"#.into())),
+            }),
+            Step::Emit(ProviderEvent::Finished {
+                reason: FinishReason::Stop,
+                safe_detail: None,
+            }),
+        ]
+    };
+    let (mut live, script) = NativeSession::new_with_script(
+        |builder| {
+            builder.tool_permissions(ToolPermissions {
+                default: PermissionMode::Allow,
+                rules: [
+                    ("tool/computer/computer_ax".into(), PermissionMode::Review),
+                    (
+                        "tool/computer/computer_press_keys".into(),
+                        PermissionMode::Review,
+                    ),
+                ]
+                .into(),
+            })
+        },
+        |bindings, _| bindings.with_tool_reviewer(crate::tools::ToolReviewer::default()),
+        (0..4).map(low_risk).collect(),
+    )
+    .await;
+    begin(&live.handle, &mut live.peer, "keys").await;
+    call(
+        &mut live.peer,
+        "keys",
+        "computer_press_keys",
+        &json!({"keys":["control", "a"]}),
+    )
+    .await;
+    assert!(live.done("keys").await.contains("input_cleanup_complete"));
+    begin(&live.handle, &mut live.peer, "roots").await;
+    call(
+        &mut live.peer,
+        "roots",
+        "computer_accessibility_roots",
+        &json!({}),
+    )
+    .await;
+    let roots = live.done("roots").await;
+    let roots: ToolReturnPart = serde_json::from_str(&roots).unwrap();
+    let Content::Structured { value, .. } = &roots.content[0] else {
+        panic!("expected roots")
+    };
+    let reference = value["roots"][0].as_str().unwrap().to_owned();
+    let private = "private-éxact";
+    for (tag, readback, revoke) in [
+        ("unrequested", false, false),
+        ("inspected", true, false),
+        ("revoked", true, true),
+    ] {
+        live.native.revoke_inspect_after_input.store(revoke, SeqCst);
+        begin(&live.handle, &mut live.peer, tag).await;
+        call(&mut live.peer, tag, "computer_ax", &json!({"ref":reference,"readback":readback,"request":{"op":"value_string_set","value":private}})).await;
+        let reply = live.done(tag).await;
+        let reply: ToolReturnPart = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            reply.disposition,
+            CallDisposition::Returned,
+            "{tag}: {reply:?}"
+        );
+        let Content::Structured { value, .. } = &reply.content[0] else {
+            panic!("expected mutation receipt")
+        };
+        assert_eq!(value["receipt"], "original mutation");
+        if readback && !revoke {
+            assert_eq!(value["observation"]["node"].as_str().unwrap().len(), 36);
+        } else {
+            assert!(value["observation"].is_null());
+        }
+    }
+    let observed = live.native.accessibility.lock().unwrap().clone();
+    assert_eq!(observed.len(), 3);
+    assert!(
+        observed
+            .iter()
+            .all(|arguments| arguments["request"]["value"] == private)
+    );
+    assert_review_operands(&script, private);
+    assert_eq!(
+        live.close().await.outcome.disposition(),
+        &RunDisposition::Completed
+    );
+}
+
+fn assert_review_operands(script: &ScriptedModel, private: &str) {
+    let reviews = script.received();
+    assert_eq!(reviews.len(), 4);
+    for (index, (request, _)) in reviews.iter().enumerate() {
+        let owlagent_core::Message::Request(review) = &request.history().messages[0] else {
+            panic!("expected reviewer request")
+        };
+        let owlagent_core::RequestPart::UserInput { content, .. } = &review.parts[0] else {
+            panic!("expected reviewer input")
+        };
+        let Content::Text(payload) = &content[0] else {
+            panic!("expected reviewer JSON")
+        };
+        assert!(!payload.contains(private));
+        let payload: Value = serde_json::from_str(payload).unwrap();
+        let parameters = &payload["arguments"]["parameters"];
+        if index == 0 {
+            assert_eq!(parameters["keys"], json!({"bytes":8,"count":2}));
+        } else {
+            assert_eq!(
+                parameters["request"],
+                json!({"op":"value_string_set","value":{"bytes":private.len()}})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_desktop_unknown_effect_cannot_claim_recoverable_input_freeze() {
+    let mut live = NativeSession::new(
+        |builder| {
+            builder.tool(Tool::<()>::standalone(
+                ToolDeclaration::new(
+                    "unknown_write",
+                    json!({"type":"object","additionalProperties":false}),
+                ),
+                Ok::<Value, _>,
+                None,
+                |_, _| Box::pin(async { Err::<(), _>(crate::environment::input_frozen_failure()) }),
+                |()| Ok(Vec::new()),
+            ))
+        },
+        |bindings, _| bindings,
+    )
+    .await;
+    begin(&live.handle, &mut live.peer, "unknown-write").await;
+    call(&mut live.peer, "unknown-write", "unknown_write", &json!({})).await;
+    finish_named(&mut live.peer, "unknown-write").await;
+    assert!(next(&mut live.peer).await.is_none());
+    let terminal = live.terminal.await.unwrap();
+    assert!(
+        matches!(terminal.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_effect_unresolved")
+    );
 }
 
 #[tokio::test]
@@ -707,7 +1195,7 @@ async fn native_owner_panic_after_commit_records_unknown_effect() {
     .await;
     live.frame(1).await;
     live.native.panic_after_commit.store(true, SeqCst);
-    live.propose("lost-owner", &clicks(2)).await;
+    live.propose("lost-owner", &click()).await;
     finish_named(&mut live.peer, "lost-owner").await;
     // Ambiguous effects must never be projected as a retryable tool result.
     assert!(next(&mut live.peer).await.is_none());
@@ -737,40 +1225,23 @@ async fn native_owner_panic_after_commit_records_unknown_effect() {
 }
 
 #[tokio::test]
-async fn native_cleanup_outlives_the_cancelled_execution_owners_drain_deadline() {
+async fn native_cleanup_remains_owned_after_cancellation() {
     let mut live = NativeSession::new(|builder| builder, |bindings, _| bindings).await;
     live.frame(1).await;
     live.native.hold.store(true, SeqCst);
     live.native.hold_cleanup.store(true, SeqCst);
-    live.propose("drain", &clicks(4)).await;
+    live.propose("drain", &click()).await;
     finish_named(&mut live.peer, "drain").await;
     reached(&live.native.first).await;
-    tokio::time::pause(); // Keep the actual WebSocket handshake and first write off virtual time.
     live.cancel.cancel();
-    tokio::task::yield_now().await;
-    advance(Duration::from_secs(2)).await; // Past OWNER_DRAIN; before the native step timeout.
-    eventually(|| live.handle.close_evidence().is_some()).await;
-    assert!(live.desktop.input_reports().borrow().is_none());
-    assert_eq!(live.native.cleanups.load(SeqCst), 0);
-    advance(Duration::from_secs(10)).await;
+    live.native.release.add_permits(1);
     eventually(|| live.native.cleanups.load(SeqCst) == 1).await;
     assert!(live.desktop.input_reports().borrow().is_none());
-    advance(Duration::from_secs(10)).await;
+    live.native.release.add_permits(1);
     let report = wait_report(&live.desktop).await;
-    assert_eq!(
-        (
-            report.completed_steps,
-            report.stopped_before_step,
-            report.uncertain_step,
-            report.input_cleanup_complete,
-            report.reason
-        ),
-        (0, Some(1), Some(0), false, Some("desktop_input_unknown"))
-    );
+    assert!(report.result.unwrap().input_cleanup_complete);
     assert_eq!(*live.native.dispatched.lock().unwrap(), [(10, 5)]);
-    assert_eq!(live.native.cleanups.load(SeqCst), 1);
     live.terminal.await.unwrap();
-    assert_eq!(live.native.cleanups.load(SeqCst), 1);
 }
 
 #[tokio::test]
@@ -779,20 +1250,18 @@ async fn corrected_tool_parameters_settle_the_exact_call_and_allow_the_next_resp
     live.frame(1).await;
     live.propose(
         "invalid",
-        &json!({"observation_id":"live","steps":[{"type":"click"}]}),
+        &json!({"observation_id":"live","point":{"x":500}}),
     )
     .await;
     let correction: Value = serde_json::from_str(&live.done("invalid").await).unwrap();
-    assert_eq!(
-        correction["retry_prompt"]["call"]["ordinal"], 0,
-        "{correction}"
-    );
+    assert_eq!(correction["call"]["ordinal"], 0, "{correction}");
     assert!(live.native.dispatched.lock().unwrap().is_empty());
-    live.propose("corrected", &clicks(1)).await;
+    assert!(correction.to_string().contains("point.y"));
+    live.propose("corrected", &click()).await;
     assert!(
         live.done("corrected")
             .await
-            .contains("\"completed_steps\":1")
+            .contains("\"input_cleanup_complete\":true")
     );
     assert_eq!(*live.native.dispatched.lock().unwrap(), [(10, 5)]);
     live.close().await;
@@ -973,7 +1442,7 @@ async fn response_hook_can_veto_native_effects_before_dispatch() {
     )
     .await;
     live.frame(1).await;
-    live.propose("veto", &clicks(1)).await;
+    live.propose("veto", &click()).await;
     finish_named(&mut live.peer, "veto").await;
     assert!(next(&mut live.peer).await.is_none());
     assert_eq!(live.native.step_attempts.load(SeqCst), 0);
@@ -1069,6 +1538,7 @@ mod codeact_response {
         running: Notify,
         done: Notify,
         callbacks: Mutex<Option<CodeActCallbacks>>,
+        output: Mutex<Value>,
     }
     struct Session(Arc<Runtime>);
 
@@ -1094,7 +1564,7 @@ mod codeact_response {
                 *runtime.callbacks.lock().unwrap() = Some(request.callbacks);
                 runtime.running.notify_one();
                 runtime.done.notified().await;
-                Ok(Value::Null)
+                Ok(runtime.output.lock().unwrap().clone())
             })
         }
 
@@ -1235,6 +1705,201 @@ mod codeact_response {
         assert_eq!(outcome.outcome.disposition(), &RunDisposition::Completed);
         assert_eq!(file_uses.load(SeqCst), 0);
         assert_eq!(runtime.opened.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn nested_screenshots_follow_admission_order_and_stay_out_of_vm_media() {
+        let runtime = Arc::new(Runtime::default());
+        let mut live = NativeSession::new(
+            |builder| builder.capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline]))),
+            |bindings, _| bindings.with_codeact_runtime(Arc::new(Session(runtime.clone()))),
+        )
+        .await;
+        timeout(LIMIT, async {
+            begin(&live.handle, &mut live.peer, "screenshots").await;
+            call(
+                &mut live.peer,
+                "screenshots",
+                "run_code",
+                &json!({"code":"[]"}),
+            )
+            .await;
+            finish_named(&mut live.peer, "screenshots").await;
+            runtime.running.notified().await;
+            let callbacks = runtime.callbacks.lock().unwrap().clone().unwrap();
+            live.native.hold_observe.store(true, SeqCst);
+            let first = tokio::spawn({
+                let callbacks = callbacks.clone();
+                async move {
+                    callbacks
+                        .call("computer_observe".into(), json!({}))
+                        .await
+                        .unwrap()
+                }
+            });
+            reached(&live.native.observing).await;
+            let second = callbacks
+                .call("computer_observe".into(), json!({}))
+                .await
+                .unwrap();
+            assert!(!first.is_finished());
+            live.native.release.add_permits(1);
+            let first = first.await.unwrap();
+            let ids = [&first, &second].map(|reply| {
+                assert_eq!(reply.as_array().unwrap().len(), 1);
+                assert!(!reply.to_string().contains("base64"));
+                reply[0]["structured"]["value"]["screenshot"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            });
+            assert_ne!(ids[0], ids[1]);
+            runtime.done.notify_one();
+            let output = result(&mut live.peer, "screenshots").await;
+            assert!(!output.contains("base64"));
+            let supplement = receive(&mut live.peer, "conversation.item.create").await;
+            let parts = supplement["item"]["content"].as_array().unwrap();
+            assert_eq!(parts.len(), 5);
+            for (i, id) in ids.iter().enumerate() {
+                assert_eq!(parts[2 * i + 1]["text"], format!("Tool image ID: {id}"));
+                assert_eq!(parts[2 * i + 2]["type"], "input_image");
+            }
+            ack(&mut live.peer, &supplement).await;
+        })
+        .await
+        .unwrap();
+        live.handle.close();
+        assert!(next(&mut live.peer).await.is_none());
+        assert_eq!(
+            live.terminal.await.unwrap().outcome.disposition(),
+            &RunDisposition::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn codeact_output_limit_keeps_effect_ledger_without_replay() {
+        use owlagent_core::{CallDisposition, ToolReturnPart};
+        let runtime = Arc::new(Runtime {
+            output: Mutex::new(json!("x".repeat(180))),
+            ..Runtime::default()
+        });
+        let output_bytes = 256;
+        let mut live = NativeSession::new(
+            |builder| {
+                builder.capability(Arc::new(
+                    CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
+                        output_bytes,
+                        ..CodeActLimits::default()
+                    }),
+                ))
+            },
+            |bindings, _| bindings.with_codeact_runtime(Arc::new(Session(runtime.clone()))),
+        )
+        .await;
+        begin(&live.handle, &mut live.peer, "ledger-limit").await;
+        call(
+            &mut live.peer,
+            "ledger-limit",
+            "run_code",
+            &json!({"code":"[]"}),
+        )
+        .await;
+        finish_named(&mut live.peer, "ledger-limit").await;
+        timeout(LIMIT, runtime.running.notified()).await.unwrap();
+        let callbacks = runtime.callbacks.lock().unwrap().clone().unwrap();
+        callbacks
+            .call("computer_type_text".into(), json!({"text":"once"}))
+            .await
+            .unwrap();
+        runtime.done.notify_one();
+        let reply = result(&mut live.peer, "ledger-limit").await;
+        let reply: ToolReturnPart = serde_json::from_str(&reply).unwrap();
+        assert!(
+            matches!(reply.disposition, CallDisposition::Failed(error) if error.code == "codeact_json_limit")
+        );
+        assert!(
+            matches!(&reply.content[..], [Content::Structured { role, .. }] if role == "codeact_started")
+        );
+        assert!(serde_json::to_vec(&reply.content).unwrap().len() <= output_bytes);
+        assert_eq!(*live.native.dispatched.lock().unwrap(), [(u32::MAX, 0)]);
+        assert_eq!(
+            live.close().await.outcome.disposition(),
+            &RunDisposition::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn pausing_nested_desktop_approval_closes_only_the_runner() {
+        let runtime = Arc::new(Runtime::default());
+        let approving = Arc::new(Notify::new());
+        let mut live = NativeSession::new(
+            |builder| {
+                builder
+                    .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+                    .tool_permissions(ToolPermissions {
+                        default: PermissionMode::Allow,
+                        rules: [("tool/computer/computer_click".into(), PermissionMode::Ask)]
+                            .into(),
+                    })
+            },
+            |bindings, _| {
+                let approving = approving.clone();
+                bindings
+                    .with_codeact_runtime(Arc::new(Session(runtime.clone())))
+                    .with_codeact_approval(Arc::new(move |_| {
+                        approving.notify_one();
+                        Box::pin(std::future::pending())
+                    }))
+            },
+        )
+        .await;
+        live.frame(1).await;
+        begin(&live.handle, &mut live.peer, "nested-approval").await;
+        call(
+            &mut live.peer,
+            "nested-approval",
+            "run_code",
+            &json!({"code":"[]"}),
+        )
+        .await;
+        finish_named(&mut live.peer, "nested-approval").await;
+        timeout(LIMIT, runtime.running.notified()).await.unwrap();
+        let callbacks = runtime.callbacks.lock().unwrap().clone().unwrap();
+        callbacks
+            .call("computer_type_text".into(), json!({"text":"once"}))
+            .await
+            .unwrap();
+        let attempt =
+            tokio::spawn(async move { callbacks.call("computer_click".into(), click()).await });
+        timeout(LIMIT, approving.notified()).await.unwrap();
+        live.desktop.pause();
+        assert!(timeout(LIMIT, attempt).await.unwrap().unwrap().is_err());
+        let output = result(&mut live.peer, "nested-approval").await;
+        assert!(output.contains("codeact_started"), "{output}");
+        assert_eq!(*live.native.dispatched.lock().unwrap(), [(u32::MAX, 0)]);
+        live.desktop.resume_control();
+        live.frame(2).await;
+        begin(&live.handle, &mut live.peer, "next-response").await;
+        call(
+            &mut live.peer,
+            "next-response",
+            "computer_type_text",
+            &json!({"text":"after pause"}),
+        )
+        .await;
+        assert!(
+            live.done("next-response")
+                .await
+                .contains("input_cleanup_complete")
+        );
+        assert_eq!(
+            *live.native.dispatched.lock().unwrap(),
+            [(u32::MAX, 0), (u32::MAX, 0)]
+        );
+        assert_eq!(
+            live.close().await.outcome.disposition(),
+            &RunDisposition::Completed
+        );
     }
 
     #[tokio::test]

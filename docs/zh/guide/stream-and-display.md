@@ -36,6 +36,17 @@ flowchart TD
     J --> F[DisplayFold]
 ```
 
+## 展示结构化工具处置状态
+
+在 AG-UI 的 `TOOL_CALL_RESULT` 中读取 `metadata["owlagent.tool_outcome"]`，无需解析结果文案。`DisplayFold` 会在工具调用条目中保留以下状态：
+
+| 工具处置                       | `owlagent.tool_outcome` | `ItemStatus` | `data.result_outcome` |
+| ------------------------------ | ----------------------- | ------------ | --------------------- |
+| `Denied`：权限、审查或审批拒绝 | `denied`                | `Failed`     | `denied`              |
+| `Skipped`：调用未运行          | `skipped`               | `Completed`  | `skipped`             |
+
+在展示层结合状态和处置值区分「跳过」与正常完成。对同一工具回复，后续消息快照可以替换内容；只要没有冲突，已接受的处置值会保留。完整回放、快照续接以及 `StreamConsumer::messages()` 会得到相同的处置值。
+
 ## 从快照之后的第一帧续接
 
 假设 `prefix` 已按从 1 开始的序号处理完前 `n` 个持久帧。将 `prefix.snapshot()` 和日志水位一起保存。重连时，宿主根据可信数据构造 `expected: ResumeExpected`：身份、水位、仍保留的水位帧和关联记录、当前时间及内容可用性。下例中的 `suffix` 从 `n + 1` 开始，每项是 `(u64, Event, FrameCorrelation)`。

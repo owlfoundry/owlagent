@@ -632,7 +632,7 @@ pub(crate) struct LiveRun {
     #[cfg(feature = "realtime")]
     pub(crate) realtime_fence: Option<CancellationToken>,
     #[cfg(feature = "realtime")]
-    pub(super) realtime_desktop: Option<Arc<super::realtime::DesktopDispatch>>,
+    pub(super) realtime_desktop: Option<crate::realtime::desktop::ControlScope>,
     pub(crate) configuration: RunConfiguration,
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) dependencies: DependencyValue,
@@ -667,14 +667,35 @@ pub(crate) struct LiveRun {
 }
 
 impl LiveRun {
+    #[cfg(feature = "codeact")]
+    pub(super) fn desktop_revocation(&self) -> Option<CancellationToken> {
+        #[cfg(feature = "realtime")]
+        {
+            self.realtime_desktop
+                .as_ref()
+                .map(|control| control.revoked.clone())
+        }
+        #[cfg(not(feature = "realtime"))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
     pub(super) fn response_guard(&self) -> impl Fn() -> bool + use<> {
         #[cfg(not(feature = "realtime"))]
         let _ = self;
         #[cfg(feature = "realtime")]
         let fence = self.realtime_fence.clone();
+        #[cfg(feature = "realtime")]
+        let desktop = self
+            .realtime_desktop
+            .as_ref()
+            .map(|control| control.revoked.clone());
         move || {
             #[cfg(feature = "realtime")]
-            return fence.as_ref().is_none_or(|token| !token.is_cancelled());
+            return fence.as_ref().is_none_or(|token| !token.is_cancelled())
+                && desktop.as_ref().is_none_or(|token| !token.is_cancelled());
             #[cfg(not(feature = "realtime"))]
             true
         }

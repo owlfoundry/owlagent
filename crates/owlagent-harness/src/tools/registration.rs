@@ -519,23 +519,51 @@ enum Implementation {
     CodeAct(crate::capability::codeact::Registration),
     #[cfg(feature = "browser")]
     Browser(crate::capability::browser::BrowserRegistration),
-    #[cfg(feature = "realtime")]
-    DesktopBatch,
     Local {
         validate: Arc<Validate>,
         defer_when: Option<Arc<Classify>>,
     },
+    #[cfg(feature = "realtime")]
+    LiveOverlay,
     External {
         contract: ExternalContract,
         delivery: ExternalDelivery,
     },
+    Accessibility {
+        facet: crate::environment::accessibility::Facet,
+        coordinates: crate::environment::desktop::CoordinateSpace,
+    },
     Environment {
         action: crate::environment::Action,
         shell_review: Option<Arc<crate::environment::ShellReviewProjection>>,
+        coordinates: Option<crate::environment::desktop::CoordinateSpace>,
     },
 }
 
 impl RegisteredTool {
+    #[cfg(feature = "realtime")]
+    pub(crate) fn live_overlay(declaration: ToolDeclaration) -> Self {
+        Self {
+            declaration,
+            dependencies: None,
+            fields: false,
+            object_import: None,
+            implementation: Implementation::LiveOverlay,
+            redact: Arc::new(|_| Value::Null),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "realtime"),
+        expect(clippy::unused_self, reason = "disabled live adapter")
+    )]
+    pub(crate) fn is_live_overlay(&self) -> bool {
+        #[cfg(feature = "realtime")]
+        return matches!(self.implementation, Implementation::LiveOverlay);
+        #[cfg(not(feature = "realtime"))]
+        false
+    }
+
     #[cfg(feature = "mcp")]
     pub(crate) fn mcp(&self) -> Option<&Arc<crate::mcp::Registration>> {
         match &self.implementation {
@@ -591,25 +619,11 @@ impl RegisteredTool {
             && !matches!(self.declaration.ordering, OrderingPolicy::Control)
             && (matches!(
                 self.implementation,
-                Implementation::Local { .. } | Implementation::Environment { .. }
-            ) || self.is_browser())
-    }
-
-    #[cfg(feature = "realtime")]
-    pub(crate) fn desktop_batch(declaration: ToolDeclaration) -> Self {
-        Self {
-            declaration,
-            dependencies: None,
-            fields: false,
-            object_import: None,
-            implementation: Implementation::DesktopBatch,
-            redact: Arc::new(|_| Value::Null),
-        }
-    }
-
-    #[cfg(feature = "realtime")]
-    pub(crate) const fn is_desktop_batch(&self) -> bool {
-        matches!(self.implementation, Implementation::DesktopBatch)
+                Implementation::Local { .. }
+                    | Implementation::Environment { .. }
+                    | Implementation::Accessibility { .. }
+            ) || self.is_browser()
+                || self.is_live_overlay())
     }
 
     pub(crate) fn environment(
@@ -626,6 +640,7 @@ impl RegisteredTool {
             implementation: Implementation::Environment {
                 action,
                 shell_review,
+                coordinates: None,
             },
             redact: Arc::new(redact),
         }
@@ -657,9 +672,55 @@ impl RegisteredTool {
         }
     }
 
+    pub(crate) fn accessibility(
+        declaration: ToolDeclaration,
+        facet: crate::environment::accessibility::Facet,
+        coordinates: crate::environment::desktop::CoordinateSpace,
+    ) -> Self {
+        Self {
+            declaration,
+            dependencies: None,
+            fields: false,
+            object_import: None,
+            implementation: Implementation::Accessibility { facet, coordinates },
+            redact: Arc::new(|_| Value::Null),
+        }
+    }
+
+    pub(crate) fn accessibility_facet(&self) -> Option<crate::environment::accessibility::Facet> {
+        match self.implementation {
+            Implementation::Accessibility { facet, .. } => Some(facet),
+            _ => None,
+        }
+    }
+
     pub(crate) fn environment_action(&self) -> Option<crate::environment::Action> {
         match self.implementation {
             Implementation::Environment { action, .. } => Some(action),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn computer(
+        declaration: ToolDeclaration,
+        action: crate::environment::Action,
+        coordinates: crate::environment::desktop::CoordinateSpace,
+    ) -> Self {
+        let mut tool = Self::environment(declaration, action, None, |_| Value::Null);
+        tool.implementation = Implementation::Environment {
+            action,
+            shell_review: None,
+            coordinates: Some(coordinates),
+        };
+        tool
+    }
+
+    pub(crate) fn computer_coordinates(
+        &self,
+    ) -> Option<crate::environment::desktop::CoordinateSpace> {
+        match self.implementation {
+            Implementation::Accessibility { coordinates, .. } => Some(coordinates),
+            Implementation::Environment { coordinates, .. } => coordinates,
             _ => None,
         }
     }
@@ -680,16 +741,14 @@ impl RegisteredTool {
         if self.codeact_runner().is_some() {
             return true;
         }
-        if self.is_browser() {
-            return true;
-        }
-        #[cfg(feature = "realtime")]
-        if self.is_desktop_batch() {
+        if self.is_browser() || self.is_live_overlay() {
             return true;
         }
         matches!(
             self.implementation,
-            Implementation::Local { .. } | Implementation::Environment { .. }
+            Implementation::Local { .. }
+                | Implementation::Environment { .. }
+                | Implementation::Accessibility { .. }
         )
     }
 

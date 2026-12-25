@@ -8,7 +8,8 @@ use crate::wire::{
 };
 
 use super::{
-    Consumed, Entity, Family, Form, Grammar, Key, Owner, Reply, Shape, StreamError, invalid,
+    Consumed, Entity, Family, Form, Grammar, Key, Owner, Reply, ReplyEvidence, Shape, StreamError,
+    TOOL_OUTCOME_KEY, ToolOutcome, invalid,
 };
 
 impl Grammar {
@@ -108,7 +109,8 @@ impl Grammar {
                     tool_call_id,
                     message_id,
                     &owner,
-                    tool_failed(event.base().metadata.as_ref(), None),
+                    event.base().metadata.as_ref(),
+                    None,
                 )?;
                 let mut message = new_message(message_id, "tool", &owner);
                 if !self.display {
@@ -327,7 +329,8 @@ impl Grammar {
         call: &str,
         message: &str,
         owner: &Owner,
-        failed: bool,
+        metadata: Option<&Metadata>,
+        error: Option<&str>,
     ) -> Result<(), StreamError> {
         let call = call.to_owned();
         let prior = self.replies.get(&call);
@@ -338,10 +341,12 @@ impl Grammar {
         if tool.is_some_and(|tool| tool.open) {
             return Err(invalid("tool reply has an open call"));
         }
+        let evidence = self.reply_evidence(&call, metadata, error)?;
         let reply = Reply {
             message: message.into(),
             owner: owner.clone(),
-            failed: failed || prior.is_some_and(|prior| prior.failed),
+            failed: evidence.failed,
+            outcome: evidence.outcome,
             projected: self.display && tool.is_some(),
         };
         self.pending.remove(&call);
@@ -522,6 +527,39 @@ impl Grammar {
                 );
             }
         }
+        self.prune_snapshot_messages(&ids, has_activity, has_reasoning)?;
+        self.index_snapshot_tools(messages)?;
+        if !self.display {
+            self.project_snapshot_outcomes(messages);
+        }
+        Ok(())
+    }
+
+    fn project_snapshot_outcomes(&mut self, messages: &[Message]) {
+        for message in messages {
+            if let Message::Tool {
+                id, tool_call_id, ..
+            } = message
+                && let Some(outcome) = self
+                    .replies
+                    .get(tool_call_id)
+                    .and_then(|reply| reply.outcome)
+            {
+                let entity = self
+                    .entities
+                    .get_mut(&(Family::Message, id.clone()))
+                    .expect("accepted snapshot message");
+                entity.document["metadata"][TOOL_OUTCOME_KEY] = outcome.as_str().into();
+            }
+        }
+    }
+
+    fn prune_snapshot_messages(
+        &mut self,
+        ids: &BTreeSet<String>,
+        has_activity: bool,
+        has_reasoning: bool,
+    ) -> Result<(), StreamError> {
         let removed = self
             .order
             .iter()
@@ -551,7 +589,7 @@ impl Grammar {
                 .collect::<BTreeSet<_>>();
             self.order.retain(|id| !removed.contains(id));
         }
-        self.index_snapshot_tools(messages)
+        Ok(())
     }
 
     fn index_snapshot_tools(&mut self, messages: &[Message]) -> Result<(), StreamError> {
@@ -653,19 +691,44 @@ impl Grammar {
                     tool_call_id,
                     id,
                     subagent_run_id,
-                    tool_failed(metadata.as_ref(), error.as_deref()),
+                    metadata.as_ref(),
+                    error.as_deref(),
                 )?;
             }
         }
         Ok(())
     }
-}
 
-pub(crate) fn tool_failed(metadata: Option<&Metadata>, error: Option<&str>) -> bool {
-    error.is_some()
-        || metadata.is_some_and(|metadata| {
-            metadata.get("owlagent.system_failure") == Some(&Value::Bool(true))
+    // Preflight and acceptance share the same merge with the previously accepted fact.
+    pub(crate) fn reply_evidence(
+        &self,
+        call: &str,
+        metadata: Option<&Metadata>,
+        error: Option<&str>,
+    ) -> Result<ReplyEvidence, StreamError> {
+        let prior = self
+            .tool_reply(call)
+            .map_or_else(ReplyEvidence::default, |(_, fact)| fact);
+        let outcome = match metadata.and_then(|metadata| metadata.get(TOOL_OUTCOME_KEY)) {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some("denied") => Some(ToolOutcome::Denied),
+                Some("skipped") => Some(ToolOutcome::Skipped),
+                _ => return Err(invalid("invalid tool outcome")),
+            },
+        };
+        if outcome.is_some() && prior.outcome.is_some() && outcome != prior.outcome {
+            return Err(invalid("conflicting tool outcome"));
+        }
+        Ok(ReplyEvidence {
+            failed: prior.failed
+                || error.is_some()
+                || metadata.is_some_and(|metadata| {
+                    metadata.get("owlagent.system_failure") == Some(&Value::Bool(true))
+                }),
+            outcome: outcome.or(prior.outcome),
         })
+    }
 }
 
 enum Change<'a> {

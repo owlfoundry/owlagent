@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use crate::{
-    consumer::{DisplayFinish, RunPhase, tool_failed},
+    consumer::{DisplayFinish, ReplyEvidence, RunPhase, TOOL_OUTCOME_KEY, ToolOutcome},
     correlation::ScopedCall,
     wire::{
         Event, MessageContent, Metadata, ReasoningEncryptedValueSubtype, SubagentFinishedOutcome,
@@ -432,9 +432,10 @@ impl Frame<'_> {
         content: &MessageContent,
     ) -> Result<(), DisplayError> {
         let metadata = self.event.base().metadata.as_ref();
-        let status = reply_status(tool_failed(metadata, None));
+        let evidence = self.fold.grammar.reply_evidence(id, metadata, None)?;
         let mut set = self.metadata(plan);
         self.result_fields(&mut set, message_id, content);
+        let status = reply_fields(&mut set, evidence);
         if let Some((_, name, _)) = &plan.prior_tool {
             set.insert("args_complete".into(), ItemValue::Json(true.into()));
             set.insert("args".into(), ItemValue::Omitted);
@@ -785,15 +786,26 @@ impl Frame<'_> {
 }
 
 fn metadata_key_is_projected(key: &str) -> bool {
-    key.len() <= 119 && !matches!(key, "memory_sources" | "marker")
+    key.len() <= 119 && !matches!(key, "memory_sources" | "marker" | TOOL_OUTCOME_KEY)
 }
 
-pub(super) const fn reply_status(failed: bool) -> ItemStatus {
-    if failed {
-        ItemStatus::Failed
-    } else {
-        ItemStatus::Completed
+pub(super) const fn reply_status(evidence: ReplyEvidence) -> ItemStatus {
+    match evidence.outcome {
+        Some(ToolOutcome::Denied) => ItemStatus::Failed,
+        None if evidence.failed => ItemStatus::Failed,
+        Some(ToolOutcome::Skipped) | None => ItemStatus::Completed,
     }
+}
+
+pub(super) fn outcome_value(outcome: ToolOutcome) -> ItemValue {
+    ItemValue::Inline(outcome.as_str().into())
+}
+
+fn reply_fields(set: &mut BTreeMap<String, ItemValue>, evidence: ReplyEvidence) -> ItemStatus {
+    if let Some(outcome) = evidence.outcome {
+        set.insert("result_outcome".into(), outcome_value(outcome));
+    }
+    reply_status(evidence)
 }
 
 const fn text_role(role: TextMessageRole) -> &'static str {

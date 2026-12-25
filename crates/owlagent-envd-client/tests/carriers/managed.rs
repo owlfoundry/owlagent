@@ -91,6 +91,25 @@ async fn request(peer: &mut Peer, method: &str) -> Value {
     request
 }
 
+fn screen_params() -> Value {
+    json!({"context":{"operation_id":"open-screen"},"target_id":"display","max_dimension":256})
+}
+
+fn screen_result(handle: &str) -> Value {
+    json!({"reader":handle,"target_id":"display","display_width":100,"display_height":150,"mime_type":"image/jpeg"})
+}
+
+async fn open_screen(session: &ReadySession, peer: &mut Peer, handle: &str) {
+    let (result, ()) = tokio::join!(
+        session.call("computer.open_screen_stream", screen_params()),
+        async {
+            let request = request(peer, "computer.open_screen_stream").await;
+            peer.answer(&request, screen_result(handle)).await;
+        }
+    );
+    assert_eq!(result.unwrap()["reader"], handle);
+}
+
 async fn reply_ready(peer: &mut Peer, generation: u64) {
     let readiness = request(peer, "environment.readiness").await;
     peer.answer(
@@ -127,6 +146,146 @@ async fn open(device: &Device, peer: &mut Peer, store: &Arc<Store>, id: &str) ->
         }
     );
     result.unwrap()
+}
+
+#[tokio::test]
+async fn managed_zoom_uses_its_own_negotiated_source_and_can_discard_without_file_access() {
+    let (raw, mut peer) = reverse_socket().await;
+    let device = initialize_on(raw, &mut peer).await;
+    let policy = policy();
+    let (session, ()) = tokio::join!(
+        device.acquire(&policy, Store::new().recovery(), Acquire::Ordinary, None),
+        async {
+            let wire = request(&mut peer, "session.open").await;
+            let mut native = descriptor(Some("zoom-scope"));
+            native["available_methods"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|method| {
+                    !matches!(
+                        method.as_str(),
+                        Some("computer.observe" | "file.open_reader")
+                    )
+                });
+            peer.answer(&wire, json!({"descriptor":native})).await;
+            reply_ready(&mut peer, 7).await;
+        }
+    );
+    let session = session.unwrap();
+    for (handle, attach) in [("zoom-ok", true), ("zoom-abandon", false)] {
+        let (opened, ()) = tokio::join!(
+            session.call(
+                "computer.zoom",
+                json!({
+                    "context":{"operation_id":handle}, "observation_id":"observed",
+                    "region":{"left":0,"top":0,"right":2,"bottom":1}
+                })
+            ),
+            async {
+                let wire = request(&mut peer, "computer.zoom").await;
+                peer.answer(&wire, json!({"reader":handle,"size_bytes":3,"expires_at":"2026-08-20T00:01:00Z",
+                "image":{"source_observation_id":"observed","target_id":"display",
+                    "source_width":2,"source_height":1,"region":{"left":0,"top":0,"right":2,"bottom":1},
+                    "image_width":2,"image_height":1,"mime_type":"image/jpeg","captured_at":"2026-08-20T00:00:00Z"}})).await;
+            }
+        );
+        assert_eq!(opened.unwrap()["reader"], handle);
+        assert!(
+            session
+                .reader(handle, ReaderKind::Observation { size_bytes: 3 })
+                .await
+                .is_err()
+        );
+        if attach {
+            let (closed, ()) = tokio::join!(
+                async {
+                    let mut reader = session
+                        .reader(handle, ReaderKind::Zoom { size_bytes: 3 })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        reader.next_chunk().await.unwrap().unwrap(),
+                        Bytes::from_static(b"img")
+                    );
+                    assert!(reader.next_chunk().await.unwrap().is_none());
+                    reader.close(&OperationId::new("close-zoom")).await
+                },
+                async {
+                    peer.read_transfer(handle, vec![Bytes::from_static(b"img")], false)
+                        .await;
+                    let wire = request(&mut peer, "computer.close_observation").await;
+                    assert_eq!(wire["params"]["reader"], handle);
+                    peer.answer(&wire, completion(b"img")).await;
+                }
+            );
+            closed.unwrap();
+        } else {
+            let (discarded, ()) = tokio::join!(session.discard_reader(handle), async {
+                let reset = peer.data(Kind::Reset).await;
+                assert_eq!(reset.selectors.handle(), handle);
+                peer.frame(
+                    &reset.selectors,
+                    Kind::Reset,
+                    reset.offset,
+                    Bytes::new(),
+                    reset.reset,
+                )
+                .await;
+            });
+            discarded.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn guarded_computer_dispatch_reports_local_refusal_and_reconciles_only_original_id() {
+    use owlagent_envd_client::{protocol::request_digest, session::OriginalOperation};
+    let (raw, mut peer) = reverse_socket_with(Config {
+        deadline: Duration::from_millis(180),
+        ..config()
+    })
+    .await;
+    let device = initialize_on(raw, &mut peer).await;
+    let session = open(&device, &mut peer, &Store::new(), "effect-scope").await;
+    let method = "computer.press_keys";
+    let operation = OperationId::new("press-once");
+    let params = json!({"context":{"operation_id":operation},"keys":["control","a"]});
+    let refused = session
+        .call_computer_mutation(method, params.clone(), Box::new(|_| {}))
+        .await;
+    assert!(matches!(refused, Err(Error::NotAdmitted)));
+    let digest = request_digest(method, params.clone()).unwrap();
+    let (lost, ()) = tokio::join!(
+        session.call_computer_mutation(
+            method,
+            params,
+            Box::new(|send| {
+                send();
+            })
+        ),
+        async {
+            let wire = request(&mut peer, method).await;
+            assert_eq!(wire["params"]["context"]["operation_id"], json!(operation));
+            assert_eq!(wire["params"]["keys"], json!(["control", "a"]));
+            // Carrier loses the typed result; only the original receipt remains recoverable.
+        }
+    );
+    assert!(matches!(lost, Err(Error::Disconnected)));
+    let original = OriginalOperation {
+        id: &operation,
+        method,
+        digest: Some(&digest),
+    };
+    let (verified, ()) = tokio::join!(session.receipt(&original), async {
+        let wire = request(&mut peer, "receipt.get").await;
+        assert_eq!(wire["params"]["operation_id"], json!(operation));
+        peer.answer(
+            &wire,
+            json!({"receipt":receipt(method, &operation, &digest, "completed", Some("succeeded"))}),
+        )
+        .await;
+    });
+    assert_eq!(verified.unwrap().operation_id, operation);
 }
 
 #[tokio::test]
@@ -843,6 +1002,9 @@ async fn late_bad_http_reply_leaves_reattached_reader_live() {
             http_reply(&listener, "environment.readiness", ready).await;
         });
         let current = current.unwrap();
+        let (opened, ()) = tokio::join!(current.call("computer.open_screen_stream", screen_params()),
+            http_reply(&listener, "computer.open_screen_stream", |wire| response(wire, screen_result("screen-new"))));
+        assert_eq!(opened.unwrap()["reader"], "screen-new");
         let kind = ReaderKind::Screen { max_dimension: 200 };
         let (reader, mut stream) = tokio::join!(current.reader("screen-new", kind), async {
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
@@ -910,6 +1072,7 @@ async fn new_epoch_never_consumes_old_esf1_tail_or_loses_valid_scope_to_old_malf
     let device = initialize_on(raw, &mut peer).await;
     let store = Store::new();
     let old = open(&device, &mut peer, &store, "shared-scope").await;
+    open_screen(&old, &mut peer, "old-screen").await;
     let kind = ReaderKind::Screen { max_dimension: 200 };
     let (reader, selectors) =
         tokio::join!(old.reader("old-screen", kind), peer.attach("old-screen"));
@@ -947,6 +1110,11 @@ async fn new_epoch_never_consumes_old_esf1_tail_or_loses_valid_scope_to_old_malf
         old_call.await.unwrap(),
         Err(Error::InvalidResponse(_))
     ));
+    assert!(matches!(
+        current.reader("old-screen", kind).await,
+        Err(Error::Attachment)
+    ));
+    open_screen(&current, &mut peer, "screen").await;
     let (fresh, ()) = tokio::join!(
         async {
             let mut reader = current.reader("screen", kind).await.unwrap();

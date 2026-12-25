@@ -1,3 +1,5 @@
+mod schema;
+
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -30,7 +32,14 @@ use owlagent_model::{
     ToolSchemaSpec,
     testing::{ScriptedModel, Step},
 };
-use owlagent_stream_protocol::{HarnessAguiObserver, consumer::StreamConsumer, wire::Event};
+use owlagent_stream_protocol::{
+    AguiEventProcessor, HarnessAguiObserver,
+    consumer::StreamConsumer,
+    display::{
+        DisplayFold, DisplayIdentity, FrameCorrelation, FramePosition, ItemStatus, ItemValue,
+    },
+    wire::{Event, MessageContent},
+};
 use serde_json::{Value, json};
 
 fn input() -> RunInput {
@@ -177,6 +186,119 @@ async fn reviewer_arguments_never_escape_in_public_calls() {
         2
     );
     fold(&mut StreamConsumer::default(), wire);
+}
+
+struct RedactOutcomes;
+
+impl AguiEventProcessor for RedactOutcomes {
+    fn result_content(
+        &self,
+        event: &Event,
+        content: &MessageContent,
+    ) -> Result<MessageContent, String> {
+        if event
+            .base()
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.contains_key("owlagent.tool_outcome"))
+        {
+            Ok(MessageContent::Text("redacted".into()))
+        } else {
+            Ok(content.clone())
+        }
+    }
+}
+
+#[tokio::test]
+async fn denied_and_skipped_siblings_project_one_classified_result_each() {
+    fn unused(name: &str, configure: impl FnOnce(&mut ToolDeclaration)) -> Tool<()> {
+        let mut declaration = ToolDeclaration::new(name, json!({"type":"object"}));
+        configure(&mut declaration);
+        Tool::standalone(
+            declaration,
+            |value: Value| {
+                if value.get("invalid").is_some() {
+                    Err(SafeFailure::new(
+                        ErrorKind::ToolOrExecution,
+                        "invalid_arguments",
+                        "invalid test arguments",
+                    ))
+                } else {
+                    Ok(value)
+                }
+            },
+            None,
+            |_: Value, _| Box::pin(async { panic!("a not-dispatched call ran") }),
+            |()| Ok(Vec::new()),
+        )
+    }
+    let agent = HarnessBuilder::<(), String>::new("classified-results")
+        .cost_policy(ModelCostPolicy::Disabled)
+        .tool(unused("denied", |tool| {
+            tool.permission = PermissionMode::Deny;
+        }))
+        .tool(unused("invalid", |tool| tool.retry_limit = 0))
+        .tool(unused("skipped", |_| {}))
+        .build()
+        .unwrap();
+    let mut steps = Vec::from(call_parts(0, "denied", false, &json!({})));
+    steps.extend(call_parts(1, "invalid", false, &json!({"invalid":true})));
+    steps.extend(call_parts(2, "skipped", false, &json!({})));
+    steps.push(finish(FinishReason::ToolRequest));
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])))
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let (bindings, _) = host.bindings();
+    let identity = bindings.identity();
+    let mut display = DisplayFold::new(DisplayIdentity {
+        thread: identity.history.thread_id.clone(),
+        run: identity.run_id.clone(),
+        producer_incarnation: "test".into(),
+        audience: "test".into(),
+        processor_version: "1".into(),
+        retention_version: "1".into(),
+    });
+    let mut observer = observer(&bindings).with_processor(RedactOutcomes);
+    let mut stream = agent.stream((), input(), bindings, RunOverrides::default());
+    let mut consumer = StreamConsumer::default();
+    let mut position = 0;
+    let mut outcomes = Vec::new();
+    while let Some(item) = stream.next().await {
+        for frame in observer.observe(&item).unwrap().durable {
+            let wire = schema::assert_event(&frame);
+            if let Some(outcome) = wire["metadata"]["owlagent.tool_outcome"].as_str() {
+                assert_eq!(wire["type"], "TOOL_CALL_RESULT");
+                assert!(wire["metadata"].get("owlagent.system_failure").is_none());
+                assert_eq!(wire["content"], "redacted");
+                outcomes.push(outcome.to_owned());
+            }
+            consumer.observe(wire, |_| Ok(())).unwrap();
+            position += 1;
+            display
+                .apply(
+                    FramePosition::Durable(position),
+                    frame,
+                    &FrameCorrelation::default(),
+                )
+                .unwrap();
+        }
+    }
+    observer.finish().unwrap();
+    consumer.finish().unwrap();
+    assert_eq!(outcomes, ["denied", "skipped"]);
+    for (name, status) in [
+        ("denied", ItemStatus::Failed),
+        ("skipped", ItemStatus::Completed),
+    ] {
+        let item = display
+            .items()
+            .iter()
+            .find(|item| item.shape.name.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(item.status, status);
+        assert_eq!(item.data["result"], ItemValue::Inline("redacted".into()));
+        assert_eq!(item.data["result_outcome"], ItemValue::Inline(name.into()));
+        assert!(!item.data.contains_key("metadata.owlagent.system_failure"));
+    }
 }
 
 fn approval_agent(count: Arc<AtomicUsize>) -> Agent<(), String> {

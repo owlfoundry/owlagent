@@ -3,8 +3,9 @@
 #[cfg(feature = "envd")]
 pub mod envd;
 
+pub(crate) mod accessibility;
 mod catalog;
-#[cfg(feature = "realtime")]
+mod computer;
 pub mod desktop;
 pub mod direct_local;
 #[cfg(feature = "docker")]
@@ -21,10 +22,12 @@ mod remote_posix;
 mod shell;
 mod tools;
 
+pub use accessibility::{AccessibilityMutationResult, AccessibilityRequest};
 pub use catalog::{
     Environment, EnvironmentController, EnvironmentMount, EnvironmentOutline, MountCatalog,
     MountId, MountOutline, Selector,
 };
+pub use computer::ComputerTools;
 pub use files::{
     AppliedFileChange, EnvironmentFileRef, FileChangeAction, FileEntry, FileKind, FileOperation,
     FileRequest, FileResponse, SearchHit,
@@ -46,6 +49,7 @@ pub use tools::EnvironmentTools;
 pub(crate) use catalog::EnvironmentOwner;
 #[cfg(feature = "realtime")]
 pub(crate) use catalog::{DesktopExecution, DesktopLease};
+pub(crate) use computer::ComputerCommand;
 #[cfg(feature = "acp")]
 pub(crate) use tools::EnvironmentInvocation;
 pub(crate) use tools::{
@@ -56,6 +60,19 @@ pub use tools::{DurableEnvironmentEvidence, DurableOperand, DurableRole};
 
 use owlagent_core::{EffectDisposition, ErrorKind, SafeFailure, TerminalEffectOutcome};
 
+pub(crate) const INPUT_FROZEN: &str = "computer_input_frozen";
+
+#[cfg(feature = "realtime")]
+pub(crate) fn input_frozen_failure() -> SafeFailure {
+    let mut failure = SafeFailure::new(
+        ErrorKind::ToolOrExecution,
+        INPUT_FROZEN,
+        "The input effect is uncertain. The Host must reconcile the original input before resuming control.",
+    );
+    failure.effect = Some(EffectDisposition::UnknownEffect);
+    failure
+}
+
 pub type Result<T> = std::result::Result<T, EnvironmentError>;
 
 /// Safe errors never include native paths, raw provider messages or credentials.
@@ -65,6 +82,8 @@ pub enum EnvironmentError {
     InvalidCatalog,
     #[error("Select one environment mount using matching selectors.")]
     Selection,
+    #[error("The arguments are outside the supported bounds.")]
+    InvalidArguments,
     #[error("The path is empty, ambiguous or outside the selected route.")]
     InvalidPath,
     #[error("This file name cannot be represented under the logical route.")]
@@ -110,6 +129,7 @@ impl EnvironmentError {
         let (code, effect) = match self {
             Self::InvalidCatalog => ("environment_catalog_invalid", None),
             Self::Selection => ("environment_select_mount", None),
+            Self::InvalidArguments => ("environment_invalid_arguments", None),
             Self::InvalidPath => ("environment_path_invalid", None),
             Self::Unrepresentable => ("environment_name_unrepresentable", None),
             Self::Denied => ("environment_action_denied", None),

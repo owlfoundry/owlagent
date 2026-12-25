@@ -303,6 +303,19 @@ approval or feedback. Unresolved deferral fails the callback inside the sandbox.
 
 ### Settlement, retention and explicit values
 
+Callback replies pass bounded JSON into the sandbox. Authorized Computer and browser screenshot
+bytes stay in the Harness. Each supplement carries its image's geometry ID and travels once
+with a successful outer result in callback admission order. Unsupported content fails the
+callback without exposing its payload. No supplements publish after a failed runner or a
+final-output submission.
+
+In Live, inline tools share the prepared surface with direct Computer, clipboard, accessibility
+and overlay calls. The runner stays foreground and retains the response's control scope through
+approval, any program-file read and all callbacks. Revocation wakes the sandbox, closes callback
+admission and drains started work with its original owner. A bounded ledger reports admitted
+operations and their effect evidence in admission order, excluding those confirmed not
+dispatched. A newer control epoch cannot revive an old script.
+
 Only the outer runner can enter `ToolExecutionRuntime` and release an `exec-*` receipt. Nested
 calls await actual results or original-scope process observations. A task requiring independent
 retention is ineligible; advertise task support only if the outer owner can supervise it through

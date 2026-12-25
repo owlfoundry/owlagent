@@ -139,6 +139,11 @@ struct ControlPacket {
     body: Bytes,
     dispatch: Dispatch,
 }
+enum Outgoing {
+    Control(ControlPacket),
+    Unfenced(Wire),
+}
+
 type ScopeQueue = (Option<SessionId>, VecDeque<ControlPacket>);
 
 #[derive(Default)]
@@ -210,16 +215,18 @@ struct State {
 }
 
 impl State {
-    fn next(&mut self) -> Option<Wire> {
+    fn next(&mut self) -> Option<Outgoing> {
         // Give every class bounded progress. A credit-starved transfer never enters this pump.
         const ORDER: [usize; 9] = [0, 1, 4, 2, 1, 3, 4, 3, 5];
         for _ in ORDER {
             let class = ORDER[self.cursor];
             self.cursor = (self.cursor + 1) % ORDER.len();
             let frame = match class {
-                0..=3 => self.next_control(class),
-                4 => self.next_data().map(Wire::Binary),
-                _ => std::mem::take(&mut self.pong).then_some(Wire::Ping),
+                0..=3 => self.control[class].pop().map(Outgoing::Control),
+                4 => self
+                    .next_data()
+                    .map(|body| Outgoing::Unfenced(Wire::Binary(body))),
+                _ => std::mem::take(&mut self.pong).then_some(Outgoing::Unfenced(Wire::Ping)),
             };
             if frame.is_some() {
                 return frame;
@@ -228,24 +235,15 @@ impl State {
         None
     }
 
-    fn next_control(&mut self, class: usize) -> Option<Wire> {
-        while let Some(packet) = self.control[class].pop() {
-            if packet.dispatch.allowed()
-                && let Some(pending) = self.pending.get_mut(&packet.route)
-            {
-                pending.dispatched = true;
-                return Some(Wire::Control(packet.body));
-            }
-            self.retire_request(&packet.route, Error::NotAdmitted);
-        }
-        None
-    }
-
     fn retire_request(&mut self, route: &Route, error: Error) {
-        let queued = self.control.iter_mut().any(|lane| lane.remove(route));
+        let _ = self.control.iter_mut().any(|lane| lane.remove(route));
         if let Some(entry) = self.pending.remove(route) {
             remember(&mut self.retired_requests, route.clone());
-            let failure = if queued { Error::NotAdmitted } else { error };
+            let failure = if entry.dispatched {
+                error
+            } else {
+                Error::NotAdmitted
+            };
             let _ = entry.response.send(Err(failure));
         }
     }
@@ -448,8 +446,15 @@ pub(super) trait ReadWire: Send + 'static {
     fn read(&mut self) -> impl Future<Output = Result<Wire, Error>> + Send;
 }
 
+pub(super) type FirstWrite<'a> =
+    dyn FnMut(&mut dyn FnMut() -> bool) -> Result<bool, Error> + Send + 'a;
+
 pub(super) trait WriteWire: Send + 'static {
-    fn write(&mut self, packet: Wire) -> impl Future<Output = Result<(), Error>> + Send;
+    fn write(
+        &mut self,
+        packet: Wire,
+        begin: &mut FirstWrite<'_>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 pub(super) struct Framed {
@@ -487,12 +492,45 @@ impl Framed {
                         }
                         state.next()
                     };
-                    if let Some(packet) = packet {
-                        tokio::time::timeout(config.deadline, writer.write(packet))
+                    match packet {
+                        Some(Outgoing::Control(ControlPacket {
+                            route,
+                            body,
+                            mut dispatch,
+                        })) => {
+                            let mut begin = |send: &mut dyn FnMut() -> bool| {
+                                let mut state = write_state.state.lock().expect("EIP pump state");
+                                let pending =
+                                    state.pending.get_mut(&route).ok_or(Error::NotAdmitted)?;
+                                let sent = dispatch.commit(send)?;
+                                pending.dispatched = sent;
+                                Ok(sent)
+                            };
+                            let result = tokio::time::timeout(
+                                config.deadline,
+                                writer.write(Wire::Control(body), &mut begin),
+                            )
+                            .await
+                            .map_err(|_| Error::Disconnected)?;
+                            if matches!(result, Err(Error::NotAdmitted)) {
+                                write_state
+                                    .state
+                                    .lock()
+                                    .expect("EIP pump state")
+                                    .retire_request(&route, Error::NotAdmitted);
+                            } else {
+                                result?;
+                            }
+                        }
+                        Some(Outgoing::Unfenced(packet)) => {
+                            tokio::time::timeout(
+                                config.deadline,
+                                writer.write(packet, &mut |send| Ok(send())),
+                            )
                             .await
                             .map_err(|_| Error::Disconnected)??;
-                    } else {
-                        changed.await;
+                        }
+                        None => changed.await,
                     }
                 }
             };
@@ -584,7 +622,11 @@ impl Carrier for Framed {
         }
     }
 
-    fn open(&self, options: TransferOptions) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
+    fn open(
+        &self,
+        options: TransferOptions,
+        _claimed: bool,
+    ) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
         Box::pin(async move {
             let live = options.live;
             let mut data = self.claim_transfer(options, false)?.ok_or(Error::Busy)?;

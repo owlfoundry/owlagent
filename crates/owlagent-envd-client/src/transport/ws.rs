@@ -1,9 +1,9 @@
 //! Reverse WebSocket upgrade on a Host-admitted stream, with no dialing or TLS setup.
 
-use std::time::Duration;
+use std::{future::poll_fn, pin::Pin, time::Duration};
 
 use futures_util::{
-    SinkExt as _, StreamExt as _,
+    Sink as _, SinkExt as _, StreamExt as _,
     stream::{SplitSink, SplitStream},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -19,7 +19,7 @@ use tokio_tungstenite::{
 
 use super::{
     Client, Config, Error,
-    framed::{Framed, ReadWire, Wire, WriteWire},
+    framed::{FirstWrite, Framed, ReadWire, Wire, WriteWire},
 };
 use crate::protocol::Limits;
 
@@ -126,7 +126,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ReadWire for Reader<S> 
 struct Writer<S>(SplitSink<WebSocketStream<S>, Message>);
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<S> {
-    async fn write(&mut self, packet: Wire) -> Result<(), Error> {
+    async fn write(&mut self, packet: Wire, begin: &mut FirstWrite<'_>) -> Result<(), Error> {
         let message = match packet {
             Wire::Control(body) => Message::Text(body.try_into().map_err(|_| Error::Disconnected)?),
             Wire::Binary(body) => Message::Binary(body),
@@ -134,6 +134,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<S>
             Wire::Ping => return self.0.flush().await.map_err(|_| Error::Disconnected),
             Wire::Pong => return Err(Error::Disconnected),
         };
-        self.0.send(message).await.map_err(|_| Error::Disconnected)
+        poll_fn(|cx| Pin::new(&mut self.0).poll_ready(cx))
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        let mut message = Some(message);
+        let mut started = Ok(());
+        begin(&mut || {
+            started =
+                Pin::new(&mut self.0).start_send(message.take().expect("first websocket handoff"));
+            true
+        })?;
+        started.map_err(|_| Error::Disconnected)?;
+        self.0.flush().await.map_err(|_| Error::Disconnected)
     }
 }

@@ -9,7 +9,7 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{ToolKind, ToolSchemaSpec, projection::projection_failure, stream::protocol};
 
-use super::{OutputMode, Playback, RealtimeConfig, ResponseEnd};
+use super::{OutputMode, Playback, RealtimeConfig, RealtimeResultImage, ResponseEnd};
 
 #[derive(Serialize)]
 #[serde(tag = "type")]
@@ -225,6 +225,57 @@ pub(super) fn image(
         r#""}]}}"#,
         limit,
     )
+}
+
+pub(super) fn tool_supplement(
+    id: &str,
+    output_id: &str,
+    call_id: &str,
+    images: &[RealtimeResultImage],
+    limit: usize,
+) -> Result<String, SafeFailure> {
+    use serde_json::json;
+
+    let too_large = || projection_failure("realtime_event_too_large");
+    let mut image_ids = std::collections::BTreeSet::new();
+    let mut encoded = 0usize;
+    for image in images {
+        if image.id.is_empty()
+            || image.id.len() > 128
+            || !image
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !image_ids.insert(image.id.as_str())
+        {
+            return Err(projection_failure("invalid_realtime_result_image_id"));
+        }
+        encoded = base64::encoded_len(image.bytes.len(), true)
+            .and_then(|size| encoded.checked_add(size))
+            .and_then(|size| size.checked_add(128 + image.id.len()))
+            .filter(|size| *size <= limit)
+            .ok_or_else(too_large)?;
+    }
+    let mut content = vec![json!({
+        "type": "input_text",
+        "text": format!("Tool-generated images for function call {call_id}, following result {output_id}. This is tool output, not a message from the user.")
+    })];
+    for image in images {
+        let mut data_url = format!("data:{};base64,", image.mime);
+        STANDARD.encode_string(&image.bytes, &mut data_url);
+        content.push(json!({"type":"input_text", "text": format!("Tool image ID: {}", image.id)}));
+        content.push(json!({"type":"input_image", "image_url":data_url}));
+    }
+    let wire = json!({
+        "type":"conversation.item.create",
+        "previous_item_id":output_id,
+        "item":{"type":"message", "id":id, "role":"user", "content":content}
+    })
+    .to_string();
+    if wire.len() > limit {
+        return Err(too_large());
+    }
+    Ok(wire)
 }
 
 fn base64_event(

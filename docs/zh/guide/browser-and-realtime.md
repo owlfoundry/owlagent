@@ -1,9 +1,9 @@
 ---
-title: CDP 浏览器工具与实时桌面
+title: CDP 浏览器、计算机操作与实时桌面
 description: 绑定限定范围的浏览器、授权人工接管，并将双工实时桌面会话接入展示链路。
 ---
 
-# 浏览器与实时桌面
+# 浏览器、计算机操作与实时桌面
 
 操作 CDP 页面需要 `browser` 和宿主管理的 `Arc<BrowserScope>`。双工会话需要 `realtime` 和 `Arc<CodexLiveModel>`。浏览器和桌面分别授权；仅提供桌面引导时无需原生桌面挂载。
 
@@ -26,6 +26,29 @@ let bindings = bindings.with_browsers(catalog);
 ::: warning 人工接管
 接管期间停止操作，等用户交还控制权后重新观察页面。接管前的元素和截图引用可能已失效。
 :::
+
+## 注册原子计算机工具
+
+构建智能体时注册 `ComputerTools`，再通过 `RunBindings::with_environment` 绑定宿主管理的挂载目录。工具列表取决于挂载提供的能力和当前授权。
+
+```rust
+use std::sync::Arc;
+use owlagent::harness::{HarnessBuilder, environment::ComputerTools};
+
+let builder: HarnessBuilder = HarnessBuilder::new("desktop")
+    .capability(Arc::new(ComputerTools::default()));
+```
+
+| 用途       | 工具                                                                  |
+| ---------- | --------------------------------------------------------------------- |
+| 检查桌面   | `computer_describe`、`computer_observe`、`computer_zoom`              |
+| 操作指针   | `computer_click`、`computer_move`、`computer_drag`、`computer_scroll` |
+| 操作键盘   | `computer_type_text`、`computer_press_keys`                           |
+| 读写剪贴板 | `computer_read_clipboard`、`computer_write_clipboard`                 |
+
+每次调用只执行一个操作。指针和缩放调用使用 `computer_observe` 返回的 `observation_id`；键盘和剪贴板通过挂载授权。普通运行默认使用像素坐标。无障碍工具提供读取接口 `computer_accessibility_*`，以及按原生后端区分的 `computer_ax`、`computer_uia` 和 `computer_atspi`。改动后的回读需要显式设置 `readback: true`，并持有当前检查权限。
+
+远程桌面启用 `envd-client`，以 `harness::environment::envd::Envd` 作为挂载源，并由宿主准备获授权的 EIP v1 Device、generation 和 Session。采集使用 EIP 图像或 ESF1 屏幕流；坐标根据原 Session 保留的观察记录解析。发送后断线时，由宿主精确重新附着原 Session，并用 `Envd::reconcile_computer_receipt` 查询原操作的回执。独立核实并释放仍按住的按键或按钮后，用终态回执调用 `Envd::acknowledge_computer_cleanup`，移除对应的查询记录。
 
 ## 运行实时会话
 
@@ -60,6 +83,12 @@ flowchart TD
     S --> D[桌面标注]
 ```
 
-入队成功不代表画面已经送达。持续推送时，把句柄交给输入任务，同时用 `collect()` 驱动会话直到得到终态结果或 `StreamTruncated`。宿主推送的图片仅供引导。Control 模式还需要独立的输入授权，以及与原生目标对应且已确认送达的画面。
+入队成功不代表画面已经送达。持续推送时，把句柄交给输入任务，同时用 `collect()` 驱动会话直到得到终态结果或 `StreamTruncated`。宿主推送的图片仅供引导。Control 模式使用同一组原子工具。先注册 `ComputerTools`，再用 `DesktopMode::Control` 和 `native_share(share, grant)`；分别批准观察和输入。指针调用使用 `normalized_1000` 坐标空间，并可用 `observation_id: "live"` 引用本轮已确认的原生共享画面。Guide 模式只开放读取和标注。旧版 `computer_batch` 已移除。
+
+输入效果未知、部分执行或清理未确认时，当前会话会冻结新的输入。宿主核实原操作并确认已释放输入后，调用 `desktop.reconcile_input()`，再调用 `desktop.resume_control()`。指针操作如果使用 `observation_id: "live"`，需等待当前控制 epoch 的新共享画面送达。也可以在该 epoch 重新调用 `computer_observe`，使用它返回的观察 ID。失去原执行所有者时，会话终止，原操作不得重放。
 
 启用 `stream-protocol` 后，可将 `OverlaySnapshot` 投影为 [AG-UI](./stream-and-display) 的 `owlagent.desktop.overlay` 自定义事件。
+
+## 在 CodeAct 中使用桌面
+
+启用 `codeact` 后，注册 `CodeActCapability` 并绑定宿主运行时。宿主实现 `CodeActSession::evaluate` 时，从 `CodeActRequest.callbacks` 获得 Rust 接口 `CodeActCallbacks::call`。脚本调用宿主暴露的入口，由入口通过该接口转发允许的 `computer_*` 原子工具调用。挂载授权、审批和 Live 控制规则保持一致。脚本获得有界的结构化结果和截图引用；模型可接收截图，脚本不读取图像字节。暂停或打断会撤销排队中的调用，已经发出的操作由原执行所有者完成结算。

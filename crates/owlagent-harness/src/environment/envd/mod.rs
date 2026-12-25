@@ -1,5 +1,6 @@
 //! Fixed-target Envd execution through EIP. The Host prepares and authorizes the carrier.
 
+mod computer;
 mod files;
 mod process;
 
@@ -26,6 +27,10 @@ use super::{
     Action, EffectContext, EnvironmentBinding, EnvironmentConnector, EnvironmentDescriptor,
     EnvironmentError, EnvironmentExecution, EnvironmentSource, FileRequest, FileResponse,
     PathStyle, PortObservation, PortRequest, ProcessControl, ProcessResult, Result, ShellRequest,
+    desktop::{
+        ClipboardRead, ComputerActionResult, ComputerAnchor, ComputerDescription, ComputerImage,
+        ComputerInput, InputPermit, ObservedComputer, Region,
+    },
     path::AbsolutePath,
 };
 use inventory::Capabilities;
@@ -71,6 +76,7 @@ pub struct EnvdReferences {
 pub struct Envd {
     config: EnvdConfig,
     prepare: Arc<Prepare>,
+    desktop: Arc<computer::Journal>,
 }
 
 impl Envd {
@@ -116,7 +122,35 @@ impl Envd {
             }) && (*action != Action::Shell || config.shell_profile.is_some())
         });
         d.hard_deadline &= d.actions.contains(&Action::Shell);
-        Ok(Self { config, prepare })
+        Ok(Self {
+            config,
+            prepare,
+            desktop: Arc::default(),
+        })
+    }
+    /// Retrieve the original native Desktop receipt after the Host reattaches the exact Session.
+    /// This read does not replay input or establish that input cleanup completed.
+    ///
+    /// # Errors
+    /// Returns unresolved evidence when correlation is absent or the receipt cannot be verified.
+    pub async fn reconcile_computer_receipt(
+        &self,
+        session: &ReadySession,
+        operation: &OperationId,
+    ) -> Result<Receipt> {
+        self.desktop.receipt(session, operation).await
+    }
+
+    /// Retire the original receipt lookup after the Host independently confirms native input cleanup.
+    /// Use the terminal receipt from [`Self::reconcile_computer_receipt`] for the exact Session.
+    /// # Errors
+    /// Rejects absent correlation, mismatched identity and nonterminal evidence.
+    pub fn acknowledge_computer_cleanup(
+        &self,
+        session: &ReadySession,
+        receipt: &Receipt,
+    ) -> Result<()> {
+        self.desktop.acknowledge_cleanup(session, receipt)
     }
 }
 
@@ -210,6 +244,7 @@ impl EnvironmentSource for Envd {
                 config: self.config.clone(),
                 access,
                 recovery_key,
+                desktop: self.desktop.clone(),
             }) as Box<dyn EnvironmentConnector>)
         })
     }
@@ -219,6 +254,7 @@ struct Connector {
     config: EnvdConfig,
     access: EnvdAccess,
     recovery_key: Option<String>,
+    desktop: Arc<computer::Journal>,
 }
 
 impl EnvironmentConnector for Connector {
@@ -231,6 +267,7 @@ impl EnvironmentConnector for Connector {
                 config,
                 access,
                 recovery_key,
+                desktop,
             } = *self;
             let expected = &config.descriptor.target;
             if expected.target != access.device.identity().id
@@ -253,6 +290,7 @@ impl EnvironmentConnector for Connector {
                 &session,
                 recovery_key.as_deref(),
                 &access.references,
+                desktop,
             ) {
                 Ok(execution) => Ok(Box::new(execution) as Box<dyn EnvironmentExecution>),
                 Err(error) => {
@@ -273,6 +311,7 @@ struct Execution {
     refs: EnvdReferences,
     profile: Option<(String, u64)>,
     owned_processes: Mutex<HashSet<String>>,
+    desktop: Arc<computer::Journal>,
     cleanup_failed: Arc<AtomicBool>,
 }
 
@@ -282,6 +321,7 @@ impl Execution {
         session: &ReadySession,
         restored: Option<&str>,
         references: &Arc<SessionReferences>,
+        desktop: Arc<computer::Journal>,
     ) -> Result<Self> {
         let native = session.evidence().descriptor();
         let profile = config.shell_profile.and_then(|id| {
@@ -322,6 +362,7 @@ impl Execution {
             refs,
             profile,
             owned_processes: Mutex::default(),
+            desktop,
             cleanup_failed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -518,6 +559,104 @@ impl EnvironmentExecution for Execution {
         Some(&self.refs.effect_session)
     }
 
+    #[cfg(feature = "realtime")]
+    fn open_screen_stream<'a>(
+        &'a self,
+        display: &'a str,
+        capture: super::desktop::ScreenCapture,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<Box<dyn super::desktop::ScreenStream>>> {
+        Box::pin(async move { self.screen(display, capture, &cancel).await })
+    }
+
+    fn read_accessibility(
+        &self,
+        request: super::AccessibilityRequest,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.read_desktop_accessibility(request, &cancel).await })
+    }
+
+    fn mutate_accessibility<'a>(
+        &'a self,
+        request: super::AccessibilityRequest,
+        operation: &'a OperationId,
+        permit: super::desktop::InputPermit,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<super::AccessibilityMutationResult>> {
+        Box::pin(async move {
+            self.mutate_desktop_accessibility(request, operation, permit, &cancel)
+                .await
+        })
+    }
+
+    fn describe_computer(
+        &self,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'_, Result<ComputerDescription>> {
+        Box::pin(async move { self.describe_desktop(&cancel).await })
+    }
+
+    fn observe_computer<'a>(
+        &'a self,
+        target_id: Option<&'a str>,
+        max_dimension: u16,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ObservedComputer>> {
+        Box::pin(async move {
+            self.observe_desktop(target_id, max_dimension, &cancel)
+                .await
+        })
+    }
+
+    fn zoom_computer<'a>(
+        &'a self,
+        anchor: &'a ComputerAnchor,
+        region: Region,
+        max_dimension: u16,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ComputerImage>> {
+        Box::pin(async move {
+            self.zoom_desktop(anchor, region, max_dimension, &cancel)
+                .await
+        })
+    }
+
+    fn input_computer<'a>(
+        &'a self,
+        anchor: Option<&'a ComputerAnchor>,
+        input: &'a ComputerInput,
+        operation: &'a OperationId,
+        permit: InputPermit,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ComputerActionResult>> {
+        Box::pin(async move {
+            self.input_desktop(anchor, input, operation, permit, &cancel)
+                .await
+        })
+    }
+
+    fn read_computer_clipboard(
+        &self,
+        max_bytes: usize,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'_, Result<ClipboardRead>> {
+        Box::pin(async move { self.read_desktop_clipboard(max_bytes, &cancel).await })
+    }
+
+    fn write_computer_clipboard<'a>(
+        &'a self,
+        text: &'a str,
+        operation: &'a OperationId,
+        permit: InputPermit,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ComputerActionResult>> {
+        Box::pin(async move {
+            self.write_desktop_clipboard(text, operation, permit, &cancel)
+                .await
+        })
+    }
+
     fn portable_state(&self) -> Result<Option<PortableState>> {
         let payload = serde_json::to_vec(&Portable {
             recovery_key: self.refs.recovery_key.clone(),
@@ -706,9 +845,19 @@ fn requirements(action: Action) -> Option<&'static [&'static str]> {
         Action::Interrupt | Action::Terminate => &["process.signal"],
         Action::PortInspect => &["port.inspect"],
         Action::PortWait => &["port.wait", "port.inspect"],
+        Action::ComputerDescribe => &["computer.describe"],
+        Action::ComputerObserve => &["computer.observe", "computer.close_observation"],
+        Action::ComputerZoom => &["computer.zoom", "computer.close_observation"],
+        Action::ComputerClick => &["computer.click", "receipt.get"],
+        Action::ComputerMove => &["computer.move", "receipt.get"],
+        Action::ComputerDrag => &["computer.drag", "receipt.get"],
+        Action::ComputerScroll => &["computer.describe", "computer.scroll", "receipt.get"],
+        Action::ComputerTypeText => &["computer.type_text", "receipt.get"],
+        Action::ComputerPressKeys => &["computer.press_keys", "receipt.get"],
+        Action::ComputerReadClipboard => &["computer.read_clipboard"],
+        Action::ComputerWriteClipboard => &["computer.write_clipboard", "receipt.get"],
         Action::Patch | Action::Discover => return None,
-        #[cfg(feature = "realtime")]
-        Action::DesktopObserve | Action::DesktopPointer | Action::DesktopKeyboard => return None,
+        accessibility => accessibility.accessibility_requirements(),
     })
 }
 

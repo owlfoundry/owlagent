@@ -415,7 +415,14 @@ Automatic creation requires the same admission before its triggering action. Dis
 creation or reject the mode if the provider can bypass this check. Send, media commit and clear
 report local acceptance separately from provider acknowledgement.
 Playback position is an estimate. Live tool calls require current preparation, authority and
-execution ownership. Only a confirmed result send establishes connection-local context presence.
+execution ownership. The Harness can project alias names and defaults from its scoped Environment
+catalog; arbitrary retrieved context does not become instructions.
+
+The adapter sends the bounded JSON function result and any authorized tool images as a single
+result settlement. OpenAI Realtime's function output is text, so its adapter sends a separate
+visual item linked to the output item and call ID. Each image names its corresponding result
+geometry ID. Both items require provider confirmation before continuation. The visual item is
+adapter-owned context and does not become authored input, canonical history or a display message.
 An interrupted or ambiguous send stays unresolved. Reconnect establishes a new ready scope and
 rebuilds context from confirmed facts; never reissue a mutation to reconstruct a missing result.
 A live conversation yields observations and history independently of business output validation.

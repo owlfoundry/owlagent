@@ -7,6 +7,7 @@ use owlagent_harness::{
 };
 use owlagent_stream_protocol::{
     AguiEventProcessor, HarnessAguiStreamObserver,
+    consumer::StreamConsumer,
     correlation::{CallAssociation, ScopedCall},
     display::{
         ContentAvailability, ContentRef, DisplayFold, DisplayIdentity, DisplaySnapshot,
@@ -16,7 +17,7 @@ use owlagent_stream_protocol::{
     },
     extension::{CitationProjection, CitationText, TextCitation},
     fragment::{self, FRAGMENT_NAME},
-    wire::{BaseEvent, Event, Timestamp},
+    wire::{BaseEvent, Event, Message, Timestamp},
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -1173,6 +1174,110 @@ fn snapshot_only_reply_is_retained_as_a_fact_until_its_call_is_projected() {
             .unwrap()
             .contains("unprojected-history")
     );
+}
+
+#[test]
+fn classified_results_survive_reordered_and_sparse_snapshots_at_every_cut() {
+    let scope = identity();
+    let mut journal = Journal::default();
+    journal.push(begin(), FrameCorrelation::default());
+    for frame in [
+        json!({"type":"TOOL_CALL_START","toolCallId":"live-call","toolCallName":"fetch"}),
+        json!({"type":"TOOL_CALL_END","toolCallId":"live-call"}),
+        json!({"type":"TOOL_CALL_RESULT","toolCallId":"live-call","messageId":"live-reply",
+               "content":"redacted","metadata":{"owlagent.tool_outcome":"denied","replace_me":"old"}}),
+        json!({"type":"MESSAGES_SNAPSHOT","messages":[
+            {"id":"past-reply","role":"tool","toolCallId":"past-call","content":"unprojected-history",
+                "metadata":{"owlagent.tool_outcome":"skipped"}},
+            {"id":"live-reply","role":"tool","toolCallId":"live-call","content":"redacted"}
+        ]}),
+        json!({"type":"MESSAGES_SNAPSHOT","messages":[
+            {"id":"past-parent","role":"assistant","content":"","toolCalls":[
+                {"id":"past-call","type":"function","function":{"name":"fetch","arguments":"{}"}}
+            ]}
+        ]}),
+        json!({"type":"MESSAGES_SNAPSHOT","messages":[
+            {"id":"past-parent","role":"assistant","content":"","toolCalls":[
+                {"id":"past-call","type":"function","function":{"name":"fetch","arguments":"{}"}}
+            ]},
+            {"id":"live-reply","role":"tool","toolCallId":"live-call","content":"redacted"}
+        ]}),
+    ] {
+        journal.wire(frame);
+    }
+    let cut = assert_every_cut(&scope, &journal);
+    for (id, outcome, status, content) in [
+        (
+            "live-call",
+            "denied",
+            ItemStatus::Failed,
+            ItemValue::Inline("redacted".into()),
+        ),
+        (
+            "past-call",
+            "skipped",
+            ItemStatus::Completed,
+            ItemValue::Omitted,
+        ),
+    ] {
+        let item = cut.items.iter().find(|item| item.id.id == id).unwrap();
+        assert_eq!(item.status, status);
+        assert_eq!(
+            item.data["result_outcome"],
+            ItemValue::Inline(outcome.into())
+        );
+        assert_eq!(item.data["result"], content);
+        assert!(!item.data.contains_key("metadata.owlagent.tool_outcome"));
+    }
+    let mut fold = DisplayFold::new(scope.clone());
+    let mut consumer = StreamConsumer::default();
+    for (position, frame, correlation) in &journal.frames {
+        fold.apply(*position, frame.clone(), correlation).unwrap();
+        consumer
+            .observe(serde_json::to_value(frame).unwrap(), |_| Ok(()))
+            .unwrap();
+        if let Event::MessagesSnapshot { messages, .. } = frame
+            && messages
+                .iter()
+                .any(|message| matches!(message, Message::Tool { id, .. } if id == "live-reply"))
+        {
+            let reply = consumer
+                .messages()
+                .find(|msg| msg["id"] == "live-reply")
+                .unwrap();
+            assert_eq!(reply["metadata"], json!({"owlagent.tool_outcome":"denied"}));
+        }
+    }
+    let resume = expected(&scope, Some(journal.head), &|_| {
+        ContentAvailability::Available
+    });
+    for replacement in [None, Some(ItemValue::Inline("skipped".into()))] {
+        let mut corrupted = cut.clone();
+        let item = corrupted
+            .items
+            .iter_mut()
+            .find(|item| item.id.id == "live-call")
+            .unwrap();
+        item.data.remove("result_outcome");
+        if let Some(value) = replacement {
+            item.data.insert("result_outcome".into(), value);
+        }
+        assert!(fold.resume(corrupted, resume).is_err());
+        assert_eq!(fold.snapshot(), cut);
+    }
+    let conflict = event(json!({"type":"MESSAGES_SNAPSHOT","messages":[
+        {"id":"live-reply","role":"tool","toolCallId":"live-call","content":"a replacement",
+            "metadata":{"owlagent.tool_outcome":"skipped"}}
+    ]}));
+    assert!(
+        fold.apply(
+            FramePosition::Durable(journal.head + 1),
+            conflict,
+            &FrameCorrelation::default()
+        )
+        .is_err()
+    );
+    assert_eq!(fold.snapshot(), cut);
 }
 
 #[test]

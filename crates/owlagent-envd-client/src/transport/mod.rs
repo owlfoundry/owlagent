@@ -155,7 +155,11 @@ trait Carrier: Send + Sync {
         dispatch: Dispatch,
     ) -> BoxFuture<'static, Result<Response, Error>>;
     fn register_session(&self, _session: SessionId, _active: Arc<AtomicBool>) {}
-    fn open(&self, options: TransferOptions) -> BoxFuture<'_, Result<Box<dyn Data>, Error>>;
+    fn open(
+        &self,
+        options: TransferOptions,
+        claimed: bool,
+    ) -> BoxFuture<'_, Result<Box<dyn Data>, Error>>;
     fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>>;
     fn detach(&self, session: &SessionId);
     fn fence(&self, session: &SessionId) {
@@ -187,10 +191,17 @@ trait Data: Send {
     fn finish(&mut self);
 }
 
+/// Synchronous admission at the carrier's send boundary. Under the current Host fence,
+/// call `send` once, or leave it uncalled to refuse admission. A `false` return from
+/// `send` means the carrier is backpressured and the next attempt will recheck authority.
+/// The guard itself must not wait, perform I/O, or reenter the carrier.
+pub type DispatchGuard = Box<dyn FnMut(&mut dyn FnMut() -> bool) + Send>;
+
 #[derive(Default)]
 struct Dispatch {
     session: Option<Arc<AtomicBool>>,
     transfer: Option<Arc<AtomicBool>>,
+    guard: Option<DispatchGuard>,
 }
 
 impl Dispatch {
@@ -199,6 +210,28 @@ impl Dispatch {
             .into_iter()
             .flatten()
             .all(|active| active.load(Ordering::Acquire))
+    }
+
+    fn commit(&mut self, send: &mut dyn FnMut() -> bool) -> Result<bool, Error> {
+        if !self.allowed() {
+            return Err(Error::NotAdmitted);
+        }
+        let Some(guard) = self.guard.as_mut() else {
+            return Ok(send());
+        };
+        let mut attempt = None;
+        guard(&mut || {
+            if attempt.is_some() {
+                return false;
+            }
+            let wrote = send();
+            attempt = Some(wrote);
+            wrote
+        });
+        if attempt != Some(false) {
+            self.guard = None;
+        }
+        attempt.ok_or(Error::NotAdmitted)
     }
 }
 
@@ -302,6 +335,12 @@ struct FencedSession {
     limits: Option<Limits>,
 }
 
+struct IssuedTransfer {
+    selectors: Selectors,
+    epoch: NonZeroU64,
+    source: &'static str,
+}
+
 #[derive(Default)]
 struct Binding {
     initializing: bool,
@@ -310,7 +349,7 @@ struct Binding {
     sessions: HashMap<SessionId, SessionDescriptor>,
     opening: usize,
     switching: HashSet<SessionId>,
-    issued_handles: VecDeque<Selectors>,
+    issued_handles: VecDeque<IssuedTransfer>,
     issued_sessions: VecDeque<Session>,
     fenced_sessions: VecDeque<FencedSession>,
 }
@@ -471,7 +510,7 @@ impl Client {
         name: &str,
         params: P,
     ) -> Result<Value, Error> {
-        self.call_with_completion(session, name, params, None, false)
+        self.call_with_completion(session, name, params, None, false, None)
             .await
     }
 
@@ -563,7 +602,18 @@ impl Client {
         name: &str,
         params: P,
     ) -> Result<Value, Error> {
-        self.call_with_completion(session, name, params, None, true)
+        self.call_with_completion(session, name, params, None, true, None)
+            .await
+    }
+
+    pub(crate) async fn guarded_call<P: Serialize>(
+        &self,
+        session: &Session,
+        name: &str,
+        params: P,
+        guard: DispatchGuard,
+    ) -> Result<Value, Error> {
+        self.call_with_completion(Some(session), name, params, None, true, Some(guard))
             .await
     }
 
@@ -581,6 +631,7 @@ impl Client {
         params: P,
         transfer: Option<Arc<AtomicBool>>,
         managed: bool,
+        guard: Option<DispatchGuard>,
     ) -> Result<Value, Error> {
         if matches!(
             name,
@@ -612,6 +663,7 @@ impl Client {
         let (outbound, mut dispatch, context) =
             self.prepare(session, name, params, self.request_id()?, managed)?;
         dispatch.transfer = transfer;
+        dispatch.guard = guard;
         let owner = reserve.is_some().then(|| self.clone());
         let inner = Arc::downgrade(&self.0);
         let call = self.0.carrier.control(outbound, dispatch);
@@ -716,7 +768,21 @@ impl Client {
                     )
                     .map_err(Error::InvalidResponse)?;
                 let mut binding = self.0.binding.lock().expect("EIP binding lock");
-                record_resource(&mut binding.issued_handles, options.selectors.clone())?;
+                if binding
+                    .issued_handles
+                    .iter()
+                    .any(|issued| issued.selectors == options.selectors)
+                {
+                    return Err(Error::InvalidResponse(ProtocolError::Payload));
+                }
+                if binding.issued_handles.len() == RESOURCE_HISTORY {
+                    binding.issued_handles.pop_front();
+                }
+                binding.issued_handles.push_back(IssuedTransfer {
+                    selectors: options.selectors.clone(),
+                    epoch: session.owner_epoch,
+                    source: method.name,
+                });
                 Ok(Acquired::Transfer(options))
             }
         }
@@ -908,7 +974,7 @@ impl Client {
             outbound,
             Dispatch {
                 session: active,
-                transfer: None,
+                ..Dispatch::default()
             },
             context,
         ))
@@ -1083,35 +1149,49 @@ impl Client {
             .limits
             .intersect(device.limits)
             .intersect(bound.descriptor.limits);
-        let options = TransferContext {
+        TransferContext {
             active: bound.active.clone(),
             frame_limit: limits.frame,
         }
         .options(&session.id, handle, direction, live)
-        .map_err(|_| Error::Attachment)?;
-        if !options.fits_data() {
-            return Err(Error::Attachment);
-        }
-        Ok(options)
+        .map_err(|_| Error::Attachment)
+    }
+
+    fn reader_source(
+        &self,
+        session: &Session,
+        options: &TransferOptions,
+    ) -> Result<&'static str, Error> {
+        self.0
+            .binding
+            .lock()
+            .expect("EIP binding lock")
+            .issued_handles
+            .iter()
+            .find(|issued| {
+                issued.epoch == session.owner_epoch && issued.selectors == options.selectors
+            })
+            .and_then(|issued| {
+                let method = inventory::method(issued.source)?;
+                (method.transfer == Some((TransferAction::Open, Direction::ServerToClient)))
+                    .then_some(issued.source)
+            })
+            .ok_or(Error::Attachment)
     }
 
     pub(crate) async fn discard_reader(
         &self,
         session: &Session,
         handle: &str,
+        methods: &Capabilities,
     ) -> Result<(), Error> {
-        let options =
+        let mut options =
             self.transfer_options(session, handle, Direction::ServerToClient, false, true)?;
-        if !self
-            .0
-            .binding
-            .lock()
-            .expect("EIP binding lock")
-            .issued_handles
-            .contains(&options.selectors)
-        {
-            return Err(Error::Attachment);
-        }
+        let source = self.reader_source(session, &options)?;
+        methods.require(source)?;
+        options.live = source == "computer.open_screen_stream";
+        // Abandonment uses RESET or HTTP DELETE, including after an unsuccessful attach.
+        // A typed finite close requires EOF and must not be used to accept partial bytes.
         tokio::time::timeout(self.0.deadline, self.0.carrier.discard_unclaimed(options))
             .await
             .map_err(|_| Error::CleanupUnconfirmed)?
@@ -1125,7 +1205,7 @@ impl Client {
         handle: &str,
         kind: ReaderKind,
     ) -> Result<Reader, Error> {
-        self.reader(session, handle, kind, None).await
+        self.reader(session, handle, kind, None, false).await
     }
 
     pub(crate) async fn reader(
@@ -1134,6 +1214,7 @@ impl Client {
         handle: &str,
         kind: ReaderKind,
         owner: Option<&crate::session::ReadySession>,
+        claimed: bool,
     ) -> Result<Reader, Error> {
         let parser = if let ReaderKind::Screen { max_dimension } = kind {
             Some(esf1::Parser::new(max_dimension).map_err(|_| Error::Attachment)?)
@@ -1147,7 +1228,12 @@ impl Client {
             parser.is_some(),
             owner.is_some(),
         )?;
-        let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options))
+        if !options.fits_data()
+            || owner.is_some() && self.reader_source(session, &options)? != kind.open_method()
+        {
+            return Err(Error::Attachment);
+        }
+        let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options, claimed))
             .await
             .map_err(|_| Error::Disconnected)??;
         Ok(Reader {
@@ -1184,8 +1270,11 @@ impl Client {
             false,
             owner.is_some(),
         )?;
+        if !options.fits_data() {
+            return Err(Error::Attachment);
+        }
         let chunk_limit = options.limit - options.selectors.overhead();
-        let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options))
+        let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options, false))
             .await
             .map_err(|_| Error::Disconnected)??;
         Ok(Writer {
@@ -1315,7 +1404,27 @@ fn result(response: Result<Response, Error>) -> Result<Value, Error> {
 pub enum ReaderKind {
     File,
     Observation { size_bytes: u64 },
+    Zoom { size_bytes: u64 },
     Screen { max_dimension: u32 },
+}
+
+impl ReaderKind {
+    pub(crate) const fn open_method(self) -> &'static str {
+        match self {
+            Self::File => "file.open_reader",
+            Self::Observation { .. } => "computer.observe",
+            Self::Zoom { .. } => "computer.zoom",
+            Self::Screen { .. } => "computer.open_screen_stream",
+        }
+    }
+
+    pub(crate) const fn close_method(self) -> &'static str {
+        match self {
+            Self::File => "file.close_reader",
+            Self::Observation { .. } | Self::Zoom { .. } => "computer.close_observation",
+            Self::Screen { .. } => "computer.close_screen_stream",
+        }
+    }
 }
 
 pub struct Reader {
@@ -1399,11 +1508,7 @@ impl Reader {
         if self.parser.is_none() && !self.ended {
             return Err(Error::Transfer);
         }
-        let method = match self.kind {
-            ReaderKind::File => "file.close_reader",
-            ReaderKind::Observation { .. } => "computer.close_observation",
-            ReaderKind::Screen { .. } => "computer.close_screen_stream",
-        };
+        let method = self.kind.close_method();
         let value = self
             .client
             .call_with_completion(
@@ -1412,6 +1517,7 @@ impl Reader {
                 json!({"context": {"operation_id": operation}, "reader": &self.handle}),
                 self.parser.is_none().then(|| self.data.completion()),
                 self.owner.is_some(),
+                None,
             )
             .await?;
         if self.parser.is_some() {
@@ -1428,7 +1534,7 @@ impl Reader {
         if completion["produced_bytes"].as_u64() != Some(self.total)
             || completion["digest"]["algorithm"] != "sha256"
             || completion["digest"]["value"] != digest
-            || matches!(self.kind, ReaderKind::Observation { size_bytes } if size_bytes != self.total)
+            || matches!(self.kind, ReaderKind::Observation { size_bytes } | ReaderKind::Zoom { size_bytes } if size_bytes != self.total)
         {
             return Err(Error::Integrity);
         }
@@ -1536,6 +1642,7 @@ impl SealedWriter {
                 &params,
                 Some(self.0.data.completion()),
                 self.0.owner.is_some(),
+                None,
             )
             .await?;
         self.0.data.finish();

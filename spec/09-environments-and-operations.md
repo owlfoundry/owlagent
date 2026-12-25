@@ -310,35 +310,45 @@ authentication, and durable proxy lifecycle are independent Host/provider operat
 
 ## Computer, clipboard, and accessibility
 
-Computer actions use the native `computer.*` family, separate from browser CDP and `browser.*`.
-Exact permissions distinguish description, observation, zoom, pointer/keyboard input, clipboard,
-and Accessibility operations. An observation binds a target, mount incarnation, generation, and
-applicable geometry. A native-input admission also binds the applicable control epoch. Checked
-coordinates establish the correct frame, not pixel freshness, focus, or application outcome.
+`ComputerTools` is an explicit opt-in, independent of browser and realtime. Model-facing
+`computer_*` tools use their exact native operations and independent Environment grants:
 
-Pointer input uses an admitted observation and explicit coordinate space. Keyboard and clipboard
-actions select their own target, rather than silently inheriting a prior screenshot's mount.
-Zoom returns detail from the original source frame and does not create a replacement input
-coordinate space. Validate bounds, selected target, generation, and control epoch immediately
-before native dispatch; a changed binding requires fresh observation or control admission.
-Run-local observations and native nodes are not resumable handles.
+| Operations                          | Model operands and bounds                                                                                                                                                                                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `describe`, `observe`               | Optional alias; observation may select a display and set `max_dimension` (256–2048, 1280 default)                                                                                                            |
+| `zoom`                              | Observation ID, nonempty half-open region and the same `max_dimension`                                                                                                                                       |
+| `click`, `move`, `drag`, `scroll`   | Observation ID, then points; buttons are left, right or middle. Click count is 1–2. Drag duration is 100–3000 ms. Scroll validates the advertised unit before moving (±10000 pixels or ±100 steps per axis). |
+| `type_text`, `press_keys`           | Optional alias; 1–16384 UTF-8 bytes or 1–8 simultaneous canonical physical keys                                                                                                                              |
+| `read_clipboard`, `write_clipboard` | Optional alias; read limit 1–16384 UTF-8 bytes, no truncation. Write allows empty text up to 16384 UTF-8 bytes without NUL.                                                                                  |
 
-Clipboard read and write are independent plain-text actions. A permitted read does not grant
-write, typing, or synchronization with a human client. Accessibility reads and mutations use
-bounded native node references and method-specific capabilities. Platform identifiers and node
-data are observations, not general process or filesystem authority. Missing methods fail
-explicitly without a Shell, browser, clipboard, or keyboard fallback.
+Points are closed `{x,y}` objects. Normalized coordinates accept 0–1000 and map as
+`min(size - 1, floor(value * size / 1000))`. Pixel coordinates use `0 <= value < size`.
+For normalized zoom, floor low edges and ceil high edges, allowing a right or bottom edge at
+1000. Zoom uses the original observation's coordinate frame and neither creates nor renews an anchor. Scroll
+amounts never scale with the coordinate mode; positive values move right and down.
+`describe`, `observe` and `zoom` report the coordinate space. Ordinary calls default to pixels;
+Live uses `normalized_1000`.
 
-A multi-step input request pins the same exact target, validates the requested actions before
-the first step, then rechecks current permission, geometry and control epoch before each native
-dispatch. Revocation before a step yields `NotDispatched` for that step; earlier steps retain
-their evidence. A receipt verifies native input only within its declared effect scope.
-`input_cleanup_complete` separately reports whether input such as held keys/buttons was
-released. On partial or unknown effect, or incomplete cleanup, preserve the evidence and require
-a fresh observation and inspection before further mutation. In particular, when
-`input_cleanup_complete = false`, reconcile held input before admitting new actions. Reject a
-missing, expired or mismatched pointer anchor before dispatch. A new observation can establish
-current geometry; it cannot settle an earlier unknown effect.
+An opaque observation binds its Run view, mount, execution, generation, target, geometry,
+applicable control epoch and expiry. Pointer and zoom calls inherit its exact scope without an
+alias override. Keyboard and clipboard select their own ordinary alias or default. Clipboard read
+reports `text`, `no_content` or `no_text`; write grants neither paste nor typing.
+
+The accessibility facet offers `computer_accessibility_{describe,roots,inspect,find,read,range,range_read}`
+and the closed unions `computer_ax`, `computer_uia` and `computer_atspi`. Each mutation variant
+has a separate grant. Opaque node, range, action and continuation references bind the original
+execution and backend epoch. Inspect is an additional grant at mutation admission and readback
+publication; AT-SPI copy/cut require clipboard write and paste requires clipboard read. A
+mutation reports native status and `dispatch_complete` separately from its application outcome,
+which remains unverified. Missing capabilities never fall back to Shell, CDP or simulated input.
+
+One input call owns one operation ID, one dispatch, its receipt and separate cleanup evidence.
+Validate the requested and effective operands, then check the current pin, geometry, permissions
+and control epoch again at dispatch. Revocation before dispatch reports `NotDispatched`.
+Successful input requires a successful receipt, executed effect and `input_cleanup_complete`.
+A partial or unknown effect and incomplete cleanup require reconciliation before another Live
+mutation. A new observation establishes coordinates, not the earlier effect or release of held
+keys and buttons. Run-local observation and accessibility handles cannot cross a checkpoint.
 
 ### Screen stream
 

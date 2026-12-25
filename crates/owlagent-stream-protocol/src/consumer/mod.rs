@@ -5,7 +5,6 @@ mod cut;
 mod document;
 
 pub(crate) use cut::{DisplayFinish, RunPhase};
-pub(crate) use document::tool_failed;
 
 use std::collections::BTreeSet;
 
@@ -102,7 +101,33 @@ struct Reply {
     message: String,
     owner: Owner,
     failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<ToolOutcome>,
     projected: bool,
+}
+
+pub(crate) const TOOL_OUTCOME_KEY: &str = "owlagent.tool_outcome";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolOutcome {
+    Denied,
+    Skipped,
+}
+
+impl ToolOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplyEvidence {
+    pub failed: bool,
+    pub outcome: Option<ToolOutcome>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

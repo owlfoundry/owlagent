@@ -53,13 +53,15 @@ impl Resolve for ExternalResolver {
 }
 
 fn send_error(error: &reqwest::Error) -> Error {
-    if std::iter::successors(error.source(), |source| (*source).source())
-        .any(<dyn std::error::Error>::is::<AddressDenied>)
-    {
-        Error::AddressDenied
-    } else {
-        Error::Disconnected
+    for source in std::iter::successors(error.source(), |source| (*source).source()) {
+        if source.is::<AddressDenied>() {
+            return Error::AddressDenied;
+        }
+        if matches!(source.downcast_ref::<Error>(), Some(Error::NotAdmitted)) {
+            return Error::NotAdmitted;
+        }
     }
+    Error::Disconnected
 }
 
 const CONTROL: &str = "/eip/control";
@@ -376,16 +378,29 @@ fn check(
 }
 
 impl HttpInner {
-    async fn exchange(&self, request: Outbound) -> Result<Response, Error> {
+    async fn exchange(&self, request: Outbound, mut dispatch: Dispatch) -> Result<Response, Error> {
         let deadline = if acquisition(request.method) {
             self.deadline.saturating_mul(2)
         } else {
             self.deadline
         };
+        // The HTTP connection (including TLS) can remain pending long after send() is
+        // polled. Release the complete EIP envelope only at the body handoff.
+        let length = request.body.len();
+        let body = Body::wrap_stream(stream::once(async move {
+            let mut chunk = Bytes::new();
+            let mut body = Some(request.body);
+            dispatch.commit(&mut || {
+                chunk = body.take().expect("first HTTP body handoff");
+                true
+            })?;
+            Ok::<_, Error>(chunk)
+        }));
         let mut response = self
             .request(Method::POST, CONTROL)
             .header(header::CONTENT_TYPE, JSON)
-            .body(request.body)
+            .header(header::CONTENT_LENGTH, length)
+            .body(body)
             .timeout(deadline)
             .send()
             .await
@@ -424,13 +439,14 @@ impl Carrier for Http {
                 return Err(Error::NotAdmitted);
             }
             let session = request.route.session.clone();
+            let active = dispatch.session.clone();
             let result = tokio::select! {
                 biased;
-                () = http.wait_session(dispatch.session.as_ref()) => Err(Error::Disconnected),
-                result = http.exchange(request) => result,
+                () = http.wait_session(active.as_ref()) => Err(Error::Disconnected),
+                result = http.exchange(request, dispatch) => result,
             };
             if matches!(result, Err(Error::InvalidResponse(_)))
-                && let (Some(active), Some(session)) = (dispatch.session.as_ref(), session)
+                && let (Some(active), Some(session)) = (active.as_ref(), session)
             {
                 http.retire_session(&session, Some(active));
             }
@@ -438,7 +454,11 @@ impl Carrier for Http {
         })
     }
 
-    fn open(&self, options: TransferOptions) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
+    fn open(
+        &self,
+        options: TransferOptions,
+        claimed: bool,
+    ) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
         Box::pin(async move {
             let method = if options.live {
                 Method::GET
@@ -458,8 +478,11 @@ impl Carrier for Http {
                 body: None,
                 sender: None,
                 upload: None,
-                done: false,
-                abandoning: false,
+                state: if claimed {
+                    TransferState::ClaimAttaching
+                } else {
+                    TransferState::Owned
+                },
                 runtime: tokio::runtime::Handle::current(),
             };
             if options.direction == Direction::ServerToClient {
@@ -491,6 +514,7 @@ impl Carrier for Http {
                 }));
                 data.sender = Some(sender);
             }
+            data.state = TransferState::Owned;
             Ok(Box::new(data) as Box<dyn Data>)
         })
     }
@@ -509,6 +533,13 @@ impl Carrier for Http {
     }
 }
 
+enum TransferState {
+    ClaimAttaching,
+    Owned,
+    Abandoning,
+    Finished,
+}
+
 struct HttpData {
     inner: Arc<HttpInner>,
     selectors: Selectors,
@@ -518,8 +549,7 @@ struct HttpData {
     body: Option<reqwest::Response>,
     sender: Option<mpsc::Sender<Bytes>>,
     upload: Option<JoinHandle<Result<(), Error>>>,
-    done: bool,
-    abandoning: bool,
+    state: TransferState,
     runtime: tokio::runtime::Handle,
 }
 
@@ -534,7 +564,7 @@ impl HttpData {
 
     fn start_abandon(&mut self) -> JoinHandle<Result<(), Error>> {
         self.stop_body();
-        self.abandoning = true;
+        self.state = TransferState::Abandoning;
         let (inner, selectors, token, direction) = (
             self.inner.clone(),
             self.selectors.clone(),
@@ -605,7 +635,7 @@ impl Data for HttpData {
     }
 
     fn finish(&mut self) {
-        self.done = true;
+        self.state = TransferState::Finished;
         self.stop_body();
         self.inner.finish(&self.selectors, &self.token);
     }
@@ -613,8 +643,14 @@ impl Data for HttpData {
 
 impl Drop for HttpData {
     fn drop(&mut self) {
-        if !self.done && !self.abandoning {
-            drop(self.start_abandon());
+        match self.state {
+            TransferState::ClaimAttaching => {
+                // The original claim retains cleanup across failed/cancelled attachment and
+                // waits for DELETE. Release just the local slot so that owner can use it.
+                self.inner.finish(&self.selectors, &self.token);
+            }
+            TransferState::Owned => drop(self.start_abandon()),
+            TransferState::Abandoning | TransferState::Finished => (),
         }
     }
 }
@@ -622,6 +658,206 @@ impl Drop for HttpData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DelayedConnect {
+        address: SocketAddr,
+        entered: Arc<Semaphore>,
+        release: Arc<Semaphore>,
+    }
+
+    impl Resolve for DelayedConnect {
+        fn resolve(&self, _: Name) -> Resolving {
+            let (address, entered, release) =
+                (self.address, self.entered.clone(), self.release.clone());
+            Box::pin(async move {
+                entered.add_permits(1);
+                release.acquire().await?.forget();
+                Ok(Box::new([address].into_iter()) as Addrs)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_http_connection_cannot_commit_after_revocation_or_cancellation() {
+        use crate::protocol::{RequestId, Route};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+        let limit = Duration::from_secs(2);
+        let body = Bytes::from_static(b"exact-native-envelope");
+        for cancel in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let entered = Arc::new(Semaphore::new(0));
+            let release = Arc::new(Semaphore::new(0));
+            let http = Http(Arc::new(HttpInner {
+                origin: Url::parse(&format!("http://delayed.invalid:{}", address.port())).unwrap(),
+                client: reqwest::Client::builder()
+                    .no_proxy()
+                    .dns_resolver(Arc::new(DelayedConnect {
+                        address,
+                        entered: entered.clone(),
+                        release: release.clone(),
+                    }))
+                    .build()
+                    .unwrap(),
+                auth: HeaderValue::from_static("Bearer fixture"),
+                deadline: limit,
+                transfers: Mutex::default(),
+                detach: Notify::new(),
+                delete: Semaphore::new(1),
+            }));
+            let current = Arc::new(AtomicBool::new(true));
+            let sent = Arc::new(AtomicBool::new(false));
+            let mut pending = http.control(
+                Outbound {
+                    method: crate::inventory::method("computer.click").unwrap(),
+                    route: Route {
+                        id: RequestId::Integer(1),
+                        session: Some(SessionId::new("session").unwrap()),
+                    },
+                    response_limit: 4096,
+                    body: body.clone(),
+                    expected_device: None,
+                    expected_generation: None,
+                    required_methods: Vec::new(),
+                },
+                Dispatch {
+                    guard: Some(Box::new({
+                        let current = current.clone();
+                        let sent = sent.clone();
+                        move |send| {
+                            if current.load(Ordering::Acquire) {
+                                sent.store(send(), Ordering::Release);
+                            }
+                        }
+                    })),
+                    ..Dispatch::default()
+                },
+            );
+            tokio::select! {
+                result = &mut pending => panic!("request completed during DNS: {result:?}"),
+                ready = timeout(limit, entered.acquire()) => ready.unwrap().unwrap().forget(),
+            }
+            assert!(!sent.load(Ordering::Acquire));
+            if cancel {
+                drop(pending);
+                release.add_permits(1);
+                assert!(
+                    timeout(Duration::from_millis(50), listener.accept())
+                        .await
+                        .is_err()
+                );
+            } else {
+                current.store(false, Ordering::Release);
+                release.add_permits(1);
+                let observe = async {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    let mut wire = Vec::new();
+                    let _ = peer.read_to_end(&mut wire).await;
+                    assert!(!wire.windows(body.len()).any(|bytes| bytes == body));
+                };
+                let (result, ()) = timeout(limit, async { tokio::join!(pending, observe) })
+                    .await
+                    .unwrap();
+                assert!(matches!(result, Err(Error::NotAdmitted)), "{result:?}");
+            }
+            assert!(!sent.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_reader_failure_has_one_confirmed_abandon() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::{TcpListener, TcpStream},
+            sync::oneshot,
+            time::timeout,
+        };
+
+        async fn request(listener: &TcpListener, method: &str) -> TcpStream {
+            let (peer, _) = listener.accept().await.unwrap();
+            let mut peer = BufReader::new(peer);
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert!(
+                line.starts_with(&format!("{method} /eip/transfer")),
+                "{line}"
+            );
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+            }
+            peer.into_inner()
+        }
+
+        let limit = Duration::from_secs(2);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = Http(Arc::new(HttpInner {
+            origin: Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            auth: HeaderValue::from_static("Bearer fixture"),
+            deadline: limit,
+            transfers: Mutex::default(),
+            detach: Notify::new(),
+            delete: Semaphore::new(1),
+        }));
+        let (deleting, delete_seen) = oneshot::channel();
+        let (confirm, confirmation) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut get = request(&listener, "GET").await;
+            get.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(get);
+            let mut delete = request(&listener, "DELETE").await;
+            deleting.send(()).unwrap();
+            confirmation.await.unwrap();
+            delete
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let options = TransferOptions {
+            selectors: Selectors::new("session", "claimed-reader").unwrap(),
+            session_active: Arc::new(AtomicBool::new(true)),
+            direction: Direction::ServerToClient,
+            live: true,
+            limit: 1024,
+        };
+        assert!(matches!(
+            http.open(
+                TransferOptions {
+                    selectors: options.selectors.clone(),
+                    session_active: options.session_active.clone(),
+                    ..options
+                },
+                true
+            )
+            .await,
+            Err(Error::Rejected)
+        ));
+        let mut cleanup = http.discard_unclaimed(options);
+        tokio::select! {
+            result = &mut cleanup => panic!("reader cleanup finished before DELETE acknowledgment: {result:?}"),
+            seen = timeout(limit, delete_seen) => seen.unwrap().unwrap(),
+        }
+        assert!(
+            timeout(Duration::from_millis(10), &mut cleanup)
+                .await
+                .is_err()
+        );
+        confirm.send(()).unwrap();
+        timeout(limit, cleanup).await.unwrap().unwrap();
+        peer.await.unwrap();
+        assert!(http.0.transfers.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn stale_invalid_response_cannot_retire_the_replacement_transfer() {
