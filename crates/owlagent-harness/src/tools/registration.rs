@@ -46,6 +46,8 @@ pub enum ToolSource {
 pub struct ToolDeclaration {
     pub name: String,
     pub source: ToolSource,
+    #[cfg(feature = "codeact")]
+    pub codeact: crate::capability::codeact::CodeActToolPolicy,
     pub managed_id: Option<String>,
     pub superseded_by_tool_ids: Vec<String>,
     pub version: String,
@@ -71,6 +73,8 @@ impl ToolDeclaration {
         Self {
             name: name.into(),
             source: ToolSource::Native,
+            #[cfg(feature = "codeact")]
+            codeact: crate::capability::codeact::CodeActToolPolicy::Excluded,
             managed_id: None,
             superseded_by_tool_ids: Vec::new(),
             version: String::new(),
@@ -511,6 +515,8 @@ type Classify = dyn Fn(&Value) -> DeferWhen + Send + Sync;
 enum Implementation {
     #[cfg(feature = "mcp")]
     Mcp(Arc<crate::mcp::Registration>),
+    #[cfg(feature = "codeact")]
+    CodeAct(crate::capability::codeact::Registration),
     #[cfg(feature = "browser")]
     Browser(crate::capability::browser::BrowserRegistration),
     #[cfg(feature = "realtime")]
@@ -538,6 +544,29 @@ impl RegisteredTool {
         }
     }
 
+    #[cfg(feature = "codeact")]
+    pub(crate) fn codeact(
+        declaration: ToolDeclaration,
+        registration: crate::capability::codeact::Registration,
+    ) -> Self {
+        Self {
+            declaration,
+            dependencies: None,
+            fields: false,
+            object_import: None,
+            implementation: Implementation::CodeAct(registration),
+            redact: Arc::new(|_| Value::Null),
+        }
+    }
+
+    #[cfg(feature = "codeact")]
+    pub(crate) fn codeact_runner(&self) -> Option<&crate::capability::codeact::Registration> {
+        match &self.implementation {
+            Implementation::CodeAct(registration) => Some(registration),
+            _ => None,
+        }
+    }
+
     #[cfg_attr(
         not(feature = "mcp"),
         expect(clippy::unused_self, reason = "feature-disabled hint is constant")
@@ -551,6 +580,19 @@ impl RegisteredTool {
         {
             None
         }
+    }
+
+    #[cfg(feature = "codeact")]
+    pub(crate) fn codeact_eligible(&self) -> bool {
+        use crate::capability::codeact::CodeActToolPolicy;
+        self.declaration.codeact == CodeActToolPolicy::Inline
+            && !self.declaration.defer
+            && self.dependencies.is_none()
+            && !matches!(self.declaration.ordering, OrderingPolicy::Control)
+            && (matches!(
+                self.implementation,
+                Implementation::Local { .. } | Implementation::Environment { .. }
+            ) || self.is_browser())
     }
 
     #[cfg(feature = "realtime")]
@@ -632,6 +674,10 @@ impl RegisteredTool {
     pub(crate) fn is_local(&self) -> bool {
         #[cfg(feature = "mcp")]
         if self.mcp().is_some() {
+            return true;
+        }
+        #[cfg(feature = "codeact")]
+        if self.codeact_runner().is_some() {
             return true;
         }
         if self.is_browser() {

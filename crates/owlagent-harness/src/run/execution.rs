@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use super::EnteredRun;
 use super::{
     RunAuthority, RunIdentity, RunUse,
-    batch::{FunctionState, PumpPhase, pump},
+    batch::{BatchUntil, FunctionState, PumpPhase, pump},
     bindings::{LiveRun, check_running, interrupted},
     driver::RunDriver,
 };
@@ -40,6 +40,8 @@ const OWNER_DRAIN: Duration = Duration::from_secs(1);
 pub(super) const OWNER_CONTACT: Duration = Duration::from_secs(5);
 
 pub(crate) struct DispatchContext {
+    #[cfg(feature = "codeact")]
+    pub(crate) codeact_lease: Option<Arc<ExecutionLease>>,
     pub effect: Arc<EffectFrontier>,
     pub cancellation: CancellationToken,
     #[cfg(feature = "mcp")]
@@ -55,9 +57,20 @@ pub(super) type ForegroundWait = ModelFuture<'static, (u64, EffectEvidence)>;
 pub(crate) type Cleanup = Box<dyn FnOnce() -> ModelFuture<'static, bool> + Send>;
 pub(crate) type DispatchCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// Which dispatch implementation owns joining its work after cancellation.
+#[derive(Clone, Copy)]
+pub(crate) enum EffectSupervision {
+    Ordinary,
+    #[cfg(feature = "codeact")]
+    CodeAct,
+    #[cfg(feature = "mcp")]
+    Mcp,
+}
+
 /// The already authorized and validated real target. Construction is confined to tool
 /// preparation (or the conformance fixture), never a new registry or public dispatch surface.
 pub(crate) struct PreparedInvocation {
+    pub(crate) supervision: EffectSupervision,
     pub(crate) effect: EffectFrontier,
     #[cfg(feature = "browser")]
     pub(crate) browser_wait: Option<Arc<crate::capability::browser::BrowserWaitSlot>>,
@@ -72,8 +85,6 @@ pub(crate) struct PreparedInvocation {
     // This dispatch has already started independent native work. Keep observing it while draining.
     pub(crate) observe_during_cleanup: bool,
     #[cfg(feature = "mcp")]
-    pub(crate) mcp_supervised: bool,
-    #[cfg(feature = "mcp")]
     pub(crate) mcp_release: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -84,6 +95,7 @@ pub(crate) struct PreparedBatch {
 }
 
 struct OperationTask {
+    supervision: EffectSupervision,
     gate: Arc<dyn EffectGate>,
     ordering: Arc<ThreadOrdering>,
     position: u64,
@@ -97,8 +109,6 @@ struct OperationTask {
     authorize_objects: Option<DispatchCheck>,
     cleanup: Cleanup,
     observe_during_cleanup: bool,
-    #[cfg(feature = "mcp")]
-    mcp_supervised: bool,
 }
 
 fn unanswered_index(slots: &[UnansweredCall], call: &CallKey) -> Result<usize, SafeFailure> {
@@ -211,6 +221,7 @@ impl RunDriver {
         mut batch: Option<&mut FunctionState>,
     ) -> Result<ForegroundWait, SafeFailure> {
         let PreparedInvocation {
+            supervision,
             effect,
             #[cfg(feature = "browser")]
             browser_wait,
@@ -223,8 +234,6 @@ impl RunDriver {
             authorize_objects,
             cleanup,
             observe_during_cleanup,
-            #[cfg(feature = "mcp")]
-            mcp_supervised,
             #[cfg(feature = "mcp")]
             mcp_release,
         } = invocation;
@@ -239,7 +248,16 @@ impl RunDriver {
             return Err(execution_failure("execution_ordering_required"));
         };
         let mut admission = admission(&live.identity, policy, Arc::new(effect));
-        let position = match ordering.reserve(&admission) {
+        #[cfg(feature = "codeact")]
+        let parent = enclosing.as_ref().and_then(|lease| lease.position());
+        #[cfg(not(feature = "codeact"))]
+        let parent: Option<u64> = None;
+        let reservation = if parent.is_some() {
+            ordering.reserve_with_parent(&admission, parent)
+        } else {
+            ordering.reserve(&admission)
+        };
+        let position = match reservation {
             Err(error) => {
                 drain(cleanup).await;
                 return Err(error);
@@ -257,8 +275,8 @@ impl RunDriver {
             Ok(Reservation::New(position)) => position,
         };
         let wait = wait_for_gate_binding(live, &ordering, &admission.effect, position);
-        let gate = if let Some(batch) = batch.as_deref_mut() {
-            self.drive_batch(live, state, batch, Some(wait))
+        let gate = if let Some(batch) = batch.as_deref_mut().filter(|_| parent.is_none()) {
+            self.drive_batch(live, state, batch, BatchUntil::Ready(wait))
                 .await
                 .and_then(|ready| ready.expect("binding wait returns a result"))
         } else {
@@ -291,6 +309,7 @@ impl RunDriver {
         #[cfg(not(feature = "browser"))]
         let is_browser = false;
         let task = OperationTask {
+            supervision,
             gate,
             ordering: ordering.clone(),
             position,
@@ -304,8 +323,6 @@ impl RunDriver {
             authorize_objects,
             cleanup,
             observe_during_cleanup,
-            #[cfg(feature = "mcp")]
-            mcp_supervised,
         };
         let mut scope = Some(OwnedInvocation::new(move |lease| {
             Box::pin(task.execute(activation, lease))
@@ -736,6 +753,7 @@ pub(super) fn slot_reply(
     let mut scoped_operations = 0;
     let mut covered = std::collections::BTreeSet::new();
     let mut effect = EffectDisposition::NotDispatched;
+    let mut root_effect = EffectDisposition::NotDispatched;
     let mut reply = None;
     let mut receipt = None;
     if let Some(ordering) = live.execution.ordering.as_deref() {
@@ -748,9 +766,14 @@ pub(super) fn slot_reply(
                     .collect()
             },
         );
+        // A host-driven nested batch can explicitly select only its own positions. Recovery
+        // walks the entire ledger for a call and must never promote a child reply to the root.
+        let nested_batch =
+            positions.is_some() && entries.iter().all(|entry| entry.parent.is_some());
         // Ledger entries already distinguish every occurrence and target-scoped operation.
         // Only the portable list of IDs is deduplicated, not the evidence contributing to the fold.
         for entry in entries {
+            let root_of_slot = entry.parent.is_none() || nested_batch;
             scoped_operations += entry.operations.len();
             if positions.is_none() && !recovery_authorized(live, &entry) {
                 // Do not disclose inaccessible correlations or allow them to vanish from the fold.
@@ -762,17 +785,22 @@ pub(super) fn slot_reply(
                     operations.push(operation.operation.clone());
                 }
                 covered.insert(operation.operation.clone());
-                effect = combine(
-                    effect,
-                    operation
-                        .disposition
-                        .unwrap_or(EffectDisposition::UnknownEffect),
-                );
+                let disposition = operation
+                    .disposition
+                    .unwrap_or(EffectDisposition::UnknownEffect);
+                effect = combine(effect, disposition);
+                if root_of_slot {
+                    root_effect = combine(root_effect, disposition);
+                }
             }
-            let (released, known) = ordering.foreground_decision(entry.position);
-            reply = known.map(|reply| (entry.admission.owner, reply));
-            if released.is_some() {
-                receipt = released;
+            if root_of_slot {
+                let (released, known) = ordering.foreground_decision(entry.position);
+                if let Some(known) = known {
+                    reply = Some((entry.admission.owner, known));
+                }
+                if released.is_some() {
+                    receipt = released;
+                }
             }
         }
     }
@@ -805,8 +833,14 @@ pub(super) fn slot_reply(
             {
                 return Some(reply);
             }
+            // A known child failure is an ordinary script input, not the root's outcome.
+            // Unknown child evidence still fences the root reply and remains in the ledger.
             EffectEvidence {
-                disposition: effect,
+                disposition: if effect == EffectDisposition::UnknownEffect {
+                    effect
+                } else {
+                    root_effect
+                },
                 reply: Some(reply),
             }
             .checked(&owner)
@@ -1308,6 +1342,7 @@ impl OperationTask {
         lease: Arc<ExecutionLease>,
     ) -> EffectEvidence {
         let Self {
+            supervision,
             gate,
             ordering,
             position,
@@ -1321,8 +1356,6 @@ impl OperationTask {
             authorize_objects,
             cleanup,
             observe_during_cleanup,
-            #[cfg(feature = "mcp")]
-            mcp_supervised,
         } = self;
         let activation = tokio::select! {
             biased;
@@ -1394,6 +1427,16 @@ impl OperationTask {
                                     },
                                     || {
                                         dispatch(DispatchContext {
+                                            #[cfg(feature = "codeact")]
+                                            codeact_lease: matches!(
+                                                supervision,
+                                                EffectSupervision::CodeAct
+                                            )
+                                            .then(|| {
+                                                Arc::new(ExecutionLease::at_position(
+                                                    &lease, position,
+                                                ))
+                                            }),
                                             effect: intent.effect.clone(),
                                             cancellation: lease.cancellation().clone(),
                                             #[cfg(feature = "mcp")]
@@ -1404,29 +1447,17 @@ impl OperationTask {
                                     },
                                 ) {
                                     Ok(effect) => {
-                                        #[cfg(feature = "mcp")]
-                                        if mcp_supervised {
-                                            effect.await.checked(&intent.effect.owner)
+                                        if matches!(supervision, EffectSupervision::Ordinary) {
+                                            wait_effect(
+                                                &lease,
+                                                effect,
+                                                &intent,
+                                                observe_during_cleanup,
+                                                &mut pending_observation,
+                                            )
+                                            .await
                                         } else {
-                                            wait_effect(
-                                                &lease,
-                                                effect,
-                                                &intent,
-                                                observe_during_cleanup,
-                                                &mut pending_observation,
-                                            )
-                                            .await
-                                        }
-                                        #[cfg(not(feature = "mcp"))]
-                                        {
-                                            wait_effect(
-                                                &lease,
-                                                effect,
-                                                &intent,
-                                                observe_during_cleanup,
-                                                &mut pending_observation,
-                                            )
-                                            .await
+                                            effect.await.checked(&intent.effect.owner)
                                         }
                                     }
                                     Err(disposition) => EffectEvidence::operation(disposition),
@@ -1762,6 +1793,7 @@ pub(super) fn prepare_external(
     let authority = live.authority.clone();
     let grant = declaration.grant.clone();
     Ok(PreparedCall::Invoke(Box::new(PreparedInvocation {
+        supervision: EffectSupervision::Ordinary,
         effect,
         #[cfg(feature = "browser")]
         browser_wait: None,
@@ -1785,8 +1817,6 @@ pub(super) fn prepare_external(
         }),
         cleanup: Box::new(|| Box::pin(async { true })),
         observe_during_cleanup: false,
-        #[cfg(feature = "mcp")]
-        mcp_supervised: false,
         #[cfg(feature = "mcp")]
         mcp_release: None,
     })))

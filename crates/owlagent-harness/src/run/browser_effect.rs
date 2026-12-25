@@ -92,6 +92,8 @@ impl BrowserOperation {
                 owner_wait(
                     &operation.lease,
                     dispatch(DispatchContext {
+                        #[cfg(feature = "codeact")]
+                        codeact_lease: None,
                         effect: operation.original.effect.clone(),
                         cancellation: operation.lease.cancellation().clone(),
                         browser: Some(begin),

@@ -29,7 +29,7 @@ use crate::{
     failure,
     tools::{
         EffectEvidence, EffectOwner, ExecutionOwner, OrderingPolicy,
-        deferred::ReplyPolicy,
+        deferred::{CodeActOutput, ReplyPolicy},
         search::{Control, Forward, SearchError, decode, miss},
         surface::{PreparedSurface, Target},
     },
@@ -40,12 +40,17 @@ struct Completion {
     policy: ReplyPolicy,
     position: u64,
     evidence: EffectEvidence,
+    #[cfg(feature = "codeact")]
+    codeact: Option<super::codeact::FinalOutput>,
 }
 type Pending = FuturesUnordered<ModelFuture<'static, Completion>>;
 
 #[derive(Default)]
 pub(super) struct FunctionState {
     pending: Pending,
+    #[cfg(feature = "codeact")]
+    codeact: CodeActBatch,
+    pub(super) codeact_output: Option<Arc<CodeActOutput>>,
     #[cfg(feature = "browser")]
     browser_frontiers: Option<(
         super::browser_effect::Requests,
@@ -61,11 +66,87 @@ pub(super) struct FunctionState {
     deferred_fence: bool,
 }
 
+#[cfg(feature = "codeact")]
+#[derive(Default)]
+struct CodeActBatch {
+    runners: usize,
+    channel: Option<(
+        super::codeact::Requests,
+        tokio::sync::mpsc::Receiver<super::codeact::CallbackRequest>,
+    )>,
+    available: std::collections::VecDeque<super::codeact::CallbackRequest>,
+    active: BTreeMap<u64, (usize, bool)>,
+    waits: FuturesUnordered<ModelFuture<'static, super::codeact::CallbackCompletion>>,
+}
+
+#[cfg(feature = "codeact")]
+impl CodeActBatch {
+    fn channel(&mut self) -> super::codeact::Requests {
+        self.channel
+            .get_or_insert_with(|| tokio::sync::mpsc::channel(16))
+            .0
+            .clone()
+    }
+
+    fn next_ready(&mut self) -> Option<super::codeact::CallbackRequest> {
+        let mut blocked = std::collections::BTreeSet::new();
+        let index = self.available.iter().position(|request| {
+            let parent = request.parent();
+            if blocked.contains(&parent) {
+                return false;
+            }
+            if let Some((_, boundary)) = self.active.get(&parent)
+                && (*boundary || request.boundary())
+            {
+                blocked.insert(parent);
+                return false;
+            }
+            true
+        })?;
+        self.available.remove(index)
+    }
+
+    async fn advance(&mut self) -> Option<super::codeact::CallbackCompletion> {
+        tokio::select! {
+            biased;
+            Some(completed) = self.waits.next(), if !self.waits.is_empty() => {
+                let parent = completed.request.parent();
+                let active = self.active.get_mut(&parent).expect("active nested operation");
+                active.0 -= 1;
+                if active.0 == 0 { self.active.remove(&parent); }
+                Some(completed)
+            },
+            Some(request) = async {
+                match &mut self.channel {
+                    Some((_, rx)) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                self.available.push_back(request);
+                None
+            },
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        !self.waits.is_empty()
+            || !self.available.is_empty()
+            || self.channel.as_ref().is_some_and(|(_, rx)| !rx.is_empty())
+    }
+}
+
+pub(super) enum BatchUntil<F> {
+    Drained,
+    #[cfg(feature = "codeact")]
+    CodeActDrained,
+    Ready(F),
+}
+
 impl RunDriver {
     pub(super) async fn settle_batch(
         &mut self,
         run: &mut EnteredRun,
-        surface: &PreparedSurface,
+        surface: &Arc<PreparedSurface>,
         parts: &[ResponsePart],
         blocked: Option<SafeFailure>,
     ) -> Result<StepEnd, SafeFailure> {
@@ -122,7 +203,7 @@ impl RunDriver {
             }
             drop(guard);
             if let Err(error) = result {
-                state.stopped.get_or_insert(error);
+                state.stop(error);
                 self.settle_reply(skipped(&call.key))?;
             }
             if boundary {
@@ -197,6 +278,10 @@ impl RunDriver {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the single validator and output settlement fence together"
+    )]
     async fn settle_outputs(
         &mut self,
         live: &LiveRun,
@@ -209,13 +294,38 @@ impl RunDriver {
             for call in outputs {
                 self.settle_reply(ack(&call.key, OutputSettlement::Suppressed))?;
             }
-        } else if let Some((selected, unused)) = outputs.split_first() {
-            let candidate = json_arguments(selected.arguments.as_ref()).map(|arguments| {
-                OutputCandidate::Tool {
-                    name: selected.output_name.clone(),
-                    arguments,
-                }
-            });
+            return Ok(end);
+        }
+        let scripted = state.codeact_output.take().filter(|submitted| {
+            outputs
+                .first()
+                .is_none_or(|first| submitted.call.ordinal < first.key.ordinal)
+        });
+        let (key, candidate, unused, function) = match (scripted, outputs.split_first()) {
+            (Some(submitted), _) => {
+                let submitted = Arc::unwrap_or_clone(submitted);
+                (
+                    submitted.call,
+                    Some(OutputCandidate::Tool {
+                        name: submitted.name,
+                        arguments: submitted.arguments,
+                    }),
+                    outputs,
+                    true,
+                )
+            }
+            (None, Some((selected, unused))) => {
+                let candidate = json_arguments(selected.arguments.as_ref()).map(|arguments| {
+                    OutputCandidate::Tool {
+                        name: selected.output_name.clone(),
+                        arguments,
+                    }
+                });
+                (selected.key.clone(), candidate, unused, false)
+            }
+            (None, None) => return Ok(end),
+        };
+        {
             let result = tokio::select! {
                 biased;
                 error = interrupted(&live.cancellation, live.configuration.limits().deadline) => {
@@ -233,10 +343,10 @@ impl RunDriver {
             let suppressed = state.stopped.is_some()
                 || (result.is_ok() && self.steering.close_or_continue(may_continue));
             let reply = match result {
-                _ if suppressed => ack(&selected.key, OutputSettlement::Suppressed),
+                _ if suppressed => ack(&key, OutputSettlement::Suppressed),
                 Ok(accepted) => {
                     end = StepEnd::Completed(Some(accepted));
-                    ack(&selected.key, OutputSettlement::Selected)
+                    ack(&key, OutputSettlement::Selected)
                 }
                 Err(error)
                     if output::correctable(&error)
@@ -245,17 +355,41 @@ impl RunDriver {
                     self.retries += 1;
                     end = StepEnd::Continue(NewGenerationReason::OutputRetry);
                     retry(
-                        &selected.key,
+                        &key,
                         RetryPromptSource::Validator,
                         output::CORRECTION_PROMPT,
                     )
                 }
                 Err(error) => {
                     state.stopped = Some(error.clone());
-                    ack(&selected.key, OutputSettlement::Failed(error))
+                    ack(&key, OutputSettlement::Failed(error))
                 }
             };
-            self.settle_reply(reply)?;
+            if function {
+                // This is the existing function slot, not a synthetic model output call.
+                // Keep its ordinary return on success or suppression; replace that one reply
+                // only when output validation actually produced a correction or error.
+                let replacement = match reply {
+                    CallReply::Retry { .. } => Some(reply),
+                    CallReply::Return(ToolReturnPart {
+                        disposition: CallDisposition::Output(OutputSettlement::Failed(error)),
+                        ..
+                    }) => Some(returned(key, CallDisposition::Failed(error))),
+                    CallReply::Return(_) => None,
+                };
+                if let Some(replacement) = replacement
+                    && let Some(FrontierEvidence::Interrupted {
+                        completed_replies, ..
+                    }) = &mut self.history_evidence
+                    && let Some(prior) = completed_replies
+                        .iter_mut()
+                        .find(|reply| reply.call() == replacement.call())
+                {
+                    *prior = replacement;
+                }
+            } else {
+                self.settle_reply(reply)?;
+            }
             for call in unused {
                 self.settle_reply(ack(
                     &call.key,
@@ -273,7 +407,7 @@ impl RunDriver {
     async fn admit_call(
         &mut self,
         run: &mut EnteredRun,
-        surface: &PreparedSurface,
+        surface: &Arc<PreparedSurface>,
         call: &ToolCallPart,
         control: Option<Control>,
         state: &mut FunctionState,
@@ -297,6 +431,39 @@ impl RunDriver {
             Err(()) => return self.correct(&call.key, "@call_tool", 2, state),
         };
         let live = run.live();
+        #[cfg(feature = "codeact")]
+        if let Some(registration) = target.candidate.tool.codeact_runner() {
+            if dispatch_blocked {
+                return self.settle_reply(skipped(&call.key));
+            }
+            let selected = super::codeact::FinalOutput::default();
+            let requests = state.codeact.channel();
+            let prepared = self
+                .prepare_codeact(
+                    run,
+                    state,
+                    surface.clone(),
+                    target,
+                    call,
+                    requested,
+                    forwarded,
+                    registration.clone(),
+                    requests,
+                    selected.clone(),
+                )
+                .await?;
+            return self
+                .apply_prepared_with_output(
+                    run,
+                    surface,
+                    call,
+                    target,
+                    prepared,
+                    state,
+                    Some(selected),
+                )
+                .await;
+        }
         // Review borrows the driver but does not use the correction budget or save cuts.
         let mut corrections = std::mem::take(&mut self.tool_corrections);
         let prepared = pump(
@@ -304,7 +471,14 @@ impl RunDriver {
             Some(state),
             &mut corrections,
             PumpPhase::Finish,
-            self.prepare_call(live, target, call, requested, forwarded),
+            self.prepare_call(
+                live,
+                target,
+                call,
+                requested,
+                super::pipeline::occurrence(&call.key, forwarded),
+                false,
+            ),
         )
         .await;
         self.tool_corrections = corrections;
@@ -329,6 +503,36 @@ impl RunDriver {
         prepared: PreparedCall,
         state: &mut FunctionState,
     ) -> Result<(), SafeFailure> {
+        self.apply_prepared_with_output(
+            run,
+            surface,
+            call,
+            target,
+            prepared,
+            state,
+            #[cfg(feature = "codeact")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg_attr(
+        feature = "codeact",
+        expect(
+            clippy::too_many_arguments,
+            reason = "carry the runner candidate alongside its existing invocation slot"
+        )
+    )]
+    async fn apply_prepared_with_output(
+        &mut self,
+        run: &mut EnteredRun,
+        surface: &PreparedSurface,
+        call: &ToolCallPart,
+        target: &Target,
+        prepared: PreparedCall,
+        state: &mut FunctionState,
+        #[cfg(feature = "codeact")] codeact: Option<super::codeact::FinalOutput>,
+    ) -> Result<(), SafeFailure> {
         let live = run.live();
         let declaration = &target.candidate.tool.declaration;
         match prepared {
@@ -338,7 +542,9 @@ impl RunDriver {
                 declaration.retry_limit,
                 state,
             ),
-            PreparedCall::Deferred(request) => self.remember_deferred(surface, *request),
+            PreparedCall::Deferred(request) => {
+                self.remember_deferred(surface, *request, state.codeact_output.clone())
+            }
             PreparedCall::Reply(reply) => {
                 self.apply_reconciled(live, &reply_policy(target), reply, state)
             }
@@ -348,6 +554,10 @@ impl RunDriver {
                     .await?;
                 let slot = self.unanswered_slot(&call.key)?.clone();
                 let policy = reply_policy(target);
+                #[cfg(feature = "codeact")]
+                if codeact.is_some() {
+                    state.codeact.runners += 1;
+                }
                 state.pending.push(Box::pin(async move {
                     let (position, evidence) = wait.await;
                     Completion {
@@ -355,6 +565,8 @@ impl RunDriver {
                         policy,
                         position,
                         evidence,
+                        #[cfg(feature = "codeact")]
+                        codeact,
                     }
                 }));
                 Ok(())
@@ -388,7 +600,7 @@ impl RunDriver {
             run.live(),
             run.state(),
             state,
-            None::<std::future::Pending<()>>,
+            BatchUntil::<std::future::Pending<()>>::Drained,
         )
         .await?;
         #[cfg(feature = "browser")]
@@ -406,21 +618,56 @@ impl RunDriver {
         live: &LiveRun,
         capability_state: &crate::capability::CapabilityState,
         state: &mut FunctionState,
-        until: Option<impl Future<Output = T>>,
+        until: BatchUntil<impl Future<Output = T>>,
     ) -> Result<Option<T>, SafeFailure> {
-        #[cfg(not(feature = "browser"))]
+        #[cfg(not(any(feature = "browser", feature = "codeact")))]
         let _ = capability_state;
-        let admitting = until.is_some();
+        let admitting = matches!(&until, BatchUntil::Ready(_));
+        #[cfg(feature = "codeact")]
+        let runners_only = matches!(&until, BatchUntil::CodeActDrained);
         let mut until = std::pin::pin!(async move {
-            match until {
-                Some(until) => until.await,
-                None => std::future::pending().await,
+            if let BatchUntil::Ready(until) = until {
+                until.await
+            } else {
+                std::future::pending().await
             }
         });
-        while admitting || !state.pending.is_empty() {
+        loop {
+            #[cfg(feature = "codeact")]
+            if runners_only && state.codeact.runners == 0 {
+                break;
+            }
+            #[cfg(feature = "codeact")]
+            let nested_work = state.codeact.has_work();
+            #[cfg(not(feature = "codeact"))]
+            let nested_work = false;
+            if !(admitting || !state.pending.is_empty() || nested_work) {
+                break;
+            }
             if admitting && let Some(error) = state.stopped() {
                 return Err(error.clone());
             }
+            #[cfg(feature = "codeact")]
+            if let Some(request) = state.codeact.next_ready() {
+                let parent = request.parent();
+                let sequential = request.boundary();
+                if let Some(wait) =
+                    Box::pin(self.admit_codeact_callback(live, capability_state, state, request))
+                        .await
+                {
+                    let active = state.codeact.active.entry(parent).or_default();
+                    active.0 += 1;
+                    active.1 = sequential;
+                    state.codeact.waits.push(wait);
+                }
+                continue;
+            }
+            let advance_codeact = async {
+                #[cfg(feature = "codeact")]
+                return state.codeact.advance().await;
+                #[cfg(not(feature = "codeact"))]
+                std::future::pending::<()>().await;
+            };
             #[cfg(feature = "browser")]
             let result = tokio::select! {
                 biased;
@@ -440,12 +687,30 @@ impl RunDriver {
                     }
                     continue;
                 },
+                completed = advance_codeact => {
+                    #[cfg(feature = "codeact")]
+                    if let Some(completed) = completed {
+                        state.observe_callback(completed);
+                    }
+                    #[cfg(not(feature = "codeact"))]
+                    let () = completed;
+                    continue;
+                },
                 value = &mut until => return Ok(Some(value)),
             };
             #[cfg(not(feature = "browser"))]
             let result = tokio::select! {
                 biased;
                 Some(result) = state.pending.next(), if !state.pending.is_empty() => result,
+                completed = advance_codeact => {
+                    #[cfg(feature = "codeact")]
+                    if let Some(completed) = completed {
+                        state.observe_callback(completed);
+                    }
+                    #[cfg(not(feature = "codeact"))]
+                    let () = completed;
+                    continue;
+                },
                 value = &mut until => return Ok(Some(value)),
             };
             state.observe(live, &mut self.tool_corrections, result);
@@ -476,6 +741,9 @@ impl RunDriver {
             if !unknown || self.deferred.is_none() {
                 self.settle_reply(reply)?;
             }
+        }
+        if let Some(deferred) = &mut self.deferred {
+            deferred.codeact_output.clone_from(&batch.codeact_output);
         }
         Ok(())
     }
@@ -539,6 +807,49 @@ impl FunctionState {
             }
         }
         state
+    }
+
+    #[cfg(feature = "codeact")]
+    pub(super) fn complete_callback(
+        &mut self,
+        request: super::codeact::CallbackRequest,
+        policy: &ReplyPolicy,
+        reply: &CallReply,
+    ) {
+        if policy.required
+            && !matches!(reply, CallReply::Retry { .. })
+            && let Some(error) = blocking_failure(reply)
+        {
+            self.stop_for_policy(error);
+        }
+        if self.stopped.is_some() {
+            request.abort();
+        } else {
+            request.finish_reply(Some(reply));
+        }
+    }
+
+    #[cfg(feature = "codeact")]
+    fn observe_callback(&mut self, completed: super::codeact::CallbackCompletion) {
+        let super::codeact::CallbackCompletion {
+            request,
+            policy,
+            evidence,
+        } = completed;
+        if matches!(
+            evidence.disposition,
+            EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
+        ) {
+            request.mark_unknown();
+        }
+        if let Some(reply) = evidence.reply {
+            self.complete_callback(request, &policy, &reply);
+        } else if policy.required {
+            self.stop_for_policy(unresolved_effect());
+            request.abort();
+        } else {
+            request.finish_reply(None);
+        }
     }
 
     fn track_receipt(&mut self, live: &LiveRun, reply: &CallReply) {
@@ -634,8 +945,39 @@ impl FunctionState {
             policy,
             position,
             evidence,
+            #[cfg(feature = "codeact")]
+            codeact,
         } = completed;
-        let reply = slot_reply(live, slot, Some(&[position]));
+        let positions = [position];
+        #[cfg(feature = "codeact")]
+        let callback_positions = codeact.is_some().then(|| {
+            self.codeact.runners -= 1;
+            live.execution
+                .ordering
+                .as_ref()
+                .expect("CodeAct ordering")
+                .entries_for_call(&live.identity.history, &slot.key)
+                .into_iter()
+                .filter(|entry| entry.position == position || entry.parent == Some(position))
+                .map(|entry| entry.position)
+                .collect::<Vec<_>>()
+        });
+        #[cfg(feature = "codeact")]
+        let positions = callback_positions.as_deref().unwrap_or(&positions);
+        #[cfg(not(feature = "codeact"))]
+        let positions = &positions;
+        let reply = slot_reply(live, slot, Some(positions));
+        #[cfg(feature = "codeact")]
+        if matches!(&reply, CallReply::Return(part) if part.disposition == CallDisposition::Returned)
+            && let Some(candidate) =
+                codeact.and_then(|result| result.lock().expect("CodeAct output").take())
+            && self
+                .codeact_output
+                .as_ref()
+                .is_none_or(|prior| candidate.call.ordinal < prior.call.ordinal)
+        {
+            self.codeact_output = Some(candidate);
+        }
         let owner = live
             .execution
             .ordering
@@ -723,10 +1065,24 @@ pub(super) async fn pump<T>(
                 PumpPhase::AdmitOwner | PumpPhase::Finish => (),
             }
         }
+        let advance_codeact = async {
+            #[cfg(feature = "codeact")]
+            return batch.codeact.advance().await;
+            #[cfg(not(feature = "codeact"))]
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
             biased;
             Some(completed) = batch.pending.next(), if !batch.pending.is_empty() => {
                 batch.observe(live, corrections, completed);
+            },
+            completed = advance_codeact => {
+                #[cfg(feature = "codeact")]
+                if let Some(completed) = completed {
+                    batch.observe_callback(completed);
+                }
+                #[cfg(not(feature = "codeact"))]
+                let () = completed;
             },
             result = std::future::poll_fn(|cx| {
                 started = true;
@@ -802,7 +1158,7 @@ pub(super) fn resolved_tool<'a>(
 
 type ResolvedTool<'a> = (&'a Target, Option<Value>, bool);
 
-fn resolve_tool<'a>(
+pub(super) fn resolve_tool<'a>(
     surface: &'a PreparedSurface,
     call: &ToolCallPart,
 ) -> Result<Option<ResolvedTool<'a>>, ()> {

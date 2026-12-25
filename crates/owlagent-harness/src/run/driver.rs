@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     time::Instant,
 };
 
@@ -42,7 +43,7 @@ use crate::{
         DeferredBatch, ThreadOrdering,
         surface::{PreparedSurface, SurfaceExecution},
     },
-    usage::{Reporters, Reporting, UsageRecoveryHandle, display_chunks, measure},
+    usage::{Reporting, UsageRecoveryHandle, display_chunks, measure},
 };
 
 type Observed = (EventHeader, HarnessObservation);
@@ -321,7 +322,7 @@ impl RunDriver {
             .await;
         if !started {
             if self.continuation_accounting {
-                self.report_usage(&live.reporters, required, true).await;
+                self.report_usage(&live, required, true).await;
                 outcome.add_cleanup(std::mem::take(&mut self.issues));
             }
             self.history.messages.clear();
@@ -331,7 +332,7 @@ impl RunDriver {
         if !matches!(outcome.disposition(), RunDisposition::Completed)
             || !outcome.cleanup_issues().is_empty()
         {
-            self.report_usage(&live.reporters, required, true).await;
+            self.report_usage(&live, required, true).await;
             outcome.add_cleanup(std::mem::take(&mut self.issues));
         }
         if !self.boundary.blocked {
@@ -622,6 +623,10 @@ impl RunDriver {
             HarnessState::with_usage(history, live.model.profile.clone(), frontier, usage);
         state.capabilities = capabilities.clone();
         self.memory.persist(&mut state.capabilities);
+        #[cfg(feature = "codeact")]
+        if let Some(codeact) = &live.codeact {
+            state.capabilities.replace_builtin(codeact.snapshot());
+        }
         state.environments = environments;
         if let Some(ordering) = &live.execution.ordering {
             state.execution = ordering.snapshot();
@@ -919,7 +924,7 @@ impl RunDriver {
         let shield = accepted.is_err() || self.issues.len() > issue_base;
         if self.started {
             self.report_usage(
-                &run.live().reporters,
+                run.live(),
                 run.live().configuration.requires_usage_reporting(),
                 shield,
             )
@@ -1070,7 +1075,7 @@ impl RunDriver {
     async fn finish_step(
         &mut self,
         run: &mut EnteredRun,
-        surface: &PreparedSurface,
+        surface: &Arc<PreparedSurface>,
         requirement: &OutputRequirement,
         generation: GenerationEnd,
         issue_base: usize,
@@ -1110,7 +1115,7 @@ impl RunDriver {
     async fn finish_response(
         &mut self,
         run: &mut EnteredRun,
-        surface: &PreparedSurface,
+        surface: &Arc<PreparedSurface>,
         requirement: &OutputRequirement,
         parts: &[ResponsePart],
         issue_base: usize,
@@ -1546,20 +1551,15 @@ impl RunDriver {
         }
     }
 
-    pub(super) async fn report_usage(
-        &mut self,
-        reporters: &Reporters,
-        required: bool,
-        shield: bool,
-    ) {
+    pub(super) async fn report_usage(&mut self, live: &LiveRun, required: bool, shield: bool) {
         let result = self
             .reporting
             .report(
-                reporters,
+                &live.reporters,
                 &self.recovery,
                 &self.identity.run_id,
-                &self.cancellation,
-                self.deadline,
+                &live.cancellation,
+                live.configuration.limits().deadline,
                 shield,
             )
             .await;
@@ -1615,7 +1615,7 @@ impl RunDriver {
         step: &StepFacts,
     ) -> Result<
         (
-            PreparedSurface,
+            Arc<PreparedSurface>,
             OutputRequirement,
             Option<OutputRequirement>,
         ),
@@ -1633,7 +1633,7 @@ impl RunDriver {
         realtime: bool,
     ) -> Result<
         (
-            PreparedSurface,
+            Arc<PreparedSurface>,
             OutputRequirement,
             Option<OutputRequirement>,
         ),
@@ -1676,7 +1676,7 @@ impl RunDriver {
                         .is_some_and(|runtime| runtime.supports_external()),
             },
         )?;
-        Ok((surface, output, fallback))
+        Ok((Arc::new(surface), output, fallback))
     }
 
     async fn prepare(
@@ -2057,7 +2057,7 @@ struct RestoringGeneration {
     routes: Option<restore::SuspendedRoutes>,
 }
 
-struct PreparedStep<S = PreparedSurface> {
+struct PreparedStep<S = Arc<PreparedSurface>> {
     surface: S,
     projection: super::projection::RenderedProjection,
 }

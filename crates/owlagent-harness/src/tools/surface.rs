@@ -43,6 +43,8 @@ pub(crate) struct PreparedSurface {
     grouped: BTreeMap<(String, String), usize>,
     controls: BTreeMap<&'static str, Control>,
     directory: Directory,
+    #[cfg(feature = "codeact")]
+    codeact: Option<CodeActDirectory>,
     tools: Vec<ToolSchemaSpec>,
     instructions: Vec<TransientInstruction>,
     outputs: BTreeMap<String, Value>,
@@ -83,6 +85,8 @@ impl PreparedSurface {
             grouped: BTreeMap::new(),
             controls: BTreeMap::new(),
             directory: Directory::default(),
+            #[cfg(feature = "codeact")]
+            codeact: None,
             tools: Vec::new(),
             instructions: Vec::new(),
             outputs,
@@ -142,6 +146,8 @@ impl PreparedSurface {
             }
             surface.targets.push(target);
         }
+        #[cfg(feature = "codeact")]
+        surface.freeze_codeact(&entries, &surviving_groups)?;
         surface.directory = Directory::new(entries, surviving_groups);
         if !surface.directory.is_empty() {
             if Control::ALL.iter().any(|control| {
@@ -193,6 +199,32 @@ impl PreparedSurface {
         hex::encode(Sha256::digest(routes))
     }
 
+    #[cfg(feature = "codeact")]
+    fn freeze_codeact(
+        &mut self,
+        entries: &[DirectoryEntry],
+        groups: &BTreeMap<String, String>,
+    ) -> Result<(), SafeFailure> {
+        if self
+            .targets
+            .iter()
+            .any(|target| target.candidate.tool.codeact_runner().is_some())
+        {
+            self.codeact = Some(CodeActDirectory::freeze(
+                &self.targets,
+                entries,
+                groups,
+                &self.outputs,
+            )?);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "codeact")]
+    pub(crate) fn codeact(&self) -> &CodeActDirectory {
+        self.codeact.as_ref().expect("runner has frozen directory")
+    }
+
     pub(crate) fn output(&self, name: &str) -> bool {
         self.outputs.contains_key(name)
     }
@@ -221,6 +253,102 @@ impl PreparedSurface {
     }
 }
 
+#[cfg(feature = "codeact")]
+pub(crate) struct CodeActDirectory {
+    pub directory: Directory,
+    pub direct: BTreeMap<String, (String, Value)>,
+    pub eligible: BTreeSet<String>,
+    pub outputs: BTreeMap<String, Value>,
+}
+
+#[cfg(feature = "codeact")]
+impl CodeActDirectory {
+    fn freeze(
+        targets: &[Target],
+        entries: &[DirectoryEntry],
+        groups: &BTreeMap<String, String>,
+        outputs: &BTreeMap<String, Value>,
+    ) -> Result<Self, SafeFailure> {
+        use super::OrderingPolicy;
+        let mut names = BTreeMap::new();
+        let mut insert = |name: &str, identity: &str| -> Result<(), SafeFailure> {
+            let normalized = name
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            if names
+                .insert(normalized, identity.to_owned())
+                .is_some_and(|prior| prior != identity)
+            {
+                return Err(binding("codeact_tool_name_conflict"));
+            }
+            Ok(())
+        };
+        for reserved in [
+            "run_code",
+            "run_program",
+            "store",
+            "load",
+            "forget",
+            "print",
+            "submit",
+            "catalog",
+            "call",
+        ] {
+            insert(reserved, "@reserved")?;
+        }
+        for control in Control::ALL {
+            insert(control.name(), "@reserved")?;
+        }
+        let mut direct = BTreeMap::new();
+        let mut eligible = BTreeSet::new();
+        for target in targets {
+            let tool = &target.candidate.tool;
+            // This runner never reserves a Thread barrier; callback ordering is runner-local.
+            if !tool.codeact_eligible()
+                || target.permission == PermissionMode::Deny
+                || tool.declaration.ordering == OrderingPolicy::Barrier
+            {
+                continue;
+            }
+            insert(&target.name, &target.identity)?;
+            if tool.declaration.presentation.group.is_none() {
+                insert(&tool.declaration.name, &target.identity)?;
+                direct.insert(
+                    target.name.clone(),
+                    (target.name.clone(), tool.declaration.schema.clone()),
+                );
+            }
+            eligible.insert(target.identity.clone());
+        }
+        for name in outputs.keys() {
+            insert(name, &format!("output:{name}"))?;
+        }
+        let entries: Vec<_> = entries
+            .iter()
+            .filter(|entry| eligible.contains(&entry.identity))
+            .cloned()
+            .collect();
+        let groups = groups
+            .iter()
+            .filter(|(group, _)| entries.iter().any(|entry| &entry.group == *group))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Ok(Self {
+            directory: Directory::new(entries, groups),
+            direct,
+            eligible,
+            outputs: outputs.clone(),
+        })
+    }
+}
+
 impl Target {
     pub(crate) fn route(&self) -> DeferredRoute {
         self.candidate
@@ -244,7 +372,7 @@ impl Target {
         let candidate = &self.candidate;
         let tool = &candidate.tool;
         let d = &tool.declaration;
-        json!({
+        let contract = json!({
             "owner": candidate.owner.as_str(), "identity": self.identity,
             "source": d.source, "name": d.name, "version": d.version, "schema": d.schema,
             "presentation": d.presentation, "permission": self.permission, "grant": d.grant,
@@ -256,7 +384,17 @@ impl Target {
             "retry_limit": d.retry_limit, "required": d.required,
             "object_fields": tool.fields, "supports_object_refs": d.supports_object_refs,
             "max_dispatch_bytes": d.max_dispatch_bytes, "max_result_bytes": d.max_result_bytes,
-        })
+        });
+        #[cfg(feature = "codeact")]
+        let contract = match d.codeact {
+            crate::capability::codeact::CodeActToolPolicy::Excluded => contract,
+            policy @ crate::capability::codeact::CodeActToolPolicy::Inline => {
+                let mut contract = contract;
+                contract["codeact"] = json!(policy);
+                contract
+            }
+        };
+        contract
     }
 }
 

@@ -206,7 +206,7 @@ impl EffectGate for ExhaustedBatchGate {
 #[tokio::test(start_paused = true)]
 async fn exhausted_gate_retry_stops_pending_dispatch_but_keeps_started_sibling_result() {
     for (sibling_dispatched, checkpoint_wait) in [(false, false), (true, false), (false, true)] {
-        let (reads, export, uri) = super::objects::counted_export().await;
+        let (reads, export, uri) = super::objects::counted_export("tool/native/store").await;
         let execution = Arc::new(TestExecution::default());
         let mut correct = ToolDeclaration::new("correct", json!({"type":"object"}));
         correct.retry_limit = 0;

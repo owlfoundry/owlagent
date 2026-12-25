@@ -354,6 +354,8 @@ impl BindPlan {
             ));
         }
         let live = LiveRun {
+            #[cfg(feature = "codeact")]
+            codeact: None,
             identity: bindings.identity,
             cancellation: bindings.cancellation,
             #[cfg(feature = "realtime")]
@@ -376,6 +378,8 @@ impl BindPlan {
             checkpoint: bindings.checkpoint,
             execution: bindings.execution,
             reviewer: bindings.reviewer,
+            #[cfg(feature = "codeact")]
+            codeact_approval: bindings.codeact_approval,
             object_exports: bindings.object_exports,
             object_capture,
             #[cfg(feature = "browser")]
@@ -447,6 +451,17 @@ impl BindPlan {
             });
         }
         check_running(&live.cancellation, deadline)?;
+        #[cfg(feature = "codeact")]
+        let live = {
+            let mut live = live;
+            live.codeact = owners.iter().find_map(|owner| {
+                owner
+                    .scratch
+                    .downcast_ref::<std::sync::Arc<crate::capability::codeact::Bound>>()
+                    .cloned()
+            });
+            live
+        };
         Ok(BoundRun {
             definition,
             live,

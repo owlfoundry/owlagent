@@ -384,7 +384,7 @@ struct Active {
     binding: GenerationBinding,
     calls: Vec<FunctionCall>,
     parts: Vec<ResponsePart>,
-    surface: PreparedSurface,
+    surface: Arc<PreparedSurface>,
     hooks: LiveHooks,
 }
 
@@ -543,12 +543,8 @@ impl RunDriver {
             if let Some(failure) = &close.cleanup_failure {
                 self.model_cleanup(failure.clone());
             }
-            self.report_usage(
-                &live.reporters,
-                live.configuration.requires_usage_reporting(),
-                true,
-            )
-            .await;
+            self.report_usage(&live, live.configuration.requires_usage_reporting(), true)
+                .await;
             result.and_then(|()| close.failure.clone().map_or(Ok(None), Err))
         })
     }
@@ -596,7 +592,7 @@ impl RunDriver {
         entered: &mut EnteredRun,
         step: &StepFacts,
         start: &LiveStart,
-    ) -> Result<(PreparedSurface, LiveDeclaration), SafeFailure> {
+    ) -> Result<(Arc<PreparedSurface>, LiveDeclaration), SafeFailure> {
         let live = entered.live().clone();
         let desktop = start.control.desktop.as_ref();
         let extra = if desktop
@@ -814,7 +810,7 @@ impl RunDriver {
                         }
                         start.control.current.lock().expect("realtime response").take();
                         self.steering.phase(Phase::Preparing);
-                        self.report_usage(&live.reporters, live.configuration.requires_usage_reporting(), false).await;
+                        self.report_usage(&live, live.configuration.requires_usage_reporting(), false).await;
                     }
                     Some(event) => if let Some(active) = active.as_mut() && !active.current.fence.is_cancelled()
                         && let Some(output) = active.observe(event)
@@ -875,7 +871,7 @@ impl RunDriver {
         handle: &RealtimeHandle,
         declared: &LiveDeclaration,
         hooks: &mut LiveHooks,
-    ) -> Result<(Current, GenerationBinding, PreparedSurface), SafeFailure> {
+    ) -> Result<(Current, GenerationBinding, Arc<PreparedSurface>), SafeFailure> {
         enter_live_step(entered, hooks).await?;
         let (surface, round) = self.prepare_live(entered, &hooks.step, start).await?;
         if round != *declared {

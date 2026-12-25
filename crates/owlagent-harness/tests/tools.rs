@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 
 #[path = "tools/batch.rs"]
 mod batch;
+#[cfg(feature = "codeact")]
+#[path = "tools/codeact.rs"]
+mod codeact;
 #[path = "tools/deferred.rs"]
 mod deferred;
 #[path = "tools/effects.rs"]

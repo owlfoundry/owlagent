@@ -184,6 +184,20 @@ impl AgentContext<'_> {
         self.state.get(self.owner())
     }
 
+    #[cfg(feature = "codeact")]
+    pub(crate) fn claim_codeact_writer(&self) -> Result<(), SafeFailure> {
+        use crate::capability::codeact::fault;
+        let ordering = self
+            .live
+            .execution
+            .ordering
+            .as_ref()
+            .ok_or_else(|| fault("codeact_ordering_required"))?;
+        let bound = self.live.codeact.as_ref().expect("bound CodeAct writer");
+        ordering.claim_codeact_writer(&self.live.identity.history, bound);
+        Ok(())
+    }
+
     /// # Errors
     /// Rejects writes on an interrupted scope or data outside the owner’s state contract.
     pub fn write_state(&mut self, value: Namespace) -> Result<(), SafeFailure> {

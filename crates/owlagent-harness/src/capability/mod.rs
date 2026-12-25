@@ -2,6 +2,10 @@
 
 #[cfg(feature = "browser")]
 pub mod browser;
+#[cfg(feature = "codeact")]
+pub mod codeact;
+#[cfg(feature = "codeact")]
+pub use codeact::{CodeActCapability, CodeActRuntime};
 pub mod file_memory;
 mod lifecycle;
 pub(crate) mod memory;

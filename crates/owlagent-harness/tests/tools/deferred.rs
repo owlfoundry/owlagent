@@ -40,14 +40,14 @@ fn host_config() -> HostConfiguration {
     }
 }
 
-fn overrides() -> RunOverrides {
+pub(super) fn overrides() -> RunOverrides {
     RunOverrides {
         deferred_tools: Some(true),
         ..Default::default()
     }
 }
 
-fn fresh(host: &TestHost) -> RunBindings<'static> {
+pub(super) fn fresh(host: &TestHost) -> RunBindings<'static> {
     host.checkpoint_bindings()
         .0
         .with_host_configuration(host_config())
@@ -60,7 +60,7 @@ fn new_ordering(cut: &CheckpointCandidate) -> Arc<ThreadOrdering> {
     ))
 }
 
-fn successor(host: &TestHost, cut: &CheckpointCandidate) -> RunBindings<'static> {
+pub(super) fn successor(host: &TestHost, cut: &CheckpointCandidate) -> RunBindings<'static> {
     host.successor_bindings(cut)
         .unwrap()
         .0
@@ -75,7 +75,7 @@ fn failed(result: &HarnessRunResult<String>) -> &str {
     &error.code
 }
 
-fn head(host: &TestHost, result: &HarnessRunResult<String>) -> Arc<CheckpointCandidate> {
+pub(super) fn head(host: &TestHost, result: &HarnessRunResult<String>) -> Arc<CheckpointCandidate> {
     host.checkpoints()
         .head(&result.outcome.identity().history)
         .unwrap()
@@ -102,7 +102,7 @@ fn mutate_agent(calls: &Arc<AtomicUsize>) -> Agent<(), String> {
         .unwrap()
 }
 
-fn approving() -> DeferredFeedback {
+pub(super) fn approving() -> DeferredFeedback {
     DeferredFeedback::Approval(ApprovalDecision::Approve {
         authorized_override: None,
         decision_ref: "fixture-consent".into(),
@@ -138,7 +138,7 @@ fn feedback(
     }
 }
 
-fn request(
+pub(super) fn request(
     cut: &Arc<CheckpointCandidate>,
     decide: impl Fn(&str) -> DeferredFeedback,
 ) -> RestoreRequest {
@@ -187,7 +187,7 @@ async fn restore(
         .unwrap()
 }
 
-fn result_contract() -> ExternalContract {
+pub(super) fn result_contract() -> ExternalContract {
     ExternalContract::new(
         "fixture",
         json!({"type":"object","required":["receipt"],"properties":{"receipt":{"type":"string"}}}),
@@ -913,7 +913,7 @@ async fn mixed_batch_settles_retained_proxy_external_question_and_outputs_in_ori
     }
 }
 
-fn roundtrip(cut: &CheckpointCandidate) -> Arc<CheckpointCandidate> {
+pub(super) fn roundtrip(cut: &CheckpointCandidate) -> Arc<CheckpointCandidate> {
     let value = serde_json::to_value(cut).unwrap();
     let decoded: CheckpointCandidate =
         serde_json::from_slice(&serde_json::to_vec(cut).unwrap()).unwrap();
@@ -1746,7 +1746,7 @@ async fn a_required_sequential_call_skipped_by_deferred_ordering_cannot_select_o
     );
 }
 
-fn exact_intent(cut: &CheckpointCandidate) -> EffectIntent {
+pub(super) fn exact_intent(cut: &CheckpointCandidate) -> EffectIntent {
     let Frontier::BeforeEffect { effect } = &cut.state().frontier else {
         panic!("expected before-effect cut");
     };
@@ -1760,7 +1760,11 @@ fn exact_intent(cut: &CheckpointCandidate) -> EffectIntent {
     }
 }
 
-async fn record_original(execution: &TestExecution, intent: &EffectIntent, reply: CallReply) {
+pub(super) async fn record_original(
+    execution: &TestExecution,
+    intent: &EffectIntent,
+    reply: CallReply,
+) {
     execution.record(intent, EffectEvidence {
         disposition: EffectDisposition::Terminal {
             outcome: if matches!(&reply, CallReply::Return(part) if part.disposition == CallDisposition::Returned) {
@@ -1780,7 +1784,7 @@ fn original_call(intent: &EffectIntent) -> &CallKey {
     &occurrence.call
 }
 
-fn original_reply(intent: &EffectIntent, disposition: CallDisposition) -> CallReply {
+pub(super) fn original_reply(intent: &EffectIntent, disposition: CallDisposition) -> CallReply {
     CallReply::Return(ToolReturnPart {
         call: original_call(intent).clone(),
         disposition,

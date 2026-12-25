@@ -1,5 +1,8 @@
 //! Host contracts for effect authorization, execution ownership, and Thread ordering.
 
+#[cfg(feature = "codeact")]
+pub use crate::capability::codeact::CodeActToolPolicy;
+
 mod client;
 pub(crate) mod deferred;
 pub(crate) mod effect;

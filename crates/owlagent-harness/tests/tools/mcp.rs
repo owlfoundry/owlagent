@@ -184,17 +184,21 @@ impl InteractionHost for Host {
     }
 }
 
+fn fixture_python() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 is required for the stdio fixture")
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "exercise the combined subprocess boundary under the distinct fixture outcomes"
 )]
 async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_skills() {
-    let executable = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .filter(|path| path.is_absolute())
-        .map(|path| path.join("python3"))
-        .find(|path| path.is_file())
-        .expect("python3 is required for the stdio fixture");
+    let executable = fixture_python();
     let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
     let agent = builder().capability(capability.clone()).build().unwrap();
 
@@ -312,4 +316,82 @@ async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_ski
             json!({"type":"object","properties":{},"additionalProperties":false})
         );
     }
+}
+
+#[cfg(feature = "codeact")]
+#[tokio::test]
+async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child() {
+    use owlagent_harness::capability::codeact::{
+        CodeActCapability, CodeActRunner, CodeActToolPolicy,
+    };
+
+    use super::{
+        AtomicUsize, CallDisposition, FinishReason, ToolDeclaration, call, close, codeact::Runtime,
+        counting_tool, disposition, finish, reply_group,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let server = Arc::new(Host {
+        python: fixture_python(),
+        directory: directory.path().into(),
+        tampered: false,
+        mode: "normal",
+        first_revoked: AtomicBool::new(false),
+        offered: Mutex::new(Vec::new()),
+    });
+    let instructions = json!([
+        {"op":"call","name":"local_native_tool","denied":true},
+        {"op":"call","name":"local_child"}
+    ]);
+    let model = model([
+        vec![
+            call(0, "run_code", false),
+            close(0, &json!({"code":instructions.to_string()})),
+            call(1, "local_native_tool", false),
+            close(1, &json!({})),
+            finish(FinishReason::ToolRequest),
+        ],
+        text("done"),
+    ]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut child = ToolDeclaration::new("local_child", json!({"type":"object"}));
+    child.codeact = CodeActToolPolicy::Inline;
+    let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
+    let agent = builder()
+        .capability(capability.clone())
+        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .tool(counting_tool(child, &calls, true))
+        .build()
+        .unwrap();
+    let host = TestHost::new(model.clone())
+        .with_execution(Arc::new(super::TestExecution::default()), false);
+    let bindings = host
+        .bindings()
+        .0
+        .with_input(capability.id().clone(), McpRunInput(server))
+        .with_codeact_runtime(Arc::new(Runtime::default()));
+    let result = Box::pin(agent.run((), input(), bindings, RunOverrides::default()))
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let replies = reply_group(&result, 0);
+    assert_eq!(replies.len(), 2);
+    assert!(
+        replies
+            .iter()
+            .all(|reply| disposition(reply) == &CallDisposition::Returned)
+    );
+    assert!(model.received()[0].0.tools().iter().any(|tool| {
+        tool.name == "local_native_tool" && tool.kind == ToolKind::NonStrictFunction
+    }));
+    let wire = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
+    // The sole top-level MCP call and its elicitation continuation reach the server.
+    assert_eq!(
+        wire.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|frame| frame["method"] == "tools/call")
+            .count(),
+        2
+    );
 }

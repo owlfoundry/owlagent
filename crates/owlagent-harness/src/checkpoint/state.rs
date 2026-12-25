@@ -525,6 +525,29 @@ impl HarnessState {
         if !self.valid_deferred_targets(deferred) {
             return false;
         }
+        if let Some(output) = &deferred.codeact_output {
+            let Some(
+                FrontierEvidence::PendingBatch {
+                    completed_replies, ..
+                }
+                | FrontierEvidence::Interrupted {
+                    completed_replies, ..
+                },
+            ) = &self.history_evidence
+            else {
+                return false;
+            };
+            if output.call.response_id != deferred.response_id
+                || output.name.is_empty()
+                || output.contract.is_empty()
+                || !completed_replies.iter().any(|reply| {
+                    matches!(reply, owlagent_core::CallReply::Return(part)
+                        if part.call == output.call && part.disposition == owlagent_core::CallDisposition::Returned)
+                })
+            {
+                return false;
+            }
+        }
         match &self.history_evidence {
             Some(FrontierEvidence::PendingBatch {
                 scope,

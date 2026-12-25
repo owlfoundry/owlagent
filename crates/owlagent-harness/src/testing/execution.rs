@@ -19,7 +19,7 @@ use crate::{
     failure,
     run::{
         RunBindings, RunIdentity,
-        execution::{PreparedBatch, PreparedInvocation},
+        execution::{EffectSupervision, PreparedBatch, PreparedInvocation},
     },
     tools::{
         Admission, AdmissionDecision, AdmissionKey, AdmissionStatus, CloseStatus, EffectEvidence,
@@ -83,6 +83,7 @@ impl TestInvocation {
         cleanup: impl FnOnce() -> ModelFuture<'static, ()> + Send + 'static,
     ) -> Self {
         Self(PreparedInvocation {
+            supervision: EffectSupervision::Ordinary,
             #[cfg(feature = "browser")]
             browser_wait: None,
             effect,
@@ -98,8 +99,6 @@ impl TestInvocation {
                 })
             }),
             observe_during_cleanup: false,
-            #[cfg(feature = "mcp")]
-            mcp_supervised: false,
             #[cfg(feature = "mcp")]
             mcp_release: None,
             cleanup: Box::new(|| {
@@ -135,7 +134,7 @@ impl TestInvocation {
     #[cfg(feature = "mcp")]
     #[must_use]
     pub fn with_mcp_readiness(mut self, readiness: watch::Receiver<bool>) -> Self {
-        self.0.mcp_supervised = true;
+        self.0.supervision = EffectSupervision::Mcp;
         self.0.mcp_release = Some(readiness);
         self
     }
