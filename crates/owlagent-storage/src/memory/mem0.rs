@@ -3,11 +3,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    error::Error as _,
+    io,
+    sync::Arc,
     time::Duration,
 };
 
+use owlagent_core::{AddressDenied, PrivateNetworkAccess};
 use reqwest::{
     Client, Method, RequestBuilder, Url,
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -22,6 +27,22 @@ use super::{
     },
 };
 use crate::{StoreError, StoreFuture};
+
+struct Mem0Resolver(PrivateNetworkAccess);
+
+impl Resolve for Mem0Resolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let access = self.0;
+        Box::pin(async move {
+            let answers: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if answers.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "empty DNS result").into());
+            }
+            access.check_resolved(&answers)?;
+            Ok(Box::new(answers.into_iter()) as Addrs)
+        })
+    }
+}
 
 const RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const OSS_LIMIT: usize = 1000;
@@ -55,6 +76,26 @@ impl Mem0RecordStore {
         user_id: impl Into<String>,
         credential: &str,
     ) -> Result<Self, StoreError> {
+        Self::new_with_access(
+            backend,
+            base_url,
+            user_id,
+            credential,
+            PrivateNetworkAccess::Deny,
+        )
+    }
+
+    /// Bind one record-memory backend with an explicit direct network ceiling.
+    ///
+    /// # Errors
+    /// Rejects invalid binding fields, denied addresses, and client initialization failures.
+    pub fn new_with_access(
+        backend: Mem0Backend,
+        base_url: &str,
+        user_id: impl Into<String>,
+        credential: &str,
+        access: PrivateNetworkAccess,
+    ) -> Result<Self, StoreError> {
         let base = Url::parse(base_url).map_err(|_| StoreError::InvalidRef)?;
         let user_id = user_id.into();
         if !matches!(base.scheme(), "http" | "https")
@@ -74,6 +115,12 @@ impl Mem0RecordStore {
         {
             return Err(StoreError::InvalidRef);
         }
+        if let Some(ip) = base
+            .host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
+        {
+            access.check(ip).map_err(|_| StoreError::Denied)?;
+        }
         let mut secret = match backend {
             Mem0Backend::Platform => HeaderValue::from_str(&format!("Token {credential}")),
             Mem0Backend::Oss => HeaderValue::from_str(credential),
@@ -84,6 +131,7 @@ impl Mem0RecordStore {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
+            .dns_resolver(Arc::new(Mem0Resolver(access)))
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| StoreError::Io)?;
@@ -139,7 +187,15 @@ impl Mem0RecordStore {
             StoreError::Integrity
         };
         let request = req.build().map_err(|_| StoreError::InvalidRef)?;
-        let mut response = self.client.execute(request).await.map_err(|_| uncertain)?;
+        let mut response = self.client.execute(request).await.map_err(|error| {
+            if std::iter::successors(error.source(), |source| (*source).source())
+                .any(<dyn std::error::Error>::is::<AddressDenied>)
+            {
+                StoreError::Denied
+            } else {
+                uncertain
+            }
+        })?;
         let status = response.status();
         if !status.is_success() {
             return Err(

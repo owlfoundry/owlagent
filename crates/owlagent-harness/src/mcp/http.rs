@@ -6,8 +6,11 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{stream, stream::once};
+use hyper_util::client::proxy::matcher::Matcher;
+use owlagent_core::PrivateNetworkAccess;
+use owlagent_model::adapters::{GuardedResolver, check_literal, is_address_denied};
 use reqwest::{
-    Client, NoProxy, Proxy, Response,
+    Client, Proxy, Response,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::Value;
@@ -19,10 +22,9 @@ use super::{
 };
 
 /// The Host checks the current endpoint/TLS policy for every request, and explicitly authorizes
-/// redirect origins. `proxies` contains eligible configured proxy URLs, possibly including
-/// userinfo; the policy must not log these. The last argument indicates that a direct connection
-/// is possible (no proxy is configured, or `NO_PROXY` may bypass a proxy). Authorize every
-/// possible route. A different origin from the previous URL requires its own authorization.
+/// redirect origins. `proxies` contains only the selected proxy, if any; it may contain userinfo
+/// and must not be logged. The last argument identifies a direct route, including `NO_PROXY`
+/// bypass. A different origin requires its own authorization.
 pub type HttpHopPolicy = dyn Fn(&Url, Option<&Url>, &[&Url], bool) -> bool + Send + Sync;
 
 pub struct HttpBinding {
@@ -77,13 +79,17 @@ pub(super) struct Http {
     binding: HttpBinding,
     endpoint: Url,
     allowed_hosts: Option<BTreeSet<String>>,
-    client: Client,
+    direct: Client,
+    proxy_clients: [Option<Client>; 3],
+    proxy_matcher: Matcher,
+    access: PrivateNetworkAccess,
 }
 
 impl Http {
     pub fn new(
         binding: HttpBinding,
         allowed_hosts: Option<BTreeSet<String>>,
+        access: PrivateNetworkAccess,
     ) -> Result<Self, Fault> {
         let endpoint = crate::egress::checked_url(&binding.endpoint, allowed_hosts.as_ref())
             .map_err(|_| Fault::Refused)?;
@@ -107,99 +113,105 @@ impl Http {
         {
             return Err(Fault::Refused);
         }
-        let mut client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy();
+        let client = || {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .no_proxy()
+        };
+        let direct = client()
+            .dns_resolver(Arc::new(GuardedResolver(access)))
+            .build()
+            .map_err(|_| Fault::Refused)?;
         let policy = &binding.proxies;
-        for (configured, build) in [
-            (&policy.http, Proxy::http::<Url> as fn(Url) -> _),
-            (&policy.https, Proxy::https::<Url>),
-            (&policy.all, Proxy::all::<Url>),
-        ] {
+        let mut proxy_matcher = Matcher::builder();
+        if let Some(no_proxy) = &policy.no_proxy {
+            proxy_matcher = proxy_matcher.no(no_proxy.as_str());
+        }
+        let mut proxy_clients = [None, None, None];
+        for (index, configured) in [&policy.http, &policy.https, &policy.all]
+            .into_iter()
+            .enumerate()
+        {
             if let Some(url) = configured {
                 if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
                     return Err(Fault::Refused);
                 }
-                let proxy = build(url.clone()).map_err(|_| Fault::Refused)?;
-                client = client.proxy(
-                    proxy.no_proxy(policy.no_proxy.as_deref().and_then(NoProxy::from_string)),
-                );
+                proxy_matcher = match index {
+                    0 => proxy_matcher.http(url.as_str()),
+                    1 => proxy_matcher.https(url.as_str()),
+                    _ => proxy_matcher.all(url.as_str()),
+                };
+                let proxy = Proxy::all(url.clone()).map_err(|_| Fault::Refused)?;
+                proxy_clients[index] =
+                    Some(client().proxy(proxy).build().map_err(|_| Fault::Refused)?);
             }
         }
-        let client = client.build().map_err(|_| Fault::Refused)?;
         Ok(Self {
             binding,
             endpoint,
             allowed_hosts,
-            client,
+            direct,
+            proxy_clients,
+            proxy_matcher: proxy_matcher.build(),
+            access,
         })
     }
 
     pub async fn open(&self, request: Request, limits: &McpLimits) -> Result<Frames, Fault> {
         let payload = bytes(&request.value, limits.max_frame_bytes)?;
-        let mut wire_headers = request.headers;
-        let method = request.value["method"].as_str().ok_or(Fault::Refused)?;
-        let params = &request.value["params"];
-        let name = match method {
-            "tools/call" => Some(&params["name"]),
-            "resources/read" | "skills/get" => Some(&params["uri"]),
-            "tasks/get" | "tasks/update" | "tasks/cancel" => Some(&params["taskId"]),
-            _ => None,
-        };
-        if let Some(name) = name {
-            wire_headers.insert("mcp-name", encoded(name.as_str().ok_or(Fault::Refused)?)?);
-        }
-        wire_headers.insert(
-            "mcp-method",
-            HeaderValue::from_str(method).map_err(|_| Fault::Refused)?,
-        );
-        wire_headers.insert(
-            "mcp-protocol-version",
-            HeaderValue::from_static(PROTOCOL_VERSION),
-        );
-        wire_headers.insert(
-            header::ACCEPT,
-            HeaderValue::from_static("application/json, text/event-stream"),
-        );
-        wire_headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+        let wire_headers = request_headers(request.headers, &request.value)?;
         let mut url = self.endpoint.clone();
         let mut previous = None;
         let proxies = &self.binding.proxies;
         for hop in 0..=limits.max_redirects {
-            let proxy = if url.scheme() == "https" {
-                &proxies.https
+            let refusal = if hop == 0 {
+                Fault::Refused
             } else {
-                &proxies.http
+                Fault::Disconnected
             };
-            let eligible: Vec<_> = proxy.iter().chain(proxies.all.iter()).collect();
-            let direct = eligible.is_empty()
-                || proxies
-                    .no_proxy
-                    .as_ref()
-                    .is_some_and(|value| !value.trim().is_empty());
-            if !(self.binding.allow_hop)(&url, previous.as_ref(), &eligible, direct) {
-                return Err(if hop == 0 {
-                    Fault::Refused
-                } else {
-                    Fault::Disconnected
-                });
+            let destination = url.as_str().parse().map_err(|_| refusal)?;
+            let (proxy, client) = if self.proxy_matcher.intercept(&destination).is_some() {
+                let index = usize::from(url.scheme() == "https");
+                let options = [&proxies.http, &proxies.https, &proxies.all];
+                let index = if options[index].is_some() { index } else { 2 };
+                (
+                    options[index].as_ref(),
+                    self.proxy_clients[index].as_ref().ok_or(refusal)?,
+                )
+            } else {
+                (None, &self.direct)
+            };
+            let selected: Vec<_> = proxy.into_iter().collect();
+            if !(self.binding.allow_hop)(&url, previous.as_ref(), &selected, proxy.is_none()) {
+                return Err(refusal);
             }
+            let denied = Fault::AddressDenied {
+                dispatched: hop != 0,
+            };
+            let literal_access = if proxy.is_some() {
+                PrivateNetworkAccess::AllowLocal
+            } else {
+                self.access
+            };
+            check_literal(&url, literal_access).map_err(|_| denied)?;
             let mut headers = wire_headers.clone();
             if hop == 0 {
                 headers.extend(self.binding.headers.clone());
             }
-            let response = self
-                .client
+            let response = client
                 .post(url.clone())
                 .headers(headers)
                 .body(payload.clone())
                 .send()
                 .await
-                .map_err(|_| Fault::Disconnected)?;
+                .map_err(|error| {
+                    if is_address_denied(&error) {
+                        denied
+                    } else {
+                        Fault::Disconnected
+                    }
+                })?;
             if response.status().is_redirection() {
                 // A 3xx is not evidence that a mutation or task operation is safe to replay.
                 if !request.allow_redirects || hop == limits.max_redirects {
@@ -224,6 +236,37 @@ impl Http {
         }
         Err(Fault::Disconnected)
     }
+}
+
+fn request_headers(mut wire_headers: HeaderMap, value: &Value) -> Result<HeaderMap, Fault> {
+    let method = value["method"].as_str().ok_or(Fault::Refused)?;
+    let params = &value["params"];
+    let name = match method {
+        "tools/call" => Some(&params["name"]),
+        "resources/read" | "skills/get" => Some(&params["uri"]),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => Some(&params["taskId"]),
+        _ => None,
+    };
+    if let Some(name) = name {
+        wire_headers.insert("mcp-name", encoded(name.as_str().ok_or(Fault::Refused)?)?);
+    }
+    wire_headers.insert(
+        "mcp-method",
+        HeaderValue::from_str(method).map_err(|_| Fault::Refused)?,
+    );
+    wire_headers.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static(PROTOCOL_VERSION),
+    );
+    wire_headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    wire_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(wire_headers)
 }
 
 fn frames(mut response: Response, limits: &McpLimits) -> Result<Frames, Fault> {

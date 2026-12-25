@@ -275,9 +275,13 @@ impl DelegationRun {
             checkpoint,
             events,
             #[cfg(feature = "otel")]
-            otel: tool
-                .filter(|tool| tool.context().is_some())
-                .map(|tool| (tool.span_context(), tool.ceiling())),
+            otel: tool.filter(|tool| tool.context().is_some()).map(|tool| {
+                super::inline::InlineTrace {
+                    parent: tool.span_context(),
+                    ceiling: tool.ceiling(),
+                    session_id: tool.session_id.clone(),
+                }
+            }),
             live: InlineParent {
                 configuration: live.configuration.clone(),
                 reporters: live.reporters.clone(),

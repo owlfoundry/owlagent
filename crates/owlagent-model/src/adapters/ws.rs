@@ -22,7 +22,7 @@ use tokio_tungstenite::{
     },
 };
 
-use super::endpoint::{BoundEndpoint, IoScope};
+use super::endpoint::{BoundEndpoint, IoScope, address_denied, is_address_denied};
 use super::http::{ReadFailure, after_send, before_send, extract_http_cause, transport_cause};
 use crate::{
     CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PrimaryFailureCause,
@@ -234,6 +234,9 @@ pub(super) async fn upgrade_socket(
         .await
         .map_err(before_send)?
         .map_err(|err| {
+            if is_address_denied(&err) {
+                return before_send(address_denied());
+            }
             let failure = if !endpoint.via_proxy() && connection_refused(&err) {
                 handshake_unavailable()
             } else {

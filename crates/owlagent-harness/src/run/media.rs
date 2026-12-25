@@ -159,15 +159,30 @@ pub(super) struct MediaState {
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Position(usize, usize, usize);
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MediaRole {
+    UserInput,
+    ToolReturn,
+    Other,
+}
+
 struct Item {
     position: Position,
     value: Content,
     kind: MediaKind,
     geometry: Geometry,
     required: bool,
+    role: MediaRole,
 }
 
 impl Item {
+    fn reference_eligible(&self) -> bool {
+        self.kind == MediaKind::Image
+            && !self.required
+            && self.geometry == Geometry::Ordinary
+            && self.role != MediaRole::Other
+    }
+
     fn mime_source(&self) -> (&str, &MediaSource) {
         native_source(&self.value).expect("media item")
     }
@@ -206,6 +221,7 @@ impl RunDriver {
         let mut edits_digest = Sha256::new();
         let captured = live.object_capture.is_some()
             && project_input_captures(&mut history, &mut edits_digest);
+        validate_native_urls(&history, live.configuration.limits().allowed_hosts.as_ref())?;
         let Some(policy) = &live.media_projection else {
             return Ok(MediaRequest {
                 history,
@@ -219,9 +235,6 @@ impl RunDriver {
         let mut attempted = 0;
         for item in items.iter_mut().rev() {
             let (mime, source) = item.mime_source();
-            if let MediaSource::Url(raw) = source {
-                checked_url(raw, live.configuration.limits().allowed_hosts.as_ref())?;
-            }
             let mime_for_route = if item.kind == MediaKind::Audio {
                 audio_alias(mime).map_or(mime, |(mime, _)| mime)
             } else {
@@ -702,11 +715,49 @@ fn support(
     (transport, format)
 }
 
+fn validate_native_urls(
+    history: &CanonicalHistory,
+    hosts: Option<&BTreeSet<String>>,
+) -> Result<(), SafeFailure> {
+    let validate = |content: &[Content]| -> Result<(), SafeFailure> {
+        content.iter().try_for_each(|value| {
+            if let Some((_, MediaSource::Url(raw))) = native_source(value) {
+                owlagent_model::validate_media_url(raw)?;
+                checked_url(raw, hosts)?;
+            }
+            Ok(())
+        })
+    };
+    for message in &history.messages {
+        match message {
+            Message::Request(request) => {
+                for part in &request.parts {
+                    validate(match part {
+                        RequestPart::Instructions { content, .. }
+                        | RequestPart::UserInput { content, .. }
+                        | RequestPart::RetryPrompt { content, .. } => content,
+                        RequestPart::Continuation { context, .. } => context,
+                        RequestPart::ToolReturn(reply) => &reply.content,
+                    })?;
+                }
+            }
+            Message::Response(response) => {
+                for part in &response.parts {
+                    if let ResponsePart::Content(value) = part {
+                        validate(std::slice::from_ref(value))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn media_items(history: &CanonicalHistory) -> Vec<Item> {
     let mut items = Vec::new();
     let mut calls = BTreeMap::new();
     for (i, message) in history.messages.iter().enumerate() {
-        let mut add = |j, k, content: &Content, geometry, required| {
+        let mut add = |j, k, content: &Content, geometry, required, role| {
             let kind = match content {
                 Content::Image { .. } => MediaKind::Image,
                 Content::Audio { .. } => MediaKind::Audio,
@@ -720,6 +771,7 @@ fn media_items(history: &CanonicalHistory) -> Vec<Item> {
                 kind,
                 geometry,
                 required,
+                role,
             });
         };
         match message {
@@ -742,8 +794,13 @@ fn media_items(history: &CanonicalHistory) -> Vec<Item> {
                             (context, Geometry::Ordinary, true)
                         }
                     };
+                    let role = match part {
+                        RequestPart::UserInput { .. } => MediaRole::UserInput,
+                        RequestPart::ToolReturn(_) => MediaRole::ToolReturn,
+                        _ => MediaRole::Other,
+                    };
                     for (k, value) in content.iter().enumerate() {
-                        add(j, k, value, geometry, required);
+                        add(j, k, value, geometry, required, role);
                     }
                 }
             }
@@ -751,7 +808,7 @@ fn media_items(history: &CanonicalHistory) -> Vec<Item> {
                 for (j, part) in response.parts.iter().enumerate() {
                     match part {
                         ResponsePart::Content(content) => {
-                            add(j, 0, content, Geometry::Ordinary, false);
+                            add(j, 0, content, Geometry::Ordinary, false, MediaRole::Other);
                         }
                         ResponsePart::ToolCall(call) => {
                             calls.insert(call.key.clone(), call.tool_name.as_str());
@@ -785,26 +842,30 @@ fn content_limits(items: &mut [Item], policy: &MediaProjection) -> Result<(), Sa
             continue;
         };
         let len = inline(source).map_or(0, Bytes::len);
+        let defer_quota = policy.reference_duplicate_images
+            && item.reference_eligible()
+            && inline(source).is_some();
         if policy
             .content
             .accepted_media
             .as_ref()
             .is_some_and(|accepted| !accepted.contains(&item.kind))
-            || policy
-                .content
-                .max_media_items
-                .is_some_and(|max| count >= max)
-            || policy
-                .content
-                .max_binary_bytes
-                .is_some_and(|max| len.saturating_add(bytes) > max)
+            || !defer_quota
+                && (policy
+                    .content
+                    .max_media_items
+                    .is_some_and(|max| count >= max)
+                    || policy
+                        .content
+                        .max_binary_bytes
+                        .is_some_and(|max| len.saturating_add(bytes) > max))
         {
             item.omit(
                 policy,
                 "content_media_limit",
                 "[Media omitted under the serving content limit.]",
             )?;
-        } else {
+        } else if !defer_quota {
             count += 1;
             bytes = bytes.saturating_add(len);
         }
@@ -922,14 +983,26 @@ fn apply_media(
         };
         projected.push((item, replacement));
     }
-    if let Some(filter) = &policy.images {
-        evict_images(
+    let max_images = policy
+        .images
+        .as_ref()
+        .map(|filter| filter.max_images.min(20));
+    let references = if policy.reference_duplicate_images {
+        Some(ImageReferences::scan(
             &mut projected,
-            filter.max_images.min(20),
+            max_images,
             policy.content.lossy,
-        )?;
-    }
-    recheck_content_limits(&mut projected, policy)?;
+        )?)
+    } else {
+        if let Some(max) = max_images {
+            evict_images(&mut projected, max, policy.content.lossy)?;
+        }
+        None
+    };
+    recheck_content_limits(&mut projected, policy, references.as_ref())?;
+    let markers = references.map_or_else(BTreeMap::new, |references| {
+        references.render(&mut projected)
+    });
     let mut changes = BTreeMap::new();
     for (item, list) in projected {
         for child in &list {
@@ -957,7 +1030,183 @@ fn apply_media(
         }
     }
     apply_changes(history, changes, digest);
+    for ((i, j), markers) in markers {
+        // Google functionResponse requires all output text before its separate media segment.
+        digest_change(digest, Position(i, j, usize::MAX), &markers);
+        if let Message::Request(request) = &mut history.to_mut().messages[i]
+            && let RequestPart::ToolReturn(reply) = &mut request.parts[j]
+        {
+            reply.content.splice(0..0, markers);
+        }
+    }
     Ok(())
+}
+
+type ImageFingerprint = [u8; 32];
+type ReplyMarkers = BTreeMap<(usize, usize), Vec<Content>>;
+
+struct ImageAnchor {
+    id: usize,
+    segments: usize,
+    last: usize,
+    fingerprint: ImageFingerprint,
+}
+
+struct ImageReferences {
+    anchors: Vec<Option<ImageAnchor>>,
+    links: Vec<Option<usize>>,
+}
+
+impl ImageReferences {
+    fn scan(
+        projected: &mut [(Item, Vec<Content>)],
+        max: Option<usize>,
+        lossy: bool,
+    ) -> Result<Self, SafeFailure> {
+        let mut references = Self {
+            anchors: (0..projected.len()).map(|_| None).collect(),
+            links: vec![None; projected.len()],
+        };
+        let mut fingerprints = BTreeMap::<ImageFingerprint, usize>::new();
+        let mut recent = BTreeSet::new();
+        let (mut count, mut next_id) = (0usize, 1);
+        for slot in 0..projected.len() {
+            let (item, list) = &mut projected[slot];
+            let segments = list
+                .iter()
+                .filter(|part| matches!(part, Content::Image { .. }))
+                .count();
+            if segments == 0 {
+                continue;
+            }
+            let ordinary = !item.required && item.geometry == Geometry::Ordinary;
+            if item.reference_eligible()
+                && list.len() == segments
+                && let Some(fingerprint) = image_fingerprint(list)
+            {
+                if let Some(&anchor) = fingerprints.get(&fingerprint) {
+                    let kept = references.anchors[anchor].as_mut().expect("active anchor");
+                    if lossy && max.is_some() {
+                        recent.remove(&(kept.last, anchor));
+                        recent.insert((slot, anchor));
+                    }
+                    kept.last = slot;
+                    references.links[slot] = Some(anchor);
+                    list.clear();
+                    continue;
+                }
+                fingerprints.insert(fingerprint, slot);
+                references.anchors[slot] = Some(ImageAnchor {
+                    id: next_id,
+                    segments,
+                    last: slot,
+                    fingerprint,
+                });
+                references.links[slot] = Some(slot);
+                next_id += 1;
+            }
+            let Some(max) = max else { continue };
+            count += segments;
+            if ordinary && lossy {
+                recent.insert((slot, slot));
+            }
+            if count <= max {
+                continue;
+            }
+            let target = max.saturating_mul(3).div_ceil(5);
+            while count > target {
+                let Some((recency, oldest)) = recent.pop_first() else {
+                    break;
+                };
+                let (item, list) = &mut projected[oldest];
+                let mut remove = count - target;
+                if let Some(anchor) = references.anchors[oldest].take() {
+                    fingerprints.remove(&anchor.fingerprint);
+                    if anchor.last != oldest {
+                        // Once referenced, the anchor is indivisible.
+                        remove = anchor.segments;
+                    }
+                }
+                let mut keep_images = false;
+                list.retain_mut(|part| {
+                    if !matches!(part, Content::Image { .. }) {
+                        return true;
+                    }
+                    if remove == 0 {
+                        keep_images = true;
+                        return true;
+                    }
+                    remove -= 1;
+                    count -= 1;
+                    if item.role == MediaRole::ToolReturn {
+                        return false;
+                    }
+                    *part =
+                        Content::Text("[Older image omitted under the image count limit.]".into());
+                    true
+                });
+                if keep_images {
+                    recent.insert((recency, oldest));
+                }
+            }
+            if count > max {
+                return Err(media_error("image_count_limit"));
+            }
+        }
+        Ok(references)
+    }
+
+    fn has_duplicates(&self, slot: usize) -> bool {
+        self.anchors[slot]
+            .as_ref()
+            .is_some_and(|anchor| anchor.last != slot)
+    }
+
+    fn render(mut self, projected: &mut [(Item, Vec<Content>)]) -> ReplyMarkers {
+        for (anchor, (_, list)) in self.anchors.iter_mut().zip(&*projected) {
+            if anchor
+                .as_ref()
+                .is_some_and(|anchor| image_fingerprint(list) != Some(anchor.fingerprint))
+            {
+                // The final content limit can remove some or all of an anchor's segments.
+                *anchor = None;
+            }
+        }
+        let mut markers = BTreeMap::<_, Vec<_>>::new();
+        for ((item, list), anchor) in projected.iter_mut().zip(self.links) {
+            let Some(anchor) = anchor.and_then(|slot| self.anchors[slot].as_ref()) else {
+                continue;
+            };
+            let marker = Content::Text(format!("[image:img-{}]", anchor.id));
+            if item.role == MediaRole::ToolReturn {
+                let Position(i, j, _) = item.position;
+                markers.entry((i, j)).or_default().push(marker);
+            } else {
+                list.insert(0, marker);
+            }
+        }
+        markers
+    }
+}
+
+fn image_fingerprint(list: &[Content]) -> Option<ImageFingerprint> {
+    let mut joined = Sha256::new();
+    for part in list {
+        let Content::Image {
+            media_type,
+            source: MediaSource::Bytes(BytesValue::Inline(bytes)),
+            detail,
+        } = part
+        else {
+            return None;
+        };
+        let metadata =
+            serde_json::to_vec(&(media_type, detail)).expect("image metadata serialization");
+        joined.update((metadata.len() as u64).to_le_bytes());
+        joined.update(metadata);
+        joined.update(Sha256::digest(bytes));
+    }
+    Some(joined.finalize().into())
 }
 
 fn evict_images(
@@ -1018,30 +1267,66 @@ fn permits_replay_edit(
 fn recheck_content_limits(
     projected: &mut [(Item, Vec<Content>)],
     policy: &MediaProjection,
+    references: Option<&ImageReferences>,
 ) -> Result<(), SafeFailure> {
+    let fits = |kind, count, bytes| {
+        policy
+            .content
+            .accepted_media
+            .as_ref()
+            .is_none_or(|accepted| accepted.contains(&kind))
+            && policy
+                .content
+                .max_media_items
+                .is_none_or(|max| count <= max)
+            && policy
+                .content
+                .max_binary_bytes
+                .is_none_or(|max| bytes <= max)
+    };
+    let omission = || Content::Text("[Media omitted under the serving content limit.]".into());
     let (mut count, mut bytes) = (0usize, 0usize);
-    for (item, list) in projected.iter_mut().rev() {
-        for content in list.iter_mut().rev() {
-            let Some((_, source)) = native_source(content) else {
+    for (slot, (item, list)) in projected.iter_mut().enumerate().rev() {
+        if references.is_some_and(|window| window.has_duplicates(slot)) {
+            let group_bytes = list
+                .iter()
+                .filter_map(native_source)
+                .filter_map(|(_, source)| inline(source))
+                .fold(bytes, |total, value| total.saturating_add(value.len()));
+            let group_count = count.saturating_add(list.len());
+            if fits(item.kind, group_count, group_bytes) {
+                (count, bytes) = (group_count, group_bytes);
+            } else if !policy.content.lossy {
+                return Err(media_error("content_media_limit"));
+            } else {
+                list.clear();
+                if item.role != MediaRole::ToolReturn {
+                    list.push(omission());
+                }
+            }
+            continue;
+        }
+        for index in (0..list.len()).rev() {
+            let Some((_, source)) = native_source(&list[index]) else {
                 continue;
             };
             let length = inline(source).map_or(0, Bytes::len);
-            if policy
-                .content
-                .max_media_items
-                .is_some_and(|max| count >= max)
-                || policy
-                    .content
-                    .max_binary_bytes
-                    .is_some_and(|max| bytes.saturating_add(length) > max)
-            {
+            let next_count = count.saturating_add(1);
+            let next_bytes = bytes.saturating_add(length);
+            if fits(item.kind, next_count, next_bytes) {
+                (count, bytes) = (next_count, next_bytes);
+            } else {
                 if item.required || item.geometry != Geometry::Ordinary || !policy.content.lossy {
                     return Err(media_error("content_media_limit"));
                 }
-                *content = Content::Text("[Media omitted under the serving content limit.]".into());
-            } else {
-                count += 1;
-                bytes = bytes.saturating_add(length);
+                if policy.reference_duplicate_images
+                    && item.kind == MediaKind::Image
+                    && item.role == MediaRole::ToolReturn
+                {
+                    list.remove(index);
+                } else {
+                    list[index] = omission();
+                }
             }
         }
     }
@@ -1120,6 +1405,142 @@ mod tests {
         CallDisposition, CallKey, HistoryScope, LineageId, ModelRequest, ModelResponse,
         ResponseStatus, ThreadId, ToolReturnPart,
     };
+
+    fn image_slot(
+        slot: usize,
+        role: MediaRole,
+        segments: &[&'static [u8]],
+    ) -> (Item, Vec<Content>) {
+        let parts: Vec<_> = segments
+            .iter()
+            .map(|bytes| Content::Image {
+                media_type: "image/png".into(),
+                source: MediaSource::Bytes(BytesValue::Inline(Bytes::from_static(bytes))),
+                detail: None,
+            })
+            .collect();
+        (
+            Item {
+                position: Position(slot, 0, 0),
+                value: parts[0].clone(),
+                kind: MediaKind::Image,
+                required: false,
+                geometry: Geometry::Ordinary,
+                role,
+            },
+            parts,
+        )
+    }
+
+    #[test]
+    fn image_reference_window_refreshes_lru_and_never_reuses_old_ids() {
+        let mut projected = [
+            image_slot(0, MediaRole::UserInput, &[b"a"]),
+            image_slot(1, MediaRole::UserInput, &[b"b"]),
+            image_slot(2, MediaRole::UserInput, &[b"c"]),
+            image_slot(3, MediaRole::ToolReturn, &[b"a"]),
+            image_slot(4, MediaRole::UserInput, &[b"d"]),
+            image_slot(5, MediaRole::UserInput, &[b"b"]),
+        ];
+        let references = ImageReferences::scan(&mut projected, Some(3), true).unwrap();
+        let markers = references.render(&mut projected);
+        assert_eq!(projected[0].1[0], Content::Text("[image:img-1]".into()));
+        assert_eq!(
+            markers[&(3, 0)],
+            vec![Content::Text("[image:img-1]".into())]
+        );
+        assert!(
+            projected[3].1.is_empty(),
+            "the marker belongs in tool output, not interleaved with media"
+        );
+        assert_eq!(projected[5].1[0], Content::Text("[image:img-5]".into()));
+        assert!(
+            projected[1]
+                .1
+                .iter()
+                .all(|part| !matches!(part, Content::Image { .. }))
+        );
+        assert!(
+            projected[2]
+                .1
+                .iter()
+                .all(|part| !matches!(part, Content::Image { .. }))
+        );
+    }
+
+    #[test]
+    fn partial_or_final_limit_evictions_do_not_leave_dangling_markers() {
+        for max in [None, Some(0)] {
+            let mut projected = [
+                image_slot(0, MediaRole::UserInput, &[b"a", b"b"]),
+                image_slot(1, MediaRole::ToolReturn, &[b"a", b"b"]),
+            ];
+            let references = ImageReferences::scan(&mut projected, max, true).unwrap();
+            let policy = MediaProjection {
+                content: crate::capability::media::ContentFilter {
+                    max_media_items: Some(1),
+                    lossy: true,
+                    ..Default::default()
+                },
+                reference_duplicate_images: true,
+                ..Default::default()
+            };
+            recheck_content_limits(&mut projected, &policy, Some(&references)).unwrap();
+            assert_eq!(references.render(&mut projected).len(), 0);
+            assert!(projected.iter().flat_map(|(_, parts)| parts).all(|part| {
+                !matches!(part, Content::Text(text) if text.starts_with("[image:"))
+            }));
+        }
+    }
+
+    #[test]
+    fn final_item_and_byte_budgets_keep_referenced_segments_atomic() {
+        for (max_media_items, max_binary_bytes) in [(Some(1), None), (None, Some(1))] {
+            for anchor_role in [MediaRole::UserInput, MediaRole::ToolReturn] {
+                for lossy in [false, true] {
+                    let (older, bytes) = image_slot(0, MediaRole::UserInput, &[b"c"]);
+                    let mut projected = [
+                        (older, bytes.clone()),
+                        image_slot(1, anchor_role, &[b"a", b"b"]),
+                        image_slot(2, MediaRole::ToolReturn, &[b"a", b"b"]),
+                    ];
+                    let references = ImageReferences::scan(&mut projected, None, lossy).unwrap();
+                    let policy = MediaProjection {
+                        content: crate::capability::media::ContentFilter {
+                            max_media_items,
+                            max_binary_bytes,
+                            lossy,
+                            ..Default::default()
+                        },
+                        reference_duplicate_images: true,
+                        ..Default::default()
+                    };
+                    let result = recheck_content_limits(&mut projected, &policy, Some(&references));
+                    if !lossy {
+                        assert_eq!(result.unwrap_err().code, "content_media_limit");
+                        continue;
+                    }
+                    result.unwrap();
+                    assert_eq!(references.render(&mut projected).len(), 0);
+                    let parts = projected.iter().flat_map(|(_, parts)| parts);
+                    let images = parts
+                        .clone()
+                        .filter(|part| matches!(part, Content::Image { .. }))
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        images,
+                        [&bytes[0]],
+                        "eviction must not leave a segment or consume its budget"
+                    );
+                    for part in parts {
+                        assert!(
+                            !matches!(part, Content::Text(text) if text.contains("[image:img-2]"))
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "browser")]
     #[test]

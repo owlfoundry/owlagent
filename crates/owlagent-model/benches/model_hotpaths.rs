@@ -74,6 +74,7 @@ fn main() {
         ResponsesOptions::default(),
         &EndpointPolicy {
             allow_loopback_cleartext: true,
+            private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
             ..EndpointPolicy::default()
         },
         TransportLimits::default(),

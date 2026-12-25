@@ -233,7 +233,7 @@ impl BindPlan {
         }
         let model = bindings.model.resolve(
             &bindings.identity,
-            configuration.limits().allowed_hosts.as_ref(),
+            &configuration,
             configuration.model().clone(),
             &*bindings.authority,
             &core.models.profile_limits,
@@ -245,7 +245,7 @@ impl BindPlan {
                 let selector = binding.model.default_selector();
                 let reader = binding.model.resolve(
                     &bindings.identity,
-                    configuration.limits().allowed_hosts.as_ref(),
+                    &configuration,
                     selector,
                     &*bindings.authority,
                     &owlagent_model::ModelProfileOverride::default(),
@@ -368,6 +368,7 @@ impl BindPlan {
             dependencies,
             model,
             media_projection: bindings.media_projection,
+            provider_file_authorizer: bindings.provider_file_authorizer,
             file_media_understanding,
             media_url_fetcher: bindings.media_url_fetcher,
             native_image_saver: bindings.native_image_saver,

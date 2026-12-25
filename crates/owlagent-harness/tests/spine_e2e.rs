@@ -197,6 +197,7 @@ async fn loopback(replies: Vec<Reply>) -> (Arc<AnthropicMessages>, JoinHandle<Ve
         MessagesOptions::default(),
         &EndpointPolicy {
             allow_loopback_cleartext: true,
+            private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
             ..Default::default()
         },
         TransportLimits::default(),
@@ -343,6 +344,7 @@ async fn responses_loopback(replies: Vec<Reply>) -> (Arc<OpenAiResponses>, JoinH
         ResponsesOptions::default(),
         &EndpointPolicy {
             allow_loopback_cleartext: true,
+            private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
             ..Default::default()
         },
         TransportLimits::default(),
@@ -613,6 +615,10 @@ fn tool_agent(writes: Arc<AtomicUsize>) -> Agent<(), String> {
 fn configure_tools(bindings: RunBindings<'static>, export: ObjectExport) -> RunBindings<'static> {
     bindings
         .with_host_configuration(HostConfiguration {
+            limits: owlagent_harness::run::RunLimits {
+                private_network_access: Some(owlagent_core::PrivateNetworkAccess::AllowLocal),
+                ..Default::default()
+            },
             deferred_tools_supported: true,
             required_boundaries: [BoundaryKind::Waiting, BoundaryKind::BeforeEffect]
                 .into_iter()
@@ -847,7 +853,9 @@ async fn deferred_spine() {
     ])
     .await;
     let execution = Arc::new(TestExecution::default());
-    let host = TestHost::new(model).with_execution(execution.clone(), true);
+    let host = TestHost::new(model)
+        .with_local_network()
+        .with_execution(execution.clone(), true);
     let writes = Arc::new(AtomicUsize::new(0));
     let agent = tool_agent(writes.clone());
     let checkpoints = host.checkpoints();
@@ -1379,7 +1387,9 @@ async fn compaction_and_fork_spine() {
     .await;
 
     let execution = Arc::new(TestExecution::default());
-    let source_host = TestHost::new(model.clone()).with_execution(execution.clone(), true);
+    let source_host = TestHost::new(model.clone())
+        .with_local_network()
+        .with_execution(execution.clone(), true);
     let source_store = source_host.checkpoints().blobs();
     let jobs = Arc::new(Mutex::new(Vec::<Arc<Notify>>::new()));
     let agent = responses_agent(jobs.clone());
@@ -1647,7 +1657,9 @@ async fn compaction_and_fork_spine() {
     }
 
     // 5. Fork across isolated stores: verify settled passive-child receipt validation, cross-scope blob reauthorization, and target execution.
-    let target_host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), true);
+    let target_host = TestHost::new(model)
+        .with_local_network()
+        .with_execution(Arc::new(TestExecution::default()), true);
     let target_store = target_host.checkpoints().blobs();
     let fork_target = ForkTarget::allocate();
     let fork_writer = target_host

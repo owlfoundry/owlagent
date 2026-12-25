@@ -28,12 +28,19 @@ use crate::{
 use super::*;
 
 async fn request(socket: &mut TcpStream) -> Option<(BTreeMap<String, String>, Value)> {
+    request_at(socket, "/mcp").await
+}
+
+async fn request_at(
+    socket: &mut TcpStream,
+    path: &str,
+) -> Option<(BTreeMap<String, String>, Value)> {
     let mut socket = BufReader::new(socket);
     let mut line = String::new();
     if socket.read_line(&mut line).await.unwrap() == 0 {
         return None; // The old owner may close a connection before sending the request.
     }
-    assert_eq!(line, "POST /mcp HTTP/1.1\r\n");
+    assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
     let mut headers = BTreeMap::<String, String>::new();
     loop {
         line.clear();
@@ -116,6 +123,7 @@ async fn redirects_are_authorized_per_origin_and_never_replay_mutations() {
                 }),
             ),
             Some(BTreeSet::from(["127.0.0.1".into()])),
+            PrivateNetworkAccess::AllowLocal,
         )
         .ok()
         .unwrap();
@@ -158,11 +166,139 @@ async fn redirects_are_authorized_per_origin_and_never_replay_mutations() {
 }
 
 #[tokio::test]
-async fn cancelling_before_http_response_headers_does_not_imply_no_dispatch() {
-    let port = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http = http::Http::new(binding(endpoint(&port), Arc::new(|_, _, _, _| true)), None)
+async fn redirect_from_a_proxy_to_a_denied_direct_hop_keeps_prior_dispatch_evidence() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = endpoint(&target);
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let original = "http://mcp.example/mcp";
+    let serve = tokio::spawn(async move {
+        let (mut socket, _) = proxy.accept().await.unwrap();
+        let (_, body) = request_at(&mut socket, original).await.unwrap();
+        assert_eq!(body["method"], "tools/list");
+        socket
+            .write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+    });
+    let mut bound = binding(
+        original.into(),
+        Arc::new(move |url, previous, proxies, direct| {
+            if let Some(previous) = previous {
+                assert_eq!(previous.as_str(), original);
+                assert_eq!(url.host_str(), Some("127.0.0.1"));
+                assert!(proxies.is_empty() && direct);
+            } else {
+                assert_eq!(url.as_str(), original);
+                assert_eq!(proxies.len(), 1);
+                assert!(!direct);
+            }
+            true
+        }),
+    );
+    bound.proxies = ProxyRouting {
+        http: Some(proxy_url.parse().unwrap()),
+        no_proxy: Some("127.0.0.1".into()),
+        ..Default::default()
+    };
+    let transport = http::Http::new(bound, None, PrivateNetworkAccess::Deny)
         .ok()
         .unwrap();
+    let client = wire::Client::new(
+        wire::Channel::Http(Box::new(transport)),
+        McpLimits::default(),
+    );
+    let mut request = client.message("tools/list", json!({}), json!({}));
+    request.allow_redirects = true;
+    let result = client
+        .rpc(
+            request,
+            Instant::now() + Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(wire::Fault::AddressDenied { dispatched: true })
+    ));
+    serve.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), target.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn no_proxy_selects_the_guarded_direct_route_and_proxy_failure_never_falls_through() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let serve = tokio::spawn(async move {
+        let (socket, _) = proxy.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut first = String::new();
+        socket.read_line(&mut first).await.unwrap();
+        assert!(first.starts_with("POST http://127.0.0.1:"));
+        // The chosen proxy closes without returning a result.
+    });
+    for (bypass, access) in [
+        (true, PrivateNetworkAccess::Deny),
+        (false, PrivateNetworkAccess::AllowLocal),
+    ] {
+        let mut bound = binding(
+            endpoint(&target),
+            Arc::new(move |_, _, proxies, direct| {
+                assert_eq!(direct, bypass);
+                assert_eq!(proxies.is_empty(), bypass);
+                true
+            }),
+        );
+        bound.proxies = ProxyRouting {
+            http: Some(proxy_url.parse().unwrap()),
+            no_proxy: bypass.then(|| "127.0.0.1".into()),
+            ..Default::default()
+        };
+        let transport = http::Http::new(bound, None, access).ok().unwrap();
+        let client = wire::Client::new(
+            wire::Channel::Http(Box::new(transport)),
+            McpLimits::default(),
+        );
+        let request = client.message("tools/list", json!({}), json!({}));
+        let result = client
+            .rpc(
+                request,
+                Instant::now() + Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await;
+        if bypass {
+            assert!(matches!(
+                result,
+                Err(wire::Fault::AddressDenied { dispatched: false })
+            ));
+        } else {
+            assert!(matches!(result, Err(wire::Fault::Disconnected)));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), target.accept())
+                .await
+                .is_err()
+        );
+    }
+    serve.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_before_http_response_headers_does_not_imply_no_dispatch() {
+    let port = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = http::Http::new(
+        binding(endpoint(&port), Arc::new(|_, _, _, _| true)),
+        None,
+        PrivateNetworkAccess::AllowLocal,
+    )
+    .ok()
+    .unwrap();
     let client = wire::Client::new(wire::Channel::Http(Box::new(http)), McpLimits::default());
     let cancel = CancellationToken::new();
     let dispatched = async {
@@ -501,6 +637,7 @@ async fn original_task_recovers_after_owner_loss_without_replaying_call_or_uncer
             "fixture",
             limits.clone(),
             None,
+            PrivateNetworkAccess::AllowLocal,
             None,
             &CancellationToken::new(),
             None,
@@ -607,7 +744,10 @@ async fn original_task_recovers_after_owner_loss_without_replaying_call_or_uncer
         &admission,
         lease,
         run,
-        &RunLimits::default(),
+        &RunLimits {
+            private_network_access: Some(PrivateNetworkAccess::AllowLocal),
+            ..RunLimits::default()
+        },
         limits,
     )
     .await
@@ -753,8 +893,14 @@ async fn cancellation_server(
     clippy::too_many_lines,
     reason = "exercise the same recovered admission and journal at each suspension point"
 )]
-async fn slow_subscription_sidecar_or_update_ack_does_not_prevent_cancellation_or_polling() {
-    for hold in [HoldAt::Subscribe, HoldAt::Replace, HoldAt::Update] {
+async fn recovered_task_obeys_address_policy_and_can_cancel_despite_slow_sidecars() {
+    use PrivateNetworkAccess::{AllowLocal, Deny};
+    for (hold, access) in [
+        (HoldAt::Subscribe, Deny),
+        (HoldAt::Subscribe, AllowLocal),
+        (HoldAt::Replace, AllowLocal),
+        (HoldAt::Update, AllowLocal),
+    ] {
         let port = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = Arc::new(TaskHost {
             endpoint: endpoint(&port),
@@ -763,7 +909,19 @@ async fn slow_subscription_sidecar_or_update_ack_does_not_prevent_cancellation_o
             block_replace: hold == HoldAt::Replace,
         });
         let start = OffsetDateTime::now_utc();
-        let remote = tokio::spawn(cancellation_server(port, host.clone(), start, hold));
+        let (remote, refused) = if access == Deny {
+            (None, Some(port))
+        } else {
+            (
+                Some(tokio::spawn(cancellation_server(
+                    port,
+                    host.clone(),
+                    start,
+                    hold,
+                ))),
+                None,
+            )
+        };
         let execution = ExecutionId::new("execution");
         let run = RunIdentity {
             history: HistoryScope {
@@ -838,11 +996,30 @@ async fn slow_subscription_sidecar_or_update_ack_does_not_prevent_cancellation_o
             &admission,
             lease,
             run,
-            &RunLimits::default(),
+            &RunLimits {
+                private_network_access: Some(access),
+                ..RunLimits::default()
+            },
             McpLimits::default(),
         )
         .await
         .unwrap();
+        if let Some(port) = refused {
+            assert_eq!(result.disposition, EffectDisposition::UnknownEffect);
+            let Some(owlagent_core::CallReply::Return(reply)) = result.reply.as_deref() else {
+                panic!("address refusal must retain safe evidence for the original task");
+            };
+            assert!(
+                matches!(&reply.disposition, owlagent_core::CallDisposition::Failed(error) if error.code == "address_denied")
+            );
+            assert_eq!(journal.cancel_intents.load(Ordering::SeqCst), 0);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), port.accept())
+                    .await
+                    .is_err()
+            );
+            continue;
+        }
         assert_eq!(
             result.disposition,
             EffectDisposition::Terminal {
@@ -853,7 +1030,7 @@ async fn slow_subscription_sidecar_or_update_ack_does_not_prevent_cancellation_o
         assert_eq!(journal.cancel_intents.load(Ordering::SeqCst), 1);
         assert_eq!(*journal.terminal.lock().unwrap(), Some(true));
         assert_eq!(
-            remote.await.unwrap(),
+            remote.unwrap().await.unwrap(),
             (1, 3, usize::from(hold == HoldAt::Update))
         );
     }

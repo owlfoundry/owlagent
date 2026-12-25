@@ -109,6 +109,10 @@ the guarantees its owner actually supplies.
 
 ## Tool execution runtime
 
+The [MCP result projection](13-mcp-codeact-and-connectors.md#observation-and-settlement)
+uses the same audience rules in foreground and retained execution. Conflict detection compares
+original evidence before filtering; recovered evidence does not acquire broader disclosure.
+
 Without a runtime, the Run owns ordinary foreground calls, waits and cleanup. A call whose
 resources cannot transfer also remains foreground. Retention, strict steering and automatic
 backgrounding require a bound runtime. Run-control and execution-control calls stay foreground.

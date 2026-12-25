@@ -119,6 +119,10 @@ impl AnthropicMessages {
 }
 
 impl Model for AnthropicMessages {
+    fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
+        Some(self.model.private_network_access())
+    }
+
     fn profile(&self) -> &ModelProfile {
         &self.model.profile
     }

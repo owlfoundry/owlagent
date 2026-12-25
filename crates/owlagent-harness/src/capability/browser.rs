@@ -266,6 +266,7 @@ impl BrowserInvocation {
         target: String,
         operation: OperationId,
         wait: Arc<BrowserWaitSlot>,
+        #[cfg(feature = "otel")] approval_trace: Option<opentelemetry::Context>,
     ) -> Self {
         let approve = approve.map(|approve| {
             Arc::new(move |tool, arguments, target| {
@@ -290,6 +291,8 @@ impl BrowserInvocation {
             policy: CallPolicy {
                 authorize: None,
                 approve,
+                #[cfg(feature = "otel")]
+                approval_trace,
                 plan_objects,
                 begin_effect: None,
             },

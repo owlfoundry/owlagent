@@ -76,7 +76,14 @@ impl Loopback {
     }
 
     fn store(&self, backend: Mem0Backend) -> Mem0RecordStore {
-        Mem0RecordStore::new(backend, &self.url, "alice", "test-key").unwrap()
+        Mem0RecordStore::new_with_access(
+            backend,
+            &self.url,
+            "alice",
+            "test-key",
+            owlagent_core::PrivateNetworkAccess::AllowLocal,
+        )
+        .unwrap()
     }
 
     fn done(self) {

@@ -245,9 +245,12 @@ async fn websocket_routes_out_of_order_responses_without_crossing_sessions() {
             ws.send(Message::text(message.to_string())).await.unwrap();
         }
     });
-    let carrier = WebSocketTransport::connect(&format!("ws://{address}/devtools/browser/fixture"))
-        .await
-        .unwrap();
+    let carrier = WebSocketTransport::connect_with_access(
+        &format!("ws://{address}/devtools/browser/fixture"),
+        owlagent_core::PrivateNetworkAccess::AllowLocal,
+    )
+    .await
+    .unwrap();
     let client = CdpClient::new(carrier, Arc::new(|_, _, _| {}), || {});
     // No application writer is active yet; Pong must flush independently.
     tokio::time::timeout(Duration::from_secs(5), pong_received)
@@ -568,7 +571,10 @@ async fn chromium_observe_act_and_retire_references() {
     })
     .await
     .unwrap();
-    let runtime = BrowserRuntime::new(Arc::new(WebSocketSource::new(endpoint)));
+    let runtime = BrowserRuntime::new(Arc::new(WebSocketSource::new_with_access(
+        endpoint,
+        owlagent_core::PrivateNetworkAccess::AllowLocal,
+    )));
     let scope = BrowserScope::new(runtime, TabAccess::Owned, vec![]);
     let catalog =
         BrowserCatalog::new(vec![BrowserBinding::new("chromium", scope.clone())], None).unwrap();
@@ -1219,6 +1225,25 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
             ("browser_files", json!({"action":"downloads"})),
             ("browser_dialog", json!({"action":"inspect"})),
         ];
+        #[cfg(feature = "otel")]
+        let (_provider, spans) = {
+            use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+            let spans = InMemorySpanExporter::default();
+            let provider = SdkTracerProvider::builder()
+                .with_simple_exporter(spans.clone())
+                .build();
+            let mut config =
+                crate::otel::OtelConfig::default().with_tracer_provider(provider.clone());
+            config.trace_level = Some(crate::otel::TraceLevel::Verbose);
+            for (name, _) in &calls {
+                config
+                    .capture
+                    .tools
+                    .insert(format!("tool/native/{name}"), vec![]);
+            }
+            builder = builder.otel(config);
+            (provider, spans)
+        };
         let calls = if proxy {
             for (name, _) in &calls {
                 builder = builder.tool_override(
@@ -1280,6 +1305,33 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
         let mut seen = seen.lock().unwrap().clone();
         seen.sort_unstable();
         assert_eq!(seen, ["browser_dialog", "browser_files"], "proxy={proxy}");
+        #[cfg(feature = "otel")]
+        {
+            use opentelemetry::KeyValue;
+            let spans = spans.get_finished_spans().unwrap();
+            for name in &seen {
+                let tool = spans
+                    .iter()
+                    .find(|span| {
+                        span.name == "execute_tool"
+                            && span.attributes.contains(&KeyValue::new(
+                                "gen_ai.tool.name",
+                                format!("tool/native/{name}"),
+                            ))
+                    })
+                    .unwrap();
+                let decision = KeyValue::new("decision", "deny");
+                let matching = tool
+                    .events
+                    .iter()
+                    .filter(|event| {
+                        event.name == "owlagent.approval.decision"
+                            && event.attributes == [decision.clone()]
+                    })
+                    .count();
+                assert_eq!(matching, 1, "{name}: recorded approval refusal");
+            }
+        }
         assert_eq!(execution.gate_records(), []);
         let checkpoint = result.checkpoint.latest_candidate().unwrap();
         let history = serde_json::to_string(&checkpoint.state().history).unwrap();

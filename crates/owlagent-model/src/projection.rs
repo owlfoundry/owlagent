@@ -13,7 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    LocatorTarget, MediaTarget, ModelProfile, PartTarget, Rejection, Support, Transport, failure,
+    LocatorTarget, MediaTarget, ModelProfile, ModelRoute, PartTarget, Rejection, Support,
+    Transport, failure,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -206,8 +207,13 @@ pub struct InstructionOverlay {
     pub priority: i32,
 }
 
+/// Host authorization for a provider-owned file on a concrete serving route.
+pub type ProviderFileAuthorizer = dyn Fn(&ModelRoute, &str, &str) -> bool + Send + Sync;
+
 #[derive(Clone, Default)]
 pub struct ProjectionOptions {
+    /// Current read-only authority. Absent authority denies all provider file uses.
+    pub provider_file_authorizer: Option<Arc<ProviderFileAuthorizer>>,
     pub requested_id: String,
     pub instructions: Vec<TransientInstruction>,
     /// Keys are indices in `instructions`. Unmarked instructions are required.
@@ -504,6 +510,10 @@ impl std::io::Write for ProjectionDigest<'_> {
 ///
 /// # Errors
 /// Rejects unresolved content or requirements the bound route cannot affirmatively satisfy.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one preparation pass validates and assembles the complete detached request"
+)]
 pub fn prepare(
     history: &CanonicalHistory,
     profile: &ModelProfile,
@@ -521,6 +531,7 @@ pub fn prepare(
         replay,
         header_policy,
         request_headers,
+        provider_file_authorizer,
     } = options;
     if !profile.route.valid() || requested_id.is_empty() {
         return Err(projection_failure("invalid_model_route"));
@@ -529,7 +540,9 @@ pub fn prepare(
         .map_err(|_| projection_failure("invalid_canonical_history"))?;
     validate_settings(profile, &settings)?;
     validate_tools(profile, &tools, &output, &settings)?;
-    let (instructions, overlays) = prepare_instructions(profile, &output, instructions, overlays)?;
+    let authorizer = provider_file_authorizer.as_deref();
+    let (instructions, overlays) =
+        prepare_instructions(profile, &output, instructions, overlays, authorizer)?;
     let canonical = history;
     let mut history = canonical.clone();
     let mut originals = BTreeMap::new();
@@ -557,7 +570,7 @@ pub fn prepare(
                         RequestPart::ToolReturn(part) => &part.content,
                         RequestPart::Continuation { context, .. } => context,
                     };
-                    validate_content(profile, content)?;
+                    validate_content(profile, content, authorizer)?;
                 }
             }
             Message::Response(response) => {
@@ -577,7 +590,7 @@ pub fn prepare(
                 }));
                 for part in &response.parts {
                     if let ResponsePart::Content(content) = part {
-                        validate_content(profile, std::slice::from_ref(content))?;
+                        validate_content(profile, std::slice::from_ref(content), authorizer)?;
                     }
                 }
             }
@@ -633,6 +646,7 @@ fn prepare_instructions(
     output: &OutputRequirement,
     instructions: Vec<TransientInstruction>,
     mut overlays: BTreeMap<usize, InstructionOverlay>,
+    authorizer: Option<&ProviderFileAuthorizer>,
 ) -> Result<
     (
         Vec<TransientInstruction>,
@@ -649,7 +663,7 @@ fn prepare_instructions(
         if instruction.role.is_none() {
             instruction.role = Some(role.into());
         }
-        validate_content(profile, &instruction.content)?;
+        validate_content(profile, &instruction.content, authorizer)?;
         entries.push((instruction, overlays.remove(&index)));
     }
     if let OutputRequirement::Prompted { schema } = output {
@@ -895,10 +909,52 @@ fn validate_tools(
     Ok(())
 }
 
-pub(crate) fn validate_content(
+/// Validate an ordinary native media URL before disclosure or acquisition.
+///
+/// # Errors
+/// Rejects non-HTTP(S), malformed or credential-bearing URLs, and provider file hosts.
+pub fn validate_media_url(raw: &str) -> Result<(), SafeFailure> {
+    let denied = || projection_failure("invalid_media_url");
+    let url = reqwest::Url::parse(raw).map_err(|_| denied())?;
+    let (_, address) = raw.split_once("://").ok_or_else(denied)?;
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    if !matches!(url.scheme(), "http" | "https")
+        || authority.is_empty()
+        || authority.contains('@')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.fragment().is_some()
+    {
+        return Err(denied());
+    }
+    let host = url.host_str().ok_or_else(denied)?.trim_end_matches('.');
+    if [
+        "generativelanguage.googleapis.com",
+        "generativelanguage.mtls.googleapis.com",
+        "storage.googleapis.com",
+        "storage.mtls.googleapis.com",
+        "storage.cloud.google.com",
+        "content-storage.googleapis.com",
+    ]
+    .into_iter()
+    .any(|domain| {
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn validate_content(
     profile: &ModelProfile,
     content: &[Content],
+    authorizer: Option<&ProviderFileAuthorizer>,
 ) -> Result<(), SafeFailure> {
+    use crate::adapters::google::{GLA_DIALECT, VERTEX_DIALECT, provider_file_allowed};
+
     let cap = &profile.capabilities;
     for value in content {
         let (media_type, source, types) = match value {
@@ -915,23 +971,38 @@ pub(crate) fn validate_content(
                 media_type, source, ..
             } => (media_type, source, &cap.document_mime),
             Content::ProviderFile {
-                origin, media_type, ..
+                origin,
+                file_id,
+                media_type,
+                ..
             } => {
                 require(cap.provider_file, "unsupported_provider_file")?;
-                if !origin.is_compatible_with(&profile.route.origin)
-                    || !media_type.as_ref().is_some_and(|mime| {
-                        [
-                            &cap.image_mime,
-                            &cap.audio_mime,
-                            &cap.video_mime,
-                            &cap.document_mime,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .any(|set| set.contains(mime))
-                    })
+                let mime = media_type.as_deref().filter(|mime| {
+                    [
+                        &cap.image_mime,
+                        &cap.audio_mime,
+                        &cap.video_mime,
+                        &cap.document_mime,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|set| set.contains(*mime))
+                });
+                let Some(mime) = mime.filter(|_| {
+                    !file_id.trim().is_empty()
+                        && !file_id.chars().any(char::is_control)
+                        && origin.is_compatible_with(&profile.route.origin)
+                }) else {
+                    return Err(projection_failure("unsupported_provider_file"));
+                };
+                let dialect = profile.route.dialect.as_str();
+                if matches!(dialect, GLA_DIALECT | VERTEX_DIALECT)
+                    && !provider_file_allowed(file_id, mime, dialect == VERTEX_DIALECT)
                 {
                     return Err(projection_failure("unsupported_provider_file"));
+                }
+                if !authorizer.is_some_and(|allow| allow(&profile.route, file_id, mime)) {
+                    return Err(projection_failure("provider_file_not_authorized"));
                 }
                 continue;
             }
@@ -946,7 +1017,10 @@ pub(crate) fn validate_content(
             MediaSource::Bytes(BytesValue::Inline(_)) => {
                 require(cap.media_bytes, "unsupported_media_bytes")?;
             }
-            MediaSource::Url(_) => require(cap.media_url, "unsupported_media_url")?,
+            MediaSource::Url(url) => {
+                validate_media_url(url)?;
+                require(cap.media_url, "unsupported_media_url")?;
+            }
         }
     }
     Ok(())

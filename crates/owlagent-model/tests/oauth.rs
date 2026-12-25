@@ -122,6 +122,7 @@ fn profile() -> ModelProfile {
 fn policy() -> EndpointPolicy {
     EndpointPolicy {
         allow_loopback_cleartext: true,
+        private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
         ..EndpointPolicy::default()
     }
 }
@@ -617,7 +618,14 @@ fn http_oauth(wire: &Wire, token: &Wire, bound: &dyn Model, route: &str) -> Arc<
         scope,
         Sdk::new(credentials),
         endpoint,
-        Arc::new(BearerTokenExchange::new(None, 1024).unwrap()),
+        Arc::new(
+            BearerTokenExchange::new_with_access(
+                None,
+                1024,
+                owlagent_core::PrivateNetworkAccess::AllowLocal,
+            )
+            .unwrap(),
+        ),
         LIMIT,
     )
     .unwrap();
@@ -1567,8 +1575,14 @@ async fn real_token_exchange_is_scoped_and_does_not_forward_model_headers_or_sec
         }]).await;
         let model_wire = Wire::new([success()]).await;
         let store = Store::new(credentials(0, true), Ack::Normal);
-        let exchange =
-            Arc::new(BearerTokenExchange::new(Some(CLIENT_SECRET.into()), 1024).unwrap());
+        let exchange = Arc::new(
+            BearerTokenExchange::new_with_access(
+                Some(CLIENT_SECRET.into()),
+                1024,
+                owlagent_core::PrivateNetworkAccess::AllowLocal,
+            )
+            .unwrap(),
+        );
         let target = TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap();
         let owner = RotationOwner::atomic(scope(), store.clone(), target, exchange, LIMIT).unwrap();
         let model = responses(&model_wire, auth(&model_wire, owner), false);
@@ -1715,7 +1729,14 @@ async fn token_endpoint_invalid_grant_retires_without_echoing_provider_diagnosti
         scope(),
         store.clone(),
         TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap(),
-        Arc::new(BearerTokenExchange::new(Some(CLIENT_SECRET.into()), 1024).unwrap()),
+        Arc::new(
+            BearerTokenExchange::new_with_access(
+                Some(CLIENT_SECRET.into()),
+                1024,
+                owlagent_core::PrivateNetworkAccess::AllowLocal,
+            )
+            .unwrap(),
+        ),
         LIMIT,
     )
     .unwrap();
@@ -1786,7 +1807,14 @@ async fn token_reply_rejects_foreign_or_conflicting_identity_without_resolving_t
             let wire = Wire::new([]).await;
             let atomic_store = Store::new(credentials(0, true), Ack::Normal);
             let sdk_store = Sdk::new(credentials(0, true));
-            let exchange = Arc::new(BearerTokenExchange::new(None, 1024).unwrap());
+            let exchange = Arc::new(
+                BearerTokenExchange::new_with_access(
+                    None,
+                    1024,
+                    owlagent_core::PrivateNetworkAccess::AllowLocal,
+                )
+                .unwrap(),
+            );
             let endpoint = TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap();
             let owner = if use_atomic {
                 RotationOwner::atomic(scope(), atomic_store.clone(), endpoint, exchange, LIMIT)
@@ -1970,7 +1998,14 @@ async fn malformed_token_error_never_retires_the_reserved_grant() {
             scope(),
             store.clone(),
             TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap(),
-            Arc::new(BearerTokenExchange::new(None, 1024).unwrap()),
+            Arc::new(
+                BearerTokenExchange::new_with_access(
+                    None,
+                    1024,
+                    owlagent_core::PrivateNetworkAccess::AllowLocal,
+                )
+                .unwrap(),
+            ),
             LIMIT,
         )
         .unwrap();
@@ -2009,7 +2044,14 @@ async fn token_reply_accepts_github_google_and_oidc_extensions() {
         let wire = Wire::new([success()]).await;
         let store = Store::new(credentials(0, true), Ack::Normal);
         let target = TokenEndpoint::new(scope(), &token.http(TOKEN), true).unwrap();
-        let exchange = Arc::new(BearerTokenExchange::new(None, 1024).unwrap());
+        let exchange = Arc::new(
+            BearerTokenExchange::new_with_access(
+                None,
+                1024,
+                owlagent_core::PrivateNetworkAccess::AllowLocal,
+            )
+            .unwrap(),
+        );
         let owner = RotationOwner::atomic(scope(), store.clone(), target, exchange, LIMIT).unwrap();
         let model = responses(&wire, auth(&wire, owner), false);
         assert!(matches!(

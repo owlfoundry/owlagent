@@ -748,11 +748,12 @@ async fn http_reply(listener: &TcpListener, method: &str, result: impl FnOnce(&V
 }
 
 async fn http_device(listener: &TcpListener) -> Device {
-    let client = http::connect(
+    let client = http::connect_with_access(
         &format!("http://{}", listener.local_addr().unwrap()),
         AUTH,
         false,
         config(),
+        owlagent_core::PrivateNetworkAccess::AllowLocal,
     )
     .unwrap();
     let (device, ()) = tokio::join!(
@@ -867,11 +868,12 @@ async fn late_bad_http_reply_leaves_reattached_reader_live() {
 async fn http_absence_without_responder_identity_is_unresolved() {
     for identified in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = http::connect(
+        let client = http::connect_with_access(
             &format!("http://{}", listener.local_addr().unwrap()),
             AUTH,
             false,
             config(),
+            owlagent_core::PrivateNetworkAccess::AllowLocal,
         )
         .unwrap();
         timeout(DEADLINE, async {

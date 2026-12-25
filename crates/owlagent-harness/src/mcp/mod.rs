@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use owlagent_core::{ErrorKind, SafeFailure};
+use owlagent_core::{ErrorKind, PrivateNetworkAccess, SafeFailure};
 use owlagent_model::{CancellationToken, ModelFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -240,6 +240,7 @@ impl Capability for ContextualMcp {
                 &self.source,
                 self.limits.clone(),
                 context.configuration().limits().allowed_hosts.clone(),
+                context.configuration().private_network_access(),
                 context.deadline(),
                 context.cancellation(),
                 None,
@@ -339,6 +340,7 @@ impl Server {
         source: &str,
         limits: McpLimits,
         hosts: Option<BTreeSet<String>>,
+        access: PrivateNetworkAccess,
         deadline: Option<Instant>,
         cancel: &CancellationToken,
         recovery: Option<RecoveryScope<'_>>,
@@ -386,7 +388,7 @@ impl Server {
             McpTransport::Stdio(pipe) => {
                 stdio::Stdio::start(pipe, &limits).map(wire::Channel::Stdio)
             }
-            McpTransport::Http(http) => http::Http::new(*http, hosts.clone())
+            McpTransport::Http(http) => http::Http::new(*http, hosts.clone(), access)
                 .map(Box::new)
                 .map(wire::Channel::Http),
         }
@@ -422,9 +424,13 @@ impl Server {
                     caps["resources"].is_object() && caps["extensions"][wire::SKILLS].is_object();
                 Ok(server)
             }
-            _ => {
+            result => {
                 let _ = server.client.close().await;
-                Err(unavailable())
+                if matches!(result, Err(wire::Fault::AddressDenied { .. })) {
+                    Err(address_denied())
+                } else {
+                    Err(unavailable())
+                }
             }
         }
     }
@@ -495,6 +501,14 @@ fn complete_cache(value: &Value) -> bool {
         && value["ttlMs"].as_u64().is_some()
         && matches!(value["cacheScope"].as_str(), Some("public" | "private"))
 }
+fn address_denied() -> SafeFailure {
+    failure(
+        ErrorKind::InputOrBinding,
+        "address_denied",
+        "The MCP connection address exceeds the effective policy.",
+    )
+}
+
 fn denied() -> SafeFailure {
     failure(
         ErrorKind::InputOrBinding,

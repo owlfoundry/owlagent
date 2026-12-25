@@ -12,7 +12,7 @@ categories = ["filesystem"]
 
 [features]
 default = []
-mem0 = ["dep:reqwest"]
+mem0 = ["dep:reqwest", "tokio/net"]
 
 [dependencies]
 bytes.workspace = true

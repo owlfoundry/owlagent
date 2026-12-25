@@ -35,13 +35,22 @@ pub trait BrowserSource: Send + Sync + 'static {
 
 pub struct WebSocketSource {
     endpoint: String,
+    access: owlagent_core::PrivateNetworkAccess,
 }
 
 impl WebSocketSource {
     /// The Host authorizes the exact endpoint before constructing this source.
     pub fn new(endpoint: impl Into<String>) -> Self {
+        Self::new_with_access(endpoint, owlagent_core::PrivateNetworkAccess::Deny)
+    }
+
+    pub fn new_with_access(
+        endpoint: impl Into<String>,
+        access: owlagent_core::PrivateNetworkAccess,
+    ) -> Self {
         Self {
             endpoint: endpoint.into(),
+            access,
         }
     }
 }
@@ -49,7 +58,10 @@ impl WebSocketSource {
 impl BrowserSource for WebSocketSource {
     fn ensure_ready(&self) -> BoxFuture<'_, Result<Arc<dyn CdpTransport>, BrowserError>> {
         Box::pin(async move {
-            Ok(WebSocketTransport::connect(&self.endpoint).await? as Arc<dyn CdpTransport>)
+            Ok(
+                WebSocketTransport::connect_with_access(&self.endpoint, self.access).await?
+                    as Arc<dyn CdpTransport>,
+            )
         })
     }
 }

@@ -11,7 +11,7 @@ keywords = ["agent", "llm", "pricing"]
 
 [features]
 default = []
-refresh = ["dep:reqwest", "dep:arc-swap"]
+refresh = ["dep:reqwest", "dep:arc-swap", "dep:tokio"]
 
 [dependencies]
 owlagent-core.workspace = true
@@ -22,6 +22,7 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net"], optional = true }
 arc-swap = { workspace = true, optional = true }
 
 [dev-dependencies]

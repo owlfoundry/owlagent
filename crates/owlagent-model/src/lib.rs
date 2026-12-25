@@ -32,8 +32,8 @@ pub use profile::{
 pub use projection::{
     CacheTtl, Deferral, HeaderPolicy, InstructionOverlay, InstructionStability, OutputRequirement,
     PreparedModelRequest, ProjectionOptions, PromptCacheConfig, PromptCacheRetention,
-    ReplayRequirements, RequestSettings, ToolAddition, ToolChoice, ToolKind, ToolSchemaSpec,
-    ToolSearch, TransientInstruction, prepare,
+    ProviderFileAuthorizer, ReplayRequirements, RequestSettings, ToolAddition, ToolChoice,
+    ToolKind, ToolSchemaSpec, ToolSearch, TransientInstruction, prepare, validate_media_url,
 };
 pub use recovery::{FreshPlan, GenerationProjector, ModelFallback, SelfHealingModel};
 pub use stream::{

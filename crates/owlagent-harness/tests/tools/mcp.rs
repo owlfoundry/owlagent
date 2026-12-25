@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use futures_util::StreamExt;
 use owlagent_core::SafeFailure;
 use owlagent_harness::{
     capability::Capability,
@@ -324,6 +325,85 @@ async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_ski
             tool.schema,
             json!({"type":"object","properties":{},"additionalProperties":false})
         );
+    }
+}
+
+#[tokio::test]
+async fn stdio_discloses_only_assistant_content_before_history_and_model_projection() {
+    use owlagent_core::{CallDisposition, Content, RequestPart};
+
+    let python = fixture_python();
+    let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
+    #[cfg(feature = "otel")]
+    let (_provider, spans, config) = super::trace_fixture();
+    let agent = builder().capability(capability.clone());
+    #[cfg(feature = "otel")]
+    let agent = agent.otel(config());
+    let agent = agent.build().unwrap();
+    for mode in ["audience", "hidden", "tool_error", "rpc_error"] {
+        let directory = tempfile::tempdir().unwrap();
+        let server = subprocess_host(python.clone(), directory.path(), false, mode);
+        let model = model([argument_turn("local_native_tool", &json!({})), text("done")]);
+        let host = TestHost::new(model.clone())
+            .with_execution(Arc::new(super::TestExecution::default()), false);
+        let bindings = host
+            .bindings()
+            .0
+            .with_input(capability.id().clone(), McpRunInput(server));
+        let mut stream = agent.stream((), input(), bindings, RunOverrides::default());
+        let result = loop {
+            match stream.next().await.expect("terminal public event") {
+                owlagent_harness::run::HarnessRunEvent::Observation { observation, .. } => {
+                    assert!(!format!("{observation:?}").contains("hidden-"));
+                }
+                owlagent_harness::run::HarnessRunEvent::Result(event) => break event.result,
+            }
+        };
+        #[cfg(feature = "otel")]
+        assert!(!format!("{:?}", spans.get_finished_spans().unwrap()).contains("hidden-"));
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+        let saved = super::reply_group(&result, 0);
+        let [RequestPart::ToolReturn(reply)] = saved.as_slice() else {
+            panic!("expected one reply");
+        };
+        assert_eq!(reply.annotations.len(), 0);
+        let observed = serde_json::to_string(model.received()[1].0.history()).unwrap();
+        let persisted = serde_json::to_string(&saved).unwrap();
+        for projection in [&observed, &persisted] {
+            assert!(!projection.contains("hidden-"));
+            assert!(!projection.contains("resultType"));
+            assert_eq!(
+                projection.contains("business-meta"),
+                matches!(mode, "audience" | "tool_error")
+            );
+        }
+        if mode == "rpc_error" {
+            assert_eq!(reply.content.len(), 0);
+            assert!(
+                matches!(&reply.disposition, CallDisposition::Failed(error) if error.code == "mcp_rpc_error")
+            );
+            continue;
+        }
+        let [Content::Text(content)] = reply.content.as_slice() else {
+            panic!("expected projected data");
+        };
+        let projected: Value = serde_json::from_str(content).unwrap();
+        let expected = if mode == "hidden" {
+            json!({"content":[], "isError":false})
+        } else {
+            json!({"content":[
+                {"type":"text", "text":"public-first"},
+                {"type":"text", "text":"public-assistant"},
+                {"type":"resource", "resource":{"uri":URI, "text":"public-resource"}}
+            ], "isError":mode == "tool_error", "structuredContent":{"_meta":"business-meta", "uri":"file:///business"}})
+        };
+        assert_eq!(projected["data"], expected);
+        assert_eq!(
+            matches!(reply.disposition, CallDisposition::Returned),
+            mode != "tool_error"
+        );
+        let wire = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
+        assert_eq!(wire.matches("\"method\":\"tools/call\"").count(), 1);
     }
 }
 

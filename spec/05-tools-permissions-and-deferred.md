@@ -92,7 +92,7 @@ A selected source retains its original capability lifecycle, instructions, crede
 | `list_tool_groups` | Enumerate available groups and counts                     |
 | `list_tools`       | Page through members in canonical name order              |
 | `discover_tools`   | Search the current directory, optionally within one group |
-| `describe_tool`    | Return one complete eligible definition and its guidance  |
+| `describe_tool`    | Inspect an eligible definition or a physical JSON Pointer |
 | `call_tool`        | Forward one invocation by group, local name and arguments |
 
 Control names are distinct tool identifiers. Schemas, descriptions, and generated instructions contain no
@@ -128,6 +128,21 @@ offset counts entries in that result, not bytes. Report total matches and the ne
 offset or exhaustion. The end offset yields an empty final page. Reject negative, out-of-range
 or stale offsets; a changed directory requires a fresh query. Return bounded summaries or whole
 definitions. If the next definition cannot fit even on an empty page, report a size error.
+
+`describe_tool(group, name)` returns a complete eligible definition when it fits. Its optional
+`pointer` follows strict RFC 6901 over the physical JSON, including `/schema/properties/...`
+and `/guidance/0`; it never resolves a reference. If the selected object or array does not fit,
+return an index of child pointers. If a selected string does not fit, return a text page whose
+`offset` counts Unicode scalar values. Follow `next_offset` with the returned `scope`; the scope
+selects the frozen directory, target, pointer and kind of page. The compact JSON response,
+including framing and escapes, fits 32 KiB or the smaller callback allowance. A page that cannot
+advance fails with a size error.
+
+Render summaries and definitions from a redacted copy before selecting any pointer. Preserve
+schema property and definition names. Hide authority-bearing literals in local definitions
+reachable through references from sensitive schema nodes, including transitive references.
+The redactor reads only the supplied schema document, hiding literal values through nested
+schemas and redacting Bearer values in text. Dispatch uses the original prepared schema.
 
 A well-formed miss invites rediscovery in the current scope without dispatch or a target retry
 charge. Malformed control input follows ordinary correction rules.

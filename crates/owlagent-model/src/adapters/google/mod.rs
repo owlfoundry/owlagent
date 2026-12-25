@@ -15,7 +15,9 @@ use crate::{
 
 use super::{AuthSource, EndpointPolicy, TransportLimits, generate::HttpModel, http::before_send};
 
+pub(crate) const GLA_DIALECT: &str = "google-gla";
 pub(crate) const VERTEX_DIALECT: &str = "google-vertex";
+pub(crate) use lower::provider_file_allowed;
 
 #[derive(Clone)]
 pub enum GoogleDeployment {
@@ -80,7 +82,7 @@ impl GoogleGenerateContent {
                 (
                     "https://generativelanguage.googleapis.com".into(),
                     format!("v1beta/models/{model}"),
-                    "google-gla",
+                    GLA_DIALECT,
                 )
             }
             GoogleDeployment::Vertex { project, location } => {
@@ -157,6 +159,10 @@ fn segment(value: &str) -> bool {
 }
 
 impl Model for GoogleGenerateContent {
+    fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
+        Some(self.model.private_network_access())
+    }
+
     fn profile(&self) -> &ModelProfile {
         &self.model.profile
     }

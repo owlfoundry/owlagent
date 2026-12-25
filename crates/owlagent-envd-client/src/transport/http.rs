@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    error::Error as _,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -13,8 +14,10 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{future::BoxFuture, stream};
+use owlagent_core::{AddressDenied, PrivateNetworkAccess};
 use reqwest::{
     Body, Method, RequestBuilder, StatusCode, Url,
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{self, HeaderValue},
     redirect::Policy,
 };
@@ -33,6 +36,32 @@ use crate::{
     protocol::{Outbound, ProtocolError, Response, RoutedResponse, SessionId},
 };
 
+struct ExternalResolver(PrivateNetworkAccess);
+
+impl Resolve for ExternalResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let access = self.0;
+        Box::pin(async move {
+            let answers: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if answers.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "empty DNS result").into());
+            }
+            access.check_resolved(&answers)?;
+            Ok(Box::new(answers.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn send_error(error: &reqwest::Error) -> Error {
+    if std::iter::successors(error.source(), |source| (*source).source())
+        .any(<dyn std::error::Error>::is::<AddressDenied>)
+    {
+        Error::AddressDenied
+    } else {
+        Error::Disconnected
+    }
+}
+
 const CONTROL: &str = "/eip/control";
 const TRANSFER: &str = "/eip/transfer";
 const OCTETS: &str = "application/octet-stream";
@@ -49,7 +78,38 @@ pub fn connect(
     allow_private_plaintext: bool,
     config: Config,
 ) -> Result<Client, Error> {
+    connect_with_access(
+        origin,
+        bearer,
+        allow_private_plaintext,
+        config,
+        PrivateNetworkAccess::Deny,
+    )
+}
+
+/// Bind an external HTTP EIP origin under an explicit direct address ceiling.
+///
+/// # Errors
+/// Rejects denied addresses, invalid endpoints or credentials, and invalid transport configuration.
+pub fn connect_with_access(
+    origin: &str,
+    bearer: &str,
+    allow_private_plaintext: bool,
+    config: Config,
+    access: PrivateNetworkAccess,
+) -> Result<Client, Error> {
     let origin = endpoint(origin, allow_private_plaintext)?;
+    if let Some(ip) = origin
+        .host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
+    {
+        access.check(ip).map_err(|_| Error::AddressDenied)?;
+    }
+    if origin.scheme() == "http" && origin.host_str() == Some("localhost") {
+        access
+            .check(Ipv4Addr::LOCALHOST.into())
+            .map_err(|_| Error::AddressDenied)?;
+    }
     if bearer.is_empty() || !bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(Error::Configuration);
     }
@@ -61,6 +121,7 @@ pub fn connect(
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
         .no_proxy()
+        .dns_resolver(Arc::new(ExternalResolver(access)))
         .no_gzip()
         .no_brotli()
         .no_deflate()
@@ -328,7 +389,7 @@ impl HttpInner {
             .timeout(deadline)
             .send()
             .await
-            .map_err(|_| Error::Disconnected)?;
+            .map_err(|error| send_error(&error))?;
         check(&response, StatusCode::OK, Some(JSON))?;
         let budget = request.response_limit;
         if response.content_length().is_some_and(|n| n > budget as u64) {
@@ -406,7 +467,7 @@ impl Carrier for Http {
                     tokio::time::timeout(self.0.deadline, request.body(Bytes::new()).send())
                         .await
                         .map_err(|_| Error::Disconnected)?
-                        .map_err(|_| Error::Disconnected)?;
+                        .map_err(|error| send_error(&error))?;
                 check(&response, StatusCode::OK, Some(OCTETS))?;
                 data.body = Some(response);
             } else {
@@ -425,7 +486,7 @@ impl Carrier for Http {
                         .body(body)
                         .send()
                         .await
-                        .map_err(|_| Error::Disconnected)?;
+                        .map_err(|error| send_error(&error))?;
                     check(&response, StatusCode::NO_CONTENT, None)
                 }));
                 data.sender = Some(sender);

@@ -52,6 +52,12 @@ enum Instruction {
         #[serde(default)]
         denied: bool,
     },
+    AssertCall {
+        name: String,
+        args: Value,
+        pointer: String,
+        expected: Value,
+    },
     CallPair {
         first: String,
         second: String,
@@ -119,6 +125,15 @@ impl CodeActSession for Session {
                             .call(name, args.unwrap_or_else(|| json!({})))
                             .await;
                         assert_eq!(outcome.is_err(), denied);
+                    }
+                    Instruction::AssertCall {
+                        name,
+                        args,
+                        pointer,
+                        expected,
+                    } => {
+                        let result = request.callbacks.call(name, args).await.unwrap();
+                        assert_eq!(result.pointer(&pointer), Some(&expected));
                     }
                     Instruction::CallPair { first, second } => {
                         let (a, b) = tokio::join!(
@@ -245,6 +260,49 @@ fn approved_object_tool(calls: Arc<AtomicUsize>) -> Tool<()> {
 }
 
 #[tokio::test]
+async fn codeact_tool_directory_redacts_referenced_literal_defaults() {
+    let mut member = eligible("member");
+    member.presentation.group = Some(ToolGroup {
+        name: "ops".into(),
+        description: "Operations".into(),
+    });
+    member.schema = json!({"type":"object", "properties":{"apiKey":{"$ref":"urn:fixture:payload"}},
+        "$defs":{"Value":{"$id":"urn:fixture:payload","allOf":[{"$ref":"urn:fixture:leaf"}],"type":"string","default":"private-default"}},
+        "definitions":{"Leaf":{"$id":"urn:fixture:leaf","const":"private-constant"}}});
+    let instructions = inline(&json!([
+        {"op":"assert_call","name":"describe_tool","args":{"group":"ops","name":"member"},
+         "pointer":"/schema/$defs/Value/default","expected":"[REDACTED]"},
+        {"op":"assert_call","name":"describe_tool","args":{"group":"ops","name":"member","pointer":"/schema/$defs/Value/default"},
+         "pointer":"","expected":"[REDACTED]"},
+        {"op":"assert_call","name":"describe_tool","args":{"group":"ops","name":"member","pointer":"/schema/definitions/Leaf/const"},
+         "pointer":"","expected":"[REDACTED]"}
+    ]));
+    let host = TestHost::new(model([
+        argument_turn("run_code", &instructions),
+        text("done"),
+    ]))
+    .with_execution(Arc::new(TestExecution::default()), false);
+    let agent = builder()
+        .text_output()
+        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .tool(counting_tool(member, &Arc::new(AtomicUsize::new(0)), true))
+        .build()
+        .unwrap();
+    let runtime = Arc::new(Runtime::default());
+    let result = agent
+        .run(
+            (),
+            input(),
+            host.bindings().0.with_codeact_runtime(runtime.clone()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn codeact_dispatches_direct_and_proxy_as_distinct_children_without_extra_replies() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut member = eligible("member");
@@ -340,6 +398,88 @@ async fn codeact_dispatches_direct_and_proxy_as_distinct_children_without_extra_
     }
     assert_eq!(reply_group(&result, 0).len(), 1);
     assert_eq!(runtime.closed.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn inline_approvals_are_recorded_once_on_the_runner_and_callback_spans() {
+    use opentelemetry::KeyValue;
+    use owlagent_harness::tools::ToolPermissions;
+
+    for configured in [false, true] {
+        let (_provider, spans, config) = super::trace_fixture();
+        let mut config = config();
+        for name in ["run_code", "inspect"] {
+            config
+                .capture
+                .tools
+                .insert(format!("tool/native/{name}"), vec![]);
+        }
+        let runtime = Arc::new(Runtime::default());
+        let args = inline(&json!([{"op":"call","name":"inspect","denied":true}]));
+        let host = TestHost::new(model([argument_turn("run_code", &args), text("done")]))
+            .with_execution(Arc::new(TestExecution::default()), false);
+        let agent = builder()
+            .otel(config)
+            .text_output()
+            .tool_permissions(ToolPermissions {
+                default: PermissionMode::Ask,
+                ..Default::default()
+            })
+            .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            .tool(counting_tool(
+                eligible("inspect"),
+                &Arc::new(AtomicUsize::new(0)),
+                true,
+            ))
+            .build()
+            .unwrap();
+        let bindings = host.bindings().0.with_codeact_runtime(runtime.clone());
+        let bindings = if configured {
+            bindings.with_codeact_approval(Arc::new(|request| {
+                Box::pin(async move { request.target.surface.ends_with("/run_code") })
+            }))
+        } else {
+            bindings
+        };
+        let result = agent
+            .run((), input(), bindings, RunOverrides::default())
+            .await
+            .unwrap();
+        assert_eq!(result.output.as_deref(), Some("done"));
+        assert_eq!(
+            runtime.opened.load(Ordering::SeqCst),
+            usize::from(configured)
+        );
+        let spans = spans.get_finished_spans().unwrap();
+        let observed: Vec<_> = spans
+            .iter()
+            .flat_map(|span| {
+                span.events
+                    .iter()
+                    .filter(|event| event.name == "owlagent.approval.decision")
+                    .map(move |event| (span, event))
+            })
+            .collect();
+        assert_eq!(observed.len(), 2 * usize::from(configured));
+        if configured {
+            for (name, decision) in [("run_code", "approve"), ("inspect", "deny")] {
+                let events: Vec<_> = observed
+                    .iter()
+                    .filter(|(span, _)| {
+                        span.name == "execute_tool"
+                            && span.attributes.contains(&KeyValue::new(
+                                "gen_ai.tool.name",
+                                format!("tool/native/{name}"),
+                            ))
+                    })
+                    .map(|(_, event)| event)
+                    .collect();
+                assert_eq!(events.len(), 1, "{name}");
+                assert_eq!(events[0].attributes, [KeyValue::new("decision", decision)]);
+            }
+        }
+    }
 }
 
 fn counted_output(checked: Arc<AtomicUsize>) -> OutputContract<String> {

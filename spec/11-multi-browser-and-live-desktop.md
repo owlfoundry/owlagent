@@ -40,6 +40,10 @@ preparation before model or transport work. An explicitly empty catalog offers n
 A restrictive `RunConfiguration.allowed_hosts` with browser access fails preparation with
 `browser_host_policy_unavailable`: the browser host must enforce browser network isolation.
 
+Direct SDK connections to arbitrary browser WebSocket endpoints default to public-only addresses;
+private endpoints require explicit instance permission. This governs the control socket, not
+browser navigation. A managed browser tunnel has its own authorized carrier.
+
 Each ordered binding has a unique, nonempty opaque `key`, a lazy `BrowserSource`, a
 `HumanControlPolicy` and a `BrowserFilePolicy`. Its optional `supported_tools` narrows the
 advertised tools. Omission allows all tools the source supports; an empty set allows none.

@@ -414,6 +414,28 @@ impl RunDriver {
         Ok(end)
     }
 
+    fn answer_directory_query(
+        &mut self,
+        surface: &PreparedSurface,
+        call: &ToolCallPart,
+        control: Control,
+        state: &mut FunctionState,
+    ) -> Result<(), SafeFailure> {
+        match surface
+            .directory()
+            .query(control, call.arguments.as_ref(), usize::MAX)
+        {
+            Ok(value) => self.settle_reply(search_result(&call.key, value)),
+            Err(SearchError::Invalid) => {
+                self.correct(&call.key, &format!("@{}", control.name()), 2, state)
+            }
+            Err(error) => self.settle_reply(returned(
+                call.key.clone(),
+                CallDisposition::Failed(error.failure()),
+            )),
+        }
+    }
+
     async fn admit_call(
         &mut self,
         run: &mut EnteredRun,
@@ -424,23 +446,13 @@ impl RunDriver {
         dispatch_blocked: bool,
     ) -> Result<(), SafeFailure> {
         if let Some(control) = control.filter(|control| *control != Control::Call) {
-            return match surface.directory().query(control, call.arguments.as_ref()) {
-                Ok(value) => self.settle_reply(search_result(&call.key, value)),
-                Err(SearchError::Invalid) => {
-                    self.correct(&call.key, &format!("@{}", control.name()), 2, state)
-                }
-                Err(error) => self.settle_reply(returned(
-                    call.key.clone(),
-                    CallDisposition::Failed(error.failure()),
-                )),
-            };
+            return self.answer_directory_query(surface, call, control, state);
         }
         let (target, requested, forwarded) = match resolve_tool(surface, call) {
             Ok(Some(route)) => route,
             Ok(None) => return self.settle_reply(search_result(&call.key, miss())),
             Err(()) => return self.correct(&call.key, "@call_tool", 2, state),
         };
-        let live = run.live();
         #[cfg(feature = "otel")]
         let tool = self.otel_operation(crate::otel::Kind::Tool, None);
         #[cfg(feature = "codeact")]
@@ -481,6 +493,7 @@ impl RunDriver {
                 .await;
         }
         // Review borrows the driver but does not use the correction budget or save cuts.
+        let live = run.live();
         let mut corrections = std::mem::take(&mut self.tool_corrections);
         let prepared = pump(
             self.child_pump(),

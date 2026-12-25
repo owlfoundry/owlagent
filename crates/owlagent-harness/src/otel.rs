@@ -152,6 +152,7 @@ impl OtelConfig {
 pub(crate) struct Binding {
     pub(crate) lineage: Lineage,
     pub(crate) ceiling: Option<TraceContent>,
+    pub(crate) session_id: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -159,6 +160,7 @@ pub(crate) enum Lineage {
     #[default]
     Root,
     Parent(Context),
+    Inline(Option<SpanContext>),
     Async(Option<SpanContext>),
 }
 
@@ -173,27 +175,37 @@ impl Signals {
         self.trace.is_some()
     }
 
-    pub(crate) fn start(self: &Arc<Self>, binding: Binding) -> Run {
-        let (context, level) =
-            self.trace
-                .as_ref()
-                .map_or((None, TraceContent::None), |(tracer, content)| {
-                    let mut builder = tracer.span_builder("harness.run");
-                    let parent = match binding.lineage {
-                        Lineage::Parent(parent) => parent,
-                        Lineage::Async(Some(link)) if link.is_valid() => {
-                            builder =
-                                builder.with_links(vec![Link::with_context(link_context(&link))]);
-                            Context::new()
-                        }
-                        Lineage::Root | Lineage::Async(_) => Context::new(),
-                    };
-                    let span = tracer.build_with_context(builder, &parent);
-                    (
-                        Some(Context::new().with_span(span)),
-                        binding.ceiling.map_or(*content, |cap| cap.min(*content)),
-                    )
-                });
+    pub(crate) fn start(self: &Arc<Self>, binding: Binding, thread: Option<&str>) -> Run {
+        let content_policy = self
+            .trace
+            .as_ref()
+            .map_or(TraceContent::None, |(_, content)| {
+                binding.ceiling.map_or(*content, |cap| cap.min(*content))
+            });
+        let session_id = if content_policy == TraceContent::None {
+            None
+        } else if matches!(binding.lineage, Lineage::Inline(_)) {
+            binding.session_id
+        } else {
+            binding
+                .session_id
+                .or_else(|| thread.and_then(valid_session_id).map(Arc::from))
+        };
+        let context = self.trace.as_ref().map(|(tracer, _)| {
+            let mut builder = tracer
+                .span_builder("harness.run")
+                .with_attributes(session_attributes(session_id.as_deref()));
+            let parent = match binding.lineage {
+                Lineage::Parent(parent) => parent,
+                Lineage::Inline(Some(parent)) => Context::new().with_remote_span_context(parent),
+                Lineage::Async(Some(link)) if link.is_valid() => {
+                    builder = builder.with_links(vec![Link::with_context(link_context(&link))]);
+                    Context::new()
+                }
+                Lineage::Root | Lineage::Async(_) | Lineage::Inline(None) => Context::new(),
+            };
+            Context::new().with_span(tracer.build_with_context(builder, &parent))
+        });
         let active = self.metrics.as_ref().map(|metrics| {
             metrics.active.add(1, &[]);
             Active {
@@ -205,7 +217,8 @@ impl Signals {
         Run {
             signals: self.clone(),
             context,
-            content: level,
+            content: content_policy,
+            session_id,
             active,
         }
     }
@@ -300,9 +313,16 @@ pub(crate) struct Run {
     context: Option<Context>,
     content: TraceContent,
     active: Option<Active>,
+    session_id: Option<Arc<str>>,
 }
 
 impl Run {
+    pub(crate) fn decision(&self, decision: Decision) {
+        if let Some(context) = &self.context {
+            record_decision(context, decision);
+        }
+    }
+
     pub(crate) fn operation(&self, kind: Kind, parent: Option<&Context>) -> Operation {
         self.operations(parent).start(kind)
     }
@@ -312,6 +332,7 @@ impl Run {
             signals: self.signals.clone(),
             parent: parent.or(self.context.as_ref()).cloned(),
             content: self.content,
+            session_id: self.session_id.clone(),
         }
     }
 
@@ -446,12 +467,19 @@ pub(crate) struct Operations {
     signals: Arc<Signals>,
     parent: Option<Context>,
     content: TraceContent,
+    session_id: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct DispatchStart {
     wall: Option<SystemTime>,
-    monotonic: Option<Instant>,
+    monotonic: Instant,
+}
+
+impl DispatchStart {
+    pub(crate) fn elapsed(self) -> f64 {
+        self.monotonic.elapsed().as_secs_f64()
+    }
 }
 
 impl Operations {
@@ -460,25 +488,46 @@ impl Operations {
     pub(crate) fn mark_dispatch(&self) -> DispatchStart {
         DispatchStart {
             wall: self.parent.as_ref().map(|_| SystemTime::now()),
-            monotonic: self.signals.metrics.as_ref().map(|_| Instant::now()),
+            monotonic: Instant::now(),
         }
     }
 
-    pub(crate) fn finish_dispatch(&self, start: DispatchStart) {
-        let duration = start.monotonic.map(|start| start.elapsed().as_secs_f64());
+    pub(crate) fn finish_dispatch(
+        &self,
+        start: DispatchStart,
+        first_chunk: Option<f64>,
+        reasoning: Option<u64>,
+    ) {
+        let duration = start.elapsed();
         if let Some((wall, (parent, (tracer, _)))) = start
             .wall
             .zip(self.parent.as_ref().zip(self.signals.trace.as_ref()))
         {
             let end = SystemTime::now();
+            let mut attributes = session_attributes(self.session_id.as_deref());
+            if let Some(first_chunk) = first_chunk {
+                attributes.push(KeyValue::new(
+                    "gen_ai.response.time_to_first_chunk",
+                    first_chunk,
+                ));
+            }
+            if let Some(reasoning) = reasoning.and_then(|value| i64::try_from(value).ok()) {
+                attributes.push(KeyValue::new(
+                    "gen_ai.usage.reasoning.output_tokens",
+                    reasoning,
+                ));
+            }
             tracer
                 .build_with_context(
-                    tracer.span_builder(Kind::Chat.name()).with_start_time(wall),
+                    tracer
+                        .span_builder(Kind::Chat.name())
+                        .with_start_time(wall)
+                        .with_attributes(attributes),
                     parent,
                 )
                 .end_with_timestamp(end);
         }
-        if let Some((duration, metrics)) = duration.zip(self.signals.metrics.as_ref()) {
+        if let Some(metrics) = &self.signals.metrics {
             metrics
                 .operation
                 .record(duration, &[KeyValue::new("kind", Kind::Chat.label())]);
@@ -492,7 +541,10 @@ impl Operations {
                 .as_ref()
                 .zip(self.parent.as_ref())
                 .map(|((tracer, _), parent)| {
-                    Context::new().with_span(tracer.start_with_context(kind.name(), parent))
+                    let builder = tracer
+                        .span_builder(kind.name())
+                        .with_attributes(session_attributes(self.session_id.as_deref()));
+                    Context::new().with_span(tracer.build_with_context(builder, parent))
                 });
         Operation {
             signals: self.signals.clone(),
@@ -500,6 +552,7 @@ impl Operations {
             kind,
             start: self.signals.metrics.as_ref().map(|_| Instant::now()),
             content: self.content,
+            session_id: self.session_id.clone(),
         }
     }
 }
@@ -510,6 +563,7 @@ pub(crate) struct Operation {
     kind: Kind,
     start: Option<Instant>,
     content: TraceContent,
+    pub(crate) session_id: Option<Arc<str>>,
 }
 
 impl Operation {
@@ -531,7 +585,7 @@ impl Operation {
         self.span_context().as_ref().map(link_context)
     }
 
-    pub(crate) fn tool(&self, name: &str, arguments: Option<&Value>) {
+    pub(crate) fn tool(&self, name: &str, owner: &str, arguments: Option<&Value>) {
         let Some(span) = self.context().map(TraceContextExt::span) else {
             return;
         };
@@ -544,6 +598,9 @@ impl Operation {
                 "gen_ai.tool.name",
                 truncate(name, TEXT_LIMIT).to_owned(),
             ));
+            if let Some(owner) = valid_session_id(owner) {
+                span.set_attribute(KeyValue::new("owlagent.capability.id", owner.to_owned()));
+            }
             if self.content == TraceContent::Full
                 && let Some(arguments) = arguments
             {
@@ -555,6 +612,11 @@ impl Operation {
                     policy.tool_argument_bytes,
                 );
             }
+        }
+    }
+    pub(crate) fn decision(&self, decision: Decision) {
+        if let Some(context) = &self.context {
+            record_decision(context, decision);
         }
     }
 }
@@ -571,6 +633,53 @@ impl Drop for Operation {
             );
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Decision {
+    Allow,
+    Ask,
+    Deny,
+    Approve,
+}
+
+#[cfg(any(feature = "browser", feature = "codeact"))]
+pub(crate) fn record_inline_approval(context: Option<&Context>, approved: bool) {
+    if let Some(context) = context {
+        record_decision(
+            context,
+            if approved {
+                Decision::Approve
+            } else {
+                Decision::Deny
+            },
+        );
+    }
+}
+
+fn record_decision(context: &Context, decision: Decision) {
+    let label = match decision {
+        Decision::Allow => "allow",
+        Decision::Ask => "ask",
+        Decision::Deny => "deny",
+        Decision::Approve => "approve",
+    };
+    context.span().add_event(
+        "owlagent.approval.decision",
+        vec![KeyValue::new("decision", label)],
+    );
+}
+
+pub(crate) fn valid_session_id(value: &str) -> Option<&str> {
+    (value.len() <= 256 && !value.trim().is_empty() && !value.chars().any(char::is_control))
+        .then_some(value)
+}
+
+fn session_attributes(session: Option<&str>) -> Vec<KeyValue> {
+    session
+        .into_iter()
+        .map(|id| KeyValue::new("session.id", id.to_owned()))
+        .collect()
 }
 
 fn link_context(context: &SpanContext) -> SpanContext {
@@ -732,7 +841,7 @@ mod tests {
         }
         .resolve()
         .unwrap();
-        let run = signals.start(Binding::default());
+        let run = signals.start(Binding::default(), None);
         run.input(
             &[
                 Content::Object(ObjectRef {

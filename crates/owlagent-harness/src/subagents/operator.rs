@@ -70,6 +70,8 @@ pub struct PlanLimits {
     pub total_tokens: Option<u64>,
     pub grants: Option<BTreeSet<String>>,
     pub allowed_hosts: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub private_network_access: owlagent_core::PrivateNetworkAccess,
     pub wall_time: Option<Duration>,
 }
 
@@ -88,6 +90,7 @@ impl PlanLimits {
             total_tokens,
             grants: limits.grants,
             allowed_hosts: limits.allowed_hosts,
+            private_network_access: limits.private_network_access.unwrap_or_default(),
             wall_time: limits.deadline.map(|deadline| {
                 deadline.saturating_duration_since(tokio::time::Instant::now().into_std())
             }),

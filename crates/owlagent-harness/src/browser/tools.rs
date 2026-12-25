@@ -743,6 +743,8 @@ impl EffectFence {
 pub(crate) struct CallPolicy {
     pub authorize: Option<Current>,
     pub approve: Option<Arc<Approve>>,
+    #[cfg(feature = "otel")]
+    pub approval_trace: Option<opentelemetry::Context>,
     pub plan_objects: Option<Arc<PlanObjects>>,
     pub begin_effect: Option<BeginEffect>,
 }
@@ -1421,10 +1423,15 @@ async fn begin_effect(
 ) -> Result<Option<Arc<EffectFence>>, BrowserError> {
     if let Some(approve) = &policy.approve {
         let mut control = call.runtime.control.subscribe();
-        tokio::select! {
+        let approved = tokio::select! {
             biased;
             error = epoch_changed(call, &mut control) => return Err(error),
-            reviewed = review(call, approve, kind, arguments.clone(), target.clone()) => reviewed?,
+            result = async { bounded(call, approve(kind, arguments.clone(), target.clone())).await } => result?,
+        };
+        #[cfg(feature = "otel")]
+        crate::otel::record_inline_approval(policy.approval_trace.as_ref(), approved);
+        if !approved {
+            return Err(refused("browser_approval_denied"));
         }
     }
     call.local(|| Ok(()))?;
@@ -1454,20 +1461,6 @@ pub(super) async fn bounded<T>(
         () = call.scope.closed.cancelled() => Err(refused("browser_scope_closed")),
         () = tokio::time::sleep_until(call.deadline) => Err(refused("browser_deadline")),
         result = work => Ok(result),
-    }
-}
-
-async fn review(
-    call: &DispatchScope,
-    approve: &Arc<Approve>,
-    kind: BrowserTool,
-    args: Value,
-    target: Value,
-) -> Result<(), BrowserError> {
-    if bounded(call, approve(kind, args, target)).await? {
-        Ok(())
-    } else {
-        Err(refused("browser_approval_denied"))
     }
 }
 

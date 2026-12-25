@@ -96,6 +96,7 @@ fn live_with(
         &format!("ws://{}/realtime", listener.local_addr().unwrap()),
         &EndpointPolicy {
             allow_loopback_cleartext: true,
+            private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
             ..EndpointPolicy::default()
         },
         TransportLimits {
@@ -109,6 +110,7 @@ fn live_with(
     let host = TestHost::new(Arc::new(
         ScriptedModel::from_steps([]).with_profile(profile),
     ))
+    .with_local_network()
     .with_execution(execution.clone(), true);
     let agent = configure(
         HarnessBuilder::new("realtime-loopback")

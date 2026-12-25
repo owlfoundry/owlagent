@@ -499,6 +499,10 @@ impl OpenAiResponses {
 }
 
 impl Model for OpenAiResponses {
+    fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
+        Some(self.common.http.endpoint.private_network_access)
+    }
+
     fn profile(&self) -> &ModelProfile {
         &self.common.profile
     }
@@ -666,6 +670,10 @@ impl OpenAiChatCompletions {
 }
 
 impl Model for OpenAiChatCompletions {
+    fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
+        Some(self.common.http.endpoint.private_network_access)
+    }
+
     fn profile(&self) -> &ModelProfile {
         &self.common.profile
     }

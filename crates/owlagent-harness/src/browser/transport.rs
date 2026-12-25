@@ -73,12 +73,28 @@ impl WebSocketTransport {
     /// # Errors
     /// The endpoint is invalid, times out, or rejects the WebSocket upgrade.
     pub async fn connect(endpoint: &str) -> Result<Arc<Self>, BrowserError> {
-        tokio::time::timeout(Duration::from_secs(15), Self::upgrade(endpoint))
+        Self::connect_with_access(endpoint, owlagent_core::PrivateNetworkAccess::Deny).await
+    }
+
+    /// Use an explicit direct address ceiling when connecting to an operator-owned browser.
+    ///
+    /// # Errors
+    /// Rejects an invalid or denied endpoint, timeout, or failed WebSocket upgrade.
+    pub async fn connect_with_access(
+        endpoint: &str,
+        access: owlagent_core::PrivateNetworkAccess,
+    ) -> Result<Arc<Self>, BrowserError> {
+        tokio::time::timeout(Duration::from_secs(15), Self::upgrade(endpoint, access))
             .await
             .map_err(|_| BrowserError::refused("browser_connection_timeout"))?
     }
 
-    async fn upgrade(endpoint: &str) -> Result<Arc<Self>, BrowserError> {
+    async fn upgrade(
+        endpoint: &str,
+        access: owlagent_core::PrivateNetworkAccess,
+    ) -> Result<Arc<Self>, BrowserError> {
+        use owlagent_model::adapters::{GuardedResolver, check_literal, is_address_denied};
+        let denied = || BrowserError::refused("address_denied");
         let invalid = || BrowserError::refused("browser_endpoint_invalid");
         let failed = || BrowserError::refused("browser_websocket_upgrade_failed");
         let mut url = Url::parse(endpoint).map_err(|_| invalid())?;
@@ -95,10 +111,13 @@ impl WebSocketTransport {
             return Err(invalid());
         }
         url.set_scheme(scheme).map_err(|()| invalid())?;
+        check_literal(&url, access).map_err(|_| denied())?;
         let client = reqwest::Client::builder()
             .http1_only()
             .no_proxy()
+            .dns_resolver(Arc::new(GuardedResolver(access)))
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| failed())?;
         let key = generate_key();
@@ -111,7 +130,13 @@ impl WebSocketTransport {
             .header("sec-websocket-key", &key)
             .send()
             .await
-            .map_err(|_| failed())?;
+            .map_err(|error| {
+                if is_address_denied(&error) {
+                    denied()
+                } else {
+                    failed()
+                }
+            })?;
         let headers = response.headers();
         let mut accept = headers.get_all("sec-websocket-accept").iter();
         if response.status() != StatusCode::SWITCHING_PROTOCOLS
@@ -349,10 +374,12 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let transport =
-            WebSocketTransport::connect(&format!("ws://{address}/devtools/browser/burst"))
-                .await
-                .unwrap();
+        let transport = WebSocketTransport::connect_with_access(
+            &format!("ws://{address}/devtools/browser/burst"),
+            owlagent_core::PrivateNetworkAccess::AllowLocal,
+        )
+        .await
+        .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         tokio::time::timeout_at(deadline, async {
             // Deliberately keep the consumer disconnected from the driver until

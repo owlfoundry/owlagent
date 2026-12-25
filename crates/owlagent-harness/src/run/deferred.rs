@@ -427,6 +427,23 @@ impl RunDriver {
             plan.iter().map(|entry| entry.accepted.clone()).collect(),
         )
         .await?;
+        #[cfg(feature = "otel")]
+        if batch.accepted.is_none()
+            && let Some(otel) = &self.otel
+        {
+            use crate::otel::Decision;
+            for entry in &plan {
+                match &entry.accepted.feedback.feedback {
+                    DeferredFeedback::Approval(ApprovalDecision::Approve { .. }) => {
+                        otel.decision(Decision::Approve);
+                    }
+                    DeferredFeedback::Approval(ApprovalDecision::Deny) => {
+                        otel.decision(Decision::Deny);
+                    }
+                    _ => (),
+                }
+            }
+        }
         self.emit_started().await;
         self.open_deferred_frontier()?;
         let Some(FrontierEvidence::Interrupted { unanswered, .. }) = &self.history_evidence else {
@@ -1006,7 +1023,11 @@ impl RunDriver {
                     && validated.references.is_empty()
                     && route.target.candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER)
                     .then_some(&validated.effective);
-                tool.tool(&route.target.identity, arguments);
+                tool.tool(
+                    &route.target.identity,
+                    route.target.candidate.owner.as_str(),
+                    arguments,
+                );
             }
             let prepared = bind_invocation(
                 live,

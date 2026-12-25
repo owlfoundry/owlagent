@@ -94,7 +94,7 @@ impl RunDriver {
         }
         #[cfg(feature = "otel")]
         if let Some(tool) = tool {
-            tool.tool(&target.identity, None);
+            tool.tool(&target.identity, candidate.owner.as_str(), None);
         }
         #[cfg(feature = "realtime")]
         if candidate.tool.is_desktop_batch() && target.permission == PermissionMode::Ask {
@@ -249,7 +249,17 @@ impl RunDriver {
                 || validated.effective.clone(),
                 crate::environment::ReviewedOperation::authorization_operands,
             );
-            if !super::codeact::approve(live, &occurrence, &scope, &arguments, reason).await? {
+            if !super::codeact::approve(
+                live,
+                &occurrence,
+                &scope,
+                &arguments,
+                reason,
+                #[cfg(feature = "otel")]
+                tool,
+            )
+            .await?
+            {
                 return Ok(denied(call, "codeact_defer_unresolved"));
             }
         }
@@ -307,6 +317,8 @@ impl RunDriver {
                     target.identity.clone(),
                     operation.clone(),
                     wait,
+                    #[cfg(feature = "otel")]
+                    tool.and_then(crate::otel::Operation::context).cloned(),
                 ));
             }
             validated
@@ -356,6 +368,10 @@ impl RunDriver {
             }) else {
                 return Ok(denied(call, "approval_denied"));
             };
+            #[cfg(feature = "otel")]
+            if let Some(tool) = tool {
+                tool.decision(crate::otel::Decision::Approve);
+            }
             Some(decision)
         } else {
             None
@@ -371,7 +387,11 @@ impl RunDriver {
             && validated.references.is_empty()
             && candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER
         {
-            tool.tool(&target.identity, Some(&validated.effective));
+            tool.tool(
+                &target.identity,
+                candidate.owner.as_str(),
+                Some(&validated.effective),
+            );
         }
         let mut prepared = bind_invocation(
             live,
@@ -528,12 +548,23 @@ impl RunDriver {
         } else {
             None
         };
-        Ok(self
+        let decision = self
             .definition
             .0
             .review_policy
-            .decision(&target.identity, risk)
-            .map_or(ReviewDecision::Allow(risk), ReviewDecision::Stop))
+            .decision(&target.identity, risk);
+        #[cfg(feature = "otel")]
+        if let Some(tool) = tool
+            && risk.is_some()
+        {
+            use crate::otel::Decision;
+            tool.decision(match decision {
+                None => Decision::Allow,
+                Some(ReviewAction::Ask) => Decision::Ask,
+                Some(ReviewAction::Deny) => Decision::Deny,
+            });
+        }
+        Ok(decision.map_or(ReviewDecision::Allow(risk), ReviewDecision::Stop))
     }
 
     #[expect(

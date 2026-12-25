@@ -254,6 +254,9 @@ bindings. The Host owns the current writer fence and durable acknowledgement evi
 
 ## Pricing
 
+HTTP refresh uses a public-only direct address policy by default. A Host can opt an individual
+refresher into a local mirror; metadata addresses stay denied in both modes.
+
 Each built Agent selects one `ModelCostCapability`: a pinned immutable `PricingCatalog`, a
 custom policy such as a tariff keyed by `selected_model_id`, or explicit opt-out. An inline
 child uses the root's captured policy. Catalog refresh affects later builds. A resumed valuation
@@ -354,6 +357,18 @@ closes its foreground span at handoff. Subsequent work can link to that context 
 an idle span open. An async child starts an independent trace with a link to its delegating span
 when valid context is available. Without it, keep the separate trace and rely on authorized
 Host execution correlation; never fabricate a parent span.
+
+Under `standard` or `full`, spans receive a bounded `session.id` at creation. The Host can
+supply an approved session identifier; otherwise a valid Thread ID is the default. Inline Runs
+inherit this correlation; a span link does not transfer it. It is never a metric dimension.
+
+A dispatched chat records `gen_ai.response.time_to_first_chunk` in seconds at the first nonempty
+public content chunk or atomic value, before publishing the observation. Metadata, usage and
+private replay frames do not count. Use final generation evidence for
+`gen_ai.usage.reasoning.output_tokens`, including a reported zero, and omit an absent or
+unrepresentable count. The chat span is materialized after dispatch, not between authorization
+and sending. Authorized tool attribution covers the target and its owning capability; accepted
+review and approval decisions emit fixed labels without reasons, parameters or approver data.
 
 ### Metrics and lifecycle
 

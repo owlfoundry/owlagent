@@ -96,6 +96,7 @@ pub fn policy(addr: SocketAddr) -> EndpointPolicy {
     EndpointPolicy {
         allowed_hosts: Some(vec![addr.to_string()]),
         allow_loopback_cleartext: true,
+        private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
         ..EndpointPolicy::default()
     }
 }

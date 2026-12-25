@@ -293,9 +293,14 @@ URL without an admitted upload path receives a `read_media_url` notice when omis
 YouTube input requires explicit `url_input.video: [youtube]` support and unrestricted
 `allowed_hosts`. Other video URLs receive an acquisition notice under the same omission rule.
 
+### Media URLs and provider files
+
 `read_media_url` acquires direct HTTP(S) images up to 100 MiB and audio or video up to 16 MiB.
-Apply Host endpoint and `allowed_hosts` checks before every hop. Limit redirects to five and
-total time to 120 seconds. Reject HTTPS downgrade and redirects into YouTube.
+Apply the frozen address policy and Host endpoint and `allowed_hosts` checks before every hop.
+The fetcher enforces the policy at its actual dial. Limit redirects to five and total time to
+120 seconds. Reject HTTPS downgrade and redirects into YouTube. For provider-native URLs, validate
+syntax and host policy even without a `MediaProjection` binding. A `ProviderFile` does not use
+ordinary URL fetch; its disclosure requires current route-specific Host authorization.
 
 ### Images and actionable coordinates
 
@@ -314,6 +319,21 @@ bounded notice in the request only.
   images in batches of `max_images - ceil(max_images * image_retention_ratio) + 1`. The first
   overflow evicts nine. Repeat only while over the limit. If protected content alone exceeds
   the budget, require recapture or fail the required projection.
+
+### Duplicate image references
+
+`MediaProjection.reference_duplicate_images` defaults to `false` and is independent of `ImageFilter`.
+When enabled, scan ordinary inline user and tool-reply images in encounter order, after any
+transcoding and slicing. Use ordered MIME, byte digest and wire metadata to assign `[image:img-N]`
+anchors and replace duplicates with their reference. Without `ImageFilter` compare the original
+inline bytes without decoding. A duplicate refreshes the anchor's recency and consumes no image
+slot. On overflow evict least-recent eligible segments toward `ceil(3/5 * max_images)`; an anchor
+with duplicates is indivisible. The final content limit counts its segments and bytes together.
+If it does not fit, lossy projection removes the entire anchor and its references without using
+any quota; strict projection fails. An incomplete unreferenced image cannot become an anchor.
+A later occurrence after eviction gets a new ID.
+Protected images, URLs and output images are not anchors. Tool-reply markers belong in the
+reply's text output before media; the canonical conversation and its saved bytes are unchanged.
 
 ### Generated images
 

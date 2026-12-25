@@ -35,6 +35,11 @@ pub type ReuseAuthorization = dyn FnOnce(&GenerationBinding) -> bool + Send;
 pub trait Model: Send + Sync {
     fn profile(&self) -> &ModelProfile;
 
+    /// The widest direct network access among SDK-owned transport candidates, if any.
+    fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
+        None
+    }
+
     #[doc(hidden)]
     fn recovery_plan(&self) -> Option<&crate::recovery::RecoveryPlan> {
         None
