@@ -365,6 +365,8 @@ impl RunDriver {
         let Some(reader) = live.file_media_understanding.get(&kind) else {
             return Ok(None);
         };
+        #[cfg(feature = "otel")]
+        let media = self.otel_operation(crate::otel::Kind::Media, None);
         let hash = hex::encode(Sha256::digest(bytes));
         let disclosure = || {
             (reader.authorize)(
@@ -435,6 +437,8 @@ impl RunDriver {
                 deadline,
                 disclose: &current_disclosure,
             },
+            #[cfg(feature = "otel")]
+            media.as_ref().and_then(crate::otel::Operation::context),
         ))
         .await;
         self.report_usage(

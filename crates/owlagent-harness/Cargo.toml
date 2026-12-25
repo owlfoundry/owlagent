@@ -21,8 +21,10 @@ docker = ["dep:reqwest"]
 e2b = ["dep:reqwest"]
 browser = ["dep:reqwest", "dep:tokio-tungstenite", "dep:tokio-util"]
 realtime = ["owlagent-model/realtime"]
+otel = ["dep:opentelemetry"]
 
 [dependencies]
+opentelemetry = { workspace = true, optional = true }
 base64.workspace = true
 bytes.workspace = true
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
@@ -46,6 +48,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "time"] }
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 tempfile = "3"
 tokio-tungstenite.workspace = true
 # Integration tests link the normal library with its fixture API enabled.

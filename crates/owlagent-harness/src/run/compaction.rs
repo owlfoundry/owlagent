@@ -163,6 +163,8 @@ impl RunDriver {
             .as_ref()
             .and_then(|context| context.deferred.clone());
         if let Some(patch) = proposal {
+            #[cfg(feature = "otel")]
+            let _compaction = self.otel_operation(crate::otel::Kind::Compaction, None);
             let recovery = self
                 .context
                 .as_ref()
@@ -240,6 +242,8 @@ impl RunDriver {
         timeout: Duration,
         mut recovery: Option<RecoveryScope>,
     ) -> Result<(), SafeFailure> {
+        #[cfg(feature = "otel")]
+        let compaction = self.otel_operation(crate::otel::Kind::Compaction, None);
         let live = run.live();
         if recovery.is_none()
             && self
@@ -290,7 +294,17 @@ impl RunDriver {
         if text_size == 0 {
             return Err(error("context_compaction_no_prefix"));
         }
-        let summary = self.summarize(live, text, timeout).await;
+        let summary = self
+            .summarize(
+                live,
+                text,
+                timeout,
+                #[cfg(feature = "otel")]
+                compaction
+                    .as_ref()
+                    .and_then(crate::otel::Operation::context),
+            )
+            .await;
         let lossy = match summary {
             Ok(text) if text.len() < text_size => {
                 proposal.replacement.summary = text;
@@ -380,6 +394,7 @@ impl RunDriver {
         live: &LiveRun,
         text: String,
         timeout: Duration,
+        #[cfg(feature = "otel")] parent_span: Option<&opentelemetry::Context>,
     ) -> Result<String, SummaryFailure> {
         let prepared = prepare(&CanonicalHistory {
             scope: live.identity.history.clone(),
@@ -415,6 +430,8 @@ impl RunDriver {
             prepared,
             context,
             GenerationPurpose::Compaction { deadline },
+            #[cfg(feature = "otel")]
+            parent_span,
         ))
         .await;
         let work = std::mem::replace(&mut self.primary_work, original);

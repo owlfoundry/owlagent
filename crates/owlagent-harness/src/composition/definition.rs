@@ -45,6 +45,9 @@ pub enum BuildError {
     InvalidToolRegistration,
     #[error("expected one cost policy, found {0}")]
     CostPolicies(usize),
+    #[cfg(feature = "otel")]
+    #[error("expected at most one OpenTelemetry registration, found {0}")]
+    OtelRegistrations(usize),
     #[error("capability identity is empty")]
     EmptyCapabilityId,
     #[error("duplicate capability {0:?}")]
@@ -218,6 +221,8 @@ pub(crate) struct AgentCore {
     pub(crate) limits: RunLimits,
     pub(crate) capabilities: Vec<FrozenCapability>,
     pub(crate) cost: ModelCostPolicy,
+    #[cfg(feature = "otel")]
+    pub(crate) otel: Option<Arc<crate::otel::Signals>>,
     pub(crate) tools: Vec<RegisteredTool>,
     pub(crate) tool_overrides: BTreeMap<String, ToolOverride>,
     pub(crate) permissions: ToolPermissions,
@@ -372,6 +377,8 @@ pub struct HarnessBuilder<D = (), O = String> {
     limits: RunLimits,
     capabilities: Vec<Arc<dyn Capability>>,
     policies: Vec<ModelCostPolicy>,
+    #[cfg(feature = "otel")]
+    otel: Vec<crate::otel::OtelConfig>,
     tools: Vec<RegisteredTool>,
     tool_overrides: BTreeMap<String, ToolOverride>,
     permissions: ToolPermissions,
@@ -392,6 +399,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             limits: RunLimits::default(),
             capabilities: Vec::new(),
             policies: Vec::new(),
+            #[cfg(feature = "otel")]
+            otel: Vec::new(),
             tools: Vec::new(),
             tool_overrides: BTreeMap::new(),
             permissions: ToolPermissions::default(),
@@ -438,6 +447,13 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
 
     pub fn cost_policy(mut self, policy: ModelCostPolicy) -> Self {
         self.policies.push(policy);
+        self
+    }
+
+    /// Registers one Host-owned OpenTelemetry configuration.
+    #[cfg(feature = "otel")]
+    pub fn otel(mut self, config: crate::otel::OtelConfig) -> Self {
+        self.otel.push(config);
         self
     }
 
@@ -564,6 +580,14 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         let [cost]: [_; 1] = policies
             .try_into()
             .map_err(|_| BuildError::CostPolicies(policy_count))?;
+        #[cfg(feature = "otel")]
+        let otel = {
+            let mut configs = self.otel;
+            if configs.len() > 1 {
+                return Err(BuildError::OtelRegistrations(configs.len()));
+            }
+            configs.pop().and_then(crate::otel::OtelConfig::resolve)
+        };
         let definition = AgentDefinition(Arc::new(AgentCore {
             id: self.id,
             children,
@@ -576,6 +600,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             output,
             capabilities,
             cost,
+            #[cfg(feature = "otel")]
+            otel,
             tools: self.tools,
             tool_overrides: self.tool_overrides,
             permissions: self.permissions,

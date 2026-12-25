@@ -64,7 +64,24 @@ async fn independent_group_drains_to_foreground_but_thread_barrier_waits_for_com
     let sequential = Arc::new(Latch::default());
     let barrier = Arc::new(Latch::default());
     let after = Arc::new(Latch::default());
-    let agent = builder()
+    let builder = builder();
+    #[cfg(feature = "otel")]
+    let (builder, _provider, spans) = {
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use owlagent_harness::otel::{OtelConfig, TraceLevel};
+        let spans = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(spans.clone())
+            .build();
+        let mut config = OtelConfig::default().with_tracer_provider(provider.clone());
+        config.trace_level = Some(TraceLevel::Verbose);
+        config
+            .capture
+            .tools
+            .insert("tool/native/retained".into(), vec![]);
+        (builder.otel(config), provider, spans)
+    };
+    let agent = builder
         .output(output_contract())
         .tool(latched(
             "retained",
@@ -103,6 +120,17 @@ async fn independent_group_drains_to_foreground_but_thread_barrier_waits_for_com
         sibling.release.notify_one();
         tokio::time::advance(Duration::from_secs(2)).await;
         started(&sequential).await;
+        #[cfg(feature = "otel")]
+        assert!(
+            spans.get_finished_spans().unwrap().iter().any(|span| {
+                span.name == "execute_tool"
+                    && span.attributes.contains(&opentelemetry::KeyValue::new(
+                        "gen_ai.tool.name",
+                        "tool/native/retained",
+                    ))
+            }),
+            "the retained invocation is still held, but its foreground span closed at release"
+        );
         assert_eq!(barrier.calls.load(Ordering::SeqCst), 0);
         sequential.release.notify_one();
         assert!(

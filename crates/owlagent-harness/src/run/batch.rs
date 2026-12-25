@@ -441,6 +441,8 @@ impl RunDriver {
             Err(()) => return self.correct(&call.key, "@call_tool", 2, state),
         };
         let live = run.live();
+        #[cfg(feature = "otel")]
+        let tool = self.otel_operation(crate::otel::Kind::Tool, None);
         #[cfg(feature = "codeact")]
         if let Some(registration) = target.candidate.tool.codeact_runner() {
             if dispatch_blocked {
@@ -460,6 +462,8 @@ impl RunDriver {
                     registration.clone(),
                     requests,
                     selected.clone(),
+                    #[cfg(feature = "otel")]
+                    tool.as_ref(),
                 )
                 .await?;
             return self
@@ -471,6 +475,8 @@ impl RunDriver {
                     prepared,
                     state,
                     Some(selected),
+                    #[cfg(feature = "otel")]
+                    tool,
                 )
                 .await;
         }
@@ -489,6 +495,8 @@ impl RunDriver {
                 requested,
                 super::pipeline::occurrence(&call.key, forwarded),
                 false,
+                #[cfg(feature = "otel")]
+                tool.as_ref(),
             ),
         )
         .await;
@@ -501,10 +509,26 @@ impl RunDriver {
         if dispatch_blocked && matches!(prepared, PreparedCall::Invoke(_)) {
             return self.apply_reconciled(live, &reply_policy(target), skipped(&call.key), state);
         }
-        self.apply_prepared(run, surface, call, target, prepared, state)
-            .await
+        self.apply_prepared(
+            run,
+            surface,
+            call,
+            target,
+            prepared,
+            state,
+            #[cfg(feature = "otel")]
+            tool,
+        )
+        .await
     }
 
+    #[cfg_attr(
+        feature = "otel",
+        expect(
+            clippy::too_many_arguments,
+            reason = "carry the foreground span with the prepared occurrence"
+        )
+    )]
     pub(super) async fn apply_prepared(
         &mut self,
         run: &mut EnteredRun,
@@ -513,6 +537,7 @@ impl RunDriver {
         target: &Target,
         prepared: PreparedCall,
         state: &mut FunctionState,
+        #[cfg(feature = "otel")] tool: Option<crate::otel::Operation>,
     ) -> Result<(), SafeFailure> {
         self.apply_prepared_with_output(
             run,
@@ -523,12 +548,14 @@ impl RunDriver {
             state,
             #[cfg(feature = "codeact")]
             None,
+            #[cfg(feature = "otel")]
+            tool,
         )
         .await
     }
 
     #[cfg_attr(
-        feature = "codeact",
+        any(feature = "codeact", feature = "otel"),
         expect(
             clippy::too_many_arguments,
             reason = "carry the runner candidate alongside its existing invocation slot"
@@ -543,6 +570,7 @@ impl RunDriver {
         prepared: PreparedCall,
         state: &mut FunctionState,
         #[cfg(feature = "codeact")] codeact: Option<super::codeact::FinalOutput>,
+        #[cfg(feature = "otel")] tool: Option<crate::otel::Operation>,
     ) -> Result<(), SafeFailure> {
         let live = run.live();
         let declaration = &target.candidate.tool.declaration;
@@ -571,6 +599,8 @@ impl RunDriver {
                 }
                 state.pending.push(Box::pin(async move {
                     let (position, evidence) = wait.await;
+                    #[cfg(feature = "otel")]
+                    drop(tool);
                     Completion {
                         slot,
                         policy,

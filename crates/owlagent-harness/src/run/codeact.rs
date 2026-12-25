@@ -527,6 +527,13 @@ pub(super) async fn approve(
 }
 
 impl RunDriver {
+    #[cfg_attr(
+        feature = "otel",
+        expect(
+            clippy::too_many_lines,
+            reason = "keep callback admission and foreground ownership in one scope"
+        )
+    )]
     pub(super) async fn admit_codeact_callback(
         &mut self,
         live: &LiveRun,
@@ -564,6 +571,8 @@ impl RunDriver {
         let mut nested_live = live.clone();
         nested_live.cancellation = scope.cancel.clone();
         nested_live.configuration.narrow_deadline(scope.deadline);
+        #[cfg(feature = "otel")]
+        let tool = self.otel_operation(crate::otel::Kind::Tool, None);
         // Wait for this preparation using the single driver while advancing already
         // admitted effects. Queued callbacks stay queued until this review/approval ends.
         let mut corrections = std::mem::take(&mut self.tool_corrections);
@@ -573,7 +582,16 @@ impl RunDriver {
             Some(batch),
             &mut corrections,
             PumpPhase::Finish,
-            self.prepare_call(&nested_live, target, &call, arguments, occurrence, true),
+            self.prepare_call(
+                &nested_live,
+                target,
+                &call,
+                arguments,
+                occurrence,
+                true,
+                #[cfg(feature = "otel")]
+                tool.as_ref(),
+            ),
         )
         .await;
         self.tool_corrections = corrections;
@@ -602,6 +620,8 @@ impl RunDriver {
                 {
                     Ok(wait) => Some(Box::pin(async move {
                         let (_, evidence) = wait.await;
+                        #[cfg(feature = "otel")]
+                        drop(tool);
                         CallbackCompletion {
                             request,
                             policy,
@@ -698,6 +718,7 @@ impl RunDriver {
         registration: Registration,
         requests: Requests,
         final_output: FinalOutput,
+        #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Result<PreparedCall, SafeFailure> {
         let call = &outer.key;
         let Some(requested) = requested else {
@@ -708,6 +729,10 @@ impl RunDriver {
             || !pipeline::passive_authority(run.live(), target, &scope)
         {
             return Ok(pipeline::denied(call, "tool_permission_denied"));
+        }
+        #[cfg(feature = "otel")]
+        if let Some(tool) = tool {
+            tool.tool(&target.identity, None);
         }
         // Reserve before any reviewer barrier so a competing feed cannot wait out an
         // active session. Until dispatch, dropping the claim restores the previous session.
@@ -772,6 +797,8 @@ impl RunDriver {
                         &requested,
                         environment.as_ref(),
                         None,
+                        #[cfg(feature = "otel")]
+                        tool,
                     ),
                 ))
                 .await;

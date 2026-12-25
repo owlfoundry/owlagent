@@ -29,6 +29,12 @@ cargo test --workspace --all-features --locked
 
 启用 `browser` 后，注册 `BrowserUseCapability`，并通过 `RunBindings::with_browsers` 传入宿主构建的 `BrowserCatalog`。同时启用 `envd-client` 时，可用 `EnvdSource` 接入获授权的 CDP 隧道。`realtime` 独立启用 Live Desktop；再启用 `stream-protocol` 即可通过 `overlay_custom_event` 投影桌面叠加层。
 
+## 启用 OpenTelemetry
+
+启用 `otel` feature 后，通过 `HarnessBuilder::otel` 注册一份 `owlagent::harness::otel::OtelConfig`。使用 `with_tracer_provider` 传入宿主的 tracer provider，并将 `trace_level` 设为 `Some(TraceLevel::Verbose)`；使用 `with_meter_provider` 传入 meter provider，并将 `metrics` 设为 `Some(MetricsLevel::Standard)`。两路信号默认关闭。设置 `read_env` 可在构建时读取环境变量，显式配置优先。
+
+生产环境应使用非阻塞遥测回调和有界批量 span processor。导出器的配置、刷新和关闭由宿主管理。默认只记录结构；用 `CapturePolicy` 明确允许安全来源，用 `RunBindings::with_otel_content_limit` 收窄单次运行的采集范围。为独立调度的子运行传入 `RunBindings::with_otel_link`，即可按 operator 请求中的 `otel_link` 关联父工具。
+
 ## 已实现能力
 
 - **`owlagent-core`**：类型化的线程、分支谱系、运行与调用标识；规范化多模态消息与历史/边界校验；用量累计、上下文度量与目录计价。

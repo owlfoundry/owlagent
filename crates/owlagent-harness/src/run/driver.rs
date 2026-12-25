@@ -53,6 +53,10 @@ pub(super) struct RunDriver {
     pub(super) identity: RunIdentity,
     ordering: Option<std::sync::Arc<ThreadOrdering>>,
     launch: Option<Result<Launch, SafeFailure>>,
+    #[cfg(feature = "otel")]
+    otel_binding: Option<crate::otel::Binding>,
+    #[cfg(feature = "otel")]
+    pub(super) otel: Option<crate::otel::Run>,
     #[cfg(feature = "realtime")]
     pub(super) live_start: Option<super::realtime::LiveStart>,
     #[cfg(any(test, feature = "testing"))]
@@ -117,6 +121,7 @@ impl RunDriver {
         definition: AgentDefinition,
         identity: RunIdentity,
         launch: Result<Launch, SafeFailure>,
+        #[cfg(feature = "otel")] otel_binding: Option<crate::otel::Binding>,
         #[cfg(any(test, feature = "testing"))] prepared_fixture: Option<
             super::execution::PreparedBatch,
         >,
@@ -146,6 +151,10 @@ impl RunDriver {
             definition,
             identity,
             launch: Some(launch),
+            #[cfg(feature = "otel")]
+            otel_binding,
+            #[cfg(feature = "otel")]
+            otel: None,
             #[cfg(feature = "realtime")]
             live_start: None,
             #[cfg(any(test, feature = "testing"))]
@@ -198,6 +207,10 @@ impl RunDriver {
     }
 
     pub(super) async fn drive(mut self) {
+        #[cfg(feature = "otel")]
+        if let Some(signals) = &self.definition.0.otel {
+            self.otel = Some(signals.start(self.otel_binding.take().unwrap_or_default()));
+        }
         let (outcome, output) = Box::pin(self.execute()).await;
         self.steering.close();
         self.emit_steering().await;
@@ -207,6 +220,10 @@ impl RunDriver {
         let public_view = output
             .as_ref()
             .and_then(|accepted| accepted.public_view().cloned());
+        #[cfg(feature = "otel")]
+        if let Some(otel) = self.otel.take() {
+            otel.finish(outcome.disposition(), public_view.as_ref());
+        }
         self.recovery.lock().pending.cleanup = outcome.cleanup_issues().to_vec();
         let (usage, usage_snapshot, pending) = {
             let ledger = self.recovery.lock();
@@ -254,6 +271,14 @@ impl RunDriver {
         reason = "one ordered owner lifecycle through terminal publication and retirement"
     )]
     async fn execute(&mut self) -> (RunOutcome, Option<AcceptedOutput>) {
+        #[cfg(feature = "otel")]
+        let preparation = self.otel_operation(crate::otel::Kind::Preparation, None);
+        #[cfg(feature = "otel")]
+        if let Some(otel) = &self.otel
+            && let Some(Ok(Launch::Fresh(_, input))) = &self.launch
+        {
+            otel.input(&input.content, &self.definition.0.instructions);
+        }
         let launched = match self.launch.take().expect("drive once") {
             Ok(Launch::Fresh(bound, input)) => Box::pin(self.start_fresh(*bound, input)).await,
             Ok(Launch::Restore(plan, request)) => {
@@ -289,7 +314,10 @@ impl RunDriver {
             self.memory.seed(&key);
         }
         let live = entered.live().clone();
-        if let Err(error) = self.preflight(entered.live()) {
+        let preflight = self.preflight(entered.live());
+        #[cfg(feature = "otel")]
+        drop(preparation);
+        if let Err(error) = preflight {
             return (
                 entered
                     .exit_with(self.disposition(Some(&error)), Vec::new())
@@ -409,6 +437,14 @@ impl RunDriver {
             patch_observations,
         } = restore::prepare(&plan, &request).await?;
         let bound = plan.bind(std::mem::take(&mut state.capabilities))?;
+        #[cfg(feature = "otel")]
+        if let Some(otel) = &self.otel {
+            let content = request
+                .input
+                .as_ref()
+                .map_or(&[][..], |input| input.content.as_slice());
+            otel.input(content, &self.definition.0.instructions);
+        }
         self.memory = bound.memory();
         self.memory.sync_history(state.context.as_ref());
         let uncertain = state.usage.uncertain.clone();
@@ -881,6 +917,8 @@ impl RunDriver {
                 cancel: attempt_cancel.clone(),
             });
         }
+        #[cfg(feature = "otel")]
+        let attempt_span = self.otel.as_mut().map(crate::otel::Run::attempt);
         let accepted = match run
             .hooks_with(
                 Entry::Attempt(&attempt),
@@ -900,6 +938,10 @@ impl RunDriver {
                         projection,
                     },
                     &attempt_cancel,
+                    #[cfg(feature = "otel")]
+                    attempt_span
+                        .as_ref()
+                        .and_then(crate::otel::Operation::context),
                 )
                 .await
             }
@@ -935,6 +977,8 @@ impl RunDriver {
         );
         run.unwind(Exit::Attempt(&attempt), entered, &mut self.issues)
             .await;
+        #[cfg(feature = "otel")]
+        drop(attempt_span);
         let shield = accepted.is_err() || self.issues.len() > issue_base;
         if self.started {
             self.report_usage(
@@ -979,6 +1023,8 @@ impl RunDriver {
         issue_base: usize,
         preempted: bool,
     ) -> Result<NewGenerationReason, SafeFailure> {
+        #[cfg(feature = "otel")]
+        let _recovery = self.otel_operation(crate::otel::Kind::Recovery, None);
         let ModelFailure { failure, work } = &failed;
         check_running(&self.cancellation, self.deadline)?;
         if !preempted && live.model_recovery.is_none() {
@@ -1222,6 +1268,13 @@ impl RunDriver {
         clippy::too_many_lines,
         reason = "preserve one attempt fence across generation, repair and acceptance"
     )]
+    #[cfg_attr(
+        feature = "otel",
+        expect(
+            clippy::too_many_arguments,
+            reason = "carry the explicit attempt span into both provider requests"
+        )
+    )]
     async fn attempt(
         &mut self,
         run: &mut EnteredRun,
@@ -1233,6 +1286,7 @@ impl RunDriver {
             mut projection,
         }: PreparedStep<&PreparedSurface>,
         cancel: &CancellationToken,
+        #[cfg(feature = "otel")] parent_span: Option<&opentelemetry::Context>,
     ) -> Result<GenerationEnd, SafeFailure> {
         let request = projection.request.clone();
         let context = measure(&request, &projection.sidecar);
@@ -1265,6 +1319,8 @@ impl RunDriver {
             request,
             context,
             GenerationPurpose::Primary(cancel),
+            #[cfg(feature = "otel")]
+            parent_span,
         ))
         .await;
         let end = match (result, self.primary_work.rejection) {
@@ -1304,6 +1360,8 @@ impl RunDriver {
                     repaired,
                     context,
                     GenerationPurpose::Primary(cancel),
+                    #[cfg(feature = "otel")]
+                    parent_span,
                 ))
                 .await?
             }
@@ -1921,6 +1979,15 @@ impl RunDriver {
             parts,
             annotations: BTreeMap::new(),
         }));
+    }
+
+    #[cfg(feature = "otel")]
+    pub(super) fn otel_operation(
+        &self,
+        kind: crate::otel::Kind,
+        parent: Option<&opentelemetry::Context>,
+    ) -> Option<crate::otel::Operation> {
+        self.otel.as_ref().map(|otel| otel.operation(kind, parent))
     }
 
     pub(super) fn disposition(&self, error: Option<&SafeFailure>) -> RunDisposition {

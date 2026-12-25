@@ -12,6 +12,8 @@ mod egress;
 mod json_size;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(feature = "otel")]
+pub mod otel;
 #[cfg(feature = "realtime")]
 pub mod realtime;
 pub mod run;

@@ -88,6 +88,14 @@ mod tests {
         ) -> owlagent_harness::browser::EnvdSource = super::harness::browser::EnvdSource::new;
     }
 
+    #[cfg(feature = "otel")]
+    #[test]
+    fn otel_forwards_the_harness_configuration_and_api() {
+        let config = super::harness::otel::OtelConfig::default();
+        let _: owlagent_harness::otel::OtelConfig = config;
+        let _: owlagent_harness::otel::api::Context = super::harness::otel::api::Context::new();
+    }
+
     #[cfg(feature = "realtime")]
     #[test]
     fn realtime_feature_enables_the_harness() {

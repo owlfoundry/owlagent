@@ -330,6 +330,8 @@ impl Drop for LiveStart {
 struct Reserved {
     binding: GenerationBinding,
     fence: CancellationToken,
+    #[cfg(feature = "otel")]
+    dispatch: Option<Arc<super::generation::DispatchSpan>>,
 }
 
 struct LiveAdmission {
@@ -360,7 +362,7 @@ impl GenerationAdmission for LiveAdmission {
                 admission: Mutex::new(AdmissionState::Unchecked),
             };
             let usage = self.ledger.lock().totals();
-            GenerationGate {
+            let permit = GenerationGate {
                 run: &run,
                 model: &run.model,
                 disclose: None,
@@ -368,7 +370,12 @@ impl GenerationAdmission for LiveAdmission {
                 expected: Some(&expected),
             }
             .admit(request)
-            .await
+            .await?;
+            #[cfg(feature = "otel")]
+            if let Some(dispatch) = reserved.dispatch {
+                dispatch.admitted();
+            }
+            Ok(permit)
         })
     }
 }
@@ -397,6 +404,10 @@ struct LiveHooks {
     step: StepFacts,
     step_entered: Option<usize>,
     attempt: Option<(AttemptFacts, usize)>,
+    #[cfg(feature = "otel")]
+    dispatch: Option<Arc<super::generation::DispatchSpan>>,
+    #[cfg(feature = "otel")]
+    attempt_span: Option<crate::otel::Operation>,
     issue_base: usize,
 }
 
@@ -583,6 +594,10 @@ impl RunDriver {
             },
             step_entered: None,
             attempt: None,
+            #[cfg(feature = "otel")]
+            dispatch: None,
+            #[cfg(feature = "otel")]
+            attempt_span: None,
             issue_base: self.issues.len(),
         }
     }
@@ -667,12 +682,16 @@ impl RunDriver {
         hooks: &mut LiveHooks,
         disposition: RunDisposition,
     ) {
+        #[cfg(feature = "otel")]
+        drop(hooks.dispatch.take());
         if let Some((mut attempt, count)) = hooks.attempt.take() {
             attempt.disposition = Some(disposition);
             entered
                 .unwind(Exit::Attempt(&attempt), count, &mut self.issues)
                 .await;
         }
+        #[cfg(feature = "otel")]
+        drop(hooks.attempt_span.take());
     }
 
     async fn exit_live_round(
@@ -792,6 +811,8 @@ impl RunDriver {
                             return Err(live_error("realtime_response_stale"));
                         }
                         let mut response = active.take().expect("matched response");
+                        #[cfg(feature = "otel")]
+                        drop(response.hooks.dispatch.take());
                         self.settle_live_usage(&live, &outcome.evidence, false);
                         let dispatch = response.current.basis.clone().and_then(|basis| Some(Arc::new(DesktopDispatch {
                             desktop: desktop.clone()?, environment: environment.clone()?, model: handle.clone(), basis,
@@ -863,6 +884,13 @@ impl RunDriver {
         }
     }
 
+    #[cfg_attr(
+        feature = "otel",
+        expect(
+            clippy::too_many_lines,
+            reason = "pair response admission and telemetry in one lifetime"
+        )
+    )]
     async fn open_response(
         &mut self,
         entered: &mut EnteredRun,
@@ -903,6 +931,10 @@ impl RunDriver {
             id: binding.attempt.clone(),
             cancel: steering.clone(),
         });
+        #[cfg(feature = "otel")]
+        {
+            hooks.attempt_span = self.otel.as_mut().map(crate::otel::Run::attempt);
+        }
         let (attempt, entered_count) = hooks.attempt.as_mut().expect("live attempt entry");
         entered
             .hooks_with(
@@ -929,9 +961,24 @@ impl RunDriver {
             self.release_live_reservation(&binding);
             return Err(live_error("realtime_closed"));
         };
+        #[cfg(feature = "otel")]
+        {
+            hooks.dispatch = self.otel.as_ref().map(|otel| {
+                Arc::new(super::generation::DispatchSpan::new(
+                    otel.operations(
+                        hooks
+                            .attempt_span
+                            .as_ref()
+                            .and_then(crate::otel::Operation::context),
+                    ),
+                ))
+            });
+        }
         *admission.next.lock().expect("realtime reservation") = Some(Reserved {
             binding: binding.clone(),
             fence: current.fence.clone(),
+            #[cfg(feature = "otel")]
+            dispatch: hooks.dispatch.clone(),
         });
         match handle
             .create_response(next, GenerationLimits::default())
