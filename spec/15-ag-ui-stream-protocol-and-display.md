@@ -445,8 +445,10 @@ observations to 32,768 bytes. The Host can externalize content under a scoped `C
 A visible frame yields an observation with its position, event and optional `ItemPatch`.
 Apply changes in order. `create` supplies the complete initial item and ordinal. `update`
 applies `fields`, `set`, `unset` and `append` in that order. Append extends inline strings;
-referenced fields remain intact until explicitly replaced. Reject a patch that changes identity,
-skips a creation ordinal or targets a missing item without partially updating the display.
+referenced fields remain intact until explicitly replaced. A message snapshot can bind a sealed
+tool call's previously unknown parent exactly once. Reject a patch that changes an established
+identity, skips a creation ordinal or targets a missing item without partially updating the
+display. Field-name `ContentRef` bindings require a single projected target in a message snapshot.
 
 Items begin `in_progress`. Settle a matching reply as `completed` or `failed` using trusted
 failure evidence, retaining public content. At an interrupt, mark correlated unresolved items
@@ -488,8 +490,10 @@ apply the suffix, obtain a fresh compatible snapshot. Neither case grants access
 object or a private state blob.
 
 For a reconnect to a live producer, keep its converter resident. Restore the fold and consume
-the filtered journal strictly after the watermark. Skip verified identical redelivery. A
-conflicting duplicate, gap or reordered position stops advancement and requests a consistent
+the filtered journal strictly after the watermark. To skip a same-position redelivery after
+restore, the Host supplies the frame and correlation from that exact authorized journal position.
+The cut's retained evidence must match that delivery. Without both, start after the watermark.
+A conflicting duplicate, gap or reordered position stops advancement and requests a consistent
 snapshot or intact suffix. Restore cannot reopen a Run, reconstruct the source observer or
 cause dispatch. A restarted execution opens a new Run and fold under Host lineage correlation.
 

@@ -2,14 +2,14 @@ use crate::wire::{BaseEvent, Event, ReasoningMarker, TextMessageRole};
 
 use super::{Consumed, Family, Form, Grammar, Owner, StreamError, invalid};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
     Text,
     Reasoning,
     Tool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Lane {
     kind: Kind,
     id: String,

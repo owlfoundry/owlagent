@@ -1,6 +1,6 @@
 //! Typed projections for supplements supplied by an authorized Host.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::wire::{BaseEvent, Event};
@@ -66,14 +66,14 @@ pub fn capability_custom(
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CitationTarget {
     Content,
     Marker,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CitationAnchor {
     pub target: CitationTarget,
     /// Zero-based Unicode code-point offset.
@@ -82,16 +82,16 @@ pub struct CitationAnchor {
     pub end: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CitationSource {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locator: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TextCitation {
     pub anchor: CitationAnchor,
     pub sources: Vec<CitationSource>,
@@ -152,43 +152,11 @@ impl CitationProjection {
         } else {
             self.entries.clone()
         };
-        let mut bytes =
-            2 + entries.iter().map(citation_bytes).sum::<usize>() + entries.len().saturating_sub(1);
         let prior = entries.len();
-        for mut citation in citations {
-            let limit = match citation.anchor.target {
-                CitationTarget::Content => content,
-                CitationTarget::Marker => marker,
-            };
-            if entries.len() == MAX_CITATIONS {
-                break;
-            }
-            if citation.anchor.start >= citation.anchor.end
-                || limit.is_none_or(|end| citation.anchor.end > end)
-                || !(1..=4).contains(&citation.sources.len())
-            {
-                continue;
-            }
-            for source in &mut citation.sources {
-                truncate(&mut source.title, 256);
-                source.excerpts.truncate(2);
-                for excerpt in &mut source.excerpts {
-                    truncate(excerpt, 512);
-                }
-                if source
-                    .locator
-                    .as_ref()
-                    .is_some_and(|s| s.chars().nth(2048).is_some())
-                {
-                    source.locator = None;
-                }
-            }
-            let cost = citation_bytes(&citation) + usize::from(!entries.is_empty());
-            if !entries.contains(&citation) && cost <= CITATION_BYTES - bytes {
-                bytes += cost;
-                entries.push(citation);
-            }
-        }
+        extend_citations(&mut entries, citations, |target| match target {
+            CitationTarget::Content => content,
+            CitationTarget::Marker => marker,
+        });
         if !replace && entries.len() == prior {
             return None;
         }
@@ -204,6 +172,45 @@ impl CitationProjection {
             name: "owlagent.text_citations".into(),
             value,
         })
+    }
+}
+
+pub(crate) fn extend_citations(
+    entries: &mut Vec<TextCitation>,
+    citations: impl IntoIterator<Item = TextCitation>,
+    length: impl Fn(CitationTarget) -> Option<usize>,
+) {
+    let mut bytes =
+        2 + entries.iter().map(citation_bytes).sum::<usize>() + entries.len().saturating_sub(1);
+    for mut citation in citations {
+        if entries.len() == MAX_CITATIONS {
+            break;
+        }
+        if citation.anchor.start >= citation.anchor.end
+            || length(citation.anchor.target).is_none_or(|end| citation.anchor.end > end)
+            || !(1..=4).contains(&citation.sources.len())
+        {
+            continue;
+        }
+        for source in &mut citation.sources {
+            truncate(&mut source.title, 256);
+            source.excerpts.truncate(2);
+            for excerpt in &mut source.excerpts {
+                truncate(excerpt, 512);
+            }
+            if source
+                .locator
+                .as_ref()
+                .is_some_and(|s| s.chars().nth(2048).is_some())
+            {
+                source.locator = None;
+            }
+        }
+        let cost = citation_bytes(&citation) + usize::from(!entries.is_empty());
+        if !entries.contains(&citation) && cost <= CITATION_BYTES - bytes {
+            bytes += cost;
+            entries.push(citation);
+        }
     }
 }
 

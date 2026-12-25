@@ -5,6 +5,8 @@
 #[cfg(feature = "acp")]
 pub mod acp;
 pub mod consumer;
+pub mod correlation;
+pub mod display;
 pub mod extension;
 pub mod fragment;
 pub mod observer;
@@ -33,9 +35,6 @@ pub fn overlay_custom_event(
         subagent_run_id: None,
     })
 }
-
-/// Reserved boundary for the incremental display fold and continuation.
-pub mod display {}
 
 #[cfg(feature = "acp")]
 pub const ACP_MESSAGE_METADATA_KEY: &str = "owlagent.acp";

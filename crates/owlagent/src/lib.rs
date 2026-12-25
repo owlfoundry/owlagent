@@ -5,8 +5,8 @@
 //! and `e2b` enable their respective fixed-target execution sources.
 //!
 //! `realtime` enables duplex model sessions and Live Desktop. Combine it with `stream-protocol`
-//! for AG-UI `CUSTOM` desktop overlay projection. The general AG-UI observer and display
-//! projection are reserved. `full` enables these integrations plus model OAuth.
+//! for AG-UI `CUSTOM` desktop overlay projection. `stream-protocol` also exposes the AG-UI
+//! observer and detached display folding. `full` adds model OAuth to the curated integrations.
 
 pub use owlagent_core as core;
 #[cfg(feature = "envd-client")]
@@ -123,7 +123,10 @@ mod tests {
 
     #[cfg(feature = "stream-protocol")]
     #[test]
-    fn stream_feature_exposes_custom_event_namespace() {
-        assert_eq!(super::stream_protocol::CUSTOM_EVENT_PREFIX, "owlagent.");
+    fn stream_feature_exposes_detached_display() {
+        let _: fn(
+            super::stream_protocol::display::DisplayIdentity,
+        ) -> owlagent_stream_protocol::display::DisplayFold =
+            super::stream_protocol::display::DisplayFold::new;
     }
 }
