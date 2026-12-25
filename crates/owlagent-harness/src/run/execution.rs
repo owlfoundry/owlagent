@@ -67,6 +67,12 @@ pub(crate) enum EffectSupervision {
     Mcp,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum WaitMode {
+    Owner,
+    Observation,
+}
+
 /// The already authorized and validated real target. Construction is confined to tool
 /// preparation (or the conformance fixture), never a new registry or public dispatch surface.
 pub(crate) struct PreparedInvocation {
@@ -76,6 +82,7 @@ pub(crate) struct PreparedInvocation {
     pub(crate) browser_wait: Option<Arc<crate::capability::browser::BrowserWaitSlot>>,
     pub(crate) ordering: OrderingPolicy,
     pub(crate) transferable: bool,
+    pub(crate) wait_mode: WaitMode,
     pub(crate) release_at: Option<Instant>,
     pub(crate) enclosing: Option<Arc<ExecutionLease>>,
     pub(crate) materialize: Materialize,
@@ -227,6 +234,7 @@ impl RunDriver {
             browser_wait,
             ordering: policy,
             transferable,
+            wait_mode,
             release_at,
             enclosing,
             materialize,
@@ -340,6 +348,7 @@ impl RunDriver {
                 )
         });
         let owner = pump(
+            self.child_pump(),
             live,
             batch.as_deref_mut(),
             &mut self.tool_corrections,
@@ -395,17 +404,19 @@ impl RunDriver {
                 owner
             }
         };
-        let wait = self.steering.wait(if matches!(owner, Owner::Runtime(_)) {
-            crate::steering::WaitKind::Runtime
-        } else {
-            crate::steering::WaitKind::Blocker
+        let wait = (wait_mode == WaitMode::Owner).then(|| {
+            self.steering.wait(if matches!(owner, Owner::Runtime(_)) {
+                crate::steering::WaitKind::Runtime
+            } else {
+                crate::steering::WaitKind::Blocker
+            })
         });
         #[cfg(feature = "browser")]
         let (wait, browser_wait_guard) = if let Some(browser_wait) = browser_wait {
-            browser_wait.install(wait);
+            browser_wait.install(wait.expect("browser operation has a wait"));
             (None, Some(browser_wait))
         } else {
-            (Some(wait), None)
+            (wait, None)
         };
         let live = live.clone();
         Ok(Box::pin(async move {
@@ -437,7 +448,10 @@ impl RunDriver {
                             }
                             #[cfg(not(feature = "browser"))]
                             {
-                                &wait.token
+                                &wait
+                                    .as_ref()
+                                    .expect("transferable operation has a runtime wait")
+                                    .token
                             }
                         },
                         #[cfg(feature = "mcp")]
@@ -470,6 +484,7 @@ impl RunDriver {
         let cut = self.cut_state(live, state, cut)?;
         let mut corrections = std::mem::take(&mut self.tool_corrections);
         let receipt = pump(
+            self.child_pump(),
             live,
             batch.as_deref_mut(),
             &mut corrections,
@@ -1799,6 +1814,7 @@ pub(super) fn prepare_external(
         browser_wait: None,
         ordering: policy,
         transferable: false,
+        wait_mode: WaitMode::Owner,
         release_at: None,
         enclosing: None,
         materialize,

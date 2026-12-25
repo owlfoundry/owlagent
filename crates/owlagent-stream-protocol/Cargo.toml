@@ -11,11 +11,12 @@ keywords = ["agent", "ag-ui", "streaming"]
 categories = ["encoding"]
 
 [features]
+acp = ["owlagent-harness/acp"]
 realtime = ["owlagent-harness/realtime"]
 
 [dependencies]
 owlagent-core.workspace = true
-owlagent-harness.workspace = true
+owlagent-harness = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::{
     EnteredRun,
     bindings::{LiveRun, check_running, interrupted},
-    driver::{RunDriver, StepEnd},
+    driver::{ChildPump, RunDriver, StepEnd},
     execution::{returned, slot_reply},
     output,
     pipeline::{PreparedCall, json_arguments},
@@ -140,6 +140,16 @@ pub(super) enum BatchUntil<F> {
     #[cfg(feature = "codeact")]
     CodeActDrained,
     Ready(F),
+}
+
+impl<F: Future> BatchUntil<F> {
+    async fn ready(self) -> F::Output {
+        if let Self::Ready(until) = self {
+            until.await
+        } else {
+            std::future::pending().await
+        }
+    }
 }
 
 impl RunDriver {
@@ -467,6 +477,7 @@ impl RunDriver {
         // Review borrows the driver but does not use the correction budget or save cuts.
         let mut corrections = std::mem::take(&mut self.tool_corrections);
         let prepared = pump(
+            self.child_pump(),
             live,
             Some(state),
             &mut corrections,
@@ -625,14 +636,10 @@ impl RunDriver {
         let admitting = matches!(&until, BatchUntil::Ready(_));
         #[cfg(feature = "codeact")]
         let runners_only = matches!(&until, BatchUntil::CodeActDrained);
-        let mut until = std::pin::pin!(async move {
-            if let BatchUntil::Ready(until) = until {
-                until.await
-            } else {
-                std::future::pending().await
-            }
-        });
+        let mut until = std::pin::pin!(until.ready());
+        let children = self.child_pump();
         loop {
+            children.drain_ready().await;
             #[cfg(feature = "codeact")]
             if runners_only && state.codeact.runners == 0 {
                 break;
@@ -675,6 +682,7 @@ impl RunDriver {
                     self.emit_browser_observation(observation);
                     continue;
                 }
+                () = children.forward() => continue,
                 Some(result) = state.pending.next(), if !state.pending.is_empty() => result,
                 Some(request) = async {
                     match &mut state.browser_frontiers {
@@ -701,6 +709,7 @@ impl RunDriver {
             #[cfg(not(feature = "browser"))]
             let result = tokio::select! {
                 biased;
+                () = children.forward() => continue,
                 Some(result) = state.pending.next(), if !state.pending.is_empty() => result,
                 completed = advance_codeact => {
                     #[cfg(feature = "codeact")]
@@ -998,7 +1007,9 @@ impl FunctionState {
                 EffectDisposition::Dispatched | EffectDisposition::UnknownEffect
             ));
         let reply = if unknown {
-            self.stop(unresolved_effect());
+            let mut failure = unresolved_effect();
+            failure.effect = Some(EffectDisposition::UnknownEffect);
+            self.stop(failure);
             reply
         } else {
             self.fold_reply(corrections, &policy, reply)
@@ -1046,6 +1057,7 @@ pub(super) enum PumpPhase {
 /// Fold authoritative evidence and fence dispatch before polling another owner. The driver
 /// commits the replies after the phase, when its exclusive borrow (review or ACK) ends.
 pub(super) async fn pump<T>(
+    children: ChildPump,
     live: &LiveRun,
     batch: Option<&mut FunctionState>,
     corrections: &mut BTreeMap<String, u32>,
@@ -1053,7 +1065,13 @@ pub(super) async fn pump<T>(
     future: impl Future<Output = T>,
 ) -> Result<T, SafeFailure> {
     let Some(batch) = batch else {
-        return Ok(future.await);
+        let mut future = std::pin::pin!(future);
+        loop {
+            tokio::select! {
+                result = &mut future => return Ok(result),
+                () = children.forward() => (),
+            }
+        }
     };
     let mut future = std::pin::pin!(future);
     let mut started = false;
@@ -1084,6 +1102,7 @@ pub(super) async fn pump<T>(
                 #[cfg(not(feature = "codeact"))]
                 let () = completed;
             },
+            () = children.forward() => (),
             result = std::future::poll_fn(|cx| {
                 started = true;
                 future.as_mut().poll(cx)

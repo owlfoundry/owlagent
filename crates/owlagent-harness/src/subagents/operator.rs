@@ -1,0 +1,227 @@
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+use owlagent_core::{CallKey, CutId, ExecutionId, LineageId, RunId, SafeFailure, ThreadId};
+use owlagent_model::ModelFuture;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AgentDefinition,
+    checkpoint::CheckpointCompatibility,
+    run::{BudgetLimits, RunIdentity},
+    steering::{HandoffMode, SteeringReceipt},
+};
+
+use super::AppliedContext;
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum AdmissionOperation {
+    Delegate,
+    Resume,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct AdmissionKey {
+    pub lineage: LineageId,
+    pub call: CallKey,
+    pub operation: AdmissionOperation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ParentCall {
+    pub lineage: LineageId,
+    pub thread: ThreadId,
+    pub run: RunId,
+    pub principal: String,
+    pub call: CallKey,
+}
+
+impl ParentCall {
+    pub(crate) fn new(identity: &RunIdentity, call: CallKey) -> Self {
+        Self {
+            lineage: identity.history.lineage_id.clone(),
+            thread: identity.history.thread_id.clone(),
+            run: identity.run_id.clone(),
+            principal: identity.principal.clone(),
+            call,
+        }
+    }
+
+    #[must_use]
+    pub fn key(&self, operation: AdmissionOperation) -> AdmissionKey {
+        AdmissionKey {
+            lineage: self.lineage.clone(),
+            call: self.call.clone(),
+            operation,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DefinitionIdentity {
+    pub id: String,
+    pub compatibility: CheckpointCompatibility,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlanLimits {
+    pub requests: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub grants: Option<BTreeSet<String>>,
+    pub allowed_hosts: Option<BTreeSet<String>>,
+    pub wall_time: Option<Duration>,
+}
+
+impl PlanLimits {
+    pub(crate) fn from_limits(limits: crate::run::RunLimits) -> Self {
+        let BudgetLimits {
+            requests,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        } = limits.budget;
+        Self {
+            requests,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            grants: limits.grants,
+            allowed_hosts: limits.allowed_hosts,
+            wall_time: limits.deadline.map(|deadline| {
+                deadline.saturating_duration_since(tokio::time::Instant::now().into_std())
+            }),
+        }
+    }
+}
+
+/// Owned, serializable plan. `authority` is an authored selector, not a grant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubagentPlan {
+    pub name: String,
+    pub definition: DefinitionIdentity,
+    pub context: AppliedContext,
+    pub authority: String,
+    pub limits: PlanLimits,
+    pub parent: ParentCall,
+}
+
+pub struct Delegate {
+    pub plan: SubagentPlan,
+    /// The exact approved process-local definition. Durable Hosts record a
+    /// reconstruction keyed by `plan.definition` rather than serializing it.
+    pub definition: AgentDefinition,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Predecessor {
+    pub execution: ExecutionId,
+    pub cut: CutId,
+}
+
+pub struct Resume {
+    pub plan: SubagentPlan,
+    pub definition: AgentDefinition,
+    pub predecessor: Predecessor,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub execution: ExecutionId,
+    pub thread: ThreadId,
+    pub run: RunId,
+    pub resumed_from: Option<ExecutionId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "evidence", rename_all = "snake_case")]
+pub enum Admission {
+    Rejected(SafeFailure),
+    Accepted(Receipt),
+    Conflict,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStatus {
+    Accepted,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+    Lost,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionInfo {
+    pub receipt: Receipt,
+    pub status: ExecutionStatus,
+    pub resumable: Option<CutId>,
+    pub answer: Option<String>,
+    pub error: Option<SafeFailure>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Query {
+    Execution(ExecutionId),
+    Admission(AdmissionKey),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Info {
+    Execution(ExecutionInfo),
+    Admission(Admission),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelAck {
+    Requested,
+    AlreadyTerminal(ExecutionStatus),
+    Rejected,
+    Unknown,
+}
+
+pub struct Steering {
+    pub execution: ExecutionId,
+    pub text: String,
+    pub mode: HandoffMode,
+}
+
+/// Independent Host use cases. The Host reauthorizes every operation, including
+/// queries, and maintains its own storage, scheduler, HITL, ownership and wakes.
+///
+/// Admission is idempotent under the original parent-lineage/CallKey/operation.
+/// The Host binds immutable operands (including predecessor cut), rejects changed
+/// operands, and reconciles lost acceptance under that key. The Host fences publication
+/// with a CAS on child head and writer epoch. Waiting feedback is preflighted as a
+/// whole batch, preserving `ExecutionId` and `ThreadId` while allocating a new Run.
+/// Linked resume instead allocates a new `ExecutionId` in the same Thread.
+/// Parent cancellation never cancels accepted work. Wake delivery deduplicates by
+/// `ExecutionId` and goes through normal input admission.
+pub trait SubagentOperator: Send + Sync {
+    fn delegate(&self, request: Delegate) -> ModelFuture<'_, Admission>;
+    fn info(&self, caller: ParentCall, query: Query) -> ModelFuture<'_, Result<Info, SafeFailure>>;
+    fn wait(
+        &self,
+        caller: ParentCall,
+        execution: ExecutionId,
+        budget: Duration,
+    ) -> ModelFuture<'_, Result<ExecutionInfo, SafeFailure>>;
+    fn steer(
+        &self,
+        caller: ParentCall,
+        request: Steering,
+    ) -> ModelFuture<'_, Result<SteeringReceipt, SafeFailure>>;
+    fn cancel(
+        &self,
+        caller: ParentCall,
+        execution: ExecutionId,
+    ) -> ModelFuture<'_, Result<CancelAck, SafeFailure>>;
+    fn resume(&self, request: Resume) -> ModelFuture<'_, Admission>;
+}
+
+pub(crate) type Operator = Arc<dyn SubagentOperator>;

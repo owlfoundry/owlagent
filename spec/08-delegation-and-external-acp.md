@@ -253,7 +253,11 @@ prompt to its connection incarnation, native session, outstanding `session/promp
 fresh callback scope. Admit one prompt at a time. A competing prompt fails without disturbing
 the active one. Check callback session and capture the current turn on receipt; check that same
 turn again at dispatch. Reject stale callbacks and quarantine late updates. If turn attribution
-is ambiguous, retire the connection before another prompt.
+is ambiguous, retire the connection before another prompt. To reuse a connection after
+cancellation, the Host and peer must negotiate `_meta.owlagent.orderedPromptBoundary` and the
+peer must acknowledge it in the cancelled turn's response. That acknowledgment promises that
+no untagged messages for the old prompt follow its response on the ordered carrier. Reuse also
+requires settling the old prompt's callback and steering owners.
 
 Negotiated session close requires an idle session and can leave the carrier open. Connection
 close revokes all admissions. A resident peer's own Environment scope can outlive its callbacks.

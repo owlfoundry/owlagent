@@ -79,7 +79,7 @@ pub struct RunLimits {
 }
 
 impl RunLimits {
-    fn intersect(&mut self, other: &Self) {
+    pub(crate) fn intersect(&mut self, other: &Self) {
         self.budget.intersect(&other.budget);
         self.deadline = earlier(self.deadline, other.deadline);
         restrict_set(&mut self.grants, other.grants.as_ref());

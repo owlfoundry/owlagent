@@ -39,6 +39,8 @@ mod objects;
 mod review;
 #[path = "tools/sdk.rs"]
 mod sdk;
+#[path = "tools/subagents.rs"]
+mod subagents;
 
 fn input() -> RunInput {
     RunInput {

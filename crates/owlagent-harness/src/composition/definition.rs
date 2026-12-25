@@ -29,6 +29,12 @@ type Invariant<D, O> = PhantomData<fn(D, O) -> (D, O)>;
 pub enum BuildError {
     #[error("agent identity is empty")]
     EmptyAgentId,
+    #[error("invalid subagent edge declaration")]
+    InvalidChildEdge,
+    #[error("duplicate immediate subagent name")]
+    DuplicateChildName,
+    #[error("authored subagent graph contains a cycle")]
+    ChildCycle,
     #[error("invalid model selector in definition")]
     InvalidModelSelector,
     #[error("expected one output contract, found {0}")]
@@ -202,6 +208,7 @@ pub struct AgentDefinition(pub(crate) Arc<AgentCore>);
 
 pub(crate) struct AgentCore {
     pub(crate) id: String,
+    pub(crate) children: BTreeMap<String, crate::subagents::ChildEdge>,
     pub(crate) instructions: String,
     pub(crate) max_output_retries: u32,
     pub(crate) dependency_type: TypeId,
@@ -237,6 +244,10 @@ impl AgentDefinition {
     #[must_use]
     pub fn limits(&self) -> &RunLimits {
         &self.0.limits
+    }
+
+    pub fn child_edges(&self) -> impl Iterator<Item = &crate::subagents::ChildEdge> {
+        self.0.children.values()
     }
 
     pub fn capability_ids(&self) -> impl Iterator<Item = &CapabilityId> {
@@ -366,6 +377,7 @@ pub struct HarnessBuilder<D = (), O = String> {
     permissions: ToolPermissions,
     review_policy: ReviewPolicy,
     marker: Invariant<D, O>,
+    children: Vec<crate::subagents::ChildEdge>,
 }
 
 impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
@@ -385,7 +397,13 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             permissions: ToolPermissions::default(),
             review_policy: ReviewPolicy::default(),
             marker: PhantomData,
+            children: Vec::new(),
         }
+    }
+
+    pub fn child(mut self, edge: crate::subagents::ChildEdge) -> Self {
+        self.children.push(edge);
+        self
     }
 
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
@@ -450,6 +468,10 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
 
     /// # Errors
     /// Rejects invalid identities, selections, dependency graphs, schemas and exclusive slots.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validate and freeze the complete authored definition in order"
+    )]
     pub fn build(self) -> Result<Agent<D, O>, BuildError> {
         if self.id.is_empty() {
             return Err(BuildError::EmptyAgentId);
@@ -496,6 +518,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         {
             return Err(BuildError::InvalidToolRegistration);
         }
+        let children = crate::subagents::roster(&self.id, self.children)?;
         let mut policies = self.policies;
         let mut capabilities = Vec::with_capacity(self.capabilities.len());
         for hooks in self.capabilities {
@@ -505,7 +528,9 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             }
             if matches!(
                 id.as_str(),
-                "owlagent.usage" | crate::tools::surface::NATIVE_OWNER
+                "owlagent.usage"
+                    | crate::tools::surface::NATIVE_OWNER
+                    | crate::subagents::DELEGATION_OWNER
             ) {
                 return Err(BuildError::ReservedCapability(id));
             }
@@ -524,6 +549,16 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
                 hooks,
             });
         }
+        if !children.is_empty() {
+            let hooks = Arc::new(crate::subagents::DelegationCapability::default());
+            capabilities.push(FrozenCapability {
+                id: hooks.id().clone(),
+                requirements: hooks.requirements(),
+                dependencies: Vec::new(),
+                codec: None,
+                hooks,
+            });
+        }
         let capabilities = stable_order(capabilities)?;
         let policy_count = policies.len();
         let [cost]: [_; 1] = policies
@@ -531,6 +566,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             .map_err(|_| BuildError::CostPolicies(policy_count))?;
         let definition = AgentDefinition(Arc::new(AgentCore {
             id: self.id,
+            children,
             instructions: self.instructions,
             max_output_retries: self.max_output_retries,
             dependency_type: TypeId::of::<D>(),

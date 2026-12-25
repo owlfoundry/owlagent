@@ -56,6 +56,15 @@ impl RunDriver {
     ) -> Result<PreparedCall, SafeFailure> {
         let candidate = &target.candidate;
         let browser = candidate.tool.is_browser();
+        let inline_child = live.configuration.mode() == super::RunMode::InlineChild;
+        let inline_call = inline || inline_child;
+        let inline_denial = if inline {
+            "codeact_defer_unresolved"
+        } else {
+            "approval_unsupported"
+        };
+        let inline_approver = live.inline_approver.as_ref().filter(|_| inline_child);
+        let local_approval = inline || inline_approver.is_some();
         let call = &outer.key;
         let scope = target_scope(target);
         #[cfg(feature = "realtime")]
@@ -80,7 +89,7 @@ impl RunDriver {
         }
         if target.permission == PermissionMode::Ask
             && !browser
-            && !inline
+            && !local_approval
             && !live.configuration.deferred_tools()
         {
             return Ok(denied(call, "approval_unsupported"));
@@ -96,7 +105,7 @@ impl RunDriver {
             || scope.clone(),
             |environment| environment.target(target.identity.clone()),
         );
-        if target.permission == PermissionMode::Ask && !browser && !inline {
+        if target.permission == PermissionMode::Ask && !browser && !local_approval {
             return self
                 .prepare_approval(
                     live,
@@ -110,6 +119,9 @@ impl RunDriver {
                 .await;
         }
         if let Some((contract, delivery)) = candidate.tool.external_contract() {
+            if live.configuration.mode() == super::RunMode::InlineChild {
+                return Ok(denied(call, "approval_unsupported"));
+            }
             return match delivery {
                 ExternalDelivery::Blocking => {
                     self.prepare_external(live, target, occurrence, requested, contract)
@@ -120,7 +132,8 @@ impl RunDriver {
             };
         }
         let mut risk = None;
-        let mut approval = ((browser || inline) && target.permission == PermissionMode::Ask)
+        let mut approval = ((browser || local_approval)
+            && target.permission == PermissionMode::Ask)
             .then_some(ApprovalReason::Permission);
         if target.permission == PermissionMode::Review {
             match self
@@ -136,23 +149,23 @@ impl RunDriver {
             {
                 ReviewDecision::Allow(value) => risk = value,
                 ReviewDecision::Stop(ReviewAction::Ask)
-                    if inline || browser || live.configuration.deferred_tools() =>
+                    if local_approval || browser || live.configuration.deferred_tools() =>
                 {
                     approval = Some(ApprovalReason::Review);
                 }
                 ReviewDecision::Stop(action) => return Ok(review_denied(call, action)),
             }
         }
-        if approval.is_none() || inline {
+        if approval.is_none() || inline_call {
             match candidate.tool.classify(&requested) {
                 DeferWhen::Continue => (),
                 DeferWhen::Ask if approval.is_some() => (),
-                DeferWhen::Ask if !inline && !live.configuration.deferred_tools() => {
+                DeferWhen::Ask if !local_approval && !live.configuration.deferred_tools() => {
                     return Ok(denied(call, "approval_unsupported"));
                 }
                 DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
-                DeferWhen::External(_) if inline => {
-                    return Ok(denied(call, "codeact_defer_unresolved"));
+                DeferWhen::External(_) if inline_call => {
+                    return Ok(denied(call, inline_denial));
                 }
                 DeferWhen::External(contract) => {
                     return self.prepare_external(live, target, occurrence, requested, &contract);
@@ -163,10 +176,10 @@ impl RunDriver {
         let Ok(validated) = validate_local(live, target, requested.clone()) else {
             return Ok(PreparedCall::Correct);
         };
-        let effective_deferral = (inline && requested != validated.effective)
+        let effective_deferral = (inline_call && requested != validated.effective)
             .then(|| candidate.tool.classify(&validated.effective));
         if matches!(effective_deferral, Some(DeferWhen::External(_))) {
-            return Ok(denied(call, "codeact_defer_unresolved"));
+            return Ok(denied(call, inline_denial));
         }
         if !covered(&requested, &validated.effective) {
             if !passive() {
@@ -186,7 +199,7 @@ impl RunDriver {
                 {
                     ReviewDecision::Allow(value) => risk = value,
                     ReviewDecision::Stop(ReviewAction::Ask)
-                        if inline || browser || live.configuration.deferred_tools() =>
+                        if local_approval || browser || live.configuration.deferred_tools() =>
                     {
                         approval = Some(ApprovalReason::Review);
                     }
@@ -198,12 +211,12 @@ impl RunDriver {
                     .unwrap_or_else(|| candidate.tool.classify(&validated.effective))
                 {
                     DeferWhen::Continue => (),
-                    DeferWhen::Ask if !inline && !live.configuration.deferred_tools() => {
+                    DeferWhen::Ask if !local_approval && !live.configuration.deferred_tools() => {
                         return Ok(denied(call, "approval_unsupported"));
                     }
                     DeferWhen::Ask => approval = Some(ApprovalReason::Tool),
-                    DeferWhen::External(_) if inline => {
-                        return Ok(denied(call, "codeact_defer_unresolved"));
+                    DeferWhen::External(_) if inline_call => {
+                        return Ok(denied(call, inline_denial));
                     }
                     DeferWhen::External(contract) => {
                         return self.prepare_external(
@@ -225,7 +238,7 @@ impl RunDriver {
         {
             return Ok(denied(call, "codeact_defer_unresolved"));
         }
-        if let Some(reason) = approval.filter(|_| !browser && !inline) {
+        if let Some(reason) = approval.filter(|_| !browser && !local_approval) {
             #[cfg(feature = "realtime")]
             if candidate.tool.is_desktop_batch() {
                 return Ok(denied(call, "approval_unsupported"));
@@ -303,7 +316,41 @@ impl RunDriver {
         {
             return Ok(PreparedCall::Reply(failed_error(call, error)));
         }
-        Ok(bind_invocation(
+        let inline_approval = if let Some((approve, reason)) = inline_approver
+            .zip(approval)
+            .filter(|_| !browser && !inline)
+        {
+            let proposal = crate::tools::ApprovalProposal {
+                requested: requested.clone(),
+                normalized: Some(validated.effective.clone()),
+                target: scope.clone(),
+                grant: candidate.tool.declaration.grant.clone(),
+                objects: json!(plan.evidence()),
+                reason,
+                risk_hint: risk,
+            };
+            let request = crate::subagents::InlineApprovalRequest {
+                identity: live.identity.clone(),
+                occurrence: occurrence.clone(),
+                proposal,
+            };
+            let accepted = tokio::select! {
+                biased;
+                error = interrupted(&live.cancellation, live.configuration.limits().deadline) => return Err(error),
+                result = approve(request) => result,
+            };
+            let Some(decision) = accepted.filter(|decision| {
+                !decision.decision_ref.is_empty()
+                    && decision.decision_ref.len() <= 256
+                    && (decision.current)()
+            }) else {
+                return Ok(denied(call, "approval_denied"));
+            };
+            Some(decision)
+        } else {
+            None
+        };
+        let mut prepared = bind_invocation(
             live,
             target,
             outer,
@@ -317,7 +364,88 @@ impl RunDriver {
             None,
             environment,
             inline,
-        ))
+        );
+        if let (PreparedCall::Invoke(invocation), Some(decision)) = (&mut prepared, inline_approval)
+        {
+            Arc::make_mut(&mut invocation.effect.decision)["decision_ref"] =
+                json!(decision.decision_ref);
+            let authorize = std::mem::replace(&mut invocation.authorize, Box::new(|| false));
+            invocation.authorize = Box::new(move || authorize() && (decision.current)());
+        }
+        Ok(self.bind_delegation(live, target, outer, prepared))
+    }
+
+    pub(super) fn bind_delegation(
+        &self,
+        live: &LiveRun,
+        target: &Target,
+        outer: &ToolCallPart,
+        mut prepared: PreparedCall,
+    ) -> PreparedCall {
+        let PreparedCall::Invoke(invocation) = &mut prepared else {
+            return prepared;
+        };
+        if target.candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER {
+            return prepared;
+        }
+        let call = &outer.key;
+        let Some(command) = crate::subagents::Command::parse(
+            &target.candidate.tool.declaration.name,
+            (*invocation.effect.operands).clone(),
+        ) else {
+            return PreparedCall::Correct;
+        };
+        let edge = if let Some((name, task)) = command.edge() {
+            let Some(edge) = self.definition.0.children.get(name) else {
+                return denied(call, "child_edge_unavailable");
+            };
+            let Some(context) = crate::subagents::AppliedContext::apply(
+                &edge.projection,
+                task.to_owned(),
+                &self.history,
+            ) else {
+                return denied(call, "child_context_invalid");
+            };
+            Some((edge.clone(), context))
+        } else {
+            None
+        };
+        let delegation = crate::subagents::DelegationRun {
+            inline: command
+                .inline()
+                .then(|| {
+                    crate::subagents::DelegationRun::inline_run(
+                        live,
+                        self.children.clone(),
+                        self.boundary.handle.clone(),
+                        self.child_events.0.clone(),
+                    )
+                })
+                .flatten(),
+            command,
+            edge,
+            caller: crate::subagents::ParentCall::new(&live.identity, call.clone()),
+            operator: live.subagent_operator.clone(),
+            steering: self.steering.clone(),
+            limits: live.configuration.limits().clone(),
+        };
+        if delegation.command.observing()
+            && matches!(&invocation.effect.owner, EffectOwner::Tool { occurrence, .. } if occurrence.path.len() == 1)
+        {
+            invocation.wait_mode = crate::run::execution::WaitMode::Observation;
+        }
+        invocation.transferable = false;
+        invocation.release_at = None;
+        invocation.observe_during_cleanup = delegation.command.inline();
+        invocation.materialize = Box::new(move || {
+            Box::pin(async move {
+                Ok(Box::new(move |context: DispatchContext| {
+                    Box::pin(delegation.run(context.cancellation))
+                        as owlagent_model::ModelFuture<'static, EffectEvidence>
+                }) as Dispatch)
+            })
+        });
+        prepared
     }
 
     pub(super) async fn review_arguments(
@@ -974,6 +1102,7 @@ pub(super) fn bind_invocation(
         browser_wait,
         ordering: d.ordering,
         transferable: transferable && !inline,
+        wait_mode: crate::run::execution::WaitMode::Owner,
         release_at,
         enclosing: None,
         authorize: Box::new(move || {

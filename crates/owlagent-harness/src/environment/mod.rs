@@ -42,6 +42,8 @@ pub use tools::EnvironmentTools;
 pub(crate) use catalog::EnvironmentOwner;
 #[cfg(feature = "realtime")]
 pub(crate) use catalog::{DesktopExecution, DesktopLease};
+#[cfg(feature = "acp")]
+pub(crate) use tools::EnvironmentInvocation;
 pub(crate) use tools::{EnvironmentCall, ReviewedOperation, ShellReviewProjection};
 // Public opaque type used by DeferredBinding; only the Harness produces it.
 pub use tools::{DurableEnvironmentEvidence, DurableRole};

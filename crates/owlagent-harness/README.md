@@ -30,6 +30,28 @@ observation and retains unconfirmed evidence for reconciliation. A post-run sess
 only on terminal delivery. Use `testing::TestHost` for in-memory admissions, holds and usage
 reporting with the model crate's deterministic fixtures.
 
+## Subagents and ACP
+
+Add a `subagents::ChildEdge` to `HarnessBuilder::child` to freeze a named child definition,
+context projection, compatibility revisions, authority selector, and limit ceiling. Bind
+`InlineHost` to expose foreground `delegate` and `resume_subagent`. The Host supplies fresh
+credentials and authority; the harness narrows the child to explicitly borrowed environment
+mounts and browser scopes. Inline approval resolves within the turn. A completed child result
+includes an opaque reference to a complete nested frontier; the parent checkpoint owns durability.
+
+Bind a `SubagentOperator` to expose independent Host-managed children. Plan admission and
+completion are separate. The Host owns durable admission keys, child checkpoints, scheduling,
+writer fences, and delivery. Parent cancellation and observation handoff do not stop accepted
+children. Uncertain admission is reconciled against the original call identity.
+
+The optional `acp` feature exposes the ACP v1 `Client` over a Host-supplied duplex stream or
+Unix stdio. Use `open` to negotiate a fresh or retained session, and drain observations while
+polling `prompt`. Bind callbacks and a prepared tool bridge to the specific prompt; extension
+methods require an agreed profile. Always call `close` explicitly and retain the client if
+cleanup remains outstanding. A failed prompt drain retires the connection. The stream-protocol
+crate projects ACP observations for display without granting callback authority or revaluing
+external usage.
+
 ## Steering and model recovery
 
 Clone `HarnessRunStream::steering()` before the first poll to retain a `SteeringHandle`.

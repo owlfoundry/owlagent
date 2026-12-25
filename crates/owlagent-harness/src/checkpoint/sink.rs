@@ -174,6 +174,23 @@ struct Diagnostic {
 pub struct CheckpointHandle(Arc<Mutex<Diagnostic>>);
 
 impl CheckpointHandle {
+    pub(crate) async fn capture_child(
+        &self,
+        store: Option<&dyn StateBlobStore>,
+    ) -> Result<(Arc<CheckpointCandidate>, super::PassiveChild), SafeFailure> {
+        let cut = self
+            .latest_candidate()
+            .ok_or_else(|| state_failure("child_cut_unavailable"))?;
+        if !matches!(
+            self.status(cut.cut_id()),
+            Some(CheckpointStatus::Local | CheckpointStatus::Settled(Publication::Committed(_)))
+        ) {
+            return Err(state_failure("child_cut_unsettled"));
+        }
+        let child = super::PassiveChild::capture(&cut, store).await?;
+        Ok((cut, child))
+    }
+
     fn diagnostic(&self) -> std::sync::MutexGuard<'_, Diagnostic> {
         self.0
             .lock()
@@ -225,6 +242,14 @@ impl CheckpointHandle {
         store.release_pin(&super::blobs::pin_id(cut)).await?;
         self.diagnostic().local_pins.remove(cut);
         Ok(true)
+    }
+
+    /// Transfer local pin retirement authority without fabricating a publication ACK.
+    pub(crate) fn adopt_local_pins(&self, source: &Self) -> Vec<CutId> {
+        let pins = std::mem::take(&mut source.diagnostic().local_pins);
+        let ids = pins.keys().cloned().collect();
+        self.diagnostic().local_pins.extend(pins);
+        ids
     }
 
     pub(crate) fn offered(

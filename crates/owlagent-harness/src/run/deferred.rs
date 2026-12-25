@@ -740,7 +740,13 @@ impl RunDriver {
         let batch = state.deferred.clone();
         let receipt = self
             .boundary
-            .deliver(live, state, incorporated, self.sequence, Some(claim))
+            .deliver(
+                live,
+                state,
+                incorporated,
+                self.delivery.sequence(),
+                Some(claim),
+            )
             .await
             .map_err(|issue| issue.failure)?;
         if receipt.is_none() {
@@ -928,6 +934,7 @@ impl RunDriver {
                 environment,
                 false,
             );
+            let prepared = self.bind_delegation(live, route.target, route.call, prepared);
             if let PreparedCall::Invoke(invocation) = &prepared {
                 let saved = self
                     .deferred

@@ -28,3 +28,25 @@ pub const fn overlay_custom_event(
 
 /// Boundary for `DisplayFold`, incremental display item patches, and atomic `resume()`.
 pub mod display {}
+
+/// AG-UI custom projection of an external ACP observation. The adapter owns
+/// this namespace; neither the event name nor AG-UI metadata goes on ACP wire.
+#[cfg(feature = "acp")]
+pub struct AcpCustomEvent<'a> {
+    pub name: &'static str,
+    pub value: &'a owlagent_harness::subagents::acp::Observation,
+}
+
+#[cfg(feature = "acp")]
+#[must_use]
+pub const fn acp_custom_event(
+    value: &owlagent_harness::subagents::acp::Observation,
+) -> AcpCustomEvent<'_> {
+    AcpCustomEvent {
+        name: "owlagent.acp.observation",
+        value,
+    }
+}
+
+#[cfg(feature = "acp")]
+pub const ACP_MESSAGE_METADATA_KEY: &str = "owlagent.acp";

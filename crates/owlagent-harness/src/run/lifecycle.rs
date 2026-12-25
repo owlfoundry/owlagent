@@ -376,6 +376,9 @@ impl BindPlan {
             model_recovery: bindings.model_recovery,
             reporters: bindings.reporters,
             checkpoint: bindings.checkpoint,
+            inline_approver: bindings.inline_approver,
+            inline_host: bindings.inline_host,
+            subagent_operator: bindings.subagent_operator,
             execution: bindings.execution,
             reviewer: bindings.reviewer,
             #[cfg(feature = "codeact")]
