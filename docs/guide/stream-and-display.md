@@ -1,67 +1,154 @@
 ---
-title: AG-UI 1.0 streams and resumable DisplayFold
-description: Journal processed OwlAgent observations and restore a stable display from an authorized cut and its strict suffix.
+title: AG-UI streams and resumable displays in Rust
+description: Project OwlAgent run events by audience, journal durable frames, and restore a display after reconnecting.
 ---
 
 # Stream and display
 
-Rebuild a viewer's tool progress after reconnecting without running the tool twice. Enable `stream-protocol`. Supply a `DisplayIdentity`, a replay-stable `AguiEventProcessor` for this audience, and a host journal. The example uses `futures-util` to drain a text agent's stream.
+Use the `stream-protocol` feature to turn a Run into AG-UI 1.0 events for a chat or tool-progress UI. The Harness executes, `AguiObserver` projects and filters its events, and `DisplayFold` reduces the projected stream to display items and patches. The Host owns viewer authorization, durable storage, and delivery over its chosen transport.
 
-## Project before storing
+## Project events before delivery
+
+Use `AguiObserver::single_run` to show just the root Run. Use `AguiObserver::run_tree` when the audience should also see inline descendants. Install an `AguiEventProcessor` before observing the first event. Its policy should stay stable for the life of a journal: make visibility decisions per entity and use the content hooks to redact values that may be rendered.
+
+The following example uses `futures-util` and receives a processor for the audience. The callbacks stand in for Host storage and delivery. Run the drain loop in a Host-owned task and keep it alive when an individual viewer disconnects. The task holds the `RunStream`; dropping it requests cancellation. `finish()` checks that the stream included a root terminal event.
 
 ```rust
 use futures_util::StreamExt;
-use owlagent::stream_protocol::AguiObserver;
+use owlagent::stream_protocol::{
+    AguiEventProcessor, AguiObserver,
+    correlation::CallAssociation,
+    display::{DisplayIdentity, FrameCorrelation},
+    wire::Event,
+};
+use owlagent::{Agent, RunBindings, RunInput};
 
-let mut observer = AguiObserver::run_tree(
-    display.thread.clone(), display.run.clone(),
-).with_processor(audience);
-let mut stream = agent.run(input).host(bindings).stream();
-let (mut frames, mut calls) = (Vec::new(), Vec::new());
-while let Some(item) = stream.next().await {
-    let batch = observer.observe(&item)?;
-    frames.extend(batch.durable);
-    calls.extend(batch.associations);
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+async fn drain(
+    agent: &Agent,
+    input: RunInput,
+    bindings: RunBindings<'_>,
+    display: &DisplayIdentity,
+    audience: impl AguiEventProcessor + Send + Sync + 'static,
+    mut append_batch: impl FnMut(
+        Vec<(Event, FrameCorrelation)>,
+        Vec<CallAssociation>,
+    ) -> Result<(), Failure>,
+    mut send_live: impl FnMut(Event),
+) -> Result<(), Failure> {
+    let mut observer = AguiObserver::run_tree(display.thread.clone(), display.run.clone())
+        .with_processor(audience);
+    let mut stream = agent.run(input).host(bindings).stream();
+    while let Some(source_event) = stream.next().await {
+        let batch = observer.observe(&source_event)?;
+        let rows = batch
+            .durable
+            .into_iter()
+            .map(|frame| {
+                let call = match &frame {
+                    Event::ToolCallStart { tool_call_id, .. } => batch
+                        .associations
+                        .iter()
+                        .find(|entry| entry.tool_call_id == *tool_call_id)
+                        .cloned(),
+                    _ => None,
+                };
+                (
+                    frame,
+                    FrameCorrelation {
+                        call,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        append_batch(rows, batch.associations)?;
+        for event in batch.transient {
+            send_live(event);
+        }
+    }
+    observer.finish()?;
+    Ok(())
 }
-observer.finish()?;
 ```
 
-The vectors illustrate collection in memory. In a service, number each processed durable frame consecutively and persist its `FrameCorrelation` alongside it. Match `ToolCallStart` by tool call ID to the corresponding association. One observation may produce several frames; a source watermark cannot serve as their journal number. Deliver transient events only to live viewers.
+`append_batch` is an application boundary: assign each durable frame the next contiguous position, initially `1`, and commit its event, correlation, and association records in one transaction. Release durable frames to viewers after commit. The snippet pairs ordinary tool openers with their `CallAssociation`; for fragments attach correlation to the completing slice, and use empty correlation on intermediate slices. Retain the source Run and call key as well as the wire call ID. The full `FrameCorrelation` can also carry a request key or scoped content references when your application uses them.
 
-```mermaid The observer filters for one audience before frames enter that audience's journal.
-flowchart TD
-    S[Run stream] --> A[Audience processor]
+`batch.watermark` is a **source** event sequence. A single source event can produce several durable frames, each with its own **journal** position. Use journal positions for display replay.
+
+`observe` advances the sequence before `append_batch` runs. Keep the pending batch inside `append_batch` while reconciling an uncertain commit and return `Ok` once the write is confirmed. Returning `Err` ends the loop and drops the stream; the observer cannot replay that source event.
+
+Forward transient frames to viewers as best-effort updates. Examples are tool progress, browser human-control notices, and desktop overlays. If the fold consumes them, call `apply(FramePosition::Transient, event, &FrameCorrelation::default())`. Keep transient frames out of history and base the reconnect cut on the durable position.
+
+```mermaid
+flowchart LR
+    R[Host-owned Run stream] --> A[Audience processor]
     A --> J[Durable journal]
-    A --> L[Live only]
-    J --> F[DisplayFold]
+    A --> L[Live updates]
+    J --> F[Display fold and snapshots]
+    F --> V[Viewer]
+    L --> V
 ```
 
-## Display structured tool dispositions
+## Render tool dispositions
 
-Read `metadata["owlagent.tool_outcome"]` on AG-UI `TOOL_CALL_RESULT` events. The field carries the disposition independently of the display text. `DisplayFold` projects it on the tool-call item:
+`TOOL_CALL_RESULT.metadata["owlagent.tool_outcome"]` carries a structured disposition. `DisplayFold` projects it to `data["result_outcome"]` on the tool item.
 
-| Tool disposition                                   | `owlagent.tool_outcome` | `ItemStatus` | `data.result_outcome` |
-| -------------------------------------------------- | ----------------------- | ------------ | --------------------- |
-| `Denied`: permission, review, or approval declined | `denied`                | `Failed`     | `denied`              |
-| `Skipped`: the call did not run                    | `skipped`               | `Completed`  | `skipped`             |
+| Metadata  | Display `ItemStatus` | Suggested label                       |
+| --------- | -------------------- | ------------------------------------- |
+| `denied`  | `Failed`             | Denied by policy, review, or approval |
+| `skipped` | `Completed`          | Skipped                               |
 
-Use both status and disposition to label a skipped call separately from a successful call. A later messages snapshot can replace the reply's content; the accepted disposition survives and a contradictory value is rejected. Full replay, snapshot recovery, and `StreamConsumer::messages()` agree on the disposition.
+Read the structured field when labeling a completed item. A later messages snapshot may update rendered content while the accepted disposition stays attached to the call.
 
-## Resume strictly after the snapshot
+## Restore a viewer after a disconnect
 
-Use a `DisplayFold` that has applied the first `n` durable frames, numbered from 1. Save `prefix.snapshot()` with the journal watermark. On reconnect, reconstruct `expected: ResumeExpected` from trusted host data: identity, watermark, matching frame and correlation if retained, time, and content availability. Here `suffix` contains `(u64, Event, FrameCorrelation)` tuples starting at `n + 1`.
+Keep a `DisplayFold` per authorized view. Apply committed frames as `FramePosition::Durable(n)`; each successful application can return a patch. Save `prefix.snapshot()` at a known committed position, paired with that exact journal cut. `DisplayIdentity` binds the cut to the Thread, Run, producer incarnation, audience, processor version, and retention version.
+
+On reconnect, look up the authorized view and its checkpoint in Host storage. Supply that identity and the stored watermark independently of the snapshot payload. The content validator should resolve the reference under the current audience and retention policy. This example starts with the first position after the saved cut.
 
 ```rust
-use owlagent::stream_protocol::display::{DisplayFold, FramePosition};
+use owlagent::stream_protocol::{
+    display::{
+        ContentAvailability, ContentRef, DisplayError, DisplayFold, DisplayIdentity,
+        DisplaySnapshot, FrameCorrelation, FramePosition, ResumeExpected,
+    },
+    wire::{Event, Timestamp},
+};
 
-let snapshot = prefix.snapshot();
-let mut restored = DisplayFold::new(display.clone());
-restored.resume(snapshot, expected)?;
-for (position, frame, correlation) in suffix {
-    restored.apply(FramePosition::Durable(position), frame, &correlation)?;
+fn reconnect(
+    identity: &DisplayIdentity,
+    committed_position: Option<u64>,
+    snapshot: DisplaySnapshot,
+    now: Timestamp,
+    content: &dyn Fn(&ContentRef) -> ContentAvailability,
+    suffix: impl IntoIterator<Item = (u64, Event, FrameCorrelation)>,
+) -> Result<DisplayFold, DisplayError> {
+    let mut restored = DisplayFold::new(identity.clone());
+    restored.resume(
+        snapshot,
+        ResumeExpected {
+            identity,
+            watermark: committed_position,
+            watermark_frame: None,
+            now,
+            content,
+        },
+    )?;
+    for (position, event, correlation) in suffix {
+        restored.apply(FramePosition::Durable(position), event, &correlation)?;
+    }
+    Ok(restored)
 }
 ```
 
-Compare `restored.items()` to an uninterrupted fold. IDs, ordinals, status, and content should match even when a tool was in progress at the cut. Reject a mismatched audience, producer incarnation, processor version, or retention version. Never derive the expected identity from the submitted snapshot.
+Read the suffix starting at `n + 1` (or `1` for an empty cut), catch up to the last committed position, then attach the viewer to new committed frames without a gap. `DisplayFold` checks continuity. If identity, evidence, or required content validation fails, obtain a fresh compatible cut or rebuild from the authorized journal. Optional unavailable content can be shown as an unavailable attachment. If a transport deliberately redelivers the watermark, supply the original event and correlation as `watermark_frame` so the fold can check exact redelivery against its bounded evidence.
 
-For deferred work in a successor run, use `with_prior_calls` to carry unanswered associations. `realtime` and `acp` add optional projections. Next: [restore execution from a host checkpoint](./host-runs).
+## Continue an execution across Runs
+
+Viewer reconnect uses `DisplayFold::resume`; deferred execution continues through [`Agent::resume`](./host-runs) with fresh Host bindings. Keep the Host's pending approval and input state alongside its execution record and reconnect that UI separately. A normal frontend tool turn supplies its messages through `RunAgentInput.messages`; a provider-only wait continues through the Host's provider integration.
+
+To link a successor's display to an unanswered tool call, look up the associations already published to the same audience. Pass them to `AguiObserver::with_prior_calls` before the first observation so the result uses the original wire call ID. When a fresh successor fold receives the inherited result without a new opener, attach the original `FrameCorrelation.call` and the original published name in `FrameCorrelation.prior_call_name` at that result's journal position. The execution binding continues to carry the Host's actual tool authorization.
+
+For SSE delivery and approval recovery, see the [multi-tenant service](./app-hosted-service).

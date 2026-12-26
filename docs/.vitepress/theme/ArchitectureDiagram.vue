@@ -3,7 +3,7 @@ const { zh } = defineProps<{ zh: boolean }>();
 const layers = [
   {
     title: zh ? "类型化 Agent SDK" : "Typed Agent SDK",
-    crates: "core · model · prices",
+    crates: "Agent<D, O> · Toolset · Capability",
     lines: zh ? [
       "组合类型化 Agent · 结构化输出",
       "能力与工具集 · 离线测试",
@@ -16,7 +16,7 @@ const layers = [
   },
   {
     title: zh ? "生产级执行框架" : "Production Execution Harness",
-    crates: "harness · storage · envd-client",
+    crates: "RunBindings · BoundarySink",
     lines: zh ? [
       "运行生命周期与检查点 · 严格即时引导",
       "多挂载沙箱 · CDP 浏览器",
@@ -88,9 +88,9 @@ const layers = [
 </template>
 
 <style scoped>
-.architecture { margin-bottom: 36px; }
+.architecture { margin-bottom: 28px; padding: clamp(10px, 2vw, 28px); border-radius: 20px; border: 1px solid var(--vp-c-divider); background: radial-gradient(var(--vp-c-divider) .9px, transparent 1px) 0 0 / 16px 16px; }
 svg { display: block; width: 100%; font-size: 17px; fill: var(--vp-c-text-2); }
-rect { fill: var(--vp-c-bg); stroke: var(--vp-c-border); }
+rect { fill: var(--vp-c-bg); stroke: var(--vp-c-divider); stroke-width: 1.5; }
 .core { fill: var(--vp-c-brand-soft); stroke: var(--vp-c-brand-1); stroke-width: 1.5; }
 path { fill: none; stroke: var(--vp-c-brand-1); stroke-width: 2; stroke-linejoin: round; }
 .rule { stroke-width: 1; opacity: 0.4; }

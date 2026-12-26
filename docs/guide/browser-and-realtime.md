@@ -1,97 +1,187 @@
 ---
-title: CDP browser tools, Computer Use, and Live Desktop
-description: Bind scoped browsers, authorize human control, and connect a duplex Live Desktop session to desktop observations.
+title: Embed scoped browser tools, desktop control, and realtime voice
+description: Connect browser tabs and mounted desktops to OwlAgent; drive a duplex session from a Rust Host.
 ---
 
 # Browser, Computer Use, and Live Desktop
 
-Use `browser` with a host-owned `Arc<BrowserScope>` for CDP tools and `realtime` with an `Arc<OpenAiRealtime>` for duplex sessions. Browser and desktop grants are separate. Guidance alone needs no native desktop mount.
+Use browser tools for page-level actions and Computer Use for a native desktop. Add a realtime session when the user wants to speak to the agent while sharing a screen. Enable `browser` for CDP, `envd-client` for an Envd source, `realtime` for voice and Live Desktop, and `codeact` only for script callbacks. The Host chooses targets and grants; the Harness applies those grants on each tool use.
 
-## Scope browser access
+## Bind authorized browser tabs
 
-Register `BrowserCapability` when building the agent. The host controls browser network isolation, allowed tabs, file access, and human takeover. Bind a key to the authorized scope:
+A `BrowserRuntime` owns a Host-supplied CDP connection source. A `BrowserScope` selects the tabs and lifetime an Agent can use within that runtime. Bind the scope to a catalog key with `BrowserBinding`; one key becomes the default automatically, while multiple bindings can use an explicit default or `browser` argument.
 
-```rust
-use owlagent::harness::browser::{BrowserBinding, BrowserCatalog};
-
-let catalog = BrowserCatalog::new(
-    vec![BrowserBinding::new("review", scope)],
-    Some("review".into()),
-)?;
-let bindings = bindings.with_browsers(catalog);
-```
-
-One browser becomes the default. With multiple keys, set a default or pass an explicit browser key. To connect remotely, combine `envd-client` and `browser`, adapt an admitted `a13n.cdp.v1` tunnel using [EnvdBrowserSource::new](./features), and scope it to the original Device.
-
-::: warning Human control
-Stop issuing actions during takeover. Wait for handback and observe again: element and screenshot references from before the handoff may be stale.
-:::
-
-## Register atomic Computer tools
-
-Register `ComputerCapability` when building the agent, then bind a host-managed mount catalog with `RunBindings::with_mounts`. The available tools follow the mounted provider's capabilities and current grants.
-
-In an ordinary Run that registers only `ComputerCapability`, if several mounts are visible and none is the default, the Host supplies their aliases in the model context; desktop discovery does not require file or command tools.
+The example assigns authorized tab IDs to the `review` browser and enables a bounded wait during human takeover. Register the capability on the Agent you plan to run with those bindings.
 
 ```rust
-use owlagent::{Agent, harness::environment::ComputerCapability};
-
-let agent = Agent::builder("desktop")
-    .capability(ComputerCapability::default())
-    .build()?;
-```
-
-| Task                        | Tools                                                                 |
-| --------------------------- | --------------------------------------------------------------------- |
-| Inspect the desktop         | `computer_describe`, `computer_observe`, `computer_zoom`              |
-| Use the pointer             | `computer_click`, `computer_move`, `computer_drag`, `computer_scroll` |
-| Use the keyboard            | `computer_type_text`, `computer_press_keys`                           |
-| Read or write the clipboard | `computer_read_clipboard`, `computer_write_clipboard`                 |
-
-Each call performs one operation. Pointer and zoom calls use the `observation_id` returned by `computer_observe`; keyboard and clipboard calls use the mount grant. Ordinary runs use pixels by default. The accessibility facet exposes `computer_accessibility_*` reads and the platform-specific `computer_ax`, `computer_uia`, and `computer_atspi` tools. Post-mutation readback requires explicit `readback: true` and a current inspect grant.
-
-For a remote desktop, enable `envd-client` and use `harness::environment::envd::Envd` as the mount source. The host prepares the authorized EIP v1 Device, generation, and Session. Capture uses EIP images or ESF1 screen streams, and coordinates resolve against the observation retained by the original Session. If the carrier disconnects after a send, reattach that exact Session and query the original operation with `Envd::reconcile_computer_receipt`. This query only reads the receipt. After independently checking and releasing held inputs, call `Envd::acknowledge_computer_cleanup` with the terminal receipt to retire the stored lookup.
-
-## Run a live session
-
-`LiveDesktopConfig::new(DesktopMode::Guide)` enables guidance without sharing frames or granting control. Pass `None` as the last argument to `agent.live` to omit desktop support. To supply frames, choose one source:
-
-- **Native share:** Set `native` to `Some((share, grant))`. A `DesktopShare` identifies the authorized mount and display; an `Arc<DesktopGrant>` checks observation access. Set `frame` to `None`.
-- **Host push:** Set `native` to `None` and `frame` to `Some((jpeg, w, h))`. Supply the JPEG as `bytes::Bytes` and its actual width and height as `u32` values.
-
-```rust
-use owlagent::harness::realtime::{DesktopMode, LiveDesktopConfig, LiveHandle, LiveSession};
-
-let guide = LiveDesktopConfig::new(DesktopMode::Guide);
-let config = match native {
-    Some((share, grant)) => guide.native_share(share, grant),
-    None => guide,
+use owlagent::harness::{
+    browser::{
+        BrowserBinding, BrowserCatalog, BrowserError, BrowserRuntime, BrowserScope, BrowserSource,
+        HumanControlPolicy, TabAccess,
+    },
+    capability::browser::BrowserCapability,
 };
-let session: LiveSession<String> = agent
-    .live(input, live_model)
-    .desktop(config)
-    .host(bindings);
-let handle: LiveHandle = session.handle();
-if let (Some(desktop), Some((jpeg, w, h))) = (handle.desktop(), frame) {
-    let queued = desktop.offer_frame(jpeg, w, h)?;
-    println!("Frame queued: {queued}");
+use owlagent::{Agent, RunBindings};
+use std::{sync::Arc, time::Duration};
+
+fn browser_agent() -> Result<Agent, owlagent::BuildError> {
+    Agent::builder("browser-review")
+        .capability(BrowserCapability::default())
+        .build()
 }
-let result = session.collect().await?;
+
+fn bind_browser<'a>(
+    bindings: RunBindings<'a>,
+    source: Arc<dyn BrowserSource>,
+    tabs: Vec<String>,
+) -> Result<(RunBindings<'a>, Arc<BrowserRuntime>, Arc<BrowserScope>), BrowserError> {
+    let runtime = BrowserRuntime::new(source);
+    let scope = BrowserScope::new(runtime.clone(), TabAccess::Owned, tabs);
+    let mut review = BrowserBinding::new("review", scope.clone());
+    review.human_control = HumanControlPolicy {
+        max_wait: Some(Duration::from_secs(30)),
+        ..Default::default()
+    };
+    let catalog = BrowserCatalog::new(vec![review], Some("review".into()))?;
+    Ok((bindings.with_browsers(catalog), runtime, scope))
+}
 ```
 
-```mermaid The handle carries input. Polling the session drives the run to its terminal result.
-flowchart TD
-    H[LiveHandle] --> S[LiveSession]
-    S --> R[Run result]
-    S --> D[Desktop overlays]
+Start with `browser_tabs` and `browser_observe`, then act with an element from the selected tab's current observation. Give each session an isolation boundary appropriate to the service, and keep browser scope and desktop grants separate. Retain the returned `Arc<BrowserScope>`. At session retirement, call `scope.close().await` to close owned tabs. On failure keep the handle and retry cleanup.
+
+For a remote browser, combine `browser` and `envd-client`. Adapt the authorized Device's browser slot using `EnvdBrowserSource::new`; the source opens the CDP tunnel on demand. For human assistance, wait for `runtime.takeover().await` to drain existing actions before granting viewer input. Revoke viewer input before calling `handback()`, then observe the page again. A tool may set `wait_for_handback: true` when the binding permits a bounded wait.
+
+```rust
+use owlagent::{
+    envd_client::tunnel::BrowserSlot,
+    harness::browser::{BrowserError, BrowserRuntime, BrowserSource, EnvdBrowserSource},
+};
+use std::{future::Future, sync::Arc};
+
+fn envd_browser(slot: BrowserSlot) -> Arc<dyn BrowserSource> {
+    Arc::new(EnvdBrowserSource::new(slot, None))
+}
+
+async fn handoff(
+    runtime: &BrowserRuntime,
+    viewer_session: impl Future<Output = ()>,
+) -> Result<(), BrowserError> {
+    runtime.takeover().await?;
+    // This Host callback grants input, waits for the user, and revokes input.
+    viewer_session.await;
+    runtime.handback()
+}
 ```
 
-A queued frame is not a delivery receipt. For continuous input, pass the handle to an input task while `collect()` drives the session to a terminal result or `StreamTruncated`. Host-pushed images support guidance only. Control uses the same atomic tools. Register `ComputerCapability`, select `DesktopMode::Control`, and bind `native_share(share, grant)` with separate observation and input grants. Pointer calls use `normalized_1000` coordinates and can set `observation_id: "live"` to use the native share's confirmed frame for that response. Guide exposes reads and overlays. The former `computer_batch` tool has been removed.
+## Use atomic Computer tools
 
-An unknown or partial input effect or unconfirmed input cleanup freezes new input in the current session. Once the host has checked the original operation and released any held inputs, call `desktop.reconcile_input()` and `desktop.resume_control()`. For pointer input with `observation_id: "live"`, wait for a new shared frame to be delivered in the current control epoch. Alternatively, call `computer_observe` again in that epoch and use the observation ID it returns. Loss of the original execution owner ends the session; do not replay the operation.
+Register `ComputerCapability` and bind a [mount catalog](./environments) with `with_mounts`. The provider's negotiated capabilities, the mount ceiling, and current grants determine the available tools. A Run can expose just desktop tools. In a catalog with several visible mounts and no default, choose the alias before requesting an observation.
 
-With `stream-protocol`, project an `OverlaySnapshot` as the `owlagent.desktop.overlay` custom event in [AG-UI](./stream-and-display).
+| Task               | Tools and workflow                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Inspect or capture | `computer_describe` identifies the desktop, `computer_observe` captures it, and `computer_zoom` inspects an area of an observation.                           |
+| Pointer actions    | `computer_click`, `computer_move`, `computer_drag`, `computer_scroll` consume a current `observation_id`. Ordinary desktop coordinates use pixels by default. |
+| Keyboard           | `computer_type_text` and `computer_press_keys` use the selected mount's input grant.                                                                          |
+| Clipboard          | `computer_read_clipboard` and `computer_write_clipboard` use distinct grants.                                                                                 |
+| Accessibility      | `computer_accessibility_*` reads the native accessibility tree; `computer_ax`, `computer_uia`, and `computer_atspi` expose platform actions where supported.  |
 
-## Use the desktop from CodeAct
+For a click, first call `computer_observe` and identify the target in the image. Use its `observation_id` and pixel coordinates for `computer_click`. If the window or display geometry changes, capture a new observation before acting. For accessibility mutations, set `readback: true` and grant the corresponding inspect action when you need to confirm the visible change.
 
-With `codeact` enabled, register `CodeActCapability` and bind a host runtime. In the host's `CodeActSession::evaluate` implementation, `CodeActRequest.callbacks` provides the Rust interface `CodeActCallbacks::call`. Scripts invoke a host-exposed entry point that forwards permitted atomic `computer_*` calls to that interface. The same mount grants, approvals, and Live control rules apply. The script receives bounded structured results and screenshot references; the model may receive screenshots while pixel bytes stay out of the script. Pause or barge-in revokes queued calls, and the original execution owner settles calls already sent.
+### Recover a remote desktop operation
+
+`EnvdEnvironmentSource` opens the authorized EIP v1 Device and Session. If a carrier disconnects after dispatch, reattach the original Session using the original recovery evidence and `Acquire::Exact`, then query that operation on the original source. Use the returned receipt to decide what follow-up is safe. After independently completing and confirming native input cleanup, acknowledge the terminal receipt to retire the lookup record.
+
+```rust
+use owlagent::harness::environment::{Result, envd::EnvdEnvironmentSource};
+use owlagent::{
+    core::OperationId,
+    envd_client::{protocol::Receipt, session::ReadySession},
+};
+
+async fn lookup(
+    source: &EnvdEnvironmentSource,
+    session: &ReadySession,
+    operation: &OperationId,
+) -> Result<Receipt> {
+    source.reconcile_computer_receipt(session, operation).await
+}
+fn retire_after_verified_cleanup(
+    source: &EnvdEnvironmentSource,
+    session: &ReadySession,
+    terminal: &Receipt,
+) -> Result<()> {
+    source.acknowledge_computer_cleanup(session, terminal)
+}
+```
+
+## Drive a live voice and desktop session
+
+Bind `OpenAiRealtime` to an authorized WebSocket endpoint and duplex model profile. Call `agent.live(input, live_model)` to start building a Run. Add `.desktop(config)` to share a desktop, then `.host(bindings)`. For voice alone, use `.host(bindings)` directly. Keep polling the `LiveSession` in one task while another task uses a cloned `LiveHandle` for microphone input, frame pushes, interruptions, and close.
+
+| Mode                   | Setup                                                                     | What the user gets                                                                |
+| ---------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `DesktopMode::Guide`   | Host-pushed JPEG or an authorized native share; frames are optional       | Visual guidance and overlays; native reads depend on the share's grants           |
+| `DesktopMode::Control` | `ComputerCapability` plus `native_share(DesktopShare, Arc<DesktopGrant>)` | Native control with a separate per-action input grant and verified frame geometry |
+
+A `DesktopShare` names the exact mount incarnation and display. The grant covers that share and one action at a time. To push JPEG from your own capture pipeline, call `offer_frame` with its actual dimensions. `true` means the frame queued locally; for Control use a delivered native observation as the coordinate basis.
+
+```rust
+use bytes::Bytes;
+use owlagent::harness::{
+    realtime::{DesktopError, LiveDesktopConfig, LiveHandle, LiveSession},
+    run::StreamTruncated,
+};
+use owlagent::model::realtime::RealtimeInput;
+use owlagent::{Agent, OpenAiRealtime, RunBindings, RunInput, RunResult, SafeFailure};
+use std::sync::Arc;
+
+fn start_session(
+    agent: &Agent,
+    bindings: RunBindings<'_>,
+    input: RunInput,
+    model: Arc<OpenAiRealtime>,
+    config: LiveDesktopConfig,
+) -> (LiveSession<String>, LiveHandle) {
+    let session = agent.live(input, model).desktop(config).host(bindings);
+    let handle = session.handle();
+    (session, handle)
+}
+async fn drive(session: LiveSession<String>) -> Result<RunResult<String>, StreamTruncated> {
+    session.collect().await
+}
+async fn utterance(handle: &LiveHandle, pcm16: Bytes) -> Result<(), SafeFailure> {
+    handle.send(RealtimeInput::Audio(pcm16)).await?;
+    handle.send(RealtimeInput::Commit).await?;
+    handle.create_response().await?;
+    Ok(())
+}
+fn offer_preview(
+    handle: &LiveHandle,
+    jpeg: Bytes,
+    width: u32,
+    height: u32,
+) -> Result<bool, DesktopError> {
+    handle.desktop().map_or(Ok(false), |desktop| {
+        desktop.offer_frame(jpeg, width, height)
+    })
+}
+```
+
+Encode each audio chunk as little-endian mono PCM16 at 24 kHz; send `Commit` when the speaker finishes the turn and then call `create_response`. Stream output events when you need to render audio or transcripts. Call `handle.close()` on session exit and keep polling until you get the terminal result. With `stream-protocol`, render `owlagent.desktop.overlay` updates through [AG-UI](./stream-and-display).
+
+Use `normalized_1000` coordinates for Live Control. `observation_id: "live"` selects the confirmed native frame captured for that response. If input cleanup becomes uncertain, the session pauses new input. Confirm the original operation and release held inputs, then call `reconcile_input()` and `resume_control()` on the `DesktopController`. Wait for a new delivered native frame in that control epoch, or request a fresh `computer_observe`. If the original execution owner is gone, end the session and establish a new authorized share.
+
+## Offer a desktop callback to CodeAct
+
+If a task needs several observations or small actions from a script, register `CodeActCapability::new([CodeActRunner::Inline])` and attach the interpreter with `with_codeact_runtime`. The interpreter exposes a narrow Host entry point that uses `CodeActRequest.callbacks`. Call the same atomic tools and return their structured results or screenshot references to the script. The Harness applies the same mount, review, and Live control checks; the runtime handles its own sandbox limits and teardown.
+
+```rust
+use owlagent::{SafeFailure, harness::capability::codeact::CodeActRequest};
+
+async fn observe_in_script(request: &CodeActRequest) -> Result<serde_json::Value, SafeFailure> {
+    request
+        .callbacks
+        .call("computer_observe".into(), serde_json::json!({}))
+        .await
+}
+```

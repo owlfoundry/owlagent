@@ -1,102 +1,117 @@
 ---
-title: Get started with OwlAgent
-description: Run a Rust agent offline with TestModel, switch to OpenAI, then bind tenant-specific authority with RunBindings.
+title: Get started with the OwlAgent Rust SDK
+description: Run a Rust agent offline, connect one of four provider APIs, and call your first typed tool.
 ---
 
 # Getting started
 
-Start with a fixed reply, then switch to a provider. Both examples use `EmbeddedHost` inside your Rust process.
+Start with a fixed reply, switch to a live model, then let the model call Rust code. The same `Agent` runs inside your process in all three steps.
 
 ## Run your first agent
 
-Create a project with stable Rust. The `testing` feature supplies an offline model, so you can run this example without an API key:
+**60-second offline path.** Create a binary with stable Rust. Cargo downloads the dependencies on the first build; the example runs locally with no API key.
 
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent@0.2 --no-default-features --features testing
+cargo add owlagent@0.2 --features testing
 cargo add tokio --features rt,macros
 ```
 
 Replace `src/main.rs` with this program:
 
 ```rust
-use owlagent::{
-    Agent, EmbeddedHost, ModelBinding,
-    model::{EgressPolicy, testing::TestModel},
-};
+use owlagent::{Agent, EmbeddedHost, ModelBinding};
+use owlagent::model::{EgressPolicy, testing::TestModel};
 use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = "Hello from OwlAgent";
     let model = TestModel::new()
-        .custom_output("Hello from OwlAgent".into());
-    let host = EmbeddedHost::new(ModelBinding::new(
-        Arc::new(model), EgressPolicy::LocalOnly,
-    ));
+        .custom_output(text.into());
+    let binding = ModelBinding::new(
+        Arc::new(model),
+        EgressPolicy::LocalOnly,
+    );
+    let host = EmbeddedHost::new(binding);
 
     let agent = Agent::builder("hello")
         .build()?;
     let reply = agent.run("Say hello")
-        .embedded(host)
-        .await?
-        .into_output()?;
+        .embedded(host).await?.into_output()?;
     println!("{reply}");
     Ok(())
 }
 ```
 
-Run `cargo run`. It prints `Hello from OwlAgent`. `TestModel` returns fixed text. To inspect the requests a model receives, see [Models and testing](./models-and-testing).
+Run `cargo run`. The terminal prints `Hello from OwlAgent`. `TestModel` supplies the fixed answer; `EmbeddedHost` assigns a fresh run identity. `into_output()` extracts the completed `String`.
 
 ## Connect a provider
 
-In a fresh CLI project, install the base crate and Tokio without `testing`. Set `OPENAI_API_KEY` in your environment:
+Set the key for one provider in your shell and set `MODEL_ID` to a model available to that account. Replace `src/main.rs` with this CLI. Choose the API with the first argument:
 
-```bash
-cargo add owlagent@0.2 --no-default-features
-cargo add tokio --features rt,macros
-```
+| Argument    | API                     | Environment         |
+| ----------- | ----------------------- | ------------------- |
+| `responses` | OpenAI Responses        | `OPENAI_API_KEY`    |
+| `chat`      | OpenAI Chat Completions | `OPENAI_API_KEY`    |
+| `anthropic` | Anthropic Messages      | `ANTHROPIC_API_KEY` |
+| `google`    | Google GenerateContent  | `GEMINI_API_KEY`    |
 
 ```rust
-use owlagent::{Agent, EmbeddedHost, OpenAiResponses};
+use owlagent::{AnthropicMessages, GoogleGenerateContent,
+    OpenAiChatCompletions, OpenAiResponses};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = OpenAiResponses::from_env("gpt-5.4")?;
-    let host = EmbeddedHost::new(model.into_binding());
-    let agent = Agent::builder("hello").build()?;
-    let prompt = std::env::args().nth(1).ok_or("pass a prompt")?;
-    let reply = agent.run(prompt).embedded(host).await?.into_output()?;
-    println!("{reply}");
+    let mut args = std::env::args().skip(1);
+    let id = std::env::var("MODEL_ID")?;
+    let model = match args.next().as_deref() {
+        Some("responses") => OpenAiResponses::from_env(id)?.into_binding(),
+        Some("chat") => OpenAiChatCompletions::from_env(id)?.into_binding(),
+        Some("anthropic") => AnthropicMessages::from_env(id)?.into_binding(),
+        Some("google") => GoogleGenerateContent::from_env(id)?.into_binding(),
+        _ => return Err("choose responses, chat, anthropic or google".into()),
+    };
+    let prompt = args.next().ok_or("pass a prompt")?;
+    let agent = owlagent::Agent::builder("hello").build()?;
+    let result = agent.run(prompt).embedded(model).await?;
+    println!("{}", result.into_output()?);
     Ok(())
 }
 ```
 
-Save the program in `src/main.rs` and run `cargo run -- "Say hello"`. This sends a potentially billable request to the official OpenAI HTTPS endpoint. `into_binding()` derives the egress policy from that endpoint. Other adapters include `AnthropicMessages::from_env` (`ANTHROPIC_API_KEY`) and `GoogleGenerateContent::from_env` (`GEMINI_API_KEY`).
+Run `cargo run -- responses "Say hello"`, substituting your API choice. `from_env` reads credentials and `into_binding()` pairs the adapter with its outbound network policy. The live program uses the base crate; keep `testing` for offline fixtures.
 
-`EmbeddedHost` automatically grants only statically registered local tools and rejects private model connections. Tool closures run with your process privileges. Register only code you trust. See [typed tools and structured output](./tools-and-connectors).
+`.embedded(model)` uses the default embedded host. To supply a price catalog or a cancellation token, pass `EmbeddedHost::new(model).with_cost_catalog(catalog)` or `EmbeddedHost::new(model).with_cancellation(cancel)` instead.
 
-## Supply your own host
+## Add your first tool
 
-A multi-tenant service can share one `Agent`. For each request, take the identity, model, and authorization callback from the authenticated tenant context and supply a cancellation token for that run:
+Choose a model that supports function calls. Run these commands, then replace the `let agent = ...;` line in the CLI with `let agent = calculator()?;` and append this function to the file.
+
+```bash
+cargo add serde --features derive
+cargo add schemars@1
+```
 
 ```rust
-use owlagent::{Agent, ModelBinding, RunBindings, CancellationToken};
-use owlagent::harness::run::{RunAuthority, RunIdentity};
-use std::sync::Arc;
+fn calculator() -> Result<owlagent::Agent, owlagent::BuildError> {
+    #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+    struct Pair { left: i32, right: i32 }
 
-async fn answer(
-    agent: &Agent,
-    prompt: &str,
-    identity: RunIdentity,
-    model: ModelBinding<'_>,
-    authority: Arc<RunAuthority>,
-    cancel: CancellationToken,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let bindings = RunBindings::new(identity, model, authority, cancel);
-    let result = agent.run(prompt).host(bindings).await?;
-    Ok(result.into_output()?)
+    owlagent::Agent::builder("calculator")
+        .tool(owlagent::Tool::from_fn("add", "Add two integers", |p: Pair| async move {
+            eprintln!("add: {} + {}", p.left, p.right);
+            (i64::from(p.left) + i64::from(p.right)).to_string()
+        }))
+        .build()
 }
 ```
 
-`into_output()` extracts a completed value. To handle suspension, cancellation, or failure, retain the full result in `IntoOutputError`. See [Host runs and recovery](./host-runs) and [Architecture](./architecture).
+Run `cargo run -- responses "Call add with 19 and 23"`. Look for `add: 19 + 23` on stderr to verify the call. The SDK checks arguments against the schema derived from `Pair`, decodes them, then passes the tool result back to the model for its answer.
+
+## Choose a path
+
+- [Core concepts](./core-concepts) explains what to reuse and what to bind for each run.
+- [Agents and outputs](./agents-and-outputs) turns a model answer into a Rust struct.
+- Build a [local coding assistant](./app-cli-agent) or a [multi-tenant backend](./app-hosted-service).

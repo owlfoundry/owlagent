@@ -1,97 +1,187 @@
 ---
-title: CDP 浏览器、计算机操作与实时桌面
-description: 绑定限定范围的浏览器、授权人工接管，并将双工实时桌面会话接入展示链路。
+title: 嵌入有范围的浏览器工具、桌面控制与实时语音
+description: 为 OwlAgent 连接浏览器标签页和挂载桌面，从 Rust 宿主驱动双工会话。
 ---
 
-# 浏览器、计算机操作与实时桌面
+# 浏览器、Computer Use 和实时桌面
 
-操作 CDP 页面需要 `browser` 和宿主管理的 `Arc<BrowserScope>`。双工会话需要 `realtime` 和 `Arc<OpenAiRealtime>`。浏览器和桌面分别授权；仅提供桌面引导时无需原生桌面挂载。
+页面内操作使用浏览器工具，原生桌面操作使用 Computer Use。用户希望一边分享屏幕、一边和智能体语音交流时，再接入实时会话。CDP 需要 `browser`，Envd 执行源需要 `envd-client`，语音和实时桌面需要 `realtime`，脚本回调才需要 `codeact`。宿主选择目标和授权，Harness 在每次工具调用时应用这些限制。
 
-## 限定浏览器范围
+## 绑定获准的浏览器标签页
 
-构建智能体时注册 `BrowserCapability`。宿主管理网络隔离、可访问的标签页、文件权限和人工接管策略，再将浏览器键绑定到授权范围：
+`BrowserRuntime` 管理由宿主提供的 CDP 连接来源。`BrowserScope` 指定智能体能使用哪些标签页，以及如何管理它们的生命周期。通过 `BrowserBinding` 把范围绑定到目录键。只有一个键时自动设为默认值；有多个绑定时可以指定默认值，或在调用中传 `browser` 参数。
 
-```rust
-use owlagent::harness::browser::{BrowserBinding, BrowserCatalog};
-
-let catalog = BrowserCatalog::new(
-    vec![BrowserBinding::new("review", scope)],
-    Some("review".into()),
-)?;
-let bindings = bindings.with_browsers(catalog);
-```
-
-只有一个浏览器时会自动选中它。多个浏览器需配置默认项或显式传入浏览器键。远程连接同时启用 `envd-client` 和 `browser`，通过 [EnvdBrowserSource::new](./features) 适配已获准的 `a13n.cdp.v1` 隧道，权限范围限定在原 Device。
-
-::: warning 人工接管
-接管期间停止操作，等用户交还控制权后重新观察页面。接管前的元素和截图引用可能已失效。
-:::
-
-## 注册原子计算机工具
-
-构建智能体时注册 `ComputerCapability`，再通过 `RunBindings::with_mounts` 绑定宿主管理的挂载目录。工具列表取决于挂载提供的能力和当前授权。
-
-如果普通 Run 只注册了 `ComputerCapability`，且有多个可见挂载但未设置默认挂载，宿主会在模型上下文中提供这些挂载的别名；发现桌面无需注册文件或命令工具。
+下面把一组获准标签页绑定到 `review` 浏览器，并允许工具在人工接管期间限时等待。给要使用该绑定的智能体注册浏览器能力。
 
 ```rust
-use owlagent::{Agent, harness::environment::ComputerCapability};
-
-let agent = Agent::builder("desktop")
-    .capability(ComputerCapability::default())
-    .build()?;
-```
-
-| 用途       | 工具                                                                  |
-| ---------- | --------------------------------------------------------------------- |
-| 检查桌面   | `computer_describe`、`computer_observe`、`computer_zoom`              |
-| 操作指针   | `computer_click`、`computer_move`、`computer_drag`、`computer_scroll` |
-| 操作键盘   | `computer_type_text`、`computer_press_keys`                           |
-| 读写剪贴板 | `computer_read_clipboard`、`computer_write_clipboard`                 |
-
-每次调用只执行一个操作。指针和缩放调用使用 `computer_observe` 返回的 `observation_id`；键盘和剪贴板通过挂载授权。普通运行默认使用像素坐标。无障碍工具提供读取接口 `computer_accessibility_*`，以及按原生后端区分的 `computer_ax`、`computer_uia` 和 `computer_atspi`。改动后的回读需要显式设置 `readback: true`，并持有当前检查权限。
-
-远程桌面启用 `envd-client`，以 `harness::environment::envd::Envd` 作为挂载源，并由宿主准备获授权的 EIP v1 Device、generation 和 Session。采集使用 EIP 图像或 ESF1 屏幕流；坐标根据原 Session 保留的观察记录解析。发送后断线时，由宿主精确重新附着原 Session，并用 `Envd::reconcile_computer_receipt` 查询原操作的回执。独立核实并释放仍按住的按键或按钮后，用终态回执调用 `Envd::acknowledge_computer_cleanup`，移除对应的查询记录。
-
-## 运行实时会话
-
-`LiveDesktopConfig::new(DesktopMode::Guide)` 只启用引导模式，不会自动共享画面，也不授予控制权。无需桌面功能时，向 `agent.live` 的最后一个参数传入 `None`。需要提供画面时，选择以下一种来源：
-
-- **原生共享：** 将 `native` 设为 `Some((share, grant))`。`DesktopShare` 指定获准的挂载和显示器，`Arc<DesktopGrant>` 检查观察权限。将 `frame` 设为 `None`。
-- **宿主推送：** 将 `native` 设为 `None`，通过 `frame` 传入 `Some((jpeg, w, h))`。`jpeg` 是 `bytes::Bytes`，宽高是与 JPEG 实际尺寸一致的 `u32`。
-
-```rust
-use owlagent::harness::realtime::{DesktopMode, LiveDesktopConfig, LiveHandle, LiveSession};
-
-let guide = LiveDesktopConfig::new(DesktopMode::Guide);
-let config = match native {
-    Some((share, grant)) => guide.native_share(share, grant),
-    None => guide,
+use owlagent::harness::{
+    browser::{
+        BrowserBinding, BrowserCatalog, BrowserError, BrowserRuntime, BrowserScope, BrowserSource,
+        HumanControlPolicy, TabAccess,
+    },
+    capability::browser::BrowserCapability,
 };
-let session: LiveSession<String> = agent
-    .live(input, live_model)
-    .desktop(config)
-    .host(bindings);
-let handle: LiveHandle = session.handle();
-if let (Some(desktop), Some((jpeg, w, h))) = (handle.desktop(), frame) {
-    let queued = desktop.offer_frame(jpeg, w, h)?;
-    println!("Frame queued: {queued}");
+use owlagent::{Agent, RunBindings};
+use std::{sync::Arc, time::Duration};
+
+fn browser_agent() -> Result<Agent, owlagent::BuildError> {
+    Agent::builder("browser-review")
+        .capability(BrowserCapability::default())
+        .build()
 }
-let result = session.collect().await?;
+
+fn bind_browser<'a>(
+    bindings: RunBindings<'a>,
+    source: Arc<dyn BrowserSource>,
+    tabs: Vec<String>,
+) -> Result<(RunBindings<'a>, Arc<BrowserRuntime>, Arc<BrowserScope>), BrowserError> {
+    let runtime = BrowserRuntime::new(source);
+    let scope = BrowserScope::new(runtime.clone(), TabAccess::Owned, tabs);
+    let mut review = BrowserBinding::new("review", scope.clone());
+    review.human_control = HumanControlPolicy {
+        max_wait: Some(Duration::from_secs(30)),
+        ..Default::default()
+    };
+    let catalog = BrowserCatalog::new(vec![review], Some("review".into()))?;
+    Ok((bindings.with_browsers(catalog), runtime, scope))
+}
 ```
 
-```mermaid 句柄负责输入，持续消费会话才能得到运行终态。
-flowchart TD
-    H[LiveHandle] --> S[LiveSession]
-    S --> R[运行结果]
-    S --> D[桌面标注]
+先调用 `browser_tabs` 和 `browser_observe`，再使用所选标签页最新观测中的元素引用执行操作。按服务要求隔离会话，并把浏览器范围与桌面授权分开管理。保存返回的 `Arc<BrowserScope>`，会话结束时调用 `scope.close().await` 关闭该范围拥有的标签页。清理失败时保留句柄并重试。
+
+远程浏览器同时启用 `browser` 和 `envd-client`。用 `EnvdBrowserSource::new` 适配已获准设备的浏览器槽，首次使用时才打开 CDP 隧道。需要人协助时，等待 `runtime.takeover().await` 清空在途操作，然后开放查看器输入。先撤销查看器输入，再调用 `handback()`，随后重新观察页面。绑定允许限时等待时，工具可设置 `wait_for_handback: true`。
+
+```rust
+use owlagent::{
+    envd_client::tunnel::BrowserSlot,
+    harness::browser::{BrowserError, BrowserRuntime, BrowserSource, EnvdBrowserSource},
+};
+use std::{future::Future, sync::Arc};
+
+fn envd_browser(slot: BrowserSlot) -> Arc<dyn BrowserSource> {
+    Arc::new(EnvdBrowserSource::new(slot, None))
+}
+
+async fn handoff(
+    runtime: &BrowserRuntime,
+    viewer_session: impl Future<Output = ()>,
+) -> Result<(), BrowserError> {
+    runtime.takeover().await?;
+    // 由宿主回调开放输入权限，等待用户完成操作，再撤销权限。
+    viewer_session.await;
+    runtime.handback()
+}
 ```
 
-入队成功不代表画面已经送达。持续推送时，把句柄交给输入任务，同时用 `collect()` 驱动会话直到得到终态结果或 `StreamTruncated`。宿主推送的图片仅供引导。Control 模式使用同一组原子工具。先注册 `ComputerCapability`，再用 `DesktopMode::Control` 和 `native_share(share, grant)`；分别批准观察和输入。指针调用使用 `normalized_1000` 坐标空间，并可用 `observation_id: "live"` 引用本轮已确认的原生共享画面。Guide 模式只开放读取和标注。旧版 `computer_batch` 已移除。
+## 使用原子桌面工具
 
-输入效果未知、部分执行或清理未确认时，当前会话会冻结新的输入。宿主核实原操作并确认已释放输入后，调用 `desktop.reconcile_input()`，再调用 `desktop.resume_control()`。指针操作如果使用 `observation_id: "live"`，需等待当前控制 epoch 的新共享画面送达。也可以在该 epoch 重新调用 `computer_observe`，使用它返回的观察 ID。失去原执行所有者时，会话终止，原操作不得重放。
+注册 `ComputerCapability`，用 `with_mounts` 绑定[挂载目录](./environments)。供应商协商出的能力、挂载上限和当前授权共同决定可用工具。一次运行可以只提供桌面工具。多个挂载可见但没有默认项时，先选别名再发起观测。
 
-启用 `stream-protocol` 后，可将 `OverlaySnapshot` 投影为 [AG-UI](./stream-and-display) 的 `owlagent.desktop.overlay` 自定义事件。
+| 操作       | 工具和使用方式                                                                                                              |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 检查或截图 | `computer_describe` 查看桌面，`computer_observe` 获取截图，`computer_zoom` 放大观测区域。                                   |
+| 指针操作   | `computer_click`、`computer_move`、`computer_drag`、`computer_scroll` 使用当前 `observation_id`。普通桌面默认使用像素坐标。 |
+| 键盘       | `computer_type_text` 和 `computer_press_keys` 使用选中挂载的输入授权。                                                      |
+| 剪贴板     | `computer_read_clipboard` 和 `computer_write_clipboard` 分别授权。                                                          |
+| 无障碍     | `computer_accessibility_*` 读取原生无障碍树；支持的平台可通过 `computer_ax`、`computer_uia`、`computer_atspi` 执行动作。    |
 
-## 在 CodeAct 中使用桌面
+点击前先调用 `computer_observe`，从图片识别目标，再用返回的 `observation_id` 和像素坐标调用 `computer_click`。窗口或显示几何发生变化时，先重新截图。需要确认无障碍操作带来的界面变化时，设置 `readback: true`，并授予相应的检查操作。
 
-启用 `codeact` 后，注册 `CodeActCapability` 并绑定宿主运行时。宿主实现 `CodeActSession::evaluate` 时，从 `CodeActRequest.callbacks` 获得 Rust 接口 `CodeActCallbacks::call`。脚本调用宿主暴露的入口，由入口通过该接口转发允许的 `computer_*` 原子工具调用。挂载授权、审批和 Live 控制规则保持一致。脚本获得有界的结构化结果和截图引用；模型可接收截图，脚本不读取图像字节。暂停或打断会撤销排队中的调用，已经发出的操作由原执行所有者完成结算。
+### 恢复远程桌面操作
+
+`EnvdEnvironmentSource` 打开获准的 EIP v1 设备与会话。派发后载体断开时，用原恢复证据和 `Acquire::Exact` 重连原会话，然后向原执行源查询该操作。根据得到的回执决定后续动作；独立完成并确认原生输入清理后，再确认终态回执并退役查询记录。
+
+```rust
+use owlagent::harness::environment::{Result, envd::EnvdEnvironmentSource};
+use owlagent::{
+    core::OperationId,
+    envd_client::{protocol::Receipt, session::ReadySession},
+};
+
+async fn lookup(
+    source: &EnvdEnvironmentSource,
+    session: &ReadySession,
+    operation: &OperationId,
+) -> Result<Receipt> {
+    source.reconcile_computer_receipt(session, operation).await
+}
+fn retire_after_verified_cleanup(
+    source: &EnvdEnvironmentSource,
+    session: &ReadySession,
+    terminal: &Receipt,
+) -> Result<()> {
+    source.acknowledge_computer_cleanup(session, terminal)
+}
+```
+
+## 驱动实时语音与桌面会话
+
+将 `OpenAiRealtime` 绑定到获准的 WebSocket 端点和双工模型配置。调用 `agent.live(input, live_model)` 开始构造运行；需要桌面时添加 `.desktop(config)`，最后使用 `.host(bindings)`。纯语音可直接进入 `.host(bindings)`。一个任务持续轮询 `LiveSession`，另一个任务持有克隆的 `LiveHandle`，负责麦克风输入、推帧、中断和关闭。
+
+| 模式                   | 配置                                                                            | 用户获得的体验                                   |
+| ---------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `DesktopMode::Guide`   | 宿主推送 JPEG 或使用获准的原生共享，也可暂不提供画面                            | 视觉引导及叠加层；能否读取原生桌面取决于共享权限 |
+| `DesktopMode::Control` | 注册 `ComputerCapability`，绑定 `native_share(DesktopShare, Arc<DesktopGrant>)` | 通过逐项输入授权和经过验证的显示几何执行原生控制 |
+
+`DesktopShare` 指向精确的挂载实例和显示设备。授权针对该共享上的单项操作。若从宿主自己的采集管线推送 JPEG，调用 `offer_frame` 时传入实际尺寸。返回 `true` 表示帧已进入本地队列；Control 模式应以已交付的原生观测为坐标依据。
+
+```rust
+use bytes::Bytes;
+use owlagent::harness::{
+    realtime::{DesktopError, LiveDesktopConfig, LiveHandle, LiveSession},
+    run::StreamTruncated,
+};
+use owlagent::model::realtime::RealtimeInput;
+use owlagent::{Agent, OpenAiRealtime, RunBindings, RunInput, RunResult, SafeFailure};
+use std::sync::Arc;
+
+fn start_session(
+    agent: &Agent,
+    bindings: RunBindings<'_>,
+    input: RunInput,
+    model: Arc<OpenAiRealtime>,
+    config: LiveDesktopConfig,
+) -> (LiveSession<String>, LiveHandle) {
+    let session = agent.live(input, model).desktop(config).host(bindings);
+    let handle = session.handle();
+    (session, handle)
+}
+async fn drive(session: LiveSession<String>) -> Result<RunResult<String>, StreamTruncated> {
+    session.collect().await
+}
+async fn utterance(handle: &LiveHandle, pcm16: Bytes) -> Result<(), SafeFailure> {
+    handle.send(RealtimeInput::Audio(pcm16)).await?;
+    handle.send(RealtimeInput::Commit).await?;
+    handle.create_response().await?;
+    Ok(())
+}
+fn offer_preview(
+    handle: &LiveHandle,
+    jpeg: Bytes,
+    width: u32,
+    height: u32,
+) -> Result<bool, DesktopError> {
+    handle.desktop().map_or(Ok(false), |desktop| {
+        desktop.offer_frame(jpeg, width, height)
+    })
+}
+```
+
+音频块采用 24 kHz 单声道、小端 PCM16。用户一句话结束时发送 `Commit`，再调用 `create_response`。播放音频和呈现转写时应消费输出事件。用户退出时调用 `handle.close()`，继续轮询到终态。启用 `stream-protocol` 后，可通过 [AG-UI](./stream-and-display) 渲染 `owlagent.desktop.overlay` 更新。
+
+Live Control 使用 `normalized_1000` 坐标。`observation_id: "live"` 选中当前响应使用的已确认原生帧。输入清理结果不明确时，会话暂停接纳新输入。确认原操作并释放仍按住的输入后，通过 `DesktopController` 调用 `reconcile_input()` 与 `resume_control()`。等待当前控制 epoch 中新的原生帧交付，或重新调用 `computer_observe`。如果原执行方已丢失，结束会话并重新建立获准的共享。
+
+## 给 CodeAct 提供桌面回调
+
+任务需要在脚本中组合少量观测或操作时，注册 `CodeActCapability::new([CodeActRunner::Inline])`，再通过 `with_codeact_runtime` 绑定解释器。解释器提供一个受限的宿主入口，通过 `CodeActRequest.callbacks` 调用同一套原子工具，并把结构化结果或截图引用交给脚本。Harness 沿用挂载、审查和实时控制检查；运行时负责沙箱限额与退出清理。
+
+```rust
+use owlagent::{SafeFailure, harness::capability::codeact::CodeActRequest};
+
+async fn observe_in_script(request: &CodeActRequest) -> Result<serde_json::Value, SafeFailure> {
+    request
+        .callbacks
+        .call("computer_observe".into(), serde_json::json!({}))
+        .await
+}
+```
