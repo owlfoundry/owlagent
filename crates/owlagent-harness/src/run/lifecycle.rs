@@ -207,10 +207,9 @@ impl BindPlan {
         )?;
         #[cfg(feature = "browser")]
         {
-            let needs_browsers = core
-                .capabilities
-                .iter()
-                .any(|owner| owner.requirements.browsers.declared());
+            let needs_browsers = core.capabilities.iter().any(|owner| {
+                owner.requirements.browsers == crate::capability::BrowserRequirement::Required
+            });
             match (needs_browsers, bindings.browsers.as_ref()) {
                 (true, None) => {
                     return Err(binding_failure(
@@ -235,7 +234,8 @@ impl BindPlan {
                 _ => (),
             }
         }
-        let model = bindings.model.resolve(
+        let model = super::bindings::resolve_model(
+            bindings.model,
             &bindings.identity,
             &configuration,
             configuration.model().clone(),
@@ -247,7 +247,8 @@ impl BindPlan {
             .into_iter()
             .map(|(kind, binding)| {
                 let selector = binding.model.default_selector();
-                let reader = binding.model.resolve(
+                let reader = super::bindings::resolve_model(
+                    binding.model,
                     &bindings.identity,
                     &configuration,
                     selector,
@@ -745,6 +746,7 @@ impl EnteredRun {
         let mut candidates: Vec<_> = core
             .tools
             .iter()
+            .filter(|tool| !live.execution.static_local_only || tool.is_embedded_local())
             .cloned()
             .map(|tool| Candidate {
                 tool,
@@ -754,6 +756,9 @@ impl EnteredRun {
                 grant_declared: true,
             })
             .collect();
+        if live.execution.static_local_only {
+            return Ok(candidates);
+        }
         for bound in &mut self.0.owners {
             let owner = &core.capabilities[bound.index];
             let context = AgentContext {

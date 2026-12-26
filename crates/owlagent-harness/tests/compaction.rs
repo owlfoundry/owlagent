@@ -18,7 +18,7 @@ use owlagent_core::{
     RequestPart, ResponseId, ResponsePart, ResponseStatus, SafeFailure, ThreadId,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, HarnessRunEvent, RunInput,
     capability::{
         CapabilityState, MemoryAccess, Namespace,
         file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
@@ -31,7 +31,7 @@ use owlagent_harness::{
     run::{
         CompactionBinding, ContextContribution, ContextRetention, EgressPolicy, HarnessObservation,
         HostConfiguration, InstructionBlock, InstructionPlacement, ModelBinding, PatchStatus,
-        RequestContext, RunBindings, RunDisposition, RunOverrides,
+        RequestContext, RunBindings, RunDisposition,
     },
     testing::{CutFault, TestExecution, TestHost, TestReporting},
 };
@@ -54,7 +54,7 @@ use owlagent_storage::{
 use serde_json::json;
 
 fn agent() -> Agent<(), String> {
-    HarnessBuilder::new("compaction")
+    AgentBuilder::new("compaction")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
@@ -187,10 +187,10 @@ fn replacement(text: &str) -> CompactionReplacement {
 async fn applied_compaction_cannot_relabel_an_unsupported_memory_namespace() {
     let capability = Arc::new(FileMemoryCapability::default());
     let owner = capability.owner().clone();
-    let memory_agent = HarnessBuilder::new("compaction")
+    let memory_agent = AgentBuilder::new("compaction")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
-        .capability(capability)
+        .capability_arc(capability)
         .build()
         .unwrap();
 
@@ -248,10 +248,7 @@ async fn applied_compaction_cannot_relabel_an_unsupported_memory_namespace() {
         } else {
             (agent(), bindings)
         };
-        let run = agent
-            .run_from((), restore, bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let run = agent.resume(restore).host(bindings).await.unwrap();
         if version == 1 || !active {
             assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
             assert_eq!(model.received().len(), 1);
@@ -366,12 +363,10 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
         let previously_installed = (index > 0).then(|| cut.state().history.messages.clone());
         let mut request = request(cut.clone(), &format!("new suffix {index}"));
         request.compaction = Some(Arc::new(delivered));
-        let mut stream = agent().stream_from(
-            (),
-            request,
-            host.successor_bindings(&cut).unwrap().0,
-            RunOverrides::default(),
-        );
+        let mut stream = agent()
+            .resume(request)
+            .host(host.successor_bindings(&cut).unwrap().0)
+            .stream();
         let mut dispositions = Vec::new();
         while let Some(event) = stream.next().await {
             match event {
@@ -431,12 +426,8 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
         );
     }
     let restored = agent()
-        .run_from(
-            (),
-            request(cut.clone(), "first task"),
-            host.successor_bindings(&cut).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(request(cut.clone(), "first task"))
+        .host(host.successor_bindings(&cut).unwrap().0)
         .await
         .unwrap();
     assert!(matches!(
@@ -580,12 +571,10 @@ async fn changed_prefix_is_stale_without_partial_replacement() {
         ));
         let mut restore_request = request(changed.clone(), "latest");
         restore_request.compaction = Some(Arc::new(patch));
-        let mut stream = agent().stream_from(
-            (),
-            restore_request,
-            host.successor_bindings(&changed).unwrap().0,
-            RunOverrides::default(),
-        );
+        let mut stream = agent()
+            .resume(restore_request)
+            .host(host.successor_bindings(&changed).unwrap().0)
+            .stream();
         let mut rejected_as_stale = false;
         while let Some(event) = stream.next().await {
             match event {
@@ -639,15 +628,15 @@ async fn summary_uses_separate_admission_usage_and_observation_without_reply_tex
     let host = TestHost::new(model.clone());
     let (state, manifest) = fixture_state("summary", None);
     let cut = publish(&host, state, manifest).await;
-    let stream = agent().stream_from(
-        (),
-        request(cut.clone(), "latest"),
-        host.successor_bindings(&cut)
-            .unwrap()
-            .0
-            .with_compaction(summary()),
-        RunOverrides::default(),
-    );
+    let stream = agent()
+        .resume(request(cut.clone(), "latest"))
+        .host(
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .with_compaction(summary()),
+        )
+        .stream();
     let consumer = tokio::spawn(StreamExt::collect::<Vec<_>>(stream));
     pause.arrived().await.unwrap();
     // The initial Ready cut is acknowledged; lose the acknowledgement on the cut with the patch.
@@ -735,14 +724,12 @@ async fn double_native_overflow_consumes_one_durable_loss_allowance_across_takeo
     let (state, manifest) = fixture_state("loss", None);
     let cut = publish(&host, state, manifest).await;
     let result = agent()
-        .run_from(
-            (),
-            request(cut.clone(), "latest"),
+        .resume(request(cut.clone(), "latest"))
+        .host(
             host.successor_bindings(&cut)
                 .unwrap()
                 .0
                 .with_compaction(summary()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -771,14 +758,12 @@ async fn double_native_overflow_consumes_one_durable_loss_allowance_across_takeo
                 == Some(recovery)
     }));
     let result = agent()
-        .run_from(
-            (),
-            request(taken.clone(), "takeover"),
+        .resume(request(taken.clone(), "takeover"))
+        .host(
             host.successor_bindings(&taken)
                 .unwrap()
                 .0
                 .with_compaction(summary()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -823,12 +808,8 @@ async fn summary_configuration_requires_both_distinct_admission_and_delta_report
     );
     for binding in [plain, no_check] {
         let failed = agent()
-            .run(
-                (),
-                input("required"),
-                binding.with_compaction(summary()),
-                RunOverrides::default(),
-            )
+            .run(input("required"))
+            .host(binding.with_compaction(summary()))
             .await
             .unwrap();
         assert!(
@@ -989,15 +970,13 @@ async fn input_count_repairs_once_in_the_same_attempt_without_summary_or_reproje
             ..Default::default()
         };
         let result = agent()
-            .run(
-                (),
-                input("latest"),
+            .run(input("latest"))
+            .host(
                 host.bindings()
                     .0
                     .with_request_context(context)
                     .with_compaction(summary())
-                    .with_host_configuration(HostConfiguration::default()),
-                RunOverrides::default(),
+                    .replace_host_configuration(HostConfiguration::default()),
             )
             .await
             .unwrap();
@@ -1223,12 +1202,11 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
                 }
             }),
         );
-        let run = tokio::spawn(agent().run_from(
-            (),
-            request(source.clone(), "latest"),
-            bindings,
-            RunOverrides::default(),
-        ));
+        let run = tokio::spawn(
+            agent()
+                .resume(request(source.clone(), "latest"))
+                .host(bindings),
+        );
         pause.arrived().await.unwrap();
         if case != "authority" {
             ordering
@@ -1256,14 +1234,12 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
         let patch_id = context.deferred.as_ref().unwrap().patch_id.clone();
         if case == "settled" {
             let blocked = agent()
-                .run_from(
-                    (),
-                    RestoreRequest::new(deferred.clone()),
+                .resume(RestoreRequest::new(deferred.clone()))
+                .host(
                     host.successor_bindings(&deferred)
                         .unwrap()
                         .0
                         .with_thread_ordering(ordering),
-                    RunOverrides::default(),
                 )
                 .await
                 .unwrap();
@@ -1319,15 +1295,13 @@ async fn a_runner_that_acquires_the_covered_catalog_during_summary_defers_the_sa
             .unwrap();
         settled.register_catalog_dependency(dependency);
         let resumed = agent()
-            .run_from(
-                (),
-                request(deferred.clone(), "later"),
+            .resume(request(deferred.clone(), "later"))
+            .host(
                 host.successor_bindings(&deferred)
                     .unwrap()
                     .0
                     .with_compaction(config)
                     .with_thread_ordering(settled),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -1411,15 +1385,13 @@ async fn summary_reporting_failure_cannot_publish_or_spend_loss_allowance() {
     let (state, manifest) = fixture_state("report-failed", None);
     let cut = publish(&host, state, manifest).await;
     let failed = agent()
-        .run_from(
-            (),
-            request(cut.clone(), "latest"),
+        .resume(request(cut.clone(), "latest"))
+        .host(
             host.successor_bindings(&cut)
                 .unwrap()
                 .0
                 .with_compaction(summary())
                 .with_usage_delta_reporter(Arc::new(RejectSummaryReport)),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -1455,12 +1427,11 @@ async fn cancelled_or_timed_out_summary_cannot_open_the_loss_allowance() {
             }),
             ..Default::default()
         };
-        let run = tokio::spawn(agent().run_from(
-            (),
-            request(source, "latest"),
-            bindings.with_compaction(config),
-            RunOverrides::default(),
-        ));
+        let run = tokio::spawn(
+            agent()
+                .resume(request(source, "latest"))
+                .host(bindings.with_compaction(config)),
+        );
         pause.arrived().await.unwrap();
         if cancel_summary {
             cancel.cancel();
@@ -1522,13 +1493,11 @@ async fn summary_admission_refusal_does_not_dispatch_or_apply_a_patch() {
         let source = publish(&host, state, manifest).await;
         let (bindings, _) = host.successor_bindings(&source).unwrap();
         let result = agent()
-            .run_from(
-                (),
-                request(source, "latest"),
+            .resume(request(source, "latest"))
+            .host(
                 bindings
                     .with_model_call_check(Arc::new(RejectSummaryAdmission(host.clone(), reason)))
                     .with_compaction(summary()),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -1559,14 +1528,12 @@ async fn accepted_primary_closes_one_recovery_decision_and_allows_a_new_one() {
     let mut cut = publish(&host, state, manifest).await;
     for latest in ["first overflow", "second overflow"] {
         let result = agent()
-            .run_from(
-                (),
-                request(cut.clone(), latest),
+            .resume(request(cut.clone(), latest))
+            .host(
                 host.successor_bindings(&cut)
                     .unwrap()
                     .0
                     .with_compaction(summary()),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -1605,12 +1572,8 @@ async fn a_local_budget_estimate_cannot_unlock_lossy_compaction() {
             ..Default::default()
         });
     let result = agent()
-        .run_from(
-            (),
-            request(cut, "required latest"),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(request(cut, "required latest"))
+        .host(bindings)
         .await
         .unwrap();
     assert!(
@@ -1740,12 +1703,11 @@ async fn check_responses_trim(
         })),
         ..Default::default()
     };
-    let result = Box::pin(agent().run(
-        (),
-        input("trim"),
-        host.bindings().0.with_request_context(binding),
-        RunOverrides::default(),
-    ))
+    let result = Box::pin(
+        agent()
+            .run(input("trim"))
+            .host(host.bindings().0.with_request_context(binding)),
+    )
     .await
     .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -1797,12 +1759,8 @@ async fn patch_receipts_record_the_installation_frontier_for_each_suffix() {
         let mut restore = request(cut.clone(), "new input");
         restore.compaction = Some(patch.clone());
         let result = agent()
-            .run_from(
-                (),
-                restore,
-                host.successor_bindings(&cut).unwrap().0,
-                RunOverrides::default(),
-            )
+            .resume(restore)
+            .host(host.successor_bindings(&cut).unwrap().0)
             .await
             .unwrap();
         assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -1854,7 +1812,7 @@ async fn one_semantic_input_survives_compaction_between_complete_tool_batches() 
     ]));
     let host =
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
-    let agent = HarnessBuilder::new("compact-tool-rounds")
+    let agent = AgentBuilder::new("compact-tool-rounds")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(Tool::standalone(
@@ -1868,12 +1826,8 @@ async fn one_semantic_input_survives_compaction_between_complete_tool_batches() 
         .unwrap();
     let semantic = input("semantic-once");
     let result = agent
-        .run(
-            (),
-            semantic.clone(),
-            host.bindings().0.with_compaction(summary()),
-            RunOverrides::default(),
-        )
+        .run(semantic.clone())
+        .host(host.bindings().0.with_compaction(summary()))
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -1993,12 +1947,8 @@ async fn fresh_suppression_covers_primary_summary_and_recovery_without_erasing_a
         }),
     );
     let result = agent()
-        .run_from(
-            (),
-            request(cut.clone(), "next"),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(request(cut.clone(), "next"))
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -2041,12 +1991,10 @@ async fn window_recovery_includes_queued_steering_accepted_during_summary() {
         .0
         .with_compaction(summary());
     let writer = bindings.identity().clone();
-    let stream = agent().stream_from(
-        (),
-        request(source, "latest"),
-        bindings,
-        RunOverrides::default(),
-    );
+    let stream = agent()
+        .resume(request(source, "latest"))
+        .host(bindings)
+        .stream();
     let handle = stream.steering();
     let task = tokio::spawn(stream.collect());
     pause.arrived().await.unwrap();
@@ -2127,12 +2075,8 @@ async fn live_runner_adding_prefix_catalog_dependency_blocks_compaction_apply() 
         }),
     );
     let result = agent()
-        .run_from(
-            (),
-            request(source, "latest"),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(request(source, "latest"))
+        .host(bindings)
         .await
         .unwrap();
     assert!(

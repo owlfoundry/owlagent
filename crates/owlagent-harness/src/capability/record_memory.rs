@@ -58,6 +58,10 @@ impl RecordMemoryCapability {
     }
 }
 
+impl crate::capability::TypedCapabilityInput for RecordMemoryCapability {
+    type Input = RecordMemoryMounts;
+}
+
 impl Capability for RecordMemoryCapability {
     fn id(&self) -> &CapabilityId {
         self.owner()

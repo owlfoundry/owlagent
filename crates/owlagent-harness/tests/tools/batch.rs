@@ -169,12 +169,8 @@ async fn cold_mixed_before_effect_restore_closes_missing_output_without_replay()
     host.checkpoints()
         .fault_next(BoundaryKind::Terminal, CutFault::Reject);
     let result = agent
-        .run(
-            (),
-            input(),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     let persisted = host.checkpoints().head(&result.history.scope).unwrap();
@@ -200,10 +196,7 @@ async fn cold_mixed_before_effect_restore_closes_missing_output_without_replay()
     .input;
     let input_key = input.key.clone();
     restore.input = Some(input);
-    let restored = agent
-        .run_from((), restore, bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let restored = agent.resume(restore).host(bindings).await.unwrap();
     assert_eq!(restored.output.as_deref(), Some("restored output"));
     let terminal = restored.checkpoint.latest_candidate().unwrap();
     let order: Vec<_> = terminal
@@ -255,13 +248,10 @@ async fn primary_after_output_retry_survives_checkpoint_round_trip() {
     host.checkpoints()
         .fault_next(BoundaryKind::Interrupted, CutFault::Reject);
     let (bindings, cancel) = host.checkpoint_bindings();
-    let (original, ()) = tokio::join!(
-        agent.run((), input(), bindings, RunOverrides::default()),
-        async {
-            paused.arrived().await.unwrap();
-            cancel.cancel();
-        }
-    );
+    let (original, ()) = tokio::join!(agent.run(input()).host(bindings), async {
+        paused.arrived().await.unwrap();
+        cancel.cancel();
+    });
     let original = original.unwrap();
     let cut = host.checkpoints().head(&original.history.scope).unwrap();
     assert!(matches!(
@@ -277,12 +267,8 @@ async fn primary_after_output_retry_survives_checkpoint_round_trip() {
     let host = host.with_model(super::model([output_turn("done")]));
     let bindings = host.successor_bindings(&cut).unwrap().0;
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(Arc::new(cut)),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(Arc::new(cut)))
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(restored.output.as_deref(), Some("done"));
@@ -422,10 +408,7 @@ async fn ownership_is_rechecked_after_foreground_release_and_after_async_output_
             }
             receipt
         };
-        let (result, receipt) = tokio::join!(
-            agent.run((), input(), bindings, RunOverrides::default()),
-            coordinate
-        );
+        let (result, receipt) = tokio::join!(agent.run(input()).host(bindings), coordinate);
         let result = result.unwrap();
         assert!(
             matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_effect_unresolved")
@@ -490,7 +473,7 @@ async fn steering_during_output_tool_validation_suppresses_before_reply_group_cl
         );
         let agent = builder().output(output).build().unwrap();
         let host = TestHost::new(model([output_turn("old"), output_turn("new")]));
-        let stream = agent.stream((), input(), host.bindings().0, RunOverrides::default());
+        let stream = agent.run(input()).host(host.bindings().0).stream();
         let handle = stream.steering();
         let task = tokio::spawn(stream.collect());
         observed.await.unwrap();
@@ -551,7 +534,7 @@ async fn release_wait_does_not_cancel_and_does_not_carry_to_the_next_batch() {
         .unwrap();
     let model = model([mixed(&["old"]), mixed(&["next"])]);
     let host = TestHost::new(model.clone()).with_execution(runtime, true);
-    let stream = agent.stream((), input(), host.bindings().0, RunOverrides::default());
+    let stream = agent.run(input()).host(host.bindings().0).stream();
     let handle = stream.steering();
     let task = tokio::spawn(stream.collect());
     started(&old).await;
@@ -652,13 +635,13 @@ async fn preempt_and_response_commit_order_tool_dispatch() {
         let tool = Arc::new(Latch::default());
         let agent = builder()
             .output(output_contract())
-            .capability(capability.clone())
+            .capability_arc(capability.clone())
             .tool(latched("first", OrderingPolicy::Independent, &tool, true))
             .build()
             .unwrap();
         let host = TestHost::new(model([mixed(&["first"]), output_turn("new")]))
             .with_execution(Arc::new(TestExecution::default()), true);
-        let stream = agent.stream((), input(), host.bindings().0, RunOverrides::default());
+        let stream = agent.run(input()).host(host.bindings().0).stream();
         let handle = stream.steering();
         let task = tokio::spawn(stream.collect());
         observed.await.unwrap();
@@ -752,7 +735,7 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
     checkpoints.fault_next(BoundaryKind::Interrupted, CutFault::Reject);
     let bindings = host.checkpoint_bindings().0;
     let writer = bindings.identity().clone();
-    let stream = agent.stream((), input(), bindings, RunOverrides::default());
+    let stream = agent.run(input()).host(bindings).stream();
     let handle = stream.steering();
     let task = tokio::spawn(stream.collect());
     barrier.arrived().await.unwrap();
@@ -898,12 +881,10 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
         ScriptedModel::from_steps([next]).with_profile(profile),
     ));
     let bindings = host.successor_bindings(&cold).unwrap().0;
-    let stream = agent.stream_from(
-        (),
-        RestoreRequest::new(Arc::new(cold)),
-        bindings,
-        RunOverrides::default(),
-    );
+    let stream = agent
+        .resume(RestoreRequest::new(Arc::new(cold)))
+        .host(bindings)
+        .stream();
     let steering = stream.steering();
     let run = tokio::spawn(stream.collect());
     timeout(Duration::from_secs(2), opened.arrived())
@@ -968,10 +949,7 @@ async fn accepted_tool_response_resets_primary_recovery_streak() {
             max_attempts: 2,
             ..Default::default()
         }));
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("finished"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let reasons: Vec<_> = host

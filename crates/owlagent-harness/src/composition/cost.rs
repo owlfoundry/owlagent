@@ -9,7 +9,7 @@ pub const MODEL_COST_CAPABILITY_ID: &str = "owlagent.model_cost";
 
 pub type CostEvaluator = dyn Fn(&ModelCostInput) -> ModelCostQuote + Send + Sync;
 
-/// Exactly one valuation policy per definition, including an explicit opt-out.
+/// The valuation policy for a definition. Unconfigured definitions use `Disabled`.
 #[derive(Clone)]
 pub enum ModelCostPolicy {
     Catalog(Arc<dyn CostCatalog>),
@@ -21,6 +21,24 @@ pub enum ModelCostPolicy {
         evaluate: Arc<CostEvaluator>,
     },
     Disabled,
+}
+
+impl<C: CostCatalog + 'static> From<Arc<C>> for ModelCostPolicy {
+    fn from(catalog: Arc<C>) -> Self {
+        Self::Catalog(catalog)
+    }
+}
+
+impl From<Arc<dyn CostCatalog>> for ModelCostPolicy {
+    fn from(catalog: Arc<dyn CostCatalog>) -> Self {
+        Self::Catalog(catalog)
+    }
+}
+
+impl From<Arc<dyn CostCatalogSource>> for ModelCostPolicy {
+    fn from(source: Arc<dyn CostCatalogSource>) -> Self {
+        Self::Live(source)
+    }
 }
 
 impl std::fmt::Debug for ModelCostPolicy {
@@ -65,7 +83,7 @@ impl ModelCostPolicy {
     }
 }
 
-/// Declares the same reserved policy as `HarnessBuilder::cost_policy`.
+/// Declares the same reserved policy as `AgentBuilder::cost_policy`.
 pub struct ModelCostCapability {
     id: CapabilityId,
     policy: ModelCostPolicy,

@@ -199,6 +199,34 @@ impl Connection {
 }
 
 impl OpenAiResponses {
+    /// Bind the named model to the official HTTPS API with environment credentials.
+    /// # Errors
+    /// Rejects missing or invalid credentials and an invalid binding.
+    pub fn from_env(model_id: impl Into<String>) -> Result<Self, SafeFailure> {
+        let endpoint = "https://api.openai.com/v1/responses";
+        Self::bind(
+            super::env_profile(model_id, "openai", "responses", endpoint),
+            endpoint,
+            ResponsesOptions::default(),
+            &EndpointPolicy::default(),
+            TransportLimits::default(),
+            Arc::new(super::StaticApiKey::new(&super::env_key(
+                "OPENAI_API_KEY",
+            )?)?),
+        )
+    }
+
+    /// Consume this adapter and derive egress from its bound transport destinations.
+    #[must_use]
+    pub fn binding(self) -> crate::ModelBinding<'static> {
+        let egress = super::endpoint::binding_egress(
+            std::iter::once(&self.common.http.endpoint)
+                .chain(self.websocket.iter().map(|(endpoint, _)| endpoint)),
+            self.common.http.auth.as_ref(),
+        );
+        crate::ModelBinding::new(Arc::new(self), egress)
+    }
+
     /// Bind one exact API endpoint, an optional WebSocket transport, and Host-scoped credentials.
     ///
     /// # Errors
@@ -500,7 +528,12 @@ impl OpenAiResponses {
 
 impl Model for OpenAiResponses {
     fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
-        Some(self.common.http.endpoint.private_network_access)
+        Some(
+            self.common
+                .http
+                .endpoint
+                .effective_private_network_access(self.common.http.auth.as_ref()),
+        )
     }
 
     fn profile(&self) -> &ModelProfile {
@@ -671,7 +704,12 @@ impl OpenAiChatCompletions {
 
 impl Model for OpenAiChatCompletions {
     fn private_network_access(&self) -> Option<owlagent_core::PrivateNetworkAccess> {
-        Some(self.common.http.endpoint.private_network_access)
+        Some(
+            self.common
+                .http
+                .endpoint
+                .effective_private_network_access(self.common.http.auth.as_ref()),
+        )
     }
 
     fn profile(&self) -> &ModelProfile {

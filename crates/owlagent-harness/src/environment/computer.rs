@@ -87,7 +87,7 @@ impl Capability for ComputerTools {
             Ok(if tools.is_empty() {
                 Vec::new()
             } else {
-                vec![Toolset(tools)]
+                vec![Toolset::from_registered(tools)]
             })
         })
     }

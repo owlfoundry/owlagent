@@ -9,7 +9,7 @@ use std::{
 use owlagent::{
     core::{CallDisposition, Content, SafeFailure},
     harness::{
-        Agent, HarnessBuilder,
+        Agent, AgentBuilder,
         capability::{
             Capability,
             codeact::{
@@ -22,7 +22,7 @@ use owlagent::{
             ContextualMcp, HttpBinding, McpBinding, McpHost, McpIdentity, McpRunInput,
             McpTransport, McpUse, PROTOCOL_VERSION, ProxyRouting,
         },
-        run::{RunDisposition, RunIdentity, RunOverrides},
+        run::{RunDisposition, RunIdentity},
         schema::{SchemaCompiler, SchemaValidator},
         tools::{CodeActToolPolicy, Tool, ToolDeclaration},
     },
@@ -223,11 +223,11 @@ async fn full_host_dispatches_mcp_and_codeact_as_separate_tools() {
         },
         |()| Ok(vec![Content::Text("local response".into())]),
     );
-    let agent: Agent<(), String> = HarnessBuilder::new("connector-host")
+    let agent: Agent<(), String> = AgentBuilder::new("connector-host")
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(callback)
-        .capability(mcp.clone())
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(mcp.clone())
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .build()
         .unwrap();
     let model = Arc::new(ScriptedModel::from_steps([
@@ -244,17 +244,14 @@ async fn full_host_dispatches_mcp_and_codeact_as_separate_tools() {
             McpRunInput(Arc::new(LoopbackHost(address))),
         )
         .with_codeact_runtime(runtime.clone())
-        .with_host_configuration(owlagent::harness::run::HostConfiguration {
+        .replace_host_configuration(owlagent::harness::run::HostConfiguration {
             limits: owlagent::harness::run::RunLimits {
                 private_network_access: Some(owlagent::core::PrivateNetworkAccess::AllowLocal),
                 ..Default::default()
             },
             ..Default::default()
         });
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     server.abort();
     assert!(
         server.await.unwrap_err().is_cancelled(),

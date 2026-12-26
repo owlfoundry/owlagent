@@ -16,14 +16,14 @@ use owlagent_core::{
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
     GenerationBinding, Model, ModelFuture, ModelProfile, ModelRoute, ModelSelector,
-    NewGenerationReason, ProviderCatalog, ProviderFileAuthorizer, RunModelResolver,
+    NewGenerationReason, ProviderFileAuthorizer,
 };
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
 
 #[cfg(any(test, feature = "testing"))]
 use super::execution::PreparedBatch;
 use super::{
-    BudgetUsage, EgressPolicy, HostConfiguration, RunConfiguration, boundary::BoundaryBindings,
+    BudgetUsage, HostConfiguration, RunConfiguration, boundary::BoundaryBindings,
     configuration::binding_failure,
 };
 use crate::checkpoint::{
@@ -35,7 +35,11 @@ use crate::tools::{
     ToolReviewer,
 };
 use crate::usage::{Reporters, UsageDeltaReporter, UsageReporter};
-use crate::{capability::CapabilityId, composition::DependencyValue, failure};
+use crate::{
+    capability::{CapabilityId, ObjectStoreCapability, TypedCapabilityInput},
+    composition::DependencyValue,
+    failure,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunIdentity {
@@ -91,101 +95,28 @@ pub enum RunUse<'a> {
 
 pub type RunAuthority = dyn Fn(&RunIdentity, RunUse<'_>) -> bool + Send + Sync;
 
-/// A concrete, scoped Model adapter with optional borrowed profile-resolution inputs.
-/// An adapter's egress declaration describes the policy its owner actually enforces.
-pub struct ModelBinding<'a> {
-    model: Arc<dyn Model>,
-    egress: EgressPolicy,
-    catalog: Option<&'a ProviderCatalog>,
-    resolver: Option<&'a RunModelResolver<'a>>,
-}
+pub use owlagent_model::ModelBinding;
 
-impl<'a> ModelBinding<'a> {
-    pub fn new(model: Arc<dyn Model>, egress: EgressPolicy) -> Self {
-        Self {
-            model,
-            egress,
-            catalog: None,
-            resolver: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_catalog(mut self, catalog: &'a ProviderCatalog) -> Self {
-        self.catalog = Some(catalog);
-        self
-    }
-
-    #[must_use]
-    pub fn with_resolver(mut self, resolver: &'a RunModelResolver<'a>) -> Self {
-        self.resolver = Some(resolver);
-        self
-    }
-
-    pub(crate) fn default_selector(&self) -> ModelSelector {
-        let route = &self.model.profile().route;
-        ModelSelector {
-            scope: route.scope.clone(),
-            dialect: route.dialect.clone(),
-            id: route.model_id.clone(),
-        }
-    }
-
-    pub(crate) fn resolve(
-        self,
-        identity: &RunIdentity,
-        configuration: &RunConfiguration,
-        selector: ModelSelector,
-        authority: &RunAuthority,
-        profile_limits: &owlagent_model::ModelProfileOverride,
-    ) -> Result<BoundModel, SafeFailure> {
-        if !self
-            .egress
-            .enforces(configuration.limits().allowed_hosts.as_ref())
-            || self
-                .model
-                .private_network_access()
-                .is_some_and(|access| access > configuration.private_network_access())
-        {
-            return Err(binding_failure(
-                "model_egress_unenforceable",
-                "The model adapter cannot enforce the effective egress limit.",
-            ));
-        }
-        let concrete = self.model.profile();
-        let default_catalog = ProviderCatalog::default();
-        let profile = self.catalog.unwrap_or(&default_catalog).resolve(
-            &selector,
-            // With no resolver or catalog, an adapter is selectable by exact identity only.
-            (self.catalog.is_none()
-                && self.resolver.is_none()
-                && selector == self.default_selector())
-            .then_some(concrete),
-            self.resolver,
-            &|profile| authority(identity, RunUse::Model(&profile.route)),
-        )?;
-        if profile.route != concrete.route {
-            return Err(binding_failure(
-                "model_adapter_route_mismatch",
-                "The bound model adapter does not serve the selected route.",
-            ));
-        }
-        let profile = profile.narrowed(profile_limits);
-        if !profile
-            .capabilities
-            .is_narrower_than(&concrete.capabilities)
-        {
-            return Err(binding_failure(
-                "model_adapter_profile_mismatch",
-                "The selected profile exceeds the bound model adapter's capabilities.",
-            ));
-        }
-        Ok(BoundModel {
-            model: self.model,
-            profile,
-            selector,
-        })
-    }
+pub(crate) fn resolve_model(
+    binding: ModelBinding<'_>,
+    identity: &RunIdentity,
+    configuration: &RunConfiguration,
+    selector: ModelSelector,
+    authority: &RunAuthority,
+    profile_limits: &owlagent_model::ModelProfileOverride,
+) -> Result<BoundModel, SafeFailure> {
+    let (model, profile) = binding.resolve(
+        &selector,
+        configuration.limits().allowed_hosts.as_ref(),
+        configuration.private_network_access(),
+        |profile| authority(identity, RunUse::Model(&profile.route)),
+        profile_limits,
+    )?;
+    Ok(BoundModel {
+        selector,
+        model,
+        profile,
+    })
 }
 
 #[derive(Clone)]
@@ -205,6 +136,7 @@ pub(crate) struct OwnerResources {
 
 #[derive(Clone, Default)]
 pub(crate) struct ExecutionBindings {
+    pub(crate) static_local_only: bool,
     pub(crate) gate: Option<Arc<dyn EffectGate>>,
     pub(crate) ordering: Option<Arc<ThreadOrdering>>,
     pub(crate) runtime: Option<Arc<dyn ToolExecutionRuntime>>,
@@ -388,6 +320,16 @@ impl<'a> RunBindings<'a> {
         )
     }
 
+    /// Bind the object-store capability's dedicated store and export catalog.
+    #[must_use]
+    pub fn bind_object_store(
+        self,
+        capability: &ObjectStoreCapability,
+        export: ObjectExport,
+    ) -> Self {
+        self.with_owner_object_export(capability.owner().clone(), export)
+    }
+
     #[must_use]
     pub fn with_owner_object_export(mut self, owner: CapabilityId, export: ObjectExport) -> Self {
         self.resources
@@ -438,6 +380,33 @@ impl<'a> RunBindings<'a> {
         self
     }
 
+    /// Bind a file-only local workspace with the standard mount checks.
+    /// # Errors
+    /// Rejects paths that do not identify an existing local directory.
+    pub fn with_workspace(
+        self,
+        path: impl AsRef<std::path::Path>,
+    ) -> crate::environment::Result<Self> {
+        Ok(self
+            .with_environment(crate::environment::direct_local::DirectLocal::workspace(
+                path,
+            )?)
+            .0)
+    }
+
+    #[must_use]
+    pub fn execution(self, ordering: Arc<ThreadOrdering>, gate: Arc<dyn EffectGate>) -> Self {
+        self.with_thread_ordering(ordering).with_effect_gate(gate)
+    }
+
+    #[must_use]
+    pub fn checkpoint(self, binding: super::CheckpointBinding) -> Self {
+        self.with_publication_selection(binding.selection)
+            .with_checkpoint_compatibility(binding.compatibility)
+            .with_boundary_sink(binding.sink)
+            .with_checkpoint_store(binding.store)
+    }
+
     #[must_use]
     pub fn with_thread_ordering(mut self, ordering: Arc<ThreadOrdering>) -> Self {
         self.execution.ordering = Some(ordering);
@@ -477,9 +446,17 @@ impl<'a> RunBindings<'a> {
         self
     }
 
+    /// Replace the entire Host policy, including ceilings and required checks.
     #[must_use]
-    pub fn with_host_configuration(mut self, host: HostConfiguration) -> Self {
+    pub fn replace_host_configuration(mut self, host: HostConfiguration) -> Self {
         self.host = host;
+        self
+    }
+
+    /// Intersect additional limits, preserving every other Host requirement.
+    #[must_use]
+    pub fn restrict_host_limits(mut self, limits: &super::RunLimits) -> Self {
+        self.host.limits.intersect(limits);
         self
     }
 
@@ -526,6 +503,7 @@ impl<'a> RunBindings<'a> {
         self
     }
 
+    /// Set dependencies for erased `AgentDefinition` execution. Typed Runs use `RunBuilder::deps`.
     #[must_use]
     pub fn with_dependencies(self, dependencies: impl Any + Send + Sync) -> Self {
         self.with_erased_dependencies(Arc::new(dependencies))
@@ -570,6 +548,28 @@ impl<'a> RunBindings<'a> {
     pub fn with_usage_reporter(mut self, reporter: Arc<dyn UsageReporter>) -> Self {
         self.reporters.full = Some(reporter);
         self
+    }
+
+    /// Bind a typed input for this capability owner.
+    ///
+    /// ```
+    /// use owlagent_harness::{
+    ///     capability::file_memory::{FileMemoryCapability, FileMemoryMounts}, run::RunBindings,
+    /// };
+    /// fn bind_file_memory(bindings: RunBindings<'_>) -> RunBindings<'_> {
+    ///     bindings.bind(&FileMemoryCapability::default(), FileMemoryMounts(Vec::new()))
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use owlagent_harness::{capability::file_memory::FileMemoryCapability, run::RunBindings};
+    /// fn wrong(bindings: RunBindings<'_>, capability: &FileMemoryCapability) {
+    ///     let _ = bindings.bind(capability, "not file memory mounts");
+    /// }
+    /// ```
+    #[must_use]
+    pub fn bind<C: TypedCapabilityInput>(self, capability: &C, input: C::Input) -> Self {
+        self.with_input(capability.id().clone(), input)
     }
 
     #[must_use]
@@ -926,4 +926,51 @@ fn deadline_elapsed() -> SafeFailure {
         "run_deadline_elapsed",
         "The Run deadline elapsed.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capability::Capability, testing::TestHost};
+    use owlagent_model::testing::TestModel;
+
+    struct ScopedInput(CapabilityId);
+
+    impl Capability for ScopedInput {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+    }
+
+    impl TypedCapabilityInput for ScopedInput {
+        type Input = u64;
+    }
+
+    #[test]
+    fn typed_input_replaces_only_its_capability_slot() {
+        let selected = ScopedInput(CapabilityId::new("selected"));
+        let sibling = ScopedInput(CapabilityId::new("sibling"));
+        let gate = Arc::new(crate::testing::TestExecution::default());
+        let (bindings, _) = TestHost::new(Arc::new(TestModel::new())).bindings();
+        let bindings = bindings
+            .with_effect_gate(gate.clone())
+            .bind(&selected, 1)
+            .bind(&sibling, 2)
+            .bind(&selected, 3);
+        let input = |capability: &ScopedInput| {
+            bindings.resources[capability.id()]
+                .input
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<u64>()
+                .copied()
+        };
+        assert_eq!(input(&selected), Some(3));
+        assert_eq!(input(&sibling), Some(2));
+        assert_eq!(bindings.resources.len(), 2);
+        assert!(Arc::ptr_eq(
+            &bindings.execution.gate.unwrap(),
+            &(gate as Arc<dyn EffectGate>)
+        ));
+    }
 }

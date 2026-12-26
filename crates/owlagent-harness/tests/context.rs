@@ -10,14 +10,13 @@ use std::{
 
 use owlagent_core::{Content, InputId, InputKey, InputSource, Message, RequestPart, SafeFailure};
 use owlagent_harness::{
-    Agent, HarnessBuilder, RunInput,
+    Agent, AgentBuilder, RunInput,
     checkpoint::RestoreRequest,
     composition::{ModelCostPolicy, OutputContract},
     run::{
         ContextBudget, ContextContribution, ContextData, ContextRetention, InstructionBlock,
-        InstructionPlacement, RequestContext, RunDisposition, RunIdentity, RunOverrides, RunUse,
-        SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision, SkillSelection,
-        SkillSource,
+        InstructionPlacement, RequestContext, RunDisposition, RunIdentity, RunUse, SkillContent,
+        SkillLimits, SkillMetadata, SkillRef, SkillRevision, SkillSelection, SkillSource,
     },
     testing::TestHost,
 };
@@ -46,7 +45,7 @@ fn turn() -> Vec<Step> {
 }
 
 fn agent() -> Agent<(), String> {
-    HarnessBuilder::new("context")
+    AgentBuilder::new("context")
         .instructions("authored")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
@@ -160,13 +159,11 @@ async fn trusted_order_and_data_provenance_are_detached_and_measured() {
     };
     let agent = agent();
     let first = agent
-        .run(
-            (),
-            input("first"),
+        .run(input("first"))
+        .host(
             host.checkpoint_bindings()
                 .0
                 .with_request_context(binding.clone()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -175,14 +172,12 @@ async fn trusted_order_and_data_provenance_are_detached_and_measured() {
     let mut restore = RestoreRequest::new(cut.clone());
     restore.input = Some(input("second"));
     let second = agent
-        .run_from(
-            (),
-            restore,
+        .resume(restore)
+        .host(
             host.successor_bindings(&cut)
                 .unwrap()
                 .0
                 .with_request_context(binding),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -291,12 +286,8 @@ async fn required_placement_conflicts_and_excess_never_dispatch() {
             ..Default::default()
         };
         let result = agent()
-            .run(
-                (),
-                input("required"),
-                host.bindings().0.with_request_context(context),
-                RunOverrides::default(),
-            )
+            .run(input("required"))
+            .host(host.bindings().0.with_request_context(context))
             .await
             .unwrap();
         assert!(
@@ -361,12 +352,8 @@ async fn eviction_uses_one_snapshot_and_discards_obsolete_then_later_peer() {
         ..Default::default()
     };
     let result = agent()
-        .run(
-            (),
-            input("mandatory"),
-            host.bindings().0.with_request_context(context),
-            RunOverrides::default(),
-        )
+        .run(input("mandatory"))
+        .host(host.bindings().0.with_request_context(context))
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -439,10 +426,6 @@ impl SkillSource for Skills {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "compare reads under one retained selection across successive writers"
-)]
 async fn retained_skill_selection_rereads_exact_source_and_revision_under_current_authority() {
     let model = Arc::new(ScriptedModel::from_steps([turn()]));
     let host = TestHost::new(model.clone());
@@ -468,12 +451,8 @@ async fn retained_skill_selection_rereads_exact_source_and_revision_under_curren
     };
     let agent = agent();
     let first = agent
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0.with_request_context(binding),
-            RunOverrides::default(),
-        )
+        .run(input("first"))
+        .host(host.checkpoint_bindings().0.with_request_context(binding))
         .await
         .unwrap();
     assert_eq!(first.outcome.disposition(), &RunDisposition::Completed);
@@ -512,12 +491,8 @@ async fn retained_skill_selection_rereads_exact_source_and_revision_under_curren
         let mut restore = RestoreRequest::new(cut.clone());
         restore.input = Some(input(if permit { "wrong revision" } else { "revoked" }));
         let result = agent
-            .run_from(
-                (),
-                restore,
-                bindings.with_request_context(context),
-                RunOverrides::default(),
-            )
+            .resume(restore)
+            .host(bindings.with_request_context(context))
             .await
             .unwrap();
         assert!(
@@ -534,12 +509,8 @@ async fn retained_skill_selection_rereads_exact_source_and_revision_under_curren
     let mut restore = RestoreRequest::new(cut.clone());
     restore.input = Some(input("request context absent"));
     let absent = agent
-        .run_from(
-            (),
-            restore,
-            host.successor_bindings(&cut).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(restore)
+        .host(host.successor_bindings(&cut).unwrap().0)
         .await
         .unwrap();
     assert!(
@@ -558,7 +529,7 @@ async fn prompted_schema_moves_dynamic_overlay_but_does_not_make_schema_replacea
     });
     let model = Arc::new(ScriptedModel::from_steps([json_turn]));
     let host = TestHost::new(model.clone());
-    let agent = HarnessBuilder::new("prompted-context")
+    let agent = AgentBuilder::new("prompted-context")
         .instructions("authored")
         .output(
             OutputContract::new(
@@ -592,12 +563,8 @@ async fn prompted_schema_moves_dynamic_overlay_but_does_not_make_schema_replacea
         ..Default::default()
     };
     let result = agent
-        .run(
-            (),
-            input("request"),
-            host.bindings().0.with_request_context(context),
-            RunOverrides::default(),
-        )
+        .run(input("request"))
+        .host(host.bindings().0.with_request_context(context))
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -647,15 +614,13 @@ async fn suspended_projection_restores_saved_evictions_without_estimating_or_sel
     };
     let agent = agent();
     let first = agent
-        .run(
-            (),
-            input("held request"),
+        .run(input("held request"))
+        .host(
             host.checkpoint_bindings()
                 .0
                 .with_request_context(context(Arc::new(|request| {
                     Ok(instructions(request).len() as u64)
                 }))),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -664,16 +629,14 @@ async fn suspended_projection_restores_saved_evictions_without_estimating_or_sel
     let mut request = RestoreRequest::new(cut.clone());
     request.resume_usage = true;
     let result = agent
-        .run_from(
-            (),
-            request,
+        .resume(request)
+        .host(
             host.successor_bindings(&cut)
                 .unwrap()
                 .0
                 .with_request_context(context(Arc::new(|_| {
                     panic!("resume cannot re-estimate or evict")
                 }))),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -715,7 +678,7 @@ async fn projected_data_stays_after_the_entire_tool_reply_group() {
     let model = Arc::new(ScriptedModel::from_steps([tools, turn()]));
     let host =
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
-    let agent = HarnessBuilder::new("context-tool-replies")
+    let agent = AgentBuilder::new("context-tool-replies")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(Tool::standalone(
@@ -754,12 +717,8 @@ async fn projected_data_stays_after_the_entire_tool_reply_group() {
         ..Default::default()
     };
     let result = agent
-        .run(
-            (),
-            input("run tools"),
-            host.bindings().0.with_request_context(context),
-            RunOverrides::default(),
-        )
+        .run(input("run tools"))
+        .host(host.bindings().0.with_request_context(context))
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -814,12 +773,8 @@ async fn invalid_optional_skill_is_rejected_before_catalog_or_dispatch() {
             ..Default::default()
         };
         let result = agent()
-            .run(
-                (),
-                input("invalid skill"),
-                host.bindings().0.with_request_context(context),
-                RunOverrides::default(),
-            )
+            .run(input("invalid skill"))
+            .host(host.bindings().0.with_request_context(context))
             .await
             .unwrap();
         assert!(
@@ -867,12 +822,8 @@ async fn denied_request_context_never_captures_estimates_or_dispatches() {
             Arc::new(|_, action| !matches!(action, RunUse::RequestContext)),
         );
         let result = agent()
-            .run(
-                (),
-                input("denied context"),
-                bindings,
-                RunOverrides::default(),
-            )
+            .run(input("denied context"))
+            .host(bindings)
             .await
             .unwrap();
         assert!(
@@ -905,12 +856,8 @@ async fn authorized_cache_settings_preserve_inheritance_and_explicit_off() {
             ..Default::default()
         };
         let result = agent()
-            .run(
-                (),
-                input("cache"),
-                host.bindings().0.with_request_context(context),
-                RunOverrides::default(),
-            )
+            .run(input("cache"))
+            .host(host.bindings().0.with_request_context(context))
             .await
             .unwrap();
         assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -956,9 +903,8 @@ async fn image_projection_evicts_in_nine_image_batches_without_changing_history(
             })
             .collect();
         let result = agent()
-            .run(
-                (),
-                input,
+            .run(input)
+            .host(
                 host.checkpoint_bindings()
                     .0
                     .with_media_projection(MediaProjection {
@@ -969,7 +915,6 @@ async fn image_projection_evicts_in_nine_image_batches_without_changing_history(
                         },
                         ..Default::default()
                     }),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -1050,15 +995,11 @@ async fn image_projection_uses_exif_and_rejects_a_large_declared_raster_before_d
         let mut input = input("image");
         input.content = vec![fixture_image("image/jpeg", bytes)];
         let result = agent()
-            .run(
-                (),
-                input,
-                host.bindings().0.with_media_projection(MediaProjection {
-                    images: Some(ImageFilter::default()),
-                    ..Default::default()
-                }),
-                RunOverrides::default(),
-            )
+            .run(input)
+            .host(host.bindings().0.with_media_projection(MediaProjection {
+                images: Some(ImageFilter::default()),
+                ..Default::default()
+            }))
             .await
             .unwrap();
         let requests = model.received();
@@ -1174,8 +1115,8 @@ async fn media_capture_is_additive_and_does_not_change_restored_steering_identit
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
     let tool_image = fixture_image("image/jpeg", b"tool bytes".as_slice());
     let original_tool_image = tool_image.clone();
-    let agent = HarnessBuilder::new("capture")
-        .capability(Arc::new(capability.clone()))
+    let agent = AgentBuilder::new("capture")
+        .capability_arc(Arc::new(capability.clone()))
         .tool(Tool::standalone(
             ToolDeclaration::new("take_image", json!({"type":"object"})),
             Ok::<Value, SafeFailure>,
@@ -1199,7 +1140,7 @@ async fn media_capture_is_additive_and_does_not_change_restored_steering_identit
         .0
         .with_owner_object_export(capability.owner().clone(), export.clone());
     let identity = bindings.identity().clone();
-    let stream = agent.stream((), input("seed"), bindings, RunOverrides::default());
+    let stream = agent.run(input("seed")).host(bindings).stream();
     let handle = stream.steering();
     let task = tokio::spawn(stream.collect());
     barrier.arrived().await.unwrap();
@@ -1221,15 +1162,15 @@ async fn media_capture_is_additive_and_does_not_change_restored_steering_identit
     );
     let mut restore = RestoreRequest::new(cold.clone());
     restore.input = Some(input("resume"));
-    let stream = agent.stream_from(
-        (),
-        restore,
-        host.successor_bindings(&cold)
-            .unwrap()
-            .0
-            .with_owner_object_export(capability.owner().clone(), export),
-        RunOverrides::default(),
-    );
+    let stream = agent
+        .resume(restore)
+        .host(
+            host.successor_bindings(&cold)
+                .unwrap()
+                .0
+                .with_owner_object_export(capability.owner().clone(), export),
+        )
+        .stream();
     let restored_handle = stream.steering();
     let restored = stream.collect().await.unwrap();
     assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
@@ -1341,19 +1282,15 @@ async fn image_projection_rejects_truncated_pixels_before_the_provider_can_see_t
         let mut input = input("truncated");
         input.content = vec![fixture_image("image/png", truncated.clone())];
         let result = agent()
-            .run(
-                (),
-                input,
-                host.bindings().0.with_media_projection(MediaProjection {
-                    images: Some(ImageFilter::default()),
-                    content: ContentFilter {
-                        lossy,
-                        ..Default::default()
-                    },
+            .run(input)
+            .host(host.bindings().0.with_media_projection(MediaProjection {
+                images: Some(ImageFilter::default()),
+                content: ContentFilter {
+                    lossy,
                     ..Default::default()
-                }),
-                RunOverrides::default(),
-            )
+                },
+                ..Default::default()
+            }))
             .await
             .unwrap();
         let received = model.received();

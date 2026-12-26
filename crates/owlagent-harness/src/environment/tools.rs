@@ -126,7 +126,7 @@ impl Capability for EnvironmentTools {
             Ok(if tools.is_empty() {
                 Vec::new()
             } else {
-                vec![Toolset(tools)]
+                vec![Toolset::from_registered(tools)]
             })
         })
     }

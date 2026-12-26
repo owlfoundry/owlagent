@@ -4,7 +4,7 @@ The embeddable, process-local agent execution and coordination layer.
 
 See the [OwlAgent architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for crate ownership and implementation scope.
 
-Build a reusable `Agent<D, O>` with `Agent::builder` or `HarnessBuilder::new`. The builder freezes
+Build a reusable `Agent<D, O>` with `Agent::builder` or `AgentBuilder::new`. The builder freezes
 instructions, model selection, output, cost policy, and the capability graph. `String` output defaults
 to text. Other output types require one explicit contract.
 Use `Agent::definition` for the type-erased view of the same contracts.
@@ -32,7 +32,7 @@ reporting with the model crate's deterministic fixtures.
 
 ## OpenTelemetry
 
-Enable `otel` to configure traces and metrics through `HarnessBuilder::otel`. Both signals
+Enable `otel` to configure traces and metrics through `AgentBuilder::otel`. Both signals
 are off by default and use only the providers passed in `otel::OtelConfig`. Production Hosts
 must use non-blocking telemetry callbacks and bounded batch export. The Host owns the SDK,
 sampling and exporter lifecycle; the harness uses only the OpenTelemetry API.
@@ -46,7 +46,7 @@ keep it out of serialized plans and checkpoints.
 
 ## Subagents and ACP
 
-Add a `subagents::ChildEdge` to `HarnessBuilder::child` to freeze a named child definition,
+Add a `subagents::ChildEdge` to `AgentBuilder::child` to freeze a named child definition,
 context projection, compatibility revisions, authority selector, and limit ceiling. Bind
 `InlineHost` to expose foreground `delegate` and `resume_subagent`. The Host supplies fresh
 credentials and authority; the harness narrows the child to explicitly borrowed environment
@@ -281,7 +281,7 @@ Enable `mcp` for `ContextualMcp` and bind an `McpHost` to discover and invoke to
 
 ## Model tools and structured output
 
-Register a static `Tool<D>` with `HarnessBuilder::tool`, or contribute a fresh set from a
+Register a static `Tool<D>` with `AgentBuilder::tool`, or contribute a fresh set from a
 Capability's `prepare_tools` callback using its entered `AgentContext` and immutable step facts. Register
 the provider schema with a typed local decoder and a handler. The decoder returns typed operands
 and their effective JSON, including defaults, for authorization and checkpoint evidence. Tool

@@ -44,6 +44,7 @@ pub(crate) struct DispatchContext {
     pub(crate) codeact_lease: Option<Arc<ExecutionLease>>,
     pub effect: Arc<EffectFrontier>,
     pub cancellation: CancellationToken,
+    pub deadline: Option<std::time::Instant>,
     pub desktop: Option<crate::environment::desktop::InputPermit>,
     #[cfg(feature = "mcp")]
     pub lease: Arc<ExecutionLease>,
@@ -1537,7 +1538,8 @@ impl OperationTask {
                                         Arc::new(ExecutionLease::at_position(&lease, position))
                                     }),
                                     effect: intent.effect.clone(),
-                                    cancellation: lease.cancellation().clone(),
+                                    cancellation: lease.cancellation().child_token(),
+                                    deadline: lease.deadline(),
                                     desktop,
                                     #[cfg(feature = "mcp")]
                                     lease: lease.clone(),

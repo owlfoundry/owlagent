@@ -108,24 +108,7 @@ fn restrict_set(set: &mut Option<BTreeSet<String>>, restriction: Option<&BTreeSe
     }
 }
 
-/// The egress an owner can actually enforce, not a request to grant additional egress.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub enum EgressPolicy {
-    #[default]
-    LocalOnly,
-    Unrestricted,
-    AllowedHosts(BTreeSet<String>),
-}
-
-impl EgressPolicy {
-    pub(crate) fn enforces(&self, ceiling: Option<&BTreeSet<String>>) -> bool {
-        ceiling.is_none_or(|ceiling| match self {
-            Self::LocalOnly => true,
-            Self::Unrestricted => false,
-            Self::AllowedHosts(hosts) => hosts.is_subset(ceiling),
-        })
-    }
-}
+pub use owlagent_model::EgressPolicy;
 
 /// Immutable model-selection rules of a definition. A Host may provide a concrete default
 /// when no definition default is declared. Explicit selection still requires permission here.

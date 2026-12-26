@@ -55,6 +55,10 @@ impl FileMemoryCapability {
     }
 }
 
+impl crate::capability::TypedCapabilityInput for FileMemoryCapability {
+    type Input = FileMemoryMounts;
+}
+
 impl Capability for FileMemoryCapability {
     fn id(&self) -> &CapabilityId {
         self.owner()

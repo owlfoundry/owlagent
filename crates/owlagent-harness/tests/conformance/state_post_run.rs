@@ -127,12 +127,8 @@ async fn restore_stages_all_active_codecs_and_preserves_inactive_state() {
         let first = text_builder()
             .build()
             .unwrap()
-            .run(
-                (),
-                restore_input("seed"),
-                host.checkpoint_bindings().0,
-                RunOverrides::default(),
-            )
+            .run(restore_input("seed"))
+            .host(host.checkpoint_bindings().0)
             .await
             .unwrap();
         let first = first.checkpoint.latest_candidate().unwrap();
@@ -178,19 +174,15 @@ async fn restore_stages_all_active_codecs_and_preserves_inactive_state() {
         codec.migration_fails = migration_fails;
         b.codec = Some(Arc::new(codec));
         let agent = text_builder()
-            .capability(Arc::new(a))
-            .capability(Arc::new(b))
+            .capability_arc(Arc::new(a))
+            .capability_arc(Arc::new(b))
             .build()
             .unwrap();
         let mut request = RestoreRequest::new(predecessor.clone());
         request.input = Some(restore_input("new"));
         let result = agent
-            .run_from(
-                (),
-                request,
-                host.successor_bindings(&predecessor).unwrap().0,
-                RunOverrides::default(),
-            )
+            .resume(request)
+            .host(host.successor_bindings(&predecessor).unwrap().0)
             .await
             .unwrap();
         if migration_fails {
@@ -248,8 +240,8 @@ fn version_activation_is_atomic_on_migration_failure_and_cancellation() {
             token,
         );
         let agent = text_builder()
-            .capability(Arc::new(one))
-            .capability(Arc::new(two))
+            .capability_arc(Arc::new(one))
+            .capability_arc(Arc::new(two))
             .build()
             .unwrap();
         let failure =
@@ -324,9 +316,9 @@ async fn missing_and_empty_state_follow_different_paths_and_writes_validate_befo
     let old = namespace("empty", 2, "");
     let previous = CapabilityState::new([old.clone(), opaque.clone()]).unwrap();
     let agent = text_builder()
-        .capability(Arc::new(absent))
-        .capability(Arc::new(empty))
-        .capability(Arc::new(inactive))
+        .capability_arc(Arc::new(absent))
+        .capability_arc(Arc::new(empty))
+        .capability_arc(Arc::new(inactive))
         .build()
         .unwrap();
     let bound = TestRunContext::bind(
@@ -448,9 +440,9 @@ async fn cooperative_entry_cancellation_unwinds_without_a_post_run_session() {
         }
     }));
     let agent = text_builder()
-        .capability(Arc::new(a))
-        .capability(Arc::new(b))
-        .capability(Arc::new(TestCapability::new("c", &events)))
+        .capability_arc(Arc::new(a))
+        .capability_arc(Arc::new(b))
+        .capability_arc(Arc::new(TestCapability::new("c", &events)))
         .build()
         .unwrap();
     let run = RunBindings::new(
@@ -506,9 +498,9 @@ async fn post_run_is_delivered_only_and_errors_are_independent() {
     ] {
         let events = Events::default();
         let agent = text_builder()
-            .capability(participant("a", PostAction::Ok, &events))
-            .capability(participant("b", PostAction::Fail, &events))
-            .capability(participant("c", PostAction::Fail, &events))
+            .capability_arc(participant("a", PostAction::Ok, &events))
+            .capability_arc(participant("b", PostAction::Fail, &events))
+            .capability_arc(participant("c", PostAction::Fail, &events))
             .build()
             .unwrap();
         let (settled, session) = TestRunContext::bind(
@@ -579,9 +571,9 @@ async fn post_run_is_delivered_only_and_errors_are_independent() {
 async fn cancelling_post_run_stops_without_touching_settled_run() {
     let events = Events::default();
     let agent = text_builder()
-        .capability(participant("a", PostAction::Ok, &events))
-        .capability(participant("b", PostAction::Cancel, &events))
-        .capability(participant("c", PostAction::Fail, &events))
+        .capability_arc(participant("a", PostAction::Ok, &events))
+        .capability_arc(participant("b", PostAction::Cancel, &events))
+        .capability_arc(participant("c", PostAction::Fail, &events))
         .build()
         .unwrap();
     let (settled, session) = TestRunContext::bind(
@@ -623,7 +615,10 @@ fn successful_migration_is_validated_before_a_binding_sees_it() {
         assert_eq!(cx.state(), Some(&namespace("migrated", 2, "migrated")));
         Ok(CapabilityBinding::default())
     }));
-    let agent = text_builder().capability(Arc::new(owner)).build().unwrap();
+    let agent = text_builder()
+        .capability_arc(Arc::new(owner))
+        .build()
+        .unwrap();
     let original = namespace("migrated", 1, "old");
     let previous = CapabilityState::new([original.clone()]).unwrap();
     let staged = TestRunContext::bind(
@@ -717,7 +712,10 @@ fn migrated_references_must_match_the_complete_staged_snapshot() {
             &previous,
         )
     };
-    let only_a = text_builder().capability(migrator("a")).build().unwrap();
+    let only_a = text_builder()
+        .capability_arc(migrator("a"))
+        .build()
+        .unwrap();
     assert_eq!(
         bind(&only_a).err().unwrap().code,
         "invalid_state_references"
@@ -727,8 +725,8 @@ fn migrated_references_must_match_the_complete_staged_snapshot() {
     assert_eq!(previous.get(&b.id), Some(&b));
 
     let both = text_builder()
-        .capability(migrator("a"))
-        .capability(migrator("b"))
+        .capability_arc(migrator("a"))
+        .capability_arc(migrator("b"))
         .build()
         .unwrap();
     let staged = bind(&both).unwrap();
@@ -765,7 +763,10 @@ async fn a_conflicting_single_write_keeps_the_previous_namespace() {
         })
     }));
     let previous = CapabilityState::new([inactive.clone(), active.clone()]).unwrap();
-    let agent = text_builder().capability(Arc::new(owner)).build().unwrap();
+    let agent = text_builder()
+        .capability_arc(Arc::new(owner))
+        .build()
+        .unwrap();
     let result = TestRunContext::bind(
         agent.definition(),
         bindings("ref-write"),

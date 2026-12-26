@@ -10,7 +10,7 @@ use owlagent_core::{
     CallDisposition, Content, ErrorKind, InputId, InputKey, InputSource, SafeFailure,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, HarnessRunEvent, RunInput,
     browser::{
         BrowserBinding, BrowserCatalog, BrowserRuntime, BrowserScope, BrowserTool, TabAccess,
         WebSocketSource,
@@ -106,9 +106,9 @@ async fn reviewer_arguments_never_escape_in_public_calls() {
         |()| Ok(Vec::new()),
     )
     .review_arguments(Value::clone);
-    let agent = HarnessBuilder::<(), String>::new("private-tools")
+    let agent = AgentBuilder::new("private-tools")
         .tool(private)
-        .capability(Arc::new(BrowserUseCapability::new([BrowserTool::Act])))
+        .capability_arc(Arc::new(BrowserUseCapability::new([BrowserTool::Act])))
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
@@ -149,7 +149,7 @@ async fn reviewer_arguments_never_escape_in_public_calls() {
     )
     .with_browsers(BrowserCatalog::new(vec![BrowserBinding::new("fixture", scope)], None).unwrap());
     let mut observer = observer(&bindings);
-    let mut stream = agent.stream((), input(), bindings, RunOverrides::default());
+    let mut stream = agent.run(input()).host(bindings).stream();
     let mut calls = Vec::new();
     let mut denials = 0;
     let mut wire = Vec::new();
@@ -232,7 +232,7 @@ async fn denied_and_skipped_siblings_project_one_classified_result_each() {
             |()| Ok(Vec::new()),
         )
     }
-    let agent = HarnessBuilder::<(), String>::new("classified-results")
+    let agent = AgentBuilder::new("classified-results")
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(unused("denied", |tool| {
             tool.permission = PermissionMode::Deny;
@@ -258,7 +258,7 @@ async fn denied_and_skipped_siblings_project_one_classified_result_each() {
         retention_version: "1".into(),
     });
     let mut observer = observer(&bindings).with_processor(RedactOutcomes);
-    let mut stream = agent.stream((), input(), bindings, RunOverrides::default());
+    let mut stream = agent.run(input()).host(bindings).stream();
     let mut consumer = StreamConsumer::default();
     let mut position = 0;
     let mut outcomes = Vec::new();
@@ -337,7 +337,7 @@ fn approval_agent(count: Arc<AtomicUsize>) -> Agent<(), String> {
         |_| Ok(()),
         |_| None,
     );
-    HarnessBuilder::new("approval")
+    AgentBuilder::new("approval")
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(tool)
         .output(output)
@@ -370,6 +370,10 @@ fn approved_request(cut: Arc<CheckpointCandidate>) -> RestoreRequest {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise both sides of one restored publication"
+)]
 async fn restored_approval_replies_under_original_id_and_publishes_delayed_output() {
     let executions = Arc::new(AtomicUsize::new(0));
     let agent = approval_agent(executions.clone());
@@ -390,12 +394,16 @@ async fn restored_approval_replies_under_original_id_and_publishes_delayed_outpu
     let bindings = host
         .checkpoint_bindings()
         .0
-        .with_host_configuration(configuration.clone());
+        .replace_host_configuration(configuration.clone());
     let mut first = observer(&bindings);
     let mut associations = Vec::new();
     let mut cut = None;
     let mut consumer = StreamConsumer::default();
-    let mut stream = agent.stream((), input(), bindings, overrides.clone());
+    let mut stream = agent
+        .run(input())
+        .overrides(overrides.clone())
+        .host(bindings)
+        .stream();
     while let Some(item) = stream.next().await {
         let batch = first.observe(&item).unwrap();
         fold(&mut consumer, batch.durable);
@@ -421,9 +429,13 @@ async fn restored_approval_replies_under_original_id_and_publishes_delayed_outpu
         .successor_bindings(&cut)
         .unwrap()
         .0
-        .with_host_configuration(configuration);
+        .replace_host_configuration(configuration);
     let mut resumed = observer(&bindings).with_prior_calls(associations).unwrap();
-    let mut stream = agent.stream_from((), approved_request(cut), bindings, overrides);
+    let mut stream = agent
+        .resume(approved_request(cut))
+        .overrides(overrides)
+        .host(bindings)
+        .stream();
     let mut successors = Vec::new();
     let mut wire = Vec::new();
     while let Some(item) = stream.next().await {
@@ -496,32 +508,26 @@ async fn restored_provider_part_can_end_as_its_first_frame() {
         ],
     ]));
     let host = TestHost::new(model.clone());
-    let agent = HarnessBuilder::<(), String>::new("continuation")
+    let agent = AgentBuilder::new("continuation")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
     let first = agent
-        .run(
-            (),
-            input(),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
     let cut = first.checkpoint.latest_candidate().unwrap();
     let bindings = host.successor_bindings(&cut).unwrap().0;
     let mut observer = observer(&bindings);
-    let mut stream = agent.stream_from(
-        (),
-        RestoreRequest {
+    let mut stream = agent
+        .resume(RestoreRequest {
             resume_usage: true,
             ..RestoreRequest::new(cut)
-        },
-        bindings,
-        RunOverrides::default(),
-    );
+        })
+        .host(bindings)
+        .stream();
     let mut completed = false;
     while let Some(item) = stream.next().await {
         let batch = observer.observe(&item).unwrap();

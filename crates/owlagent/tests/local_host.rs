@@ -1,0 +1,333 @@
+//! Exercise the base SDK through the ordinary Model and tool admission boundaries.
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use owlagent::{
+    Agent, CancellationToken, LocalHost, Model, ModelBinding, RunInput, Tool, ToolCallContext,
+    Toolset,
+    core::{CallDisposition, Content, Message, ProviderOrigin, RequestPart},
+    harness::{
+        composition::OutputCandidate,
+        run::{EgressPolicy, RunLimits, RunOverrides, RunResultView},
+        tools::{ExternalContract, ExternalDelivery, ToolDeclaration},
+    },
+    model::{
+        DispatchStream, EstablishError, FinishReason, GenerationAdmission, ModelCapabilities,
+        ModelFuture, ModelProfile, ModelRoute, ModelStream, ModelStreamRequest, PartKind,
+        PartValue, ProviderEvent, Support, Transport, establish,
+    },
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
+struct Answer {
+    count: u32,
+    private: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct Arguments {
+    #[schemars(range(min = 1))]
+    count: u32,
+}
+
+struct Script {
+    profile: ModelProfile,
+    calls: Vec<(&'static str, &'static str)>,
+    expected_tools: Vec<&'static str>,
+    expected_results: Vec<Option<Content>>,
+    output: Value,
+}
+
+impl Script {
+    fn new(output: Value) -> Self {
+        Self {
+            profile: ModelProfile {
+                route: ModelRoute {
+                    scope: "local-test".into(),
+                    dialect: "local".into(),
+                    model_id: "script".into(),
+                    origin: ProviderOrigin {
+                        adapter: "fixture".into(),
+                        api_family: "local".into(),
+                        endpoint_or_deployment: "in-process".into(),
+                        account: None,
+                        model: None,
+                        session: None,
+                    },
+                },
+                capabilities: ModelCapabilities {
+                    in_memory: Support::Yes,
+                    function_tools: Support::Yes,
+                    parallel_tools: Support::Yes,
+                    native_json_schema: Support::Yes,
+                    ..ModelCapabilities::default()
+                },
+            },
+            calls: Vec::new(),
+            expected_tools: Vec::new(),
+            expected_results: Vec::new(),
+            output,
+        }
+    }
+
+    fn binding(self) -> ModelBinding<'static> {
+        ModelBinding::new(Arc::new(self), EgressPolicy::LocalOnly)
+    }
+}
+
+impl Model for Script {
+    fn profile(&self) -> &ModelProfile {
+        &self.profile
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: ModelStreamRequest,
+        admission: &'a dyn GenerationAdmission,
+        cancel: CancellationToken,
+    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+        Box::pin(establish(
+            &self.profile,
+            request,
+            admission,
+            cancel,
+            Transport::InMemory,
+            move |dispatch| async move {
+                assert_eq!(
+                    dispatch
+                        .prepared
+                        .tools()
+                        .iter()
+                        .map(|tool| tool.name.as_str())
+                        .collect::<Vec<_>>(),
+                    self.expected_tools
+                );
+                let mut events = Vec::new();
+                let calls = if let Some(Message::Request(request)) =
+                    dispatch.prepared.history().messages.last()
+                {
+                    request
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            RequestPart::ToolReturn(reply) => Some(reply),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let reason = if !self.calls.is_empty() && calls.is_empty() {
+                    for (ordinal, (name, arguments)) in self.calls.iter().enumerate() {
+                        let id = u32::try_from(ordinal).unwrap();
+                        events.push(ProviderEvent::PartStart {
+                            id,
+                            kind: PartKind::FunctionCall {
+                                name: (*name).into(),
+                                provider_call_id: Some(format!("call-{ordinal}")),
+                            },
+                        });
+                        events.push(ProviderEvent::PartEnd {
+                            id,
+                            value: Some(PartValue::Arguments((*arguments).into())),
+                        });
+                    }
+                    FinishReason::ToolRequest
+                } else {
+                    assert_eq!(calls.len(), self.expected_results.len());
+                    for (reply, expected) in calls.into_iter().zip(&self.expected_results) {
+                        if let Some(expected) = expected {
+                            assert_eq!(reply.disposition, CallDisposition::Returned);
+                            assert_eq!(&reply.content, std::slice::from_ref(expected));
+                        } else {
+                            assert!(!matches!(reply.disposition, CallDisposition::Returned));
+                        }
+                    }
+                    events.push(ProviderEvent::PartStart {
+                        id: 0,
+                        kind: PartKind::Structured {
+                            role: "output".into(),
+                        },
+                    });
+                    events.push(ProviderEvent::PartEnd {
+                        id: 0,
+                        value: Some(PartValue::Json(self.output.clone())),
+                    });
+                    FinishReason::Stop
+                };
+                events.push(ProviderEvent::Finished {
+                    reason,
+                    safe_detail: None,
+                });
+                Ok(DispatchStream::new(
+                    Box::pin(futures_util::stream::iter(events)),
+                    Transport::InMemory,
+                ))
+            },
+        ))
+    }
+}
+
+struct Dependencies {
+    entered: tokio::sync::Barrier,
+    contexts: Mutex<Vec<ToolCallContext>>,
+}
+
+#[tokio::test]
+async fn embedded_typed_tools_get_distinct_effect_identity_for_concurrent_equal_arguments() {
+    let context_owner = Arc::new(Dependencies {
+        entered: tokio::sync::Barrier::new(2),
+        contexts: Mutex::default(),
+    });
+    let typed = Tool::with_context(
+        "lookup",
+        "Look up a value",
+        |deps: Arc<Arc<Dependencies>>, args: Arguments, ctx| async move {
+            deps.contexts.lock().unwrap().push(ctx);
+            deps.entered.wait().await;
+            args.count.to_string()
+        },
+    );
+    let tools = Toolset::new().tool(typed);
+    let agent = Agent::builder("embedded")
+        .deps::<Arc<Dependencies>>()
+        .toolset(tools)
+        .output_json::<Answer>()
+        .build()
+        .unwrap();
+    let mut script = Script::new(json!({"count": 2, "private": "private-value"}));
+    script.calls = vec![
+        ("lookup", r#"{"count":2}"#),
+        ("lookup", r#"{"count":2}"#),
+        ("lookup", r#"{"count":0}"#),
+    ];
+    script.expected_tools = vec!["lookup"];
+    script.expected_results = vec![
+        Some(Content::Text("2".into())),
+        Some(Content::Text("2".into())),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = agent
+        .run(RunInput::text("look up twice"))
+        .deps(context_owner.clone())
+        .overrides(RunOverrides {
+            limits: RunLimits {
+                deadline: Some(deadline),
+                ..RunLimits::default()
+            },
+            ..RunOverrides::default()
+        })
+        .embedded(LocalHost::new(script.binding()))
+        .await
+        .unwrap();
+    assert!(matches!(result.view(), RunResultView::Completed(Some(_))));
+    assert!(result.public_view.is_none());
+    assert_eq!(result.into_output().unwrap().private, "private-value");
+    let contexts = context_owner.contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 2);
+    assert_ne!(contexts[0].operation_id(), contexts[1].operation_id());
+    assert_eq!(
+        contexts
+            .iter()
+            .map(|ctx| ctx.occurrence().call.ordinal)
+            .collect::<BTreeSet<_>>(),
+        [0, 1].into()
+    );
+    assert!(contexts.iter().all(|ctx| ctx.deadline() == Some(deadline)));
+}
+
+#[tokio::test]
+async fn embedded_host_hides_external_tools_and_does_not_admit_forged_calls() {
+    let agent = Agent::builder("restricted")
+        .tool_text0("ping", "Ping", || async { "pong" })
+        .tool(Tool::external(
+            ToolDeclaration::new("outside", json!({"type":"object"})),
+            ExternalContract::new("outside-v1", json!({"type":"object"}), Ok, |_, _| {
+                Ok(json!({}))
+            }),
+            ExternalDelivery::Blocking,
+        ))
+        .output_public_json::<Answer>()
+        .build()
+        .unwrap();
+    let mut script = Script::new(json!({"count": 0, "private": "explicitly-public"}));
+    script.calls = vec![("ping", "{}")];
+    script.expected_tools = vec!["ping"];
+    script.expected_results = vec![Some(Content::Text("pong".into()))];
+    let result = agent
+        .run("call ping")
+        .embedded(script.binding())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.public_view.as_ref().unwrap()["private"],
+        "explicitly-public"
+    );
+    assert_eq!(result.into_output().unwrap().count, 0);
+
+    for (name, args) in [("outside", "{}"), ("file_read", r#"{"path":".env"}"#)] {
+        let mut script = Script::new(json!(null));
+        script.calls = vec![(name, args)];
+        script.expected_tools = vec!["ping"];
+        let result = agent
+            .run("try privileged calls")
+            .embedded(script.binding())
+            .await
+            .unwrap();
+        assert!(result.deferred.is_none());
+        assert_eq!(result.execution_obligations, []);
+        let incomplete = result.into_output().unwrap_err();
+        let failure = incomplete.failure().unwrap();
+        assert_eq!(failure.code, "unsupported_tool_surface");
+        assert_eq!(
+            failure.effect,
+            Some(owlagent::core::EffectDisposition::NotDispatched)
+        );
+    }
+}
+
+#[tokio::test]
+async fn schema_validation_precedes_deserialization_and_terminal_failure_retains_evidence() {
+    #[derive(Deserialize, JsonSchema)]
+    struct Restricted {
+        #[schemars(range(min = 1))]
+        _count: u32,
+    }
+    let agent = Agent::builder("schema")
+        .output_json::<Restricted>()
+        .build()
+        .unwrap();
+    assert!(serde_json::from_value::<Restricted>(json!({"_count":0})).is_ok());
+    for value in [json!(null), json!({"_count":0})] {
+        let error = agent
+            .validate_output(Some(OutputCandidate::Json(value)))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "output_validation_failed");
+    }
+    let result = agent
+        .run("invalid output")
+        .embedded(Script::new(json!({"_count":0})).binding())
+        .await
+        .unwrap();
+    let incomplete = result.into_output().err().unwrap();
+    assert_eq!(
+        incomplete.failure().unwrap().code,
+        "output_validation_failed"
+    );
+    assert!(matches!(
+        incomplete.result().view(),
+        RunResultView::Failed(_)
+    ));
+    let original = incomplete.into_result();
+    assert_eq!(original.usage.requests, 1);
+    assert_ne!(original.history.messages, []);
+    assert_eq!(original.execution_obligations, []);
+}

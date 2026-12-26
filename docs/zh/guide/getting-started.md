@@ -1,90 +1,53 @@
 ---
 title: OwlAgent 快速入门
-description: 通过 OwlAgent 统一接口运行第一个 Rust 智能体，并在本地验证宿主集成，无需供应商账号。
+description: 使用 OwlAgent、OpenAI 和本地 Rust 工具运行第一个智能体。
 ---
 
-# 快速入门
+# 快速开始
 
-在新的 Rust 项目里运行一个文本智能体。`testing` 提供内存中的测试宿主和模型。Cargo 下载依赖后，运行程序无需联网、配置凭据或启动数据库。
+在 Rust 程序中调用模型，并向模型开放一个本地函数。`LocalHost` 使用同一套运行机制执行智能体，无需自行接入宿主服务。
 
-## 运行离线示例
+## 运行第一个智能体
+
+安装基础版 OwlAgent 和 Tokio，并在当前环境中设置 `OPENAI_API_KEY`：
 
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add --git https://github.com/owlfoundry/owlagent owlagent --no-default-features --features testing
+cargo add --git https://github.com/owlfoundry/owlagent owlagent --no-default-features
 cargo add tokio --features rt,macros
 ```
 
-将 `src/main.rs` 替换为：
+将 `src/main.rs` 替换为以下代码：
 
 ```rust
-use owlagent::{
-    core::{Content, InputId, InputKey, InputSource},
-    harness::{
-        Agent, HarnessBuilder, RunInput, composition::ModelCostPolicy,
-        testing::TestHost,
-    },
-    model::testing::TestModel,
-};
-use std::sync::Arc;
+use owlagent::{Agent, OpenAiResponses};
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let agent: Agent<(), String> = HarnessBuilder::new("hello")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .text_output()
-        .build()
-        .unwrap();
-
-    let model = TestModel::new()
-        .custom_output("Hello from OwlAgent".into());
-    let (bindings, _) = TestHost::new(Arc::new(model)).bindings();
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OpenAiResponses::from_env("gpt-4.1-mini")?;
+    let agent = Agent::builder("hello")
+        .tool_text0("ping", "Return the service status", || async { "pong" })
+        .build()?;
     let result = agent
-        .run((), prompt(), bindings, Default::default())
-        .await
-        .unwrap();
-    println!("{}", result.output.unwrap());
-}
-
-fn prompt() -> RunInput {
-    RunInput {
-        key: InputKey {
-            source: InputSource::new("cli"),
-            input_id: InputId::new("greeting"),
-        },
-        content: vec![Content::Text("Say hello".into())],
-    }
+        .run("Call ping, then tell me what it returned.")
+        .embedded(model.binding())
+        .await?;
+    println!("{}", result.into_output()?);
+    Ok(())
 }
 ```
 
-执行 `cargo run`，终端应输出一行 `Hello from OwlAgent`。修改 `custom_output` 就能更换答复。只改提示词，结果不会变：这里验证的是运行流程，模型回复由测试代码指定。
+执行 `cargo run`。`from_env` 使用官方 HTTPS 端点；适配器的 `binding()` 按实际端点生成模型连接策略。也可以使用 `AnthropicMessages::from_env`（`ANTHROPIC_API_KEY`）或 `GoogleGemini::from_env`（`GEMINI_API_KEY`）。想在不连接供应商的情况下运行测试，请使用[模型与测试指南](./models-and-testing)中的脚本模型。
 
-```mermaid 测试宿主绑定本地模型，智能体返回字符串。
-flowchart TD
-    H[TestHost] --> B[运行绑定]
-    B --> A[Agent::run]
-    A --> O[String]
-```
+`LocalHost` 只自动授权定义中静态注册的本地工具，并拒绝私网模型连接。Rust 工具闭包仍以应用程序进程的权限运行，请只注册可信代码。
 
-## 换成应用自己的绑定
+如需结构化结果，为结果类型派生 `Deserialize` 和 `JsonSchema` 后调用 `.output_json::<T>()`。它验证原始 JSON，且默认不产生公开视图。要展示结果，请显式使用 `.output_json_with_view(...)` 指定公开字段，或用 `.output_public_json::<T>()` 公开整个结构。
 
-保留 `agent` 和 `prompt()`，把测试模型和宿主替换为应用提供的 `RunIdentity`、进程内模型 `Arc<dyn Model>` 和实时授权回调。使用联网模型时，应选择与实际出站行为相符的策略。
+## 接入自己的宿主
 
-```rust
-use owlagent::{
-    harness::run::{EgressPolicy, ModelBinding, RunBindings},
-    model::CancellationToken,
-};
+自定义授权、远程工具、持久化和恢复时，通过 `.host(bindings)` 运行。同一个定义可以接收普通文本，也可以用 `RunInput::keyed` 为输入指定稳定的幂等键。将 `.await` 换成 `.stream()` 可逐条读取事件。
 
-let bindings = RunBindings::new(
-    identity,
-    ModelBinding::new(model, EgressPolicy::LocalOnly),
-    authority,
-    CancellationToken::new(),
-);
-```
+`into_output()` 只提取已完成的业务值。如果运行失败、暂停、取消，或完成时没有输出，可通过 `RunIncomplete::into_result()` 取回完整结果，检查用量和继续执行所需的信息。
 
-`TestHost` 会放行测试操作。生产环境应在 `authority` 中拒绝越权操作，并先核对 `result.outcome.disposition()` 再取输出。运行被拒绝时可能没有文本，直接 `unwrap()` 会触发 panic。
-
-[hosted_flow.rs](https://github.com/owlfoundry/owlagent/blob/main/crates/owlagent/tests/hosted_flow.rs) 展示了关闭所有可选功能的完整宿主。下一步：[复用智能体](./architecture)或[选择集成](./features)。
+见[宿主运行](./host-runs)和[架构](./architecture)。

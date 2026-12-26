@@ -7,12 +7,16 @@ use std::{
 
 use owlagent_core::{Content, ErrorKind, SafeFailure};
 use owlagent_model::{CancellationToken, ModelFuture, ToolKind, ToolSchemaSpec};
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{composition::DependencyValue, failure};
 
-use super::{DeferWhen, ExternalContract, ExternalDelivery, OrderingPolicy, PermissionMode};
+use super::{
+    DeferWhen, ExternalContract, ExternalDelivery, IntoToolOutput, OrderingPolicy, PermissionMode,
+    ToolCallContext,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ToolGroup {
@@ -43,6 +47,7 @@ pub enum ToolSource {
     clippy::struct_excessive_bools,
     reason = "independent trusted opt-ins are not a state machine"
 )]
+#[non_exhaustive]
 pub struct ToolDeclaration {
     pub name: String,
     pub source: ToolSource,
@@ -55,6 +60,7 @@ pub struct ToolDeclaration {
     pub description: Option<String>,
     pub presentation: ToolPresentation,
     pub permission: PermissionMode,
+    pub review: Option<super::ReviewRule>,
     pub grant: Option<String>,
     pub defer: bool,
     pub ordering: OrderingPolicy,
@@ -82,6 +88,7 @@ impl ToolDeclaration {
             description: None,
             presentation: ToolPresentation::default(),
             permission: PermissionMode::Inherit,
+            review: None,
             grant: None,
             defer: false,
             ordering: OrderingPolicy::Independent,
@@ -93,6 +100,19 @@ impl ToolDeclaration {
             max_dispatch_bytes: None,
             max_result_bytes: 64 * 1024,
         }
+    }
+
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    #[cfg(feature = "codeact")]
+    #[must_use]
+    pub fn codeact(mut self, policy: super::CodeActToolPolicy) -> Self {
+        self.codeact = policy;
+        self
     }
 
     pub(crate) fn projection(&self, name: String) -> ToolSchemaSpec {
@@ -125,7 +145,7 @@ pub struct ToolOverride {
 pub type ObjectFields<A> = fn(&mut A, &mut dyn FnMut(&mut String));
 
 type Decode<A> = dyn Fn(Value) -> Result<A, SafeFailure> + Send + Sync;
-type Handler<D, A, R> = dyn Fn(Option<Arc<D>>, A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+type Handler<D, A, R> = dyn Fn(Option<Arc<D>>, A, ToolCallContext) -> ModelFuture<'static, Result<R, SafeFailure>>
     + Send
     + Sync;
 type Project<R> = dyn Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync;
@@ -136,7 +156,7 @@ type Validate = dyn Fn(Value, Option<DependencyValue>) -> Result<ValidatedInvoca
 
 /// A typed registration. The local decoder owns schema conformance, defaulting and
 /// custom validation; the provider schema is the advertised description of that contract.
-pub struct Tool<D> {
+pub struct Tool<D = ()> {
     pub(crate) erased: RegisteredTool,
     marker: PhantomData<fn(D) -> D>,
 }
@@ -177,9 +197,9 @@ impl<D: Any + Send + Sync> Tool<D> {
             Some(TypeId::of::<D>()),
             Arc::new(decode),
             fields,
-            Arc::new(move |deps, value, cancel| {
+            Arc::new(move |deps, value, context| {
                 if let Some(deps) = deps {
-                    invoke(deps, value, cancel)
+                    invoke(deps, value, context.into_cancellation())
                 } else {
                     Box::pin(std::future::ready(Err(binding(
                         "tool_dependencies_mismatch",
@@ -227,9 +247,9 @@ impl<D: Any + Send + Sync> Tool<D> {
                 if let Some(fields) = fields {
                     encoded.replace(&mut typed, fields)?;
                 }
-                Ok(Box::new(move |cancel| {
+                Ok(Box::new(move |context| {
                     Box::pin(async move {
-                        match invoke(deps, typed, cancel).await {
+                        match invoke(deps, typed, context).await {
                             Ok(result) => {
                                 ToolResult::Succeeded(project(result).and_then(|content| {
                                     if crate::json_size::compact_content_bytes(&content, cap)
@@ -255,6 +275,7 @@ impl<D: Any + Send + Sync> Tool<D> {
         };
         Self {
             erased: RegisteredTool {
+                schema_error: None,
                 declaration,
                 dependencies,
                 fields: fields.is_some(),
@@ -267,6 +288,136 @@ impl<D: Any + Send + Sync> Tool<D> {
             },
             marker: PhantomData,
         }
+    }
+
+    /// A zero-argument local tool. The caller must supply an empty JSON object.
+    pub fn text0<F, Fut, R>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoToolOutput + 'static,
+    {
+        Self::typed(name, description, move |_: EmptyArgs| invoke())
+    }
+
+    /// A local tool with offline schema validation followed by deserialization.
+    pub fn typed<A, F, Fut, R>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        A: DeserializeOwned + Serialize + JsonSchema + Send + 'static,
+        F: Fn(A) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoToolOutput + 'static,
+    {
+        Self::typed_registration(name, description, None, move |_, args, _| Ok(invoke(args)))
+    }
+
+    pub fn with_deps<A, F, Fut, R>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        A: DeserializeOwned + Serialize + JsonSchema + Send + 'static,
+        F: Fn(Arc<D>, A) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoToolOutput + 'static,
+    {
+        Self::with_context(name, description, move |deps, args, _| invoke(deps, args))
+    }
+
+    pub fn with_context<A, F, Fut, R>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        A: DeserializeOwned + Serialize + JsonSchema + Send + 'static,
+        F: Fn(Arc<D>, A, ToolCallContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoToolOutput + 'static,
+    {
+        Self::typed_registration(
+            name,
+            description,
+            Some(TypeId::of::<D>()),
+            move |deps, args, context| {
+                let deps = deps.ok_or_else(|| binding("tool_dependencies_mismatch"))?;
+                Ok(invoke(deps, args, context))
+            },
+        )
+    }
+
+    fn typed_registration<A, F, Fut, R>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        dependencies: Option<TypeId>,
+        invoke: F,
+    ) -> Self
+    where
+        A: DeserializeOwned + Serialize + JsonSchema + Send + 'static,
+        F: Fn(Option<Arc<D>>, A, ToolCallContext) -> Result<Fut, SafeFailure>
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoToolOutput + 'static,
+    {
+        let schema = crate::schema::for_type::<A>();
+        let validator = crate::schema::compile_local(&schema);
+        let schema_error = if excludes_object(&schema) {
+            Some(TypedSchemaError::ExcludesObject)
+        } else if validator.is_none() {
+            Some(TypedSchemaError::Invalid)
+        } else {
+            None
+        };
+        let mut tool = Self::register(
+            ToolDeclaration::new(name, schema).description(description),
+            dependencies,
+            Arc::new(move |value| {
+                if !value.is_object()
+                    || !validator.as_ref().is_some_and(|validate| validate(&value))
+                {
+                    return Err(validation_failure());
+                }
+                serde_json::from_value(value).map_err(|_| validation_failure())
+            }),
+            None,
+            Arc::new(move |deps, args, context| {
+                let future = invoke(deps, args, context);
+                Box::pin(async move { future?.await.into_tool_output() })
+            }),
+            Arc::new(Ok),
+        );
+        tool.erased.schema_error = schema_error;
+        tool
+    }
+
+    #[must_use]
+    pub fn permissions(mut self, mode: PermissionMode) -> Self {
+        self.erased.declaration.permission = mode;
+        self
+    }
+
+    /// Set tool-specific risk defaults when the effective permission calls for review.
+    #[must_use]
+    pub fn review_policy(mut self, rule: super::ReviewRule) -> Self {
+        self.erased.declaration.review = Some(rule);
+        self
+    }
+
+    #[must_use]
+    pub fn ordering(mut self, policy: OrderingPolicy) -> Self {
+        self.erased.declaration.ordering = policy;
+        self
     }
 
     #[must_use]
@@ -297,7 +448,7 @@ impl<D: Any + Send + Sync> Tool<D> {
             None,
             Arc::new(decode),
             fields,
-            Arc::new(move |_, value, cancel| invoke(value, cancel)),
+            Arc::new(move |_, value, context| invoke(value, context.into_cancellation())),
             Arc::new(project),
         )
     }
@@ -323,6 +474,7 @@ impl<D: Any + Send + Sync> Tool<D> {
         declaration.defer |= delivery == ExternalDelivery::Blocking;
         Self {
             erased: RegisteredTool {
+                schema_error: None,
                 declaration,
                 fields: false,
                 object_import: None,
@@ -335,11 +487,49 @@ impl<D: Any + Send + Sync> Tool<D> {
     }
 }
 
-/// Owned contributions from one entered Capability, before presentation or supersession.
-#[derive(Default)]
-pub struct Toolset(pub(crate) Vec<RegisteredTool>);
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
 
-impl Toolset {
+/// A group of tools sharing the dependency type of their Agent.
+/// A capability emits an erased set using `erase` when its tools require typed dependencies.
+#[must_use]
+pub struct Toolset<D = ()>(pub(crate) Vec<RegisteredTool>, PhantomData<fn(D) -> D>);
+
+impl<D> Default for Toolset<D> {
+    fn default() -> Self {
+        Self(Vec::new(), PhantomData)
+    }
+}
+
+impl<D: Any + Send + Sync> Toolset<D> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn from_registered(tools: Vec<RegisteredTool>) -> Self {
+        Self(tools, PhantomData)
+    }
+
+    pub fn erase(self) -> Toolset {
+        Toolset(self.0, PhantomData)
+    }
+
+    pub fn tool_fn<A, F, Fut, R>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        A: DeserializeOwned + Serialize + JsonSchema + Send + 'static,
+        F: Fn(A) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoToolOutput + 'static,
+    {
+        self.tool(Tool::typed(name, description, invoke))
+    }
+
     #[cfg(feature = "mcp")]
     pub(crate) fn mcp(
         mut self,
@@ -347,6 +537,7 @@ impl Toolset {
         registration: Arc<crate::mcp::Registration>,
     ) -> Self {
         self.0.push(RegisteredTool {
+            schema_error: None,
             fields: declaration.supports_object_refs,
             declaration,
             dependencies: None,
@@ -364,6 +555,7 @@ impl Toolset {
         browser: crate::capability::browser::BrowserRegistration,
     ) -> Self {
         self.0.push(RegisteredTool {
+            schema_error: None,
             declaration,
             dependencies: None,
             fields: false,
@@ -444,6 +636,7 @@ impl Toolset {
             })
         };
         self.0.push(RegisteredTool {
+            schema_error: None,
             declaration,
             dependencies: None,
             fields: false,
@@ -457,13 +650,11 @@ impl Toolset {
         self
     }
 
-    #[must_use]
-    pub fn tool<D>(mut self, tool: Tool<D>) -> Self {
+    pub fn tool(mut self, tool: Tool<D>) -> Self {
         self.0.push(tool.erased);
         self
     }
 
-    #[must_use]
     pub fn standalone<A, R>(
         self,
         declaration: ToolDeclaration,
@@ -479,7 +670,7 @@ impl Toolset {
         A: Serialize + Send + 'static,
         R: Send + 'static,
     {
-        self.tool(Tool::<()>::standalone(
+        self.tool(Tool::<D>::standalone(
             declaration,
             decode,
             fields,
@@ -488,19 +679,25 @@ impl Toolset {
         ))
     }
 
-    #[must_use]
     pub fn external(
         self,
         declaration: ToolDeclaration,
         contract: ExternalContract,
         delivery: ExternalDelivery,
     ) -> Self {
-        self.tool(Tool::<()>::external(declaration, contract, delivery))
+        self.tool(Tool::<D>::external(declaration, contract, delivery))
     }
+}
+
+#[derive(Clone, Copy)]
+enum TypedSchemaError {
+    ExcludesObject,
+    Invalid,
 }
 
 #[derive(Clone)]
 pub(crate) struct RegisteredTool {
+    schema_error: Option<TypedSchemaError>,
     pub(crate) declaration: ToolDeclaration,
     pub(crate) dependencies: Option<TypeId>,
     pub(crate) fields: bool,
@@ -544,6 +741,7 @@ impl RegisteredTool {
     #[cfg(feature = "realtime")]
     pub(crate) fn live_overlay(declaration: ToolDeclaration) -> Self {
         Self {
+            schema_error: None,
             declaration,
             dependencies: None,
             fields: false,
@@ -578,6 +776,7 @@ impl RegisteredTool {
         registration: crate::capability::codeact::Registration,
     ) -> Self {
         Self {
+            schema_error: None,
             declaration,
             dependencies: None,
             fields: false,
@@ -633,6 +832,7 @@ impl RegisteredTool {
         redact: impl Fn(&Value) -> Value + Send + Sync + 'static,
     ) -> Self {
         Self {
+            schema_error: None,
             declaration,
             dependencies: None,
             fields: false,
@@ -678,6 +878,7 @@ impl RegisteredTool {
         coordinates: crate::environment::desktop::CoordinateSpace,
     ) -> Self {
         Self {
+            schema_error: None,
             declaration,
             dependencies: None,
             fields: false,
@@ -776,8 +977,29 @@ impl RegisteredTool {
         }
     }
 
+    pub(crate) fn is_embedded_local(&self) -> bool {
+        matches!(self.implementation, Implementation::Local { .. })
+            && !matches!(self.declaration.source, ToolSource::Mcp(_))
+            && !self.declaration.transferable
+            && self.declaration.grant.is_none()
+    }
+
     pub(crate) fn check(&self) -> Result<(), SafeFailure> {
         let d = &self.declaration;
+        if d.name.is_empty() {
+            return Err(binding("tool_name_missing"));
+        }
+        match self.schema_error {
+            Some(TypedSchemaError::ExcludesObject) => {
+                return Err(failure(
+                    ErrorKind::InputOrBinding,
+                    "tool_arguments_schema_excludes_object",
+                    "A typed tool's argument schema must allow a JSON object at the root.",
+                ));
+            }
+            Some(TypedSchemaError::Invalid) => return Err(binding("invalid_tool_registration")),
+            None => (),
+        }
         if !d.schema.is_object() || d.supports_object_refs && !self.fields {
             return Err(binding("invalid_tool_registration"));
         }
@@ -788,9 +1010,17 @@ impl RegisteredTool {
         }
         Ok(())
     }
+
+    pub(crate) fn check_dependencies(&self, actual: TypeId) -> Result<(), SafeFailure> {
+        self.check()?;
+        if self.dependencies.is_some_and(|expected| expected != actual) {
+            return Err(binding("tool_dependencies_mismatch"));
+        }
+        Ok(())
+    }
 }
 
-type Invoke = dyn FnOnce(CancellationToken) -> ModelFuture<'static, ToolResult> + Send;
+type Invoke = dyn FnOnce(ToolCallContext) -> ModelFuture<'static, ToolResult> + Send;
 type Bind = dyn FnOnce(&super::objects::EncodedObjects) -> Result<Box<Invoke>, SafeFailure> + Send;
 
 pub(crate) struct ValidatedInvocation {
@@ -822,6 +1052,14 @@ pub(crate) fn binding(code: &str) -> SafeFailure {
         code,
         "The tool surface has an invalid or missing binding.",
     )
+}
+
+fn excludes_object(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind != "object",
+        Some(Value::Array(kinds)) => !kinds.iter().any(|kind| kind.as_str() == Some("object")),
+        _ => false,
+    }
 }
 
 pub(crate) fn validation_failure() -> SafeFailure {

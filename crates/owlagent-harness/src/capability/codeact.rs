@@ -217,6 +217,10 @@ pub(crate) struct Registration {
     pub bound: Arc<Bound>,
 }
 
+impl crate::capability::TypedCapabilityInput for CodeActCapability {
+    type Input = Arc<dyn CodeActRuntime>;
+}
+
 impl Capability for CodeActCapability {
     fn id(&self) -> &CapabilityId {
         &self.id

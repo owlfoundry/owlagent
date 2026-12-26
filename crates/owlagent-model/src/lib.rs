@@ -25,6 +25,9 @@ pub use interface::{
     ProviderEventStream, Rejection, ResponseCandidate, ReuseAuthorization, StreamDisposition,
     StreamMetadata, Transport, establish,
 };
+mod binding;
+pub use binding::{EgressPolicy, ModelBinding};
+
 pub use profile::{
     ModelCapabilities, ModelProfile, ModelProfileOverride, ModelRoute, ModelSelector, Provider,
     ProviderCatalog, RouteAuthorization, RunModelResolver, Support,

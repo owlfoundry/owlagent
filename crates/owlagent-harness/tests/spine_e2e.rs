@@ -25,7 +25,7 @@ use owlagent_core::{
     UsageSnapshot,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, HarnessRunEvent, RunInput,
     checkpoint::{
         BoundaryKind, BoundarySink, CheckpointCandidate, CheckpointCompatibility, ForkStores,
         ForkTarget, Frontier, HarnessState, NextModel, PassiveChild, PortableState, Publication,
@@ -590,15 +590,15 @@ fn tool_agent(writes: Arc<AtomicUsize>) -> Agent<(), String> {
             ))
         },
     );
-    HarnessBuilder::new("spine")
+    AgentBuilder::new("spine")
         .instructions("authored instruction")
         .output(output())
         .max_output_retries(1)
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(store)
         .tool(write)
-        .capability(Arc::new(UserInteraction::new()))
-        .capability(Arc::new(client))
+        .capability_arc(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(client))
         .tool_permissions(ToolPermissions {
             rules: [
                 ("tool/native/store".into(), PermissionMode::Review),
@@ -614,7 +614,7 @@ fn tool_agent(writes: Arc<AtomicUsize>) -> Agent<(), String> {
 
 fn configure_tools(bindings: RunBindings<'static>, export: ObjectExport) -> RunBindings<'static> {
     bindings
-        .with_host_configuration(HostConfiguration {
+        .replace_host_configuration(HostConfiguration {
             limits: owlagent_harness::run::RunLimits {
                 private_network_access: Some(owlagent_core::PrivateNetworkAccess::AllowLocal),
                 ..Default::default()
@@ -866,7 +866,11 @@ async fn deferred_spine() {
         deferred_tools: Some(true),
         ..Default::default()
     };
-    let mut stream = agent.stream((), input("initial-request"), bindings, overrides.clone());
+    let mut stream = agent
+        .run(input("initial-request"))
+        .overrides(overrides.clone())
+        .host(bindings)
+        .stream();
     let steering = stream.steering();
     let mut receipts = Vec::new();
     let mut abort = Some(abort);
@@ -932,12 +936,14 @@ async fn deferred_spine() {
     };
     assert!(open.state().deferred.as_ref().unwrap().accepted.is_none());
     checkpoints.fault_next(BoundaryKind::Waiting, CutFault::LoseAck);
-    let resumed = agent.stream_from(
-        (),
-        resume.clone(),
-        configure_tools(host.successor_bindings(&cold).unwrap().0, export.clone()),
-        overrides.clone(),
-    );
+    let resumed = agent
+        .resume(resume.clone())
+        .overrides(overrides.clone())
+        .host(configure_tools(
+            host.successor_bindings(&cold).unwrap().0,
+            export.clone(),
+        ))
+        .stream();
     let steer_after_restore = resumed.steering();
     let result = resumed.collect().await.unwrap();
     assert_eq!(
@@ -973,12 +979,12 @@ async fn deferred_spine() {
         3
     );
     let duplicate = agent
-        .run_from(
-            (),
-            resume,
-            configure_tools(host.successor_bindings(&cold).unwrap().0, export),
-            overrides,
-        )
+        .resume(resume)
+        .overrides(overrides)
+        .host(configure_tools(
+            host.successor_bindings(&cold).unwrap().0,
+            export,
+        ))
         .await
         .unwrap();
     assert!(
@@ -1216,7 +1222,7 @@ fn responses_agent(jobs: Arc<Mutex<Vec<Arc<Notify>>>>) -> Agent<(), SpineVerdict
             matched_rule_id: "per-token".into(),
         }),
     };
-    HarnessBuilder::new("responses-spine")
+    AgentBuilder::new("responses-spine")
         .instructions("authored responses spine instruction")
         .output(contract)
         .max_output_retries(1)
@@ -1396,12 +1402,8 @@ async fn compaction_and_fork_spine() {
 
     // 1. Produce a real passive child continuation with an externalized blob and a settled retained receipt.
     let child_run_1 = agent
-        .run(
-            (),
-            input("child-start"),
-            source_host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("child-start"))
+        .host(source_host.checkpoint_bindings().0)
         .await
         .unwrap();
     assert_eq!(
@@ -1451,16 +1453,12 @@ async fn compaction_and_fork_spine() {
     );
 
     let child_run_2 = agent
-        .run_from(
-            (),
-            RestoreRequest {
-                resume_usage: true,
-                input: Some(input("child-settle")),
-                ..RestoreRequest::new(child_open_cut.clone())
-            },
-            source_host.successor_bindings(&child_open_cut).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest {
+            resume_usage: true,
+            input: Some(input("child-settle")),
+            ..RestoreRequest::new(child_open_cut.clone())
+        })
+        .host(source_host.successor_bindings(&child_open_cut).unwrap().0)
         .await
         .unwrap();
     assert_eq!(
@@ -1483,12 +1481,8 @@ async fn compaction_and_fork_spine() {
     .await;
 
     let parent_run_1 = agent
-        .run_from(
-            (),
-            RestoreRequest::new(parent_seed.clone()),
-            source_host.successor_bindings(&parent_seed).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(parent_seed.clone()))
+        .host(source_host.successor_bindings(&parent_seed).unwrap().0)
         .await
         .unwrap();
     assert_eq!(
@@ -1527,19 +1521,17 @@ async fn compaction_and_fork_spine() {
         ..Default::default()
     };
     let parent_run_2 = agent
-        .run_from(
-            (),
-            RestoreRequest {
-                resume_usage: true,
-                input: Some(input("parent-overflow")),
-                ..RestoreRequest::new(parent_cut_1.clone())
-            },
+        .resume(RestoreRequest {
+            resume_usage: true,
+            input: Some(input("parent-overflow")),
+            ..RestoreRequest::new(parent_cut_1.clone())
+        })
+        .host(
             source_host
                 .successor_bindings(&parent_cut_1)
                 .unwrap()
                 .0
                 .with_compaction(compaction.clone()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -1568,20 +1560,20 @@ async fn compaction_and_fork_spine() {
         ExecutionStatus::Succeeded
     );
 
-    let mut stream = agent.stream_from(
-        (),
-        RestoreRequest {
+    let mut stream = agent
+        .resume(RestoreRequest {
             resume_usage: true,
             input: Some(input("parent-compact-now")),
             ..RestoreRequest::new(parent_fenced_cut.clone())
-        },
-        source_host
-            .successor_bindings(&parent_fenced_cut)
-            .unwrap()
-            .0
-            .with_compaction(compaction),
-        RunOverrides::default(),
-    );
+        })
+        .host(
+            source_host
+                .successor_bindings(&parent_fenced_cut)
+                .unwrap()
+                .0
+                .with_compaction(compaction),
+        )
+        .stream();
     let mut saw_summary = false;
     let mut patch_dispositions = Vec::new();
     let mut parent_run_3 = None;
@@ -1728,15 +1720,11 @@ async fn compaction_and_fork_spine() {
         Publication::Committed(_)
     ));
     let forked_run = agent
-        .run_from(
-            (),
-            RestoreRequest {
-                input: Some(input("forked-followup")),
-                ..RestoreRequest::new(forked_cut.clone())
-            },
-            target_host.successor_bindings(&forked_cut).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest {
+            input: Some(input("forked-followup")),
+            ..RestoreRequest::new(forked_cut.clone())
+        })
+        .host(target_host.successor_bindings(&forked_cut).unwrap().0)
         .await
         .unwrap();
     assert_eq!(forked_run.outcome.disposition(), &RunDisposition::Completed);

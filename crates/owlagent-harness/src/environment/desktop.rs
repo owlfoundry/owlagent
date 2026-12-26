@@ -27,6 +27,7 @@ pub struct DisplayGeometry {
 #[cfg(feature = "realtime")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FrameGeometry {
     Native {
         geometry: NativeGeometry,
@@ -35,6 +36,15 @@ pub enum FrameGeometry {
     Envd {
         proof: EnvdFrameProof,
     },
+}
+
+#[cfg(feature = "realtime")]
+impl FrameGeometry {
+    /// Attach evidence from a native desktop provider.
+    #[must_use]
+    pub const fn native(geometry: NativeGeometry) -> Self {
+        Self::Native { geometry }
+    }
 }
 
 /// This proof is minted only for an ESF1 frame owned by the Envd screen adapter.

@@ -23,7 +23,7 @@ pub mod testing;
 pub mod usage;
 pub mod web;
 
-pub use composition::{Agent, AgentDefinition, HarnessBuilder};
+pub use composition::{Agent, AgentBuilder, AgentDefinition};
 pub use run::{
     HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent, HarnessRunStream, RunInput,
     StreamTruncated,

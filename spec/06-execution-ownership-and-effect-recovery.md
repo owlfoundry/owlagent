@@ -22,6 +22,9 @@ task, provider connection, or interpreter. A Host that needs continuity across w
 supplies a durable intent/record boundary and a provider recovery route for any work it claims
 to recover.
 
+`LocalHost` supplies ordering and a per-Run effect gate for statically declared local application
+tools. It grants no dynamic or external execution authority and has no durable recovery boundary.
+
 ## Identity and correlation
 
 ```mermaid
@@ -41,7 +44,10 @@ distinct. A fork retains history without inheriting the original control route.
 
 `ExecutionId` identifies admitted work within its owner's retention scope. Each `OperationId`
 identifies one effect attempt within the target's scope, including Device, generation and Session
-for EIP. A single execution can produce multiple operations.
+for EIP. A single execution can produce multiple operations. `ToolCallContext` gives a local callable
+its admitted operation, target occurrence, cancellation and deadline for correlation. The context
+observes cancellation without control of the execution lease. Cancelling a low-level callback
+token stops work beneath that callback without cancelling the lease.
 
 A proxy or runner resolves and checks the actual called target at each dispatch. It retains the
 enclosing call identity and uses a distinct, scoped occurrence for each nested invocation. Each

@@ -925,12 +925,14 @@ async fn run(
     let bindings = host
         .checkpoint_bindings()
         .0
-        .with_host_configuration(host_config())
+        .replace_host_configuration(host_config())
         .with_tool_reviewer(ToolReviewer::default())
         .with_environment(MountCatalog::new([fixture.mount(actions, true)], None).unwrap())
         .0;
     let run = agent(mode)
-        .run((), input(), bindings, overrides())
+        .run(input())
+        .overrides(overrides())
+        .host(bindings)
         .await
         .unwrap();
     (host, gate, run)
@@ -1798,23 +1800,20 @@ async fn loopback_retained_shell_keeps_live_default_after_run_close() {
             MountCatalog::new([fixture.mount(&[Action::Shell], true)], None).unwrap(),
         );
         let runner = agent(PermissionMode::Allow);
-        let (result, ()) = tokio::join!(
-            Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
-            async {
-                gate.wait_for_gate().await;
-                match change {
-                    GateChange::None => (),
-                    GateChange::Replace => {
-                        controller
-                            .replace(fixture.mount(&[Action::Shell], true))
-                            .unwrap();
-                    }
-                    GateChange::Revoke => fixture.allowed.store(false, SeqCst),
-                    GateChange::Unmount => unreachable!(),
+        let (result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
+            gate.wait_for_gate().await;
+            match change {
+                GateChange::None => (),
+                GateChange::Replace => {
+                    controller
+                        .replace(fixture.mount(&[Action::Shell], true))
+                        .unwrap();
                 }
-                tokio::time::advance(crate::environment::tools::FOREGROUND_WAIT).await;
+                GateChange::Revoke => fixture.allowed.store(false, SeqCst),
+                GateChange::Unmount => unreachable!(),
             }
-        );
+            tokio::time::advance(crate::environment::tools::FOREGROUND_WAIT).await;
+        });
         let result = result.unwrap();
         assert_eq!(result.output.as_deref(), Some("done"));
         assert_eq!(result.outcome.cleanup_issues(), []);

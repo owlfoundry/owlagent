@@ -256,6 +256,11 @@ Transport choice changes connection behavior, not the meaning of output or tool 
 | Observation  | Report the transport actually used, including permitted fallback                   |
 
 WebSocket policy evaluation maps `ws` and `wss` to their corresponding HTTP origins.
+Official environment-backed adapters use a fixed HTTPS endpoint and deny private network access.
+A derived `ModelBinding` names the bound direct inference hosts and ports when credential lookup
+has no network effects. A proxy or credential source with undeclared egress cannot establish a
+narrow egress claim. The Host's address and endpoint ceilings remain authoritative at admission.
+
 The adapter rejects redirect-based endpoint changes and applies the Host's proxy and TLS policy.
 The Host may bind fixed, non-secret query parameters, such as Azure `api-version`. The raw
 endpoint URL and per-request options cannot introduce arbitrary query parameters.
@@ -448,7 +453,11 @@ ordinary text still fails an output-tool-only business contract.
 An output declaration cannot collide with an ordinary function, proxy control, or native tool.
 
 A declarative object contract validates against its supplied JSON Schema, including nested requirements,
-without coercing strings into numbers or retrieving remote schemas.
+without coercing strings into numbers or retrieving remote schemas. The typed JSON helpers
+derive the schema from the business type, then validate the candidate before deserializing it.
+`OutputContract::new` accepts a custom decoder; that decoder owns its custom local acceptance rules.
+`output_json` supplies no public view. `output_json_with_view` publishes only the caller-selected
+projection, and `output_public_json` explicitly opts in to serializing the business value.
 Adapters normalize wire fragments of one answer before local acceptance. A text-encoded native
 JSON answer becomes structured output only on a successful finish; truncation keeps the provider
 finish reason and usage without parsing a partial document. Prompted output exposes incremental

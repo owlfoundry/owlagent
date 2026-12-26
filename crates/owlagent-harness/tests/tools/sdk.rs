@@ -162,7 +162,8 @@ pub(super) fn assert_valid_cut_and_public_history(result: &HarnessRunResult<Stri
 
 #[tokio::test]
 async fn standalone_and_external_construct_for_a_nonunit_agent() {
-    let agent = HarnessBuilder::<String, String>::new("nonunit")
+    let agent = AgentBuilder::new("nonunit")
+        .deps::<String>()
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(Tool::standalone(
             ToolDeclaration::new("read", json!({"type":"object"})),
@@ -190,12 +191,9 @@ async fn standalone_and_external_construct_for_a_nonunit_agent() {
     let host = TestHost::new(model([no_args("read"), no_args("external"), text("done")]))
         .with_execution(Arc::new(TestExecution::default()), false);
     let result = agent
-        .run(
-            "dependencies".to_owned(),
-            input(),
-            host.bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input())
+        .deps("dependencies".to_owned())
+        .host(host.bindings().0)
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
@@ -219,9 +217,119 @@ fn builder_rejects_invalid_static_tool_registrations() {
             builder()
                 .tool(counting_tool(declaration, &calls, true))
                 .build(),
-            Err(owlagent_harness::composition::BuildError::InvalidToolRegistration)
+            Err(owlagent_harness::composition::BuildError::InvalidToolRegistration { .. })
         ));
     }
+}
+
+#[test]
+fn typed_registration_requires_an_object_root_but_accepts_composed_schemas() {
+    use owlagent_harness::composition::BuildError;
+
+    #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+    #[serde(untagged)]
+    enum Composite {
+        Object { count: u32 },
+        Scalar(u32),
+    }
+
+    let result = builder()
+        .tool_fn("scalar", "Takes a scalar", |_: u32| async {})
+        .build();
+    let Err(BuildError::InvalidToolRegistration { name, reason }) = result else {
+        panic!("expected the scalar tool registration to fail");
+    };
+    assert_eq!(name, "scalar");
+    assert_eq!(reason.code, "tool_arguments_schema_excludes_object");
+
+    assert!(
+        builder()
+            .tool_fn(
+                "composed",
+                "Accepts an object",
+                |args: Composite| async move {
+                    match args {
+                        Composite::Object { count } | Composite::Scalar(count) => count.to_string(),
+                    }
+                }
+            )
+            .build()
+            .is_ok()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_low_level_tool_token_does_not_interrupt_its_lease() {
+    let agent = builder()
+        .tool(Tool::standalone(
+            ToolDeclaration::new("read", json!({"type":"object"})),
+            Ok::<Value, SafeFailure>,
+            None,
+            |_, cancel| {
+                Box::pin(async move {
+                    cancel.cancel();
+                    // Stay pending longer than the owner's one-second interruption drain.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    Ok(())
+                })
+            },
+            |()| Ok(vec![Content::Text("finished".into())]),
+        ))
+        .build()
+        .unwrap();
+    let host = TestHost::new(model([no_args("read"), text("done")]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let result = run(&agent, &host).await;
+    assert_eq!(result.output.as_deref(), Some("done"));
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Returned
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_cancellation_reaches_the_read_only_tool_context() {
+    #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+    struct Empty {}
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let observed = Arc::new(AtomicBool::new(false));
+    let entered_by_tool = entered.clone();
+    let observed_by_tool = observed.clone();
+    let agent = builder()
+        .tool_with_context(
+            "read",
+            "Wait for cancellation",
+            move |_: Arc<()>, _: Empty, ctx| {
+                let entered = entered_by_tool.clone();
+                let observed = observed_by_tool.clone();
+                async move {
+                    assert!(!ctx.is_cancelled());
+                    entered.notify_one();
+                    ctx.cancelled().await;
+                    assert!(ctx.is_cancelled());
+                    observed.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .build()
+        .unwrap();
+    let host = TestHost::new(model([no_args("read")]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let (bindings, cancel) = host.bindings();
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(agent.run(input()).host(bindings), async {
+            entered.notified().await;
+            cancel.cancel();
+        })
+    })
+    .await
+    .unwrap();
+    assert!(observed.load(Ordering::SeqCst));
+    assert!(matches!(
+        result.unwrap().outcome.disposition(),
+        RunDisposition::Cancelled
+    ));
 }
 
 struct ScopedTool {
@@ -238,10 +346,9 @@ impl Capability for ScopedTool {
     }
 
     fn requirements(&self) -> CapabilityRequirements {
-        CapabilityRequirements {
-            grants: self.declared.then(|| "read".into()).into_iter().collect(),
-            ..CapabilityRequirements::default()
-        }
+        let mut requirements = CapabilityRequirements::default();
+        requirements.grants = self.declared.then(|| "read".into()).into_iter().collect();
+        requirements
     }
 
     fn bind(
@@ -312,7 +419,7 @@ async fn owner_tools_use_live_scratch_and_require_a_declared_current_grant() {
                 no_args("get")
             };
             let model = model([turn, text("finished")]);
-            let agent = builder().capability(Arc::new(cap)).build().unwrap();
+            let agent = builder().capability_arc(Arc::new(cap)).build().unwrap();
             let thread = ThreadId::new("scoped");
             let execution = Arc::new(TestExecution::default());
             let bindings = RunBindings::new(
@@ -335,10 +442,7 @@ async fn owner_tools_use_live_scratch_and_require_a_declared_current_grant() {
             )
             .with_thread_ordering(execution.ordering(&thread))
             .with_effect_gate(execution);
-            let result = agent
-                .run((), input(), bindings, RunOverrides::default())
-                .await
-                .unwrap();
+            let result = agent.run(input()).host(bindings).await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_eq!(revoke.load(Ordering::SeqCst), declared);
             if declared {
@@ -398,7 +502,7 @@ async fn continuation_compares_the_actual_routes_even_when_the_provider_projecti
             let source_changed = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(AtomicUsize::new(0));
             let agent = builder()
-                .capability(Arc::new(ResumeTool {
+                .capability_arc(Arc::new(ResumeTool {
                     owner: CapabilityId::new("portable"),
                     source_changed: source_changed.clone(),
                     calls: calls.clone(),
@@ -428,12 +532,8 @@ async fn continuation_compares_the_actual_routes_even_when_the_provider_projecti
             let host = TestHost::new(model.clone())
                 .with_execution(Arc::new(TestExecution::default()), false);
             let first = agent
-                .run(
-                    (),
-                    input(),
-                    host.checkpoint_bindings().0,
-                    RunOverrides::default(),
-                )
+                .run(input())
+                .host(host.checkpoint_bindings().0)
                 .await
                 .unwrap();
             assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
@@ -442,12 +542,8 @@ async fn continuation_compares_the_actual_routes_even_when_the_provider_projecti
             request.resume_usage = true;
             source_changed.store(changed, Ordering::SeqCst);
             let result = agent
-                .run_from(
-                    (),
-                    request,
-                    host.successor_bindings(&cut).unwrap().0,
-                    RunOverrides::default(),
-                )
+                .resume(request)
+                .host(host.successor_bindings(&cut).unwrap().0)
                 .await
                 .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 0);

@@ -24,8 +24,8 @@ use owlagent_model::ModelFuture;
 use sha2::{Digest, Sha256};
 
 use super::{
-    PermissionMode, RunDisposition, RunOverrides, TestHost, ToolKind, Value, argument_turn,
-    builder, input, json, model, text,
+    PermissionMode, RunDisposition, TestHost, ToolKind, Value, argument_turn, builder, input, json,
+    model, text,
 };
 
 const URI: &str = "file:///skills/fixture/SKILL.md";
@@ -217,7 +217,10 @@ fn subprocess_host(
 async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_skills() {
     let executable = fixture_python();
     let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
-    let agent = builder().capability(capability.clone()).build().unwrap();
+    let agent = builder()
+        .capability_arc(capability.clone())
+        .build()
+        .unwrap();
 
     for (selected, tampered, mode) in [
         (true, false, "normal"),
@@ -238,9 +241,7 @@ async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_ski
                 selected_skills: selected.then(|| vec![server.selection()]),
                 ..Default::default()
             });
-        let result = Box::pin(agent.run((), input(), bindings, RunOverrides::default()))
-            .await
-            .unwrap();
+        let result = Box::pin(agent.run(input()).host(bindings)).await.unwrap();
         let wire: Vec<Value> = fs::read_to_string(directory.path().join("wire.ndjson"))
             .unwrap()
             .lines()
@@ -336,7 +337,7 @@ async fn stdio_discloses_only_assistant_content_before_history_and_model_project
     let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
     #[cfg(feature = "otel")]
     let (_provider, spans, config) = super::trace_fixture();
-    let agent = builder().capability(capability.clone());
+    let agent = builder().capability_arc(capability.clone());
     #[cfg(feature = "otel")]
     let agent = agent.otel(config());
     let agent = agent.build().unwrap();
@@ -350,7 +351,7 @@ async fn stdio_discloses_only_assistant_content_before_history_and_model_project
             .bindings()
             .0
             .with_input(capability.id().clone(), McpRunInput(server));
-        let mut stream = agent.stream((), input(), bindings, RunOverrides::default());
+        let mut stream = agent.run(input()).host(bindings).stream();
         let result = loop {
             match stream.next().await.expect("terminal public event") {
                 owlagent_harness::run::HarnessRunEvent::Observation { observation, .. } => {
@@ -440,8 +441,8 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
     child.codeact = CodeActToolPolicy::Inline;
     let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
     let agent = builder()
-        .capability(capability.clone())
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(capability.clone())
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .tool(counting_tool(child, &calls, true))
         .build()
         .unwrap();
@@ -452,9 +453,7 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
         .0
         .with_input(capability.id().clone(), McpRunInput(server))
         .with_codeact_runtime(Arc::new(Runtime::default()));
-    let result = Box::pin(agent.run((), input(), bindings, RunOverrides::default()))
-        .await
-        .unwrap();
+    let result = Box::pin(agent.run(input()).host(bindings)).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let replies = reply_group(&result, 0);

@@ -1,4 +1,4 @@
-//! Offline schema compilation supplied by the trusted Host.
+//! Offline schema compilation for SDK contracts and trusted Host extensions.
 
 use std::sync::Arc;
 
@@ -33,4 +33,17 @@ pub(crate) fn self_contained(value: &Value) -> bool {
         Value::Array(values) => values.iter().all(self_contained),
         _ => true,
     }
+}
+
+/// Compile local authored contracts without retrieving schemas from disk or the network.
+pub(crate) fn compile_local(schema: &Value) -> Option<SchemaValidator> {
+    let validator = jsonschema::options().offline().build(schema).ok()?;
+    Some(Arc::new(move |value| validator.is_valid(value)))
+}
+
+pub(crate) fn for_type<T: schemars::JsonSchema>() -> Value {
+    schemars::generate::SchemaSettings::draft2020_12()
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value()
 }

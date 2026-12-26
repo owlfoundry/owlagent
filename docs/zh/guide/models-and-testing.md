@@ -5,14 +5,15 @@ description: 绑定模型配置和凭据，选择测试夹具，并在本地回�
 
 # 模型与测试
 
-先确认模型实际收到了什么，再排查供应商接口。启用 `testing`，复用[快速入门](./getting-started)中的文本智能体和 `prompt()`。宿主提供身份和授权回调，下面的测试无需 API 密钥。
+启用 `testing` 后，可用脚本模型检查模型实际收到的请求。本例不需要 API 密钥。
 
 ## 检查一次预备请求
 
 ```rust
+use std::sync::Arc;
 use owlagent::{
-    harness::run::{EgressPolicy, ModelBinding, RunBindings},
-    model::{CancellationToken, FinishReason, PartKind, PartValue, ProviderEvent,
+    Agent, ModelBinding, harness::run::EgressPolicy,
+    model::{FinishReason, PartKind, PartValue, ProviderEvent,
             testing::{ScriptedModel, Step}},
 };
 
@@ -25,12 +26,10 @@ let model = Arc::new(ScriptedModel::from_steps([vec![
         reason: FinishReason::Stop, safe_detail: None,
     }),
 ]]));
-let bindings = RunBindings::new(
-    identity, ModelBinding::new(model.clone(), EgressPolicy::LocalOnly),
-    authority, CancellationToken::new(),
-);
-let result = agent.run((), prompt(), bindings, Default::default()).await.unwrap();
-assert_eq!(result.output.as_deref(), Some("ready"));
+let agent = Agent::builder("fixture").build()?;
+let binding = ModelBinding::new(model.clone(), EgressPolicy::LocalOnly);
+let result = agent.run("Say ready").embedded(binding).await?;
+assert_eq!(result.into_output()?, "ready");
 assert_eq!(model.received().len(), 1);
 ```
 

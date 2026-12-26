@@ -15,6 +15,9 @@ pub(crate) mod review;
 pub(crate) mod runtime;
 pub(crate) mod search;
 pub(crate) mod surface;
+mod typed;
+
+pub use typed::{IntoToolOutput, Json, ToolCallContext};
 
 pub use client::{ClientTool, ClientTools, ClientToolsInput};
 pub use deferred::{

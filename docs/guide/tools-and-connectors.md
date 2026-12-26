@@ -5,25 +5,20 @@ description: Expose local functions and external capabilities under separate Hos
 
 # Tools and connectors
 
-Expose a Rust function to an agent, then decide which remote tools and callbacks may join it. The base build supports local tools, Web and Connector interfaces. The host supplies authorization, execution ordering, and an effect gate. The example uses `serde_json` and a `HarnessBuilder<(), String>` with a cost policy.
+Use an async Rust closure to add a local tool. Static local tools can run directly through `LocalHost`.
 
 ## Register a local function
 
 ```rust
-use owlagent::{core::Content, harness::tools::{Tool, ToolDeclaration}};
-use serde_json::{Value, json};
+use owlagent::Agent;
 
-let ping = Tool::standalone(
-    ToolDeclaration::new("ping", json!({"type":"object", "properties":{}})),
-    Ok::<Value, _>,
-    None,
-    |_, _| Box::pin(async { Ok(()) }),
-    |()| Ok(vec![Content::Text("pong".into())]),
-);
-let agent = builder.tool(ping).build()?;
+let agent = Agent::builder("status")
+    .tool_text0("ping", "Return service status", || async { "pong" })
+    .build()?;
+let text = agent.run("Call ping").embedded(model.binding()).await?.into_output()?;
 ```
 
-Ask the model to call `ping` with `{}`. The projected tool reply contains `pong`. Inspect the tool result separately from the final model answer.
+For arguments, derive `Deserialize`, `Serialize`, and `JsonSchema` on the argument type and use `tool_fn`. Use `tool_with_context` to receive the operation ID, target occurrence, cancellation, and deadline. Group related tools with `Toolset`.
 
 ```mermaid Discovery shows a redacted definition. Execution still requires a grant for the original target.
 flowchart TD
@@ -43,7 +38,7 @@ Use a dedicated local run for this example. The host has approved the MCP loopba
 ```rust
 use owlagent::{
     core::PrivateNetworkAccess,
-    harness::{capability::Capability, run::HostConfiguration},
+    harness::run::HostConfiguration,
 };
 
 let mut host: HostConfiguration = local_run_policy;
@@ -54,9 +49,9 @@ match &mut host.limits.allowed_hosts {
 }
 host.limits.private_network_access.get_or_insert(PrivateNetworkAccess::AllowLocal);
 let bindings = bindings
-    .with_input(mcp.id().clone(), mcp_input)
+    .bind(&mcp, mcp_input)
     .with_codeact_runtime(runtime)
-    .with_host_configuration(host);
+    .replace_host_configuration(host);
 ```
 
 - **MCP:** Only blocks without `audience` or with a valid audience including `assistant` reach the model. User-only, empty, and malformed audiences are dropped. Protocol `_meta` stays out of model content; `structuredContent` remains application data.
@@ -64,7 +59,7 @@ let bindings = bindings
 - **Web and connectors:** Bind `WebProvider` for search or retrieval. Bind `ConnectorProvider` and `ConnectorHost` to a pinned account and catalog. Verify webhook envelopes and deduplicate events before delivery.
 
 ::: warning Direct network access
-`with_host_configuration` replaces the entire host configuration. Do not overwrite existing host restrictions, budgets, grants, or required checks with `HostConfiguration::default()`.
+`replace_host_configuration` replaces the entire host configuration. Do not overwrite existing host restrictions, budgets, grants, or required checks with `HostConfiguration::default()`.
 
 Direct connections default to `PrivateNetworkAccess::Deny`. `AllowLocal` applies to the entire run, not just one MCP server. The example preserves an explicit `Deny` and keeps loopback blocked if the original allowlist excluded it. Cloud metadata addresses remain blocked. Recheck redirects and resolved addresses before connecting.
 :::

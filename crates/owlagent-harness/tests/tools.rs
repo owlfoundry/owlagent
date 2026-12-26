@@ -8,7 +8,7 @@ use owlagent_core::{
     OutputSettlement, RequestPart, RetryHint, SafeFailure, validate_batch_for_request,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, HarnessRunResult, RunInput,
+    Agent, AgentBuilder, HarnessRunResult, RunInput,
     composition::{ModelCostPolicy, OutputCandidate, OutputContract, OutputSchema},
     run::{RunDisposition, RunOverrides},
     testing::{TestExecution, TestHost},
@@ -176,8 +176,8 @@ fn trace_fixture() -> (
     })
 }
 
-fn builder() -> HarnessBuilder<(), String> {
-    HarnessBuilder::new("tool-conformance")
+fn builder() -> AgentBuilder<(), String> {
+    AgentBuilder::new("tool-conformance")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
 }
@@ -207,7 +207,7 @@ fn model(turns: impl IntoIterator<Item = Vec<Step>>) -> Arc<ScriptedModel> {
 }
 
 async fn run(agent: &Agent<(), String>, host: &TestHost) -> HarnessRunResult<String> {
-    Box::pin(agent.run((), input(), host.bindings().0, RunOverrides::default()))
+    Box::pin(agent.run(input()).host(host.bindings().0))
         .await
         .unwrap()
 }
@@ -536,7 +536,10 @@ async fn owner_contribution_is_frozen_once_per_step_and_old_names_are_closed() {
         calls: Arc::new(AtomicUsize::new(0)),
         steps: std::sync::Mutex::new(Vec::new()),
     });
-    let agent = builder().capability(capability.clone()).build().unwrap();
+    let agent = builder()
+        .capability_arc(capability.clone())
+        .build()
+        .unwrap();
     let model = model([
         argument_turn("turn_0", &json!({})),
         argument_turn("turn_0", &json!({})),

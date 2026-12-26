@@ -21,7 +21,7 @@ use owlagent::{
         SafeFailure, ToolReturnPart, Usage, UsageUpdate, UsageUpdateMode,
     },
     harness::{
-        Agent, HarnessBuilder, HarnessRunEvent, RunInput,
+        Agent, AgentBuilder, HarnessRunEvent, RunInput,
         capability::{
             MemoryAccess, ObjectStoreCapability,
             file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
@@ -40,7 +40,7 @@ use owlagent::{
                 trace::{SpanBuilder, Tracer, TracerProvider, noop::NoopSpan},
             },
         },
-        run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunOverrides},
+        run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition},
         subagents::{ChildEdge, InlineHost, InlineInvocation, ParentCall},
         testing::{ExecutionEvent, TestExecution, TestHost},
         tools::{ObjectExport, ObjectRefTools},
@@ -393,7 +393,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
     let export = object_export(store.clone());
     let objects = Arc::new(ObjectStoreCapability::default());
     let memory = Arc::new(FileMemoryCapability::default());
-    let child: Agent<(), String> = HarnessBuilder::new("reader")
+    let child: Agent<(), String> = AgentBuilder::new("reader")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
@@ -414,12 +414,12 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
     let tracer = CountingTracer::default();
     let mut otel = OtelConfig::default().with_tracer_provider(tracer.clone());
     otel.trace_level = Some(TraceLevel::Verbose);
-    let agent: Agent<(), String> = HarnessBuilder::new("full-host")
+    let agent: Agent<(), String> = AgentBuilder::new("full-host")
         .cost_policy(ModelCostPolicy::Catalog(catalog.clone()))
         .otel(otel)
-        .capability(objects.clone())
-        .capability(memory.clone())
-        .child(edge)
+        .capability_arc(objects.clone())
+        .capability_arc(memory.clone())
+        .subagent_edge(edge)
         .build()
         .unwrap();
     let mut profile = fixture_profile();
@@ -480,7 +480,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
     let mut frames = Vec::new();
     let mut calls = Vec::new();
     let mut terminal = None;
-    let mut stream = agent.stream((), prompt, bindings, RunOverrides::default());
+    let mut stream = agent.run(prompt).host(bindings).stream();
     while let Some(item) = stream.next().await {
         let batch = observer.observe(&item).unwrap();
         frames.extend(batch.durable);
@@ -592,7 +592,7 @@ async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_rev
 
     let cache = PriceCache::github().open().await.unwrap();
     let original = cache.current();
-    let agent = HarnessBuilder::<(), String>::new("price-admission")
+    let agent = AgentBuilder::new("price-admission")
         .cost_policy(ModelCostPolicy::Live(Arc::new(cache.handle())))
         .build()
         .unwrap();
@@ -602,10 +602,7 @@ async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_rev
         ))
     };
     let host = make_host();
-    let old = agent
-        .run((), input(), host.bindings().0, RunOverrides::default())
-        .await
-        .unwrap();
+    let old = agent.run(input()).host(host.bindings().0).await.unwrap();
     assert!(
         matches!(&old.usage_snapshot.records[0].valuation, ModelCostQuote::Estimated { provenance: PricingProvenance::Catalog { revision }, .. } if revision == &original.revision)
     );
@@ -616,12 +613,8 @@ async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_rev
     let model = Arc::new(pricing_suspension(&observed).with_profile(pricing_profile()));
     let host = TestHost::new(model.clone());
     let suspended = agent
-        .run(
-            (),
-            input(),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     assert_eq!(suspended.outcome.disposition(), &RunDisposition::Suspended);
@@ -634,12 +627,8 @@ async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_rev
         .unwrap();
     let new = cache.set_overlay(overlay);
     let next = agent
-        .run(
-            (),
-            input(),
-            make_host().bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(make_host().bindings().0)
         .await
         .unwrap();
     assert!(
@@ -652,12 +641,8 @@ async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_rev
         restore
     };
     let denied = agent
-        .run_from(
-            (),
-            restore(),
-            host.successor_bindings(&cut).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(restore())
+        .host(host.successor_bindings(&cut).unwrap().0)
         .await
         .unwrap();
     assert!(
@@ -665,14 +650,12 @@ async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_rev
     );
     assert_eq!(model.received().len(), 1);
     let restored = agent
-        .run_from(
-            (),
-            restore(),
+        .resume(restore())
+        .host(
             host.successor_bindings(&cut)
                 .unwrap()
                 .0
                 .with_cost_catalog(original.catalog.clone()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();

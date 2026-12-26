@@ -10,14 +10,14 @@ Authorize each generation before dispatch and calculate its cost from a fixed ca
 ## Pin prices to a definition
 
 ```rust
-use owlagent::{harness::{HarnessBuilder, composition::ModelCostPolicy}, prices};
+use owlagent::{AgentBuilder, bundled_prices};
 
-let catalog = prices::bundled();
-let agent = HarnessBuilder::<(), String>::new("metered")
-    .cost_policy(ModelCostPolicy::Catalog(catalog.clone()))
+let catalog = bundled_prices();
+let agent = AgentBuilder::new("metered")
+    .pricing(catalog.clone())
     .build()?;
 let bindings = bindings.with_model_call_check(admission);
-let result = agent.run((), input, bindings, Default::default()).await?;
+let result = agent.run(input).host(bindings).await?;
 ```
 
 The host's `GenerationAdmission::admit` may reject dispatch or return an `AdmittedGeneration` with an optional `RequestBudget`. Reconcile uncertain settlement by model call ID. Read `result.usage_snapshot.records` for the served model, usage counters, and valuation.
@@ -37,11 +37,11 @@ Enable `prices-refresh` instead of `prices`. Use one `PriceCache` for the raw Gi
 
 ```rust
 use std::sync::Arc;
-use owlagent::{harness::{HarnessBuilder, composition::ModelCostPolicy}, prices::PriceCache};
+use owlagent::{AgentBuilder, PriceCache};
 
 let cache = PriceCache::github().open().await?;
-let agent = HarnessBuilder::<(), String>::new("metered")
-    .cost_policy(ModelCostPolicy::Live(Arc::new(cache.handle())))
+let agent = AgentBuilder::new("metered")
+    .pricing(Arc::new(cache.handle()) as Arc<dyn owlagent::core::CostCatalogSource>)
     .build()?;
 cache.refresh_if_due().await?;
 ```

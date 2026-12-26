@@ -562,11 +562,11 @@ impl RunDriver {
         } else {
             None
         };
-        let decision = self
-            .definition
-            .0
-            .review_policy
-            .decision(&target.identity, risk);
+        let decision = self.definition.0.review_policy.decision(
+            &target.identity,
+            target.candidate.tool.declaration.review.as_ref(),
+            risk,
+        );
         #[cfg(feature = "otel")]
         if let Some(tool) = tool
             && risk.is_some()
@@ -1173,10 +1173,26 @@ pub(super) fn bind_invocation(
                 .bind
                 .ok_or_else(crate::tools::registration::validation_failure)?;
             let execute = bind(&encoded)?;
-            Ok(Box::new(move |DispatchContext { cancellation, .. }| {
-                Box::pin(async move { result(call, execute(cancellation).await, &encoded, false) })
-                    as owlagent_model::ModelFuture<'static, EffectEvidence>
-            }) as Dispatch)
+            Ok(Box::new(
+                move |DispatchContext {
+                          effect,
+                          cancellation,
+                          deadline,
+                          ..
+                      }| {
+                    let EffectOwner::Tool { occurrence, .. } = &effect.owner else {
+                        unreachable!("local tool dispatch has a tool owner");
+                    };
+                    let context = crate::tools::ToolCallContext {
+                        operation_id: effect.operation.clone(),
+                        occurrence: occurrence.clone(),
+                        cancellation,
+                        deadline,
+                    };
+                    Box::pin(async move { result(call, execute(context).await, &encoded, false) })
+                        as owlagent_model::ModelFuture<'static, EffectEvidence>
+                },
+            ) as Dispatch)
         }) as owlagent_model::ModelFuture<'static, Result<Dispatch, SafeFailure>>
     });
     let supervision = if computer_mutation {

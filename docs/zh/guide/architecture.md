@@ -5,28 +5,20 @@ description: 查看八个 crate 的依赖图，了解执行框架、存储、远
 
 # 架构
 
-构建一次智能体定义，独立运行两次。基础执行框架负责任务调度，宿主管理身份、授权和存储事务。下面沿用[快速入门](./getting-started)里的 `prompt()`、`testing` 功能和导入语句。
+构建一次定义，再为每次运行绑定上下文。下面沿用[快速开始](./getting-started)中的模型。
 
-## 固定行为，逐次绑定资源
+## 固定定义，逐次绑定
 
 ```rust
-let agent: Agent<(), String> = HarnessBuilder::new("repeat")
-    .cost_policy(ModelCostPolicy::Disabled)
-    .text_output()
-    .build().unwrap();
-let host = TestHost::new(Arc::new(TestModel::new()));
-for _ in 0..2 {
-    let (bindings, _) = host.bindings();
-    let result = agent.run((), prompt(), bindings, Default::default()).await.unwrap();
-    println!("{}", result.output.unwrap());
+let agent = Agent::builder("repeat").build()?;
+let binding = model.binding();
+for input in ["Say hello", "Say goodbye"] {
+    let result = agent.run(input).embedded(binding.clone()).await?;
+    println!("{}", result.into_output()?);
 }
 ```
 
-`build()` 固定输出契约和能力集合。每次调用 `bindings()` 都会分配新的会话、谱系、运行标识和取消令牌。程序应输出两次 `Test response 0`，两次运行不会读取对方的历史。要从已提交的检查点续跑，使用 [run_from](./host-runs)。
-
-::: warning 构建失败
-每个定义必须选择一种计价策略。无需计价时也要指定 `Disabled`。缺少策略或重复注册会在构建时失败，模型还没开始运行。
-:::
+每次嵌入式运行都有独立的身份和历史记录。应用宿主可提供自定义绑定，并用 [`run_from`](./host-runs) 从已提交的历史继续。文本输出和不计价是默认行为；需要计价时显式调用 `.pricing(...)`。
 
 ## Crate 依赖
 

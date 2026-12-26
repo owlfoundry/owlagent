@@ -289,7 +289,7 @@ impl RunDriver {
         external: Option<&ExternalContract>,
     ) -> String {
         let review = (target.permission == PermissionMode::Review).then(|| json!({
-            "rule": self.definition.0.review_policy.effective_rule(&target.identity),
+            "rule": self.definition.0.review_policy.effective_rule(&target.identity, target.candidate.tool.declaration.review.as_ref()),
             "reviewer": live.reviewer.as_ref().map(|reviewer| json!({
                 "instructions": reviewer.instructions, "task": reviewer.task, "timeout": reviewer.timeout,
             })),

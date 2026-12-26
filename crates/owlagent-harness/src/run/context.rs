@@ -51,10 +51,7 @@ impl BindContext<'_> {
 
     #[cfg(feature = "browser")]
     pub(crate) fn browser_catalog(&self) -> Option<std::sync::Arc<crate::browser::BrowserCatalog>> {
-        self.owner
-            .requirements
-            .browsers
-            .declared()
+        (self.owner.requirements.browsers == crate::capability::BrowserRequirement::Required)
             .then(|| self.live.browsers.clone())
             .flatten()
     }

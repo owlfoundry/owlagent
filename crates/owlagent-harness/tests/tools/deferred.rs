@@ -50,7 +50,7 @@ pub(super) fn overrides() -> RunOverrides {
 pub(super) fn fresh(host: &TestHost) -> RunBindings<'static> {
     host.checkpoint_bindings()
         .0
-        .with_host_configuration(host_config())
+        .replace_host_configuration(host_config())
 }
 
 fn new_ordering(cut: &CheckpointCandidate) -> Arc<ThreadOrdering> {
@@ -64,7 +64,7 @@ pub(super) fn successor(host: &TestHost, cut: &CheckpointCandidate) -> RunBindin
     host.successor_bindings(cut)
         .unwrap()
         .0
-        .with_host_configuration(host_config())
+        .replace_host_configuration(host_config())
         .with_thread_ordering(new_ordering(cut))
 }
 
@@ -145,12 +145,19 @@ fn turn(calls: &[(&str, Value)], output: bool) -> Vec<Step> {
 
 async fn issue(agent: &Agent<(), String>, host: &TestHost) -> HarnessRunResult<String> {
     let result = agent
-        .run((), input(), fresh(host), overrides())
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(host))
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
-    assert!(result.deferred.is_some());
-    result
+    let incomplete = result.into_output().unwrap_err();
+    assert!(matches!(
+        incomplete.result().view(),
+        owlagent_harness::run::RunResultView::Deferred(_)
+    ));
+    assert!(incomplete.failure().is_none());
+    incomplete.into_result()
 }
 
 async fn restore(
@@ -160,7 +167,9 @@ async fn restore(
 ) -> HarnessRunResult<String> {
     let bindings = successor(host, &request.cut);
     agent
-        .run_from((), request, bindings, overrides())
+        .resume(request)
+        .overrides(overrides())
+        .host(bindings)
         .await
         .unwrap()
 }
@@ -240,8 +249,14 @@ async fn deferred_claim_race_lost_ack_duplicate_conflict_and_unknown() {
     let left = successor(&host, &cut);
     let right = successor(&host, &cut);
     let (a, b) = tokio::join!(
-        agent.run_from((), request.clone(), left, overrides()),
-        agent.run_from((), request.clone(), right, overrides())
+        agent
+            .resume(request.clone())
+            .overrides(overrides())
+            .host(left),
+        agent
+            .resume(request.clone())
+            .overrides(overrides())
+            .host(right)
     );
     let (a, b) = (a.unwrap(), b.unwrap());
     let (winner, loser) = if a.output.is_some() { (a, b) } else { (b, a) };
@@ -305,7 +320,7 @@ async fn malformed_feedback_has_no_checkpoint_usage_or_execution_side_effects() 
         .output(output_contract())
         .tool(mutate("write", "fixture", false, &calls))
         .tool(registered_external("external"))
-        .capability(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteraction::new()))
         .build()
         .unwrap();
     let execution = Arc::new(TestExecution::default());
@@ -402,16 +417,13 @@ async fn malformed_feedback_has_no_checkpoint_usage_or_execution_side_effects() 
         }
         let ordering = new_ordering(&cut);
         let result = agent
-            .run_from(
-                (),
-                RestoreRequest {
-                    resume_usage: true,
-                    deferred: Some(malformed),
-                    ..RestoreRequest::new(cut.clone())
-                },
-                successor(&host, &cut).with_thread_ordering(ordering.clone()),
-                overrides(),
-            )
+            .resume(RestoreRequest {
+                resume_usage: true,
+                deferred: Some(malformed),
+                ..RestoreRequest::new(cut.clone())
+            })
+            .overrides(overrides())
+            .host(successor(&host, &cut).with_thread_ordering(ordering.clone()))
             .await
             .unwrap();
         assert_ne!(failed(&result), "", "{field}");
@@ -550,23 +562,17 @@ async fn review_rule_drift_does_not_reuse_an_open_approval() {
     ]))
     .with_execution(Arc::new(TestExecution::default()), false);
     let issued = agent(ReviewAction::Ask)
-        .run(
-            (),
-            input(),
-            fresh(&host).with_tool_reviewer(ToolReviewer::default()),
-            overrides(),
-        )
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
         .await
         .unwrap();
     assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
     let cut = head(&host, &issued);
     let result = agent(ReviewAction::Deny)
-        .run_from(
-            (),
-            request(&cut, |_| approving()),
-            successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()),
-            overrides(),
-        )
+        .resume(request(&cut, |_| approving()))
+        .overrides(overrides())
+        .host(successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()))
         .await
         .unwrap();
     assert_eq!(failed(&result), "deferred_target_changed");
@@ -588,12 +594,9 @@ async fn approval_compares_object_digest_without_reading_revoked_payload() {
     let host = TestHost::new(model([turn(&[("store", arguments)], true)]))
         .with_execution(execution.clone(), false);
     let issued = agent
-        .run(
-            (),
-            input(),
-            fresh(&host).with_tool_object_export(export.clone()),
-            overrides(),
-        )
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host).with_tool_object_export(export.clone()))
         .await
         .unwrap();
     assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
@@ -612,12 +615,10 @@ async fn approval_compares_object_digest_without_reading_revoked_payload() {
         );
     }
     let resume = || {
-        agent.run_from(
-            (),
-            request(&cut, |_| approving()),
-            successor(&host, &cut).with_tool_object_export(export.clone()),
-            overrides(),
-        )
+        agent
+            .resume(request(&cut, |_| approving()))
+            .overrides(overrides())
+            .host(successor(&host, &cut).with_tool_object_export(export.clone()))
     };
     assert_eq!(failed(&resume().await.unwrap()), "deferred_objects_changed");
     assert_eq!(head(&host, &issued).cut_id(), cut.cut_id());
@@ -674,10 +675,7 @@ async fn a_typed_tool_attachment_does_not_grant_model_disclosure() {
         } else {
             bindings
         };
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         if allow {
             assert_eq!(result.output.as_deref(), Some("done"));
             assert_eq!(model.received().len(), 2);
@@ -714,15 +712,14 @@ async fn resumed_generation_uses_current_provider_file_authority() {
         request_input.content.push(file.clone());
         let identity = profile.route.clone();
         let issued = agent
-            .run(
-                (),
-                request_input,
+            .run(request_input)
+            .overrides(overrides())
+            .host(
                 fresh(&host).with_provider_file_authorizer(Arc::new(move |route, id, mime| {
                     *route == identity
                         && id == "authorized-fixture-file"
                         && mime == "application/pdf"
                 })),
-                overrides(),
             )
             .await
             .unwrap();
@@ -742,12 +739,9 @@ async fn resumed_generation_uses_current_provider_file_authority() {
             )
         };
         let restored = agent
-            .run_from(
-                (),
-                feedback,
-                successor(&host, &cut).with_provider_file_authorizer(authorize),
-                overrides(),
-            )
+            .resume(feedback)
+            .overrides(overrides())
+            .host(successor(&host, &cut).with_provider_file_authorizer(authorize))
             .await
             .unwrap();
         assert_ne!(decisions.load(Ordering::SeqCst), 0);
@@ -902,8 +896,8 @@ async fn mixed_batch_settles_retained_proxy_external_question_and_outputs_in_ori
                 &calls,
                 false,
             ))
-            .capability(Arc::new(UserInteraction::new()))
-            .capability(Arc::new(client(ExternalDelivery::Blocking)))
+            .capability_arc(Arc::new(UserInteraction::new()))
+            .capability_arc(Arc::new(client(ExternalDelivery::Blocking)))
             .tool_override(
                 "tool/front/client",
                 ToolOverride {
@@ -1184,14 +1178,16 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     let host = TestHost::new(model([])).with_execution(Arc::new(TestExecution::default()), false);
     let agent = builder()
         .output(output_contract())
-        .capability(Arc::new(client(ExternalDelivery::Blocking)))
+        .capability_arc(Arc::new(client(ExternalDelivery::Blocking)))
         .tool_permissions(permissions)
         .build()
         .unwrap();
     assert_eq!(
         failed(
             &agent
-                .run((), input(), fresh(&host), overrides())
+                .run(input())
+                .overrides(overrides())
+                .host(fresh(&host))
                 .await
                 .unwrap()
         ),
@@ -1202,12 +1198,9 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     let with_attachment =
         |value: ClientToolsInput| fresh(&host).with_input(ClientTools::owner(), value);
     let result = agent
-        .run(
-            (),
-            input(),
-            with_attachment(ClientToolsInput(vec![])),
-            overrides(),
-        )
+        .run(input())
+        .overrides(overrides())
+        .host(with_attachment(ClientToolsInput(vec![])))
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("cleared"));
@@ -1215,12 +1208,9 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     assert_eq!(
         failed(
             &disabled
-                .run(
-                    (),
-                    input(),
-                    with_attachment(ClientToolsInput(vec![])),
-                    overrides()
-                )
+                .run(input())
+                .overrides(overrides())
+                .host(with_attachment(ClientToolsInput(vec![])))
                 .await
                 .unwrap()
         ),
@@ -1228,18 +1218,15 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     );
     let fixed = builder()
         .output(output_contract())
-        .capability(Arc::new(ClientTools::new(vec![], false, |_| None)))
+        .capability_arc(Arc::new(ClientTools::new(vec![], false, |_| None)))
         .build()
         .unwrap();
     assert_eq!(
         failed(
             &fixed
-                .run(
-                    (),
-                    input(),
-                    with_attachment(ClientToolsInput(vec![])),
-                    overrides()
-                )
+                .run(input())
+                .overrides(overrides())
+                .host(with_attachment(ClientToolsInput(vec![])))
                 .await
                 .unwrap()
         ),
@@ -1249,7 +1236,9 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     assert_eq!(
         failed(
             &agent
-                .run((), input(), wrong_type, overrides())
+                .run(input())
+                .overrides(overrides())
+                .host(wrong_type)
                 .await
                 .unwrap()
         ),
@@ -1257,26 +1246,30 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     );
     let async_tools = builder()
         .output(output_contract())
-        .capability(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteraction::new()))
         .build()
         .unwrap();
     assert_eq!(
         failed(
             &async_tools
-                .run((), input(), fresh(&host), overrides())
+                .run(input())
+                .overrides(overrides())
+                .host(fresh(&host))
                 .await
                 .unwrap()
         ),
         "external_execution_binding_required"
     );
-    let inline = fresh(&host).with_host_configuration(HostConfiguration {
+    let inline = fresh(&host).replace_host_configuration(HostConfiguration {
         mode: RunMode::InlineChild,
         ..host_config()
     });
     assert_eq!(
         failed(
             &disabled
-                .run((), input(), inline, overrides())
+                .run(input())
+                .overrides(overrides())
+                .host(inline)
                 .await
                 .unwrap()
         ),
@@ -1294,7 +1287,9 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     ]);
     let host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), true);
     let result = async_tools
-        .run((), input(), fresh(&host), overrides())
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host))
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("corrected"));
@@ -1316,7 +1311,7 @@ async fn asynchronous_external_admission_survives_close_and_answer_cancel_arbitr
     barrier.ordering = OrderingPolicy::Barrier;
     let agent = builder()
         .output(output_contract())
-        .capability(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteraction::new()))
         .tool(counting_tool(barrier, &calls, true))
         .build()
         .unwrap();
@@ -1330,10 +1325,7 @@ async fn asynchronous_external_admission_survives_close_and_answer_cancel_arbitr
         true,
     )]))
     .with_execution(execution.clone(), true);
-    let result = agent
-        .run((), input(), fresh(&host), RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(fresh(&host)).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("original"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(result.deferred.is_none());
@@ -1512,7 +1504,7 @@ async fn settlement_only_restore_enters_one_step_and_emits_no_primary_attempt() 
     let agent = builder()
         .output(output_contract())
         .tool(mutate("write", "fixture", false, &calls))
-        .capability(Arc::new(Probe {
+        .capability_arc(Arc::new(Probe {
             id: CapabilityId::new("fixture.lifecycle"),
             counts: counts.clone(),
         }))
@@ -1525,12 +1517,11 @@ async fn settlement_only_restore_enters_one_step_and_emits_no_primary_attempt() 
     for count in counts.iter() {
         assert_eq!(count.swap(0, Ordering::SeqCst), 1);
     }
-    let mut stream = agent.stream_from(
-        (),
-        request(&cut, |_| approving()),
-        successor(&host, &cut),
-        overrides(),
-    );
+    let mut stream = agent
+        .resume(request(&cut, |_| approving()))
+        .overrides(overrides())
+        .host(successor(&host, &cut))
+        .stream();
     let mut starts = 0;
     while let Some(event) = stream.next().await {
         match event {
@@ -1581,23 +1572,17 @@ async fn approval_never_turns_a_dynamic_external_route_into_a_local_dispatch() {
         ]))
         .with_execution(execution.clone(), false);
         let issued = agent
-            .run(
-                (),
-                input(),
-                fresh(&host).with_tool_reviewer(ToolReviewer::default()),
-                overrides(),
-            )
+            .run(input())
+            .overrides(overrides())
+            .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
         let cut = head(&host, &issued);
         let result = agent
-            .run_from(
-                (),
-                request(&cut, |_| approving()),
-                successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()),
-                overrides(),
-            )
+            .resume(request(&cut, |_| approving()))
+            .overrides(overrides())
+            .host(successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(
@@ -1637,28 +1622,22 @@ async fn overrides_cannot_move_the_operation_to_another_resource_or_bypass_its_r
             "deferred_approval_scope_changed"
         };
         let issued = agent
-            .run(
-                (),
-                input(),
-                fresh(&host).with_tool_reviewer(ToolReviewer::default()),
-                overrides(),
-            )
+            .run(input())
+            .overrides(overrides())
+            .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
         let cut = head(&host, &issued);
         let result = agent
-            .run_from(
-                (),
-                request(&cut, |_| {
-                    DeferredFeedback::Approval(ApprovalDecision::Approve {
-                        authorized_override: Some(json!({"path":"high-risk"})),
-                        decision_ref: "host-authorized-override".into(),
-                    })
-                }),
-                successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()),
-                overrides(),
-            )
+            .resume(request(&cut, |_| {
+                DeferredFeedback::Approval(ApprovalDecision::Approve {
+                    authorized_override: Some(json!({"path":"high-risk"})),
+                    decision_ref: "host-authorized-override".into(),
+                })
+            }))
+            .overrides(overrides())
+            .host(successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(failed(&result), expected);
@@ -1708,7 +1687,9 @@ async fn typed_approval_includes_effective_defaults_and_bad_input_corrects_witho
         ]))
         .with_execution(Arc::new(TestExecution::default()), false);
         let result = agent
-            .run((), input(), fresh(&host), overrides())
+            .run(input())
+            .overrides(overrides())
+            .host(fresh(&host))
             .await
             .unwrap();
         if good {
@@ -1736,7 +1717,7 @@ async fn typed_approval_includes_effective_defaults_and_bad_input_corrects_witho
 async fn blocking_only_interaction_preserves_multiline_free_text_without_a_runtime() {
     let agent = builder()
         .output(output_contract())
-        .capability(Arc::new(UserInteraction::new().with_async(false)))
+        .capability_arc(Arc::new(UserInteraction::new().with_async(false)))
         .build()
         .unwrap();
     let model = model([turn(
@@ -1780,10 +1761,7 @@ async fn blocking_only_interaction_preserves_multiline_free_text_without_a_runti
 async fn stray_feedback_on_an_ordinary_terminal_cut_never_moves_the_usage_writer() {
     let agent = builder().build().unwrap();
     let host = TestHost::new(model([text("first"), text("second")]));
-    let first = agent
-        .run((), input(), fresh(&host), RunOverrides::default())
-        .await
-        .unwrap();
+    let first = agent.run(input()).host(fresh(&host)).await.unwrap();
     let cut = head(&host, &first);
     let writers = host.evidence().writers;
     let request = RestoreRequest {
@@ -1838,7 +1816,9 @@ async fn a_required_sequential_call_skipped_by_deferred_ordering_cannot_select_o
     )]))
     .with_execution(execution.clone(), false);
     let result = agent
-        .run((), input(), fresh(&host), overrides())
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host))
         .await
         .unwrap();
     assert_eq!(failed(&result), "required_tool_failed");
@@ -1965,7 +1945,7 @@ async fn cold_before_waiting_uses_the_issuing_policy_for_an_ordinary_sibling() {
             );
         };
         tokio::select! {
-            result = agent.run((), input(), fresh(&host), overrides()) => panic!("issuer finished before the gate: {:?}", result.err()),
+            result = agent.run(input()).overrides(overrides()).host(fresh(&host)) => panic!("issuer finished before the gate: {:?}", result.err()),
             () = coordinate => (),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -2149,7 +2129,7 @@ async fn ownerless_external_admission_does_not_wait_for_an_existing_thread_barri
         .unwrap();
     let question_agent = builder()
         .output(output_contract())
-        .capability(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteraction::new()))
         .build()
         .unwrap();
     let execution = Arc::new(TestExecution::default());
@@ -2158,10 +2138,7 @@ async fn ownerless_external_admission_does_not_wait_for_an_existing_thread_barri
         turn(&[("ask_user_question_async", question())], true),
     ]))
     .with_execution(execution.clone(), true);
-    let first = owner
-        .run((), input(), host.bindings().0, RunOverrides::default())
-        .await
-        .unwrap();
+    let first = owner.run(input()).host(host.bindings().0).await.unwrap();
     let CallDisposition::Retained { execution_id } =
         disposition(&reply_group(&first, 0)[0]).clone()
     else {
@@ -2173,12 +2150,9 @@ async fn ownerless_external_admission_does_not_wait_for_an_existing_thread_barri
     };
     let external = tokio::time::timeout(
         StdDuration::from_secs(1),
-        question_agent.run(
-            (),
-            input(),
-            host.thread_bindings(&first.history.scope).0,
-            RunOverrides::default(),
-        ),
+        question_agent
+            .run(input())
+            .host(host.thread_bindings(&first.history.scope).0),
     )
     .await
     .unwrap()
@@ -2374,12 +2348,9 @@ async fn review_ask_does_not_authorize_an_unreviewed_typed_default() {
     let execution = Arc::new(TestExecution::default());
     let host = TestHost::new(model.clone()).with_execution(execution.clone(), false);
     let result = agent
-        .run(
-            (),
-            input(),
-            fresh(&host).with_tool_reviewer(ToolReviewer::default()),
-            overrides(),
-        )
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
         .await
         .unwrap();
     let received = model.received();
@@ -2442,7 +2413,9 @@ async fn a_cold_approval_cannot_pass_an_unknown_ordinary_sibling_from_failed_ter
     )]))
     .with_execution(execution.clone(), false);
     let initial = agent
-        .run((), input(), fresh(&host), overrides())
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host))
         .await
         .unwrap();
     assert_ne!(failed(&initial), "");
@@ -2525,7 +2498,11 @@ async fn deferred_waiting_cold_claim_keeps_pending_receipt_and_closes_replies_fi
     checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Reject);
     let bindings = fresh(&host);
     let writer = bindings.identity().clone();
-    let stream = agent.stream((), input(), bindings, overrides());
+    let stream = agent
+        .run(input())
+        .overrides(overrides())
+        .host(bindings)
+        .stream();
     let handle = stream.steering();
     let task = tokio::spawn(stream.collect());
     barrier.arrived().await.unwrap();
@@ -2557,8 +2534,11 @@ async fn deferred_waiting_cold_claim_keeps_pending_receipt_and_closes_replies_fi
     let mut new_input = input();
     new_input.key.input_id = InputId::new("new-input");
     restored_request.input = Some(new_input);
-    let restored_stream =
-        agent.stream_from((), restored_request, successor(&host, &cold), overrides());
+    let restored_stream = agent
+        .resume(restored_request)
+        .overrides(overrides())
+        .host(successor(&host, &cold))
+        .stream();
     let handle = restored_stream.steering();
     let result = restored_stream.collect().await.unwrap();
     assert_eq!(result.output.as_deref(), Some("after feedback"));
@@ -2654,7 +2634,9 @@ async fn typed_defaults_reclassify_allow_tools_into_ask_or_external_without_loca
         ]))
         .with_execution(execution.clone(), false);
         let issued = agent
-            .run((), input(), fresh(&host), overrides())
+            .run(input())
+            .overrides(overrides())
+            .host(fresh(&host))
             .await
             .unwrap();
         assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
@@ -2674,12 +2656,9 @@ async fn typed_defaults_reclassify_allow_tools_into_ask_or_external_without_loca
                     if req.arguments == json!({"mode":"elevated"})
             ));
             let resumed = agent
-                .run_from(
-                    (),
-                    request(&cut, |_| external_result(json!({"receipt":"ok"}))),
-                    successor(&host, &cut),
-                    overrides(),
-                )
+                .resume(request(&cut, |_| external_result(json!({"receipt":"ok"}))))
+                .overrides(overrides())
+                .host(successor(&host, &cut))
                 .await
                 .unwrap();
             assert_eq!(resumed.output.as_deref(), Some("original"));

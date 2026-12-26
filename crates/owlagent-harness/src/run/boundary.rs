@@ -26,6 +26,31 @@ fn has_child_blobs(state: &HarnessState) -> bool {
     })
 }
 
+/// Host-owned publication components for one Run. Restore authority is supplied separately.
+pub struct CheckpointBinding {
+    pub(crate) selection: PublicationSelection,
+    pub(crate) compatibility: CheckpointCompatibility,
+    pub(crate) sink: Arc<dyn BoundarySink>,
+    pub(crate) store: Arc<dyn StateBlobStore>,
+}
+
+impl CheckpointBinding {
+    #[must_use]
+    pub fn new(
+        selection: PublicationSelection,
+        compatibility: CheckpointCompatibility,
+        sink: Arc<dyn BoundarySink>,
+        store: Arc<dyn StateBlobStore>,
+    ) -> Self {
+        Self {
+            selection,
+            compatibility,
+            sink,
+            store,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct BoundaryBindings {
     pub(crate) sink: Option<Arc<dyn BoundarySink>>,
@@ -350,7 +375,7 @@ async fn retire(store: Option<&dyn StateBlobStore>, pin: &owlagent_storage::stat
 mod tests {
     use super::*;
     use crate::{
-        HarnessBuilder,
+        AgentBuilder,
         checkpoint::{BoundaryKind, EffectFrontier, Frontier},
         composition::{ModelCostPolicy, OutputContract},
         run::{BindPlan, HostConfiguration, RunOverrides},
@@ -374,7 +399,7 @@ mod tests {
     )]
     async fn effect_fixture_seals_exact_tool_occurrence_without_enabling_dispatch() {
         let host = TestHost::new(Arc::new(TestModel::new()));
-        let definition = HarnessBuilder::<(), String>::new("fixture")
+        let definition = AgentBuilder::new("fixture")
             .output(OutputContract::text())
             .cost_policy(ModelCostPolicy::Disabled)
             .build()
@@ -382,7 +407,7 @@ mod tests {
         let bindings = host
             .checkpoint_bindings()
             .0
-            .with_host_configuration(HostConfiguration {
+            .replace_host_configuration(HostConfiguration {
                 required_boundaries: [BoundaryKind::BeforeEffect].into_iter().collect(),
                 ..HostConfiguration::default()
             })

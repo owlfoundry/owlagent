@@ -8,7 +8,7 @@ use owlagent_model::{
 };
 
 use crate::{
-    Agent, HarnessBuilder, HarnessRunResult, RunInput,
+    Agent, AgentBuilder, HarnessRunResult, RunInput,
     capability::{Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
     checkpoint::{BoundaryKind, CheckpointCandidate, Frontier, RestoreRequest},
     composition::{ModelCostPolicy, OutputContract},
@@ -75,8 +75,8 @@ fn model(turns: impl IntoIterator<Item = Vec<Step>>) -> Arc<ScriptedModel> {
     Arc::new(ScriptedModel::from_steps(turns))
 }
 
-fn builder() -> HarnessBuilder<(), String> {
-    HarnessBuilder::new("environment-test")
+fn builder() -> AgentBuilder<(), String> {
+    AgentBuilder::new("environment-test")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
         .output(OutputContract::text())
@@ -84,7 +84,7 @@ fn builder() -> HarnessBuilder<(), String> {
 
 fn agent(mode: PermissionMode) -> Agent<(), String> {
     builder()
-        .capability(Arc::new(EnvironmentTools::default()))
+        .capability_arc(Arc::new(EnvironmentTools::default()))
         .tool_permissions(ToolPermissions {
             default: mode,
             ..ToolPermissions::default()
@@ -157,7 +157,7 @@ async fn shell_review_without_a_safe_projection_uses_the_failure_policy() {
             .with_tool_reviewer(ToolReviewer::default())
             .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
         let runner = builder()
-            .capability(Arc::new(EnvironmentTools::default()))
+            .capability_arc(Arc::new(EnvironmentTools::default()))
             .tool_permissions(ToolPermissions {
                 default: PermissionMode::Review,
                 ..ToolPermissions::default()
@@ -174,12 +174,9 @@ async fn shell_review_without_a_safe_projection_uses_the_failure_policy() {
             1
         };
         let result = runner
-            .run(
-                (),
-                input(),
-                bindings.with_host_configuration(host_config()),
-                overrides(),
-            )
+            .run(input())
+            .overrides(overrides())
+            .host(bindings.replace_host_configuration(host_config()))
             .await
             .unwrap();
         assert_eq!(
@@ -232,7 +229,7 @@ async fn review_assesses_host_shell_projection_and_redacted_structured_file_argu
         .with_tool_reviewer(ToolReviewer::default())
         .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = builder()
-        .capability(Arc::new(
+        .capability_arc(Arc::new(
             EnvironmentTools::default().with_shell_review_projection(|command| {
                 (command == CREDENTIAL_COMMAND).then(|| json!({"operation":"print-fixture"}))
             }),
@@ -243,10 +240,7 @@ async fn review_assesses_host_shell_projection_and_redacted_structured_file_argu
         })
         .build()
         .unwrap();
-    let result = runner
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = runner.run(input()).host(bindings).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
     let received = script.received();
     let shell = serde_json::to_string(received[1].0.history()).unwrap();
@@ -291,16 +285,13 @@ async fn shell_retires_after_dispatch_without_claiming_it_never_ran() {
         .0
         .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
-    let (_result, ()) = tokio::join!(
-        Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
-        async {
-            pause.reached().await;
-            control
-                .replace(Provider::new("new", &[Action::Shell]).mount("work"))
-                .unwrap();
-            pause.resume();
-        }
-    );
+    let (_result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
+        pause.reached().await;
+        control
+            .replace(Provider::new("new", &[Action::Shell]).mount("work"))
+            .unwrap();
+        pause.resume();
+    });
     let records = gate.gate_records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].1.disposition, EffectDisposition::UnknownEffect);
@@ -328,17 +319,14 @@ async fn review_cannot_redirect_to_new_incarnation() {
         .with_tool_reviewer(ToolReviewer::default())
         .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let agent = agent(PermissionMode::Review);
-    let (result, ()) = tokio::join!(
-        Box::pin(agent.run((), input(), bindings, RunOverrides::default())),
-        async {
-            tokio::time::timeout(Duration::from_secs(5), review.arrived())
-                .await
-                .unwrap()
-                .unwrap();
-            controller.replace(replacement.mount("work")).unwrap();
-            assert!(review.release());
-        }
-    );
+    let (result, ()) = tokio::join!(Box::pin(agent.run(input()).host(bindings)), async {
+        tokio::time::timeout(Duration::from_secs(5), review.arrived())
+            .await
+            .unwrap()
+            .unwrap();
+        controller.replace(replacement.mount("work")).unwrap();
+        assert!(review.release());
+    });
     let result = result.unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
     assert!(
@@ -374,14 +362,11 @@ async fn revoked_during_gate_is_not_dispatched() {
         .0
         .with_environment(MountCatalog::new([mount], None).unwrap());
     let agent = agent(PermissionMode::Allow);
-    let (result, ()) = tokio::join!(
-        Box::pin(agent.run((), input(), bindings, RunOverrides::default())),
-        async {
-            execution.wait_for_gate().await;
-            allowed.store(false, SeqCst);
-            execution.resume_gate();
-        }
-    );
+    let (result, ()) = tokio::join!(Box::pin(agent.run(input()).host(bindings)), async {
+        execution.wait_for_gate().await;
+        allowed.store(false, SeqCst);
+        execution.resume_gate();
+    });
     let result = result.unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
     assert!(
@@ -408,14 +393,9 @@ async fn invalid_file_pages_do_not_prepare_or_contact_the_provider() {
             .checkpoint_bindings()
             .0
             .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
-        let result = Box::pin(agent(PermissionMode::Allow).run(
-            (),
-            input(),
-            bindings,
-            RunOverrides::default(),
-        ))
-        .await
-        .unwrap();
+        let result = Box::pin(agent(PermissionMode::Allow).run(input()).host(bindings))
+            .await
+            .unwrap();
         assert_eq!(
             result.output.as_deref(),
             Some("done"),
@@ -554,10 +534,15 @@ async fn approval_round_trip(variation: ResumeVariation) {
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
-        .with_host_configuration(host_config())
+        .replace_host_configuration(host_config())
         .with_environment(original_catalog);
     let agent = agent(PermissionMode::Ask);
-    let result = agent.run((), input(), bindings, overrides()).await.unwrap();
+    let result = agent
+        .run(input())
+        .overrides(overrides())
+        .host(bindings)
+        .await
+        .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
     assert_eq!(original.record.starts.load(SeqCst), 0);
     assert_eq!(original.record.opens.load(SeqCst), 0);
@@ -597,10 +582,12 @@ async fn approval_round_trip(variation: ResumeVariation) {
         .successor_bindings(&cut)
         .unwrap()
         .0
-        .with_host_configuration(host_config())
+        .replace_host_configuration(host_config())
         .with_environment(catalog);
     let result = agent
-        .run_from((), request, bindings, overrides())
+        .resume(request)
+        .overrides(overrides())
+        .host(bindings)
         .await
         .unwrap();
     if matches!(variation, ResumeVariation::Same) {
@@ -675,7 +662,7 @@ async fn deferred_approval_recovers_hot_cwd_only_when_the_cold_target_matches() 
         host.checkpoints()
             .allow_deferred_environment_continuity(continuity);
         let runner = builder()
-            .capability(Arc::new(EnvironmentTools::default()))
+            .capability_arc(Arc::new(EnvironmentTools::default()))
             .tool_permissions(ToolPermissions {
                 default: PermissionMode::Allow,
                 rules: [("tool/environment/file_write".into(), PermissionMode::Ask)].into(),
@@ -685,10 +672,12 @@ async fn deferred_approval_recovers_hot_cwd_only_when_the_cold_target_matches() 
         let (bindings, _) = host
             .checkpoint_bindings()
             .0
-            .with_host_configuration(host_config())
+            .replace_host_configuration(host_config())
             .with_environment(catalog(&original));
         let initial = runner
-            .run((), input(), bindings, overrides())
+            .run(input())
+            .overrides(overrides())
+            .host(bindings)
             .await
             .unwrap();
         assert_eq!(initial.outcome.disposition(), &RunDisposition::Suspended);
@@ -707,10 +696,12 @@ async fn deferred_approval_recovers_hot_cwd_only_when_the_cold_target_matches() 
             .successor_bindings(&cut)
             .unwrap()
             .0
-            .with_host_configuration(host_config())
+            .replace_host_configuration(host_config())
             .with_environment(catalog(&next));
         let result = runner
-            .run_from((), approved(&cut, None), bindings, overrides())
+            .resume(approved(&cut, None))
+            .overrides(overrides())
+            .host(bindings)
             .await
             .unwrap();
         assert_eq!(next.record.opens.load(SeqCst), usize::from(continuity));
@@ -784,20 +775,17 @@ async fn enter_failure_closes_successful_acquisitions_in_reverse() {
         .0
         .with_environment(MountCatalog::new([first.mount("a"), second.mount("b")], None).unwrap());
     let agent = builder()
-        .capability(Arc::new(EnterEnvironment {
+        .capability_arc(Arc::new(EnterEnvironment {
             id: CapabilityId::new("a-enter"),
             fail: false,
         }))
-        .capability(Arc::new(EnterEnvironment {
+        .capability_arc(Arc::new(EnterEnvironment {
             id: CapabilityId::new("b-enter"),
             fail: true,
         }))
         .build()
         .unwrap();
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert_eq!(failed(&result), "enter-failed");
     assert_eq!(*first.record.closes.lock().unwrap(), ["second", "first"]);
     assert!(model.received().is_empty());
@@ -823,10 +811,7 @@ async fn terminal_checkpoint_exports_before_close_and_restore_validates_blob() {
         .0
         .with_environment(MountCatalog::new([mount.clone()], None).unwrap());
     let agent = agent(PermissionMode::Allow);
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     let cut = head(&host, &result);
     assert_eq!(cut.kind(), BoundaryKind::Terminal);
     assert!(cut.state().environments.contains_key("work"));
@@ -842,12 +827,8 @@ async fn terminal_checkpoint_exports_before_close_and_restore_validates_blob() {
         .with_environment(MountCatalog::new([mount], None).unwrap());
     host.checkpoints().blobs().fault_next(BlobFault::Corrupt);
     let result = agent
-        .run_from(
-            (),
-            RestoreRequest::new(cut),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(cut))
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(failed(&result), "checkpoint_restore_invalid");
@@ -899,10 +880,12 @@ impl CopyFixture {
             .host
             .checkpoint_bindings()
             .0
-            .with_host_configuration(host_config())
+            .replace_host_configuration(host_config())
             .with_environment(self.catalog());
         runner
-            .run((), input(), bindings, overrides())
+            .run(input())
+            .overrides(overrides())
+            .host(bindings)
             .await
             .unwrap()
     }
@@ -917,10 +900,12 @@ impl CopyFixture {
             .successor_bindings(cut)
             .unwrap()
             .0
-            .with_host_configuration(host_config())
+            .replace_host_configuration(host_config())
             .with_environment(self.catalog());
         runner
-            .run_from((), approved(cut, None), bindings, overrides())
+            .resume(approved(cut, None))
+            .overrides(overrides())
+            .host(bindings)
             .await
             .unwrap()
     }
@@ -1073,7 +1058,8 @@ async fn nested_borrow_uses_parent_execution_without_exporting_it() {
         .with_borrowed_environment(grandchild)
         .unwrap();
     let result = agent(PermissionMode::Allow)
-        .run((), input(), bindings, RunOverrides::default())
+        .run(input())
+        .host(bindings)
         .await
         .unwrap();
     let checkpoint = head(&host, &result);
@@ -1182,7 +1168,8 @@ async fn assert_release_cleanup_failure(error: EnvironmentError, code: &str) {
     ]);
     bindings.model = crate::run::ModelBinding::new(script, EgressPolicy::LocalOnly);
     let result = agent(PermissionMode::Allow)
-        .run((), input(), bindings, RunOverrides::default())
+        .run(input())
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(
@@ -1251,7 +1238,7 @@ async fn borrowed_run_processes_stay_private_poll_past_barriers_and_release_on_e
     retain_unfinished_barrier(&execution, bindings.identity());
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        agent(PermissionMode::Allow).run((), input(), bindings, RunOverrides::default()),
+        agent(PermissionMode::Allow).run(input()).host(bindings),
     )
     .await
     .unwrap()
@@ -1312,10 +1299,7 @@ async fn checkpoint_restore_never_rebinds_a_borrowed_process_reference() {
     .unwrap();
     let process = &started["process_id"];
     let runner = agent(PermissionMode::Allow);
-    let first = runner
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let first = runner.run(input()).host(bindings).await.unwrap();
     let cut = head(&host, &first);
     let host = host.with_model(model([
         tool("process_inspect", &json!({"process_id":process})),
@@ -1331,10 +1315,7 @@ async fn checkpoint_restore_never_rebinds_a_borrowed_process_reference() {
     let mut incoming = input();
     incoming.key.input_id = InputId::new("resume");
     request.input = Some(incoming);
-    let result = runner
-        .run_from((), request, bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = runner.resume(request).host(bindings).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("resumed"));
     let history = serde_json::to_string(&head(&host, &result).state().history).unwrap();
     assert!(history.contains("environment_target_stale"));
@@ -1383,23 +1364,20 @@ async fn retained_shell_at_gate(change: GateChange) {
         .0
         .with_environment(MountCatalog::new([mount], None).unwrap());
     let runner = agent(PermissionMode::Allow);
-    let (result, ()) = tokio::join!(
-        Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
-        async {
-            execution.wait_for_gate().await;
-            match change {
-                GateChange::None => (),
-                GateChange::Replace => {
-                    controller.replace(replacement.mount("work")).unwrap();
-                }
-                GateChange::Unmount => {
-                    controller.unmount("work").unwrap();
-                }
-                GateChange::Revoke => allowed.store(false, SeqCst),
+    let (result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
+        execution.wait_for_gate().await;
+        match change {
+            GateChange::None => (),
+            GateChange::Replace => {
+                controller.replace(replacement.mount("work")).unwrap();
             }
-            tokio::time::advance(crate::environment::tools::FOREGROUND_WAIT).await;
+            GateChange::Unmount => {
+                controller.unmount("work").unwrap();
+            }
+            GateChange::Revoke => allowed.store(false, SeqCst),
         }
-    );
+        tokio::time::advance(crate::environment::tools::FOREGROUND_WAIT).await;
+    });
     let result = result.unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
     assert_eq!(result.outcome.cleanup_issues(), []);
@@ -1503,7 +1481,7 @@ async fn retained_shell_round_trip(
         .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
-        Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
+        Box::pin(runner.run(input()).host(bindings)),
         shell.reached()
     );
     let result = result.unwrap();
@@ -1564,22 +1542,19 @@ async fn before_effect_cancellation_keeps_no_dispatch_proof_despite_failed_reser
     let (bindings, controller) = host
         .checkpoint_bindings()
         .0
-        .with_host_configuration(HostConfiguration {
+        .replace_host_configuration(HostConfiguration {
             required_boundaries: BTreeSet::from([BoundaryKind::BeforeEffect]),
             ..HostConfiguration::default()
         })
         .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let cancel = bindings.cancellation.clone();
     let runner = agent(PermissionMode::Allow);
-    let (result, ()) = tokio::join!(
-        Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
-        async {
-            checkpoints.wait_for_pause().await;
-            controller.unmount("work").unwrap();
-            cancel.cancel();
-            checkpoints.resume_publish();
-        }
-    );
+    let (result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
+        checkpoints.wait_for_pause().await;
+        controller.unmount("work").unwrap();
+        cancel.cancel();
+        checkpoints.resume_publish();
+    });
     let result = result.unwrap();
     let identity = result.outcome.identity().clone();
     let ordering = execution.ordering(&identity.history.thread_id);
@@ -1635,7 +1610,7 @@ async fn native_result_arriving_during_cancelled_cleanup_updates_the_original_ga
         .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
-        Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
+        Box::pin(runner.run(input()).host(bindings)),
         shell.reached()
     );
     let control = retained_control(&result.unwrap());
@@ -1684,7 +1659,7 @@ async fn cancelled_retained_close_waits_for_cleanup_and_keeps_timeout_and_late_f
         .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
-        Box::pin(runner.run((), input(), bindings, RunOverrides::default())),
+        Box::pin(runner.run(input()).host(bindings)),
         shell.reached()
     );
     let control = retained_control(&result.unwrap());
@@ -1764,11 +1739,13 @@ async fn stopped_envd_target_fails_readiness_without_replacing_it_or_admitting_a
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
-        .with_host_configuration(host_config())
+        .replace_host_configuration(host_config())
         .with_environment(catalog);
     assert_eq!(starts.load(SeqCst), 0);
     let result = agent(PermissionMode::Allow)
-        .run((), input(), bindings, overrides())
+        .run(input())
+        .overrides(overrides())
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));

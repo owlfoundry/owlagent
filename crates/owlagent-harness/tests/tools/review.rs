@@ -69,14 +69,14 @@ async fn coverage_rechecks_validated_default_without_decoding_twice_or_leaking_r
         ]);
         let host =
             TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
-        let mut stream = agent.stream(
-            (),
-            input(),
-            host.bindings()
-                .0
-                .with_tool_reviewer(ToolReviewer::default()),
-            RunOverrides::default(),
-        );
+        let mut stream = agent
+            .run(input())
+            .host(
+                host.bindings()
+                    .0
+                    .with_tool_reviewer(ToolReviewer::default()),
+            )
+            .stream();
         let result = loop {
             match stream.next().await.unwrap() {
                 HarnessRunEvent::Observation {
@@ -153,10 +153,7 @@ async fn host_review_admission_failure_is_terminal_and_bypasses_policy_fallback(
         .0
         .with_tool_reviewer(ToolReviewer::default())
         .with_model_call_check(Arc::new(BlockReview(host)));
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "model_call_check_failed")
     );
@@ -176,15 +173,11 @@ async fn review_timeout_uses_failure_policy_without_emitting_its_interrupted_pre
     let model = model([argument_turn("reviewed", &json!({})), steps, text("done")]);
     let host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), false);
     let result = agent
-        .run(
-            (),
-            input(),
-            host.bindings().0.with_tool_reviewer(ToolReviewer {
-                timeout: Duration::from_secs(1),
-                ..ToolReviewer::default()
-            }),
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(host.bindings().0.with_tool_reviewer(ToolReviewer {
+            timeout: Duration::from_secs(1),
+            ..ToolReviewer::default()
+        }))
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
@@ -231,14 +224,12 @@ async fn review_utilizes_the_primary_generation_budget() {
         ..HostConfiguration::default()
     };
     let result = agent
-        .run(
-            (),
-            input(),
+        .run(input())
+        .host(
             host.bindings()
                 .0
                 .with_tool_reviewer(ToolReviewer::default())
-                .with_host_configuration(config),
-            RunOverrides::default(),
+                .replace_host_configuration(config),
         )
         .await
         .unwrap();
@@ -289,14 +280,11 @@ async fn required_review_ack_failure_stops_before_validation_and_dispatch() {
         .0
         .with_tool_reviewer(ToolReviewer::default())
         .with_usage_delta_reporter(Arc::new(RejectReviewAck))
-        .with_host_configuration(HostConfiguration {
+        .replace_host_configuration(HostConfiguration {
             require_usage_reporting: true,
             ..HostConfiguration::default()
         });
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "usage_report_failed")
     );
@@ -342,10 +330,7 @@ async fn unfenced_review_timeout_is_fatal_and_preserves_pending_admission() {
             timeout: Duration::from_secs(1),
             ..ToolReviewer::default()
         });
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "model_call_check_failed")
     );

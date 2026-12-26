@@ -129,9 +129,9 @@ fn priced_agent(served: &str) -> Agent<(), String> {
             ],
         }],
     );
-    HarnessBuilder::new("observed-pricing")
+    AgentBuilder::new("observed-pricing")
         .output(OutputContract::text())
-        .capability(Arc::new(CatalogModelCostCapability::new(Arc::new(catalog))))
+        .capability_arc(Arc::new(CatalogModelCostCapability::new(Arc::new(catalog))))
         .build()
         .unwrap()
 }
@@ -166,12 +166,12 @@ async fn late_served_id_and_tier_finalize_one_immutable_reported_record() {
         });
         model.profile.route.origin.adapter = "openai".into();
         let host = TestHost::new(Arc::new(model));
-        let (_, result) = drain(priced_agent(&served).stream(
-            (),
-            input(),
-            host.bindings().0,
-            RunOverrides::default(),
-        ))
+        let (_, result) = drain(
+            priced_agent(&served)
+                .run(input())
+                .host(host.bindings().0)
+                .stream(),
+        )
         .await;
         assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
         assert_eq!(result.usage.tokens.input_tokens, Some(9));
@@ -234,7 +234,7 @@ async fn open_generation_exposes_samples_without_committing_provisional_attribut
         Step::Emit(stop()),
     ]]);
     let host = TestHost::new(Arc::new(fixture));
-    let stream = text_agent().stream((), input(), host.bindings().0, RunOverrides::default());
+    let stream = text_agent().run(input()).host(host.bindings().0).stream();
     let handle = stream.usage_recovery();
     let task = tokio::spawn(drain(stream));
     pause.arrived().await.unwrap();
@@ -276,10 +276,7 @@ async fn cancelled_metadata_frame_and_uncertain_dispatch_preserve_observed_attri
     let host = TestHost::new(Arc::new(model));
     let (bindings, cancellation) = host.bindings();
     token.set(cancellation).unwrap();
-    let result = text_agent()
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = text_agent().run(input()).host(bindings).await.unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
     assert_eq!(result.usage.tokens.input_tokens, Some(17));
     assert_eq!(
@@ -300,7 +297,8 @@ async fn cancelled_metadata_frame_and_uncertain_dispatch_preserve_observed_attri
     })]);
     let host = TestHost::new(Arc::new(fixture));
     let result = text_agent()
-        .run((), input(), host.bindings().0, RunOverrides::default())
+        .run(input())
+        .host(host.bindings().0)
         .await
         .unwrap();
     assert_eq!(failed(&result).code, "uncertain");
@@ -359,7 +357,7 @@ async fn metadata_only_and_initial_native_effects_close_the_tool_surface() {
     for model in [Arc::new(late) as Arc<dyn Model>, Arc::new(initial)] {
         let invocations = Arc::new(AtomicUsize::new(0));
         let count = invocations.clone();
-        let agent = HarnessBuilder::new("closed")
+        let agent = AgentBuilder::new("closed")
             .cost_policy(ModelCostPolicy::Disabled)
             .max_output_retries(2)
             .output(OutputContract::new(
@@ -374,10 +372,7 @@ async fn metadata_only_and_initial_native_effects_close_the_tool_surface() {
             .build()
             .unwrap();
         let host = TestHost::new(model);
-        let result = agent
-            .run((), input(), host.bindings().0, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(host.bindings().0).await.unwrap();
         assert_eq!(failed(&result).code, "unsupported_tool_surface");
         assert_ne!(
             failed(&result).effect,
@@ -415,7 +410,7 @@ async fn cooperative_attempt_entry_cancellation_cannot_deliver_post_run_work() {
     let (builder, _) = owners(None, true);
     let started = Arc::new(Notify::new());
     let agent = builder
-        .capability(Arc::new(Cooperative {
+        .capability_arc(Arc::new(Cooperative {
             id: CapabilityId::new("cooperate"),
             started: started.clone(),
         }))
@@ -423,7 +418,7 @@ async fn cooperative_attempt_entry_cancellation_cannot_deliver_post_run_work() {
         .unwrap();
     let host = TestHost::new(Arc::new(TestModel::new()));
     let (bindings, token) = host.bindings();
-    let task = tokio::spawn(agent.run((), input(), bindings, RunOverrides::default()));
+    let task = tokio::spawn(agent.run(input()).host(bindings).stream().collect());
     started.notified().await;
     token.cancel();
     let result = task.await.unwrap().unwrap();
@@ -463,8 +458,7 @@ async fn nonpublic_interrupted_prefix_never_creates_an_invalid_public_response()
         ])
     });
     let host = TestHost::new(Arc::new(model));
-    let (_, result) =
-        drain(text_agent().stream((), input(), host.bindings().0, RunOverrides::default())).await;
+    let (_, result) = drain(text_agent().run(input()).host(host.bindings().0).stream()).await;
     assert_eq!(failed(&result).kind, ErrorKind::ModelOrTransport);
     assert_eq!(result.history.messages.len(), 1);
     assert!(
@@ -527,8 +521,7 @@ async fn publishes_atomic_and_chunked_text_once_without_nonpublic_parts() {
         });
         let host = TestHost::new(Arc::new(model));
         let (events, result) =
-            drain(text_agent().stream((), input(), host.bindings().0, RunOverrides::default()))
-                .await;
+            drain(text_agent().run(input()).host(host.bindings().0).stream()).await;
         assert_eq!(result.output.as_deref(), Some("one two"));
         let deltas: Vec<_> = events
             .iter()
@@ -560,8 +553,7 @@ async fn model_recovery_wrappers_are_rejected_before_dispatch_or_started() {
     for wrapper in [Arc::new(fallback) as Arc<dyn Model>, Arc::new(healing)] {
         let host = TestHost::new(wrapper);
         let (events, result) =
-            drain(text_agent().stream((), input(), host.bindings().0, RunOverrides::default()))
-                .await;
+            drain(text_agent().run(input()).host(host.bindings().0).stream()).await;
         assert_eq!(failed(&result).code, "model_recovery_unsupported");
         assert_eq!(events.len(), 0);
         assert_eq!(host.evidence().admissions.len(), 0);
@@ -573,7 +565,7 @@ async fn model_recovery_wrappers_are_rejected_before_dispatch_or_started() {
 #[tokio::test]
 async fn prompted_numbers_match_native_json() {
     fn agent(projection: JsonProjection) -> Agent<(), Value> {
-        HarnessBuilder::new("numbers")
+        AgentBuilder::new("numbers")
             .cost_policy(ModelCostPolicy::Disabled)
             .output(
                 OutputContract::new(
@@ -622,7 +614,8 @@ async fn prompted_numbers_match_native_json() {
     ] {
         let host = TestHost::new(model);
         let result = agent(projection)
-            .run((), input(), host.bindings().0, RunOverrides::default())
+            .run(input())
+            .host(host.bindings().0)
             .await
             .unwrap();
         let value = result.output.unwrap();
@@ -639,7 +632,7 @@ async fn ordinary_structured_input_and_answer_count_once_as_conversation_not_too
     let reply = json!({"total":"文"});
     let host = TestHost::new(Arc::new(TestModel::new().custom_output(reply.clone())));
     let validator_calls = AtomicUsize::new(0);
-    let agent = HarnessBuilder::new("measure")
+    let agent = AgentBuilder::new("measure")
         .max_output_retries(1)
         .cost_policy(ModelCostPolicy::Disabled)
         .output(OutputContract::new(
@@ -662,10 +655,7 @@ async fn ordinary_structured_input_and_answer_count_once_as_conversation_not_too
         role: "input".into(),
         value: data.clone(),
     }];
-    let result = agent
-        .run((), input, host.bindings().0, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input).host(host.bindings().0).await.unwrap();
     assert_eq!(result.usage_snapshot.records.len(), 2);
     let context = |index: usize| {
         result.usage_snapshot.records[index]
@@ -762,7 +752,7 @@ async fn open_generation_usage_recovery_includes_initial_usage_from_stream_estab
         Ok(opened)
     });
     let host = TestHost::new(Arc::new(model));
-    let stream = text_agent().stream((), input(), host.bindings().0, RunOverrides::default());
+    let stream = text_agent().run(input()).host(host.bindings().0).stream();
     let handle = stream.usage_recovery();
     let task = tokio::spawn(drain(stream));
     arrived.notified().await;

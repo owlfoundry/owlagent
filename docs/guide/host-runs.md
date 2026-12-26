@@ -12,12 +12,10 @@ Accept another instruction while a run is active, then resume from a committed c
 Capture the history scope, writer epoch, and base revision in `selection`. Supply the definition and output revisions in `compatibility`. Keep polling the stream in the run task while a separate input task calls `submit` with a `SteeringAdmission` and `SteeringOptions`.
 
 ```rust
-let bindings = bindings
-    .with_boundary_sink(sink)
-    .with_publication_selection(selection)
-    .with_checkpoint_compatibility(compatibility)
-    .with_checkpoint_store(store);
-let stream = agent.stream((), input, bindings, Default::default());
+use owlagent::CheckpointBinding;
+
+let bindings = bindings.checkpoint(CheckpointBinding::new(selection, compatibility, sink, store));
+let stream = agent.run(input).host(bindings).stream();
 let steering = stream.steering();
 
 // In the input task, while the run task drains `stream`:
@@ -45,7 +43,7 @@ use owlagent::harness::checkpoint::RestoreRequest;
 let mut request = RestoreRequest::new(committed_cut);
 request.input = Some(next_input);
 let bindings = successor.with_restore_authority(restore_authority);
-let result = agent.run_from((), request, bindings, Default::default()).await?;
+let result = agent.resume(request).host(bindings).await?;
 ```
 
 ::: danger An uncertain tool effect

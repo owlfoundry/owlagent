@@ -14,12 +14,12 @@ use owlagent_core::{
     SafeFailure, SubmissionId, Usage, UsageUpdate, UsageUpdateMode,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, HarnessRunEvent, HarnessRunStream, RunInput,
+    Agent, AgentBuilder, HarnessRunEvent, HarnessRunStream, RunInput,
     checkpoint::{CheckpointCompatibility, RestoreRequest},
     composition::ModelCostPolicy,
     run::{
         EgressPolicy, EventHeader, HarnessObservation, ModelBinding, ModelPartKey, PublicPartKind,
-        RunBindings, RunOverrides,
+        RunBindings,
     },
     steering::{HandoffAction, HandoffMode, SteeringAdmission, SteeringOptions, SteeringReceipt},
     subagents::{
@@ -140,12 +140,10 @@ struct Detached {
 impl SubagentOperator for Detached {
     fn delegate(&self, request: Delegate) -> ModelFuture<'_, Admission> {
         assert_eq!(request.plan.name, "child");
-        let run = self.child.run(
-            (),
-            input("detached"),
-            self.host.bindings().0,
-            RunOverrides::default(),
-        );
+        let run = self
+            .child
+            .run(input("detached"))
+            .host(self.host.bindings().0);
         Box::pin(async move {
             let result = run.await.unwrap();
             assert_eq!(result.output.as_deref(), Some("detached result"));
@@ -196,7 +194,7 @@ async fn delegated_run() -> (
     HarnessRunStream<String>,
     Arc<AtomicBool>,
 ) {
-    let child = HarnessBuilder::<(), String>::new("child")
+    let child = AgentBuilder::new("child")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(Tool::standalone(
@@ -208,9 +206,9 @@ async fn delegated_run() -> (
         ))
         .build()
         .unwrap();
-    let agent = HarnessBuilder::<(), String>::new("parent")
+    let agent = AgentBuilder::new("parent")
         .cost_policy(ModelCostPolicy::Disabled)
-        .child(ChildEdge::new(
+        .subagent_edge(ChildEdge::new(
             "child",
             child.definition().clone(),
             CheckpointCompatibility {
@@ -234,12 +232,8 @@ async fn delegated_run() -> (
     .with_execution(Arc::new(TestExecution::default()), true)
     .with_reporting(TestReporting::Both);
     let predecessor = agent
-        .run(
-            (),
-            input("predecessor"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("predecessor"))
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     assert_eq!(predecessor.usage.tokens.input_tokens, Some(1000));
@@ -259,23 +253,23 @@ async fn delegated_run() -> (
         )]))),
         ran: detached_ran.clone(),
     };
-    let stream = agent.stream_from(
-        (),
-        RestoreRequest {
+    let stream = agent
+        .resume(RestoreRequest {
             input: Some(input("run children")),
             resume_usage: true,
             ..RestoreRequest::new(cut)
-        },
-        bindings
-            .with_subagent_operator(Arc::new(detached))
-            .with_inline_host(Arc::new(Inline(Arc::new(ScriptedModel::from_steps([
-                call("echo", &json!({})),
-                text("first child result", 7, Some(3)),
-                call("echo", &json!({})),
-                text("second child result", 13, None),
-            ]))))),
-        RunOverrides::default(),
-    );
+        })
+        .host(
+            bindings
+                .with_subagent_operator(Arc::new(detached))
+                .with_inline_host(Arc::new(Inline(Arc::new(ScriptedModel::from_steps([
+                    call("echo", &json!({})),
+                    text("first child result", 7, Some(3)),
+                    call("echo", &json!({})),
+                    text("second child result", 13, None),
+                ]))))),
+        )
+        .stream();
     (observer, stream, detached_ran)
 }
 
@@ -417,7 +411,7 @@ async fn terminal_usage_includes_interrupted_and_replacement_attempts() {
     let host = TestHost::new(model.clone())
         .with_execution(Arc::new(TestExecution::default()), true)
         .with_reporting(TestReporting::Both);
-    let agent = HarnessBuilder::<(), String>::new("preempted")
+    let agent = AgentBuilder::new("preempted")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
@@ -426,7 +420,7 @@ async fn terminal_usage_includes_interrupted_and_replacement_attempts() {
         bindings.identity().history.thread_id.clone(),
         bindings.identity().run_id.clone(),
     );
-    let mut stream = agent.stream((), input("initial"), bindings, RunOverrides::default());
+    let mut stream = agent.run(input("initial")).host(bindings).stream();
     let steering = stream.steering();
     let preempt = async {
         pause.arrived().await.unwrap();

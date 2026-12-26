@@ -726,7 +726,7 @@ mod tests {
             principal: "tester".into(),
         };
         let cancel = CancellationToken::new();
-        let definition: AgentDefinition = crate::HarnessBuilder::<()>::new("install-test")
+        let definition: AgentDefinition = crate::AgentBuilder::new("install-test")
             .output(OutputContract::text())
             .cost_policy(crate::composition::ModelCostPolicy::Disabled)
             .build()

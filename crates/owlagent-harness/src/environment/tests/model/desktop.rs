@@ -48,7 +48,7 @@ fn last_reply(history: &owlagent_core::CanonicalHistory) -> &ToolReturnPart {
 #[tokio::test]
 async fn desktop_alias_null_selects_the_default_mount() {
     let agent = builder()
-        .capability(Arc::new(ComputerTools::default()))
+        .capability_arc(Arc::new(ComputerTools::default()))
         .build()
         .unwrap();
     for (name, operands) in [
@@ -66,12 +66,8 @@ async fn desktop_alias_null_selects_the_default_mount() {
         let host =
             TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
         let result = agent
-            .run(
-                (),
-                input(),
-                host.bindings().0.with_environment(catalog).0,
-                RunOverrides::default(),
-            )
+            .run(input())
+            .host(host.bindings().0.with_environment(catalog).0)
             .await
             .unwrap();
         assert_eq!(
@@ -91,7 +87,7 @@ async fn desktop_alias_null_selects_the_default_mount() {
 #[tokio::test]
 async fn invalid_desktop_aliases_do_not_fall_back_to_the_default() {
     let agent = builder()
-        .capability(Arc::new(ComputerTools::default()))
+        .capability_arc(Arc::new(ComputerTools::default()))
         .build()
         .unwrap();
     for name in ["computer_observe", "computer_accessibility_describe"] {
@@ -106,12 +102,8 @@ async fn invalid_desktop_aliases_do_not_fall_back_to_the_default() {
             let host = TestHost::new(model.clone())
                 .with_execution(Arc::new(TestExecution::default()), false);
             agent
-                .run(
-                    (),
-                    input(),
-                    host.bindings().0.with_environment(catalog).0,
-                    RunOverrides::default(),
-                )
+                .run(input())
+                .host(host.bindings().0.with_environment(catalog).0)
                 .await
                 .unwrap();
             let requests = model.received();
@@ -192,12 +184,12 @@ mod nested_media {
         let host =
             TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
         let agent = builder()
-            .capability(Arc::new(ComputerTools::default()))
-            .capability(Arc::new(
+            .capability_arc(Arc::new(ComputerTools::default()))
+            .capability_arc(Arc::new(
                 BrowserUseCapability::new([crate::browser::BrowserTool::Screenshot])
                     .with_codeact_tools([crate::browser::BrowserTool::Screenshot]),
             ))
-            .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
             .tool_override(
                 "tool/native/run_code",
                 crate::tools::ToolOverride {
@@ -226,10 +218,7 @@ mod nested_media {
                 images,
                 ..Default::default()
             });
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         for task in tasks {
             task.abort();
         }

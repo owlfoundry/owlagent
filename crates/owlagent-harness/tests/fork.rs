@@ -12,7 +12,7 @@ use owlagent_core::{
     InputSource, LineageId, Message, ModelRequest, RequestPart, ResponseId, ThreadId,
 };
 use owlagent_harness::{
-    HarnessBuilder, RunInput,
+    AgentBuilder, RunInput,
     capability::{CapabilityId, CapabilityState, Namespace},
     checkpoint::{
         BoundarySink, CheckpointCandidate, CheckpointCompatibility, ForkStores, ForkTarget,
@@ -20,7 +20,7 @@ use owlagent_harness::{
         PublicationSelection, RestoreRequest,
     },
     composition::{ModelCostPolicy, OutputContract},
-    run::{RunDisposition, RunOverrides},
+    run::RunDisposition,
     testing::{BlobFault, TestHost},
 };
 use owlagent_model::{
@@ -265,17 +265,13 @@ async fn fork_reauthorizes_nested_state_and_round_trips_passive_children_after_p
         },
         content: vec![Content::Text("continue".into())],
     });
-    let result = HarnessBuilder::new("fork")
+    let result = AgentBuilder::new("fork")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap()
-        .run_from(
-            (),
-            request,
-            host.successor_bindings(&successor).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(request)
+        .host(host.successor_bindings(&successor).unwrap().0)
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -787,23 +783,19 @@ async fn fork_rejects_a_held_provider_generation_before_copying_blobs() {
         }),
     )]]));
     let host = TestHost::new(model);
-    let result = HarnessBuilder::new("fork-open-generation")
+    let result = AgentBuilder::new("fork-open-generation")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap()
-        .run(
-            (),
-            RunInput {
-                key: InputKey {
-                    source: InputSource::new("test"),
-                    input_id: InputId::new("live"),
-                },
-                content: vec![Content::Text("begin a held generation".into())],
+        .run(RunInput {
+            key: InputKey {
+                source: InputSource::new("test"),
+                input_id: InputId::new("live"),
             },
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+            content: vec![Content::Text("begin a held generation".into())],
+        })
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);

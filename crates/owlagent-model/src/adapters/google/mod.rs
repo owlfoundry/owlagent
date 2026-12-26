@@ -45,6 +45,9 @@ pub struct GenerateContentOptions {
     pub vertex_headers: BTreeMap<String, String>,
 }
 
+/// Google Gemini through Generative Language or a Host-bound Vertex deployment.
+pub type GoogleGemini = GoogleGenerateContent;
+
 pub struct GoogleGenerateContent {
     model: HttpModel,
     deployment: GoogleDeployment,
@@ -53,6 +56,39 @@ pub struct GoogleGenerateContent {
 }
 
 impl GoogleGenerateContent {
+    /// Bind the named model to the official HTTPS API with environment credentials.
+    /// # Errors
+    /// Rejects missing or invalid credentials and an invalid binding.
+    pub fn from_env(model_id: impl Into<String>) -> Result<Self, SafeFailure> {
+        Self::bind(
+            super::env_profile(
+                model_id,
+                "google",
+                GLA_DIALECT,
+                "https://generativelanguage.googleapis.com",
+            ),
+            GoogleDeployment::GenerativeLanguage,
+            None,
+            GenerateContentOptions {
+                schema: GoogleSchema::ResponseJsonSchema,
+                ..GenerateContentOptions::default()
+            },
+            &EndpointPolicy::default(),
+            TransportLimits::default(),
+            Arc::new(super::StaticApiKey::header(
+                "x-goog-api-key",
+                &super::env_key("GEMINI_API_KEY")?,
+            )?),
+        )
+    }
+
+    /// Consume this adapter and derive egress from its bound transport destinations.
+    #[must_use]
+    pub fn binding(self) -> crate::ModelBinding<'static> {
+        let egress = self.model.egress();
+        crate::ModelBinding::new(Arc::new(self), egress)
+    }
+
     /// Binds a GLA or Vertex streaming method using its published host by default. An explicit
     /// base URL still passes the Host's endpoint policy. Prepare requests against the bound
     /// profile; `auth` must return the profile's opaque account scope and the exact target's

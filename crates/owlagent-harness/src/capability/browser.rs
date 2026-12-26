@@ -89,7 +89,7 @@ impl Capability for BrowserUseCapability {
 
     fn requirements(&self) -> CapabilityRequirements {
         CapabilityRequirements {
-            browsers: ResourceRequirement::Required,
+            browsers: super::BrowserRequirement::Required,
             object_store: ResourceRequirement::Optional,
             ..CapabilityRequirements::default()
         }

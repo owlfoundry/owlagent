@@ -9,7 +9,7 @@ use owlagent_core::{
     BytesValue, CallDisposition, Content, InputId, InputKey, InputSource, Message, RequestPart,
 };
 use owlagent_harness::{
-    HarnessBuilder, RunInput,
+    AgentBuilder, RunInput,
     capability::{
         MemoryAccess,
         file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
@@ -18,7 +18,7 @@ use owlagent_harness::{
     composition::ModelCostPolicy,
     run::{
         CompactionBinding, ContextBudget, ContextContribution, ContextData, ContextRetention,
-        RequestContext, RunDisposition, RunOverrides,
+        RequestContext, RunDisposition,
     },
     testing::{TestExecution, TestHost},
 };
@@ -39,11 +39,11 @@ fn memory_agent(
     name: &str,
     capability: Arc<FileMemoryCapability>,
 ) -> owlagent_harness::Agent<(), String> {
-    HarnessBuilder::new(name)
+    AgentBuilder::new(name)
         .instructions("stable instructions")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
-        .capability(capability)
+        .capability_arc(capability)
         .text_output()
         .build()
         .unwrap()
@@ -200,7 +200,7 @@ async fn compact_without_memory(
     cut: &Arc<CheckpointCandidate>,
     online: bool,
 ) -> Arc<CheckpointCandidate> {
-    let agent = HarnessBuilder::new("memory")
+    let agent = AgentBuilder::new("memory")
         .instructions("stable instructions")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
@@ -236,10 +236,7 @@ async fn compact_without_memory(
         );
         bindings
     };
-    let run = agent
-        .run_from((), request, bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let run = agent.resume(request).host(bindings).await.unwrap();
     assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
     let restored = run.checkpoint.latest_candidate().unwrap();
     assert_eq!(restored.state().context.as_ref().unwrap().receipts.len(), 1);
@@ -265,13 +262,11 @@ async fn reactivation_after_inactive_compaction(online: bool, delete_observed_fi
     let host =
         TestHost::new(first.clone()).with_execution(Arc::new(TestExecution::default()), true);
     let run = agent
-        .run(
-            (),
-            input("first"),
+        .run(input("first"))
+        .host(
             host.checkpoint_bindings()
                 .0
                 .with_input(owner.clone(), mount()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -318,10 +313,7 @@ async fn reactivation_after_inactive_compaction(online: bool, delete_observed_fi
     } else {
         bindings
     };
-    let run = agent
-        .run_from((), request, bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let run = agent.resume(request).host(bindings).await.unwrap();
     assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
     let history = serde_json::to_string(third.received()[0].0.history()).unwrap();
     if delete_observed_file {
@@ -396,13 +388,11 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
     let host =
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), true);
     let first = agent
-        .run(
-            (),
-            input("first"),
+        .run(input("first"))
+        .host(
             host.checkpoint_bindings()
                 .0
                 .with_input(owner.clone(), mount("scope")),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -415,15 +405,13 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
         request
     };
     let restored = agent
-        .run_from(
-            (),
-            restore(),
+        .resume(restore())
+        .host(
             host.successor_bindings(&cut)
                 .unwrap()
                 .0
                 .with_input(owner.clone(), mount("scope"))
                 .with_request_context(trim_memory()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -483,9 +471,8 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
     let mut request = RestoreRequest::new(after.clone());
     request.input = Some(input("third"));
     let compacted = agent
-        .run_from(
-            (),
-            request,
+        .resume(request)
+        .host(
             host.successor_bindings(&after)
                 .unwrap()
                 .0
@@ -495,7 +482,6 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
                     ..Default::default()
                 })
                 .with_request_context(compaction_budget()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -513,14 +499,12 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
     assert_eq!(requests[0].0.instructions(), requests[6].0.instructions());
     let after = compacted.checkpoint.latest_candidate().unwrap();
     let mismatch = agent
-        .run_from(
-            (),
-            RestoreRequest::new(after.clone()),
+        .resume(RestoreRequest::new(after.clone()))
+        .host(
             host.successor_bindings(&after)
                 .unwrap()
                 .0
                 .with_input(owner, mount("other-tenant")),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -583,10 +567,10 @@ async fn recall_keeps_successes_with_one_deadline_for_all_mounts() {
     let model = Arc::new(ScriptedModel::from_steps([done()]));
     let host =
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), true);
-    let agent = HarnessBuilder::new("recall")
+    let agent = AgentBuilder::new("recall")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
-        .capability(capable)
+        .capability_arc(capable)
         .text_output()
         .build()
         .unwrap();
@@ -608,13 +592,11 @@ async fn recall_keeps_successes_with_one_deadline_for_all_mounts() {
         .collect();
     let start = tokio::time::Instant::now();
     let outcome = agent
-        .run(
-            (),
-            input("known topic"),
+        .run(input("known topic"))
+        .host(
             host.bindings()
                 .0
                 .with_input(owner, RecordMemoryMounts(mounts)),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -670,7 +652,7 @@ async fn strict_steering_does_not_reinject_memory_or_change_the_cache_prefix() {
             ..Default::default()
         });
     let agent = memory_agent("steering-memory", capability);
-    let stream = agent.stream((), input("ordinary"), bindings, RunOverrides::default());
+    let stream = agent.run(input("ordinary")).host(bindings).stream();
     let steering = stream.steering();
     let task = tokio::spawn(stream.collect());
     barrier.arrived().await.unwrap();

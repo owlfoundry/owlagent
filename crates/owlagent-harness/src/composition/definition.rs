@@ -26,6 +26,7 @@ type DefaultDependencies = dyn Fn() -> DependencyValue + Send + Sync;
 type Invariant<D, O> = PhantomData<fn(D, O) -> (D, O)>;
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum BuildError {
     #[error("agent identity is empty")]
     EmptyAgentId,
@@ -41,9 +42,13 @@ pub enum BuildError {
     OutputContracts(usize),
     #[error("invalid structured output declaration")]
     InvalidOutputSchema,
-    #[error("invalid static tool registration")]
-    InvalidToolRegistration,
-    #[error("expected one cost policy, found {0}")]
+    #[error("invalid static tool registration {name:?}: {reason}")]
+    InvalidToolRegistration {
+        name: String,
+        #[source]
+        reason: Box<SafeFailure>,
+    },
+    #[error("expected at most one explicit cost policy, found {0}")]
     CostPolicies(usize),
     #[cfg(feature = "otel")]
     #[error("expected at most one OpenTelemetry registration, found {0}")]
@@ -120,27 +125,24 @@ impl<D, O: Any + Send + Sync> Agent<D, O> {
     }
 }
 
+impl Agent<(), String> {
+    /// Start a definition with unit dependencies and text output.
+    pub fn builder(id: impl Into<String>) -> AgentBuilder {
+        AgentBuilder::new(id)
+    }
+}
+
 impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
-    /// Start a typed definition. `String` output defaults to the text contract.
-    pub fn builder(id: impl Into<String>) -> HarnessBuilder<D, O> {
-        HarnessBuilder::new(id)
+    pub fn run(&self, input: impl Into<RunInput>) -> crate::run::RunBuilder<D, O> {
+        crate::run::RunBuilder::new(self.definition.clone(), input.into())
     }
 
-    #[must_use]
-    pub fn stream(
+    /// Prepare a continuation that must be bound to fresh Host authority.
+    pub fn resume(
         &self,
-        deps: D,
-        input: RunInput,
-        bindings: RunBindings<'_>,
-        overrides: RunOverrides,
-    ) -> HarnessRunStream<O> {
-        crate::run::start(
-            &self.definition,
-            crate::run::RunStart::Fresh(input),
-            bindings.with_dependencies(deps),
-            overrides,
-            crate::run::typed::<O>,
-        )
+        request: crate::checkpoint::RestoreRequest,
+    ) -> crate::run::RunBuilder<D, O, crate::checkpoint::RestoreRequest> {
+        crate::run::RunBuilder::new(self.definition.clone(), request)
     }
 
     /// Bind one duplex Run. Poll the returned stream while using its manual input handle.
@@ -156,53 +158,14 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
         desktop: Option<crate::realtime::LiveDesktopConfig>,
     ) -> crate::realtime::LiveSession<O> {
         let (start, handle) = crate::run::realtime::LiveStart::new(live_model, desktop);
-        let stream = crate::run::start(
+        let stream = crate::run::start_typed(
             &self.definition,
             crate::run::RunStart::Realtime(input, start),
-            bindings.with_dependencies(deps),
+            bindings,
             overrides,
-            crate::run::typed::<O>,
+            Some(Arc::new(deps)),
         );
         crate::run::realtime::LiveSession::new(stream, handle)
-    }
-
-    #[must_use]
-    pub fn stream_from(
-        &self,
-        deps: D,
-        request: crate::checkpoint::RestoreRequest,
-        bindings: RunBindings<'_>,
-        overrides: RunOverrides,
-    ) -> HarnessRunStream<O> {
-        crate::run::start(
-            &self.definition,
-            crate::run::RunStart::Restore(request),
-            bindings.with_dependencies(deps),
-            overrides,
-            crate::run::typed::<O>,
-        )
-    }
-
-    pub fn run_from(
-        &self,
-        deps: D,
-        request: crate::checkpoint::RestoreRequest,
-        bindings: RunBindings<'_>,
-        overrides: RunOverrides,
-    ) -> impl Future<Output = Result<HarnessRunResult<O>, StreamTruncated>> + Send + 'static {
-        self.stream_from(deps, request, bindings, overrides)
-            .collect()
-    }
-
-    /// The returned future owns its stream; borrowed Model resolution ends before it is created.
-    pub fn run(
-        &self,
-        deps: D,
-        input: RunInput,
-        bindings: RunBindings<'_>,
-        overrides: RunOverrides,
-    ) -> impl Future<Output = Result<HarnessRunResult<O>, StreamTruncated>> + Send + 'static {
-        self.stream(deps, input, bindings, overrides).collect()
     }
 }
 
@@ -355,19 +318,19 @@ impl AgentDefinition {
 /// Dependency and output types must match their registrations exactly.
 ///
 /// ```compile_fail
-/// use owlagent_harness::HarnessBuilder;
-/// fn widen_output(value: HarnessBuilder<(), for<'a> fn(&'a str)>) -> HarnessBuilder<(), fn(&'static str)> {
+/// use owlagent_harness::AgentBuilder;
+/// fn widen_output(value: AgentBuilder<(), for<'a> fn(&'a str)>) -> AgentBuilder<(), fn(&'static str)> {
 ///     value
 /// }
 /// ```
 /// ```compile_fail
-/// use owlagent_harness::HarnessBuilder;
-/// fn change_dependencies(value: HarnessBuilder<fn(&'static str), String>) -> HarnessBuilder<for<'a> fn(&'a str), String> {
+/// use owlagent_harness::AgentBuilder;
+/// fn change_dependencies(value: AgentBuilder<fn(&'static str), String>) -> AgentBuilder<for<'a> fn(&'a str), String> {
 ///     value
 /// }
 /// ```
 #[must_use]
-pub struct HarnessBuilder<D = (), O = String> {
+pub struct AgentBuilder<D = (), O = String> {
     id: String,
     instructions: String,
     default_dependencies: Option<Box<DefaultDependencies>>,
@@ -387,7 +350,7 @@ pub struct HarnessBuilder<D = (), O = String> {
     children: Vec<crate::subagents::ChildEdge>,
 }
 
-impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
+impl AgentBuilder<(), String> {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -409,8 +372,72 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             children: Vec::new(),
         }
     }
+}
 
-    pub fn child(mut self, edge: crate::subagents::ChildEdge) -> Self {
+impl<O: Any + Send + Sync> AgentBuilder<(), O> {
+    /// Select a dependency type before registering tools that use it.
+    pub fn deps<D: Any + Send + Sync>(mut self) -> AgentBuilder<D, O> {
+        self.default_dependencies = None;
+        self.retype()
+    }
+}
+
+impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
+    fn retype<NewD, NewO>(self) -> AgentBuilder<NewD, NewO> {
+        AgentBuilder {
+            id: self.id,
+            instructions: self.instructions,
+            default_dependencies: self.default_dependencies,
+            models: self.models,
+            outputs: self.outputs,
+            max_output_retries: self.max_output_retries,
+            limits: self.limits,
+            capabilities: self.capabilities,
+            policies: self.policies,
+            #[cfg(feature = "otel")]
+            otel: self.otel,
+            tools: self.tools,
+            tool_overrides: self.tool_overrides,
+            permissions: self.permissions,
+            review_policy: self.review_policy,
+            marker: PhantomData,
+            children: self.children,
+        }
+    }
+
+    /// Register a child with task-only projection and an authority label equal to its edge name.
+    /// The Host still decides whether that child can run.
+    pub fn subagent<ChildD, ChildO>(
+        self,
+        name: impl Into<String>,
+        child: &Agent<ChildD, ChildO>,
+    ) -> Self
+    where
+        ChildO: Any + Send + Sync,
+    {
+        let name = name.into();
+        let definition = child.definition();
+        let schema = match definition.output_schema() {
+            OutputSchema::Text => serde_json::json!(["text"]),
+            OutputSchema::Json(schema) => serde_json::json!(["json", schema]),
+            OutputSchema::Tools {
+                declarations,
+                forced_choice,
+            } => serde_json::json!(["tools", declarations, forced_choice]),
+        };
+        let compatibility = crate::checkpoint::CheckpointCompatibility {
+            definition: definition.id().to_owned(),
+            output: crate::schema::fingerprint(&schema),
+        };
+        self.subagent_edge(crate::subagents::ChildEdge::new(
+            name.clone(),
+            definition.clone(),
+            compatibility,
+            name,
+        ))
+    }
+
+    pub fn subagent_edge(mut self, edge: crate::subagents::ChildEdge) -> Self {
         self.children.push(edge);
         self
     }
@@ -440,9 +467,54 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         self
     }
 
-    pub fn output(mut self, contract: OutputContract<O>) -> Self {
+    /// Select a custom output contract and its Rust type.
+    pub fn output<T: Any + Send + Sync>(
+        mut self,
+        contract: OutputContract<T>,
+    ) -> AgentBuilder<D, T> {
         self.outputs.push(contract.erased);
-        self
+        self.retype()
+    }
+
+    /// Validate typed JSON output without publishing a public view.
+    pub fn output_json<
+        T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static,
+    >(
+        self,
+    ) -> AgentBuilder<D, T> {
+        self.output_json_with_view(|_| None)
+    }
+
+    /// Validate typed JSON output and publish only the supplied projection.
+    pub fn output_json_with_view<
+        T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static,
+    >(
+        self,
+        view: impl Fn(&T) -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) -> AgentBuilder<D, T> {
+        self.output(OutputContract::json(view))
+    }
+
+    /// Validate typed JSON output and opt into publishing the serialized value.
+    pub fn output_public_json<
+        T: serde::de::DeserializeOwned
+            + serde::Serialize
+            + schemars::JsonSchema
+            + Send
+            + Sync
+            + 'static,
+    >(
+        self,
+    ) -> AgentBuilder<D, T> {
+        self.output_json_with_view(|value| serde_json::to_value(value).ok())
+    }
+
+    pub fn unpriced(self) -> Self {
+        self.cost_policy(ModelCostPolicy::Disabled)
+    }
+
+    pub fn pricing(self, catalog: impl Into<ModelCostPolicy>) -> Self {
+        self.cost_policy(catalog.into())
     }
 
     pub fn cost_policy(mut self, policy: ModelCostPolicy) -> Self {
@@ -457,7 +529,11 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         self
     }
 
-    pub fn capability(mut self, capability: Arc<dyn Capability>) -> Self {
+    pub fn capability(self, capability: impl Capability + 'static) -> Self {
+        self.capability_arc(Arc::new(capability))
+    }
+
+    pub fn capability_arc(mut self, capability: Arc<dyn Capability>) -> Self {
         self.capabilities.push(capability);
         self
     }
@@ -465,6 +541,70 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
     pub fn tool(mut self, tool: Tool<D>) -> Self {
         self.tools.push(tool.erased);
         self
+    }
+
+    pub fn toolset(mut self, toolset: crate::tools::Toolset<D>) -> Self {
+        self.tools.extend(toolset.0);
+        self
+    }
+
+    pub fn tool_text0<F, Fut, R>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: crate::tools::IntoToolOutput + 'static,
+    {
+        self.tool(Tool::text0(name, description, invoke))
+    }
+
+    pub fn tool_fn<A, F, Fut, R>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        A: serde::de::DeserializeOwned + serde::Serialize + schemars::JsonSchema + Send + 'static,
+        F: Fn(A) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: crate::tools::IntoToolOutput + 'static,
+    {
+        self.tool(Tool::typed(name, description, invoke))
+    }
+
+    pub fn tool_with_deps<A, F, Fut, R>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        A: serde::de::DeserializeOwned + serde::Serialize + schemars::JsonSchema + Send + 'static,
+        F: Fn(Arc<D>, A) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: crate::tools::IntoToolOutput + 'static,
+    {
+        self.tool(Tool::with_deps(name, description, invoke))
+    }
+
+    pub fn tool_with_context<A, F, Fut, R>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        invoke: F,
+    ) -> Self
+    where
+        A: serde::de::DeserializeOwned + serde::Serialize + schemars::JsonSchema + Send + 'static,
+        F: Fn(Arc<D>, A, crate::tools::ToolCallContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: crate::tools::IntoToolOutput + 'static,
+    {
+        self.tool(Tool::with_context(name, description, invoke))
     }
 
     pub fn tool_override(mut self, identity: impl Into<String>, rule: ToolOverride) -> Self {
@@ -511,7 +651,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
                 .map_err(|_| BuildError::OutputContracts(output_count))?;
             output
         };
-        if matches!(&output.schema, OutputSchema::Json(schema) if !(schema.is_object() || schema.is_boolean()))
+        if output.invalid_schema
+            || matches!(&output.schema, OutputSchema::Json(schema) if !(schema.is_object() || schema.is_boolean()))
         {
             return Err(BuildError::InvalidOutputSchema);
         }
@@ -527,12 +668,13 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
         {
             return Err(BuildError::InvalidOutputSchema);
         }
-        if self
-            .tools
-            .iter()
-            .any(|tool| tool.check().is_err() || tool.declaration.name.is_empty())
-        {
-            return Err(BuildError::InvalidToolRegistration);
+        for tool in &self.tools {
+            if let Err(reason) = tool.check_dependencies(TypeId::of::<D>()) {
+                return Err(BuildError::InvalidToolRegistration {
+                    name: tool.declaration.name.clone(),
+                    reason: Box::new(reason),
+                });
+            }
         }
         let children = crate::subagents::roster(&self.id, self.children)?;
         let mut policies = self.policies;
@@ -576,10 +718,10 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
             });
         }
         let capabilities = stable_order(capabilities)?;
-        let policy_count = policies.len();
-        let [cost]: [_; 1] = policies
-            .try_into()
-            .map_err(|_| BuildError::CostPolicies(policy_count))?;
+        if policies.len() > 1 {
+            return Err(BuildError::CostPolicies(policies.len()));
+        }
+        let cost = policies.pop().unwrap_or(ModelCostPolicy::Disabled);
         #[cfg(feature = "otel")]
         let otel = {
             let mut configs = self.otel;
@@ -614,7 +756,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> HarnessBuilder<D, O> {
     }
 }
 
-impl<D: Any + Send + Sync> HarnessBuilder<D, String> {
+impl<D: Any + Send + Sync> AgentBuilder<D, String> {
     pub fn text_output(self) -> Self {
         self.output(OutputContract::text())
     }

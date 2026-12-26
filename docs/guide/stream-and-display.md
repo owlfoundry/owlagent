@@ -16,7 +16,7 @@ use owlagent::stream_protocol::HarnessAguiStreamObserver;
 let mut observer = HarnessAguiStreamObserver::new(
     display.thread.clone(), display.run.clone(),
 ).with_processor(audience);
-let mut stream = agent.stream((), input, bindings, Default::default());
+let mut stream = agent.run(input).host(bindings).stream();
 let (mut frames, mut calls) = (Vec::new(), Vec::new());
 while let Some(item) = stream.next().await {
     let batch = observer.observe(&item)?;

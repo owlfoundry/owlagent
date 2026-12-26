@@ -3,7 +3,11 @@
 mod files;
 mod process;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use owlagent_core::OperationId;
 use owlagent_model::{CancellationToken, ModelFuture};
@@ -34,6 +38,38 @@ pub struct DirectLocal {
 }
 
 impl DirectLocal {
+    /// Create a single file-only mount rooted at an existing native directory.
+    /// # Errors
+    /// Rejects invalid native paths and paths that do not identify a directory.
+    pub fn workspace(path: impl AsRef<Path>) -> Result<super::MountCatalog> {
+        let root = std::path::absolute(path).map_err(|_| EnvironmentError::InvalidPath)?;
+        if !root.is_dir() {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        let root = root.to_str().ok_or(EnvironmentError::InvalidPath)?;
+        let source = Arc::new(Self::new(root, root, None)?);
+        let descriptor = source.descriptor();
+        let target = descriptor.target.clone();
+        let actions = descriptor.actions.clone();
+        super::MountCatalog::new(
+            [super::EnvironmentMount {
+                alias: "workspace".into(),
+                working_directory: None,
+                ceiling: descriptor.actions,
+                binding: EnvironmentBinding {
+                    target: descriptor.target,
+                    configuration_revision: "local-workspace-v1".into(),
+                    authority_revision: "local-workspace-v1".into(),
+                    authority: Arc::new(move |request| {
+                        request.target == &target && actions.contains(&request.action)
+                    }),
+                },
+                source,
+            }],
+            None,
+        )
+    }
+
     /// # Errors
     /// Rejects invalid native paths, a cwd outside the root or a relative executable.
     pub fn new(root: &str, cwd: &str, shell: Option<NativeShell>) -> Result<Self> {

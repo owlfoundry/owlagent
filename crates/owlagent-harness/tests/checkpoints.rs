@@ -6,15 +6,12 @@ use owlagent_core::{
     BytesValue, Content, InputId, InputKey, InputSource, MediaSource, UsageUpdate, UsageUpdateMode,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, HarnessRunEvent, RunInput,
     checkpoint::{
         BoundaryKind, CheckpointCandidate, CheckpointStatus, Frontier, Publication, RestoreRequest,
     },
     composition::{ModelCostPolicy, OutputContract},
-    run::{
-        BudgetLimits, HarnessObservation, HostConfiguration, RunDisposition, RunLimits,
-        RunOverrides,
-    },
+    run::{BudgetLimits, HarnessObservation, HostConfiguration, RunDisposition, RunLimits},
     testing::{BlobFault, CutFault, TestHost},
 };
 use owlagent_model::{
@@ -34,7 +31,7 @@ fn input(id: &str) -> RunInput {
 }
 
 fn agent() -> Agent<(), String> {
-    HarnessBuilder::new("fixture")
+    AgentBuilder::new("fixture")
         .instructions("system")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
@@ -149,16 +146,20 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
     };
     let agent = agent();
     let first = agent
-        .run(
-            (),
-            input("first"),
+        .run(input("first"))
+        .host(
             host.checkpoint_bindings()
                 .0
-                .with_host_configuration(config.clone()),
-            RunOverrides::default(),
+                .replace_host_configuration(config.clone()),
         )
         .await
         .unwrap();
+    let incomplete = first.into_output().unwrap_err();
+    assert!(matches!(
+        incomplete.result().view(),
+        owlagent_harness::run::RunResultView::ProviderSuspended
+    ));
+    let first = incomplete.into_result();
     assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
     let cut = first.checkpoint.latest_candidate().unwrap();
     let cut = Arc::new(
@@ -169,15 +170,15 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
     let mut request = RestoreRequest::new(cut.clone());
     request.resume_usage = true;
     request.input = Some(input("queued"));
-    let mut stream = agent.stream_from(
-        (),
-        request,
-        host.successor_bindings(&cut)
-            .unwrap()
-            .0
-            .with_host_configuration(config),
-        RunOverrides::default(),
-    );
+    let mut stream = agent
+        .resume(request)
+        .host(
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .replace_host_configuration(config),
+        )
+        .stream();
     let mut display = None;
     let mut text = Vec::new();
     while let Some(event) = stream.next().await {
@@ -236,21 +237,15 @@ async fn continuation_can_resuspend_and_requires_explicit_usage_transfer() {
     let host = TestHost::new(model.clone());
     let agent = agent();
     let first = agent
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("first"))
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     let first = first.checkpoint.latest_candidate().unwrap();
-    let mut denied = agent.stream_from(
-        (),
-        RestoreRequest::new(first.clone()),
-        host.successor_bindings(&first).unwrap().0,
-        RunOverrides::default(),
-    );
+    let mut denied = agent
+        .resume(RestoreRequest::new(first.clone()))
+        .host(host.successor_bindings(&first).unwrap().0)
+        .stream();
     let HarnessRunEvent::Result(event) = denied.next().await.unwrap() else {
         panic!("invalid restore must not emit RunStarted");
     };
@@ -268,24 +263,16 @@ async fn continuation_can_resuspend_and_requires_explicit_usage_transfer() {
         input: None,
     };
     let second = agent
-        .run_from(
-            (),
-            next(first.clone()),
-            host.successor_bindings(&first).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(next(first.clone()))
+        .host(host.successor_bindings(&first).unwrap().0)
         .await
         .unwrap();
     assert_eq!(second.outcome.disposition(), &RunDisposition::Suspended);
     assert_eq!(second.usage.tokens.input_tokens, Some(10));
     let second = second.checkpoint.latest_candidate().unwrap();
     let third = agent
-        .run_from(
-            (),
-            next(second.clone()),
-            host.successor_bindings(&second).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(next(second.clone()))
+        .host(host.successor_bindings(&second).unwrap().0)
         .await
         .unwrap();
     assert_eq!(third.outcome.disposition(), &RunDisposition::Completed);
@@ -393,12 +380,8 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
             Arc::new(ScriptedModel::from_steps([left_open()]).with_profile(profile.clone()));
         let host = TestHost::new(model.clone());
         let first = agent()
-            .run(
-                (),
-                input("first"),
-                host.checkpoint_bindings().0,
-                RunOverrides::default(),
-            )
+            .run(input("first"))
+            .host(host.checkpoint_bindings().0)
             .await
             .unwrap();
         let cut = first.checkpoint.latest_candidate().unwrap();
@@ -434,7 +417,7 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
                 latch: None,
             }));
         }
-        let definition = HarnessBuilder::new("fixture")
+        let definition = AgentBuilder::new("fixture")
             .instructions(if case == "projection" {
                 "different projection"
             } else {
@@ -451,7 +434,7 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
             })
             .build()
             .unwrap();
-        let mut stream = definition.stream_from((), request, bindings, RunOverrides::default());
+        let mut stream = definition.resume(request).host(bindings).stream();
         let mut started = false;
         let result = loop {
             match stream.next().await.unwrap() {
@@ -620,7 +603,7 @@ async fn assert_served_conflict(terminal: Step, code: &str, cleanup: bool, at_es
         ..Metadata::default()
     });
     let host = TestHost::new(Arc::new(model));
-    let agent = HarnessBuilder::new("fixture")
+    let agent = AgentBuilder::new("fixture")
         .instructions("system")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::VersionedCustom {
@@ -630,23 +613,15 @@ async fn assert_served_conflict(terminal: Step, code: &str, cleanup: bool, at_es
         .build()
         .unwrap();
     let first = agent
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("first"))
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     assert_eq!(first.usage_snapshot.records[0].model, "served-a");
     let cut = first.checkpoint.latest_candidate().unwrap();
     let result = agent
-        .run_from(
-            (),
-            resume(cut.clone()),
-            host.successor_bindings(&cut).unwrap().0,
-            RunOverrides::default(),
-        )
+        .resume(resume(cut.clone()))
+        .host(host.successor_bindings(&cut).unwrap().0)
         .await
         .unwrap();
     assert!(
@@ -680,12 +655,8 @@ async fn detached_usage_cursor_and_hold_must_match_before_reattachment() {
         let model = Arc::new(ScriptedModel::from_steps([left_open()]));
         let host = TestHost::new(model.clone());
         let first = agent()
-            .run(
-                (),
-                input("first"),
-                host.checkpoint_bindings().0,
-                RunOverrides::default(),
-            )
+            .run(input("first"))
+            .host(host.checkpoint_bindings().0)
             .await
             .unwrap();
         let cut = first.checkpoint.latest_candidate().unwrap();
@@ -707,12 +678,8 @@ async fn detached_usage_cursor_and_hold_must_match_before_reattachment() {
         let mut request = RestoreRequest::new(malformed.clone());
         request.resume_usage = true;
         let result = agent()
-            .run_from(
-                (),
-                request,
-                host.successor_bindings(&malformed).unwrap().0,
-                RunOverrides::default(),
-            )
+            .resume(request)
+            .host(host.successor_bindings(&malformed).unwrap().0)
             .await
             .unwrap();
         assert!(
@@ -745,11 +712,11 @@ async fn required_unknown_blocks_without_terminal_and_optional_lost_ack_retains_
         );
         let config = required(required_ack.then_some(BoundaryKind::ReadyForModel));
         let result = agent()
-            .run(
-                (),
-                input("first"),
-                host.checkpoint_bindings().0.with_host_configuration(config),
-                RunOverrides::default(),
+            .run(input("first"))
+            .host(
+                host.checkpoint_bindings()
+                    .0
+                    .replace_host_configuration(config),
             )
             .await
             .unwrap();
@@ -787,14 +754,14 @@ async fn early_drop_keeps_the_original_publication_future_and_saves_cancellation
     let checkpoints = host.checkpoints();
     checkpoints.fault_next(BoundaryKind::ReadyForModel, CutFault::Pause);
     checkpoints.fault_next(BoundaryKind::Terminal, CutFault::Pause);
-    let mut stream = agent().stream(
-        (),
-        input("first"),
-        host.checkpoint_bindings()
-            .0
-            .with_host_configuration(required([BoundaryKind::ReadyForModel])),
-        RunOverrides::default(),
-    );
+    let mut stream = agent()
+        .run(input("first"))
+        .host(
+            host.checkpoint_bindings()
+                .0
+                .replace_host_configuration(required([BoundaryKind::ReadyForModel])),
+        )
+        .stream();
     let _ = stream.next().await.unwrap();
     checkpoints.wait_for_pause().await;
     let handle = stream.checkpoint();
@@ -866,12 +833,8 @@ async fn absent_store_allows_new_inline_bytes_but_not_refs_or_required_externali
             config.checkpoint_blobs = CheckpointBlobs::RequireStore;
         }
         let result = agent()
-            .run(
-                (),
-                input,
-                host.bindings().0.with_host_configuration(config),
-                RunOverrides::default(),
-            )
+            .run(input)
+            .host(host.bindings().0.replace_host_configuration(config))
             .await
             .unwrap();
         match case {
@@ -915,12 +878,8 @@ async fn blob_failures_keep_the_previous_closure_and_independent_candidate() {
         let model = Arc::new(ScriptedModel::from_steps([left_open(), close(2, 110)]));
         let host = TestHost::new(model);
         let first = agent()
-            .run(
-                (),
-                input("first"),
-                host.checkpoint_bindings().0,
-                RunOverrides::default(),
-            )
+            .run(input("first"))
+            .host(host.checkpoint_bindings().0)
             .await
             .unwrap();
         let cut = first.checkpoint.latest_candidate().unwrap();
@@ -934,15 +893,13 @@ async fn blob_failures_keep_the_previous_closure_and_independent_candidate() {
             ScriptedModel::from_steps([]).with_profile(profile),
         ));
         let result = agent()
-            .run(
-                (),
-                media_input(),
+            .run(media_input())
+            .host(
                 other
                     .checkpoint_bindings()
                     .0
                     .with_checkpoint_store(store.clone())
-                    .with_host_configuration(required([BoundaryKind::ReadyForModel])),
-                RunOverrides::default(),
+                    .replace_host_configuration(required([BoundaryKind::ReadyForModel])),
             )
             .await
             .unwrap();
@@ -964,12 +921,11 @@ async fn blob_failures_keep_the_previous_closure_and_independent_candidate() {
 }
 
 async fn suspended_cut(host: &TestHost) -> Arc<CheckpointCandidate> {
-    let first = Box::pin(agent().run(
-        (),
-        input("first"),
-        host.checkpoint_bindings().0,
-        RunOverrides::default(),
-    ))
+    let first = Box::pin(
+        agent()
+            .run(input("first"))
+            .host(host.checkpoint_bindings().0),
+    )
     .await
     .unwrap();
     assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
@@ -1028,12 +984,10 @@ async fn failed_continuation_establishment_reports_new_usage_and_native_evidence
         }),
     ])));
     let cut = suspended_cut(&host).await;
-    let mut stream = agent().stream_from(
-        (),
-        resume(cut.clone()),
-        host.successor_bindings(&cut).unwrap().0,
-        RunOverrides::default(),
-    );
+    let mut stream = agent()
+        .resume(resume(cut.clone()))
+        .host(host.successor_bindings(&cut).unwrap().0)
+        .stream();
     let recovery = stream.usage_recovery();
     let mut display = None;
     let result = loop {
@@ -1105,14 +1059,12 @@ async fn finished_continuation_retires_the_old_suspension_even_when_settlement_f
             config.required_boundaries.insert(BoundaryKind::Interrupted);
         }
         let result = agent()
-            .run_from(
-                (),
-                resume(cut.clone()),
+            .resume(resume(cut.clone()))
+            .host(
                 host.successor_bindings(&cut)
                     .unwrap()
                     .0
-                    .with_host_configuration(config),
-                RunOverrides::default(),
+                    .replace_host_configuration(config),
             )
             .await
             .unwrap();
@@ -1162,11 +1114,11 @@ async fn over_budget_suspension_retains_the_waiting_cut_but_fails_the_run() {
         ..required([BoundaryKind::Waiting, BoundaryKind::Terminal])
     };
     let result = agent()
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0.with_host_configuration(config),
-            RunOverrides::default(),
+        .run(input("first"))
+        .host(
+            host.checkpoint_bindings()
+                .0
+                .replace_host_configuration(config),
         )
         .await
         .unwrap();
@@ -1218,16 +1170,13 @@ async fn durable_sink_requires_a_compatibility_key_and_a_resumable_pricing_basis
     )
     .with_boundary_sink(host.checkpoints())
     .with_publication_selection(selection);
-    let missing = agent()
-        .run((), input("first"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let missing = agent().run(input("first")).host(bindings).await.unwrap();
     assert!(
         matches!(missing.outcome.disposition(), RunDisposition::Failed(f) if f.code == "checkpoint_compatibility_invalid")
     );
     assert!(model.received().is_empty());
 
-    let custom = HarnessBuilder::new("fixture")
+    let custom = AgentBuilder::new("fixture")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Custom(Arc::new(|_| {
             owlagent_core::ModelCostQuote::NotReached
@@ -1235,13 +1184,11 @@ async fn durable_sink_requires_a_compatibility_key_and_a_resumable_pricing_basis
         .build()
         .unwrap();
     let result = custom
-        .run(
-            (),
-            input("first"),
+        .run(input("first"))
+        .host(
             host.checkpoint_bindings()
                 .0
-                .with_host_configuration(required([BoundaryKind::Waiting])),
-            RunOverrides::default(),
+                .replace_host_configuration(required([BoundaryKind::Waiting])),
         )
         .await
         .unwrap();
@@ -1259,12 +1206,8 @@ async fn durable_sink_requires_a_compatibility_key_and_a_resumable_pricing_basis
     );
     let local = TestHost::new(Arc::new(ScriptedModel::from_steps([left_open()])));
     let result = custom
-        .run(
-            (),
-            input("first"),
-            local.bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("first"))
+        .host(local.bindings().0)
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
@@ -1283,12 +1226,8 @@ async fn local_diagnostics_with_a_store_keep_new_bytes_inline() {
     let store = local.checkpoints().blobs();
     store.fault_next(BlobFault::Put(StoreError::Io));
     let inline = agent()
-        .run(
-            (),
-            input("inline"),
-            local.bindings().0.with_checkpoint_store(store.clone()),
-            RunOverrides::default(),
-        )
+        .run(input("inline"))
+        .host(local.bindings().0.with_checkpoint_store(store.clone()))
         .await
         .unwrap();
     assert_eq!(inline.outcome.disposition(), &RunDisposition::Suspended);
@@ -1312,15 +1251,13 @@ async fn sweeping_local_checkpoint_pins_does_not_touch_host_publication() {
         .checkpoints()
         .fault_next(BoundaryKind::Waiting, CutFault::Unknown);
     let result = agent()
-        .run(
-            (),
-            input("unknown"),
+        .run(input("unknown"))
+        .host(
             unknown
                 .checkpoint_bindings()
                 .0
                 .with_checkpoint_store(store.clone())
-                .with_host_configuration(required([BoundaryKind::Waiting])),
-            RunOverrides::default(),
+                .replace_host_configuration(required([BoundaryKind::Waiting])),
         )
         .await
         .unwrap();
@@ -1340,15 +1277,13 @@ async fn sweeping_local_checkpoint_pins_does_not_touch_host_publication() {
         ..HostConfiguration::default()
     };
     let result = agent()
-        .run(
-            (),
-            input("local"),
+        .run(input("local"))
+        .host(
             local
                 .bindings()
                 .0
                 .with_checkpoint_store(store.clone())
-                .with_host_configuration(config),
-            RunOverrides::default(),
+                .replace_host_configuration(config),
         )
         .await
         .unwrap();
@@ -1409,12 +1344,8 @@ async fn restored_historical_unknowns_do_not_pollute_fresh_local_usage() {
         answer_with_usage(Some(20)),
     ])));
     let first = agent()
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("first"))
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     assert_eq!(first.outcome.disposition(), &RunDisposition::Completed);
@@ -1423,12 +1354,10 @@ async fn restored_historical_unknowns_do_not_pollute_fresh_local_usage() {
         input: Some(input("second")),
         ..resume(cut.clone())
     };
-    let mut stream = agent().stream_from(
-        (),
-        request,
-        host.successor_bindings(&cut).unwrap().0,
-        RunOverrides::default(),
-    );
+    let mut stream = agent()
+        .resume(request)
+        .host(host.successor_bindings(&cut).unwrap().0)
+        .stream();
     let mut displayed = None;
     loop {
         match stream.next().await.unwrap() {
@@ -1468,12 +1397,8 @@ async fn oversized_empty_usage_scope_fails_restore_without_truncating_the_stream
 
     let host = TestHost::new(Arc::new(TestModel::new()));
     let first = agent()
-        .run(
-            (),
-            input("first"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("first"))
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     let cut = first.checkpoint.latest_candidate().unwrap();
@@ -1498,12 +1423,10 @@ async fn oversized_empty_usage_scope_fails_restore_without_truncating_the_stream
         input: Some(input("second")),
         ..resume(malformed.clone())
     };
-    let mut stream = agent().stream_from(
-        (),
-        request,
-        host.successor_bindings(&malformed).unwrap().0,
-        RunOverrides::default(),
-    );
+    let mut stream = agent()
+        .resume(request)
+        .host(host.successor_bindings(&malformed).unwrap().0)
+        .stream();
     let Some(HarnessRunEvent::Result(event)) = stream.next().await else {
         panic!("expected safe prestart rejection, not a truncated stream")
     };
@@ -1561,7 +1484,7 @@ async fn provider_waiting_cold_restore_retains_pending_blob_and_original_receipt
     let (bindings, _) = host.checkpoint_bindings();
     let identity = bindings.identity().clone();
     let agent = agent();
-    let stream = agent.stream((), input("first"), bindings, RunOverrides::default());
+    let stream = agent.run(input("first")).host(bindings).stream();
     let steering = stream.steering();
     let task = tokio::spawn(stream.collect());
     barrier.arrived().await.unwrap();
@@ -1617,12 +1540,10 @@ async fn provider_waiting_cold_restore_retains_pending_blob_and_original_receipt
     let mut request = RestoreRequest::new(cold.clone());
     request.resume_usage = true;
     request.input = Some(input("new"));
-    let stream = agent.stream_from(
-        (),
-        request,
-        host.successor_bindings(&cold).unwrap().0,
-        RunOverrides::default(),
-    );
+    let stream = agent
+        .resume(request)
+        .host(host.successor_bindings(&cold).unwrap().0)
+        .stream();
     let handle = stream.steering();
     let restored = stream.collect().await.unwrap();
     assert_eq!(restored.output.as_deref(), Some("restored"));
@@ -1690,7 +1611,7 @@ async fn withdrawal_cas_fences_observation_and_reconciles_the_same_cut() {
         } else {
             input("first")
         };
-        let stream = agent().stream((), initial, bindings, RunOverrides::default());
+        let stream = agent().run(initial).host(bindings).stream();
         let handle = stream.steering();
         let task = tokio::spawn(stream.collect());
         barrier.arrived().await.unwrap();
@@ -1847,7 +1768,7 @@ async fn withdrawal_cas_fences_observation_and_reconciles_the_same_cut() {
                     })),
                     ..Default::default()
                 });
-            let stream = agent().stream_from((), restore, bindings, RunOverrides::default());
+            let stream = agent().resume(restore).host(bindings).stream();
             let handle = stream.steering();
             let restored = stream.collect().await.unwrap();
             assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
@@ -1885,10 +1806,7 @@ async fn restore_requires_all_newer_accepted_facts_and_folds_exact_delta_duplica
         let bindings = host.checkpoint_bindings().0;
         let identity = bindings.identity().clone();
         let agent = agent();
-        let first = agent
-            .run((), input("first"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let first = agent.run(input("first")).host(bindings).await.unwrap();
         assert_eq!(first.outcome.disposition(), &RunDisposition::Completed);
         let cut = checkpoints.head(&identity.history).unwrap();
         let mut delta_input = input("before-new");
@@ -1917,12 +1835,10 @@ async fn restore_requires_all_newer_accepted_facts_and_folds_exact_delta_duplica
             request.pending = vec![delta.clone(), delta];
         }
         request.input = Some(input("new"));
-        let stream = agent.stream_from(
-            (),
-            request,
-            host.successor_bindings(&cut).unwrap().0,
-            RunOverrides::default(),
-        );
+        let stream = agent
+            .resume(request)
+            .host(host.successor_bindings(&cut).unwrap().0)
+            .stream();
         let handle = stream.steering();
         let result = stream.collect().await.unwrap();
         if include_delta {
@@ -2016,12 +1932,10 @@ async fn provider_rebind_keeps_steering_closed_until_started_and_open_failures_n
                 latch: Some(latch.clone()),
             }));
         let writer = bindings.identity().clone();
-        let mut stream = agent().stream_from(
-            (),
-            resume(waiting.clone()),
-            bindings,
-            RunOverrides::default(),
-        );
+        let mut stream = agent()
+            .resume(resume(waiting.clone()))
+            .host(bindings)
+            .stream();
         let handle = stream.steering();
         let runner = tokio::spawn(async move {
             let mut observations = Vec::new();
@@ -2108,12 +2022,8 @@ async fn provider_rebind_keeps_steering_closed_until_started_and_open_failures_n
             serde_json::from_slice(&serde_json::to_vec(&*terminal).unwrap()).unwrap();
         let cold = Arc::new(cold);
         let refused = agent()
-            .run_from(
-                (),
-                RestoreRequest::new(cold.clone()),
-                host.successor_bindings(&cold).unwrap().0,
-                RunOverrides::default(),
-            )
+            .resume(RestoreRequest::new(cold.clone()))
+            .host(host.successor_bindings(&cold).unwrap().0)
             .await
             .unwrap();
         assert!(
@@ -2131,10 +2041,7 @@ async fn provider_rebind_keeps_steering_closed_until_started_and_open_failures_n
                 })),
                 ..Default::default()
             });
-        let restored = agent()
-            .run_from((), resume(cold), binding, RunOverrides::default())
-            .await
-            .unwrap();
+        let restored = agent().resume(resume(cold)).host(binding).await.unwrap();
         assert_eq!(restored.output.as_deref(), Some("replacement"));
         let requests = model.received();
         assert_eq!(requests.len(), 3);

@@ -10,14 +10,14 @@ description: 查看真实用量、用内置费率估算费用，并显式刷新�
 ## 为智能体固定价格版本
 
 ```rust
-use owlagent::{harness::{HarnessBuilder, composition::ModelCostPolicy}, prices};
+use owlagent::{AgentBuilder, bundled_prices};
 
-let catalog = prices::bundled();
-let agent = HarnessBuilder::<(), String>::new("metered")
-    .cost_policy(ModelCostPolicy::Catalog(catalog.clone()))
+let catalog = bundled_prices();
+let agent = AgentBuilder::new("metered")
+    .pricing(catalog.clone())
     .build()?;
 let bindings = bindings.with_model_call_check(admission);
-let result = agent.run((), input, bindings, Default::default()).await?;
+let result = agent.run(input).host(bindings).await?;
 ```
 
 宿主通过 `GenerationAdmission::admit` 拒绝派发，或返回可携带 `RequestBudget` 的 `AdmittedGeneration`。结算结果不明时，按模型调用 ID 核对。从 `result.usage_snapshot.records` 查看实际服务模型、用量和计价结果。
@@ -37,11 +37,11 @@ flowchart TD
 
 ```rust
 use std::sync::Arc;
-use owlagent::{harness::{HarnessBuilder, composition::ModelCostPolicy}, prices::PriceCache};
+use owlagent::{AgentBuilder, PriceCache};
 
 let cache = PriceCache::github().open().await?;
-let agent = HarnessBuilder::<(), String>::new("metered")
-    .cost_policy(ModelCostPolicy::Live(Arc::new(cache.handle())))
+let agent = AgentBuilder::new("metered")
+    .pricing(Arc::new(cache.handle()) as Arc<dyn owlagent::core::CostCatalogSource>)
     .build()?;
 cache.refresh_if_due().await?;
 ```

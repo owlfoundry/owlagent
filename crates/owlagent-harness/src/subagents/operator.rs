@@ -109,6 +109,7 @@ pub struct SubagentPlan {
     pub parent: ParentCall,
 }
 
+#[non_exhaustive]
 pub struct Delegate {
     pub plan: SubagentPlan,
     /// Detached, process-local link for `RunBindings::with_otel_link`.
@@ -119,12 +120,25 @@ pub struct Delegate {
     pub definition: AgentDefinition,
 }
 
+impl Delegate {
+    #[must_use]
+    pub fn new(plan: SubagentPlan, definition: AgentDefinition) -> Self {
+        Self {
+            plan,
+            #[cfg(feature = "otel")]
+            otel_link: None,
+            definition,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Predecessor {
     pub execution: ExecutionId,
     pub cut: CutId,
 }
 
+#[non_exhaustive]
 pub struct Resume {
     pub plan: SubagentPlan,
     /// Detached, process-local link for `RunBindings::with_otel_link`.
@@ -132,6 +146,19 @@ pub struct Resume {
     pub otel_link: Option<opentelemetry::trace::SpanContext>,
     pub definition: AgentDefinition,
     pub predecessor: Predecessor,
+}
+
+impl Resume {
+    #[must_use]
+    pub fn new(plan: SubagentPlan, definition: AgentDefinition, predecessor: Predecessor) -> Self {
+        Self {
+            plan,
+            #[cfg(feature = "otel")]
+            otel_link: None,
+            definition,
+            predecessor,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

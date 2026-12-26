@@ -9,6 +9,12 @@ use super::endpoint::AuthorizedTarget;
 
 /// Retrieves request-local authorization for an already checked destination.
 pub trait AuthSource: Send + Sync {
+    /// Whether obtaining or refreshing credentials performs no network I/O.
+    /// Undeclared credential egress cannot be inferred from the inference endpoint.
+    fn is_network_free(&self) -> bool {
+        false
+    }
+
     fn headers<'a>(
         &'a self,
         target: &'a AuthorizedTarget,
@@ -135,6 +141,10 @@ impl StaticApiKey {
 }
 
 impl AuthSource for StaticApiKey {
+    fn is_network_free(&self) -> bool {
+        true
+    }
+
     fn headers<'a>(
         &'a self,
         target: &'a AuthorizedTarget,
