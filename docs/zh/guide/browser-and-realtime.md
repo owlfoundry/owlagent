@@ -34,11 +34,11 @@ let bindings = bindings.with_browsers(catalog);
 如果普通 Run 只注册了 `ComputerTools`，且有多个可见挂载但未设置默认挂载，宿主会在模型上下文中提供这些挂载的别名；发现桌面无需注册文件或命令工具。
 
 ```rust
-use std::sync::Arc;
-use owlagent::harness::{AgentBuilder, environment::ComputerTools};
+use owlagent::{Agent, harness::environment::ComputerTools};
 
-let builder: AgentBuilder = AgentBuilder::new("desktop")
-    .capability_arc(Arc::new(ComputerTools::default()));
+let agent = Agent::builder("desktop")
+    .capability(ComputerTools::default())
+    .build()?;
 ```
 
 | 用途       | 工具                                                                  |

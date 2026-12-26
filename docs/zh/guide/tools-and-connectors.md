@@ -9,25 +9,62 @@ description: 用独立的宿主授权和执行策略接入本地函数及外部�
 
 ## 注册本地函数
 
+在[真实模型 CLI](./getting-started) 项目中，用下面的示例替换 `src/main.rs`。添加 `serde`（启用 `derive`）和 `schemars` 1。工具参数和最终输出各有自己的类型：
+
+```bash
+cargo add serde --features derive
+cargo add schemars@1
+```
+
 ```rust
-use owlagent::Agent;
+use owlagent::{Agent, LocalHost, OpenAiResponses, Tool, Toolset};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
-let agent = Agent::builder("status")
-    .tool_text0("ping", "Return service status", || async { "pong" })
-    .build()?;
-let text = agent.run("Call ping").embedded(model.binding()).await?.into_output()?;
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct Pair { left: i32, right: i32 }
+
+#[derive(Deserialize, JsonSchema)]
+struct Answer { sum: i64 }
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tools = Toolset::new()
+        .tool(Tool::text0("ping", "Check service status", || async { "pong" }))
+        .tool(Tool::typed("add", "Add two integers", |p: Pair| async move {
+            (i64::from(p.left) + i64::from(p.right)).to_string()
+        }));
+    let agent = Agent::builder("calculator")
+        .toolset(tools)
+        .output_json::<Answer>()
+        .build()?;
+    let model = OpenAiResponses::from_env("gpt-5.4")?;
+    let host = LocalHost::new(model.binding());
+    let answer = agent.run("Use add to sum 19 and 23.")
+        .embedded(host).await?.into_output()?;
+    println!("{}", answer.sum);
+    Ok(())
+}
 ```
 
-带参数的工具用 `tool_fn`；参数类型派生 `Deserialize`、`Serialize` 和 `JsonSchema`。使用 `tool_with_context` 可获取本次调用的 `operation_id`、目标身份、取消令牌和期限。使用 `Toolset` 把相关工具分组注册。
+`Tool::typed` 先按 Schema 校验参数，再反序列化。`output_json` 校验最终结果，默认不生成公开视图。用 `output_json_with_view` 选择公开字段，或用 `output_public_json` 公开整个可序列化结果。
 
-```mermaid 发现阶段展示脱敏后的定义，执行仍需针对原目标授权。
-flowchart TD
-    D[工具发现] --> T[确定目标]
-    T --> A[宿主授权]
-    A --> R[工具结果]
+工具需要检查取消状态或截止时间时，用 `Tool::with_context`。回调依次接收 `Arc<D>`、参数和 `ToolCallContext`，可以通过 `operation_id()` 关联日志。
+
+注册下面的 `add` 来替换上面的同名工具，可在宿主日志中关联每次调用：
+
+```rust
+use owlagent::ToolCallContext;
+
+let add = Tool::with_context(
+    "add", "Add two integers",
+    |_, p: Pair, ctx: ToolCallContext| async move {
+        eprintln!("add: {:?}", ctx.operation_id());
+        (i64::from(p.left) + i64::from(p.right)).to_string()
+    },
+);
+let tools = Toolset::new().tool(add);
 ```
-
-定义过大时，向 `describe_tool` 传入 `group`、`name` 和 RFC 6901 `pointer`，例如 `/schema/properties/key`。指针在脱敏后的副本上取值，不会沿 `$ref` 跳转。大型对象或数组返回子指针，长字符串按 Unicode 标量值分页。下一次请求使用上页的 `scope`，将 `next_offset` 传给 `offset`。
 
 ## 分别绑定 MCP 和 CodeAct
 
@@ -63,5 +100,18 @@ let bindings = bindings
 
 直连默认采用 `PrivateNetworkAccess::Deny`。`AllowLocal` 作用于整次运行，不限于某个 MCP 服务。上例保留显式的 `Deny`，也不会把已被排除的回环地址加回允许列表。云元数据地址始终被拒绝。每次连接前都要复核重定向目标和解析出的地址。
 :::
+
+## 自定义解码与工具发现
+
+要自行解码或转换结果，用 `Tool::new` 传入声明、解码器、执行函数和结果映射函数。
+
+```mermaid 发现阶段展示脱敏后的定义，执行仍需针对原目标授权。
+flowchart TD
+    D[工具发现] --> T[确定目标]
+    T --> A[宿主授权]
+    A --> R[工具结果]
+```
+
+定义过大时，向 `describe_tool` 传入 `group`、`name` 和 RFC 6901 `pointer`，例如 `/schema/properties/key`。指针在脱敏后的副本上取值，不会沿 `$ref` 跳转。大型对象或数组返回子指针，长字符串按 Unicode 标量值分页。下一次请求使用上页的 `scope`，将 `next_offset` 传给 `offset`。
 
 下一步：[委派有权限边界的任务](./subagents)。

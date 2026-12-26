@@ -5,11 +5,12 @@ description: Choose how child Agents execute, who owns their work, and how the H
 
 # Subagents
 
-Delegate a read-only task while keeping the child's authority explicit. Inline and Async are in the base build. Prepare a built `child`, a parent builder with a cost policy, and host implementations of `InlineHost` and `SubagentOperator` for the modes you use.
+Delegate a read-only task while keeping the child's authority explicit. Inline and Async are in the base build. Prepare a built `child` and host implementations of `InlineHost` and `SubagentOperator` for the modes you use.
 
 ## Pick the execution owner
 
 ```rust
+use owlagent::Agent;
 use owlagent::harness::{checkpoint::CheckpointCompatibility, subagents::ChildEdge};
 
 let edge = ChildEdge::new(
@@ -19,7 +20,7 @@ let edge = ChildEdge::new(
     },
     "reports-read",
 );
-let parent = builder.subagent_edge(edge).build()?;
+let parent = Agent::builder("review").subagent_edge(edge).build()?;
 let bindings = bindings
     .with_inline_host(inline_host)
     .with_subagent_operator(operator);

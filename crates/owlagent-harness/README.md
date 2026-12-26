@@ -9,15 +9,17 @@ instructions, model selection, output, cost policy, and the capability graph. `S
 to text. Other output types require one explicit contract.
 Use `Agent::definition` for the type-erased view of the same contracts.
 
-`RunBindings` supplies a Run's identity, dependencies, and live Host authority.
+`RunBindings` supplies a Run's identity and live Host authority. For a typed Agent,
+pass application dependencies with `agent.run(input).deps(value)`.
 `RunConfiguration` records effective limits after intersecting definition, Host, parent,
 and Run restrictions. Capability callbacks receive only their owner's state, scratch,
 and declared resources. Enable the `testing` feature for `testing::TestRunContext`, which exercises
 binding, entry, exit, and delivery without starting a model or dispatching a tool.
 
-Start a fresh Run with `Agent::stream` or `Agent::run`. Both use the same driver and output
-contract. The erased `AgentDefinition` exposes `stream_erased` and `run_erased` for Hosts
-that supply dependencies in `RunBindings`. Stream creation binds synchronously; the first
+Await `agent.run(input).host(bindings)` for the result or call `.stream()` on that bound
+invocation for events. Use `.embedded(local_host)` for a fresh, single-process Run.
+The erased `AgentDefinition` exposes `stream_erased` and `run_erased` for Hosts that supply
+dependencies in `RunBindings`. Stream creation binds synchronously; the first
 poll starts execution on the current Tokio runtime. A drained stream emits one terminal item
 with the outcome, public history, local usage, and an accepted output on completion. Collection
 returns `StreamTruncated` only when it cannot receive that terminal. Dropping the owning
@@ -46,7 +48,7 @@ keep it out of serialized plans and checkpoints.
 
 ## Subagents and ACP
 
-Add a `subagents::ChildEdge` to `AgentBuilder::child` to freeze a named child definition,
+Add a `subagents::ChildEdge` to `AgentBuilder::subagent_edge` to freeze a named child definition,
 context projection, compatibility revisions, authority selector, and limit ceiling. Bind
 `InlineHost` to expose foreground `delegate` and `resume_subagent`. The Host supplies fresh
 credentials and authority; the harness narrows the child to explicitly borrowed environment
@@ -106,9 +108,9 @@ without a sink leave new bytes inline unless external storage is required. Force
 local diagnostics retire replaced pins. A Host can inspect `local_pin_cuts()` and release
 remaining local pins with `retire_local()` without affecting durable or uncertain offers.
 
-Use `Agent::stream_from` or `Agent::run_from` (or the erased equivalents) with a Host-selected
-cut, a successor writer, and a live `RestoreAuthority`. Terminal cuts require pending or new
-input to start another model step. Supply accepted input newer than the cut as verified
+Use `agent.resume(request).host(bindings)` with a Host-selected cut, a successor writer,
+and a live `RestoreAuthority`. Await the result or call `.stream()` for events.
+Terminal cuts require pending or new input to start another model step. Supply accepted input newer than the cut as verified
 `RestoreRequest::pending` evidence, not as new input. The original submission remains
 queryable after hydration and delivery.
 

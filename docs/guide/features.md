@@ -13,7 +13,7 @@ For an already authorized EIP v1 session with a CDP tunnel, select both features
 
 ```toml
 [dependencies]
-owlagent = { git = "https://github.com/owlfoundry/owlagent", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.1", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 ```rust
@@ -52,8 +52,8 @@ flowchart TD
 | `otel`            | `harness::otel` and the OpenTelemetry API                                                         | Provider handles and capture policy                  |
 | `realtime`        | Duplex models and Live Desktop; weak forwarding to the stream crate                               | Session, display share, authorized input route       |
 | `stream-protocol` | Reexports `stream_protocol` for AG-UI and `DisplayFold`                                           | Audience processor, durable journal and delivery     |
-| `prices`          | Reexports `prices` for the bundle and compiler                                                    | Catalog selection and pinning                        |
-| `prices-refresh`  | `prices` plus HTTP refresh                                                                        | Schedule, HTTP policy and overrides                  |
+| `prices`          | `bundled_prices()` for offline estimates with `genai-prices` 0.4.1                                | Catalog selection and pinning                        |
+| `prices-refresh`  | `prices` plus `PriceCache` with one-hour freshness by default                                     | Schedule, HTTP policy and overrides                  |
 | `testing`         | Model and Harness fixture modules                                                                 | Scripted test inputs and fixture state               |
 | `full`            | Exactly `acp,browser,codeact,docker,e2b,envd-client,mcp,mem0,oauth,otel,realtime,stream-protocol` | Bind only the capabilities a Run uses                |
 

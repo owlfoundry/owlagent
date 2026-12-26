@@ -5,16 +5,15 @@ description: 查看真实用量、用内置费率估算费用，并显式刷新�
 
 # 用量与计价
 
-派发前逐次检查生成请求，再按固定价格目录计价。基础执行框架负责计量；启用 `prices` 可使用离线价格目录。宿主提供 `admission: Arc<dyn GenerationAdmission>`。
+派发前逐次检查生成请求，再按固定价格目录计价。基础执行框架负责计量；启用 `prices` 可使用 `genai-prices` 0.4.1 的离线价格目录。宿主提供 `admission: Arc<dyn GenerationAdmission>`。
 
 ## 为智能体固定价格版本
 
 ```rust
-use owlagent::{AgentBuilder, bundled_prices};
+use owlagent::{Agent, bundled_prices};
 
-let catalog = bundled_prices();
-let agent = AgentBuilder::new("metered")
-    .pricing(catalog.clone())
+let agent = Agent::builder("metered")
+    .pricing(bundled_prices())
     .build()?;
 let bindings = bindings.with_model_call_check(admission);
 let result = agent.run(input).host(bindings).await?;
@@ -29,7 +28,7 @@ flowchart TD
     C[固定价格目录] --> U
 ```
 
-`Some(0)` 表示测量值为零，`None` 表示未知。导入费率返回 `Estimated` 估价，宿主精确费率返回 `Applied`。无法计价时没有金额。自定义费率需要跨检查点恢复时，使用 `ModelCostPolicy::VersionedCustom` 并指定稳定版本。
+`Some(0)` 表示测量值为零，`None` 表示未知。导入费率返回 `ModelCostQuote::Estimated` 估价，宿主精确费率返回 `ModelCostQuote::Applied`。无法计价时没有金额。自定义费率需要跨检查点恢复时，使用 `ModelCostPolicy::VersionedCustom` 并指定稳定版本。
 
 ## 由宿主定时刷新
 
@@ -37,15 +36,19 @@ flowchart TD
 
 ```rust
 use std::sync::Arc;
-use owlagent::{AgentBuilder, PriceCache};
+use owlagent::{Agent, PriceCache, harness::composition::ModelCostPolicy};
 
 let cache = PriceCache::github().open().await?;
-let agent = AgentBuilder::new("metered")
-    .pricing(Arc::new(cache.handle()) as Arc<dyn owlagent::core::CostCatalogSource>)
+let agent = Agent::builder("metered")
+    .pricing(ModelCostPolicy::Live(Arc::new(cache.handle())))
     .build()?;
 cache.refresh_if_due().await?;
 ```
 
-根 Run 接纳时固定当前快照，同步子 Run 继承同一版本。若供应商暂停生成，保留当时的价格目录；缓存更新后，用 `RunBindings::with_cost_catalog` 重新绑定原目录再恢复。刷新失败时继续使用最近的有效快照。访问获准的内网 HTTPS 镜像时，用 `HttpPriceSource::new_with_access` 显式设置 `PrivateNetworkAccess::AllowLocal`；云元数据地址仍不可访问。用 `set_overlay` 配置宿主的精确费率。
+打开缓存时直接读取内置价格或有效的磁盘快照，不发送 HTTP 请求。检查成功后重新计算有效期，HTTP 304 也算成功。刷新失败时继续使用最近的有效快照。
+
+根运行在接纳时固定快照，内联子运行继承同一版本。若供应商暂停生成，保留当时的价格目录；缓存更新后，用 `RunBindings::with_cost_catalog` 重新绑定原目录再恢复。
+
+访问获准的内网 HTTPS 镜像时，用 `HttpPriceSource::new_with_access` 显式设置 `PrivateNetworkAccess::AllowLocal`；云元数据地址仍不可访问。用 `set_overlay` 配置宿主的精确费率。
 
 下一步：[追踪生成延迟](./observability)。

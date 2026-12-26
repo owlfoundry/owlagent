@@ -7,6 +7,21 @@ description: 通过 OwlAgent 的宿主接口绑定权限、提交检查点，并
 
 在运行中追加指令，再从已提交的检查点续跑。基础版本即可。先准备[运行绑定](./getting-started)、私有 `StateBlobStore` 和宿主实现的 `BoundarySink`。
 
+## 绑定本次运行的权限和资源
+
+从[多租户示例](./getting-started)的 `RunBindings::new` 开始。`ordering` 负责同一会话内的执行顺序，`gate` 记录工具操作的认领和结果。用宿主分配的稳定请求 ID 构造输入，便于宿主去重：
+
+```rust
+use owlagent::{Content, RunInput};
+
+let input = RunInput::keyed("api", request_id, vec![Content::Text(prompt)]);
+let bindings = bindings
+    .replace_host_configuration(tenant_policy)
+    .execution(ordering, gate);
+```
+
+`replace_host_configuration` 会替换整份宿主策略，包括预算和必需检查。只想收紧限制时用 `restrict_host_limits`。对需要运行时输入的能力，用 `bindings.bind(&capability, input)` 绑定对应类型，例如 [MCP 和 CodeAct](./tools-and-connectors)。
+
 ## 在运行中接纳输入
 
 用 `selection` 记录会话范围、写入者 epoch 和起始版本，`compatibility` 记录定义与输出版本。运行任务持续消费事件流；另一个输入任务用 `SteeringAdmission` 和 `SteeringOptions` 调用 `submit`。
@@ -45,6 +60,8 @@ request.input = Some(next_input);
 let bindings = successor.with_restore_authority(restore_authority);
 let result = agent.resume(request).host(bindings).await?;
 ```
+
+对 `result` 调用 `into_output()` 可取出已完成的输出。若运行暂停、失败、取消，或已完成但没有输出，返回的 `RunIncomplete` 仍保留完整结果。用 `result().view()` 区分延后工具请求、供应商暂停等状态，再用 `into_result()` 取回用量和续跑证据。
 
 ::: danger 工具执行结果不明
 审批通过只说明允许执行。再次派发前，要通过原来的 `ToolExecutionRuntime` 和 `EffectGate` 核对实际结果。延后审批的回复必须匹配已发布的请求和执行进度。

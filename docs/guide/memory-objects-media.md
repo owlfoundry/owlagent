@@ -13,8 +13,8 @@ Register `ObjectStoreCapability` as `objects` and `FileMemoryCapability` as `mem
 
 ```rust
 let bindings = bindings
-    .with_input(memory.owner().clone(), memory_mounts)
-    .with_owner_object_export(objects.owner().clone(), export);
+    .bind(&memory, memory_mounts)
+    .bind_object_store(&objects, export);
 let (bindings, controller) = bindings.with_environment(catalog);
 ```
 

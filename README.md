@@ -2,12 +2,12 @@
 <p align="center"><img src="docs/public/favicon.svg" width="56" height="56" alt=""></p>
 <h1 align="center">OwlAgent</h1>
 
-<p align="center">An embeddable Rust SDK for model calls, tools, and resumable agent runs. Your app owns permissions and durable state.</p>
+<p align="center">A typed agent SDK and production execution harness that run inside your Rust application. Your app controls permissions and commits checkpoints.</p>
 
 <p align="center">
   <a href="https://github.com/owlfoundry/owlagent/actions/workflows/ci.yml"><img src="https://github.com/owlfoundry/owlagent/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://owlagent-docs.owlfoundry.org/"><img src="https://img.shields.io/badge/docs-owlagent--docs.owlfoundry.org-0f766e" alt="Documentation"></a>
-  <a href="https://github.com/owlfoundry/owlagent"><img src="https://img.shields.io/badge/source-Git-0f766e" alt="Source: Git"></a>
+  <a href="https://crates.io/crates/owlagent"><img src="https://img.shields.io/crates/v/owlagent?color=0f766e" alt="owlagent on crates.io"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--3--Clause-0f766e" alt="BSD 3-Clause"></a>
 </p>
 
@@ -16,12 +16,12 @@
 
 ## Quickstart
 
-Run a deterministic agent without a provider account. Use stable Rust and add the Git dependency with the `testing` feature:
+Run a deterministic agent without a provider account. Use stable Rust and add the `owlagent` crate with the `testing` feature:
 
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add --git https://github.com/owlfoundry/owlagent owlagent --no-default-features --features testing
+cargo add owlagent --no-default-features --features testing
 cargo add tokio --features rt,macros
 ```
 
@@ -29,45 +29,31 @@ Replace `src/main.rs` with:
 
 ```rust
 use owlagent::{
-    core::{Content, InputId, InputKey, InputSource},
-    harness::{
-        Agent, AgentBuilder, RunInput, composition::ModelCostPolicy,
-        testing::TestHost,
-    },
-    model::testing::TestModel,
+    Agent, LocalHost, ModelBinding,
+    model::{EgressPolicy, testing::TestModel},
 };
 use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let agent: Agent<(), String> = AgentBuilder::new("hello")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .text_output()
-        .build()
-        .unwrap();
-
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = TestModel::new()
         .custom_output("Hello from OwlAgent".into());
-    let (bindings, _) = TestHost::new(Arc::new(model)).bindings();
-    let result = agent
-        .run(prompt()).host(bindings)
-        .await
-        .unwrap();
-    println!("{}", result.output.unwrap());
-}
+    let host = LocalHost::new(ModelBinding::new(
+        Arc::new(model), EgressPolicy::LocalOnly,
+    ));
 
-fn prompt() -> RunInput {
-    RunInput {
-        key: InputKey {
-            source: InputSource::new("cli"),
-            input_id: InputId::new("greeting"),
-        },
-        content: vec![Content::Text("Say hello".into())],
-    }
+    let agent = Agent::builder("hello")
+        .build()?;
+    let reply = agent.run("Say hello")
+        .embedded(host)
+        .await?
+        .into_output()?;
+    println!("{reply}");
+    Ok(())
 }
 ```
 
-Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies the response; the harness still prepares the input and runs the agent. [Replace the test host](https://owlagent-docs.owlfoundry.org/guide/getting-started) with your model, identity, and authorization callback.
+Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies a fixed response. Keep the same agent and [connect a provider or bind your own host](https://owlagent-docs.owlfoundry.org/guide/getting-started).
 
 ## Why OwlAgent
 
@@ -76,11 +62,18 @@ Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies 
 - **Choose where work runs.** Address local files or remote environments by alias. Grant a browser session independently of a file mount.
 - **Serve a separate view for each audience.** Filter AG-UI events and restore a display from its journal without calling the model again.
 
+A Rust service, CLI or TUI agent, desktop assistant, or multi-agent workspace using OwlSpace Hosted Flow can embed both layers. The host supplies scoped bindings for each run and decides which checkpoint to commit.
+
 ```mermaid
-flowchart LR
-    H[Host authority] -->|Scoped bindings| R[Harness execution]
-    R -->|Checkpoint candidate| H
-    R -->|Observations| V[Optional AG-UI display]
+flowchart TD
+    host[Host applications: services, CLI/TUI, desktop, OwlSpace Hosted Flow] -->|Scoped bindings| owl
+    subgraph owl[OwlAgent · in process]
+        sdk[Typed Agent SDK] --> run[Production Execution Harness]
+    end
+    owl -->|Checkpoint candidate → host commit| host
+    run --> models[Model providers]
+    run --> env[Sandboxes and browsers]
+    run -.-> view[Optional AG-UI 1.0 display]
 ```
 
 Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/architecture) or the [runtime contracts](spec/README.md).
@@ -95,7 +88,7 @@ Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/archite
 | Duplex session with overlay events                      | `realtime`, `stream-protocol` |
 | All runtime integrations with offline pricing and tests | `full`, `prices`, `testing`   |
 
-[Generate Cargo.toml](https://owlagent-docs.owlfoundry.org/#features) or see the [complete feature table](crates/owlagent/README.md#optional-features). `prices-refresh` adds explicit HTTP refresh and includes `prices`.
+[Generate Cargo.toml](https://owlagent-docs.owlfoundry.org/#features) or see the [complete feature table](crates/owlagent/README.md#optional-features). `prices` includes the offline `genai-prices` 0.4.1 catalog. Add `prices-refresh` to [refresh a shared `PriceCache`](https://owlagent-docs.owlfoundry.org/guide/usage-and-pricing) from the GitHub v3 feed. Successful checks stay fresh for one hour by default.
 
 ## Crates
 
@@ -110,13 +103,13 @@ Read the [architecture guide](https://owlagent-docs.owlfoundry.org/guide/archite
 | [`owlagent-stream-protocol`](crates/owlagent-stream-protocol/) | AG-UI 1.0 observation, resumable display folding, and optional desktop overlay or ACP projection |
 | [`owlagent`](crates/owlagent/)                                 | SDK facade and feature forwarding; no optional features enabled by default                       |
 
-## Design references
+## Acknowledgements and references
 
-- [Pydantic AI 2](https://ai.pydantic.dev/) informs agent composition, capabilities, toolsets, structured output, and deferred tools. OwlAgent exposes Rust interfaces and has no Python runtime dependency.
-- [`a13n-harness`](https://github.com/converge-ai-labs/agent-foundation/tree/main/spec/a13n-harness) informs host bindings, middleware, run lifecycle, snapshots, and strict Immediate Steering.
-- [`a13n-stream-protocol`](https://github.com/converge-ai-labs/agent-foundation/tree/main/spec/a13n-stream-protocol) informs downstream [AG-UI 1.0](https://docs.ag-ui.com/spec/1.0) observation and display projection.
-- [`a13n-envd`](https://github.com/converge-ai-labs/agent-foundation/tree/main/proto/a13n-envd/eip/v1) defines EIP v1. OwlAgent is a client of the existing daemon.
-- [OwlSpace](https://github.com/owlfoundry/owlspace) coordinates work across hosts; OwlAgent runs agents inside a host. OwlSpace Hosted Flow is a first-class embedding use case.
+- [Pydantic AI 2](https://ai.pydantic.dev/) inspired the design of typed agents, toolsets, and structured output.
+- [`a13n-harness`](https://github.com/converge-ai-labs/agent-foundation/tree/main/spec/a13n-harness) informed run bindings, checkpoints, and strict Immediate Steering.
+- [`a13n-stream-protocol`](https://github.com/converge-ai-labs/agent-foundation/tree/main/spec/a13n-stream-protocol) informed the design of resumable views over [AG-UI 1.0](https://docs.ag-ui.com/spec/1.0) events.
+- [`a13n-envd` EIP v1](https://github.com/converge-ai-labs/agent-foundation/tree/main/proto/a13n-envd/eip/v1) defines the protocol used by the remote environment client.
+- [OwlSpace](https://github.com/owlfoundry/owlspace) Hosted Flow helped shape the boundary between workspace coordination and agent execution.
 
 ## Development
 

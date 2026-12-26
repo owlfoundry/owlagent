@@ -7,6 +7,21 @@ description: Bind authority, publish Run checkpoints, and recover work safely th
 
 Accept another instruction while a run is active, then resume from a committed checkpoint. No optional features are required. Start with [RunBindings](./getting-started), a private `StateBlobStore`, and a host implementation of `BoundarySink`.
 
+## Bind authority and resources
+
+Start with `RunBindings::new` from the [multi-tenant example](./getting-started). Supply the thread's ordering coordinator and an effect gate that tracks tool claims and outcomes. Use a stable request ID for host-side deduplication:
+
+```rust
+use owlagent::{Content, RunInput};
+
+let input = RunInput::keyed("api", request_id, vec![Content::Text(prompt)]);
+let bindings = bindings
+    .replace_host_configuration(tenant_policy)
+    .execution(ordering, gate);
+```
+
+`replace_host_configuration` replaces the entire host policy, including budgets and required checks. Use `restrict_host_limits` to narrow limits alone. For capabilities with typed inputs, call `bindings.bind(&capability, input)` as in [MCP and CodeAct](./tools-and-connectors).
+
 ## Admit input to a running agent
 
 Capture the history scope, writer epoch, and base revision in `selection`. Supply the definition and output revisions in `compatibility`. Keep polling the stream in the run task while a separate input task calls `submit` with a `SteeringAdmission` and `SteeringOptions`.
@@ -45,6 +60,8 @@ request.input = Some(next_input);
 let bindings = successor.with_restore_authority(restore_authority);
 let result = agent.resume(request).host(bindings).await?;
 ```
+
+Call `result.into_output()` for a completed value. A suspended, failed, cancelled, or output-less run returns `RunIncomplete`. Inspect `result().view()` on that error to distinguish deferred tools from provider suspension, then use `into_result()` to recover usage and continuation evidence.
 
 ::: danger An uncertain tool effect
 An approval permits work; it does not establish completion. Reconcile with the original `ToolExecutionRuntime` and `EffectGate` before dispatching again. Keep deferred feedback tied to the exact published request and frontier.

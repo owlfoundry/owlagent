@@ -1,53 +1,102 @@
 ---
 title: Get started with OwlAgent
-description: Run your first Rust agent with OwlAgent, OpenAI, and a local tool.
+description: Run a Rust agent offline with TestModel, switch to OpenAI, then bind tenant-specific authority with RunBindings.
 ---
 
 # Getting started
 
-Call a model from Rust and give it a local function to use. `LocalHost` runs the same Agent loop in your application without requiring a separate Host service.
+Start with a fixed reply, then switch to a provider. Both examples use `LocalHost` inside your Rust process.
 
 ## Run your first agent
 
-Install the base OwlAgent facade and Tokio, then set `OPENAI_API_KEY` in your environment:
+Create a project with stable Rust. The `testing` feature supplies an offline model, so you can run this example without an API key:
 
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add --git https://github.com/owlfoundry/owlagent owlagent --no-default-features
+cargo add owlagent --no-default-features --features testing
 cargo add tokio --features rt,macros
 ```
 
 Replace `src/main.rs` with this program:
 
 ```rust
-use owlagent::{Agent, OpenAiResponses};
+use owlagent::{
+    Agent, LocalHost, ModelBinding,
+    model::{EgressPolicy, testing::TestModel},
+};
+use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = OpenAiResponses::from_env("gpt-4.1-mini")?;
+    let model = TestModel::new()
+        .custom_output("Hello from OwlAgent".into());
+    let host = LocalHost::new(ModelBinding::new(
+        Arc::new(model), EgressPolicy::LocalOnly,
+    ));
+
     let agent = Agent::builder("hello")
-        .tool_text0("ping", "Return the service status", || async { "pong" })
         .build()?;
-    let result = agent
-        .run("Call ping, then tell me what it returned.")
-        .embedded(model.binding())
-        .await?;
-    println!("{}", result.into_output()?);
+    let reply = agent.run("Say hello")
+        .embedded(host)
+        .await?
+        .into_output()?;
+    println!("{reply}");
     Ok(())
 }
 ```
 
-Run `cargo run`. `from_env` selects the official HTTPS endpoint, and the adapter's `binding()` derives its model egress from the bound endpoint. `AnthropicMessages::from_env` uses `ANTHROPIC_API_KEY`; `GoogleGemini::from_env` uses `GEMINI_API_KEY`. For a test that never calls a provider, use the scripted model in [Models and testing](./models-and-testing).
+Run `cargo run`. It prints `Hello from OwlAgent`. `TestModel` returns fixed text. To inspect the requests a model receives, see [Models and testing](./models-and-testing).
 
-`LocalHost` grants access to the definition's statically registered local tools and rejects private model connections. Rust tool closures run with the application's process privileges, so register code you trust.
+## Connect a provider
 
-For structured output, derive `Deserialize` and `JsonSchema` on your result type and call `.output_json::<T>()`. It validates the original JSON and omits a public view by default. Use `.output_json_with_view(...)` to select public fields or `.output_public_json::<T>()` to publish the entire serializable value.
+In a fresh CLI project, install the base crate and Tokio without `testing`. Set `OPENAI_API_KEY` in your environment:
+
+```bash
+cargo add owlagent --no-default-features
+cargo add tokio --features rt,macros
+```
+
+```rust
+use owlagent::{Agent, LocalHost, OpenAiResponses};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OpenAiResponses::from_env("gpt-5.4")?;
+    let host = LocalHost::new(model.binding());
+    let agent = Agent::builder("hello").build()?;
+    let prompt = std::env::args().nth(1).ok_or("pass a prompt")?;
+    let reply = agent.run(prompt).embedded(host).await?.into_output()?;
+    println!("{reply}");
+    Ok(())
+}
+```
+
+Save the program in `src/main.rs` and run `cargo run -- "Say hello"`. This sends a potentially billable request to the official OpenAI HTTPS endpoint. `binding()` derives the egress policy from that endpoint. Other adapters include `AnthropicMessages::from_env` (`ANTHROPIC_API_KEY`) and `GoogleGemini::from_env` (`GEMINI_API_KEY`).
+
+`LocalHost` automatically grants only statically registered local tools and rejects private model connections. Tool closures run with your process privileges. Register only code you trust. See [typed tools and structured output](./tools-and-connectors).
 
 ## Supply your own host
 
-Use `.host(bindings)` when you provide application authorization, remote tools, persistence, or recovery. The same Agent accepts plain text or `RunInput::keyed` for a stable input identity. Replace `.await` with `.stream()` to receive events incrementally.
+A multi-tenant service can share one `Agent`. For each request, take the identity, model, and authorization callback from the authenticated tenant context and supply a cancellation token for that run:
 
-`into_output()` extracts a completed business value. If the run fails, suspends, is cancelled, or completes without a value, `RunIncomplete::into_result()` recovers the terminal result, including usage and continuation evidence.
+```rust
+use owlagent::{Agent, ModelBinding, RunBindings, CancellationToken};
+use owlagent::harness::run::{RunAuthority, RunIdentity};
+use std::sync::Arc;
 
-See [Host runs](./host-runs) and [Architecture](./architecture).
+async fn answer(
+    agent: &Agent,
+    prompt: &str,
+    identity: RunIdentity,
+    model: ModelBinding<'_>,
+    authority: Arc<RunAuthority>,
+    cancel: CancellationToken,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let bindings = RunBindings::new(identity, model, authority, cancel);
+    let result = agent.run(prompt).host(bindings).await?;
+    Ok(result.into_output()?)
+}
+```
+
+`into_output()` extracts a completed value. To handle suspension, cancellation, or failure, retain the full result in `RunIncomplete`. See [Host runs and recovery](./host-runs) and [Architecture](./architecture).

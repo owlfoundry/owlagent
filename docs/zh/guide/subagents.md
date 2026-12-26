@@ -5,11 +5,12 @@ description: 选择子智能体执行方式和所有权，了解宿主如何观�
 
 # 子智能体
 
-把只读任务委派给子智能体，并明确它可以使用的权限。基础版本支持 Inline 和 Async。先构建 `child`，为父智能体配置计价策略，再按执行方式提供 `InlineHost` 和 `SubagentOperator`。
+把只读任务委派给子智能体，并明确它可以使用的权限。基础版本支持 Inline 和 Async。先构建 `child`，再按执行方式提供 `InlineHost` 和 `SubagentOperator`。
 
 ## 选择执行方
 
 ```rust
+use owlagent::Agent;
 use owlagent::harness::{checkpoint::CheckpointCompatibility, subagents::ChildEdge};
 
 let edge = ChildEdge::new(
@@ -19,7 +20,7 @@ let edge = ChildEdge::new(
     },
     "reports-read",
 );
-let parent = builder.subagent_edge(edge).build()?;
+let parent = Agent::builder("review").subagent_edge(edge).build()?;
 let bindings = bindings
     .with_inline_host(inline_host)
     .with_subagent_operator(operator);
