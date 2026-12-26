@@ -6,12 +6,12 @@ import program from "./quickstart.txt?raw";
 const { zh } = defineProps<{ zh: boolean }>();
 const samples = [
   {
-    name: zh ? "快速入门" : "Quickstart", file: "main.rs", guide: "getting-started",
+    name: zh ? "快速入门" : "Quickstart", file: "main.rs", requirements: "OPENAI_API_KEY", guide: "getting-started",
     output: zh ? "Rust 是一门系统编程语言。" : "Rust is a systems programming language.",
     code: program,
   },
   {
-    name: zh ? "工具与依赖" : "Tools & Deps", file: "issues.rs", guide: "tools-and-connectors",
+    name: zh ? "工具与依赖" : "Tools & Deps", file: "issues.rs", requirements: "OPENAI_API_KEY · serde (derive) · schemars", guide: "tools-and-connectors",
     output: "issue(42) → owl#42",
     code: `use owlagent::{Agent, OpenAiResponses};
 use schemars::JsonSchema;
@@ -23,25 +23,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Deserialize, Serialize, JsonSchema)]
     struct Issue { id: u32 }
     struct Deps { repo: String }
-    let agent = Agent::builder("issues")
-        .deps::<Deps>()
+    let agent = Agent::builder("issues").deps::<Deps>()
         .tool_with_deps("issue", "Format ID",
             |d: Arc<Deps>, i: Issue| async move {
                 format!("{}#{}", d.repo, i.id)
             })
         .build()?;
-    let model =
-        OpenAiResponses::from_env("gpt-5.4")?;
+    let model = OpenAiResponses::from_env("gpt-5.4")?;
     let reply = agent.run("Use issue for 42")
         .deps(Deps { repo: "owl".into() })
-        .embedded(model.into_binding())
-        .await?.into_output()?;
+        .embedded(model.into_binding()).await?.into_output()?;
     println!("{reply}");
     Ok(())
 }`,
   },
   {
-    name: zh ? "结构化输出" : "Structured Output", file: "summary.rs", guide: "agents-and-outputs",
+    name: zh ? "结构化输出" : "Structured Output", file: "summary.rs", requirements: "serde (derive) · schemars", guide: "agents-and-outputs",
     output: "Summary { fixes: 3 }",
     code: `use owlagent::{Agent, BuildError};
 use schemars::JsonSchema;
@@ -60,7 +57,7 @@ fn build() -> Result<Report, BuildError> {
 }`,
   },
   {
-    name: zh ? "宿主与流式运行" : "Host & Streaming", file: "service.rs", guide: "app-hosted-service",
+    name: zh ? "宿主与流式运行" : "Host & Streaming", file: "service.rs", requirements: "RunBindings · CheckpointBinding", guide: "app-hosted-service",
     output: "RunStream<String> + SteeringHandle",
     code: `use owlagent::{Agent, RunBindings, CheckpointBinding, RunStream};
 use owlagent::harness::steering::SteeringHandle;
@@ -115,9 +112,9 @@ function navigate(event: KeyboardEvent) {
         <a :href="(zh ? '/zh/guide/' : '/guide/') + sample.guide">{{ sample.file }} · {{ zh ? '配置指南' : 'Setup' }} →</a>
         <CopyButton :zh="zh" :text="sample.code" :label="zh ? '复制完整代码' : 'Copy with imports'" />
       </div>
-      <p v-if="active < 2" class="requirements">OPENAI_API_KEY{{ active === 1 ? ' · serde (derive) · schemars' : '' }}</p>
+      <p class="requirements"><span>REQ //</span> {{ sample.requirements }}</p>
       <pre :key="sample.file" tabindex="0"><code><span v-for="({ text, kind }, i) in tokens" :key="i" :class="kind">{{ text }}</span></code></pre>
-      <div class="output" aria-live="polite"><span>{{ zh ? '示例结果' : 'Example' }}</span><code>{{ sample.output }}</code></div>
+      <div class="output" aria-live="polite"><span>OUT //</span><code>{{ sample.output }}</code></div>
     </div>
   </div>
 </template>

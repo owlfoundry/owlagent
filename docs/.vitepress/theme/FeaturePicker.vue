@@ -51,7 +51,7 @@ function fullExample() {
 
 <template>
   <section id="features" class="band">
-    <p class="eyebrow">Cargo.toml</p>
+    <p class="eyebrow">03 // CARGO.TOML</p>
     <h2>{{ zh ? '选择要编译的功能' : 'Choose your features' }}</h2>
     <div class="picker">
       <div>

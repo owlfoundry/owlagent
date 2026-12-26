@@ -17,10 +17,10 @@ const capabilities = [
   ["stream-and-display", "Resumable AG-UI 1.0", "可恢复的 AG-UI 1.0 事件流", "Restore a viewer’s screen from a snapshot and replay events after the last cursor.", "从快照还原界面，按游标补齐断线期间错过的事件。", "M2 12h4l3-8 5 16 3-8h5M19 9l3 3-3 3"],
 ];
 const apps = [
-  ["app-cli-agent", "Local coding assistant", "本地 CLI 编码助手", "Inspect a workspace, stream tool progress to the terminal and print the cost at exit.", "读取工作区，向终端输出工具进度，退出时汇总费用。", "EmbeddedHost", "prices-refresh"],
-  ["app-hosted-service", "Multi-tenant service", "多租户生产服务", "Share an agent across tenants, commit checkpoints in a transaction and resume over HTTP.", "多租户共用智能体定义，在事务中提交检查点，通过 HTTP 恢复审批。", "RunBindings", "prices-refresh, stream-protocol"],
-  ["browser-and-realtime", "Desktop & browser copilot", "桌面与浏览器副驾驶", "Bind a CDP page and share a live desktop.", "绑定 CDP 页面，接入实时桌面。", "RunBindings", "browser, realtime"],
-  ["stream-and-display", "Reconnectable web UI", "支持断线重连的 Web 界面", "Resume a live event stream in a new tab.", "在新标签页中接续实时事件流。", "RunBindings", "stream-protocol"],
+  ["app-cli-agent", zh ? "命令行应用" : "CLI APPLICATION", "Local coding assistant", "本地 CLI 编码助手", "Inspect a workspace, stream tool progress to the terminal and print the cost at exit.", "读取工作区，向终端输出工具进度，退出时汇总费用。", "EmbeddedHost", "prices-refresh"],
+  ["app-hosted-service", zh ? "生产级服务" : "PRODUCTION SERVICE", "Multi-tenant service", "多租户生产服务", "Share an agent across tenants, commit checkpoints in a transaction and resume over HTTP.", "多租户共用智能体定义，在事务中提交检查点，通过 HTTP 恢复审批。", "RunBindings", "prices-refresh, stream-protocol"],
+  ["browser-and-realtime", zh ? "多模态与桌面" : "MULTIMODAL", "Desktop & browser copilot", "桌面与浏览器副驾驶", "Bind a CDP page and share a live desktop.", "绑定 CDP 页面，接入实时桌面。", "RunBindings", "browser, realtime"],
+  ["stream-and-display", zh ? "事件流界面" : "DISPLAY STREAM", "Reconnectable web UI", "支持断线重连的 Web 界面", "Resume a live event stream in a new tab.", "在新标签页中接续实时事件流。", "RunBindings", "stream-protocol"],
 ];
 </script>
 
@@ -28,7 +28,7 @@ const apps = [
   <main class="oa-home">
     <section class="intro">
       <div>
-        <p class="badge">v0.2 · Rust SDK &amp; Harness</p>
+        <p class="badge">OWLAGENT <span>v0.2</span> // RUST SDK &amp; HARNESS</p>
         <h1>{{ zh ? '用 Rust 构建' : 'Build agents' }}<br><span>{{ zh ? '可恢复的智能体' : 'that resume.' }}</span></h1>
         <p class="lead">{{ zh ? '从类型化工具和结构化输出，到支持审批、沙箱和检查点恢复的多租户服务。OwlAgent 在你的 Rust 进程里运行，权限和数据由应用掌握。' : 'From typed tools and structured outputs to multi-tenant services with approvals, sandboxes, and checkpoint recovery. OwlAgent runs in your Rust process, with your permissions and storage.' }}</p>
         <div class="actions">
@@ -40,28 +40,33 @@ const apps = [
       <HeroShowcase :zh="zh" />
     </section>
     <section class="band">
-      <p class="eyebrow">{{ zh ? '核心能力' : 'Capabilities' }}</p>
+      <p class="eyebrow">01 // {{ zh ? '核心能力' : 'CAPABILITIES' }}</p>
       <h2>{{ zh ? '从工具调用到运行恢复' : 'From tool call to recovery' }}</h2>
       <div class="topics">
-        <a v-for="[slug, en, cn, detail, summary, icon] in capabilities" :key="slug" :href="guide + slug">
-          <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path :d="icon" /></svg>
+        <a v-for="([slug, en, cn, detail, summary, icon], i) in capabilities" :key="slug" :href="guide + slug">
+          <div class="index" aria-hidden="true">
+            0{{ i + 1 }}
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path :d="icon" /></svg>
+            <span>→</span>
+          </div>
           <h3>{{ zh ? cn : en }}</h3><p>{{ zh ? summary : detail }}</p>
         </a>
       </div>
     </section>
     <section class="band">
-      <p class="eyebrow">{{ zh ? '应用蓝图' : 'Blueprints' }}</p>
+      <p class="eyebrow">02 // {{ zh ? '应用蓝图' : 'BLUEPRINTS' }}</p>
       <h2>{{ zh ? '用 OwlAgent 构建真实应用' : 'What you can build' }}</h2>
       <div class="topics apps">
-        <a v-for="[slug, en, cn, detail, summary, host, features] in apps" :key="slug" :href="guide + slug">
+        <a v-for="([slug, label, en, cn, detail, summary, host, features], i) in apps" :key="slug" :href="guide + slug">
+          <div class="index">BP-0{{ i + 1 }} // {{ label }}<span aria-hidden="true">→</span></div>
           <h3>{{ zh ? cn : en }}</h3><p>{{ zh ? summary : detail }}</p>
-          <div><code>{{ host }}</code><code>{{ features }}</code></div>
+          <div class="specs"><code>HOST: {{ host }}</code><code>FEAT: {{ features }}</code></div>
         </a>
       </div>
     </section>
     <FeaturePicker :zh="zh" />
     <section class="band">
-      <p class="eyebrow">{{ zh ? '运行架构' : 'Architecture' }}</p>
+      <p class="eyebrow">04 // {{ zh ? '运行架构' : 'ARCHITECTURE' }}</p>
       <h2>{{ zh ? '嵌入宿主的两层核心' : 'Two layers inside your host' }}</h2>
       <ArchitectureDiagram :zh="zh" />
       <nav class="pathways" :aria-label="zh ? '深入阅读' : 'Explore further'">
