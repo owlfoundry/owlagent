@@ -46,7 +46,7 @@ const RESOURCE_SLOTS: usize = 16;
 const RESOURCE_HISTORY: usize = 256;
 
 #[derive(Clone, Debug, thiserror::Error)]
-pub enum Error {
+pub enum TransportError {
     #[error("request rejected locally: {0}")]
     Local(ProtocolError),
     #[error("EIP carrier capacity exhausted")]
@@ -79,7 +79,7 @@ pub enum Error {
     CleanupUnconfirmed,
 }
 
-impl Error {
+impl TransportError {
     #[must_use]
     pub fn effect(&self) -> Effect {
         match self {
@@ -96,13 +96,13 @@ impl Error {
     }
 }
 
-impl From<ProtocolError> for Error {
+impl From<ProtocolError> for TransportError {
     fn from(error: ProtocolError) -> Self {
         Self::Local(error)
     }
 }
 
-impl From<CapabilityError> for Error {
+impl From<CapabilityError> for TransportError {
     fn from(error: CapabilityError) -> Self {
         match error {
             CapabilityError::Duplicate => Self::InvalidResponse(ProtocolError::Payload),
@@ -123,9 +123,9 @@ pub struct Config {
 }
 
 impl Config {
-    fn checked(self) -> Result<Limits, Error> {
+    fn checked(self) -> Result<Limits, TransportError> {
         if self.deadline.is_zero() {
-            return Err(Error::Configuration);
+            return Err(TransportError::Configuration);
         }
         Ok(self
             .proxy_limits
@@ -153,14 +153,17 @@ trait Carrier: Send + Sync {
         &self,
         request: Outbound,
         dispatch: Dispatch,
-    ) -> BoxFuture<'static, Result<Response, Error>>;
+    ) -> BoxFuture<'static, Result<Response, TransportError>>;
     fn register_session(&self, _session: SessionId, _active: Arc<AtomicBool>) {}
     fn open(
         &self,
         options: TransferOptions,
         claimed: bool,
-    ) -> BoxFuture<'_, Result<Box<dyn Data>, Error>>;
-    fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>>;
+    ) -> BoxFuture<'_, Result<Box<dyn Data>, TransportError>>;
+    fn discard_unclaimed(
+        &self,
+        options: TransferOptions,
+    ) -> BoxFuture<'_, Result<(), TransportError>>;
     fn detach(&self, session: &SessionId);
     fn fence(&self, session: &SessionId) {
         self.detach(session);
@@ -183,11 +186,11 @@ trait Data: Send {
     fn active(&self) -> bool {
         self.completion().load(Ordering::Acquire)
     }
-    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, Error>>;
-    fn consumed(&mut self) -> Result<(), Error>;
-    fn send(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<(), Error>>;
-    fn seal(&mut self) -> BoxFuture<'_, Result<(), Error>>;
-    fn abandon(&mut self) -> BoxFuture<'_, Result<(), Error>>;
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, TransportError>>;
+    fn consumed(&mut self) -> Result<(), TransportError>;
+    fn send(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<(), TransportError>>;
+    fn seal(&mut self) -> BoxFuture<'_, Result<(), TransportError>>;
+    fn abandon(&mut self) -> BoxFuture<'_, Result<(), TransportError>>;
     fn finish(&mut self);
 }
 
@@ -212,9 +215,9 @@ impl Dispatch {
             .all(|active| active.load(Ordering::Acquire))
     }
 
-    fn commit(&mut self, send: &mut dyn FnMut() -> bool) -> Result<bool, Error> {
+    fn commit(&mut self, send: &mut dyn FnMut() -> bool) -> Result<bool, TransportError> {
         if !self.allowed() {
-            return Err(Error::NotAdmitted);
+            return Err(TransportError::NotAdmitted);
         }
         let Some(guard) = self.guard.as_mut() else {
             return Ok(send());
@@ -231,7 +234,7 @@ impl Dispatch {
         if attempt != Some(false) {
             self.guard = None;
         }
-        attempt.ok_or(Error::NotAdmitted)
+        attempt.ok_or(TransportError::NotAdmitted)
     }
 }
 
@@ -289,8 +292,8 @@ struct Descriptor {
 }
 
 impl Descriptor {
-    fn parse(value: &Value, cleanup_only_on_duplicate: bool) -> Result<Self, Error> {
-        let invalid = Error::InvalidResponse(ProtocolError::Payload);
+    fn parse(value: &Value, cleanup_only_on_duplicate: bool) -> Result<Self, TransportError> {
+        let invalid = TransportError::InvalidResponse(ProtocolError::Payload);
         let advertised = value["available_methods"]
             .as_array()
             .into_iter()
@@ -316,7 +319,8 @@ impl Descriptor {
                 .as_u64()
                 .and_then(NonZeroU64::new)
                 .ok_or(invalid)?,
-            limits: Limits::descriptor(&value["limits"]).map_err(Error::InvalidResponse)?,
+            limits: Limits::descriptor(&value["limits"])
+                .map_err(TransportError::InvalidResponse)?,
             methods,
         })
     }
@@ -410,7 +414,11 @@ impl Lanes {
         }
     }
 
-    fn admit(&self, lane: Admission, scope: Option<SessionId>) -> Result<AdmissionPermit, Error> {
+    fn admit(
+        &self,
+        lane: Admission,
+        scope: Option<SessionId>,
+    ) -> Result<AdmissionPermit, TransportError> {
         let key = (scope, lane);
         let mut scopes = self.scopes.lock().expect("EIP scope admission");
         let ceiling = match lane {
@@ -419,7 +427,7 @@ impl Lanes {
             _ => 4,
         };
         if scopes.iter().filter(|active| **active == key).count() == ceiling {
-            return Err(Error::Busy);
+            return Err(TransportError::Busy);
         }
         let slots = match lane {
             Admission::Ordinary => &self.ordinary,
@@ -437,7 +445,7 @@ impl Lanes {
                     Err(err)
                 }
             })
-            .map_err(|_| Error::Busy)?;
+            .map_err(|_| TransportError::Busy)?;
         scopes.push(key.clone());
         Ok(AdmissionPermit {
             scopes: self.scopes.clone(),
@@ -485,7 +493,7 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    fn new(carrier: impl Carrier + 'static, config: Config) -> Result<Self, Error> {
+    fn new(carrier: impl Carrier + 'static, config: Config) -> Result<Self, TransportError> {
         Ok(Self(Arc::new(Inner {
             carrier: Box::new(carrier),
             binding: Mutex::default(),
@@ -509,15 +517,15 @@ impl Client {
         session: Option<&Session>,
         name: &str,
         params: P,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, TransportError> {
         self.call_with_completion(session, name, params, None, false, None)
             .await
     }
 
-    pub(crate) fn manage(&self, methods: Capabilities) -> Result<(), Error> {
+    pub(crate) fn manage(&self, methods: Capabilities) -> Result<(), TransportError> {
         let mut binding = self.0.binding.lock().expect("EIP binding lock");
         if binding.managed.is_some() || binding.initializing {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         binding.managed = Some(methods);
         Ok(())
@@ -580,10 +588,10 @@ impl Client {
         }
     }
 
-    pub(crate) fn ready(&self, session: &Session) -> Result<(), Error> {
+    pub(crate) fn ready(&self, session: &Session) -> Result<(), TransportError> {
         let mut binding = self.0.binding.lock().expect("EIP binding lock");
         if binding.switching.contains(&session.id) {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         let bound = binding
             .sessions
@@ -591,7 +599,7 @@ impl Client {
             .filter(|bound| {
                 bound.epoch == session.owner_epoch && bound.active.load(Ordering::Acquire)
             })
-            .ok_or(Error::Attachment)?;
+            .ok_or(TransportError::Attachment)?;
         bound.ready = true;
         Ok(())
     }
@@ -601,7 +609,7 @@ impl Client {
         session: Option<&Session>,
         name: &str,
         params: P,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, TransportError> {
         self.call_with_completion(session, name, params, None, true, None)
             .await
     }
@@ -612,16 +620,16 @@ impl Client {
         name: &str,
         params: P,
         guard: DispatchGuard,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, TransportError> {
         self.call_with_completion(Some(session), name, params, None, true, Some(guard))
             .await
     }
 
-    fn request_id(&self) -> Result<i64, Error> {
+    fn request_id(&self) -> Result<i64, TransportError> {
         self.0
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::NotAdmitted)
+            .map_err(|_| TransportError::NotAdmitted)
     }
 
     async fn call_with_completion<P: Serialize>(
@@ -632,19 +640,20 @@ impl Client {
         transfer: Option<Arc<AtomicBool>>,
         managed: bool,
         guard: Option<DispatchGuard>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, TransportError> {
         if matches!(
             name,
             "file.commit_writer" | "file.close_reader" | "computer.close_observation"
         ) && transfer.is_none()
         {
-            return Err(Error::NotAdmitted);
+            return Err(TransportError::NotAdmitted);
         }
         let method = inventory::method(name).ok_or(ProtocolError::UnknownMethod)?;
         if (method.scope == Scope::Session) != session.is_some() {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::Configuration)?;
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| TransportError::Configuration)?;
         let permit = self
             .0
             .lanes
@@ -655,7 +664,7 @@ impl Client {
                     .resources
                     .clone()
                     .try_acquire_owned()
-                    .map_err(|_| Error::Busy)?,
+                    .map_err(|_| TransportError::Busy)?,
             )
         } else {
             None
@@ -678,7 +687,7 @@ impl Client {
             };
             let result = owner
                 .or_else(|| inner.upgrade().map(Self))
-                .ok_or(Error::Disconnected)
+                .ok_or(TransportError::Disconnected)
                 .and_then(|client| {
                     client.deliver(method, context, result, reserve, cleanup_runtime)
                 });
@@ -686,8 +695,8 @@ impl Client {
         });
         let delivery = tokio::time::timeout_at(until, rx)
             .await
-            .map_err(|_| Error::Disconnected)?
-            .map_err(|_| Error::Disconnected)??;
+            .map_err(|_| TransportError::Disconnected)?
+            .map_err(|_| TransportError::Disconnected)??;
         Ok(delivery.claim())
     }
 
@@ -695,10 +704,10 @@ impl Client {
         &self,
         method: &MethodSpec,
         mut context: Lifecycle,
-        result: Result<Response, Error>,
+        result: Result<Response, TransportError>,
         reserve: Option<OwnedSemaphorePermit>,
         runtime: tokio::runtime::Handle,
-    ) -> Result<Delivery, Error> {
+    ) -> Result<Delivery, TransportError> {
         let session = context.session.clone();
         let transfer = context.transfer.take();
         let value = self.settle(context, result)?;
@@ -706,11 +715,11 @@ impl Client {
             let resource = self.acquired(method, session, transfer, &value)?;
             let failure = match &resource {
                 Acquired::Transfer(options) if !options.session_active.load(Ordering::Acquire) => {
-                    Some(Error::Disconnected)
+                    Some(TransportError::Disconnected)
                 }
                 Acquired::Transfer(options) if !options.fits_data() => {
                     // Cleanup may still fit (RESET has no payload; HTTP uses DELETE).
-                    Some(Error::InvalidResponse(ProtocolError::Budget))
+                    Some(TransportError::InvalidResponse(ProtocolError::Budget))
                 }
                 _ => None,
             };
@@ -735,45 +744,45 @@ impl Client {
         session: Option<Session>,
         transfer: Option<TransferContext>,
         value: &Value,
-    ) -> Result<Acquired, Error> {
+    ) -> Result<Acquired, TransportError> {
         match method.name {
             "session.open" => Ok(Acquired::Scope {
                 session: session_from(value)?,
                 close: "session.close",
             }),
             "session.attach" => Ok(Acquired::Scope {
-                session: session.ok_or(Error::Disconnected)?,
+                session: session.ok_or(TransportError::Disconnected)?,
                 close: "session.detach",
             }),
             _ => {
                 let Some((TransferAction::Open, direction)) = method.transfer else {
-                    return Err(Error::Disconnected);
+                    return Err(TransportError::Disconnected);
                 };
-                let session = session.ok_or(Error::Disconnected)?;
+                let session = session.ok_or(TransportError::Disconnected)?;
                 let field = match direction {
                     Direction::ClientToServer => "writer",
                     Direction::ServerToClient => "reader",
                 };
                 let handle = value[field]
                     .as_str()
-                    .ok_or(Error::InvalidResponse(ProtocolError::Payload))?;
+                    .ok_or(TransportError::InvalidResponse(ProtocolError::Payload))?;
                 // The reply belongs to the original admission, even during a pending takeover.
                 let options = transfer
-                    .ok_or(Error::Disconnected)?
+                    .ok_or(TransportError::Disconnected)?
                     .options(
                         &session.id,
                         handle,
                         direction,
                         method.name == "computer.open_screen_stream",
                     )
-                    .map_err(Error::InvalidResponse)?;
+                    .map_err(TransportError::InvalidResponse)?;
                 let mut binding = self.0.binding.lock().expect("EIP binding lock");
                 if binding
                     .issued_handles
                     .iter()
                     .any(|issued| issued.selectors == options.selectors)
                 {
-                    return Err(Error::InvalidResponse(ProtocolError::Payload));
+                    return Err(TransportError::InvalidResponse(ProtocolError::Payload));
                 }
                 if binding.issued_handles.len() == RESOURCE_HISTORY {
                     binding.issued_handles.pop_front();
@@ -827,20 +836,20 @@ impl Client {
         session: Option<&Session>,
         name: &str,
         managed: bool,
-    ) -> Result<Limits, Error> {
+    ) -> Result<Limits, TransportError> {
         if managed != binding.managed.is_some() {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         // Carrier fencing releases the local slot without confirming any remote cleanup.
         binding.prune_fenced();
         if name == "initialize" {
             return if binding.initializing {
-                Err(Error::Attachment)
+                Err(TransportError::Attachment)
             } else {
                 Ok(self.0.limits)
             };
         }
-        let device = binding.device.as_ref().ok_or(Error::Attachment)?;
+        let device = binding.device.as_ref().ok_or(TransportError::Attachment)?;
         device.methods.require(name)?;
         if let Some(host) = &binding.managed {
             host.require(name)?;
@@ -848,7 +857,7 @@ impl Client {
         let mut limits = self.0.limits.intersect(device.limits);
         if let Some(session) = session {
             if binding.switching.contains(&session.id) {
-                return Err(Error::Busy);
+                return Err(TransportError::Busy);
             }
             match binding.sessions.get(&session.id) {
                 Some(bound) if name == "session.attach" && session.owner_epoch > bound.epoch => {
@@ -869,7 +878,7 @@ impl Client {
                                 | "session.close"
                         )
                     {
-                        return Err(Error::Attachment);
+                        return Err(TransportError::Attachment);
                     }
                     bound.descriptor.methods.require(name)?;
                     limits = limits.intersect(bound.descriptor.limits);
@@ -881,14 +890,14 @@ impl Client {
                         .find(|fenced| fenced.id == session.id)
                     {
                         if fenced.epoch >= session.owner_epoch {
-                            return Err(Error::Attachment);
+                            return Err(TransportError::Attachment);
                         }
                         if let Some(previous_limits) = fenced.limits {
                             limits = limits.intersect(previous_limits);
                         }
                     }
                 }
-                _ => return Err(Error::Attachment),
+                _ => return Err(TransportError::Attachment),
             }
         }
         if (name == "session.open"
@@ -903,7 +912,7 @@ impl Client {
                     .count()
                 >= SESSION_SLOTS
         {
-            return Err(Error::Busy);
+            return Err(TransportError::Busy);
         }
         Ok(limits)
     }
@@ -915,7 +924,7 @@ impl Client {
         params: P,
         id: i64,
         managed: bool,
-    ) -> Result<(Outbound, Dispatch, Lifecycle), Error> {
+    ) -> Result<(Outbound, Dispatch, Lifecycle), TransportError> {
         let limits = {
             let mut binding = self.0.binding.lock().expect("EIP binding lock");
             self.control_limits(&mut binding, session, name, managed)?
@@ -930,16 +939,16 @@ impl Client {
         .outbound(limits)?;
         let mut binding = self.0.binding.lock().expect("EIP binding lock");
         if self.control_limits(&mut binding, session, name, managed)? != limits {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         match name {
             "initialize" => binding.initializing = true,
             "session.open" => {
-                let device = binding.device.as_ref().ok_or(Error::Attachment)?;
+                let device = binding.device.as_ref().ok_or(TransportError::Attachment)?;
                 if outbound.expected_device.as_deref() != Some(device.device.as_str())
                     || outbound.expected_generation != Some(device.generation.get())
                 {
-                    return Err(Error::Attachment);
+                    return Err(TransportError::Attachment);
                 }
                 for method in &outbound.required_methods {
                     device.methods.require(method)?;
@@ -950,7 +959,7 @@ impl Client {
                 binding.opening += 1;
             }
             "session.attach" => {
-                let session = session.ok_or(Error::Attachment)?;
+                let session = session.ok_or(TransportError::Attachment)?;
                 binding.switching.insert(session.id.clone());
             }
             _ => (),
@@ -983,8 +992,8 @@ impl Client {
     fn settle(
         &self,
         context: Lifecycle,
-        response: Result<Response, Error>,
-    ) -> Result<Value, Error> {
+        response: Result<Response, TransportError>,
+    ) -> Result<Value, TransportError> {
         let Lifecycle {
             name,
             session,
@@ -1034,13 +1043,13 @@ impl Client {
                     .as_ref()
                     .is_some_and(|expected| expected != &descriptor.device)
                 {
-                    return Err(Error::InvalidResponse(ProtocolError::Payload));
+                    return Err(TransportError::InvalidResponse(ProtocolError::Payload));
                 }
                 self.0
                     .limits
                     .intersect(descriptor.limits)
                     .initial()
-                    .map_err(Error::InvalidResponse)?;
+                    .map_err(TransportError::InvalidResponse)?;
                 binding.device = Some(descriptor);
             }
             "session.open" | "session.attach" => {
@@ -1069,13 +1078,16 @@ impl Client {
         session: Option<&Session>,
         required_methods: &[String],
         value: &Value,
-    ) -> Result<(), Error> {
+    ) -> Result<(), TransportError> {
         let Session {
             id,
             owner_epoch: epoch,
         } = session_from(value)?;
         let descriptor = Descriptor::parse(&value["descriptor"], binding.managed.is_some())?;
-        let device = binding.device.as_ref().ok_or(Error::Disconnected)?;
+        let device = binding
+            .device
+            .as_ref()
+            .ok_or(TransportError::Disconnected)?;
         if descriptor.device != device.device
             || descriptor.generation != device.generation
             || session.is_some_and(|expected| expected.id != id || expected.owner_epoch != epoch)
@@ -1084,7 +1096,7 @@ impl Client {
                 && (binding.sessions.contains_key(&id)
                     || binding.fenced_sessions.iter().any(|fenced| fenced.id == id))
         {
-            return Err(Error::Disconnected);
+            return Err(TransportError::Disconnected);
         }
         let effective = device.methods.intersect(&descriptor.methods);
         // Managed policy and readiness checks run after routing binds the identity.
@@ -1094,7 +1106,9 @@ impl Client {
             .filter(|_| binding.managed.is_none())
         {
             if effective.require(method).is_err() {
-                return Err(Error::InvalidResponse(ProtocolError::UnsupportedMethod));
+                return Err(TransportError::InvalidResponse(
+                    ProtocolError::UnsupportedMethod,
+                ));
             }
         }
         record_resource(
@@ -1126,14 +1140,14 @@ impl Client {
         direction: Direction,
         live: bool,
         managed: bool,
-    ) -> Result<TransferOptions, Error> {
+    ) -> Result<TransferOptions, TransportError> {
         let binding = self.0.binding.lock().expect("EIP binding lock");
         if managed != binding.managed.is_some() {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
-        let device = binding.device.as_ref().ok_or(Error::Attachment)?;
+        let device = binding.device.as_ref().ok_or(TransportError::Attachment)?;
         if binding.switching.contains(&session.id) {
-            return Err(Error::Busy);
+            return Err(TransportError::Busy);
         }
         let bound = binding
             .sessions
@@ -1143,7 +1157,7 @@ impl Client {
                     && bound.active.load(Ordering::Acquire)
                     && (!managed || bound.ready)
             })
-            .ok_or(Error::Attachment)?;
+            .ok_or(TransportError::Attachment)?;
         let limits = self
             .0
             .limits
@@ -1154,14 +1168,14 @@ impl Client {
             frame_limit: limits.frame,
         }
         .options(&session.id, handle, direction, live)
-        .map_err(|_| Error::Attachment)
+        .map_err(|_| TransportError::Attachment)
     }
 
     fn reader_source(
         &self,
         session: &Session,
         options: &TransferOptions,
-    ) -> Result<&'static str, Error> {
+    ) -> Result<&'static str, TransportError> {
         self.0
             .binding
             .lock()
@@ -1176,7 +1190,7 @@ impl Client {
                 (method.transfer == Some((TransferAction::Open, Direction::ServerToClient)))
                     .then_some(issued.source)
             })
-            .ok_or(Error::Attachment)
+            .ok_or(TransportError::Attachment)
     }
 
     pub(crate) async fn discard_reader(
@@ -1184,7 +1198,7 @@ impl Client {
         session: &Session,
         handle: &str,
         methods: &Capabilities,
-    ) -> Result<(), Error> {
+    ) -> Result<(), TransportError> {
         let mut options =
             self.transfer_options(session, handle, Direction::ServerToClient, false, true)?;
         let source = self.reader_source(session, &options)?;
@@ -1194,7 +1208,7 @@ impl Client {
         // A typed finite close requires EOF and must not be used to accept partial bytes.
         tokio::time::timeout(self.0.deadline, self.0.carrier.discard_unclaimed(options))
             .await
-            .map_err(|_| Error::CleanupUnconfirmed)?
+            .map_err(|_| TransportError::CleanupUnconfirmed)?
     }
 
     /// # Errors
@@ -1204,7 +1218,7 @@ impl Client {
         session: &Session,
         handle: &str,
         kind: ReaderKind,
-    ) -> Result<Reader, Error> {
+    ) -> Result<Reader, TransportError> {
         self.reader(session, handle, kind, None, false).await
     }
 
@@ -1215,9 +1229,9 @@ impl Client {
         kind: ReaderKind,
         owner: Option<&crate::session::ReadySession>,
         claimed: bool,
-    ) -> Result<Reader, Error> {
+    ) -> Result<Reader, TransportError> {
         let parser = if let ReaderKind::Screen { max_dimension } = kind {
-            Some(esf1::Parser::new(max_dimension).map_err(|_| Error::Attachment)?)
+            Some(esf1::Parser::new(max_dimension).map_err(|_| TransportError::Attachment)?)
         } else {
             None
         };
@@ -1231,11 +1245,11 @@ impl Client {
         if !options.fits_data()
             || owner.is_some() && self.reader_source(session, &options)? != kind.open_method()
         {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options, claimed))
             .await
-            .map_err(|_| Error::Disconnected)??;
+            .map_err(|_| TransportError::Disconnected)??;
         Ok(Reader {
             data,
             client: self.clone(),
@@ -1253,7 +1267,11 @@ impl Client {
 
     /// # Errors
     /// Rejects an uninitialized attachment, stale Session, exhausted capacity or failed writer attachment.
-    pub async fn open_writer(&self, session: &Session, handle: &str) -> Result<Writer, Error> {
+    pub async fn open_writer(
+        &self,
+        session: &Session,
+        handle: &str,
+    ) -> Result<Writer, TransportError> {
         self.writer(session, handle, None).await
     }
 
@@ -1262,7 +1280,7 @@ impl Client {
         session: &Session,
         handle: &str,
         owner: Option<&crate::session::ReadySession>,
-    ) -> Result<Writer, Error> {
+    ) -> Result<Writer, TransportError> {
         let options = self.transfer_options(
             session,
             handle,
@@ -1271,12 +1289,12 @@ impl Client {
             owner.is_some(),
         )?;
         if !options.fits_data() {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         let chunk_limit = options.limit - options.selectors.overhead();
         let data = tokio::time::timeout(self.0.deadline, self.0.carrier.open(options, false))
             .await
-            .map_err(|_| Error::Disconnected)??;
+            .map_err(|_| TransportError::Disconnected)??;
         Ok(Writer {
             data,
             client: self.clone(),
@@ -1314,17 +1332,17 @@ impl Lifecycle {
     }
 }
 
-pub(crate) fn session_from(value: &Value) -> Result<Session, Error> {
+pub(crate) fn session_from(value: &Value) -> Result<Session, TransportError> {
     let descriptor = &value["descriptor"];
     let id = descriptor["session_id"]
         .as_str()
-        .ok_or(Error::InvalidResponse(ProtocolError::Payload))?;
+        .ok_or(TransportError::InvalidResponse(ProtocolError::Payload))?;
     let owner_epoch = descriptor["owner_epoch"]
         .as_u64()
         .and_then(NonZeroU64::new)
-        .ok_or(Error::InvalidResponse(ProtocolError::Payload))?;
+        .ok_or(TransportError::InvalidResponse(ProtocolError::Payload))?;
     Ok(Session {
-        id: SessionId::new(id).map_err(Error::InvalidResponse)?,
+        id: SessionId::new(id).map_err(TransportError::InvalidResponse)?,
         owner_epoch,
     })
 }
@@ -1351,9 +1369,12 @@ enum Acquired {
     Transfer(TransferOptions),
 }
 
-fn record_resource<T: PartialEq>(history: &mut VecDeque<T>, resource: T) -> Result<(), Error> {
+fn record_resource<T: PartialEq>(
+    history: &mut VecDeque<T>,
+    resource: T,
+) -> Result<(), TransportError> {
     if history.contains(&resource) {
-        return Err(Error::InvalidResponse(ProtocolError::Payload));
+        return Err(TransportError::InvalidResponse(ProtocolError::Payload));
     }
     if history.len() == RESOURCE_HISTORY {
         history.pop_front();
@@ -1393,10 +1414,10 @@ impl Drop for Unclaimed {
     }
 }
 
-fn result(response: Result<Response, Error>) -> Result<Value, Error> {
+fn result(response: Result<Response, TransportError>) -> Result<Value, TransportError> {
     match response? {
         Response::Result(value) => Ok(value),
-        Response::Error(error) => Err(Error::Remote(error)),
+        Response::Error(error) => Err(TransportError::Remote(error)),
     }
 }
 
@@ -1444,9 +1465,9 @@ pub struct Reader {
 impl Reader {
     /// # Errors
     /// Rejects live readers and invalid or failed finite deliveries.
-    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, Error> {
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
         if self.parser.is_some() {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         if self.ended {
             return Ok(None);
@@ -1458,7 +1479,7 @@ impl Reader {
         self.total = self
             .total
             .checked_add(bytes.len() as u64)
-            .ok_or(Error::Integrity)?;
+            .ok_or(TransportError::Integrity)?;
         self.hash.update(&bytes);
         self.data.consumed()?;
         Ok(Some(bytes))
@@ -1466,20 +1487,20 @@ impl Reader {
 
     /// # Errors
     /// Rejects malformed screen records and partial streams, or use on a finite reader.
-    pub async fn next_frame(&mut self) -> Result<Option<ScreenFrame>, Error> {
+    pub async fn next_frame(&mut self) -> Result<Option<ScreenFrame>, TransportError> {
         if !self.data.active() {
             self.parser = None;
             self.pending = Bytes::new();
-            return Err(Error::Disconnected);
+            return Err(TransportError::Disconnected);
         }
-        let parser = self.parser.as_mut().ok_or(Error::Attachment)?;
+        let parser = self.parser.as_mut().ok_or(TransportError::Attachment)?;
         if self.ended {
             return Ok(None);
         }
         loop {
             if self.pending.is_empty() {
                 let Some(next) = self.data.next().await? else {
-                    parser.finish().map_err(|_| Error::Transfer)?;
+                    parser.finish().map_err(|_| TransportError::Transfer)?;
                     self.ended = true;
                     return Ok(None);
                 };
@@ -1495,7 +1516,7 @@ impl Reader {
                 }
             } else {
                 let _ = tokio::time::timeout(self.client.0.deadline, self.data.abandon()).await;
-                return Err(Error::Transfer);
+                return Err(TransportError::Transfer);
             }
         }
     }
@@ -1504,9 +1525,9 @@ impl Reader {
     ///
     /// # Errors
     /// Rejects undrained finite delivery, a failed close, or a byte-count/digest mismatch.
-    pub async fn close(mut self, operation: &OperationId) -> Result<(), Error> {
+    pub async fn close(mut self, operation: &OperationId) -> Result<(), TransportError> {
         if self.parser.is_none() && !self.ended {
-            return Err(Error::Transfer);
+            return Err(TransportError::Transfer);
         }
         let method = self.kind.close_method();
         let value = self
@@ -1522,7 +1543,7 @@ impl Reader {
             .await?;
         if self.parser.is_some() {
             if value["closed"] != true {
-                return Err(Error::CleanupUnconfirmed);
+                return Err(TransportError::CleanupUnconfirmed);
             }
             self.data.finish();
             return Ok(());
@@ -1536,17 +1557,17 @@ impl Reader {
             || completion["digest"]["value"] != digest
             || matches!(self.kind, ReaderKind::Observation { size_bytes } | ReaderKind::Zoom { size_bytes } if size_bytes != self.total)
         {
-            return Err(Error::Integrity);
+            return Err(TransportError::Integrity);
         }
         Ok(())
     }
 
     /// # Errors
     /// Reports a transfer whose cancellation or cleanup could not be confirmed.
-    pub async fn abandon(mut self) -> Result<(), Error> {
+    pub async fn abandon(mut self) -> Result<(), TransportError> {
         tokio::time::timeout(self.client.0.deadline, self.data.abandon())
             .await
-            .map_err(|_| Error::CleanupUnconfirmed)?
+            .map_err(|_| TransportError::CleanupUnconfirmed)?
     }
 }
 
@@ -1569,14 +1590,14 @@ impl Writer {
 
     /// # Errors
     /// Rejects invalid chunks and failed deliveries. Drop or abandon a failed writer.
-    pub async fn send(&mut self, bytes: Bytes) -> Result<(), Error> {
+    pub async fn send(&mut self, bytes: Bytes) -> Result<(), TransportError> {
         if bytes.is_empty() || bytes.len() > self.chunk_limit {
-            return Err(Error::Local(ProtocolError::TooLarge));
+            return Err(TransportError::Local(ProtocolError::TooLarge));
         }
         let total = self
             .total
             .checked_add(bytes.len() as u64)
-            .ok_or(Error::Integrity)?;
+            .ok_or(TransportError::Integrity)?;
         self.data.send(bytes.clone()).await?;
         self.hash.update(bytes);
         self.total = total;
@@ -1585,27 +1606,27 @@ impl Writer {
 
     /// # Errors
     /// Reports an unconfirmed or failed seal. Successful sealing never publishes the destination.
-    pub async fn seal(mut self) -> Result<SealedWriter, Error> {
+    pub async fn seal(mut self) -> Result<SealedWriter, TransportError> {
         match tokio::time::timeout(self.client.0.deadline, self.data.seal()).await {
             Ok(Ok(())) => Ok(SealedWriter(self)),
             result if self.owner.is_some() => {
                 self.abandon().await?;
                 Err(result
-                    .unwrap_or(Err(Error::Disconnected))
+                    .unwrap_or(Err(TransportError::Disconnected))
                     .expect_err("failed seal"))
             }
             result => Err(result
-                .unwrap_or(Err(Error::Disconnected))
+                .unwrap_or(Err(TransportError::Disconnected))
                 .expect_err("failed seal")),
         }
     }
 
     /// # Errors
     /// Reports a transfer whose cleanup could not be confirmed.
-    pub async fn abandon(mut self) -> Result<(), Error> {
+    pub async fn abandon(mut self) -> Result<(), TransportError> {
         tokio::time::timeout(self.client.0.deadline, self.data.abandon())
             .await
-            .map_err(|_| Error::CleanupUnconfirmed)?
+            .map_err(|_| TransportError::CleanupUnconfirmed)?
     }
 }
 
@@ -1620,7 +1641,7 @@ impl SealedWriter {
 
     /// # Errors
     /// Rejects malformed commit operands before publication.
-    pub fn request_digest(&self, operation: &OperationId) -> Result<String, Error> {
+    pub fn request_digest(&self, operation: &OperationId) -> Result<String, TransportError> {
         Ok(crate::protocol::request_digest(
             "file.commit_writer",
             self.params(operation),
@@ -1631,7 +1652,7 @@ impl SealedWriter {
     ///
     /// # Errors
     /// Reports call rejection or an unknown effect; RESET cannot cancel an accepted commit.
-    pub async fn commit(mut self, operation: &OperationId) -> Result<Value, Error> {
+    pub async fn commit(mut self, operation: &OperationId) -> Result<Value, TransportError> {
         let params = self.params(operation);
         let value = self
             .0
@@ -1650,17 +1671,17 @@ impl SealedWriter {
             || value["transfer_digest"] != params["transfer_digest"]
         {
             let receipt = serde_json::from_value(value["receipt"].clone())
-                .map_err(|_| Error::InvalidResponse(ProtocolError::Payload))?;
-            return Err(Error::CommitIntegrity(Box::new(receipt)));
+                .map_err(|_| TransportError::InvalidResponse(ProtocolError::Payload))?;
+            return Err(TransportError::CommitIntegrity(Box::new(receipt)));
         }
         Ok(value)
     }
 
     /// # Errors
     /// Reports a candidate whose cleanup could not be confirmed.
-    pub async fn abandon(mut self) -> Result<(), Error> {
+    pub async fn abandon(mut self) -> Result<(), TransportError> {
         tokio::time::timeout(self.0.client.0.deadline, self.0.data.abandon())
             .await
-            .map_err(|_| Error::CleanupUnconfirmed)?
+            .map_err(|_| TransportError::CleanupUnconfirmed)?
     }
 }

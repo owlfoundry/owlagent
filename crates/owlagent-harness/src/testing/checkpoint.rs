@@ -4,10 +4,10 @@ use std::{
 };
 
 use bytes::Bytes;
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BatchId, BlobRef, Content, CutId, HistoryScope, InputKey, ResponseId, SafeFailure,
 };
-use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError, StoreFuture,
     reference::InMemoryStateBlobStore,
@@ -564,7 +564,7 @@ impl TestCheckpoints {
 }
 
 impl BoundarySink for TestCheckpoints {
-    fn claim_withdrawal(&self, candidate: &WithdrawalCandidate) -> ModelFuture<'_, Publication> {
+    fn claim_withdrawal(&self, candidate: &WithdrawalCandidate) -> BoxFuture<'_, Publication> {
         let cut = candidate.cut().clone();
         let proof = candidate.proof().clone();
         Box::pin(async move {
@@ -671,7 +671,7 @@ impl BoundarySink for TestCheckpoints {
     fn verify_deferred<'a>(
         &'a self,
         entry: DeferredVerification<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let valid = match &entry.feedback.feedback {
                 DeferredFeedback::Approval(ApprovalDecision::Approve { decision_ref, .. }) => {
@@ -695,7 +695,7 @@ impl BoundarySink for TestCheckpoints {
     fn deferred_replay<'a>(
         &'a self,
         entry: DeferredVerification<'a>,
-    ) -> ModelFuture<'a, ReplayEligibility> {
+    ) -> BoxFuture<'a, ReplayEligibility> {
         let eligibility = self
             .transaction()
             .replay
@@ -714,7 +714,7 @@ impl BoundarySink for TestCheckpoints {
                 .is_some_and(|head| head.writer.writer_run == entry.identity.run_id)
     }
 
-    fn publish(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+    fn publish(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
         Box::pin(async move {
             let fault = {
                 let mut tx = self.transaction();
@@ -795,7 +795,7 @@ impl BoundarySink for TestCheckpoints {
         })
     }
 
-    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
         Box::pin(async move {
             let tx = self.transaction();
             if let Some((prior, receipt)) = tx.retained.get(cut.cut_id())

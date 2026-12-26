@@ -2,13 +2,13 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CanonicalHistory, Content, ContinuationSource, ErrorKind, Message, RequestPart, ResponsePart,
     SafeFailure, UsageAccumulatorState,
 };
 use owlagent_model::{
-    DispatchEvidence, GenerationEvidence, ModelFuture, PrimaryFailureCause, PrimaryFailureKind,
-    Rejection,
+    DispatchEvidence, GenerationEvidence, PrimaryFailureCause, PrimaryFailureKind, Rejection,
 };
 
 use super::{
@@ -23,12 +23,12 @@ pub type VerifyModelRecovery = Arc<
     dyn for<'a> Fn(
             &'a RunIdentity,
             &'a GenerationEvidence,
-        ) -> ModelFuture<'a, Result<(), SafeFailure>>
+        ) -> BoxFuture<'a, Result<(), SafeFailure>>
         + Send
         + Sync,
 >;
 pub type ModelContinuationFactory = Arc<
-    dyn Fn(ModelRecoveryContext) -> ModelFuture<'static, Result<Vec<Content>, SafeFailure>>
+    dyn Fn(ModelRecoveryContext) -> BoxFuture<'static, Result<Vec<Content>, SafeFailure>>
         + Send
         + Sync,
 >;

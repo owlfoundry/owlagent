@@ -83,7 +83,7 @@ impl ModelCostPolicy {
     }
 }
 
-/// Declares the same reserved policy as `AgentBuilder::cost_policy`.
+/// Declares the same reserved policy as `AgentBuilder::pricing`.
 pub struct ModelCostCapability {
     id: CapabilityId,
     policy: ModelCostPolicy,

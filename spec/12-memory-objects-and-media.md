@@ -150,7 +150,7 @@ control characters. Frontmatter is a mapping; only `description` is interpreted,
 characters. Lowering a write limit preserves readable existing files; mark clipped views as
 truncated.
 
-`DirectoryFileStore` exposes content-based versions, rejects symlinks, serializes publication
+`LocalDirFileStore` exposes content-based versions, rejects symlinks, serializes publication
 across processes and makes each mutation atomic. A listing-digest cursor can request full
 resync on change. Stores without native search use bounded listing and reads.
 

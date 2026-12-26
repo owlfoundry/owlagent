@@ -4,6 +4,7 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BatchId, CallKey, CallReply, EffectDisposition, FrontierEvidence, ObjectRef, PendingSlotKind,
     ResponseId, RetryPromptSource, TerminalEffectOutcome, ToolReturnPart, validate_history,
@@ -15,20 +16,19 @@ use owlagent_harness::{
         RestoreRequest,
     },
     run::{
-        AgentContext, AttemptFacts, HarnessObservation, HarnessRunEvent, HostConfiguration,
-        RunBindings, RunMode, StepFacts,
+        AgentContext, AttemptFacts, HostConfiguration, RunBindings, RunEvent, RunMode,
+        RunObservation, StepFacts,
     },
     testing::{AdmitFault, CutFault, ExecutionEvent, GateFault},
     tools::{
-        ApprovalDecision, ClientTool, ClientTools, ClientToolsInput, CloseStatus, DeferWhen,
-        DeferredFeedback, DeferredToolResume, EffectEvidence, EffectGate, EffectIntent,
+        ApprovalDecision, ClientTool, ClientToolsCapability, ClientToolsInput, CloseStatus,
+        DeferWhen, DeferredFeedback, DeferredToolResume, EffectEvidence, EffectGate, EffectIntent,
         EffectOwner, ExecutionControl, ExecutionStatus, ExternalContract, ExternalDelivery,
         ExternalResult, OrderingPolicy, ReplayEligibility, RetainedResult, ReviewAction,
         ReviewPolicy, ReviewRule, ThreadOrdering, ToolExecutionRuntime, ToolOverride,
-        ToolPermissions, ToolPresentation, ToolReviewer, Toolset, UserInteraction,
+        ToolPermissions, ToolPresentation, ToolReviewer, Toolset, UserInteractionCapability,
     },
 };
-use owlagent_model::ModelFuture;
 use time::Duration;
 
 use super::{feedback::reverse_feedback as feedback, *};
@@ -68,14 +68,14 @@ pub(super) fn successor(host: &TestHost, cut: &CheckpointCandidate) -> RunBindin
         .with_thread_ordering(new_ordering(cut))
 }
 
-fn failed(result: &HarnessRunResult<String>) -> &str {
+fn failed(result: &RunResult<String>) -> &str {
     let RunDisposition::Failed(error) = result.outcome.disposition() else {
         panic!("expected failure, got {:?}", result.outcome.disposition());
     };
     &error.code
 }
 
-pub(super) fn head(host: &TestHost, result: &HarnessRunResult<String>) -> Arc<CheckpointCandidate> {
+pub(super) fn head(host: &TestHost, result: &RunResult<String>) -> Arc<CheckpointCandidate> {
     host.checkpoints()
         .head(&result.outcome.identity().history)
         .unwrap()
@@ -143,7 +143,7 @@ fn turn(calls: &[(&str, Value)], output: bool) -> Vec<Step> {
     steps
 }
 
-async fn issue(agent: &Agent<(), String>, host: &TestHost) -> HarnessRunResult<String> {
+async fn issue(agent: &Agent<(), String>, host: &TestHost) -> RunResult<String> {
     let result = agent
         .run(input())
         .overrides(overrides())
@@ -164,7 +164,7 @@ async fn restore(
     agent: &Agent<(), String>,
     host: &TestHost,
     request: RestoreRequest,
-) -> HarnessRunResult<String> {
+) -> RunResult<String> {
     let bindings = successor(host, &request.cut);
     agent
         .resume(request)
@@ -204,8 +204,8 @@ fn registered_external(name: &str) -> Tool<()> {
     Tool::external(d, result_contract(), ExternalDelivery::Blocking)
 }
 
-fn client(delivery: ExternalDelivery) -> ClientTools {
-    ClientTools::new(
+fn client(delivery: ExternalDelivery) -> ClientToolsCapability {
+    ClientToolsCapability::new(
         vec![ClientTool {
             source: "front".into(),
             name: "client".into(),
@@ -320,7 +320,7 @@ async fn malformed_feedback_has_no_checkpoint_usage_or_execution_side_effects() 
         .output(output_contract())
         .tool(mutate("write", "fixture", false, &calls))
         .tool(registered_external("external"))
-        .capability_arc(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteractionCapability::new()))
         .build()
         .unwrap();
     let execution = Arc::new(TestExecution::default());
@@ -650,7 +650,7 @@ async fn a_typed_tool_attachment_does_not_grant_model_disclosure() {
     };
     let agent = builder()
         .output(OutputContract::text())
-        .tool(Tool::standalone(
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("find_file", json!({"type":"object"})),
             Ok::<_, SafeFailure>,
             None,
@@ -864,7 +864,7 @@ async fn mixed_batch_settles_retained_proxy_external_question_and_outputs_in_ori
         let mut retained = ToolDeclaration::new("retained", json!({"type":"object"}));
         retained.transferable = true;
         retained.release_after = Some(StdDuration::from_secs(1));
-        let pending = Tool::standalone(
+        let pending = Tool::raw_standalone(
             retained,
             Ok::<Value, _>,
             None,
@@ -896,7 +896,7 @@ async fn mixed_batch_settles_retained_proxy_external_question_and_outputs_in_ori
                 &calls,
                 false,
             ))
-            .capability_arc(Arc::new(UserInteraction::new()))
+            .capability_arc(Arc::new(UserInteractionCapability::new()))
             .capability_arc(Arc::new(client(ExternalDelivery::Blocking)))
             .tool_override(
                 "tool/front/client",
@@ -1144,8 +1144,8 @@ async fn cold_takeover_of_original_effect_never_consumes_feedback_or_redispatche
     assert_eq!(recovered.output.as_deref(), Some("original"));
     check_history(&head(&host, &recovered));
     validate_history(
-        &recovered.history.scope,
-        &recovered.history,
+        &recovered.public_history.scope,
+        &recovered.public_history,
         &BTreeSet::new(),
         None,
     )
@@ -1156,10 +1156,16 @@ async fn cold_takeover_of_original_effect_never_consumes_feedback_or_redispatche
     for cut in host.checkpoints().retained() {
         check_history(&roundtrip(&cut));
     }
-    validate_history(&cold.history.scope, &cold.history, &BTreeSet::new(), None).unwrap();
+    validate_history(
+        &cold.public_history.scope,
+        &cold.public_history,
+        &BTreeSet::new(),
+        None,
+    )
+    .unwrap();
     assert!(cold.deferred.is_none());
     assert!(
-        !serde_json::to_string(&cold.history)
+        !serde_json::to_string(&cold.public_history)
             .unwrap()
             .contains("very-private-operand")
     );
@@ -1195,8 +1201,9 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     );
     let host = TestHost::new(model([output_turn("cleared")]))
         .with_execution(Arc::new(TestExecution::default()), false);
-    let with_attachment =
-        |value: ClientToolsInput| fresh(&host).with_input(ClientTools::owner(), value);
+    let with_attachment = |value: ClientToolsInput| {
+        fresh(&host).with_erased_capability_input(ClientToolsCapability::owner(), value)
+    };
     let result = agent
         .run(input())
         .overrides(overrides())
@@ -1218,7 +1225,9 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     );
     let fixed = builder()
         .output(output_contract())
-        .capability_arc(Arc::new(ClientTools::new(vec![], false, |_| None)))
+        .capability_arc(Arc::new(ClientToolsCapability::new(vec![], false, |_| {
+            None
+        })))
         .build()
         .unwrap();
     assert_eq!(
@@ -1232,7 +1241,8 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
         ),
         "client_tools_override_denied"
     );
-    let wrong_type = fresh(&host).with_input(ClientTools::owner(), "not-declarations");
+    let wrong_type = fresh(&host)
+        .with_erased_capability_input(ClientToolsCapability::owner(), "not-declarations");
     assert_eq!(
         failed(
             &agent
@@ -1246,7 +1256,7 @@ async fn capabilities_require_explicit_bindings_and_validate_questions_before_su
     );
     let async_tools = builder()
         .output(output_contract())
-        .capability_arc(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteractionCapability::new()))
         .build()
         .unwrap();
     assert_eq!(
@@ -1311,7 +1321,7 @@ async fn asynchronous_external_admission_survives_close_and_answer_cancel_arbitr
     barrier.ordering = OrderingPolicy::Barrier;
     let agent = builder()
         .output(output_contract())
-        .capability_arc(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteractionCapability::new()))
         .tool(counting_tool(barrier, &calls, true))
         .build()
         .unwrap();
@@ -1459,7 +1469,7 @@ impl Capability for Probe {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
-    fn on_run_enter<'a>(&'a self, _: AgentContext<'a>) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    fn on_run_enter<'a>(&'a self, _: AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.counts[0].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -1467,7 +1477,7 @@ impl Capability for Probe {
         &'a self,
         _: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.counts[1].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -1475,7 +1485,7 @@ impl Capability for Probe {
         &'a self,
         _: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         self.counts[2].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(Vec::new()) })
     }
@@ -1483,7 +1493,7 @@ impl Capability for Probe {
         &'a self,
         _: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.counts[3].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -1491,7 +1501,7 @@ impl Capability for Probe {
         &'a self,
         _: AgentContext<'a>,
         _: &'a AttemptFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.counts[4].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -1525,18 +1535,18 @@ async fn settlement_only_restore_enters_one_step_and_emits_no_primary_attempt() 
     let mut starts = 0;
     while let Some(event) = stream.next().await {
         match event {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::RunStarted,
+            RunEvent::Observation {
+                observation: RunObservation::RunStarted,
                 ..
             } => starts += 1,
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::ModelRequest { .. },
+            RunEvent::Observation {
+                observation: RunObservation::ModelRequest { .. },
                 ..
             } => panic!("settlement invokes no model"),
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Result(event) => {
                 assert_eq!(event.result.output.as_deref(), Some("original"));
             }
-            HarnessRunEvent::Observation { .. } => (),
+            RunEvent::Observation { .. } => (),
         }
     }
     assert_eq!(starts, 1);
@@ -1659,7 +1669,7 @@ async fn typed_approval_includes_effective_defaults_and_bad_input_corrects_witho
         let mut declaration = ToolDeclaration::new("write", json!({"type":"object"}));
         declaration.version = "typed".into();
         declaration.permission = PermissionMode::Ask;
-        let tool = Tool::standalone(
+        let tool = Tool::raw_standalone(
             declaration,
             |value| serde_json::from_value::<Arguments>(value).map_err(|_| failure("decode")),
             None,
@@ -1717,7 +1727,7 @@ async fn typed_approval_includes_effective_defaults_and_bad_input_corrects_witho
 async fn blocking_only_interaction_preserves_multiline_free_text_without_a_runtime() {
     let agent = builder()
         .output(output_contract())
-        .capability_arc(Arc::new(UserInteraction::new().with_async(false)))
+        .capability_arc(Arc::new(UserInteractionCapability::new().with_async(false)))
         .build()
         .unwrap();
     let model = model([turn(
@@ -1777,7 +1787,7 @@ async fn stray_feedback_on_an_ordinary_terminal_cut_never_moves_the_usage_writer
     };
     let invalid = RestoreRequest {
         deferred: Some(DeferredToolResume {
-            scope: first.history.scope.clone(),
+            scope: first.public_history.scope.clone(),
             response_id: ResponseId::new("unexpected"),
             batch_id: BatchId::new("unexpected"),
             entries: vec![],
@@ -1953,7 +1963,7 @@ async fn cold_before_waiting_uses_the_issuing_policy_for_an_ordinary_sibling() {
 }
 
 fn pending_tool(declaration: ToolDeclaration, release: Arc<tokio::sync::Notify>) -> Tool<()> {
-    Tool::standalone(
+    Tool::raw_standalone(
         declaration,
         Ok::<Value, _>,
         None,
@@ -2129,7 +2139,7 @@ async fn ownerless_external_admission_does_not_wait_for_an_existing_thread_barri
         .unwrap();
     let question_agent = builder()
         .output(output_contract())
-        .capability_arc(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteractionCapability::new()))
         .build()
         .unwrap();
     let execution = Arc::new(TestExecution::default());
@@ -2152,7 +2162,7 @@ async fn ownerless_external_admission_does_not_wait_for_an_existing_thread_barri
         StdDuration::from_secs(1),
         question_agent
             .run(input())
-            .host(host.thread_bindings(&first.history.scope).0),
+            .host(host.thread_bindings(&first.public_history.scope).0),
     )
     .await
     .unwrap()
@@ -2178,7 +2188,7 @@ fn concurrently_approved(
     declaration.version = "fixture".into();
     declaration.permission = PermissionMode::Ask;
     declaration.required = required;
-    Tool::standalone(
+    Tool::raw_standalone(
         declaration,
         Ok::<Value, _>,
         None,
@@ -2309,7 +2319,7 @@ async fn review_ask_does_not_authorize_an_unreviewed_typed_default() {
     let mut declaration = ToolDeclaration::new("write", json!({"type":"object"}));
     declaration.version = "fixture".into();
     declaration.permission = PermissionMode::Review;
-    let tool = Tool::standalone(
+    let tool = Tool::raw_standalone(
         declaration,
         {
             let decodes = decodes.clone();
@@ -2329,7 +2339,7 @@ async fn review_ask_does_not_authorize_an_unreviewed_typed_default() {
         },
         |()| Ok(Vec::new()),
     )
-    .review_arguments(Value::clone);
+    .redact_review_args(Value::clone);
     let agent = builder()
         .output(output_contract())
         .tool(tool)
@@ -2601,7 +2611,7 @@ async fn typed_defaults_reclassify_allow_tools_into_ask_or_external_without_loca
         let mut declaration = ToolDeclaration::new("act", json!({"type":"object"}));
         declaration.version = "typed-default".into();
         declaration.permission = PermissionMode::Allow;
-        let tool = Tool::standalone(
+        let tool = Tool::raw_standalone(
             declaration,
             |value| serde_json::from_value::<Defaulted>(value).map_err(|_| failure("decode")),
             None,

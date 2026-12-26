@@ -44,7 +44,7 @@ impl BindContext<'_> {
     pub fn deps<D: Any>(&self) -> Option<&D> {
         self.owner
             .requirements
-            .dependencies
+            .agent_deps
             .then(|| self.live.dependencies.downcast_ref())
             .flatten()
     }
@@ -153,7 +153,7 @@ impl AgentContext<'_> {
     pub fn deps<D: Any>(&self) -> Option<&D> {
         self.owner
             .requirements
-            .dependencies
+            .agent_deps
             .then(|| self.live.dependencies.downcast_ref())
             .flatten()
     }

@@ -5,7 +5,7 @@ description: 用 TestModel 离线运行 Rust 智能体，切换到 OpenAI，再�
 
 # 快速开始
 
-先用固定回复验证程序，再换成真实模型。两种方式都使用进程内的 `LocalHost`，无需单独启动服务。
+先用固定回复验证程序，再换成真实模型。两种方式都使用进程内的 `EmbeddedHost`，无需单独启动服务。
 
 ## 运行第一个智能体
 
@@ -14,7 +14,7 @@ description: 用 TestModel 离线运行 Rust 智能体，切换到 OpenAI，再�
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent --no-default-features --features testing
+cargo add owlagent@0.2 --no-default-features --features testing
 cargo add tokio --features rt,macros
 ```
 
@@ -22,7 +22,7 @@ cargo add tokio --features rt,macros
 
 ```rust
 use owlagent::{
-    Agent, LocalHost, ModelBinding,
+    Agent, EmbeddedHost, ModelBinding,
     model::{EgressPolicy, testing::TestModel},
 };
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use std::sync::Arc;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = TestModel::new()
         .custom_output("Hello from OwlAgent".into());
-    let host = LocalHost::new(ModelBinding::new(
+    let host = EmbeddedHost::new(ModelBinding::new(
         Arc::new(model), EgressPolicy::LocalOnly,
     ));
 
@@ -53,17 +53,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 在另一个 CLI 项目中安装基础版和 Tokio，无需 `testing`。把 `OPENAI_API_KEY` 设置在本地环境中：
 
 ```bash
-cargo add owlagent --no-default-features
+cargo add owlagent@0.2 --no-default-features
 cargo add tokio --features rt,macros
 ```
 
 ```rust
-use owlagent::{Agent, LocalHost, OpenAiResponses};
+use owlagent::{Agent, EmbeddedHost, OpenAiResponses};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = OpenAiResponses::from_env("gpt-5.4")?;
-    let host = LocalHost::new(model.binding());
+    let host = EmbeddedHost::new(model.into_binding());
     let agent = Agent::builder("hello").build()?;
     let prompt = std::env::args().nth(1).ok_or("pass a prompt")?;
     let reply = agent.run(prompt).embedded(host).await?.into_output()?;
@@ -72,9 +72,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-将程序保存到 `src/main.rs`，执行 `cargo run -- "Say hello"`。这会向 OpenAI 官方 HTTPS 端点发送请求，可能产生费用。`binding()` 根据端点生成出站访问策略。也可用 `AnthropicMessages::from_env`（`ANTHROPIC_API_KEY`）或 `GoogleGemini::from_env`（`GEMINI_API_KEY`）。
+将程序保存到 `src/main.rs`，执行 `cargo run -- "Say hello"`。这会向 OpenAI 官方 HTTPS 端点发送请求，可能产生费用。`into_binding()` 根据端点生成出站访问策略。也可用 `AnthropicMessages::from_env`（`ANTHROPIC_API_KEY`）或 `GoogleGenerateContent::from_env`（`GEMINI_API_KEY`）。
 
-`LocalHost` 只自动授权静态注册的本地工具，并拒绝私网模型连接。工具闭包以应用进程的权限运行，请只注册可信代码。参见[类型化工具与结构化输出](./tools-and-connectors)。
+`EmbeddedHost` 只自动授权静态注册的本地工具，并拒绝私网模型连接。工具闭包以应用进程的权限运行，请只注册可信代码。参见[类型化工具与结构化输出](./tools-and-connectors)。
 
 ## 接入自己的宿主
 
@@ -99,4 +99,4 @@ async fn answer(
 }
 ```
 
-`into_output()` 提取已完成的输出。需要处理暂停、取消或失败时，保留 `RunIncomplete` 中的完整结果。参见[宿主运行与恢复](./host-runs)和[架构](./architecture)。
+`into_output()` 提取已完成的输出。需要处理暂停、取消或失败时，保留 `IntoOutputError` 中的完整结果。参见[宿主运行与恢复](./host-runs)和[架构](./architecture)。

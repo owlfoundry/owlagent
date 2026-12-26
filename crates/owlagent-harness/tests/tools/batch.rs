@@ -24,7 +24,7 @@ fn latched(name: &str, ordering: OrderingPolicy, latch: &Arc<Latch>, retain: boo
     declaration.transferable = retain;
     declaration.release_after = retain.then(|| Duration::from_secs(2));
     let latch = latch.clone();
-    Tool::standalone(
+    Tool::raw_standalone(
         declaration,
         Ok::<Value, _>,
         None,
@@ -173,7 +173,10 @@ async fn cold_mixed_before_effect_restore_closes_missing_output_without_replay()
         .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
-    let persisted = host.checkpoints().head(&result.history.scope).unwrap();
+    let persisted = host
+        .checkpoints()
+        .head(&result.public_history.scope)
+        .unwrap();
     assert_eq!(persisted.kind(), BoundaryKind::BeforeEffect);
     assert!(
         matches!(&persisted.state().history_evidence, Some(FrontierEvidence::Interrupted { unanswered, .. }) if unanswered[0].operations.is_empty())
@@ -253,7 +256,10 @@ async fn primary_after_output_retry_survives_checkpoint_round_trip() {
         cancel.cancel();
     });
     let original = original.unwrap();
-    let cut = host.checkpoints().head(&original.history.scope).unwrap();
+    let cut = host
+        .checkpoints()
+        .head(&original.public_history.scope)
+        .unwrap();
     assert!(matches!(
         cut.state().frontier,
         Frontier::ReadyForModel {
@@ -588,7 +594,7 @@ impl owlagent_harness::capability::Capability for ResponseLatch {
         &'a self,
         _: owlagent_harness::run::AgentContext<'a>,
         _: &'a owlagent_harness::run::ModelResponseFacts,
-    ) -> owlagent_model::ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> owlagent_core::BoxFuture<'a, Result<(), SafeFailure>> {
         let wait = self.wait.lock().unwrap().take();
         Box::pin(async move {
             if let Some((arrived, release)) = wait {
@@ -603,7 +609,7 @@ impl owlagent_harness::capability::Capability for ResponseLatch {
         &'a self,
         _: owlagent_harness::run::AgentContext<'a>,
         _: &'a owlagent_harness::run::AttemptFacts,
-    ) -> owlagent_model::ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> owlagent_core::BoxFuture<'a, Result<(), SafeFailure>> {
         self.exits.fetch_add(1, Ordering::SeqCst);
         let exit = self.exit.lock().unwrap().take();
         Box::pin(async move {
@@ -697,7 +703,7 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
         steering::{DeliveryEvidence, HandoffMode, SteeringOptions},
         testing::BlobFault,
     };
-    use owlagent_model::{DispatchError, DispatchFailure, Support, testing::Turn};
+    use owlagent_model::{DispatchDisposition, DispatchError, Support, testing::Turn};
     use owlagent_storage::{
         StoreError,
         state::{PinId, StateBlobStore},
@@ -715,7 +721,7 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
             Turn::Reject(DispatchError {
                 cause: None,
                 failure: Box::new(failure("not_dispatched")),
-                disposition: DispatchFailure::NeverStarted,
+                disposition: DispatchDisposition::NeverStarted,
             }),
         ])
         .with_profile(profile.clone()),
@@ -916,14 +922,14 @@ async fn detached_withdrawal_preserves_neighbor_and_tool_reply_while_removing_me
 async fn accepted_tool_response_resets_primary_recovery_streak() {
     use owlagent_harness::run::ModelRecoveryPolicy;
     use owlagent_model::{
-        DispatchError, DispatchFailure, PrimaryFailureCause, PrimaryFailureKind, testing::Turn,
+        DispatchDisposition, DispatchError, PrimaryFailureCause, PrimaryFailureKind, testing::Turn,
     };
 
     let timeout = || {
         Turn::Reject(DispatchError {
             cause: Some(PrimaryFailureCause::new(PrimaryFailureKind::Timeout)),
             failure: Box::new(failure("timeout")),
-            disposition: DispatchFailure::NeverStarted,
+            disposition: DispatchDisposition::NeverStarted,
         })
     };
     let calls = Arc::new(AtomicUsize::new(0));

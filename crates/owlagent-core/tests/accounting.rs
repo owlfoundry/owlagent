@@ -358,8 +358,8 @@ fn band(rate_input: &str, rate_output: &str) -> PricingBand {
     }
 }
 
-fn catalog(band: PricingBand) -> PricingCatalog {
-    PricingCatalog::new("revision-01".into(), vec![family(vec![tier(vec![band])])])
+fn catalog(band: PricingBand) -> HostTariffCatalog {
+    HostTariffCatalog::new("revision-01".into(), vec![family(vec![tier(vec![band])])])
 }
 
 fn applied(quote: ModelCostQuote) -> (String, CurrencyCode, String) {
@@ -386,7 +386,7 @@ fn catalog_compares_utc_half_open_windows_and_requires_one_matching_family() {
     let tariff = band("1", "0");
     let mut rule = family(vec![tier(vec![tariff])]);
     rule.matcher.route = Some(origin("primary"));
-    let base = PricingCatalog::new("revision-01".into(), vec![rule.clone()]);
+    let base = HostTariffCatalog::new("revision-01".into(), vec![rule.clone()]);
     let mut input = cost_input(&counts(1, 0));
     assert_eq!(applied(evaluate_cost(&base, &input)).0, "1"); // Response timestamp is outside the window.
     input.request_start -= Duration::nanoseconds(1);
@@ -412,12 +412,12 @@ fn catalog_compares_utc_half_open_windows_and_requires_one_matching_family() {
     wide.matcher.route = None;
     assert_eq!(
         declined(evaluate_cost(
-            &PricingCatalog::new("rev".into(), vec![rule.clone(), wide]),
+            &HostTariffCatalog::new("rev".into(), vec![rule.clone(), wide]),
             &input
         )),
         PricingDecline::AmbiguousRuleFamily
     );
-    let preserved: PricingCatalog =
+    let preserved: HostTariffCatalog =
         serde_json::from_value(serde_json::to_value(&base).unwrap()).unwrap();
     assert_eq!(preserved, base);
 }
@@ -468,7 +468,7 @@ fn tier_selection_uses_exact_served_label_then_limited_fallback() {
             bands: vec![standard],
         },
     ];
-    let catalog = PricingCatalog::new("rev".into(), vec![family(tiers)]);
+    let catalog = HostTariffCatalog::new("rev".into(), vec![family(tiers)]);
     let mut input = cost_input(&counts(20, 0));
     for (label, chosen) in [
         (None, "standard"),
@@ -506,7 +506,7 @@ fn inclusive_bands_choose_smallest_finite_ceiling_reject_ties_and_need_input() {
     unbounded.rule_id = "unbounded".into();
     unbounded.max_input_tokens = None;
     let base = band("1", "0");
-    let make = |bands| PricingCatalog::new("rev".into(), vec![family(vec![tier(bands)])]);
+    let make = |bands| HostTariffCatalog::new("rev".into(), vec![family(vec![tier(bands)])]);
     let catalog = make(vec![unbounded, upper, base.clone()]);
     let mut input = cost_input(&counts(100, 0));
     assert_eq!(applied(evaluate_cost(&catalog, &input)).0, "100");

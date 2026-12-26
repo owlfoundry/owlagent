@@ -1,5 +1,6 @@
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde_json::Value;
 
 use super::CapabilityId;
@@ -26,7 +27,7 @@ pub trait PostRunParticipant: Send {
     fn invoke<'a>(
         &'a mut self,
         context: PostRunContext<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>>;
+    ) -> BoxFuture<'a, Result<(), SafeFailure>>;
 }
 
 #[derive(Debug)]

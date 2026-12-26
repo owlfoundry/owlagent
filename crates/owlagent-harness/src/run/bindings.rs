@@ -10,13 +10,14 @@ use std::{
     time::Instant,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CostCatalog, ErrorKind, HistoryScope, ModelCallId, RetryHint, RunId, SafeFailure,
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
-    GenerationBinding, Model, ModelFuture, ModelProfile, ModelRoute, ModelSelector,
-    NewGenerationReason, ProviderFileAuthorizer,
+    GenerationBinding, Model, ModelProfile, ModelRoute, ModelSelector, NewGenerationReason,
+    ProviderFileAuthorizer,
 };
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
 
@@ -34,9 +35,9 @@ use crate::tools::{
     AdmissionKey, EffectGate, EffectTarget, ObjectExport, ThreadOrdering, ToolExecutionRuntime,
     ToolReviewer,
 };
-use crate::usage::{Reporters, UsageDeltaReporter, UsageReporter};
+use crate::usage::{Reporters, UsageDeltaReporter, UsageSnapshotReporter};
 use crate::{
-    capability::{CapabilityId, ObjectStoreCapability, TypedCapabilityInput},
+    capability::{CapabilityId, TypedCapabilityInput, objects},
     composition::DependencyValue,
     failure,
 };
@@ -156,7 +157,7 @@ pub struct RunBindings<'a> {
     pub(crate) file_media_understanding: BTreeMap<MediaKind, FileMediaReader<'a>>,
     pub(crate) media_url_fetcher: Option<Arc<dyn MediaUrlFetcher>>,
     pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
-    pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) generation_admission: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) cost_catalog: Option<Arc<dyn CostCatalog>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
@@ -192,7 +193,10 @@ impl<'a> RunBindings<'a> {
         self,
         runtime: Arc<dyn crate::capability::codeact::CodeActRuntime>,
     ) -> Self {
-        self.with_input(CapabilityId::new(crate::capability::codeact::ID), runtime)
+        self.with_erased_capability_input(
+            CapabilityId::new(crate::capability::codeact::ID),
+            runtime,
+        )
     }
 
     #[cfg(feature = "codeact")]
@@ -228,7 +232,7 @@ impl<'a> RunBindings<'a> {
             file_media_understanding: BTreeMap::new(),
             media_url_fetcher: None,
             native_image_saver: None,
-            model_call_check: None,
+            generation_admission: None,
             cost_catalog: None,
             compaction: None,
             request_context: None,
@@ -322,12 +326,8 @@ impl<'a> RunBindings<'a> {
 
     /// Bind the object-store capability's dedicated store and export catalog.
     #[must_use]
-    pub fn bind_object_store(
-        self,
-        capability: &ObjectStoreCapability,
-        export: ObjectExport,
-    ) -> Self {
-        self.with_owner_object_export(capability.owner().clone(), export)
+    pub fn with_object_store_export(self, export: ObjectExport) -> Self {
+        self.with_owner_object_export(CapabilityId::new(objects::ID), export)
     }
 
     #[must_use]
@@ -341,9 +341,15 @@ impl<'a> RunBindings<'a> {
         self
     }
 
+    /// Bind a mount catalog without retaining the Host controller.
+    #[must_use]
+    pub fn with_mounts(self, catalog: MountCatalog) -> Self {
+        self.bind_mounts(catalog).0
+    }
+
     /// Consume the catalog into one Run and return the separate Host-only controller.
     #[must_use]
-    pub fn with_environment(mut self, catalog: MountCatalog) -> (Self, EnvironmentController) {
+    pub fn bind_mounts(mut self, catalog: MountCatalog) -> (Self, EnvironmentController) {
         let (owner, controller) = catalog.bind();
         self.environment = Some(owner);
         self.borrowed_environment = None;
@@ -387,20 +393,22 @@ impl<'a> RunBindings<'a> {
         self,
         path: impl AsRef<std::path::Path>,
     ) -> crate::environment::Result<Self> {
-        Ok(self
-            .with_environment(crate::environment::direct_local::DirectLocal::workspace(
-                path,
-            )?)
-            .0)
+        Ok(self.with_mounts(
+            crate::environment::direct_local::LocalEnvironmentSource::workspace(path)?,
+        ))
     }
 
     #[must_use]
-    pub fn execution(self, ordering: Arc<ThreadOrdering>, gate: Arc<dyn EffectGate>) -> Self {
+    pub fn with_execution_guards(
+        self,
+        ordering: Arc<ThreadOrdering>,
+        gate: Arc<dyn EffectGate>,
+    ) -> Self {
         self.with_thread_ordering(ordering).with_effect_gate(gate)
     }
 
     #[must_use]
-    pub fn checkpoint(self, binding: super::CheckpointBinding) -> Self {
+    pub fn with_checkpoint(self, binding: super::CheckpointBinding) -> Self {
         self.with_publication_selection(binding.selection)
             .with_checkpoint_compatibility(binding.compatibility)
             .with_boundary_sink(binding.sink)
@@ -533,8 +541,8 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
-    pub fn with_model_call_check(mut self, check: Arc<dyn GenerationAdmission>) -> Self {
-        self.model_call_check = Some(check);
+    pub fn with_generation_admission(mut self, check: Arc<dyn GenerationAdmission>) -> Self {
+        self.generation_admission = Some(check);
         self
     }
 
@@ -545,7 +553,10 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
-    pub fn with_usage_reporter(mut self, reporter: Arc<dyn UsageReporter>) -> Self {
+    pub fn with_usage_snapshot_reporter(
+        mut self,
+        reporter: Arc<dyn UsageSnapshotReporter>,
+    ) -> Self {
         self.reporters.full = Some(reporter);
         self
     }
@@ -557,23 +568,31 @@ impl<'a> RunBindings<'a> {
     ///     capability::file_memory::{FileMemoryCapability, FileMemoryMounts}, run::RunBindings,
     /// };
     /// fn bind_file_memory(bindings: RunBindings<'_>) -> RunBindings<'_> {
-    ///     bindings.bind(&FileMemoryCapability::default(), FileMemoryMounts(Vec::new()))
+    ///     bindings.with_capability_input(&FileMemoryCapability::default(), FileMemoryMounts(Vec::new()))
     /// }
     /// ```
     ///
     /// ```compile_fail
     /// use owlagent_harness::{capability::file_memory::FileMemoryCapability, run::RunBindings};
     /// fn wrong(bindings: RunBindings<'_>, capability: &FileMemoryCapability) {
-    ///     let _ = bindings.bind(capability, "not file memory mounts");
+    ///     let _ = bindings.with_capability_input(capability, "not file memory mounts");
     /// }
     /// ```
     #[must_use]
-    pub fn bind<C: TypedCapabilityInput>(self, capability: &C, input: C::Input) -> Self {
-        self.with_input(capability.id().clone(), input)
+    pub fn with_capability_input<C: TypedCapabilityInput>(
+        self,
+        capability: &C,
+        input: C::Input,
+    ) -> Self {
+        self.with_erased_capability_input(capability.id().clone(), input)
     }
 
     #[must_use]
-    pub fn with_input(mut self, owner: CapabilityId, input: impl Any + Send + Sync) -> Self {
+    pub fn with_erased_capability_input(
+        mut self,
+        owner: CapabilityId,
+        input: impl Any + Send + Sync,
+    ) -> Self {
         self.resources.entry(owner).or_default().input = Some(Arc::new(input));
         self
     }
@@ -654,7 +673,7 @@ pub(crate) struct LiveRun {
     pub(crate) file_media_understanding: BTreeMap<MediaKind, BoundReader>,
     pub(crate) media_url_fetcher: Option<Arc<dyn MediaUrlFetcher>>,
     pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
-    pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) generation_admission: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
@@ -779,7 +798,7 @@ impl GenerationAdmission for GenerationGate<'_> {
     fn admit(
         &self,
         request: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         Box::pin(async move {
             let run = self.run;
             let deadline = run.configuration.limits().deadline;
@@ -830,7 +849,7 @@ impl GenerationAdmission for GenerationGate<'_> {
                 *admission = AdmissionState::Checking;
             }
             let binding = request.binding.clone();
-            let permit = if let Some(check) = &run.model_call_check {
+            let permit = if let Some(check) = &run.generation_admission {
                 tokio::select! {
                     biased;
                     result = check.admit(request) => match result {
@@ -954,9 +973,9 @@ mod tests {
         let (bindings, _) = TestHost::new(Arc::new(TestModel::new())).bindings();
         let bindings = bindings
             .with_effect_gate(gate.clone())
-            .bind(&selected, 1)
-            .bind(&sibling, 2)
-            .bind(&selected, 3);
+            .with_capability_input(&selected, 1)
+            .with_capability_input(&sibling, 2)
+            .with_capability_input(&selected, 3);
         let input = |capability: &ScopedInput| {
             bindings.resources[capability.id()]
                 .input

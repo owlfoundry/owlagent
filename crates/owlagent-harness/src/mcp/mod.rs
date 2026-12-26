@@ -16,8 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{ErrorKind, PrivateNetworkAccess, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -93,7 +94,7 @@ pub trait McpHost: Send + Sync {
         &'a self,
         run: &'a RunIdentity,
         source: &'a str,
-    ) -> ModelFuture<'a, Result<McpBinding, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<McpBinding, SafeFailure>>;
     fn allows(&self, run: &RunIdentity, binding: &McpIdentity, operation: McpUse<'_>) -> bool;
     fn schema_compiler(&self) -> Option<&dyn SchemaCompiler>;
     fn interactions(&self) -> Option<&dyn InteractionHost> {
@@ -141,7 +142,7 @@ pub struct McpIdentity {
 /// Inject `McpRunInput` as this capability's Host input. Multiple servers are isolated by id.
 pub struct McpRunInput(pub Arc<dyn McpHost>);
 
-pub struct ContextualMcp {
+pub struct McpCapability {
     id: CapabilityId,
     source: String,
     prefix: catalog::ToolPrefix,
@@ -152,7 +153,7 @@ pub struct ContextualMcp {
     objects: bool,
 }
 
-impl ContextualMcp {
+impl McpCapability {
     /// # Errors
     /// Refuses an empty source and a prefix outside 1–20 lowercase ASCII letters.
     pub fn new(source: impl Into<String>, prefix: &str) -> Result<Self, SafeFailure> {
@@ -205,11 +206,11 @@ struct Scratch {
     validators: catalog::Validators,
 }
 
-impl crate::capability::TypedCapabilityInput for ContextualMcp {
+impl crate::capability::TypedCapabilityInput for McpCapability {
     type Input = McpRunInput;
 }
 
-impl Capability for ContextualMcp {
+impl Capability for McpCapability {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
@@ -235,7 +236,7 @@ impl Capability for ContextualMcp {
     fn on_run_enter<'a>(
         &'a self,
         mut context: AgentContext<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let host = context.input::<McpRunInput>().ok_or_else(denied)?.0.clone();
             let server = Server::connect(
@@ -259,7 +260,7 @@ impl Capability for ContextualMcp {
         &'a self,
         mut context: AgentContext<'a>,
         _: &'a RunDisposition,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let server = context
                 .scratch::<Scratch>()
@@ -283,7 +284,7 @@ impl Capability for ContextualMcp {
         &'a self,
         mut context: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             let cancel = context.cancellation().clone();
             let deadline = context.deadline();

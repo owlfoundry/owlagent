@@ -117,7 +117,7 @@ pub struct ModelRequirements {
     pub default: Option<ModelSelector>,
     pub allowed_overrides: BTreeSet<ModelSelector>,
     pub profile_limits: ModelProfileOverride,
-    pub require_model_call_check: bool,
+    pub require_generation_admission: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -140,7 +140,7 @@ pub struct HostConfiguration {
     pub limits: RunLimits,
     pub mode: RunMode,
     pub deferred_tools_supported: bool,
-    pub require_model_call_check: bool,
+    pub require_generation_admission: bool,
     pub require_usage_reporting: bool,
     pub required_boundaries: BTreeSet<BoundaryKind>,
     pub checkpoint_blobs: CheckpointBlobs,
@@ -161,7 +161,7 @@ pub struct RunConfiguration {
     limits: RunLimits,
     mode: RunMode,
     deferred_tools: bool,
-    require_model_call_check: bool,
+    require_generation_admission: bool,
     require_usage_reporting: bool,
     required_boundaries: BTreeSet<BoundaryKind>,
     pub(crate) checkpoint_blobs: CheckpointBlobs,
@@ -204,8 +204,8 @@ impl RunConfiguration {
     }
 
     #[must_use]
-    pub fn requires_model_call_check(&self) -> bool {
-        self.require_model_call_check
+    pub fn requires_generation_admission(&self) -> bool {
+        self.require_generation_admission
     }
 
     #[must_use]
@@ -315,9 +315,9 @@ impl RunConfiguration {
             limits,
             mode: host.mode,
             deferred_tools,
-            require_model_call_check: models.require_model_call_check
-                || host.require_model_call_check
-                || parent.is_some_and(Self::requires_model_call_check),
+            require_generation_admission: models.require_generation_admission
+                || host.require_generation_admission
+                || parent.is_some_and(Self::requires_generation_admission),
         })
     }
 }

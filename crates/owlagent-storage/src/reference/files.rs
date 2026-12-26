@@ -379,12 +379,12 @@ impl FileMemoryStore for InMemoryFileStore {
 
 /// A Host-private tree on a local filesystem, shared by cooperating handles/processes.
 /// The owner lock covers one synchronous worker transaction, not the lifetime of the handle.
-pub struct DirectoryFileStore {
+pub struct LocalDirFileStore {
     worker: Worker<PathBuf>,
     write_bytes: usize,
 }
 
-impl DirectoryFileStore {
+impl LocalDirFileStore {
     /// Open a tree under a Host-selected scope. `write_bytes` does not limit existing reads.
     ///
     /// # Errors
@@ -432,7 +432,7 @@ impl DirectoryFileStore {
     }
 }
 
-impl FileMemoryStore for DirectoryFileStore {
+impl FileMemoryStore for LocalDirFileStore {
     fn egress(&self) -> MemoryEgress {
         MemoryEgress::LocalOnly
     }
@@ -482,7 +482,7 @@ mod tests {
         const CASE: &str =
             "reference::files::tests::interrupted_publication_reaps_payload_and_staging";
         if let Some(root) = std::env::var_os("OWL_FILE_MEMORY_CRASH_ROOT") {
-            let store = DirectoryFileStore::open(PathBuf::from(root), "crash", DEFAULT_WRITE_BYTES)
+            let store = LocalDirFileStore::open(PathBuf::from(root), "crash", DEFAULT_WRITE_BYTES)
                 .await
                 .unwrap();
             store
@@ -512,7 +512,7 @@ mod tests {
         assert_eq!(status.code(), Some(INJECTED_EXIT_CODE));
         let path = Directory::namespace(root.path(), "file-memory", "crash").unwrap();
         assert_eq!(std::fs::read_dir(path.join("payloads")).unwrap().count(), 1);
-        let store = DirectoryFileStore::open(root.path(), "crash", DEFAULT_WRITE_BYTES)
+        let store = LocalDirFileStore::open(root.path(), "crash", DEFAULT_WRITE_BYTES)
             .await
             .unwrap();
         assert_eq!(store.list().await.unwrap(), []);

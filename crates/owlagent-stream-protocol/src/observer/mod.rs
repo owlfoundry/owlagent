@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use owlagent_core::{CallKey, ContributionKey, ModelUsageRecord, RunId, ThreadId, UsageId};
 use owlagent_harness::run::{
-    EventHeader, HarnessObservation, HarnessRunEvent, ModelPartKey, PublicCall, PublicPartKind,
+    EventHeader, ModelPartKey, PublicCall, PublicPartKind, RunEvent, RunObservation,
 };
 use serde_json::{Value, json};
 
@@ -125,13 +125,9 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Convert one Harness Thread/Run, excluding inline child sources.
-pub struct HarnessAguiObserver {
-    inner: HarnessAguiStreamObserver,
-}
-
-/// Convert a root Run and its inline descendants in root production order.
-pub struct HarnessAguiStreamObserver {
+/// Project the selected scope of a Harness stream into AG-UI observations.
+pub struct AguiObserver {
+    include_children: bool,
     thread: ThreadId,
     run: RunId,
     last: u64,
@@ -155,62 +151,22 @@ pub struct HarnessAguiStreamObserver {
     processor: Box<dyn AguiEventProcessor + Send + Sync>,
 }
 
-impl HarnessAguiObserver {
+impl AguiObserver {
+    /// Observe a single Run, rejecting inline child observations.
     #[must_use]
-    pub fn new(thread: ThreadId, run: RunId) -> Self {
+    pub fn single_run(thread: ThreadId, run: RunId) -> Self {
+        Self::new(thread, run, false)
+    }
+
+    /// Observe a root Run and its inline descendants in root production order.
+    #[must_use]
+    pub fn run_tree(thread: ThreadId, run: RunId) -> Self {
+        Self::new(thread, run, true)
+    }
+
+    fn new(thread: ThreadId, run: RunId, include_children: bool) -> Self {
         Self {
-            inner: HarnessAguiStreamObserver::new(thread, run),
-        }
-    }
-
-    #[must_use]
-    pub fn with_processor(
-        mut self,
-        processor: impl AguiEventProcessor + Send + Sync + 'static,
-    ) -> Self {
-        self.inner = self.inner.with_processor(processor);
-        self
-    }
-
-    /// Supply the trusted, unanswered call associations for this audience's prior delivery.
-    ///
-    /// # Errors
-    /// Rejects foreign, duplicate or malformed associations and reconfiguration after start.
-    pub fn with_prior_calls(
-        mut self,
-        calls: impl IntoIterator<Item = CallAssociation>,
-    ) -> Result<Self, Error> {
-        self.inner = self.inner.with_prior_calls(calls)?;
-        Ok(self)
-    }
-
-    /// # Errors
-    /// Rejects foreign, child, out-of-order or unprojectable observations atomically.
-    pub fn observe<O>(&mut self, item: &HarnessRunEvent<O>) -> Result<ObservationBatch, Error> {
-        self.inner.observe_item(item, false)
-    }
-
-    /// # Errors
-    /// Returns truncation if no root terminal was delivered.
-    pub fn finish(&self) -> Result<(), StreamError> {
-        self.inner.finish()
-    }
-
-    #[must_use]
-    pub fn source_call(&self, id: &str) -> Option<&ScopedCall> {
-        self.inner.source_call(id)
-    }
-
-    #[must_use]
-    pub fn projected_call(&self, source: &ScopedCall) -> Option<&str> {
-        self.inner.projected_call(source)
-    }
-}
-
-impl HarnessAguiStreamObserver {
-    #[must_use]
-    pub fn new(thread: ThreadId, run: RunId) -> Self {
-        Self {
+            include_children,
             thread,
             run,
             last: 0,
@@ -303,14 +259,6 @@ impl HarnessAguiStreamObserver {
             .map(|item| item.id.as_str())
     }
 
-    /// Ordered, immutable correlation from successful publication is maintained even after a child terminates.
-    ///
-    /// # Errors
-    /// Rejects foreign, out-of-order or unprojectable observations atomically.
-    pub fn observe<O>(&mut self, item: &HarnessRunEvent<O>) -> Result<ObservationBatch, Error> {
-        self.observe_item(item, true)
-    }
-
     /// # Errors
     /// Reports truncation unless the root terminal was delivered.
     pub fn finish(&self) -> Result<(), StreamError> {
@@ -321,14 +269,14 @@ impl HarnessAguiStreamObserver {
         }
     }
 
-    fn observe_item<O>(
-        &mut self,
-        item: &HarnessRunEvent<O>,
-        children: bool,
-    ) -> Result<ObservationBatch, Error> {
+    /// Ordered, immutable correlation from successful publication is maintained even after a child terminates.
+    ///
+    /// # Errors
+    /// Rejects observations outside the selected scope, out of order, or not projectable.
+    pub fn observe<O>(&mut self, item: &RunEvent<O>) -> Result<ObservationBatch, Error> {
         let header = match item {
-            HarnessRunEvent::Observation { header, .. } => header,
-            HarnessRunEvent::Result(event) => &event.header,
+            RunEvent::Observation { header, .. } => header,
+            RunEvent::Result(event) => &event.header,
         };
         if self.finished
             || header.thread_id != self.thread
@@ -342,7 +290,7 @@ impl HarnessAguiStreamObserver {
         let prior = (self.next, self.started, self.finished);
         let source = Source::new(header, None)?;
         let result = self
-            .convert_item(item, children, &source)
+            .convert_item(item, &source)
             .and_then(|batch| self.publish(batch, header.sequence));
         self.settle_transaction(result.is_ok());
         if result.is_ok() {
@@ -353,28 +301,23 @@ impl HarnessAguiStreamObserver {
         result
     }
 
-    fn convert_item<O>(
-        &mut self,
-        item: &HarnessRunEvent<O>,
-        children: bool,
-        source: &Source<'_>,
-    ) -> Result<Batch, Error> {
+    fn convert_item<O>(&mut self, item: &RunEvent<O>, source: &Source<'_>) -> Result<Batch, Error> {
         let mut batch = Batch::default();
         match item {
-            HarnessRunEvent::Observation { observation, .. } => {
-                if !self.started && !matches!(observation, HarnessObservation::RunStarted) {
-                    if let HarnessObservation::UsageReport(report) = observation {
+            RunEvent::Observation { observation, .. } => {
+                if !self.started && !matches!(observation, RunObservation::RunStarted) {
+                    if let RunObservation::UsageReport(report) = observation {
                         self.usage(source, report, &mut Batch::default())?;
                         return Ok(batch);
                     }
                     return Err(Error::Source("missing root start"));
                 }
-                if !children && matches!(observation, HarnessObservation::Child { .. }) {
+                if !self.include_children && matches!(observation, RunObservation::Child { .. }) {
                     return Err(Error::Source("child source in single-Run observer"));
                 }
                 self.convert(source, observation, &mut batch)?;
             }
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Result(event) => {
                 if event.result.outcome.identity().run_id != self.run
                     || event.result.outcome.identity().history.thread_id != self.thread
                 {

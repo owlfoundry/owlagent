@@ -5,7 +5,7 @@ description: Expose local functions and external capabilities under separate Hos
 
 # Tools and connectors
 
-Use an async Rust closure to add a local tool. Static local tools can run directly through `LocalHost`.
+Use an async Rust closure to add a local tool. Static local tools can run directly through `EmbeddedHost`.
 
 ## Register a local function
 
@@ -17,7 +17,7 @@ cargo add schemars@1
 ```
 
 ```rust
-use owlagent::{Agent, LocalHost, OpenAiResponses, Tool, Toolset};
+use owlagent::{Agent, EmbeddedHost, OpenAiResponses, Tool, Toolset};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +30,8 @@ struct Answer { sum: i64 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Toolset::new()
-        .tool(Tool::text0("ping", "Check service status", || async { "pong" }))
-        .tool(Tool::typed("add", "Add two integers", |p: Pair| async move {
+        .tool(Tool::no_args("ping", "Check service status", || async { "pong" }))
+        .tool(Tool::from_fn("add", "Add two integers", |p: Pair| async move {
             (i64::from(p.left) + i64::from(p.right)).to_string()
         }));
     let agent = Agent::builder("calculator")
@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .output_json::<Answer>()
         .build()?;
     let model = OpenAiResponses::from_env("gpt-5.4")?;
-    let host = LocalHost::new(model.binding());
+    let host = EmbeddedHost::new(model.into_binding());
     let answer = agent.run("Use add to sum 19 and 23.")
         .embedded(host).await?.into_output()?;
     println!("{}", answer.sum);
@@ -47,7 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Tool::typed` validates arguments against the schema before decoding them. `output_json` validates the final result and omits a public view by default. Use `output_json_with_view` to select public fields or `output_public_json` to publish the entire serializable value.
+`Tool::from_fn` validates arguments against the schema before decoding them. `output_json` validates the final result and omits a public view by default. Use `output_json_with_view` to select public fields or `output_json_public` to publish the entire serializable value.
 
 For cancellation and deadlines, use `Tool::with_context`. Its callback receives `Arc<D>`, the arguments, and a `ToolCallContext` with `operation_id()` for log correlation.
 
@@ -68,7 +68,7 @@ let tools = Toolset::new().tool(add);
 
 ## Bind MCP and CodeAct independently
 
-Enable `mcp` for `ContextualMcp` and a host-supplied `McpRunInput` with transport, grants, and a schema compiler. Enable `codeact` for `CodeActCapability` and an `Arc<dyn CodeActRuntime>`.
+Enable `mcp` for `McpCapability` and a host-supplied `McpRunInput` with transport, grants, and a schema compiler. Enable `codeact` for `CodeActCapability` and an `Arc<dyn CodeActRuntime>`.
 
 Use a dedicated local run for this example. The host has approved the MCP loopback endpoint `127.0.0.1` and prepared `local_run_policy` for this run. Intersect its allowed hosts with the loopback address and bind the configuration once:
 
@@ -86,7 +86,7 @@ match &mut host.limits.allowed_hosts {
 }
 host.limits.private_network_access.get_or_insert(PrivateNetworkAccess::AllowLocal);
 let bindings = bindings
-    .bind(&mcp, mcp_input)
+    .with_capability_input(&mcp, mcp_input)
     .with_codeact_runtime(runtime)
     .replace_host_configuration(host);
 ```
@@ -103,7 +103,7 @@ Direct connections default to `PrivateNetworkAccess::Deny`. `AllowLocal` applies
 
 ## Customize decoding and discovery
 
-For custom decoding or result conversion, pass a declaration, decoder, invocation function, and result projection to `Tool::new`.
+For custom decoding or result conversion, pass a declaration, decoder, invocation function, and result projection to `Tool::raw`.
 
 ```mermaid Discovery shows a redacted definition. Execution still requires a grant for the original target.
 flowchart TD

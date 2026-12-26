@@ -188,7 +188,8 @@ impl BindPlan {
                 "The Host does not authorize this Run scope.",
             ));
         }
-        if configuration.requires_model_call_check() && bindings.model_call_check.is_none() {
+        if configuration.requires_generation_admission() && bindings.generation_admission.is_none()
+        {
             return Err(binding_failure(
                 "model_call_check_missing",
                 "This Run requires a Host model admission check.",
@@ -352,7 +353,7 @@ impl BindPlan {
             .compaction
             .as_ref()
             .is_some_and(|compaction| compaction.summary_timeout.is_some())
-            && (bindings.model_call_check.is_none() || bindings.reporters.delta.is_none())
+            && (bindings.generation_admission.is_none() || bindings.reporters.delta.is_none())
         {
             return Err(binding_failure(
                 "compaction_admission_reporting_required",
@@ -377,7 +378,7 @@ impl BindPlan {
             file_media_understanding,
             media_url_fetcher: bindings.media_url_fetcher,
             native_image_saver: bindings.native_image_saver,
-            model_call_check: bindings.model_call_check,
+            generation_admission: bindings.generation_admission,
             request_context: bindings.request_context,
             skill_mounts: Arc::default(),
             compaction: bindings.compaction,
@@ -784,7 +785,7 @@ impl EnteredRun {
                         .is_none_or(|grant| owner.requirements.grants.contains(grant)),
                     tool,
                     owner: owner.id.clone(),
-                    allows_dependencies: owner.requirements.dependencies,
+                    allows_dependencies: owner.requirements.agent_deps,
                     allows_objects: owner.requirements.object_store.declared(),
                 }
             }));
@@ -957,12 +958,12 @@ fn preflight_owners(
         selected.push((index, resources));
     }
     if resources
-        .get(&crate::tools::ClientTools::owner())
+        .get(&crate::tools::ClientToolsCapability::owner())
         .is_some_and(|owner| owner.input.is_some())
     {
         return Err(binding_failure(
             "client_tools_unbound",
-            "A ClientTools attachment requires the ClientTools capability.",
+            "A ClientToolsCapability attachment requires the ClientToolsCapability capability.",
         ));
     }
     if resources.iter().any(|(owner, resource)| {

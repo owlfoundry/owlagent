@@ -8,12 +8,13 @@ use std::{
 };
 
 use futures_util::FutureExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BytesValue, CallArguments, CallDisposition, CallReply, Content, EffectDisposition, MediaSource,
     OccurrenceId, OperationId, SafeFailure, TargetOccurrence, TerminalEffectOutcome, ToolCallPart,
     ToolReturnPart,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -70,12 +71,12 @@ struct Invocation {
     deadline: Instant,
     allow_output: bool,
     authorize: Arc<dyn Fn() -> bool + Send + Sync>,
-    state: Mutex<Admission>,
+    state: Mutex<AdmissionRequest>,
     drained: Notify,
 }
 
 #[derive(Default)]
-struct Admission {
+struct AdmissionRequest {
     sealed: bool,
     effects: CallbackEffects,
     exhausted: bool,
@@ -147,7 +148,7 @@ impl Drop for Ticket {
 }
 
 impl Invocation {
-    fn exhaust(&self, state: &mut Admission) -> SafeFailure {
+    fn exhaust(&self, state: &mut AdmissionRequest) -> SafeFailure {
         state.exhausted = true;
         state.sealed = true;
         self.cancel.cancel();
@@ -155,7 +156,7 @@ impl Invocation {
         limit()
     }
 
-    fn charge(&self, state: &mut Admission, bytes: usize) -> Result<(), SafeFailure> {
+    fn charge(&self, state: &mut AdmissionRequest, bytes: usize) -> Result<(), SafeFailure> {
         if bytes > self.bound.limits.traffic_bytes - state.traffic - state.reserved {
             return Err(self.exhaust(state));
         }
@@ -163,7 +164,7 @@ impl Invocation {
         Ok(())
     }
 
-    fn reserve_reply(&self, state: &mut Admission) -> Result<usize, SafeFailure> {
+    fn reserve_reply(&self, state: &mut AdmissionRequest) -> Result<usize, SafeFailure> {
         // The actual reply size is known only at settlement. Hold room for a bounded
         // failure so admitted calls cannot consume another in-flight call's error allowance.
         let bytes = compact_bytes(&limit(), self.bound.limits.result_bytes)
@@ -182,7 +183,11 @@ impl Invocation {
             && check_running(&self.cancel, Some(self.deadline)).is_ok()
     }
 
-    fn admit(&self, state: &mut Admission, arguments: &impl Serialize) -> Result<(), SafeFailure> {
+    fn admit(
+        &self,
+        state: &mut AdmissionRequest,
+        arguments: &impl Serialize,
+    ) -> Result<(), SafeFailure> {
         if state.sealed || !self.current() {
             return Err(closed());
         }
@@ -214,7 +219,7 @@ impl Invocation {
 
     fn result<T: Serialize>(
         &self,
-        state: &mut Admission,
+        state: &mut AdmissionRequest,
         result: Result<T, SafeFailure>,
     ) -> Result<T, SafeFailure> {
         if state.exhausted {
@@ -233,7 +238,7 @@ impl Invocation {
     fn callback<T: Serialize>(
         &self,
         arguments: &impl Serialize,
-        apply: impl FnOnce(&mut Admission) -> Result<T, SafeFailure>,
+        apply: impl FnOnce(&mut AdmissionRequest) -> Result<T, SafeFailure>,
     ) -> Result<T, SafeFailure> {
         let mut state = self.state.lock().expect("CodeAct admission");
         self.admit(&mut state, arguments)?;
@@ -658,7 +663,7 @@ impl RunDriver {
         state: &CapabilityState,
         batch: &mut FunctionState,
         mut request: CallbackRequest,
-    ) -> Option<ModelFuture<'static, CallbackCompletion>> {
+    ) -> Option<BoxFuture<'static, CallbackCompletion>> {
         let scope = request.invocation.clone();
         if !scope.current() || batch.stopped().is_some() {
             request.finish(Err(closed()));
@@ -1119,7 +1124,7 @@ impl RunDriver {
                         deadline: source.deadline,
                         allow_output: source.allow_output,
                         authorize,
-                        state: Mutex::new(Admission {
+                        state: Mutex::new(AdmissionRequest {
                             traffic: source.input_bytes,
                             ..Default::default()
                         }),
@@ -1129,7 +1134,7 @@ impl RunDriver {
                 })
             });
             Box::pin(std::future::ready(Ok(dispatch)))
-                as ModelFuture<'static, Result<Dispatch, SafeFailure>>
+                as BoxFuture<'static, Result<Dispatch, SafeFailure>>
         });
         Ok(PreparedCall::Invoke(Box::new(PreparedInvocation {
             effect,

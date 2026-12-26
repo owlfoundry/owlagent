@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_core::BoxFuture;
+use owlagent_model::CancellationToken;
 use reqwest::{ClientBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
@@ -341,7 +342,7 @@ impl<B: Backend> EnvironmentExecution for Execution<B> {
         &self,
         request: FileRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<FileResponse>> {
+    ) -> BoxFuture<'_, Result<FileResponse>> {
         Box::pin(async move {
             self.files_checked(
                 request,
@@ -359,7 +360,7 @@ impl<B: Backend> EnvironmentExecution for Execution<B> {
         request: FileRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<FileResponse>> {
+    ) -> BoxFuture<'a, Result<FileResponse>> {
         Box::pin(async move {
             self.files_checked(
                 request,
@@ -376,7 +377,7 @@ impl<B: Backend> EnvironmentExecution for Execution<B> {
         &self,
         request: ShellRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         Box::pin(async move {
             self.shell_checked(
                 request,
@@ -394,7 +395,7 @@ impl<B: Backend> EnvironmentExecution for Execution<B> {
         request: ShellRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<ProcessResult>> {
+    ) -> BoxFuture<'a, Result<ProcessResult>> {
         Box::pin(async move {
             self.shell_checked(
                 request,
@@ -407,7 +408,7 @@ impl<B: Backend> EnvironmentExecution for Execution<B> {
         })
     }
 
-    fn close(&self) -> ModelFuture<'_, Result<()>> {
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let backend = self.backend.lock().expect("remote execution").take();
             drop(backend);

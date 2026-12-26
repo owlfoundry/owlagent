@@ -8,8 +8,8 @@ use owlagent_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, PartDelta, PartId, PartKind,
-    PartValue, ProviderEvent, ReplayBytes, stream::protocol,
+    DispatchRequest, FinishReason, NativeEffectEvidence, PartDelta, PartId, PartKind, PartValue,
+    ProviderEvent, ProviderMetadataUpdate, ReplayBytes, stream::protocol,
 };
 
 use super::super::{
@@ -554,7 +554,7 @@ impl Decoder for MessagesDecoder {
                 .as_str()
                 .or_else(|| value["message"]["usage"][key].as_str())
         };
-        let update = Metadata {
+        let update = ProviderMetadataUpdate {
             served_id: value["message"]["model"].as_str().map(str::to_owned),
             provider_response_id: value["message"]["id"].as_str().map(str::to_owned),
             price_context: price_context(

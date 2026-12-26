@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use owlagent_core::{
-    Content, InputId, InputKey, InputSource, ModelCostInput, ModelCostQuote, PricingCatalog,
+    Content, HostTariffCatalog, InputId, InputKey, InputSource, ModelCostInput, ModelCostQuote,
     evaluate_cost,
 };
 use owlagent_harness::{
@@ -68,7 +68,7 @@ async fn typed_and_erased_share_the_contract_and_dependency_boundary() {
     );
     let events = Events::default();
     let mut owner = TestCapability::new("reader", &events);
-    owner.requirements.dependencies = true;
+    owner.requirements.agent_deps = true;
     owner.enter = Some(Box::new(|cx| {
         Box::pin(async move {
             assert_eq!(cx.deps::<Deps>().unwrap().0, 9);
@@ -80,7 +80,7 @@ async fn typed_and_erased_share_the_contract_and_dependency_boundary() {
         .deps::<Deps>()
         .capability_arc(Arc::new(owner))
         .output(contract)
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let erased = agent.clone().definition().clone();
@@ -207,10 +207,7 @@ async fn typed_and_erased_share_the_contract_and_dependency_boundary() {
 
 #[tokio::test]
 async fn string_output_defaults_to_text_and_runs() {
-    let agent = Agent::builder("default-text")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .build()
-        .unwrap();
+    let agent = Agent::builder("default-text").unpriced().build().unwrap();
     assert_eq!(agent.definition().output_schema(), &OutputSchema::Text);
     let input = RunInput {
         key: InputKey {
@@ -234,9 +231,9 @@ fn cost_and_output_slots_default_and_reject_conflicts() {
     let policy = || ModelCostPolicy::Disabled;
     assert_eq!(
         builder()
-            .text_output()
-            .text_output()
-            .cost_policy(policy())
+            .output_text()
+            .output_text()
+            .pricing(policy())
             .build()
             .err(),
         Some(BuildError::OutputContracts(2))
@@ -244,17 +241,17 @@ fn cost_and_output_slots_default_and_reject_conflicts() {
     assert!(builder().build().is_ok());
     assert_eq!(
         builder()
-            .text_output()
-            .cost_policy(policy())
-            .cost_policy(policy())
+            .output_text()
+            .pricing(policy())
+            .pricing(policy())
             .build()
             .err(),
         Some(BuildError::CostPolicies(2))
     );
     assert_eq!(
         builder()
-            .text_output()
-            .cost_policy(policy())
+            .output_text()
+            .pricing(policy())
             .capability_arc(Arc::new(ModelCostCapability::new(policy())))
             .build()
             .err(),
@@ -265,9 +262,9 @@ fn cost_and_output_slots_default_and_reject_conflicts() {
         "request_start": "2000-01-01T00:00:00Z", "response_at": "2000-01-01T00:00:01Z",
         "usage": {}, "price_context": {}
     })).unwrap();
-    let catalog = Arc::new(PricingCatalog::new("pinned".into(), vec![]));
+    let catalog = Arc::new(HostTariffCatalog::new("pinned".into(), vec![]));
     let agent = builder()
-        .text_output()
+        .output_text()
         .capability_arc(Arc::new(ModelCostCapability::new(
             ModelCostPolicy::Catalog(catalog.clone()),
         )))
@@ -286,8 +283,8 @@ fn cost_and_output_slots_default_and_reject_conflicts() {
         ModelCostQuote::Disabled
     );
     let custom = builder()
-        .text_output()
-        .cost_policy(ModelCostPolicy::Custom(Arc::new(|input| {
+        .output_text()
+        .pricing(ModelCostPolicy::Custom(Arc::new(|input| {
             assert_eq!(input.selected_model_id.as_deref(), Some("alias"));
             ModelCostQuote::Disabled
         })))

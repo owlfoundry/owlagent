@@ -6,12 +6,12 @@ use owlagent_core::{
     BytesValue, Content, InputId, InputKey, InputSource, MediaSource, UsageUpdate, UsageUpdateMode,
 };
 use owlagent_harness::{
-    Agent, AgentBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, RunEvent, RunInput,
     checkpoint::{
         BoundaryKind, CheckpointCandidate, CheckpointStatus, Frontier, Publication, RestoreRequest,
     },
     composition::{ModelCostPolicy, OutputContract},
-    run::{BudgetLimits, HarnessObservation, HostConfiguration, RunDisposition, RunLimits},
+    run::{BudgetLimits, HostConfiguration, RunDisposition, RunLimits, RunObservation},
     testing::{BlobFault, CutFault, TestHost},
 };
 use owlagent_model::{
@@ -34,7 +34,7 @@ fn agent() -> Agent<(), String> {
     AgentBuilder::new("fixture")
         .instructions("system")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap()
 }
@@ -167,9 +167,8 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
     );
     assert_ne!(cut.refs(), []);
     assert_eq!(cut.kind(), BoundaryKind::Terminal);
-    let mut request = RestoreRequest::new(cut.clone());
+    let mut request = RestoreRequest::new(cut.clone()).with_input(input("queued"));
     request.resume_usage = true;
-    request.input = Some(input("queued"));
     let mut stream = agent
         .resume(request)
         .host(
@@ -183,11 +182,11 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
     let mut text = Vec::new();
     while let Some(event) = stream.next().await {
         match event {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::UsageReport(report),
+            RunEvent::Observation {
+                observation: RunObservation::UsageReport(report),
                 ..
             } => display = report.records[0].record.usage.counts.input_tokens,
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Result(event) => {
                 let result = event.result;
                 assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
                 assert_eq!(result.output.as_deref(), Some("open part"));
@@ -202,11 +201,11 @@ async fn one_held_generation_continues_across_runs_with_only_the_local_usage_del
                 assert_eq!(successor.state().pending_inputs[0].key, input("queued").key);
                 assert_eq!(successor.predecessor_cut_id(), Some(cut.cut_id()));
             }
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::ModelTextDelta { text: delta, .. },
+            RunEvent::Observation {
+                observation: RunObservation::ModelTextDelta { text: delta, .. },
                 ..
             } => text.push(delta),
-            HarnessRunEvent::Observation { .. } => {}
+            RunEvent::Observation { .. } => {}
         }
     }
     assert_eq!(text, ["part"]);
@@ -246,13 +245,13 @@ async fn continuation_can_resuspend_and_requires_explicit_usage_transfer() {
         .resume(RestoreRequest::new(first.clone()))
         .host(host.successor_bindings(&first).unwrap().0)
         .stream();
-    let HarnessRunEvent::Result(event) = denied.next().await.unwrap() else {
+    let RunEvent::Result(event) = denied.next().await.unwrap() else {
         panic!("invalid restore must not emit RunStarted");
     };
     assert!(
         matches!(event.result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "usage_resume_required")
     );
-    assert_eq!(event.result.history.messages.as_slice(), []);
+    assert_eq!(event.result.public_history.messages.as_slice(), []);
     assert_eq!(model.received().len(), 1);
     let next = |cut: Arc<CheckpointCandidate>| RestoreRequest {
         cut,
@@ -292,14 +291,14 @@ impl owlagent_harness::checkpoint::RestoreAuthority for RebindFixture {
         identity: &'a owlagent_harness::run::RunIdentity,
         selection: &'a owlagent_harness::checkpoint::PublicationSelection,
         request: &'a RestoreRequest,
-    ) -> owlagent_model::ModelFuture<'a, Result<(), owlagent_core::SafeFailure>> {
+    ) -> owlagent_core::BoxFuture<'a, Result<(), owlagent_core::SafeFailure>> {
         self.host.verify(identity, selection, request)
     }
 
     fn rebind<'a>(
         &'a self,
         request: owlagent_harness::checkpoint::ContinuationBinding<'a>,
-    ) -> owlagent_model::ModelFuture<
+    ) -> owlagent_core::BoxFuture<
         'a,
         Result<owlagent_harness::checkpoint::ReattachedGeneration, owlagent_core::SafeFailure>,
     > {
@@ -330,7 +329,7 @@ impl owlagent_model::Model for WrongTransport {
         request: owlagent_model::ModelStreamRequest,
         admission: &'a dyn owlagent_model::GenerationAdmission,
         cancel: owlagent_model::CancellationToken,
-    ) -> owlagent_model::ModelFuture<
+    ) -> owlagent_core::BoxFuture<
         'a,
         Result<owlagent_model::ModelStream, owlagent_model::EstablishError>,
     > {
@@ -346,7 +345,7 @@ impl owlagent_model::Model for WrongTransport {
 }
 
 fn assert_rejected_restore<O>(
-    result: &owlagent_harness::HarnessRunResult<O>,
+    result: &owlagent_harness::RunResult<O>,
     model: &ScriptedModel,
     case: &str,
 ) {
@@ -354,7 +353,7 @@ fn assert_rejected_restore<O>(
         matches!(result.outcome.disposition(), RunDisposition::Failed(_)),
         "{case}"
     );
-    assert!(result.history.messages.is_empty(), "{case}");
+    assert!(result.public_history.messages.is_empty(), "{case}");
     assert!(result.checkpoint.latest_candidate().is_none(), "{case}");
     assert_eq!(model.received().len(), 1, "{case}");
 }
@@ -424,7 +423,7 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
                 "system"
             })
             .output(OutputContract::text())
-            .cost_policy(if case == "pricing" {
+            .pricing(if case == "pricing" {
                 ModelCostPolicy::VersionedCustom {
                     revision: "replacement".into(),
                     evaluate: Arc::new(|_| panic!("pricing must not run")),
@@ -438,9 +437,9 @@ async fn restore_rejects_stale_compatibility_and_continuation_evidence_without_n
         let mut started = false;
         let result = loop {
             match stream.next().await.unwrap() {
-                HarnessRunEvent::Result(event) => break event.result,
-                HarnessRunEvent::Observation { observation, .. } => {
-                    started |= matches!(observation, HarnessObservation::RunStarted);
+                RunEvent::Result(event) => break event.result,
+                RunEvent::Observation { observation, .. } => {
+                    started |= matches!(observation, RunObservation::RunStarted);
                 }
             }
         };
@@ -565,12 +564,12 @@ async fn late_served_identity_cannot_change_a_published_usage_attribution() {
 }
 
 async fn assert_served_conflict(terminal: Step, code: &str, cleanup: bool, at_establishment: bool) {
-    use owlagent_model::Metadata;
+    use owlagent_model::ProviderMetadataUpdate;
     let served = |name: &str| {
         Step::Emit(ProviderEvent::Metadata {
-            update: Metadata {
+            update: ProviderMetadataUpdate {
                 served_id: Some(name.into()),
-                ..Metadata::default()
+                ..ProviderMetadataUpdate::default()
             },
             usage: None,
             native_effects: Vec::new(),
@@ -585,7 +584,7 @@ async fn assert_served_conflict(terminal: Step, code: &str, cleanup: bool, at_es
     }
     second.insert(2 + usize::from(!at_establishment), served("served-a"));
     second.push(Step::Emit(ProviderEvent::Metadata {
-        update: Metadata::default(),
+        update: ProviderMetadataUpdate::default(),
         usage: None,
         native_effects: vec![owlagent_model::NativeEffectEvidence {
             key: owlagent_core::CallKey {
@@ -598,15 +597,17 @@ async fn assert_served_conflict(terminal: Step, code: &str, cleanup: bool, at_es
         }],
     }));
     second.push(terminal);
-    let model = ScriptedModel::from_steps([first, second]).with_continuation_metadata(Metadata {
-        served_id: at_establishment.then(|| "served-b".into()),
-        ..Metadata::default()
-    });
+    let model = ScriptedModel::from_steps([first, second]).with_continuation_metadata(
+        ProviderMetadataUpdate {
+            served_id: at_establishment.then(|| "served-b".into()),
+            ..ProviderMetadataUpdate::default()
+        },
+    );
     let host = TestHost::new(Arc::new(model));
     let agent = AgentBuilder::new("fixture")
         .instructions("system")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::VersionedCustom {
+        .pricing(ModelCostPolicy::VersionedCustom {
             revision: "fixture".into(),
             evaluate: Arc::new(|_| panic!("conflicting attribution must not be priced")),
         })
@@ -957,7 +958,8 @@ fn continued_failure() -> owlagent_core::SafeFailure {
 #[tokio::test]
 async fn failed_continuation_establishment_reports_new_usage_and_native_evidence() {
     use owlagent_model::{
-        DispatchError, DispatchFailure, DispatchObservation, NativeEffectEvidence, testing::Turn,
+        DispatchDisposition, DispatchError, DispatchObservation, NativeEffectEvidence,
+        testing::Turn,
     };
 
     let host = TestHost::new(Arc::new(ScriptedModel::new([
@@ -965,7 +967,7 @@ async fn failed_continuation_establishment_reports_new_usage_and_native_evidence
         Turn::Reject(DispatchError {
             cause: None,
             failure: Box::new(continued_failure()),
-            disposition: DispatchFailure::UncertainObserved(Box::new(DispatchObservation {
+            disposition: DispatchDisposition::UncertainObserved(Box::new(DispatchObservation {
                 usage: match usage(2, 110) {
                     Step::Emit(ProviderEvent::Usage(update)) => Some(update),
                     _ => unreachable!(),
@@ -992,16 +994,16 @@ async fn failed_continuation_establishment_reports_new_usage_and_native_evidence
     let mut display = None;
     let result = loop {
         match stream.next().await.unwrap() {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::RunStarted,
+            RunEvent::Observation {
+                observation: RunObservation::RunStarted,
                 ..
             } => panic!("failed establishment began a Run"),
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::UsageReport(value),
+            RunEvent::Observation {
+                observation: RunObservation::UsageReport(value),
                 ..
             } => display = value.records[0].record.usage.counts.input_tokens,
-            HarnessRunEvent::Result(event) => break event.result,
-            HarnessRunEvent::Observation { .. } => {}
+            RunEvent::Result(event) => break event.result,
+            RunEvent::Observation { .. } => {}
         }
     };
     assert!(
@@ -1030,7 +1032,7 @@ async fn failed_continuation_establishment_reports_new_usage_and_native_evidence
     }
     assert_eq!(
         pending.native_effects.as_slice(),
-        result.pending.native_effects.as_slice()
+        result.pending_usage.native_effects.as_slice()
     );
     assert_eq!(pending.native_effects[0].provider_call_id, "native-call");
     assert_eq!(pending.holds.len(), 1);
@@ -1072,9 +1074,9 @@ async fn finished_continuation_retires_the_old_suspension_even_when_settlement_f
             result.outcome.disposition(),
             RunDisposition::Failed(_)
         ));
-        assert!(result.pending.suspension().is_none());
-        assert_eq!(result.pending.holds.len(), 1);
-        assert_eq!(result.pending.holds[0].usage.last_position, Some(2));
+        assert!(result.pending_usage.suspension().is_none());
+        assert_eq!(result.pending_usage.holds.len(), 1);
+        assert_eq!(result.pending_usage.holds[0].usage.last_position, Some(2));
         let terminal = result.checkpoint.latest_candidate().unwrap();
         assert_eq!(terminal.kind(), BoundaryKind::Terminal);
         assert!(terminal.state().history_evidence.is_none());
@@ -1126,7 +1128,7 @@ async fn over_budget_suspension_retains_the_waiting_cut_but_fails_the_run() {
         matches!(result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "usage_limit_exceeded")
     );
     assert_eq!(result.usage.tokens.input_tokens, Some(80));
-    assert_eq!(result.pending.holds.len(), 1);
+    assert_eq!(result.pending_usage.holds.len(), 1);
     let cuts = host.checkpoints().retained();
     assert_eq!(
         cuts.iter().map(|cut| cut.kind()).collect::<Vec<_>>(),
@@ -1178,7 +1180,7 @@ async fn durable_sink_requires_a_compatibility_key_and_a_resumable_pricing_basis
 
     let custom = AgentBuilder::new("fixture")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Custom(Arc::new(|_| {
+        .pricing(ModelCostPolicy::Custom(Arc::new(|_| {
             owlagent_core::ModelCostQuote::NotReached
         })))
         .build()
@@ -1195,7 +1197,7 @@ async fn durable_sink_requires_a_compatibility_key_and_a_resumable_pricing_basis
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(f) if f.code == "checkpoint_pricing_revision_required")
     );
-    assert!(result.pending.suspension().is_some());
+    assert!(result.pending_usage.suspension().is_some());
     assert_eq!(
         host.checkpoints()
             .retained()
@@ -1361,14 +1363,14 @@ async fn restored_historical_unknowns_do_not_pollute_fresh_local_usage() {
     let mut displayed = None;
     loop {
         match stream.next().await.unwrap() {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::UsageReport(report),
+            RunEvent::Observation {
+                observation: RunObservation::UsageReport(report),
                 ..
             } => {
                 assert_eq!(report.records.len(), 1);
                 displayed = report.records[0].record.usage.counts.output_tokens;
             }
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Result(event) => {
                 assert_eq!(
                     event.result.outcome.disposition(),
                     &RunDisposition::Completed
@@ -1385,7 +1387,7 @@ async fn restored_historical_unknowns_do_not_pollute_fresh_local_usage() {
                 );
                 break;
             }
-            HarnessRunEvent::Observation { .. } => {}
+            RunEvent::Observation { .. } => {}
         }
     }
 }
@@ -1427,13 +1429,13 @@ async fn oversized_empty_usage_scope_fails_restore_without_truncating_the_stream
         .resume(request)
         .host(host.successor_bindings(&malformed).unwrap().0)
         .stream();
-    let Some(HarnessRunEvent::Result(event)) = stream.next().await else {
+    let Some(RunEvent::Result(event)) = stream.next().await else {
         panic!("expected safe prestart rejection, not a truncated stream")
     };
     assert!(
         matches!(event.result.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "usage_resume_required")
     );
-    assert_eq!(event.result.history.messages.as_slice(), []);
+    assert_eq!(event.result.public_history.messages.as_slice(), []);
     assert!(stream.next().await.is_none());
     assert_eq!(host.evidence().admissions.len(), 1);
 }
@@ -1552,7 +1554,7 @@ async fn provider_waiting_cold_restore_retains_pending_blob_and_original_receipt
         DeliveryEvidence::Incorporated(receipt)
     );
     let inputs: Vec<_> = restored
-        .history
+        .public_history
         .messages
         .iter()
         .filter_map(|message| match message {
@@ -1848,7 +1850,7 @@ async fn restore_requires_all_newer_accepted_facts_and_folds_exact_delta_duplica
                 DeliveryEvidence::Incorporated(record.receipt.clone())
             );
             let seen: Vec<_> = result
-                .history
+                .public_history
                 .messages
                 .iter()
                 .filter_map(|event| match event {
@@ -1941,10 +1943,10 @@ async fn provider_rebind_keeps_steering_closed_until_started_and_open_failures_n
             let mut observations = Vec::new();
             loop {
                 match stream.next().await.unwrap() {
-                    HarnessRunEvent::Observation { observation, .. } => {
+                    RunEvent::Observation { observation, .. } => {
                         observations.push(observation);
                     }
-                    HarnessRunEvent::Result(event) => break (observations, event.result),
+                    RunEvent::Result(event) => break (observations, event.result),
                 }
             }
         });
@@ -2005,9 +2007,9 @@ async fn provider_rebind_keeps_steering_closed_until_started_and_open_failures_n
         assert_eq!(guards.load(Ordering::SeqCst), 1);
         assert!(matches!(
             observations.first(),
-            Some(HarnessObservation::RunStarted)
+            Some(RunObservation::RunStarted)
         ));
-        assert!(observations.iter().skip(1).any(|event| matches!(event, HarnessObservation::SteeringAccepted(accepted) if accepted == &receipt)));
+        assert!(observations.iter().skip(1).any(|event| matches!(event, RunObservation::SteeringAccepted(accepted) if accepted == &receipt)));
         if !interrupt {
             continue;
         }

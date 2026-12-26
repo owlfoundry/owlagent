@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{CallReply, EffectDisposition, RetryPromptSource, TerminalEffectOutcome};
 use owlagent_harness::{
     checkpoint::BoundaryKind,
@@ -7,7 +8,6 @@ use owlagent_harness::{
     testing::{CutFault, TestCheckpoints},
     tools::{EffectEvidence, EffectGate, EffectIntent, EffectOwner, GateDecision},
 };
-use owlagent_model::ModelFuture;
 
 use super::*;
 
@@ -17,7 +17,7 @@ impl EffectGate for CorrectBeforeDispatch {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         let EffectOwner::Tool { occurrence, .. } = &intent.effect.owner else {
             panic!("expected original tool intent");
         };
@@ -39,7 +39,7 @@ impl EffectGate for CorrectBeforeDispatch {
         &'a self,
         _: &'a EffectIntent,
         _: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         panic!("existing evidence is not another dispatch")
     }
 
@@ -47,7 +47,7 @@ impl EffectGate for CorrectBeforeDispatch {
         &'a self,
         _: &'a RunIdentity,
         _: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         panic!("the existing evidence is definitive")
     }
 }
@@ -155,7 +155,7 @@ impl EffectGate for ExhaustedBatchGate {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         Box::pin(async move {
             if intent.effect.method == "correct" {
                 if let Some(checkpoints) = &self.checkpoints {
@@ -182,7 +182,7 @@ impl EffectGate for ExhaustedBatchGate {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let result = self.core.record(intent, evidence).await;
             if let Some(checkpoints) = &self.checkpoints {
@@ -196,7 +196,7 @@ impl EffectGate for ExhaustedBatchGate {
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         self.core.reconcile(caller, intent)
     }
 }
@@ -280,7 +280,7 @@ async fn exhausted_gate_retry_stops_pending_dispatch_but_keeps_started_sibling_r
             );
         }
         let ledger = execution
-            .ordering(&result.history.scope.thread_id)
+            .ordering(&result.public_history.scope.thread_id)
             .snapshot();
         if checkpoint_wait {
             assert_eq!(
@@ -301,7 +301,7 @@ fn object_sibling(calls: &Arc<AtomicUsize>, gate: &Arc<ExhaustedBatchGate>) -> T
     sibling.supports_object_refs = true;
     let invoke = calls.clone();
     let handler_gate = gate.clone();
-    Tool::standalone(
+    Tool::raw_standalone(
         sibling,
         |args| {
             serde_json::from_value::<BTreeMap<String, String>>(args).map_err(|_| failure("decode"))
@@ -360,7 +360,7 @@ impl EffectGate for RecordedGate {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         self.core.before_effect(intent)
     }
 
@@ -368,7 +368,7 @@ impl EffectGate for RecordedGate {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.records.lock().unwrap().push(evidence.clone());
         self.core.record(intent, evidence)
     }
@@ -377,7 +377,7 @@ impl EffectGate for RecordedGate {
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         self.core.reconcile(caller, intent)
     }
 }
@@ -395,7 +395,7 @@ async fn handler_errors_preserve_explicit_effect_evidence_at_each_boundary() {
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let invoke = calls.clone();
-        let tool = Tool::standalone(
+        let tool = Tool::raw_standalone(
             ToolDeclaration::new("work", json!({"type":"object"})),
             Ok::<Value, _>,
             None,
@@ -425,7 +425,7 @@ async fn handler_errors_preserve_explicit_effect_evidence_at_each_boundary() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].disposition, effect);
         let ledger = execution
-            .ordering(&result.history.scope.thread_id)
+            .ordering(&result.public_history.scope.thread_id)
             .snapshot();
         assert_eq!(ledger.entries[0].operations[0].disposition, Some(effect));
         assert!(

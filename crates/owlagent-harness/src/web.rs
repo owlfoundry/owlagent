@@ -5,8 +5,9 @@ use std::{collections::BTreeSet, pin::Pin, time::Instant};
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{ErrorKind, PrivateNetworkAccess, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::Serialize;
 use url::Url;
 
@@ -77,7 +78,7 @@ pub trait WebProvider: Send + Sync {
         &'a self,
         _query: &'a str,
         _policy: &'a WebRequest<'_>,
-    ) -> ModelFuture<'a, Result<Vec<SearchHit>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>, SafeFailure>> {
         Box::pin(async { Err(denied()) })
     }
     /// Produce one hop only. On a second hop the Host must not forward the first hop's headers.
@@ -85,7 +86,7 @@ pub trait WebProvider: Send + Sync {
         &'a self,
         _destination: &'a Url,
         _policy: &'a WebRequest<'_>,
-    ) -> ModelFuture<'a, Result<WebHop, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<WebHop, SafeFailure>> {
         Box::pin(async { Err(denied()) })
     }
 }
@@ -260,14 +261,14 @@ mod tests {
             &'a self,
             _: &'a str,
             _: &'a WebRequest<'_>,
-        ) -> ModelFuture<'a, Result<Vec<SearchHit>, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<Vec<SearchHit>, SafeFailure>> {
             panic!("must not call native search under restricted egress")
         }
         fn scrape_hop<'a>(
             &'a self,
             _: &'a Url,
             _: &'a WebRequest<'_>,
-        ) -> ModelFuture<'a, Result<WebHop, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<WebHop, SafeFailure>> {
             panic!("must not call a remote scraper without downstream proof")
         }
     }

@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{CallKey, CutId, ExecutionId, LineageId, RunId, SafeFailure, ThreadId};
-use owlagent_model::ModelFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -171,7 +171,7 @@ pub struct Receipt {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "evidence", rename_all = "snake_case")]
-pub enum Admission {
+pub enum AdmissionOutcome {
     Rejected(SafeFailure),
     Accepted(Receipt),
     Conflict,
@@ -209,7 +209,7 @@ pub enum Query {
 #[serde(untagged)]
 pub enum Info {
     Execution(ExecutionInfo),
-    Admission(Admission),
+    Admission(AdmissionOutcome),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -239,25 +239,25 @@ pub struct Steering {
 /// Parent cancellation never cancels accepted work. Wake delivery deduplicates by
 /// `ExecutionId` and goes through normal input admission.
 pub trait SubagentOperator: Send + Sync {
-    fn delegate(&self, request: Delegate) -> ModelFuture<'_, Admission>;
-    fn info(&self, caller: ParentCall, query: Query) -> ModelFuture<'_, Result<Info, SafeFailure>>;
+    fn delegate(&self, request: Delegate) -> BoxFuture<'_, AdmissionOutcome>;
+    fn info(&self, caller: ParentCall, query: Query) -> BoxFuture<'_, Result<Info, SafeFailure>>;
     fn wait(
         &self,
         caller: ParentCall,
         execution: ExecutionId,
         budget: Duration,
-    ) -> ModelFuture<'_, Result<ExecutionInfo, SafeFailure>>;
+    ) -> BoxFuture<'_, Result<ExecutionInfo, SafeFailure>>;
     fn steer(
         &self,
         caller: ParentCall,
         request: Steering,
-    ) -> ModelFuture<'_, Result<SteeringReceipt, SafeFailure>>;
+    ) -> BoxFuture<'_, Result<SteeringReceipt, SafeFailure>>;
     fn cancel(
         &self,
         caller: ParentCall,
         execution: ExecutionId,
-    ) -> ModelFuture<'_, Result<CancelAck, SafeFailure>>;
-    fn resume(&self, request: Resume) -> ModelFuture<'_, Admission>;
+    ) -> BoxFuture<'_, Result<CancelAck, SafeFailure>>;
+    fn resume(&self, request: Resume) -> BoxFuture<'_, AdmissionOutcome>;
 }
 
 pub(crate) type Operator = Arc<dyn SubagentOperator>;

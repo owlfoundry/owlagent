@@ -12,10 +12,9 @@ use owlagent_model::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    BindPlan, BoundRun, HarnessRunEvent, HarnessRunResult, HarnessRunResultEvent, RunBindings,
-    RunInput, RunOverrides,
+    BindPlan, BoundRun, RunBindings, RunEvent, RunInput, RunOverrides, RunResult, RunResultEvent,
     driver::RunDriver,
-    event::{EventHeader, HarnessObservation},
+    event::{EventHeader, RunObservation},
 };
 use crate::{
     capability::CapabilityState,
@@ -31,14 +30,14 @@ const QUEUE_CAPACITY: usize = 16;
 #[error("the Harness stream closed without delivering a terminal result")]
 pub struct StreamTruncated;
 
-type Observation = (EventHeader, HarnessObservation);
+type Observation = (EventHeader, RunObservation);
 pub(super) struct Finished {
     pub(super) tail: VecDeque<Observation>,
-    pub(super) event: HarnessRunResultEvent<AcceptedOutput>,
+    pub(super) event: RunResultEvent<AcceptedOutput>,
 }
 
 /// A single consumer over one lazy, independently owned Run.
-pub struct HarnessRunStream<O> {
+pub struct RunStream<O> {
     launch: Option<Box<RunDriver>>,
     events: mpsc::Receiver<Observation>,
     terminal: oneshot::Receiver<Finished>,
@@ -79,7 +78,7 @@ pub(crate) fn start<O>(
     bindings: RunBindings<'_>,
     overrides: RunOverrides,
     project: fn(AcceptedOutput) -> O,
-) -> HarnessRunStream<O> {
+) -> RunStream<O> {
     start_inner(
         definition,
         start,
@@ -96,7 +95,7 @@ pub(crate) fn start_typed<O: std::any::Any + Send + Sync>(
     bindings: RunBindings<'_>,
     overrides: RunOverrides,
     dependencies: Option<crate::composition::DependencyValue>,
-) -> HarnessRunStream<O> {
+) -> RunStream<O> {
     start_inner(
         definition,
         start,
@@ -119,7 +118,7 @@ fn start_inner<O>(
     overrides: RunOverrides,
     project: fn(AcceptedOutput) -> O,
     dependencies: InvocationDependencies,
-) -> HarnessRunStream<O> {
+) -> RunStream<O> {
     let identity = bindings.identity.clone();
     #[cfg(feature = "otel")]
     let otel = definition
@@ -202,7 +201,7 @@ fn start_inner<O>(
         launch.live_start = realtime;
         launch
     };
-    HarnessRunStream {
+    RunStream {
         launch: Some(Box::new(launch)),
         events,
         terminal,
@@ -216,7 +215,7 @@ fn start_inner<O>(
     }
 }
 
-impl<O> HarnessRunStream<O> {
+impl<O> RunStream<O> {
     #[must_use]
     pub fn usage_recovery(&self) -> UsageRecoveryHandle {
         self.recovery.clone()
@@ -234,26 +233,26 @@ impl<O> HarnessRunStream<O> {
 
     /// # Errors
     /// Returns `StreamTruncated` if the driver did not publish a settled local terminal.
-    pub async fn collect(mut self) -> Result<HarnessRunResult<O>, StreamTruncated> {
+    pub async fn collect(mut self) -> Result<RunResult<O>, StreamTruncated> {
         poll_fn(|cx| self.poll_result(cx)).await
     }
 
     pub(super) fn poll_result(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<HarnessRunResult<O>, StreamTruncated>> {
+    ) -> Poll<Result<RunResult<O>, StreamTruncated>> {
         loop {
             match std::task::ready!(Pin::new(&mut *self).poll_next(cx)) {
-                Some(HarnessRunEvent::Result(event)) => return Poll::Ready(Ok(event.result)),
-                Some(HarnessRunEvent::Observation { .. }) => {}
+                Some(RunEvent::Result(event)) => return Poll::Ready(Ok(event.result)),
+                Some(RunEvent::Observation { .. }) => {}
                 None => return Poll::Ready(Err(StreamTruncated)),
             }
         }
     }
 }
 
-impl<O> Stream for HarnessRunStream<O> {
-    type Item = HarnessRunEvent<O>;
+impl<O> Stream for RunStream<O> {
+    type Item = RunEvent<O>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -266,7 +265,7 @@ impl<O> Stream for HarnessRunStream<O> {
         if this.finished.is_none() {
             match this.events.poll_recv(cx) {
                 Poll::Ready(Some((header, observation))) => {
-                    return Poll::Ready(Some(HarnessRunEvent::Observation {
+                    return Poll::Ready(Some(RunEvent::Observation {
                         header,
                         observation,
                     }));
@@ -283,22 +282,21 @@ impl<O> Stream for HarnessRunStream<O> {
         }
         let finished = this.finished.as_mut().expect("received terminal packet");
         if let Some((header, observation)) = finished.tail.pop_front() {
-            return Poll::Ready(Some(HarnessRunEvent::Observation {
+            return Poll::Ready(Some(RunEvent::Observation {
                 header,
                 observation,
             }));
         }
         this.done = true;
-        let HarnessRunResultEvent { header, result } =
-            this.finished.take().expect("one terminal").event;
-        let HarnessRunResult {
+        let RunResultEvent { header, result } = this.finished.take().expect("one terminal").event;
+        let RunResult {
             mut outcome,
             output,
             public_view,
-            history,
+            public_history,
             usage,
             usage_snapshot,
-            pending,
+            pending_usage,
             execution_obligations,
             steering,
             unresolved_primary,
@@ -307,30 +305,28 @@ impl<O> Stream for HarnessRunStream<O> {
             ..
         } = result;
         let post_run = outcome.delivered();
-        Poll::Ready(Some(HarnessRunEvent::Result(Box::new(
-            HarnessRunResultEvent {
-                header,
-                result: HarnessRunResult {
-                    outcome,
-                    output: output.map(this.project),
-                    public_view,
-                    history,
-                    usage,
-                    usage_snapshot,
-                    pending,
-                    execution_obligations,
-                    steering,
-                    unresolved_primary,
-                    checkpoint,
-                    post_run,
-                    deferred,
-                },
+        Poll::Ready(Some(RunEvent::Result(Box::new(RunResultEvent {
+            header,
+            result: RunResult {
+                outcome,
+                output: output.map(this.project),
+                public_view,
+                public_history,
+                usage,
+                usage_snapshot,
+                pending_usage,
+                execution_obligations,
+                steering,
+                unresolved_primary,
+                checkpoint,
+                post_run,
+                deferred,
             },
-        ))))
+        }))))
     }
 }
 
-impl<O> Drop for HarnessRunStream<O> {
+impl<O> Drop for RunStream<O> {
     fn drop(&mut self) {
         self.cancellation.cancel();
     }

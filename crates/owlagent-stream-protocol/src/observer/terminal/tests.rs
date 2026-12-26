@@ -1,7 +1,7 @@
 use owlagent_core::{CallKey, ResponseId, RunId, TargetOccurrence, ThreadId};
 use owlagent_harness::{
-    HarnessRunEvent,
-    run::{EventHeader, HarnessObservation, PublicCall},
+    RunEvent,
+    run::{EventHeader, PublicCall, RunObservation},
     tools::{DeferredRoute, ExternalRequest},
 };
 use serde_json::json;
@@ -18,14 +18,13 @@ fn header(sequence: u64) -> EventHeader {
     }
 }
 
-fn observer(routes: &[PublicCallRoute]) -> (HarnessAguiStreamObserver, Vec<CallKey>) {
+fn observer(routes: &[PublicCallRoute]) -> (AguiObserver, Vec<CallKey>) {
     let identity = header(1);
-    let mut observer =
-        HarnessAguiStreamObserver::new(identity.thread_id.clone(), identity.run_id.clone());
+    let mut observer = AguiObserver::run_tree(identity.thread_id.clone(), identity.run_id.clone());
     observer
-        .observe(&HarnessRunEvent::<()>::Observation {
+        .observe(&RunEvent::<()>::Observation {
             header: identity,
-            observation: HarnessObservation::RunStarted,
+            observation: RunObservation::RunStarted,
         })
         .unwrap();
     let response = ResponseId::new("response");
@@ -48,9 +47,9 @@ fn observer(routes: &[PublicCallRoute]) -> (HarnessAguiStreamObserver, Vec<CallK
         })
         .collect();
     let opened = observer
-        .observe(&HarnessRunEvent::<()>::Observation {
+        .observe(&RunEvent::<()>::Observation {
             header: header(2),
-            observation: HarnessObservation::CallsAccepted { response, calls },
+            observation: RunObservation::CallsAccepted { response, calls },
         })
         .unwrap();
     assert_eq!(
@@ -90,9 +89,9 @@ fn frontend_success_announces_only_explicit_frontend_calls_in_opening_order() {
         PublicCallRoute::Frontend,
     ]);
     let receipt = observer
-        .observe(&HarnessRunEvent::<()>::Observation {
+        .observe(&RunEvent::<()>::Observation {
             header: header(3),
-            observation: HarnessObservation::CallReplied(Box::new(
+            observation: RunObservation::CallReplied(Box::new(
                 owlagent_harness::run::PublicReply {
                     call: keys[1].clone(),
                     disposition: Some(owlagent_core::CallDisposition::Retained {

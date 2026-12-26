@@ -15,11 +15,11 @@ use owlagent::{Agent, bundled_prices};
 let agent = Agent::builder("metered")
     .pricing(bundled_prices())
     .build()?;
-let bindings = bindings.with_model_call_check(admission);
+let bindings = bindings.with_generation_admission(admission);
 let result = agent.run(input).host(bindings).await?;
 ```
 
-宿主通过 `GenerationAdmission::admit` 拒绝派发，或返回可携带 `RequestBudget` 的 `AdmittedGeneration`。结算结果不明时，按模型调用 ID 核对。从 `result.usage_snapshot.records` 查看实际服务模型、用量和计价结果。
+宿主通过 `GenerationAdmission::admit` 拒绝派发，或返回可携带 `RequestBudget` 的 `AdmittedGeneration`。结算结果不明时，按模型调用 ID 核对。`result.usage` 给出本次运行的用量增量。`result.usage_snapshot.records` 保存账本截至当前的累计记录，包括实际服务模型、用量计数和估价；跨运行汇总时，不要逐次相加这些快照。
 
 ```mermaid 先接纳再派发，按固定价格目录计算返回的用量。
 flowchart TD
@@ -32,13 +32,13 @@ flowchart TD
 
 ## 由宿主定时刷新
 
-改用 `prices-refresh`，它已包含 `prices`。用同一个 `PriceCache` 缓存 GitHub raw v3 数据，按宿主计划调用 `refresh_if_due`。默认一小时内直接复用缓存，不发 HTTP 请求：
+改用 `prices-refresh`，它已包含 `prices`。`PriceCache::builder()` 默认使用 `DEFAULT_SOURCE_URL` 指向的 GitHub raw v3 数据。按宿主计划调用同一个缓存的 `refresh_if_due`。默认一小时内直接复用缓存，不发 HTTP 请求：
 
 ```rust
 use std::sync::Arc;
 use owlagent::{Agent, PriceCache, harness::composition::ModelCostPolicy};
 
-let cache = PriceCache::github().open().await?;
+let cache = PriceCache::builder().open().await?;
 let agent = Agent::builder("metered")
     .pricing(ModelCostPolicy::Live(Arc::new(cache.handle())))
     .build()?;
@@ -47,7 +47,7 @@ cache.refresh_if_due().await?;
 
 打开缓存时直接读取内置价格或有效的磁盘快照，不发送 HTTP 请求。检查成功后重新计算有效期，HTTP 304 也算成功。刷新失败时继续使用最近的有效快照。
 
-根运行在接纳时固定快照，内联子运行继承同一版本。若供应商暂停生成，保留当时的价格目录；缓存更新后，用 `RunBindings::with_cost_catalog` 重新绑定原目录再恢复。
+根运行在接纳时固定快照，内联子运行继承同一版本。若供应商暂停生成，保留当时的价格目录；缓存更新后，用 `RunBindings::with_cost_catalog` 重新绑定原目录再恢复。恢复供应商暂停的生成时，将 `request.resume_usage` 设为 `true`。
 
 访问获准的内网 HTTPS 镜像时，用 `HttpPriceSource::new_with_access` 显式设置 `PrivateNetworkAccess::AllowLocal`；云元数据地址仍不可访问。用 `set_overlay` 配置宿主的精确费率。
 

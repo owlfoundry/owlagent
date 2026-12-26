@@ -310,7 +310,7 @@ authentication, and durable proxy lifecycle are independent Host/provider operat
 
 ## Computer, clipboard, and accessibility
 
-`ComputerTools` is an explicit opt-in, independent of browser and realtime. Model-facing
+`ComputerCapability` is an explicit opt-in, independent of browser and realtime. Model-facing
 `computer_*` tools use their exact native operations and independent Environment grants:
 
 | Operations                          | Model operands and bounds                                                                                                                                                                                    |

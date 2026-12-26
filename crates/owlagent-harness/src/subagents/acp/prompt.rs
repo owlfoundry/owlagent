@@ -5,7 +5,8 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_core::BoxFuture;
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -82,12 +83,12 @@ pub enum CallbackError {
 /// not dispatch effects: cancellation can discard it. An admitted action must
 /// retain its native ownership evidence even if the connection fails.
 pub trait PromptCallbacks: Send + Sync {
-    fn permission(&self, callback: Callback) -> ModelFuture<'_, Option<String>>;
-    fn dispatch(&self, callback: Callback) -> ModelFuture<'_, Result<Value, CallbackError>>;
+    fn permission(&self, callback: Callback) -> BoxFuture<'_, Option<String>>;
+    fn dispatch(&self, callback: Callback) -> BoxFuture<'_, Result<Value, CallbackError>>;
 
     /// Close and settle prompt-owned resources before reuse, independently of
     /// the peer's stop reason.
-    fn finish(&self, _scope: &CallbackScope) -> ModelFuture<'_, Result<(), CallbackError>> {
+    fn finish(&self, _scope: &CallbackScope) -> BoxFuture<'_, Result<(), CallbackError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -157,8 +158,8 @@ impl Steer {
     }
 }
 
-type Permissions<'a> = FuturesUnordered<ModelFuture<'a, (Value, Value)>>;
-type Actions<'a> = FuturesUnordered<ModelFuture<'a, (Value, Result<Value, CallbackError>)>>;
+type Permissions<'a> = FuturesUnordered<BoxFuture<'a, (Value, Value)>>;
+type Actions<'a> = FuturesUnordered<BoxFuture<'a, (Value, Result<Value, CallbackError>)>>;
 
 #[derive(Clone)]
 pub(super) struct ActionOwners(watch::Sender<usize>);
@@ -178,7 +179,7 @@ impl ActionOwners {
         &self,
         id: Value,
         operation: impl Future<Output = Result<Value, CallbackError>> + Send + 'static,
-    ) -> ModelFuture<'static, (Value, Result<Value, CallbackError>)> {
+    ) -> BoxFuture<'static, (Value, Result<Value, CallbackError>)> {
         self.0.send_modify(|active| *active += 1);
         let owner = Owner(self.clone());
         let task = tokio::spawn(async move {

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError,
     memory::file::{
@@ -108,7 +108,7 @@ impl Capability for FileMemoryCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             Ok(vec![
                 context

@@ -1,10 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CallDisposition, CallReply, Content, CutId, EffectDisposition, ExecutionId, SafeFailure,
     TerminalEffectOutcome, ToolReturnPart,
 };
-use owlagent_model::{CancellationToken, GenerationAdmission, ModelFuture};
+use owlagent_model::{CancellationToken, GenerationAdmission};
 use owlagent_storage::state::StateBlobStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,8 +21,9 @@ use crate::{
 };
 
 use super::{
-    Admission, AdmissionKey, AdmissionOperation, AppliedContext, ChildEdge, ChildEvent, Children,
-    Delegate, Operator, ParentCall, PlanLimits, Predecessor, Query, Resume, Steering, SubagentPlan,
+    AdmissionKey, AdmissionOperation, AdmissionOutcome, AppliedContext, ChildEdge, ChildEvent,
+    Children, Delegate, Operator, ParentCall, PlanLimits, Predecessor, Query, Resume, Steering,
+    SubagentPlan,
     inline::{InlineRun, child_error, unknown_child_effect},
 };
 
@@ -45,7 +47,7 @@ impl Capability for DelegationCapability {
         &'a self,
         context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         let (inline, host) = context.subagent_support();
         let mut set = Toolset::default();
         let text = json!({"type":"string","minLength":1,"maxLength":16384});
@@ -130,7 +132,7 @@ fn tool(
     declaration.description = Some(description.into());
     declaration.max_result_bytes = MAX_REPLY;
     let name = name.to_owned();
-    set.standalone(
+    set.raw_standalone(
         declaration,
         move |value: Value| {
             Command::parse(&name, value.clone())
@@ -285,7 +287,7 @@ impl DelegationRun {
             live: InlineParent {
                 configuration: live.configuration.clone(),
                 reporters: live.reporters.clone(),
-                generation: live.model_call_check.clone(),
+                generation: live.generation_admission.clone(),
                 effect_gate: live.execution.gate.clone(),
                 checkpoint_store: live.checkpoint.store.clone(),
                 environment: live
@@ -464,17 +466,17 @@ async fn admission(
     operator: &Operator,
     caller: ParentCall,
     key: AdmissionKey,
-    outcome: Admission,
+    outcome: AdmissionOutcome,
 ) -> Result<Value, SafeFailure> {
-    let original = if outcome == Admission::Unknown {
+    let original = if outcome == AdmissionOutcome::Unknown {
         match operator.info(caller, Query::Admission(key)).await {
             Ok(super::Info::Admission(original)) => original,
-            _ => Admission::Unknown,
+            _ => AdmissionOutcome::Unknown,
         }
     } else {
         outcome
     };
-    if original == Admission::Unknown {
+    if original == AdmissionOutcome::Unknown {
         return Err(unknown_child_effect("child_admission_unknown"));
     }
     encode(&original)

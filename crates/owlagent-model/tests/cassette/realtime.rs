@@ -6,7 +6,7 @@ use owlagent_model::{
     CancellationToken, GenerationLimits, Support,
     adapters::StaticApiKey,
     realtime::{
-        CodexLiveModel, LiveCall, RealtimeBinding, RealtimeConfig, RealtimeEvent, RealtimeSession,
+        LiveCall, OpenAiRealtime, RealtimeBinding, RealtimeConfig, RealtimeEvent, RealtimeSession,
         ResponseEnd, ResultDelivery,
     },
 };
@@ -67,7 +67,7 @@ pub async fn duplex(case: &str) {
     model_profile.route.dialect = "openai-realtime".into();
     model_profile.capabilities.duplex = Support::Yes;
     model_profile.capabilities.output_limit = Some(100);
-    let model = CodexLiveModel::bind(
+    let model = OpenAiRealtime::bind(
         model_profile.clone(),
         &wire.ws("/v1/realtime"),
         &wire.policy(),

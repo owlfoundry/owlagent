@@ -126,18 +126,14 @@ impl OverlaySnapshot {
 }
 
 #[derive(Clone)]
-pub struct OverlayCapability(pub(super) DesktopController);
+pub struct OverlayHandle(pub(super) DesktopController);
 
-impl OverlayCapability {
+impl OverlayHandle {
     /// Replace the transient overlay for this session's current share.
     ///
     /// # Errors
     /// The share changed, is closed, or the update is invalid.
-    pub fn overlay_set(
-        &self,
-        target: OverlayTarget,
-        update: OverlayUpdate,
-    ) -> Result<u64, DesktopError> {
+    pub fn set(&self, target: OverlayTarget, update: OverlayUpdate) -> Result<u64, DesktopError> {
         self.0.overlay_set(target, None, update)
     }
 }

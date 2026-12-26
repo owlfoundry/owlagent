@@ -3,7 +3,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 use crate::{
-    DispatchError, DispatchFailure, LocatorTarget, PrimaryFailureCause, PrimaryFailureKind,
+    DispatchDisposition, DispatchError, LocatorTarget, PrimaryFailureCause, PrimaryFailureKind,
     Rejection, stream::protocol,
 };
 
@@ -185,7 +185,10 @@ pub(super) fn error(
                 None => "openai_unclassified_rejection",
             },
         )),
-        disposition: rejection.map_or(DispatchFailure::Uncertain, DispatchFailure::Rejected),
+        disposition: rejection.map_or(
+            DispatchDisposition::Uncertain,
+            DispatchDisposition::Rejected,
+        ),
     }
 }
 

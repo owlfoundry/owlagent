@@ -334,14 +334,14 @@ impl fmt::Debug for RealtimeEvent {
     }
 }
 
-pub struct CodexLiveModel {
+pub struct OpenAiRealtime {
     profile: ModelProfile,
     endpoint: BoundEndpoint,
     client: Client,
     auth: Arc<dyn AuthSource>,
 }
 
-impl CodexLiveModel {
+impl OpenAiRealtime {
     #[must_use]
     pub const fn profile(&self) -> &ModelProfile {
         &self.profile
@@ -488,10 +488,9 @@ impl CodexLiveModel {
         )
         .await;
         #[cfg(feature = "oauth")]
-        if initial
-            .as_ref()
-            .is_err_and(|error| error.disposition == crate::DispatchFailure::ReplayableNeverStarted)
-            && let Some(ticket) = auth.recovery
+        if initial.as_ref().is_err_and(|error| {
+            error.disposition == crate::DispatchDisposition::ReplayableNeverStarted
+        }) && let Some(ticket) = auth.recovery
         {
             ticket.note_rejection();
             let auth = io

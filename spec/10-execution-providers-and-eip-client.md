@@ -60,12 +60,12 @@ owner epochs.
 
 ### Execution backend boundary
 
-| Backend                | Feature                       | Native access and ceiling                       |
-| ---------------------- | ----------------------------- | ----------------------------------------------- |
-| `DirectLocal`          | Built into `owlagent-harness` | Local Files and Shell under the process account |
-| `Envd`                 | `owlagent-harness/envd`       | EIP execution, isolation, ports and Computer    |
-| Optional native Docker | `owlagent-harness/docker`     | Files and Shell on an existing container        |
-| Optional native E2B    | `owlagent-harness/e2b`        | Files and Shell on an existing sandbox          |
+| Backend                  | Feature                       | Native access and ceiling                       |
+| ------------------------ | ----------------------------- | ----------------------------------------------- |
+| `LocalEnvironmentSource` | Built into `owlagent-harness` | Local Files and Shell under the process account |
+| `EnvdEnvironmentSource`  | `owlagent-harness/envd`       | EIP execution, isolation, ports and Computer    |
+| Optional native Docker   | `owlagent-harness/docker`     | Files and Shell on an existing container        |
+| Optional native E2B      | `owlagent-harness/e2b`        | Files and Shell on an existing sandbox          |
 
 Actual actions and limits come from the activated backend and Host policy. Direct Local does not
 become an OS sandbox because model-visible paths are scoped. Native Docker or E2B does not

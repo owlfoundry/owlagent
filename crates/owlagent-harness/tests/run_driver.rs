@@ -11,28 +11,29 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream};
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     Content, EffectDisposition, ErrorKind, InputId, InputKey, InputSource, Message, RequestPart,
     RequestUsage, ResponseStatus, RetryHint, SafeFailure, Usage, UsageUpdate, UsageUpdateMode,
 };
 use owlagent_harness::{
-    Agent, AgentBuilder, HarnessRunEvent, HarnessRunResult, HarnessRunStream, RunInput,
+    Agent, AgentBuilder, RunEvent, RunInput, RunResult, RunStream,
     capability::{
         Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, PostRunContext,
         PostRunParticipant,
     },
     checkpoint::{BoundaryKind, Frontier},
-    composition::{JsonProjection, ModelCostPolicy, OutputCandidate, OutputContract, OutputSchema},
+    composition::{JsonProjection, OutputCandidate, OutputContract, OutputSchema},
     run::{
-        AgentContext, AttemptFacts, BindContext, BudgetLimits, HarnessObservation,
-        HostConfiguration, ModelRequestFacts, ModelResponseFacts, RunDisposition, RunLimits,
+        AgentContext, AttemptFacts, BindContext, BudgetLimits, HostConfiguration,
+        ModelRequestFacts, ModelResponseFacts, RunDisposition, RunLimits, RunObservation,
         RunOverrides, StepFacts,
     },
     testing::{CutFault, TestHost, TestReporting},
 };
 use owlagent_model::{
-    DispatchError, DispatchFailure, FinishReason, ModelFuture, NewGenerationReason, PartKind,
-    PartValue, ProviderEvent, SuspensionRequirements, Transport,
+    DispatchDisposition, DispatchError, FinishReason, NewGenerationReason, PartKind, PartValue,
+    ProviderEvent, SuspensionRequirements, Transport,
     testing::{FunctionModel, ScriptedModel, Step, StepBarrier, TestModel, Turn},
 };
 use serde_json::{Value, json};
@@ -56,7 +57,7 @@ fn text_agent() -> Agent<(), String> {
         .instructions("文")
         .default_dependencies(|| ())
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap()
 }
@@ -72,29 +73,27 @@ fn error(code: &str, kind: ErrorKind) -> SafeFailure {
     }
 }
 
-fn failed<O>(result: &HarnessRunResult<O>) -> &SafeFailure {
+fn failed<O>(result: &RunResult<O>) -> &SafeFailure {
     let RunDisposition::Failed(failure) = result.outcome.disposition() else {
         panic!("expected failure, got {:?}", result.outcome.disposition());
     };
     failure
 }
 
-async fn drain<O>(
-    mut stream: HarnessRunStream<O>,
-) -> (Vec<HarnessObservation>, HarnessRunResult<O>) {
+async fn drain<O>(mut stream: RunStream<O>) -> (Vec<RunObservation>, RunResult<O>) {
     let mut events = Vec::new();
     let mut sequence = 0;
     while let Some(event) = stream.next().await {
         sequence += 1;
         match event {
-            HarnessRunEvent::Observation {
+            RunEvent::Observation {
                 header,
                 observation,
             } => {
                 assert_eq!(header.sequence, sequence);
                 events.push(observation);
             }
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Result(event) => {
                 assert_eq!(event.header.sequence, sequence);
                 assert_eq!(
                     &event.header.run_id,
@@ -263,9 +262,9 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
     assert_eq!(
         events,
         [
-            HarnessObservation::RunStarted,
-            HarnessObservation::StepStarted { ordinal: 0 },
-            HarnessObservation::StepFinished { ordinal: 0 }
+            RunObservation::RunStarted,
+            RunObservation::StepStarted { ordinal: 0 },
+            RunObservation::StepFinished { ordinal: 0 }
         ]
     );
     assert_eq!(failed(&result).code, "usage_limit_exceeded");
@@ -278,9 +277,9 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
     assert_eq!(
         events,
         [
-            HarnessObservation::RunStarted,
-            HarnessObservation::StepStarted { ordinal: 0 },
-            HarnessObservation::StepFinished { ordinal: 0 }
+            RunObservation::RunStarted,
+            RunObservation::StepStarted { ordinal: 0 },
+            RunObservation::StepFinished { ordinal: 0 }
         ]
     );
     assert_eq!(failed(&result).code, "model_call_check_failed");
@@ -336,7 +335,7 @@ impl Lifecycle {
 
 struct Post(Arc<AtomicUsize>);
 impl PostRunParticipant for Post {
-    fn invoke<'a>(&'a mut self, _: PostRunContext<'a>) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    fn invoke<'a>(&'a mut self, _: PostRunContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::ready(Ok(())))
     }
@@ -348,7 +347,7 @@ macro_rules! hook {
             &'a self,
             _: AgentContext<'a>,
             _: &'a $facts,
-        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
             Box::pin(std::future::ready(self.note($phase)))
         }
     };
@@ -366,7 +365,7 @@ impl Capability for Lifecycle {
         self.note("bind")?;
         Ok(CapabilityBinding::default().with_post_run(Post(self.post.clone())))
     }
-    fn on_run_enter<'a>(&'a self, _: AgentContext<'a>) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    fn on_run_enter<'a>(&'a self, _: AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(self.note("run_enter")))
     }
     hook!(on_run_exit, RunDisposition, "run_exit");
@@ -399,7 +398,7 @@ fn owners(
     (
         AgentBuilder::new("test")
             .output(OutputContract::text())
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .capability_arc(a.clone())
             .capability_arc(b),
         a,
@@ -442,7 +441,7 @@ async fn inner_lifecycles_are_ordered_and_required_exit_failure_revokes_output()
             ]
         );
         assert!(
-            matches!(result.history.messages.last(), Some(Message::Response(response)) if response.status == ResponseStatus::Accepted)
+            matches!(result.public_history.messages.last(), Some(Message::Response(response)) if response.status == ResponseStatus::Accepted)
         );
         assert_eq!(result.outcome.cleanup_issues().len(), 1);
         assert_eq!(result.output.is_none(), required);
@@ -473,9 +472,9 @@ async fn failed_entry_only_unwinds_successfully_entered_owners() {
             assert!(matches!(
                 events.as_slice(),
                 [
-                    HarnessObservation::RunStarted,
-                    HarnessObservation::StepStarted { ordinal: 0 },
-                    HarnessObservation::StepFinished { ordinal: 0 }
+                    RunObservation::RunStarted,
+                    RunObservation::StepStarted { ordinal: 0 },
+                    RunObservation::StepFinished { ordinal: 0 }
                 ]
             ));
         } else {
@@ -592,7 +591,7 @@ async fn native_json_contract_accepts_fragmented_google_wire_output() {
             |_| Ok(()),
             |value| Some(value.clone()),
         ))
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let result = agent.run(input()).host(host.bindings().0).await.unwrap();
@@ -624,7 +623,7 @@ async fn typed_and_erased_results_keep_present_null_and_validate_once_per_run() 
         let agent = AgentBuilder::new("typed")
             .default_dependencies(|| ())
             .output(contract)
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .build()
             .unwrap();
         let host = TestHost::new(Arc::new(TestModel::new().custom_output(Value::Null)));
@@ -675,7 +674,7 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
             )
             .json_projection(JsonProjection::Prompted),
         )
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let (events, result) = drain(agent.run(input()).host(host.bindings().0).stream()).await;
@@ -683,11 +682,11 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
     assert_eq!(result.usage.requests, 2);
     assert_eq!(result.usage.tokens.input_tokens, Some(4));
     assert_eq!(result.usage.tokens.output_tokens, Some(6));
-    assert_eq!(result.history.messages.len(), 4);
+    assert_eq!(result.public_history.messages.len(), 4);
     assert!(
-        matches!(&result.history.messages[2], Message::Request(request) if matches!(&request.parts[0], RequestPart::RetryPrompt { call: None, .. }))
+        matches!(&result.public_history.messages[2], Message::Request(request) if matches!(&request.parts[0], RequestPart::RetryPrompt { call: None, .. }))
     );
-    assert!(events.contains(&HarnessObservation::Recovery {
+    assert!(events.contains(&RunObservation::Recovery {
         retry: 1,
         limit: 1,
         reason: NewGenerationReason::OutputRetry,
@@ -708,7 +707,7 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
         evidence.offers[0].scope.sequence
     );
     assert_eq!(model.received().len(), 2);
-    assert_eq!(result.pending.unconfirmed, None);
+    assert_eq!(result.pending_usage.unconfirmed, None);
     let context = result
         .usage_snapshot
         .records
@@ -746,7 +745,7 @@ async fn exhausted_and_indeterminate_budgets_and_never_hint_stop_retries() {
                 },
                 ..Default::default()
             })
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .output(contract)
             .build()
             .unwrap();
@@ -787,12 +786,12 @@ async fn unsupported_calls_do_not_accept_mixed_responses_or_create_returns() {
             .await
             .unwrap();
         assert_eq!(failed(&result).code, "unsupported_tool_surface");
-        assert_eq!(result.pending.rejected_calls.len(), 1);
+        assert_eq!(result.pending_usage.rejected_calls.len(), 1);
         assert_eq!(
-            result.pending.rejected_calls[0].1,
+            result.pending_usage.rejected_calls[0].1,
             EffectDisposition::NotDispatched
         );
-        assert_eq!(result.history.messages.len(), 1);
+        assert_eq!(result.public_history.messages.len(), 1);
         assert!(result.output.is_none());
     }
 }
@@ -808,8 +807,8 @@ async fn truncation_is_a_model_failure_and_possible_dispatch_counts() {
     assert_eq!(failed(&result).kind, ErrorKind::ModelOrTransport);
     assert_eq!(result.usage.requests, 1);
     for (disposition, count) in [
-        (DispatchFailure::Uncertain, 1),
-        (DispatchFailure::NeverStarted, 0),
+        (DispatchDisposition::Uncertain, 1),
+        (DispatchDisposition::NeverStarted, 0),
     ] {
         let model = ScriptedModel::new([Turn::Reject(DispatchError {
             cause: None,
@@ -829,7 +828,7 @@ async fn truncation_is_a_model_failure_and_possible_dispatch_counts() {
                 .iter()
                 .filter(|event| matches!(
                     event,
-                    HarnessObservation::ModelRequest {
+                    RunObservation::ModelRequest {
                         transport: None,
                         ..
                     }
@@ -858,7 +857,7 @@ async fn cancellation_in_the_provider_poll_keeps_the_final_usage_update() {
     assert_eq!(result.usage.tokens.input_tokens, Some(17));
     assert!(events.iter().any(|event| matches!(
         event,
-        HarnessObservation::ModelRequest {
+        RunObservation::ModelRequest {
             transport: Some(Transport::InMemory),
             ..
         }
@@ -929,8 +928,8 @@ async fn dropping_a_blocked_stream_detaches_usage_and_cleans_up_without_its_cons
     let recovery = stream.usage_recovery();
     assert!(matches!(
         stream.next().await,
-        Some(HarnessRunEvent::Observation {
-            observation: HarnessObservation::RunStarted,
+        Some(RunEvent::Observation {
+            observation: RunObservation::RunStarted,
             ..
         })
     ));
@@ -970,7 +969,7 @@ async fn cancelled_reporting_continues_the_same_inflight_offer_with_a_five_secon
         assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
         assert_eq!(host.evidence().offers.len(), 1);
         assert_eq!(recovery.read().1.unconfirmed.is_none(), release);
-        assert_eq!(result.pending.cleanup.is_empty(), release);
+        assert_eq!(result.pending_usage.cleanup.is_empty(), release);
         assert!(result.post_run.is_none());
     }
 }
@@ -988,12 +987,12 @@ async fn lost_ack_is_reconciled_before_a_later_delta_without_repeating_model_wor
     let agent = AgentBuilder::new("lost-ack")
         .max_output_retries(1)
         .output(contract)
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let result = agent.run(input()).host(host.bindings().0).await.unwrap();
     assert_eq!(failed(&result).code, "business");
-    assert_eq!(result.pending.unconfirmed, None);
+    assert_eq!(result.pending_usage.unconfirmed, None);
     let evidence = host.evidence();
     assert_eq!(evidence.offers.len(), 2);
     assert_eq!(
@@ -1044,8 +1043,8 @@ async fn stop_with_native_activity_retains_provider_evidence_but_never_accepts()
         failed(&result).effect,
         Some(EffectDisposition::NotDispatched)
     );
-    assert!(result.pending.native_effects[0].result_observed);
-    assert_eq!(result.history.messages.len(), 1);
+    assert!(result.pending_usage.native_effects[0].result_observed);
+    assert_eq!(result.public_history.messages.len(), 1);
     assert_eq!(host.evidence().admissions.len(), 1);
 }
 
@@ -1065,7 +1064,7 @@ async fn tool_stop_and_nonbusiness_terminal_reasons_never_validate_or_retry() {
         let host = TestHost::new(Arc::new(model));
         let agent = AgentBuilder::new("business")
             .max_output_retries(3)
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .output(OutputContract::new(
                 OutputSchema::Text,
                 |_| -> Result<(), SafeFailure> { panic!("must not validate") },
@@ -1093,9 +1092,9 @@ async fn provider_suspension_keeps_its_hold_and_private_recovery_evidence() {
     let (_, result) = drain(text_agent().run(input()).host(host.bindings().0).stream()).await;
     assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
     assert_eq!(result.usage.tokens.input_tokens, Some(9));
-    let suspension = result.pending.suspension().unwrap();
+    let suspension = result.pending_usage.suspension().unwrap();
     assert_eq!(suspension.requirements().continuation, "private");
-    assert_eq!(result.pending.holds[0].call_id, *suspension.call_id());
+    assert_eq!(result.pending_usage.holds[0].call_id, *suspension.call_id());
     assert!(matches!(
         host.evidence().holds.get(suspension.call_id()),
         Some(owlagent_model::BudgetDisposition::PreserveSuspended)
@@ -1131,7 +1130,7 @@ async fn host_cancel_and_drain_returns_one_cancelled_terminal_and_no_post_run() 
     assert!(result.post_run.is_none());
     assert_eq!(result.usage.tokens.input_tokens, Some(5));
     assert!(
-        matches!(result.history.messages.last(), Some(Message::Response(response)) if response.status == ResponseStatus::InterruptedPrefix)
+        matches!(result.public_history.messages.last(), Some(Message::Response(response)) if response.status == ResponseStatus::InterruptedPrefix)
     );
 }
 
@@ -1190,7 +1189,7 @@ async fn required_terminal_rejection_classifies_all_outcomes_after_cleanup() {
             "suspended" => {
                 assert_eq!(*disposition, RunDisposition::Suspended);
                 assert!(cut.state().history_evidence.is_some());
-                assert!(result.pending.suspension().is_some());
+                assert!(result.pending_usage.suspension().is_some());
             }
             "failed" => assert!(
                 matches!(disposition, RunDisposition::Failed(f) if f.code == "attempt_exit")
@@ -1258,8 +1257,8 @@ async fn display_sees_reported_usage_in_full_reporter_mode() {
     let mut report_seen = false;
     while let Some(event) = stream.next().await {
         match event {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::UsageReport(chunk),
+            RunEvent::Observation {
+                observation: RunObservation::UsageReport(chunk),
                 ..
             } => {
                 assert_eq!(
@@ -1269,8 +1268,8 @@ async fn display_sees_reported_usage_in_full_reporter_mode() {
                 assert_eq!(chunk.records.len(), 1);
                 report_seen = true;
             }
-            HarnessRunEvent::Result(event) => assert_eq!(event.result.pending.unconfirmed, None),
-            HarnessRunEvent::Observation { .. } => {}
+            RunEvent::Result(event) => assert_eq!(event.result.pending_usage.unconfirmed, None),
+            RunEvent::Observation { .. } => {}
         }
     }
     assert!(report_seen);
@@ -1283,9 +1282,9 @@ async fn display_sees_reported_usage_in_full_reporter_mode() {
 )]
 async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modality() {
     use owlagent_core::{
-        DimensionTariff, ModalityUsage, ModelCostInput, ModelCostQuote, PricingBand,
-        PricingCatalog, PricingDecline, PricingMatcher, PricingRuleFamily, PricingTier,
-        ServiceTier, UsageCounter,
+        DimensionTariff, HostTariffCatalog, ModalityUsage, ModelCostInput, ModelCostQuote,
+        PricingBand, PricingDecline, PricingMatcher, PricingRuleFamily, PricingTier, ServiceTier,
+        UsageCounter,
     };
     use owlagent_harness::composition::{CatalogModelCostCapability, NoModelCostCapability};
     use time::OffsetDateTime;
@@ -1314,7 +1313,7 @@ async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modalit
             .collect(),
     };
     let origin = owlagent_model::testing::fixture_profile().route.origin;
-    let catalog = PricingCatalog::new(
+    let catalog = HostTariffCatalog::new(
         "frozen".into(),
         vec![PricingRuleFamily {
             matcher: PricingMatcher {
@@ -1429,7 +1428,7 @@ async fn a_failed_or_mismatched_required_ack_cannot_advance_or_fund_a_retry() {
             after_sequence: u64,
             scope: UsageScope,
             _: Vec<ModelUsageRecord>,
-        ) -> ModelFuture<'_, Result<UsageAck, SafeFailure>> {
+        ) -> BoxFuture<'_, Result<UsageAck, SafeFailure>> {
             let mut ack = UsageAck {
                 writer,
                 after_sequence,
@@ -1458,7 +1457,7 @@ async fn a_failed_or_mismatched_required_ack_cannot_advance_or_fund_a_retry() {
         let validator_calls = calls.clone();
         let agent = AgentBuilder::new("required-ack")
             .max_output_retries(1)
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .output(OutputContract::new(
                 OutputSchema::Text,
                 |_| Ok(()),
@@ -1473,9 +1472,9 @@ async fn a_failed_or_mismatched_required_ack_cannot_advance_or_fund_a_retry() {
         let result = agent.run(input()).host(bindings).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(failed(&result).code, "usage_report_failed");
-        assert_eq!(result.pending.acknowledged_through, 0);
+        assert_eq!(result.pending_usage.acknowledged_through, 0);
         assert_eq!(
-            result.pending.unconfirmed,
+            result.pending_usage.unconfirmed,
             Some((0, result.usage_snapshot.scope.sequence))
         );
         assert!(result.output.is_none());
@@ -1524,7 +1523,7 @@ async fn real_host_cancel_during_admission_preserves_unknown_hold_without_counti
         fn admit(
             &self,
             _: GenerationAdmissionRequest,
-        ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+        ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
             Box::pin(async {
                 self.0.notify_one();
                 std::future::pending().await
@@ -1534,15 +1533,15 @@ async fn real_host_cancel_during_admission_preserves_unknown_hold_without_counti
     let check = Arc::new(Check(tokio::sync::Notify::new()));
     let host = TestHost::new(Arc::new(TestModel::new()));
     let (bindings, token) = host.bindings();
-    let bindings = bindings.with_model_call_check(check.clone());
+    let bindings = bindings.with_generation_admission(check.clone());
     let task = tokio::spawn(text_agent().run(input()).host(bindings).stream().collect());
     check.0.notified().await;
     token.cancel();
     let result = task.await.unwrap().unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
     assert_eq!(result.usage.requests, 0);
-    assert_eq!(result.pending.unfenced.len(), 1);
-    assert!(result.pending.unfenced[0].1.is_none());
+    assert_eq!(result.pending_usage.unfenced.len(), 1);
+    assert!(result.pending_usage.unfenced[0].1.is_none());
 }
 
 #[tokio::test]
@@ -1561,8 +1560,8 @@ async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
         .stream();
     assert!(matches!(
         stream.next().await,
-        Some(HarnessRunEvent::Observation {
-            observation: HarnessObservation::RunStarted,
+        Some(RunEvent::Observation {
+            observation: RunObservation::RunStarted,
             ..
         })
     ));
@@ -1601,8 +1600,8 @@ async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
     while let Some(event) = stream.next().await {
         last += 1;
         match event {
-            HarnessRunEvent::Observation { header, .. } => assert_eq!(header.sequence, last),
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Observation { header, .. } => assert_eq!(header.sequence, last),
+            RunEvent::Result(event) => {
                 assert_eq!(event.header.sequence, last);
                 assert_eq!(
                     event.result.outcome.disposition(),
@@ -1632,7 +1631,7 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
             &'a self,
             _: AgentContext<'a>,
             _: &'a AttemptFacts,
-        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
             Box::pin(std::future::ready(Err(error(
                 "attempt_cleanup_failed",
                 ErrorKind::CapabilityOrLifecycle,
@@ -1642,7 +1641,7 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
             &'a self,
             _: AgentContext<'a>,
             _: &'a StepFacts,
-        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
             self.host.cancel();
             Box::pin(std::future::ready(Ok(())))
         }
@@ -1650,7 +1649,7 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
     let host = TestHost::new(Arc::new(TestModel::new()));
     let (bindings, token) = host.bindings();
     let agent = AgentBuilder::new("cleanup")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .output(OutputContract::new(
             OutputSchema::Text,
             |_| -> Result<(), SafeFailure> {
@@ -1668,7 +1667,7 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
     let result = agent.run(input()).host(bindings).await.unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
     assert_eq!(
-        result.pending.cleanup[0].failure.code,
+        result.pending_usage.cleanup[0].failure.code,
         "attempt_cleanup_failed"
     );
     assert!(result.output.is_none());
@@ -1741,7 +1740,7 @@ async fn file_understanding_uses_its_reader_route_before_content_filter_and_rech
         let scope = Arc::new(AtomicUsize::new(0));
         let toggle = scope.clone();
         let agent = AgentBuilder::new("reader-fixture")
-            .tool(Tool::standalone(
+            .tool(Tool::raw_standalone(
                 ToolDeclaration::new("advance", json!({"type":"object"})),
                 Ok::<Value, SafeFailure>,
                 None,
@@ -1754,7 +1753,7 @@ async fn file_understanding_uses_its_reader_route_before_content_filter_and_rech
                 |()| Ok(Vec::new()),
             ))
             .output(OutputContract::text())
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .build()
             .unwrap();
         let mut input = input();

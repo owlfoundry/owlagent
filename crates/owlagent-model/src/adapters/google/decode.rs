@@ -13,8 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    DispatchRequest, FinishReason, Metadata, NativeEffectEvidence, PartId, PartKind, PartValue,
-    ProviderEvent, ReplayBytes, stream::protocol,
+    DispatchRequest, FinishReason, NativeEffectEvidence, PartId, PartKind, PartValue,
+    ProviderEvent, ProviderMetadataUpdate, ReplayBytes, stream::protocol,
 };
 
 use super::super::{
@@ -411,7 +411,7 @@ impl Decoder for GoogleDecoder {
                 .or_else(|| raw["service_tier"].as_str())
                 .and_then(gla_service_tier)
         };
-        let update = Metadata {
+        let update = ProviderMetadataUpdate {
             served_id: value["modelVersion"].as_str().map(str::to_owned),
             provider_response_id: response_id.map(str::to_owned),
             price_context: super::super::generate::price_context(

@@ -5,11 +5,11 @@ description: 绑定限定范围的浏览器、授权人工接管，并将双工�
 
 # 浏览器、计算机操作与实时桌面
 
-操作 CDP 页面需要 `browser` 和宿主管理的 `Arc<BrowserScope>`。双工会话需要 `realtime` 和 `Arc<CodexLiveModel>`。浏览器和桌面分别授权；仅提供桌面引导时无需原生桌面挂载。
+操作 CDP 页面需要 `browser` 和宿主管理的 `Arc<BrowserScope>`。双工会话需要 `realtime` 和 `Arc<OpenAiRealtime>`。浏览器和桌面分别授权；仅提供桌面引导时无需原生桌面挂载。
 
 ## 限定浏览器范围
 
-构建智能体时注册 `BrowserUseCapability`。宿主管理网络隔离、可访问的标签页、文件权限和人工接管策略，再将浏览器键绑定到授权范围：
+构建智能体时注册 `BrowserCapability`。宿主管理网络隔离、可访问的标签页、文件权限和人工接管策略，再将浏览器键绑定到授权范围：
 
 ```rust
 use owlagent::harness::browser::{BrowserBinding, BrowserCatalog};
@@ -21,7 +21,7 @@ let catalog = BrowserCatalog::new(
 let bindings = bindings.with_browsers(catalog);
 ```
 
-只有一个浏览器时会自动选中它。多个浏览器需配置默认项或显式传入浏览器键。远程连接同时启用 `envd-client` 和 `browser`，通过 [EnvdSource::new](./features) 适配已获准的 `a13n.cdp.v1` 隧道，权限范围限定在原 Device。
+只有一个浏览器时会自动选中它。多个浏览器需配置默认项或显式传入浏览器键。远程连接同时启用 `envd-client` 和 `browser`，通过 [EnvdBrowserSource::new](./features) 适配已获准的 `a13n.cdp.v1` 隧道，权限范围限定在原 Device。
 
 ::: warning 人工接管
 接管期间停止操作，等用户交还控制权后重新观察页面。接管前的元素和截图引用可能已失效。
@@ -29,15 +29,15 @@ let bindings = bindings.with_browsers(catalog);
 
 ## 注册原子计算机工具
 
-构建智能体时注册 `ComputerTools`，再通过 `RunBindings::with_environment` 绑定宿主管理的挂载目录。工具列表取决于挂载提供的能力和当前授权。
+构建智能体时注册 `ComputerCapability`，再通过 `RunBindings::with_mounts` 绑定宿主管理的挂载目录。工具列表取决于挂载提供的能力和当前授权。
 
-如果普通 Run 只注册了 `ComputerTools`，且有多个可见挂载但未设置默认挂载，宿主会在模型上下文中提供这些挂载的别名；发现桌面无需注册文件或命令工具。
+如果普通 Run 只注册了 `ComputerCapability`，且有多个可见挂载但未设置默认挂载，宿主会在模型上下文中提供这些挂载的别名；发现桌面无需注册文件或命令工具。
 
 ```rust
-use owlagent::{Agent, harness::environment::ComputerTools};
+use owlagent::{Agent, harness::environment::ComputerCapability};
 
 let agent = Agent::builder("desktop")
-    .capability(ComputerTools::default())
+    .capability(ComputerCapability::default())
     .build()?;
 ```
 
@@ -67,9 +67,10 @@ let config = match native {
     Some((share, grant)) => guide.native_share(share, grant),
     None => guide,
 };
-let session: LiveSession<String> = agent.live(
-    (), input, bindings, Default::default(), live_model, Some(config),
-);
+let session: LiveSession<String> = agent
+    .live(input, live_model)
+    .desktop(config)
+    .host(bindings);
 let handle: LiveHandle = session.handle();
 if let (Some(desktop), Some((jpeg, w, h))) = (handle.desktop(), frame) {
     let queued = desktop.offer_frame(jpeg, w, h)?;
@@ -85,7 +86,7 @@ flowchart TD
     S --> D[桌面标注]
 ```
 
-入队成功不代表画面已经送达。持续推送时，把句柄交给输入任务，同时用 `collect()` 驱动会话直到得到终态结果或 `StreamTruncated`。宿主推送的图片仅供引导。Control 模式使用同一组原子工具。先注册 `ComputerTools`，再用 `DesktopMode::Control` 和 `native_share(share, grant)`；分别批准观察和输入。指针调用使用 `normalized_1000` 坐标空间，并可用 `observation_id: "live"` 引用本轮已确认的原生共享画面。Guide 模式只开放读取和标注。旧版 `computer_batch` 已移除。
+入队成功不代表画面已经送达。持续推送时，把句柄交给输入任务，同时用 `collect()` 驱动会话直到得到终态结果或 `StreamTruncated`。宿主推送的图片仅供引导。Control 模式使用同一组原子工具。先注册 `ComputerCapability`，再用 `DesktopMode::Control` 和 `native_share(share, grant)`；分别批准观察和输入。指针调用使用 `normalized_1000` 坐标空间，并可用 `observation_id: "live"` 引用本轮已确认的原生共享画面。Guide 模式只开放读取和标注。旧版 `computer_batch` 已移除。
 
 输入效果未知、部分执行或清理未确认时，当前会话会冻结新的输入。宿主核实原操作并确认已释放输入后，调用 `desktop.reconcile_input()`，再调用 `desktop.resume_control()`。指针操作如果使用 `observation_id: "live"`，需等待当前控制 epoch 的新共享画面送达。也可以在该 epoch 重新调用 `computer_observe`，使用它返回的观察 ID。失去原执行所有者时，会话终止，原操作不得重放。
 

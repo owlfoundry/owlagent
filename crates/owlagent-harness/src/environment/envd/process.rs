@@ -14,7 +14,7 @@ use crate::environment::{
 use owlagent_envd_client::{
     protocol::{DispatchStage, EncodedBytes, ErrorKind, ReceiptStage},
     session::{OriginalOperation, fresh_operation},
-    transport::Error,
+    transport::TransportError as Error,
 };
 
 use super::{

@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use owlagent_core::{CallKey, ModelAttemptId, ResponseId, RunId, ThreadId};
 use owlagent_harness::{
-    HarnessRunEvent,
-    run::{EventHeader, HarnessObservation, MemoryDelivery, MemoryStatus},
+    RunEvent,
+    run::{EventHeader, MemoryDelivery, MemoryStatus, RunObservation},
 };
 use owlagent_stream_protocol::{
-    AguiEventProcessor, HarnessAguiStreamObserver,
+    AguiEventProcessor, AguiObserver,
     consumer::StreamConsumer,
     correlation::{CallAssociation, ScopedCall},
     display::{
@@ -120,11 +120,11 @@ impl AguiEventProcessor for Filter {
 
 fn source_prefix(scope: &DisplayIdentity, journal: &mut Journal) -> String {
     let response = ResponseId::new("response");
-    let mut observer = HarnessAguiStreamObserver::new(scope.thread.clone(), scope.run.clone())
-        .with_processor(Filter);
+    let mut observer =
+        AguiObserver::run_tree(scope.thread.clone(), scope.run.clone()).with_processor(Filter);
     let source = [
-        HarnessObservation::RunStarted,
-        HarnessObservation::MemoryContext {
+        RunObservation::RunStarted,
+        RunObservation::MemoryContext {
             response: response.clone(),
             mounts: vec![MemoryDelivery {
                 mount: "workspace".into(),
@@ -136,13 +136,13 @@ fn source_prefix(scope: &DisplayIdentity, journal: &mut Journal) -> String {
             truncated: false,
         },
         // One source item opens a resumed part and sends its first delta: two visible frames.
-        HarnessObservation::ModelTextDelta {
+        RunObservation::ModelTextDelta {
             attempt: ModelAttemptId::new("attempt"),
             response: response.clone(),
             part: 0,
             text: "not visible 🦉é".into(),
         },
-        HarnessObservation::ModelResponse {
+        RunObservation::ModelResponse {
             response,
             accepted: true,
         },
@@ -151,7 +151,7 @@ fn source_prefix(scope: &DisplayIdentity, journal: &mut Journal) -> String {
     for (index, observation) in source.into_iter().enumerate() {
         let sequence = index as u64 + 1;
         let batch = observer
-            .observe(&HarnessRunEvent::<()>::Observation {
+            .observe(&RunEvent::<()>::Observation {
                 header: EventHeader {
                     thread_id: scope.thread.clone(),
                     run_id: scope.run.clone(),

@@ -7,10 +7,10 @@ use futures_util::future::BoxFuture;
 use owlagent_envd_client::{
     inventory::Capabilities,
     session::{
-        Acquire, Acquisition, AcquisitionStore, Cleanup, Device, DeviceIdentity,
-        Error as SessionError, ReadySession, Recovery, SessionPolicy,
+        Acquire, Acquisition, AcquisitionStore, Cleanup, Device, DeviceIdentity, ReadySession,
+        Recovery, SessionError, SessionPolicy,
     },
-    tunnel::Browser,
+    tunnel::BrowserSlot,
 };
 
 use super::*;
@@ -253,7 +253,7 @@ async fn guarded_computer_dispatch_reports_local_refusal_and_reconciles_only_ori
     let refused = session
         .call_computer_mutation(method, params.clone(), Box::new(|_| {}))
         .await;
-    assert!(matches!(refused, Err(Error::NotAdmitted)));
+    assert!(matches!(refused, Err(TransportError::NotAdmitted)));
     let digest = request_digest(method, params.clone()).unwrap();
     let (lost, ()) = tokio::join!(
         session.call_computer_mutation(
@@ -270,7 +270,7 @@ async fn guarded_computer_dispatch_reports_local_refusal_and_reconciles_only_ori
             // Carrier loses the typed result; only the original receipt remains recoverable.
         }
     );
-    assert!(matches!(lost, Err(Error::Disconnected)));
+    assert!(matches!(lost, Err(TransportError::Disconnected)));
     let original = OriginalOperation {
         id: &operation,
         method,
@@ -319,11 +319,11 @@ async fn ordinary_admission_is_closed_until_exact_readiness() {
                 assert!(matches!(
                     raw.call(Some(&scope), "file.stat", stat_params("/test/file"))
                         .await,
-                    Err(Error::Attachment)
+                    Err(TransportError::Attachment)
                 ));
                 assert!(matches!(
                     raw.open_writer(&scope, "writer").await,
-                    Err(Error::Attachment)
+                    Err(TransportError::Attachment)
                 ));
                 if matches!(rejection, "none" | "readiness") {
                     reply_ready(&mut peer, if rejection == "none" { 7 } else { 8 }).await;
@@ -420,7 +420,7 @@ async fn reservation_failure_fences_old_owner_and_lost_attach_keeps_epoch_high_w
     ));
     assert!(matches!(
         old.call("file.stat", stat_params("/test/stale")).await,
-        Err(Error::Attachment)
+        Err(TransportError::Attachment)
     ));
     old.close().await.unwrap();
     assert!(
@@ -512,7 +512,7 @@ async fn fixed_carrier_absence_requires_both_id_fields_or_neither_and_exact_neve
 }
 
 async fn tunnel_socket(
-    browser: &Browser,
+    browser: &BrowserSlot,
     token: &str,
     suffix: &str,
 ) -> Option<WebSocketStream<TcpStream>> {
@@ -767,7 +767,7 @@ async fn lost_start_looks_up_original_effect_and_never_dispatches_a_second_comma
             let start = request(&mut peer, "process.start").await;
             assert_eq!(start["params"]["context"]["operation_id"], json!(operation));
         });
-        assert!(matches!(unanswered, Err(Error::Disconnected)));
+        assert!(matches!(unanswered, Err(TransportError::Disconnected)));
         let (result, ()) = tokio::join!(session.resolve_start(&original), async {
             let mut seen = std::collections::HashSet::from(["effect-once".into()]);
             if mode == "pending" {
@@ -817,7 +817,7 @@ async fn lost_start_looks_up_original_effect_and_never_dispatches_a_second_comma
                 assert_eq!(result.unwrap()["process"]["handle"], "original-handle");
             }
             "failure" => {
-                let Err(Error::Remote(error)) = result else {
+                let Err(TransportError::Remote(error)) = result else {
                     panic!("expected native failure")
                 };
                 assert_eq!(error.kind, ErrorKind::CommandStartFailed);
@@ -860,7 +860,7 @@ async fn lost_commit_has_one_publication_attempt_and_uses_original_receipt() {
             json!(operation)
         );
     });
-    assert!(matches!(unanswered, Err(Error::Disconnected)));
+    assert!(matches!(unanswered, Err(TransportError::Disconnected)));
     // A RESET can reclaim an unaccepted candidate, not a commit already owned by Envd.
     let reset = peer.data(Kind::Reset).await;
     assert_eq!(reset.selectors, selectors);
@@ -1103,16 +1103,16 @@ async fn new_epoch_never_consumes_old_esf1_tail_or_loses_valid_scope_to_old_malf
     let current = current.unwrap();
     assert!(matches!(
         reader.next_frame().await,
-        Err(Error::Disconnected)
+        Err(TransportError::Disconnected)
     ));
     peer.answer(&old_wire, json!({})).await;
     assert!(matches!(
         old_call.await.unwrap(),
-        Err(Error::InvalidResponse(_))
+        Err(TransportError::InvalidResponse(_))
     ));
     assert!(matches!(
         current.reader("old-screen", kind).await,
-        Err(Error::Attachment)
+        Err(TransportError::Attachment)
     ));
     open_screen(&current, &mut peer, "screen").await;
     let (fresh, ()) = tokio::join!(
@@ -1308,7 +1308,7 @@ async fn resumable_browser_uses_the_rotated_slot_and_one_fresh_token_per_epoch()
         )
         .await;
     });
-    assert!(matches!(rejected, Err(Error::Remote(_))));
+    assert!(matches!(rejected, Err(TransportError::Remote(_))));
     let (second, mut socket) = tokio::join!(
         browser.open_resumable(&retained, "continuity-fixture"),
         async {
@@ -1431,7 +1431,7 @@ async fn retained_disconnect_is_active_during_prepare_and_pending_reconnect() {
     let retained = retained.unwrap();
     assert!(matches!(
         browser.prepare(&retained, Some(BrowserMode::Attach)).await,
-        Err(Error::Attachment)
+        Err(TransportError::Attachment)
     ));
     let (prepared, ()) = tokio::join!(
         browser.prepare(&retained, Some(BrowserMode::Managed)),

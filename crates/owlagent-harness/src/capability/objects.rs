@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use owlagent_core::BoxFuture;
 use owlagent_core::{Content, EffectDisposition, ErrorKind, ObjectRef, SafeFailure};
-use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError,
     object::{DEFAULT_MAX_OBJECT_BYTES, MAX_OBJECT_BYTES, ObjectInfo, ObjectRetention, ObjectUri},
@@ -23,6 +23,8 @@ use super::{
     Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
 };
 
+pub(crate) const ID: &str = "owlagent.objects";
+
 /// Run-bound management of immutable objects in a Host catalog.
 #[derive(Clone, Debug)]
 pub struct ObjectStoreCapability {
@@ -34,7 +36,7 @@ pub struct ObjectStoreCapability {
 impl Default for ObjectStoreCapability {
     fn default() -> Self {
         Self {
-            id: CapabilityId::new("owlagent.objects"),
+            id: CapabilityId::new(ID),
             capture_media: false,
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
         }
@@ -79,7 +81,7 @@ impl Capability for ObjectStoreCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             let files = context.environment().is_some();
             let bound = context
@@ -187,7 +189,7 @@ impl BoundObjects {
     fn tools(self: &Arc<Self>, files: bool) -> Toolset {
         let reference = json!({"ref":{"type":"string", "pattern":"^owlagent-object://obj_"}});
         let mut tools = Toolset::default()
-            .standalone(declaration("asset_info", reference.clone(), &["ref"]), decode::<RefArgs>, None, {
+            .raw_standalone(declaration("asset_info", reference.clone(), &["ref"]), decode::<RefArgs>, None, {
                 let bound = self.clone();
                 move |args, _| {
                     let bound = bound.clone();
@@ -198,7 +200,7 @@ impl BoundObjects {
                     })
                 }
             }, content)
-            .standalone(declaration("asset_delete", reference.clone(), &["ref"]), decode::<RefArgs>, None, {
+            .raw_standalone(declaration("asset_delete", reference.clone(), &["ref"]), decode::<RefArgs>, None, {
                 let bound = self.clone();
                 move |args, _| {
                     let bound = bound.clone();
@@ -209,7 +211,7 @@ impl BoundObjects {
                     })
                 }
             }, content)
-            .standalone(declaration("asset_list", json!({"offset":{"type":"integer", "minimum":0}, "limit":{"type":"integer", "minimum":1,"maximum":100}}), &[]), |value| {
+            .raw_standalone(declaration("asset_list", json!({"offset":{"type":"integer", "minimum":0}, "limit":{"type":"integer", "minimum":1,"maximum":100}}), &[]), |value| {
                 let args: ListArgs = decode(value)?;
                 if !(1..=100).contains(&args.limit) { return Err(validation_failure()); }
                 Ok::<_, SafeFailure>(args)
@@ -244,7 +246,7 @@ impl BoundObjects {
                 .into(),
         );
         let cap = store.max_result_bytes;
-        let mut registered = Tool::<()>::standalone(
+        let mut registered = Tool::<()>::raw_standalone(
             store,
             move |value| {
                 let has_alias = value.get("alias").is_some();
@@ -288,7 +290,7 @@ impl BoundObjects {
             );
             d.version = "2".into();
             let cap = d.max_result_bytes;
-            let mut registered = Tool::<()>::standalone(
+            let mut registered = Tool::<()>::raw_standalone(
                 d,
                 decode::<ImportArgs>,
                 None,

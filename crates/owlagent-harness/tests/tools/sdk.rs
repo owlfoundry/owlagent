@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, sync::atomic::AtomicBool};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{CallArguments, HistoryScope, LineageId, ResponsePart, RunId, ThreadId};
 use owlagent_harness::{
     capability::{Capability, CapabilityId, CapabilityRequirements},
@@ -7,7 +8,7 @@ use owlagent_harness::{
     run::{AgentContext, EgressPolicy, ModelBinding, RunBindings, RunIdentity, RunUse, StepFacts},
     tools::{ToolSource, Toolset},
 };
-use owlagent_model::{CancellationToken, ModelFuture, SuspensionRequirements};
+use owlagent_model::{CancellationToken, SuspensionRequirements};
 
 use super::*;
 
@@ -50,7 +51,7 @@ async fn omitted_argument_frames_are_empty_objects_only_at_the_decoding_boundary
     let agent = builder()
         .output(contract)
         .tool(counting_tool(hidden, &seen, true))
-        .tool(Tool::standalone(
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("read", json!({"type":"object"})),
             |value| {
                 if value == json!({}) {
@@ -66,7 +67,7 @@ async fn omitted_argument_frames_are_empty_objects_only_at_the_decoding_boundary
             },
             |()| Ok(Vec::new()),
         ))
-        .tool(Tool::standalone(
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("required", json!({"type":"object","required":["field"]})),
             |value: Value| {
                 value
@@ -118,7 +119,7 @@ async fn omitted_argument_frames_are_empty_objects_only_at_the_decoding_boundary
     assert_valid_cut_and_public_history(&result);
 }
 
-fn assert_omitted_arguments_preserved(result: &HarnessRunResult<String>) {
+fn assert_omitted_arguments_preserved(result: &RunResult<String>) {
     let cut = result.checkpoint.latest_candidate().unwrap();
     let actual: Vec<_> = cut
         .state()
@@ -141,7 +142,7 @@ fn assert_omitted_arguments_preserved(result: &HarnessRunResult<String>) {
     assert!(matches!(actual[5], ResponsePart::OutputCall(call) if call.arguments.is_none()));
 }
 
-pub(super) fn assert_valid_cut_and_public_history(result: &HarnessRunResult<String>) {
+pub(super) fn assert_valid_cut_and_public_history(result: &RunResult<String>) {
     let cut = result.checkpoint.latest_candidate().unwrap();
     let state = cut.state();
     owlagent_core::validate_history(
@@ -152,8 +153,8 @@ pub(super) fn assert_valid_cut_and_public_history(result: &HarnessRunResult<Stri
     )
     .unwrap();
     owlagent_core::validate_history(
-        &result.history.scope,
-        &result.history,
+        &result.public_history.scope,
+        &result.public_history,
         &BTreeSet::new(),
         None,
     )
@@ -164,8 +165,8 @@ pub(super) fn assert_valid_cut_and_public_history(result: &HarnessRunResult<Stri
 async fn standalone_and_external_construct_for_a_nonunit_agent() {
     let agent = AgentBuilder::new("nonunit")
         .deps::<String>()
-        .cost_policy(ModelCostPolicy::Disabled)
-        .tool(Tool::standalone(
+        .unpriced()
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("read", json!({"type":"object"})),
             Ok::<Value, _>,
             None,
@@ -261,7 +262,7 @@ fn typed_registration_requires_an_object_root_but_accepts_composed_schemas() {
 #[tokio::test(start_paused = true)]
 async fn cancelling_a_low_level_tool_token_does_not_interrupt_its_lease() {
     let agent = builder()
-        .tool(Tool::standalone(
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("read", json!({"type":"object"})),
             Ok::<Value, SafeFailure>,
             None,
@@ -361,7 +362,7 @@ impl Capability for ScopedTool {
     fn on_run_enter<'a>(
         &'a self,
         mut context: AgentContext<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         *context.scratch::<bool>().unwrap() = true;
         Box::pin(async { Ok(()) })
     }
@@ -370,7 +371,7 @@ impl Capability for ScopedTool {
         &'a self,
         mut context: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         assert!(*context.scratch::<bool>().unwrap());
         let mut tool = ToolDeclaration::new("get", json!({"type":"object"}));
         tool.grant = Some("read".into());
@@ -380,7 +381,7 @@ impl Capability for ScopedTool {
         let revoke = self.revoke.clone();
         let calls = self.calls.clone();
         Box::pin(async move {
-            Ok(vec![Toolset::default().standalone(
+            Ok(vec![Toolset::default().raw_standalone(
                 tool,
                 move |value| {
                     revoke.store(true, Ordering::SeqCst);
@@ -473,7 +474,7 @@ impl Capability for ResumeTool {
         &'a self,
         _: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         let mut tool = ToolDeclaration::new("get", json!({"type":"object"}));
         let changed = self.source_changed.load(Ordering::SeqCst);
         tool.source = ToolSource::Named(if changed { "replacement" } else { "original" }.into());

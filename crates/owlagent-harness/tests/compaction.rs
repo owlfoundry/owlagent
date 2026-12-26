@@ -12,13 +12,14 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BytesValue, CanonicalHistory, Content, CutId, ErrorKind, HistoryScope, InputId, InputKey,
     InputSource, LineageId, MediaSource, Message, ModelRequest, ModelResponse, ModelUsageSource,
     RequestPart, ResponseId, ResponsePart, ResponseStatus, SafeFailure, ThreadId,
 };
 use owlagent_harness::{
-    Agent, AgentBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, RunEvent, RunInput,
     capability::{
         CapabilityState, MemoryAccess, Namespace,
         file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
@@ -27,18 +28,18 @@ use owlagent_harness::{
         BoundaryKind, BoundarySink, CheckpointCandidate, CheckpointCompatibility,
         CompactionReplacement, Frontier, HarnessState, Publication, RestoreRequest,
     },
-    composition::{ModelCostPolicy, OutputContract},
+    composition::OutputContract,
     run::{
-        CompactionBinding, ContextContribution, ContextRetention, EgressPolicy, HarnessObservation,
-        HostConfiguration, InstructionBlock, InstructionPlacement, ModelBinding, PatchStatus,
-        RequestContext, RunBindings, RunDisposition,
+        CompactionBinding, ContextContribution, ContextRetention, EgressPolicy, HostConfiguration,
+        InstructionBlock, InstructionPlacement, ModelBinding, PatchStatus, RequestContext,
+        RunBindings, RunDisposition, RunObservation,
     },
     testing::{CutFault, TestExecution, TestHost, TestReporting},
 };
 use owlagent_model::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, DispatchStream,
-    EstablishError, FinishReason, GenerationAdmission, InstructionStability, Model, ModelFuture,
-    ModelProfile, ModelStream, ModelStreamRequest, NewGenerationReason, PartDelta, PartKind,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchRequest, DispatchStream,
+    EstablishError, FinishReason, GenerationAdmission, InstructionStability, Model, ModelProfile,
+    ModelStream, ModelStreamRequest, NewGenerationReason, PartDelta, PartKind,
     PreparedModelRequest, ProjectionOptions, ProviderEvent, Rejection, Transport,
     adapters::{
         EndpointPolicy, StaticApiKey, TransportLimits,
@@ -56,7 +57,7 @@ use serde_json::json;
 fn agent() -> Agent<(), String> {
     AgentBuilder::new("compaction")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap()
 }
@@ -189,7 +190,7 @@ async fn applied_compaction_cannot_relabel_an_unsupported_memory_namespace() {
     let owner = capability.owner().clone();
     let memory_agent = AgentBuilder::new("compaction")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .capability_arc(capability)
         .build()
         .unwrap();
@@ -234,7 +235,7 @@ async fn applied_compaction_cannot_relabel_an_unsupported_memory_namespace() {
         let (agent, bindings) = if active {
             (
                 memory_agent.clone(),
-                bindings.with_input(
+                bindings.with_erased_capability_input(
                     owner.clone(),
                     FileMemoryMounts(vec![FileMemoryMount {
                         name: "notes".into(),
@@ -370,11 +371,11 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
         let mut dispositions = Vec::new();
         while let Some(event) = stream.next().await {
             match event {
-                HarnessRunEvent::Observation {
-                    observation: HarnessObservation::PatchDisposition { disposition, .. },
+                RunEvent::Observation {
+                    observation: RunObservation::PatchDisposition { disposition, .. },
                     ..
                 } => dispositions.push(disposition),
-                HarnessRunEvent::Result(event) => {
+                RunEvent::Result(event) => {
                     assert_eq!(
                         event.result.outcome.disposition(),
                         &RunDisposition::Completed,
@@ -387,7 +388,7 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
                     );
                     cut = event.result.checkpoint.latest_candidate().unwrap();
                 }
-                HarnessRunEvent::Observation { .. } => (),
+                RunEvent::Observation { .. } => (),
             }
         }
         assert_eq!(dispositions, [status]);
@@ -434,7 +435,7 @@ async fn verified_external_bytes_are_equivalent_and_exact_receipt_replay_keeps_t
         restored.outcome.disposition(),
         RunDisposition::Failed(_)
     ));
-    assert_eq!(restored.history.messages, []);
+    assert_eq!(restored.public_history.messages, []);
     assert_eq!(model.received().len(), 4);
 }
 
@@ -578,15 +579,15 @@ async fn changed_prefix_is_stale_without_partial_replacement() {
         let mut rejected_as_stale = false;
         while let Some(event) = stream.next().await {
             match event {
-                HarnessRunEvent::Observation {
+                RunEvent::Observation {
                     observation:
-                        HarnessObservation::PatchDisposition {
+                        RunObservation::PatchDisposition {
                             disposition: PatchStatus::Stale,
                             ..
                         },
                     ..
                 } => rejected_as_stale = true,
-                HarnessRunEvent::Result(event) => {
+                RunEvent::Result(event) => {
                     let cut = event.result.checkpoint.latest_candidate().unwrap();
                     assert_eq!(
                         event.result.outcome.disposition(),
@@ -608,7 +609,7 @@ async fn changed_prefix_is_stale_without_partial_replacement() {
                     assert_eq!(cut.state().retired, []);
                     assert!(cut.state().context.is_none());
                 }
-                HarnessRunEvent::Observation { .. } => (),
+                RunEvent::Observation { .. } => (),
             }
         }
         assert!(rejected_as_stale, "{case}");
@@ -646,8 +647,8 @@ async fn summary_uses_separate_admission_usage_and_observation_without_reply_tex
     let mut observations = Vec::new();
     for event in consumer.await.unwrap() {
         match event {
-            HarnessRunEvent::Observation { observation, .. } => observations.push(observation),
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Observation { observation, .. } => observations.push(observation),
+            RunEvent::Result(event) => {
                 assert_eq!(
                     event.result.outcome.disposition(),
                     &RunDisposition::Completed
@@ -683,16 +684,16 @@ async fn summary_uses_separate_admission_usage_and_observation_without_reply_tex
     assert!(
         observations
             .iter()
-            .any(|event| matches!(event, HarnessObservation::SummaryCompleted))
+            .any(|event| matches!(event, RunObservation::SummaryCompleted))
     );
     assert!(observations.iter().any(|event| matches!(
         event,
-        HarnessObservation::PatchDisposition {
+        RunObservation::PatchDisposition {
             disposition: PatchStatus::Applied,
             ..
         }
     )));
-    assert!(!observations.iter().any(|event| matches!(event, HarnessObservation::ModelTextDelta { text, .. } if text.contains("Short summary"))));
+    assert!(!observations.iter().any(|event| matches!(event, RunObservation::ModelTextDelta { text, .. } if text.contains("Short summary"))));
     let evidence = host.evidence();
     assert_eq!(
         evidence
@@ -844,7 +845,7 @@ impl Model for DirectModel {
         request: ModelStreamRequest,
         admission: &'a dyn GenerationAdmission,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+    ) -> BoxFuture<'a, Result<ModelStream, EstablishError>> {
         Box::pin(establish(
             &self.profile,
             request,
@@ -884,7 +885,7 @@ impl Model for DirectModel {
                             retry_hint: None,
                             effect: None,
                         },
-                        DispatchFailure::Rejected(self.rejection),
+                        DispatchDisposition::Rejected(self.rejection),
                     ))
                 } else {
                     let mut wire =
@@ -1353,7 +1354,7 @@ impl owlagent_harness::usage::UsageDeltaReporter for RejectSummaryReport {
         after_sequence: u64,
         scope: owlagent_core::UsageScope,
         records: Vec<owlagent_core::ModelUsageRecord>,
-    ) -> ModelFuture<'_, Result<owlagent_harness::usage::UsageAck, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<owlagent_harness::usage::UsageAck, SafeFailure>> {
         Box::pin(ready(
             if records
                 .iter()
@@ -1466,7 +1467,7 @@ impl GenerationAdmission for RejectSummaryAdmission {
     fn admit(
         &self,
         request: owlagent_model::GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<owlagent_model::AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<owlagent_model::AdmittedGeneration, SafeFailure>> {
         if request.reason == NewGenerationReason::Compaction {
             return Box::pin(ready(Err(SafeFailure {
                 kind: ErrorKind::InputOrBinding,
@@ -1496,7 +1497,10 @@ async fn summary_admission_refusal_does_not_dispatch_or_apply_a_patch() {
             .resume(request(source, "latest"))
             .host(
                 bindings
-                    .with_model_call_check(Arc::new(RejectSummaryAdmission(host.clone(), reason)))
+                    .with_generation_admission(Arc::new(RejectSummaryAdmission(
+                        host.clone(),
+                        reason,
+                    )))
                     .with_compaction(summary()),
             )
             .await
@@ -1814,8 +1818,8 @@ async fn one_semantic_input_survives_compaction_between_complete_tool_batches() 
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
     let agent = AgentBuilder::new("compact-tool-rounds")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
-        .tool(Tool::standalone(
+        .unpriced()
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("known", serde_json::json!({"type":"object"})),
             Ok::<_, SafeFailure>,
             None,

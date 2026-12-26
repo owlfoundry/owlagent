@@ -5,8 +5,9 @@ use std::{
     time::Duration,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{Content, ErrorKind, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture, ToolKind, ToolSchemaSpec};
+use owlagent_model::{CancellationToken, ToolKind, ToolSchemaSpec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -145,7 +146,7 @@ pub struct ToolOverride {
 pub type ObjectFields<A> = fn(&mut A, &mut dyn FnMut(&mut String));
 
 type Decode<A> = dyn Fn(Value) -> Result<A, SafeFailure> + Send + Sync;
-type Handler<D, A, R> = dyn Fn(Option<Arc<D>>, A, ToolCallContext) -> ModelFuture<'static, Result<R, SafeFailure>>
+type Handler<D, A, R> = dyn Fn(Option<Arc<D>>, A, ToolCallContext) -> BoxFuture<'static, Result<R, SafeFailure>>
     + Send
     + Sync;
 type Project<R> = dyn Fn(R) -> Result<Vec<Content>, SafeFailure> + Send + Sync;
@@ -162,10 +163,10 @@ pub struct Tool<D = ()> {
 }
 
 impl<D: Any + Send + Sync> Tool<D> {
-    pub fn new<A, R>(
+    pub fn raw<A, R>(
         declaration: ToolDeclaration,
         decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
-        invoke: impl Fn(Arc<D>, A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        invoke: impl Fn(Arc<D>, A, CancellationToken) -> BoxFuture<'static, Result<R, SafeFailure>>
         + Send
         + Sync
         + 'static,
@@ -175,14 +176,14 @@ impl<D: Any + Send + Sync> Tool<D> {
         A: Serialize + Send + 'static,
         R: Send + 'static,
     {
-        Self::with_objects(declaration, decode, None, invoke, project)
+        Self::raw_with_objects(declaration, decode, None, invoke, project)
     }
 
-    pub fn with_objects<A, R>(
+    pub fn raw_with_objects<A, R>(
         declaration: ToolDeclaration,
         decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
         fields: Option<ObjectFields<A>>,
-        invoke: impl Fn(Arc<D>, A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        invoke: impl Fn(Arc<D>, A, CancellationToken) -> BoxFuture<'static, Result<R, SafeFailure>>
         + Send
         + Sync
         + 'static,
@@ -262,7 +263,7 @@ impl<D: Any + Send + Sync> Tool<D> {
                             }
                             Err(error) => ToolResult::Failed(error),
                         }
-                    }) as ModelFuture<'static, ToolResult>
+                    }) as BoxFuture<'static, ToolResult>
                 }) as Box<Invoke>)
             });
             Ok(ValidatedInvocation {
@@ -291,7 +292,7 @@ impl<D: Any + Send + Sync> Tool<D> {
     }
 
     /// A zero-argument local tool. The caller must supply an empty JSON object.
-    pub fn text0<F, Fut, R>(
+    pub fn no_args<F, Fut, R>(
         name: impl Into<String>,
         description: impl Into<String>,
         invoke: F,
@@ -301,11 +302,11 @@ impl<D: Any + Send + Sync> Tool<D> {
         Fut: Future<Output = R> + Send + 'static,
         R: IntoToolOutput + 'static,
     {
-        Self::typed(name, description, move |_: EmptyArgs| invoke())
+        Self::from_fn(name, description, move |_: EmptyArgs| invoke())
     }
 
     /// A local tool with offline schema validation followed by deserialization.
-    pub fn typed<A, F, Fut, R>(
+    pub fn from_fn<A, F, Fut, R>(
         name: impl Into<String>,
         description: impl Into<String>,
         invoke: F,
@@ -402,14 +403,14 @@ impl<D: Any + Send + Sync> Tool<D> {
     }
 
     #[must_use]
-    pub fn permissions(mut self, mode: PermissionMode) -> Self {
+    pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
         self.erased.declaration.permission = mode;
         self
     }
 
     /// Set tool-specific risk defaults when the effective permission calls for review.
     #[must_use]
-    pub fn review_policy(mut self, rule: super::ReviewRule) -> Self {
+    pub fn review_rule(mut self, rule: super::ReviewRule) -> Self {
         self.erased.declaration.review = Some(rule);
         self
     }
@@ -421,7 +422,7 @@ impl<D: Any + Send + Sync> Tool<D> {
     }
 
     #[must_use]
-    pub fn review_arguments(
+    pub fn redact_review_args(
         mut self,
         redact: impl Fn(&Value) -> Value + Send + Sync + 'static,
     ) -> Self {
@@ -429,11 +430,11 @@ impl<D: Any + Send + Sync> Tool<D> {
         self
     }
 
-    pub fn standalone<A, R>(
+    pub fn raw_standalone<A, R>(
         declaration: ToolDeclaration,
         decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
         fields: Option<ObjectFields<A>>,
-        invoke: impl Fn(A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        invoke: impl Fn(A, CancellationToken) -> BoxFuture<'static, Result<R, SafeFailure>>
         + Send
         + Sync
         + 'static,
@@ -527,7 +528,7 @@ impl<D: Any + Send + Sync> Toolset<D> {
         Fut: Future<Output = R> + Send + 'static,
         R: IntoToolOutput + 'static,
     {
-        self.tool(Tool::typed(name, description, invoke))
+        self.tool(Tool::from_fn(name, description, invoke))
     }
 
     #[cfg(feature = "mcp")]
@@ -569,7 +570,7 @@ impl<D: Any + Send + Sync> Toolset<D> {
     pub(crate) fn memory(
         mut self,
         declaration: ToolDeclaration,
-        invoke: impl Fn(Value) -> ModelFuture<'static, Result<MemoryResult, SafeFailure>>
+        invoke: impl Fn(Value) -> BoxFuture<'static, Result<MemoryResult, SafeFailure>>
         + Send
         + Sync
         + 'static,
@@ -624,7 +625,7 @@ impl<D: Any + Send + Sync> Toolset<D> {
                                 evidence: None,
                             }),
                         }
-                    }) as ModelFuture<'static, ToolResult>
+                    }) as BoxFuture<'static, ToolResult>
                 }) as Box<Invoke>)
             });
             Ok(ValidatedInvocation {
@@ -655,12 +656,12 @@ impl<D: Any + Send + Sync> Toolset<D> {
         self
     }
 
-    pub fn standalone<A, R>(
+    pub fn raw_standalone<A, R>(
         self,
         declaration: ToolDeclaration,
         decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
         fields: Option<ObjectFields<A>>,
-        invoke: impl Fn(A, CancellationToken) -> ModelFuture<'static, Result<R, SafeFailure>>
+        invoke: impl Fn(A, CancellationToken) -> BoxFuture<'static, Result<R, SafeFailure>>
         + Send
         + Sync
         + 'static,
@@ -670,7 +671,7 @@ impl<D: Any + Send + Sync> Toolset<D> {
         A: Serialize + Send + 'static,
         R: Send + 'static,
     {
-        self.tool(Tool::<D>::standalone(
+        self.tool(Tool::<D>::raw_standalone(
             declaration,
             decode,
             fields,
@@ -1020,7 +1021,7 @@ impl RegisteredTool {
     }
 }
 
-type Invoke = dyn FnOnce(ToolCallContext) -> ModelFuture<'static, ToolResult> + Send;
+type Invoke = dyn FnOnce(ToolCallContext) -> BoxFuture<'static, ToolResult> + Send;
 type Bind = dyn FnOnce(&super::objects::EncodedObjects) -> Result<Box<Invoke>, SafeFailure> + Send;
 
 pub(crate) struct ValidatedInvocation {

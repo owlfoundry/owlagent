@@ -4,8 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{OperationId, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
@@ -66,7 +67,7 @@ pub trait InteractionHost: Send + Sync {
         &'a self,
         scope: &'a InteractionScope,
         prompts: &'a [Elicitation],
-    ) -> ModelFuture<'a, Result<(), SafeFailure>>;
+    ) -> BoxFuture<'a, Result<(), SafeFailure>>;
     /// Wait for at least one answer or expiry for the requested keys. The Host enforces
     /// respondent identity, scope and expiry. Retain authorization evidence for each answer
     /// until the Harness retires its key, even if the UI already marks the answer submitted.
@@ -74,7 +75,7 @@ pub trait InteractionHost: Send + Sync {
         &'a self,
         scope: &'a InteractionScope,
         keys: &'a [&'a str],
-    ) -> ModelFuture<'a, Result<Vec<Answer>, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<Vec<Answer>, SafeFailure>>;
     fn answer_is_current(&self, scope: &InteractionScope, answer: &Answer) -> bool;
 }
 

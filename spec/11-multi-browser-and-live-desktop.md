@@ -14,7 +14,7 @@ to that display nor control of its keyboard.
 | ----------------------- | --------------------------------------------------------------------------------------- |
 | Host                    | Provisioning, profiles, network policy, transport trust, viewers and resource lifetimes |
 | Browser subsystem       | CDP connections, page and frame sessions, tab ownership and human control               |
-| `BrowserUseCapability`  | Catalog, tools, lazy activation, reference owners and model context                     |
+| `BrowserCapability`     | Catalog, tools, lazy activation, reference owners and model context                     |
 | Host staging adapter    | File export, private browser-host storage and cleanup leases                            |
 | Live Desktop controller | Frame delivery, control mode, anchors, input batches and overlays                       |
 | Stream adapter          | Authorized observations of progress, control waits and overlays                         |
@@ -34,7 +34,7 @@ Environment abstraction. It works independently of `owlagent-harness/browser`.
 
 ## Browser catalog
 
-An Agent without browser support needs no catalog. An installed `BrowserUseCapability` requires
+An Agent without browser support needs no catalog. An installed `BrowserCapability` requires
 an explicit `BrowserCatalog` in `RunBindings`; an orphan catalog or missing binding fails Run
 preparation before model or transport work. An explicitly empty catalog offers no browser tools.
 A restrictive `RunConfiguration.allowed_hosts` with browser access fails preparation with
@@ -305,8 +305,9 @@ activity; it grants no Environment access.
 
 ## Live Desktop and overlays
 
-`ExecutableAgent::live()` pairs a [duplex session](04-models-providers-and-output.md) with an
-optional `LiveDesktopConfig`. `guide` permits screen observation and guidance only. `control`
+`Agent::live(input, realtime_model)` prepares a [duplex Run](04-models-providers-and-output.md).
+`LiveRunBuilder` accepts dependencies, overrides, and an optional `LiveDesktopConfig` via
+`.desktop(config)`. `.host(bindings)` binds current Host authority and returns a `LiveSession`. `guide` permits screen observation and guidance only. `control`
 requires a current input grant for the selected Environment mount and display. Host-pushed
 `offer_frame(jpeg, w, h)` content alone permits guidance; control also requires a trusted
 association between the delivered frame and that exact native target.

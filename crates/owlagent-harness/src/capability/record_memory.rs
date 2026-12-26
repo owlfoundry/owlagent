@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError,
     memory::record::{
@@ -103,7 +103,7 @@ impl Capability for RecordMemoryCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             Ok(vec![
                 context

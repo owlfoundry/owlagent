@@ -13,7 +13,7 @@ use owlagent_model::{
 };
 
 use super::{
-    EnteredRun, HarnessObservation, RunUse,
+    EnteredRun, RunObservation, RunUse,
     bindings::{LiveRun, check_running},
     driver::RunDriver,
     generation::{GenerationEnd, GenerationPurpose, usage_limit},
@@ -374,7 +374,7 @@ impl RunDriver {
             PatchDisposition::Rejected
         };
         self.emit(
-            HarnessObservation::PatchDisposition {
+            RunObservation::PatchDisposition {
                 patch_id: patch.patch_id.clone(),
                 disposition: super::PatchStatus::from(&disposition),
             },
@@ -482,7 +482,7 @@ impl RunDriver {
             Err(failure) => return Err(SummaryFailure::Other(failure)),
             _ => return Err(SummaryFailure::Other(error("context_summary_incomplete"))),
         };
-        self.emit(HarnessObservation::SummaryCompleted, true).await;
+        self.emit(RunObservation::SummaryCompleted, true).await;
         Ok(text)
     }
 
@@ -497,8 +497,8 @@ impl RunDriver {
     }
 }
 
-pub(crate) fn loss_observation(receipt: &crate::checkpoint::PatchReceipt) -> HarnessObservation {
-    HarnessObservation::RecoveryLoss {
+pub(crate) fn loss_observation(receipt: &crate::checkpoint::PatchReceipt) -> RunObservation {
+    RunObservation::RecoveryLoss {
         removed_messages: receipt.removed_messages,
         retired_responses: receipt.retired_responses,
     }
@@ -728,7 +728,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let definition: AgentDefinition = crate::AgentBuilder::new("install-test")
             .output(OutputContract::text())
-            .cost_policy(crate::composition::ModelCostPolicy::Disabled)
+            .unpriced()
             .build()
             .unwrap()
             .definition()

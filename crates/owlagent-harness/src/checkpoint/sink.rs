@@ -3,8 +3,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{CutId, HistoryScope, RunId, SafeFailure};
-use owlagent_model::ModelFuture;
 use owlagent_storage::{StoreError, state::StateBlobStore};
 use serde::{Deserialize, Serialize};
 
@@ -76,10 +76,10 @@ pub enum DeferredClaim {
 
 pub trait BoundarySink: Send + Sync {
     /// Atomically compare against the current authority, selection and writer frontier.
-    fn publish(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication>;
+    fn publish(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication>;
 
     /// Look up evidence of the original offer without reissuing the write.
-    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication>;
+    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication>;
 
     /// In one Host CAS recheck head, writer epoch, admission watermark, and current
     /// non-disclosure proof, select this successor, and permanently fence redelivery
@@ -88,7 +88,7 @@ pub trait BoundarySink: Send + Sync {
     fn claim_withdrawal(
         &self,
         _withdrawal: &super::WithdrawalCandidate,
-    ) -> ModelFuture<'_, Publication> {
+    ) -> BoxFuture<'_, Publication> {
         Box::pin(async {
             Publication::Rejected(state_failure("checkpoint_withdrawal_unsupported"))
         })
@@ -119,7 +119,7 @@ pub trait BoundarySink: Send + Sync {
     fn verify_deferred<'a>(
         &'a self,
         _entry: DeferredVerification<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async { Err(state_failure("deferred_verification_unsupported")) })
     }
 
@@ -127,7 +127,7 @@ pub trait BoundarySink: Send + Sync {
     fn deferred_replay<'a>(
         &'a self,
         _entry: DeferredVerification<'a>,
-    ) -> ModelFuture<'a, ReplayEligibility> {
+    ) -> BoxFuture<'a, ReplayEligibility> {
         Box::pin(async { ReplayEligibility::Unknown })
     }
 
@@ -140,7 +140,7 @@ pub trait BoundarySink: Send + Sync {
         &self,
         _cut: Arc<CheckpointCandidate>,
         _claim: DeferredClaim,
-    ) -> ModelFuture<'_, Publication> {
+    ) -> BoxFuture<'_, Publication> {
         Box::pin(async { Publication::Rejected(state_failure("deferred_claim_unsupported")) })
     }
 

@@ -3,12 +3,12 @@ use std::{
     time::Instant,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BlobRef, BytesValue, CallDisposition, CallKey, CutId, EffectDisposition, ExecutionId,
     FailureCorrelation, HistoryFrontier, HistoryScope, InputKey, LineageId, OperationId,
     RequestPart, SafeFailure, TerminalEffectOutcome, ThreadId, validate_history,
 };
-use owlagent_model::ModelFuture;
 use owlagent_storage::{
     StoreError,
     state::{PinId, StateBlobStore},
@@ -249,7 +249,7 @@ impl Transfer<'_> {
         mut state: HarnessState,
         inputs: &'a [InputKey],
         scope: HistoryScope,
-    ) -> ModelFuture<'a, Result<HarnessState, ForkError>> {
+    ) -> BoxFuture<'a, Result<HarnessState, ForkError>> {
         Box::pin(async move {
             let historical = complete(&state, inputs, self.stores.verify_external_settlement)
                 .map_err(ForkError::State)?;

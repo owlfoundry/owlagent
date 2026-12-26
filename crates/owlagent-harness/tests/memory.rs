@@ -15,7 +15,6 @@ use owlagent_harness::{
         file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
     },
     checkpoint::{CheckpointCandidate, CompactionReplacement, RestoreRequest},
-    composition::ModelCostPolicy,
     run::{
         CompactionBinding, ContextBudget, ContextContribution, ContextData, ContextRetention,
         RequestContext, RunDisposition,
@@ -42,9 +41,9 @@ fn memory_agent(
     AgentBuilder::new(name)
         .instructions("stable instructions")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .capability_arc(capability)
-        .text_output()
+        .output_text()
         .build()
         .unwrap()
 }
@@ -203,8 +202,8 @@ async fn compact_without_memory(
     let agent = AgentBuilder::new("memory")
         .instructions("stable instructions")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
-        .text_output()
+        .unpriced()
+        .output_text()
         .build()
         .unwrap();
     let mut request = RestoreRequest::new(cut.clone());
@@ -266,7 +265,7 @@ async fn reactivation_after_inactive_compaction(online: bool, delete_observed_fi
         .host(
             host.checkpoint_bindings()
                 .0
-                .with_input(owner.clone(), mount()),
+                .with_erased_capability_input(owner.clone(), mount()),
         )
         .await
         .unwrap();
@@ -306,7 +305,7 @@ async fn reactivation_after_inactive_compaction(online: bool, delete_observed_fi
         .successor_bindings(&after)
         .unwrap()
         .0
-        .with_input(owner, mount());
+        .with_erased_capability_input(owner, mount());
     let bindings = if delete_observed_file {
         // A fresh memory block must not be what advances the old dependency to absence.
         bindings.with_request_context(trim_memory())
@@ -392,7 +391,7 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
         .host(
             host.checkpoint_bindings()
                 .0
-                .with_input(owner.clone(), mount("scope")),
+                .with_erased_capability_input(owner.clone(), mount("scope")),
         )
         .await
         .unwrap();
@@ -410,7 +409,7 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
             host.successor_bindings(&cut)
                 .unwrap()
                 .0
-                .with_input(owner.clone(), mount("scope"))
+                .with_erased_capability_input(owner.clone(), mount("scope"))
                 .with_request_context(trim_memory()),
         )
         .await
@@ -453,7 +452,7 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
     // Check the actual outbound wire shapes, using the next request from this Run.
     wire::assert_file_conflicts(&requests[3].0, &v2).await;
     assert!(
-        !serde_json::to_string(&restored.history)
+        !serde_json::to_string(&restored.public_history)
             .unwrap()
             .contains("<memory-context")
     );
@@ -476,7 +475,7 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
             host.successor_bindings(&after)
                 .unwrap()
                 .0
-                .with_input(owner.clone(), mount("scope"))
+                .with_erased_capability_input(owner.clone(), mount("scope"))
                 .with_compaction(CompactionBinding {
                     summary_timeout: Some(std::time::Duration::from_secs(1)),
                     ..Default::default()
@@ -504,7 +503,7 @@ async fn accepted_delivery_and_tool_results_guard_the_next_batch_across_restore(
             host.successor_bindings(&after)
                 .unwrap()
                 .0
-                .with_input(owner, mount("other-tenant")),
+                .with_erased_capability_input(owner, mount("other-tenant")),
         )
         .await
         .unwrap();
@@ -569,9 +568,9 @@ async fn recall_keeps_successes_with_one_deadline_for_all_mounts() {
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), true);
     let agent = AgentBuilder::new("recall")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .capability_arc(capable)
-        .text_output()
+        .output_text()
         .build()
         .unwrap();
     let ready = Arc::new(InMemoryRecordStore::default());
@@ -596,7 +595,7 @@ async fn recall_keeps_successes_with_one_deadline_for_all_mounts() {
         .host(
             host.bindings()
                 .0
-                .with_input(owner, RecordMemoryMounts(mounts)),
+                .with_erased_capability_input(owner, RecordMemoryMounts(mounts)),
         )
         .await
         .unwrap();
@@ -606,7 +605,7 @@ async fn recall_keeps_successes_with_one_deadline_for_all_mounts() {
     let projected = serde_json::to_string(model.received()[0].0.history()).unwrap();
     assert!(projected.contains("known &lt;topic&gt;"));
     assert!(
-        !serde_json::to_string(&outcome.history)
+        !serde_json::to_string(&outcome.public_history)
             .unwrap()
             .contains("<memory-recall")
     );
@@ -637,7 +636,7 @@ async fn strict_steering_does_not_reinject_memory_or_change_the_cache_prefix() {
     let bindings = host
         .bindings()
         .0
-        .with_input(
+        .with_erased_capability_input(
             capability.owner().clone(),
             FileMemoryMounts(vec![FileMemoryMount {
                 name: "notes".into(),

@@ -133,9 +133,11 @@ An auxiliary request receives its own projection, permitted capabilities, limits
 
 ## Generation admission
 
-The model binding supplies the [generation gate](14-usage-pricing-and-observability.md#generation-admission).
+The Host supplies the [generation gate](14-usage-pricing-and-observability.md#generation-admission)
+through `RunBindings::with_generation_admission`. `RunConfiguration::requires_generation_admission()`
+reports the effective requirement after combining model, Host and inherited policy.
 Before each new generation, including repair and fallback, enforce local limits and call the
-bound Host `ModelCallCheck`. The model crate consumes this contract independently of the Harness.
+bound Host `GenerationAdmission`. The model crate consumes this contract independently of the Harness.
 A refused, cancelled or failed check stops before dispatch. `RequestBudget` applies when supplied.
 
 | Path                                        | `call_id`, check and budget | Attempt and route                       | Eligibility                                                 |
@@ -404,7 +406,7 @@ Tokens, account secrets, and raw authentication responses stay out of history, d
 ## Duplex conversation
 
 `owlagent-model/realtime` provides `RealtimeSession` for live text, audio and supported media.
-`CodexLiveModel` uses the authorized account, origin and affinity of its live route. A live profile
+`OpenAiRealtime` uses the authorized account, origin and affinity of its live route. A live profile
 must declare duplex support independently of ordinary Responses WebSocket support.
 
 | Transition              | Required evidence and behavior                                                  |
@@ -457,7 +459,7 @@ without coercing strings into numbers or retrieving remote schemas. The typed JS
 derive the schema from the business type, then validate the candidate before deserializing it.
 `OutputContract::new` accepts a custom decoder; that decoder owns its custom local acceptance rules.
 `output_json` supplies no public view. `output_json_with_view` publishes only the caller-selected
-projection, and `output_public_json` explicitly opts in to serializing the business value.
+projection, and `output_json_public` explicitly opts in to serializing the business value.
 Adapters normalize wire fragments of one answer before local acceptance. A text-encoded native
 JSON answer becomes structured output only on a successful finish; truncation keeps the provider
 finish reason and usage without parsing a partial document. Prompted output exposes incremental

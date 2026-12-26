@@ -11,9 +11,9 @@ description: 记录处理后的 OwlAgent 观察事件，使用获授权的快照
 
 ```rust
 use futures_util::StreamExt;
-use owlagent::stream_protocol::HarnessAguiStreamObserver;
+use owlagent::stream_protocol::AguiObserver;
 
-let mut observer = HarnessAguiStreamObserver::new(
+let mut observer = AguiObserver::run_tree(
     display.thread.clone(), display.run.clone(),
 ).with_processor(audience);
 let mut stream = agent.run(input).host(bindings).stream();

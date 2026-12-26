@@ -19,7 +19,7 @@ pub use admission::{
     PreDispatchReuseProof, RequestBudget, UsageWriterFence,
 };
 pub use interface::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchObservation, DispatchRequest,
     DispatchStream, EstablishError, LocatorTarget, MediaTarget, Model, ModelFuture, ModelStream,
     ModelStreamOutcome, ModelStreamRequest, PartTarget, PrimaryFailureCause, PrimaryFailureKind,
     ProviderEventStream, Rejection, ResponseCandidate, ReuseAuthorization, StreamDisposition,
@@ -40,9 +40,9 @@ pub use projection::{
 };
 pub use recovery::{FreshPlan, GenerationProjector, ModelFallback, SelfHealingModel};
 pub use stream::{
-    DetachedAssemblerState, FinishReason, Metadata, ModelStreamEvent, NativeEffectEvidence,
-    PartDelta, PartId, PartKind, PartValue, ProviderEvent, ProviderSuspension, ReplayBytes,
-    StreamAssembler, SuspensionRequirements, normalize_usage,
+    DetachedAssemblerState, FinishReason, ModelStreamEvent, NativeEffectEvidence, PartDelta,
+    PartId, PartKind, PartValue, ProviderEvent, ProviderMetadataUpdate, ProviderSuspension,
+    ReplayBytes, StreamAssembler, SuspensionRequirements, normalize_usage,
 };
 
 use owlagent_core::{ErrorKind, SafeFailure};

@@ -5,8 +5,9 @@ use std::{collections::BTreeSet, pin::Pin, sync::Arc, time::Duration};
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{BytesValue, Content, ErrorKind, MediaSource, ModelCallId, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture, ModelRoute, Support};
+use owlagent_model::{CancellationToken, ModelRoute, Support};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
@@ -137,7 +138,7 @@ pub trait NativeImageSaver: Send + Sync {
     fn status<'a>(
         &'a self,
         key: &'a NativeImageKey,
-    ) -> ModelFuture<'a, Result<NativeImageStatus, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<NativeImageStatus, SafeFailure>>;
     /// Publish atomically under `key`, or return the reference already bound to it.
     /// On cancellation or loss of the result, `status` must be able to identify an unresolved outcome.
     fn save<'a>(
@@ -146,7 +147,7 @@ pub trait NativeImageSaver: Send + Sync {
         media_type: &'a str,
         bytes: Bytes,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<String, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<String, SafeFailure>>;
 }
 
 /// Installed tool; network I/O is supplied by an explicit Run-scoped Host binding.
@@ -180,7 +181,7 @@ pub trait MediaUrlFetcher: Send + Sync {
         url: &'a Url,
         access: owlagent_core::PrivateNetworkAccess,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<MediaUrlHop, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<MediaUrlHop, SafeFailure>>;
 }
 
 #[derive(Clone)]
@@ -213,7 +214,7 @@ impl Capability for MediaUrlCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             let binding = context
                 .scratch::<UrlFetchBinding>()
@@ -227,7 +228,7 @@ impl Capability for MediaUrlCapability {
             d.max_result_bytes =
                 base64::encoded_len(100 * 1024 * 1024, true).expect("bounded media length") + 1024;
             d.retry_limit = 0;
-            Ok(vec![Toolset::default().standalone(
+            Ok(vec![Toolset::default().raw_standalone(
                 d,
                 |value| {
                     let args: UrlArgs =
@@ -376,7 +377,7 @@ mod tests {
             url: &'a Url,
             access: owlagent_core::PrivateNetworkAccess,
             _: CancellationToken,
-        ) -> ModelFuture<'a, Result<MediaUrlHop, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<MediaUrlHop, SafeFailure>> {
             assert_eq!(access, owlagent_core::PrivateNetworkAccess::Deny);
             self.calls.lock().unwrap().push(url.to_string());
             Box::pin(async { Ok(MediaUrlHop::Redirect(self.target.into())) })

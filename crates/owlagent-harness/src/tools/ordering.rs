@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::{
-    Admission, EffectEvidence, EffectOwner, EffectTarget, ExecutionStatus, Foreground,
+    AdmissionRequest, EffectEvidence, EffectOwner, EffectTarget, ExecutionStatus, Foreground,
     ReleaseReceipt,
 };
 use crate::{
@@ -132,7 +132,7 @@ struct Ledger {
     revision: u64,
     state: ExecutionState,
     catalog: BTreeSet<CatalogDependency>,
-    admissions: BTreeMap<AdmissionKey, Admission>,
+    admissions: BTreeMap<AdmissionKey, AdmissionRequest>,
     replies: BTreeMap<u64, Arc<CallReply>>,
     // Cold-rebound owners publish completion into their original ledger, not this one.
     rebound: BTreeSet<u64>,
@@ -406,13 +406,13 @@ impl ThreadOrdering {
         Ok(())
     }
 
-    pub(crate) fn reserve(&self, admission: &Admission) -> Result<Reservation, SafeFailure> {
+    pub(crate) fn reserve(&self, admission: &AdmissionRequest) -> Result<Reservation, SafeFailure> {
         self.reserve_with_parent(admission, None)
     }
 
     pub(crate) fn reserve_with_parent(
         &self,
-        admission: &Admission,
+        admission: &AdmissionRequest,
         parent: Option<u64>,
     ) -> Result<Reservation, SafeFailure> {
         let key = &admission.key;
@@ -556,7 +556,7 @@ impl ThreadOrdering {
     }
 
     /// Called only after authorizing access to the original admission's immutable operands.
-    pub(crate) fn verify_original(&self, admission: &Admission) -> Result<(), SafeFailure> {
+    pub(crate) fn verify_original(&self, admission: &AdmissionRequest) -> Result<(), SafeFailure> {
         let ledger = self.ledger.lock().expect("ordering lock");
         let original = ledger.admissions.get(&admission.key).ok_or_else(|| {
             failure(
@@ -650,7 +650,7 @@ impl ThreadOrdering {
     ///
     /// # Panics
     /// If a prior panic poisoned the Thread ordering state.
-    pub fn restore_admission(&self, admission: Admission) -> Result<(), SafeFailure> {
+    pub fn restore_admission(&self, admission: AdmissionRequest) -> Result<(), SafeFailure> {
         let mut ledger = self.write_ledger();
         let entry = ledger
             .state
@@ -681,7 +681,7 @@ impl ThreadOrdering {
         Ok(())
     }
 
-    pub(crate) fn original(&self, key: &AdmissionKey) -> Option<Admission> {
+    pub(crate) fn original(&self, key: &AdmissionKey) -> Option<AdmissionRequest> {
         self.ledger
             .lock()
             .expect("ordering lock")
@@ -1139,7 +1139,7 @@ impl ExecutionState {
         })
     }
 
-    fn predecessors(&self, admission: &Admission) -> Vec<u64> {
+    fn predecessors(&self, admission: &AdmissionRequest) -> Vec<u64> {
         if admission.policy == OrderingPolicy::Control
             || matches!(admission.key.owner, EffectOwner::External { .. })
         {

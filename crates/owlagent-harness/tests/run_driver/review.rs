@@ -1,14 +1,14 @@
 use std::{collections::BTreeSet, future::ready, sync::OnceLock};
 
 use owlagent_core::{
-    CallKey, DimensionTariff, ModelCostQuote, PricingBand, PricingCatalog, PricingDecline,
+    CallKey, DimensionTariff, HostTariffCatalog, ModelCostQuote, PricingBand, PricingDecline,
     PricingMatcher, PricingRuleFamily, PricingTier, ServiceTier, UsageCounter, validate_history,
 };
 use owlagent_harness::composition::CatalogModelCostCapability;
 use owlagent_model::{
     BudgetDisposition, CancellationToken, DispatchObservation, DispatchRequest, DispatchStream,
-    EstablishError, GenerationAdmission, Metadata, Model, ModelProfile, ModelStream,
-    ModelStreamRequest, NativeEffectEvidence, PartDelta, ProviderEvent, ReplayBytes, establish,
+    EstablishError, GenerationAdmission, Model, ModelProfile, ModelStream, ModelStreamRequest,
+    NativeEffectEvidence, PartDelta, ProviderEvent, ProviderMetadataUpdate, ReplayBytes, establish,
     recovery::{GenerationProjector, ModelFallback, SelfHealingModel},
     testing::fixture_profile,
 };
@@ -45,7 +45,7 @@ where
         request: ModelStreamRequest,
         admission: &'a dyn GenerationAdmission,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+    ) -> BoxFuture<'a, Result<ModelStream, EstablishError>> {
         Box::pin(establish(
             &self.profile,
             request,
@@ -107,7 +107,7 @@ fn priced_agent(served: &str) -> Agent<(), String> {
             )
             .collect(),
     };
-    let catalog = PricingCatalog::new(
+    let catalog = HostTariffCatalog::new(
         "observed".into(),
         vec![PricingRuleFamily {
             matcher: PricingMatcher {
@@ -145,13 +145,13 @@ async fn late_served_id_and_tier_finalize_one_immutable_reported_record() {
             let mut later = usage(2, Some(4), Some(3));
             later.mode = UsageUpdateMode::Incremental;
             let frame = ProviderEvent::Metadata {
-                update: Metadata {
+                update: ProviderMetadataUpdate {
                     served_id: Some(late_id.clone()),
                     price_context: owlagent_core::PriceContext::from_service_tier(
                         ServiceTier::new(tier),
                     )
                     .unwrap(),
-                    ..Metadata::default()
+                    ..ProviderMetadataUpdate::default()
                 },
                 usage: Some(Box::new(later)),
                 native_effects: Vec::new(),
@@ -193,7 +193,7 @@ async fn late_served_id_and_tier_finalize_one_immutable_reported_record() {
                 }
             )),
         }
-        assert!(result.pending.accounting_gap.is_none());
+        assert!(result.pending_usage.accounting_gap.is_none());
         let host = host.evidence();
         assert_eq!(host.offers.len(), 1);
         assert_eq!(host.snapshots[&record.key.usage_id], result.usage_snapshot);
@@ -203,13 +203,13 @@ async fn late_served_id_and_tier_finalize_one_immutable_reported_record() {
 #[tokio::test]
 async fn open_generation_exposes_samples_without_committing_provisional_attribution() {
     let (mut pause, waiter) = StepBarrier::pair();
-    let initial = Metadata {
+    let initial = ProviderMetadataUpdate {
         served_id: Some("provisional".into()),
-        ..Metadata::default()
+        ..ProviderMetadataUpdate::default()
     };
-    let final_id = Metadata {
+    let final_id = ProviderMetadataUpdate {
         served_id: Some("final".into()),
-        ..Metadata::default()
+        ..ProviderMetadataUpdate::default()
     };
     let fixture = ScriptedModel::from_steps([vec![
         Step::Emit(ProviderEvent::Metadata {
@@ -246,18 +246,18 @@ async fn open_generation_exposes_samples_without_committing_provisional_attribut
     assert!(pause.release());
     let (_, result) = task.await.unwrap();
     assert_eq!(result.usage_snapshot.records[0].model, "final");
-    assert!(result.pending.provisional.is_none());
+    assert!(result.pending_usage.provisional.is_none());
 }
 
 #[tokio::test]
 async fn cancelled_metadata_frame_and_uncertain_dispatch_preserve_observed_attribution() {
     let token = Arc::new(OnceLock::<CancellationToken>::new());
     let gate = token.clone();
-    let meta = Metadata {
+    let meta = ProviderMetadataUpdate {
         served_id: Some("m".repeat(1024)),
         price_context: owlagent_core::PriceContext::from_service_tier(ServiceTier::new("priority"))
             .unwrap(),
-        ..Metadata::default()
+        ..ProviderMetadataUpdate::default()
     };
     let update = usage(1, Some(17), Some(6));
     let model = FunctionModel::new({
@@ -293,7 +293,7 @@ async fn cancelled_metadata_frame_and_uncertain_dispatch_preserve_observed_attri
     let fixture = ScriptedModel::new([Turn::Reject(DispatchError {
         cause: None,
         failure: Box::new(error("uncertain", ErrorKind::ModelOrTransport)),
-        disposition: DispatchFailure::UncertainObserved(Box::new(observed)),
+        disposition: DispatchDisposition::UncertainObserved(Box::new(observed)),
     })]);
     let host = TestHost::new(Arc::new(fixture));
     let result = text_agent()
@@ -331,7 +331,7 @@ async fn metadata_only_and_initial_native_effects_close_the_tool_surface() {
     let late = FunctionModel::new(|_, info| {
         stream::iter(
             [ProviderEvent::Metadata {
-                update: Metadata::default(),
+                update: ProviderMetadataUpdate::default(),
                 usage: None,
                 native_effects: vec![native(info.response_id)],
             }]
@@ -358,7 +358,7 @@ async fn metadata_only_and_initial_native_effects_close_the_tool_surface() {
         let invocations = Arc::new(AtomicUsize::new(0));
         let count = invocations.clone();
         let agent = AgentBuilder::new("closed")
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .max_output_retries(2)
             .output(OutputContract::new(
                 OutputSchema::Text,
@@ -380,8 +380,8 @@ async fn metadata_only_and_initial_native_effects_close_the_tool_surface() {
         );
         assert_eq!(invocations.load(Ordering::SeqCst), 0);
         assert_eq!(host.evidence().admissions.len(), 1);
-        assert_eq!(result.pending.native_effects.len(), 1);
-        assert!(!result.pending.native_effects[0].result_observed);
+        assert_eq!(result.pending_usage.native_effects.len(), 1);
+        assert!(!result.pending_usage.native_effects[0].result_observed);
     }
 }
 
@@ -399,7 +399,7 @@ async fn cooperative_attempt_entry_cancellation_cannot_deliver_post_run_work() {
             &'a self,
             cx: AgentContext<'a>,
             _: &'a AttemptFacts,
-        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
             Box::pin(async move {
                 self.started.notify_one();
                 cx.cancellation().cancelled().await;
@@ -460,11 +460,11 @@ async fn nonpublic_interrupted_prefix_never_creates_an_invalid_public_response()
     let host = TestHost::new(Arc::new(model));
     let (_, result) = drain(text_agent().run(input()).host(host.bindings().0).stream()).await;
     assert_eq!(failed(&result).kind, ErrorKind::ModelOrTransport);
-    assert_eq!(result.history.messages.len(), 1);
+    assert_eq!(result.public_history.messages.len(), 1);
     assert!(
         validate_history(
-            &result.history.scope,
-            &result.history,
+            &result.public_history.scope,
+            &result.public_history,
             &BTreeSet::new(),
             None
         )
@@ -526,9 +526,7 @@ async fn publishes_atomic_and_chunked_text_once_without_nonpublic_parts() {
         let deltas: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
-                HarnessObservation::ModelTextDelta { part, text, .. } => {
-                    Some((*part, text.as_str()))
-                }
+                RunObservation::ModelTextDelta { part, text, .. } => Some((*part, text.as_str())),
                 _ => None,
             })
             .collect();
@@ -557,8 +555,8 @@ async fn model_recovery_wrappers_are_rejected_before_dispatch_or_started() {
         assert_eq!(failed(&result).code, "model_recovery_unsupported");
         assert_eq!(events.len(), 0);
         assert_eq!(host.evidence().admissions.len(), 0);
-        assert_eq!(result.pending.holds.len(), 0);
-        assert_eq!(result.pending.unfenced.len(), 0);
+        assert_eq!(result.pending_usage.holds.len(), 0);
+        assert_eq!(result.pending_usage.unfenced.len(), 0);
     }
 }
 
@@ -566,7 +564,7 @@ async fn model_recovery_wrappers_are_rejected_before_dispatch_or_started() {
 async fn prompted_numbers_match_native_json() {
     fn agent(projection: JsonProjection) -> Agent<(), Value> {
         AgentBuilder::new("numbers")
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .output(
                 OutputContract::new(
                     OutputSchema::Json(Value::Bool(true)),
@@ -634,7 +632,7 @@ async fn ordinary_structured_input_and_answer_count_once_as_conversation_not_too
     let validator_calls = AtomicUsize::new(0);
     let agent = AgentBuilder::new("measure")
         .max_output_retries(1)
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .output(OutputContract::new(
             OutputSchema::Json(Value::Bool(true)),
             Ok,
@@ -668,7 +666,7 @@ async fn ordinary_structured_input_and_answer_count_once_as_conversation_not_too
         context(0).conversation.characters,
         data.to_string().chars().count() as u64
     );
-    let Message::Request(retry) = &result.history.messages[2] else {
+    let Message::Request(retry) = &result.public_history.messages[2] else {
         panic!("missing retry")
     };
     let RequestPart::RetryPrompt { content, .. } = &retry.parts[0] else {
@@ -765,5 +763,5 @@ async fn open_generation_usage_recovery_includes_initial_usage_from_stream_estab
         result.usage_snapshot.records[0].usage.counts.input_tokens,
         Some(12)
     );
-    assert!(result.pending.provisional.is_none());
+    assert!(result.pending_usage.provisional.is_none());
 }

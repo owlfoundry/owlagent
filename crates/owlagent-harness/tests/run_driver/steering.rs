@@ -102,7 +102,7 @@ async fn plain_validator_fence_orders_acceptance_and_terminal_close() {
         );
         let agent = AgentBuilder::new("validator-fence")
             .output(output)
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .build()
             .unwrap();
         let model = Arc::new(ScriptedModel::from_steps([
@@ -152,7 +152,7 @@ async fn plain_validator_fence_orders_acceptance_and_terminal_close() {
     }
 }
 
-fn timeout_turn(dispatch: DispatchFailure) -> Turn {
+fn timeout_turn(dispatch: DispatchDisposition) -> Turn {
     Turn::Reject(DispatchError {
         cause: Some(PrimaryFailureCause::new(PrimaryFailureKind::Timeout)),
         failure: Box::new(error("primary_timeout", ErrorKind::ModelOrTransport)),
@@ -164,9 +164,9 @@ fn timeout_turn(dispatch: DispatchFailure) -> Turn {
 async fn recovery_defaults_closed_and_shares_streak_with_output_limit() {
     for (policy, expected) in [(None, 1), (Some(1), 1), (Some(3), 3), (Some(4), 4)] {
         let model = Arc::new(ScriptedModel::new([
-            timeout_turn(DispatchFailure::NeverStarted),
+            timeout_turn(DispatchDisposition::NeverStarted),
             turn("truncated", FinishReason::OutputLimit).into(),
-            timeout_turn(DispatchFailure::NeverStarted),
+            timeout_turn(DispatchDisposition::NeverStarted),
             turn("accepted", FinishReason::Stop).into(),
         ]));
         let host = TestHost::new(model.clone());
@@ -201,7 +201,7 @@ async fn recovery_defaults_closed_and_shares_streak_with_output_limit() {
                 .iter()
                 .filter(|event| matches!(
                     event,
-                    HarnessObservation::Recovery {
+                    RunObservation::Recovery {
                         reason: NewGenerationReason::Recovery,
                         ..
                     }
@@ -213,7 +213,7 @@ async fn recovery_defaults_closed_and_shares_streak_with_output_limit() {
             assert!(
                 events
                     .iter()
-                    .any(|event| matches!(event, HarnessObservation::Recovery {
+                    .any(|event| matches!(event, RunObservation::Recovery {
                 retry: 2, delay, ..
             } if delay.is_zero()))
             );
@@ -232,7 +232,7 @@ async fn recovery_ready_cut_restores_a_recovery_admission_without_reoffering_inp
 
     let (mut pause, waiter) = StepBarrier::pair();
     let model = Arc::new(ScriptedModel::new([
-        timeout_turn(DispatchFailure::NeverStarted),
+        timeout_turn(DispatchDisposition::NeverStarted),
         vec![Step::Pause(waiter)].into(),
     ]));
     let host = TestHost::new(model.clone());
@@ -247,7 +247,7 @@ async fn recovery_ready_cut_restores_a_recovery_admission_without_reoffering_inp
             pause.arrived().await.unwrap();
             cancellation.cancel();
         },);
-    let cut = checkpoints.head(&failed.history.scope).unwrap();
+    let cut = checkpoints.head(&failed.public_history.scope).unwrap();
     assert!(matches!(
         cut.state().frontier,
         Frontier::ReadyForModel {
@@ -275,7 +275,7 @@ async fn recovery_ready_cut_restores_a_recovery_admission_without_reoffering_inp
     assert_eq!(model.received().len(), 1);
     assert_eq!(
         restored
-            .history
+            .public_history
             .messages
             .iter()
             .filter_map(|message| match message {
@@ -292,7 +292,7 @@ async fn recovery_ready_cut_restores_a_recovery_admission_without_reoffering_inp
 #[tokio::test(start_paused = true)]
 async fn uncertainty_does_not_authorize_a_second_dispatch() {
     let model = Arc::new(ScriptedModel::new([
-        timeout_turn(DispatchFailure::Uncertain),
+        timeout_turn(DispatchDisposition::Uncertain),
         turn("must not run", FinishReason::Stop).into(),
     ]));
     let host = TestHost::new(model.clone());
@@ -311,7 +311,7 @@ async fn uncertainty_does_not_authorize_a_second_dispatch() {
     assert_eq!(model.received().len(), 1);
     assert!(result.unresolved_primary.is_some());
 
-    let original = checkpoints.head(&result.history.scope).unwrap();
+    let original = checkpoints.head(&result.public_history.scope).unwrap();
     assert_eq!(original.kind(), BoundaryKind::Interrupted);
     let cut = Arc::new(
         serde_json::from_slice::<owlagent_harness::checkpoint::CheckpointCandidate>(
@@ -348,7 +348,7 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
     };
     for verified in [false, true] {
         let model = Arc::new(ScriptedModel::new([
-            timeout_turn(DispatchFailure::UncertainObserved(Box::new(
+            timeout_turn(DispatchDisposition::UncertainObserved(Box::new(
                 DispatchObservation {
                     native_effects: vec![native.clone()],
                     ..Default::default()
@@ -395,7 +395,7 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
         let turns = model.received();
         if verified {
             assert_eq!(result.output.as_deref(), Some("verified"));
-            assert_eq!(result.pending.native_effects, []);
+            assert_eq!(result.pending_usage.native_effects, []);
             let ready = host
                 .checkpoints()
                 .retained()
@@ -424,7 +424,10 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
             }));
         } else {
             assert_eq!(turns.len(), 1);
-            assert_eq!(result.pending.native_effects, std::slice::from_ref(&native));
+            assert_eq!(
+                result.pending_usage.native_effects,
+                std::slice::from_ref(&native)
+            );
             assert_eq!(
                 result
                     .unresolved_primary
@@ -435,7 +438,10 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
                 std::slice::from_ref(&native)
             );
         }
-        let terminal = host.checkpoints().head(&result.history.scope).unwrap();
+        let terminal = host
+            .checkpoints()
+            .head(&result.public_history.scope)
+            .unwrap();
         assert_eq!(terminal.kind(), BoundaryKind::Terminal);
         let wire = serde_json::to_value(&*terminal).unwrap();
         assert_eq!(
@@ -473,7 +479,7 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
             resumed.output.as_deref(),
             Some(if verified { "successor" } else { "verified" })
         );
-        assert_eq!(resumed.pending.native_effects, []);
+        assert_eq!(resumed.pending_usage.native_effects, []);
         assert_eq!(model.received().len(), turns.len() + 1);
     }
 }
@@ -486,9 +492,9 @@ async fn preempt_does_not_consume_or_reset_the_primary_recovery_streak() {
         .chain([Step::Pause(waiter)])
         .collect::<Vec<_>>();
     let model = Arc::new(ScriptedModel::new([
-        timeout_turn(DispatchFailure::NeverStarted),
+        timeout_turn(DispatchDisposition::NeverStarted),
         second.into(),
-        timeout_turn(DispatchFailure::NeverStarted),
+        timeout_turn(DispatchDisposition::NeverStarted),
         turn("must not run", FinishReason::Stop).into(),
     ]));
     let host =
@@ -520,7 +526,7 @@ async fn preempt_does_not_consume_or_reset_the_primary_recovery_streak() {
         events
             .iter()
             .filter_map(|event| match event {
-                HarnessObservation::Recovery {
+                RunObservation::Recovery {
                     retry,
                     reason: NewGenerationReason::Recovery,
                     ..
@@ -539,7 +545,7 @@ async fn run_cancellation_and_deadline_both_interrupt_backoff_before_the_factory
 
     for explicitly_cancelled in [false, true] {
         let model = Arc::new(ScriptedModel::new([
-            timeout_turn(DispatchFailure::NeverStarted),
+            timeout_turn(DispatchDisposition::NeverStarted),
             turn("must not run", FinishReason::Stop).into(),
         ]));
         let host = TestHost::new(model.clone());
@@ -567,16 +573,16 @@ async fn run_cancellation_and_deadline_both_interrupt_backoff_before_the_factory
             .stream();
         let result = loop {
             match stream.next().await.unwrap() {
-                HarnessRunEvent::Observation {
-                    observation: HarnessObservation::Recovery { retry: 1, .. },
+                RunEvent::Observation {
+                    observation: RunObservation::Recovery { retry: 1, .. },
                     ..
                 } => {
                     if explicitly_cancelled {
                         cancellation.cancel();
                     }
                 }
-                HarnessRunEvent::Result(event) => break event.result,
-                HarnessRunEvent::Observation { .. } => (),
+                RunEvent::Result(event) => break event.result,
+                RunEvent::Observation { .. } => (),
             }
         };
         if explicitly_cancelled {
@@ -610,13 +616,13 @@ async fn output_correction_and_primary_recovery_keep_separate_budgets() {
     let agent = AgentBuilder::new("separate-budgets")
         .output(output)
         .max_output_retries(1)
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let model = Arc::new(ScriptedModel::new([
-        timeout_turn(DispatchFailure::NeverStarted),
+        timeout_turn(DispatchDisposition::NeverStarted),
         turn("invalid", FinishReason::Stop).into(),
-        timeout_turn(DispatchFailure::NeverStarted),
+        timeout_turn(DispatchDisposition::NeverStarted),
         turn("accepted", FinishReason::Stop).into(),
     ]));
     let host = TestHost::new(model);
@@ -633,7 +639,7 @@ async fn output_correction_and_primary_recovery_keep_separate_budgets() {
         events
             .iter()
             .filter_map(|event| match event {
-                HarnessObservation::Recovery { retry, reason, .. } => Some((*retry, *reason)),
+                RunObservation::Recovery { retry, reason, .. } => Some((*retry, *reason)),
                 _ => None,
             })
             .collect::<Vec<_>>(),
@@ -660,7 +666,7 @@ async fn a_preempted_unfenced_admission_never_starts_a_replacement() {
         fn admit(
             &self,
             _: GenerationAdmissionRequest,
-        ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+        ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
             Box::pin(async {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_one();
@@ -678,7 +684,7 @@ async fn a_preempted_unfenced_admission_never_starts_a_replacement() {
     let bindings = host
         .bindings()
         .0
-        .with_model_call_check(admission.clone())
+        .with_generation_admission(admission.clone())
         .with_model_recovery(Some(ModelRecoveryPolicy::default()));
     let stream = text_agent().run(input()).host(bindings).stream();
     let handle = stream.steering();
@@ -695,7 +701,7 @@ async fn a_preempted_unfenced_admission_never_starts_a_replacement() {
     });
     assert_eq!(receipt.action, HandoffAction::CancelAttempt);
     assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(result.pending.unfenced.len(), 1);
+    assert_eq!(result.pending_usage.unfenced.len(), 1);
     assert_eq!(result.usage.requests, 0);
     assert_eq!(result.steering.pending_inputs()[0].key, receipt.input);
     assert!(matches!(
@@ -717,7 +723,7 @@ async fn required_cleanup_failure_takes_precedence_over_primary_recovery() {
             &'a self,
             _: AgentContext<'a>,
             _: &'a AttemptFacts,
-        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
             Box::pin(std::future::ready(Err(error(
                 "required_cleanup",
                 ErrorKind::CapabilityOrLifecycle,
@@ -730,11 +736,11 @@ async fn required_cleanup_failure_takes_precedence_over_primary_recovery() {
         .capability_arc(Arc::new(FailingCleanup(CapabilityId::new(
             "required-cleanup",
         ))))
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let model = Arc::new(ScriptedModel::new([
-        timeout_turn(DispatchFailure::NeverStarted),
+        timeout_turn(DispatchDisposition::NeverStarted),
         turn("must not run", FinishReason::Stop).into(),
     ]));
     let host = TestHost::new(model.clone());
@@ -753,7 +759,7 @@ async fn recovery_factory_error_and_cancellation_never_dispatch_a_replacement() 
 
     for cancel in [true, false] {
         let model = Arc::new(ScriptedModel::new([
-            timeout_turn(DispatchFailure::NeverStarted),
+            timeout_turn(DispatchDisposition::NeverStarted),
             turn("must not run", FinishReason::Stop).into(),
         ]));
         let host = TestHost::new(model.clone());
@@ -913,8 +919,8 @@ async fn strict_preempt_settles_full_queue_before_the_consumer_resumes() {
     let mut stream = text_agent().run(input()).host(bindings).stream();
     assert!(matches!(
         stream.next().await,
-        Some(HarnessRunEvent::Observation {
-            observation: HarnessObservation::RunStarted,
+        Some(RunEvent::Observation {
+            observation: RunObservation::RunStarted,
             ..
         })
     ));
@@ -944,8 +950,8 @@ async fn strict_preempt_settles_full_queue_before_the_consumer_resumes() {
             .unwrap()
             .unwrap()
         {
-            HarnessRunEvent::Observation { header, .. } => assert_eq!(header.sequence, sequence),
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Observation { header, .. } => assert_eq!(header.sequence, sequence),
+            RunEvent::Result(event) => {
                 assert_eq!(event.header.sequence, sequence);
                 assert_eq!(event.result.output.as_deref(), Some("replacement"));
                 break;
@@ -962,7 +968,7 @@ async fn strict_preempt_settles_full_queue_before_the_consumer_resumes() {
 #[tokio::test(start_paused = true)]
 async fn recovery_waits_for_the_delay_reported_in_its_observation() {
     let model = Arc::new(ScriptedModel::new([
-        timeout_turn(DispatchFailure::NeverStarted),
+        timeout_turn(DispatchDisposition::NeverStarted),
         turn("replacement", FinishReason::Stop).into(),
     ]));
     let host = TestHost::new(model.clone());
@@ -973,9 +979,9 @@ async fn recovery_waits_for_the_delay_reported_in_its_observation() {
     });
     let mut stream = text_agent().run(input()).host(bindings).stream();
     let delay = loop {
-        if let HarnessRunEvent::Observation {
+        if let RunEvent::Observation {
             observation:
-                HarnessObservation::Recovery {
+                RunObservation::Recovery {
                     retry: 1, delay, ..
                 },
             ..
@@ -1162,15 +1168,15 @@ async fn anthropic_wire_retains_the_prompt_for_ordinary_continuation_only() {
             timeout(Duration::from_secs(2), async {
                 loop {
                     match stream.next().await.unwrap() {
-                        HarnessRunEvent::Observation {
-                            observation: HarnessObservation::ModelTextDelta { .. },
+                        RunEvent::Observation {
+                            observation: RunObservation::ModelTextDelta { .. },
                             ..
                         } => break,
-                        HarnessRunEvent::Result(event) => panic!(
+                        RunEvent::Result(event) => panic!(
                             "unexpected terminal: {:?}",
                             event.result.outcome.disposition()
                         ),
-                        HarnessRunEvent::Observation { .. } => (),
+                        RunEvent::Observation { .. } => (),
                     }
                 }
                 let receipt = handle
@@ -1302,7 +1308,7 @@ async fn google_array_billing_failure_is_not_retried_under_recovery_policy() {
     assert!(
         !events
             .iter()
-            .any(|event| matches!(event, HarnessObservation::Recovery { .. }))
+            .any(|event| matches!(event, RunObservation::Recovery { .. }))
     );
     assert_eq!(host.evidence().admissions.len(), 1);
     let listener = server.await.unwrap();

@@ -2,7 +2,7 @@
 
 Process-local AG-UI 1.0 wire types, stream validation, and public Harness observation projection, and detached incremental display.
 
-- Use `HarnessAguiObserver` for one Run or `HarnessAguiStreamObserver` for a Run and its inline descendants. Feed the ordered Harness stream into `observe` and use the returned associations to correlate tool calls by occurrence rather than provider label.
+- Use `AguiObserver::single_run` for one Run or `AguiObserver::run_tree` for a Run and its inline descendants. Feed the ordered Harness stream into `observe` and use the returned associations to correlate tool calls by occurrence rather than provider label.
 - Journal each audience's published call associations with the durable frames. When restoring a deferred Harness cut in a new Run, pass the prior unanswered associations to `with_prior_calls` before observing. A previously published call keeps its ID; an output first displayed at settlement receives an ID with its result.
 - Install an `AguiEventProcessor` for the target audience before observing events. Persist or replay the returned durable frames, and deliver transient frames only to connected viewers. Assign one contiguous journal position to each returned durable frame, including every frame of a multi-frame batch. A source watermark is not a display watermark.
 - Use `StreamConsumer` to validate and normalize incoming frames. Use `CustomEventAssembler` to reassemble custom fragments on the receiving side before processing their payloads. A terminal frame returns its Run’s incomplete assembly gaps alongside the frame; call `finish(producer, run)` when the host ends that scope without a terminal frame.

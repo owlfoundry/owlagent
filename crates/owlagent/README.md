@@ -11,7 +11,7 @@ Run a deterministic agent without a provider account. Use stable Rust and add th
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent --no-default-features --features testing
+cargo add owlagent@0.2 --no-default-features --features testing
 cargo add tokio --features rt,macros
 ```
 
@@ -19,7 +19,7 @@ Replace `src/main.rs` with:
 
 ```rust
 use owlagent::{
-    Agent, LocalHost, ModelBinding,
+    Agent, EmbeddedHost, ModelBinding,
     model::{EgressPolicy, testing::TestModel},
 };
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use std::sync::Arc;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = TestModel::new()
         .custom_output("Hello from OwlAgent".into());
-    let host = LocalHost::new(ModelBinding::new(
+    let host = EmbeddedHost::new(ModelBinding::new(
         Arc::new(model), EgressPolicy::LocalOnly,
     ));
 
@@ -51,7 +51,7 @@ Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies 
 
 ```toml
 [dependencies]
-owlagent = { version = "0.1", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.2", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 | Feature           | Adds                                                                             |

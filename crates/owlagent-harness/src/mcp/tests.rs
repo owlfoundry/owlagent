@@ -22,7 +22,7 @@ use crate::{
     checkpoint::EffectFrontier,
     run::RunLimits,
     schema::SchemaValidator,
-    tools::{Admission, AdmissionKey, EffectOwner, ExecutionLease, OrderingPolicy},
+    tools::{AdmissionKey, AdmissionRequest, EffectOwner, ExecutionLease, OrderingPolicy},
 };
 
 use super::*;
@@ -341,7 +341,7 @@ impl McpHost for TaskHost {
         &'a self,
         _: &'a RunIdentity,
         _: &'a str,
-    ) -> ModelFuture<'a, Result<McpBinding, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<McpBinding, SafeFailure>> {
         Box::pin(async move {
             Ok(McpBinding {
                 account: "account".into(),
@@ -372,7 +372,7 @@ impl InteractionHost for TaskHost {
         &'a self,
         _: &'a InteractionScope,
         prompts: &'a [Elicitation],
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let keys: Vec<_> = prompts.iter().map(|p| p.key.clone()).collect();
             let block = self.block_replace && !keys.is_empty();
@@ -388,7 +388,7 @@ impl InteractionHost for TaskHost {
         &'a self,
         _: &'a InteractionScope,
         _: &'a [&'a str],
-    ) -> ModelFuture<'a, Result<Vec<Answer>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Answer>, SafeFailure>> {
         Box::pin(async move {
             let key = match self.offers.lock().unwrap().last().map(Vec::as_slice) {
                 Some([a, b]) if a == "a" && b == "b" => Some("a"),
@@ -426,7 +426,7 @@ impl McpSupervision for Journal {
         association: &'a TaskAssociation,
         lease: &'a ExecutionLease,
         task: &'a TaskRecord,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             assert!(association == &self.association && lease.is_current());
             let next = serde_json::to_value(task).unwrap();
@@ -449,7 +449,7 @@ impl McpSupervision for Journal {
         &'a self,
         association: &'a TaskAssociation,
         lease: &'a ExecutionLease,
-    ) -> ModelFuture<'a, Result<Option<TaskRecord>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Option<TaskRecord>, SafeFailure>> {
         Box::pin(async move {
             assert!(association == &self.association && lease.is_current());
             Ok(self
@@ -465,7 +465,7 @@ impl McpSupervision for Journal {
         association: &'a TaskAssociation,
         lease: &'a ExecutionLease,
         result: &'a TaskSettlement,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             assert!(association == &self.association && lease.is_current());
             self.terminal.lock().unwrap().replace(matches!(
@@ -678,7 +678,7 @@ async fn original_task_recovers_after_owner_loss_without_replaying_call_or_uncer
         scope: run.history.clone(),
         owner: owner.admission_owner(),
     };
-    let admission = Admission {
+    let admission = AdmissionRequest {
         key: key.clone(),
         origin: run.clone(),
         policy: OrderingPolicy::Barrier,
@@ -947,7 +947,7 @@ async fn recovered_task_obeys_address_policy_and_can_cancel_despite_slow_sidecar
         };
         let operation = OperationId::new("operation");
         let binding = fingerprint(&json!(["revision", ["http", host.endpoint]]));
-        let admission = Admission {
+        let admission = AdmissionRequest {
             key: key.clone(),
             origin: run.clone(),
             policy: OrderingPolicy::Barrier,

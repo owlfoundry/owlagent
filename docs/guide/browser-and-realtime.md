@@ -5,11 +5,11 @@ description: Bind scoped browsers, authorize human control, and connect a duplex
 
 # Browser, Computer Use, and Live Desktop
 
-Use `browser` with a host-owned `Arc<BrowserScope>` for CDP tools and `realtime` with an `Arc<CodexLiveModel>` for duplex sessions. Browser and desktop grants are separate. Guidance alone needs no native desktop mount.
+Use `browser` with a host-owned `Arc<BrowserScope>` for CDP tools and `realtime` with an `Arc<OpenAiRealtime>` for duplex sessions. Browser and desktop grants are separate. Guidance alone needs no native desktop mount.
 
 ## Scope browser access
 
-Register `BrowserUseCapability` when building the agent. The host controls browser network isolation, allowed tabs, file access, and human takeover. Bind a key to the authorized scope:
+Register `BrowserCapability` when building the agent. The host controls browser network isolation, allowed tabs, file access, and human takeover. Bind a key to the authorized scope:
 
 ```rust
 use owlagent::harness::browser::{BrowserBinding, BrowserCatalog};
@@ -21,7 +21,7 @@ let catalog = BrowserCatalog::new(
 let bindings = bindings.with_browsers(catalog);
 ```
 
-One browser becomes the default. With multiple keys, set a default or pass an explicit browser key. To connect remotely, combine `envd-client` and `browser`, adapt an admitted `a13n.cdp.v1` tunnel using [EnvdSource::new](./features), and scope it to the original Device.
+One browser becomes the default. With multiple keys, set a default or pass an explicit browser key. To connect remotely, combine `envd-client` and `browser`, adapt an admitted `a13n.cdp.v1` tunnel using [EnvdBrowserSource::new](./features), and scope it to the original Device.
 
 ::: warning Human control
 Stop issuing actions during takeover. Wait for handback and observe again: element and screenshot references from before the handoff may be stale.
@@ -29,15 +29,15 @@ Stop issuing actions during takeover. Wait for handback and observe again: eleme
 
 ## Register atomic Computer tools
 
-Register `ComputerTools` when building the agent, then bind a host-managed mount catalog with `RunBindings::with_environment`. The available tools follow the mounted provider's capabilities and current grants.
+Register `ComputerCapability` when building the agent, then bind a host-managed mount catalog with `RunBindings::with_mounts`. The available tools follow the mounted provider's capabilities and current grants.
 
-In an ordinary Run that registers only `ComputerTools`, if several mounts are visible and none is the default, the Host supplies their aliases in the model context; desktop discovery does not require file or command tools.
+In an ordinary Run that registers only `ComputerCapability`, if several mounts are visible and none is the default, the Host supplies their aliases in the model context; desktop discovery does not require file or command tools.
 
 ```rust
-use owlagent::{Agent, harness::environment::ComputerTools};
+use owlagent::{Agent, harness::environment::ComputerCapability};
 
 let agent = Agent::builder("desktop")
-    .capability(ComputerTools::default())
+    .capability(ComputerCapability::default())
     .build()?;
 ```
 
@@ -67,9 +67,10 @@ let config = match native {
     Some((share, grant)) => guide.native_share(share, grant),
     None => guide,
 };
-let session: LiveSession<String> = agent.live(
-    (), input, bindings, Default::default(), live_model, Some(config),
-);
+let session: LiveSession<String> = agent
+    .live(input, live_model)
+    .desktop(config)
+    .host(bindings);
 let handle: LiveHandle = session.handle();
 if let (Some(desktop), Some((jpeg, w, h))) = (handle.desktop(), frame) {
     let queued = desktop.offer_frame(jpeg, w, h)?;
@@ -85,7 +86,7 @@ flowchart TD
     S --> D[Desktop overlays]
 ```
 
-A queued frame is not a delivery receipt. For continuous input, pass the handle to an input task while `collect()` drives the session to a terminal result or `StreamTruncated`. Host-pushed images support guidance only. Control uses the same atomic tools. Register `ComputerTools`, select `DesktopMode::Control`, and bind `native_share(share, grant)` with separate observation and input grants. Pointer calls use `normalized_1000` coordinates and can set `observation_id: "live"` to use the native share's confirmed frame for that response. Guide exposes reads and overlays. The former `computer_batch` tool has been removed.
+A queued frame is not a delivery receipt. For continuous input, pass the handle to an input task while `collect()` drives the session to a terminal result or `StreamTruncated`. Host-pushed images support guidance only. Control uses the same atomic tools. Register `ComputerCapability`, select `DesktopMode::Control`, and bind `native_share(share, grant)` with separate observation and input grants. Pointer calls use `normalized_1000` coordinates and can set `observation_id: "live"` to use the native share's confirmed frame for that response. Guide exposes reads and overlays. The former `computer_batch` tool has been removed.
 
 An unknown or partial input effect or unconfirmed input cleanup freezes new input in the current session. Once the host has checked the original operation and released any held inputs, call `desktop.reconcile_input()` and `desktop.resume_control()`. For pointer input with `observation_id: "live"`, wait for a new shared frame to be delivered in the current control epoch. Alternatively, call `computer_observe` again in that epoch and use the observation ID it returns. Loss of the original execution owner ends the session; do not replay the operation.
 

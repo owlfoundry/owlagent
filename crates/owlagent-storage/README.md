@@ -4,7 +4,7 @@ Database-free storage boundaries for OwlAgent. Hosts supply production persisten
 
 - `state`: `StateBlobStore` for private continuation state blobs, externalized binary content, and integrity-checked reads
 - `object`: `ObjectStore`, `owlagent-object://obj_*` URIs, and object-reference transport for tools
-- `reference`: in-memory and local-directory implementations of `StateBlobStore`, `ObjectStore`, and `FileMemoryStore`, plus an in-memory `RecordMemoryStore`
+- `reference`: in-memory and local-directory implementations of `StateBlobStore`, `ObjectStore`, and `FileMemoryStore` (including `LocalDirFileStore`), plus an in-memory `RecordMemoryStore`
 - `memory`: scoped file trees with versioned atomic mutations, and record stores with bounded search
 - `mem0` feature: optional HTTP adapters for Mem0 Platform and OSS record memory. The default build has no HTTP dependency.
 

@@ -12,15 +12,15 @@ Accept another instruction while a run is active, then resume from a committed c
 Start with `RunBindings::new` from the [multi-tenant example](./getting-started). Supply the thread's ordering coordinator and an effect gate that tracks tool claims and outcomes. Use a stable request ID for host-side deduplication:
 
 ```rust
-use owlagent::{Content, RunInput};
+use owlagent::RunInput;
 
-let input = RunInput::keyed("api", request_id, vec![Content::Text(prompt)]);
+let input = RunInput::keyed_text("api", request_id, prompt);
 let bindings = bindings
     .replace_host_configuration(tenant_policy)
-    .execution(ordering, gate);
+    .with_execution_guards(ordering, gate);
 ```
 
-`replace_host_configuration` replaces the entire host policy, including budgets and required checks. Use `restrict_host_limits` to narrow limits alone. For capabilities with typed inputs, call `bindings.bind(&capability, input)` as in [MCP and CodeAct](./tools-and-connectors).
+`replace_host_configuration` replaces the entire host policy, including budgets and admission requirements. Set `HostConfiguration::require_generation_admission` to require the gate supplied by `with_generation_admission`. Use `restrict_host_limits` to narrow limits alone. For capabilities with typed inputs, call `bindings.with_capability_input(&capability, input)` as in [MCP and CodeAct](./tools-and-connectors).
 
 ## Admit input to a running agent
 
@@ -29,7 +29,7 @@ Capture the history scope, writer epoch, and base revision in `selection`. Suppl
 ```rust
 use owlagent::CheckpointBinding;
 
-let bindings = bindings.checkpoint(CheckpointBinding::new(selection, compatibility, sink, store));
+let bindings = bindings.with_checkpoint(CheckpointBinding::new(selection, compatibility, sink, store));
 let stream = agent.run(input).host(bindings).stream();
 let steering = stream.steering();
 
@@ -55,13 +55,12 @@ For a committed cut that can accept new input, prepare fresh `successor` binding
 ```rust
 use owlagent::harness::checkpoint::RestoreRequest;
 
-let mut request = RestoreRequest::new(committed_cut);
-request.input = Some(next_input);
+let request = RestoreRequest::new(committed_cut).with_input(next_input);
 let bindings = successor.with_restore_authority(restore_authority);
 let result = agent.resume(request).host(bindings).await?;
 ```
 
-Call `result.into_output()` for a completed value. A suspended, failed, cancelled, or output-less run returns `RunIncomplete`. Inspect `result().view()` on that error to distinguish deferred tools from provider suspension, then use `into_result()` to recover usage and continuation evidence.
+Call `result.into_output()` for a completed value. A suspended, failed, cancelled, or output-less run returns `IntoOutputError`. Inspect `result().view()` on that error to distinguish deferred tools from provider suspension, then use `into_result()` to recover usage and continuation evidence.
 
 ::: danger An uncertain tool effect
 An approval permits work; it does not establish completion. Reconcile with the original `ToolExecutionRuntime` and `EffectGate` before dispatching again. Keep deferred feedback tied to the exact published request and frontier.

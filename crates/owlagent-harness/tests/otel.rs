@@ -17,6 +17,7 @@ use opentelemetry_sdk::{
     },
     trace::{InMemorySpanExporter, SdkTracerProvider, SpanData, SpanExporter},
 };
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     Content, ErrorKind, InputId, InputKey, InputSource, RequestUsage, SafeFailure, Usage,
     UsageUpdate, UsageUpdateMode,
@@ -25,20 +26,20 @@ use owlagent_harness::{
     AgentBuilder, RunInput,
     capability::{Capability, CapabilityBinding, CapabilityId},
     checkpoint::BoundaryKind,
-    composition::{BuildError, ModelCostPolicy},
+    composition::BuildError,
     otel::{CapturePolicy, MetricsLevel, OtelConfig, TraceContent, TraceLevel},
     run::{AgentContext, BindContext, RunDisposition},
     testing::{TestExecution, TestHost},
     tools::{Tool, ToolDeclaration},
 };
 use owlagent_model::{
-    FinishReason, ModelFuture, PartKind, PartValue, ProviderEvent, ReplayBytes,
+    FinishReason, PartKind, PartValue, ProviderEvent, ReplayBytes,
     testing::{ScriptedModel, Step, StepBarrier},
 };
 use serde_json::{Value, json};
 
 fn builder() -> AgentBuilder {
-    AgentBuilder::new("otel-test").cost_policy(ModelCostPolicy::Disabled)
+    AgentBuilder::new("otel-test").unpriced()
 }
 
 fn input(content: Vec<Content>) -> RunInput {
@@ -120,7 +121,7 @@ impl Capability for FailureHook {
         &'a self,
         _: AgentContext<'a>,
         _: &'a RunDisposition,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async { Err(fault()) })
     }
 }
@@ -175,7 +176,7 @@ async fn projection_levels_bound_fresh_text_and_exclude_private_sources() {
             input_binary_bytes: 3,
             ..CapturePolicy::default()
         };
-        let tool = Tool::standalone(
+        let tool = Tool::raw_standalone(
             ToolDeclaration::new("safe_tool", json!({"type":"object"})),
             Ok::<Value, SafeFailure>,
             None,
@@ -508,19 +509,19 @@ async fn exporter_errors_leave_admission_accounting_and_publication_unchanged() 
             .host(host.checkpoint_bindings().0)
             .await
             .unwrap();
-        let cut = host.checkpoints().head(&run.history.scope).unwrap();
+        let cut = host.checkpoints().head(&run.public_history.scope).unwrap();
         assert_eq!(cut.kind(), BoundaryKind::Terminal);
         let evidence = host.evidence();
         assert_eq!(evidence.admissions.len(), 1);
         assert_ne!(evidence.offers, []);
-        assert!(run.pending.acknowledged_through > 0);
+        assert!(run.pending_usage.acknowledged_through > 0);
         observed.push((
             run.outcome.disposition().clone(),
             run.outcome.cleanup_issues().to_vec(),
             run.public_view,
             run.usage,
             run.usage_snapshot.scope.sequence,
-            run.pending.acknowledged_through,
+            run.pending_usage.acknowledged_through,
             evidence
                 .admissions
                 .iter()

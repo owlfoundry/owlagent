@@ -17,6 +17,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BytesValue, CallDisposition, CanonicalHistory, Content, CurrencyCode, CutId, ErrorKind,
     HistoryScope, InputId, InputKey, InputSource, LineageId, Message, ModelCostQuote, ModelRequest,
@@ -25,7 +26,7 @@ use owlagent_core::{
     UsageSnapshot,
 };
 use owlagent_harness::{
-    Agent, AgentBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, RunEvent, RunInput,
     checkpoint::{
         BoundaryKind, BoundarySink, CheckpointCandidate, CheckpointCompatibility, ForkStores,
         ForkTarget, Frontier, HarnessState, NextModel, PassiveChild, PortableState, Publication,
@@ -34,23 +35,23 @@ use owlagent_harness::{
     composition::{ModelCostPolicy, OutputCandidate, OutputContract, OutputSchema},
     run::{
         BudgetUsage, CompactionBinding, ContextBudget, ContextContribution, ContextRetention,
-        HarnessObservation, HostConfiguration, InstructionBlock, InstructionPlacement, PatchStatus,
-        RequestContext, RunBindings, RunDisposition, RunIdentity, RunOverrides, SkillContent,
+        HostConfiguration, InstructionBlock, InstructionPlacement, PatchStatus, RequestContext,
+        RunBindings, RunDisposition, RunIdentity, RunObservation, RunOverrides, SkillContent,
         SkillLimits, SkillMetadata, SkillRef, SkillRevision, SkillSelection, SkillSource,
     },
     steering::{DeliveryEvidence, HandoffAction, HandoffMode, SteeringAdmission, SteeringOptions},
     testing::{CutFault, ExecutionEvent, TestExecution, TestHost},
     tools::{
-        ApprovalDecision, ClientTool, ClientTools, DeferredFeedback, DeferredToolResume,
+        ApprovalDecision, ClientTool, ClientToolsCapability, DeferredFeedback, DeferredToolResume,
         ExecutionControl, ExecutionOwner, ExecutionState, ExecutionStatus, ExternalContract,
         ExternalDelivery, ExternalResult, ObjectExport, OrderingPolicy, PermissionMode, Tool,
         ToolDeclaration, ToolExecutionRuntime, ToolGroup, ToolPermissions, ToolReviewer,
-        UserInteraction,
+        UserInteractionCapability,
     },
     usage::PendingUsage,
 };
 use owlagent_model::{
-    BudgetDisposition, CacheTtl, DispatchEvidence, InstructionStability, Model, ModelFuture,
+    BudgetDisposition, CacheTtl, DispatchEvidence, InstructionStability, Model,
     NewGenerationReason, PromptCacheConfig, Support, ToolKind, ToolSchemaSpec,
     adapters::{
         EndpointPolicy, StaticApiKey, TransportLimits,
@@ -429,7 +430,7 @@ impl SkillSource for FixtureSkill {
         _: &'a RunIdentity,
         _: SkillLimits,
         _: Instant,
-    ) -> ModelFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
         Box::pin(ready(Ok(vec![SkillMetadata {
             location: None,
             reference: Self::reference(),
@@ -444,7 +445,7 @@ impl SkillSource for FixtureSkill {
         selected: &'a SkillRef,
         _: SkillLimits,
         _: Instant,
-    ) -> ModelFuture<'a, Result<SkillContent, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<SkillContent, SafeFailure>> {
         assert_eq!(*selected, Self::reference());
         Box::pin(ready(Ok(SkillContent {
             reference: selected.clone(),
@@ -540,7 +541,7 @@ fn tool_agent(writes: Arc<AtomicUsize>) -> Agent<(), String> {
         description: "Attachment operations".into(),
     });
     store.supports_object_refs = true;
-    let store = Tool::standalone(
+    let store = Tool::raw_standalone(
         store,
         |value| {
             serde_json::from_value::<Attachment>(value).map_err(|_| failure("invalid_attachment"))
@@ -554,7 +555,7 @@ fn tool_agent(writes: Arc<AtomicUsize>) -> Agent<(), String> {
     );
     let mut write = ToolDeclaration::new("write", json!({"type":"object"}));
     write.version = "fixture".into();
-    let write = Tool::standalone(
+    let write = Tool::raw_standalone(
         write,
         Ok,
         None,
@@ -564,7 +565,7 @@ fn tool_agent(writes: Arc<AtomicUsize>) -> Agent<(), String> {
         },
         |()| Ok(vec![Content::Text("approved-write-settled".into())]),
     );
-    let client = ClientTools::new(
+    let client = ClientToolsCapability::new(
         vec![ClientTool {
             source: "fixture".into(),
             name: "client_receipt".into(),
@@ -594,10 +595,10 @@ fn tool_agent(writes: Arc<AtomicUsize>) -> Agent<(), String> {
         .instructions("authored instruction")
         .output(output())
         .max_output_retries(1)
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(store)
         .tool(write)
-        .capability_arc(Arc::new(UserInteraction::new()))
+        .capability_arc(Arc::new(UserInteractionCapability::new()))
         .capability_arc(Arc::new(client))
         .tool_permissions(ToolPermissions {
             rules: [
@@ -877,8 +878,8 @@ async fn deferred_spine() {
     let mut release = Some(release);
     let suspended = loop {
         match stream.next().await.unwrap() {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::ModelTextDelta { text, .. },
+            RunEvent::Observation {
+                observation: RunObservation::ModelTextDelta { text, .. },
                 ..
             } => {
                 let (mode, key, action) = match text.as_str() {
@@ -909,8 +910,8 @@ async fn deferred_spine() {
                 }
                 receipts.push(receipt);
             }
-            HarnessRunEvent::Result(event) => break event.result,
-            HarnessRunEvent::Observation { .. } => (),
+            RunEvent::Result(event) => break event.result,
+            RunEvent::Observation { .. } => (),
         }
     };
     assert_eq!(suspended.outcome.disposition(), &RunDisposition::Suspended);
@@ -1023,7 +1024,7 @@ async fn deferred_spine() {
                 lineage,
                 usage: &suspended.usage,
                 snapshot: &suspended.usage_snapshot,
-                pending: &suspended.pending,
+                pending: &suspended.pending_usage,
                 resumed_from: 0,
                 calls: &[
                     ExpectedCall {
@@ -1078,7 +1079,7 @@ async fn deferred_spine() {
                 lineage,
                 usage: &result.usage,
                 snapshot: &result.usage_snapshot,
-                pending: &result.pending,
+                pending: &result.pending_usage,
                 resumed_from: 0,
                 calls: &[
                     ExpectedCall {
@@ -1166,7 +1167,7 @@ fn responses_agent(jobs: Arc<Mutex<Vec<Arc<Notify>>>>) -> Agent<(), SpineVerdict
     audit.ordering = OrderingPolicy::Independent;
     audit.transferable = true;
     audit.release_after = Some(Duration::ZERO);
-    let audit = Tool::standalone(
+    let audit = Tool::raw_standalone(
         audit,
         Ok::<Value, _>,
         None,
@@ -1226,7 +1227,7 @@ fn responses_agent(jobs: Arc<Mutex<Vec<Arc<Notify>>>>) -> Agent<(), SpineVerdict
         .instructions("authored responses spine instruction")
         .output(contract)
         .max_output_retries(1)
-        .cost_policy(pricing)
+        .pricing(pricing)
         .tool(audit)
         .build()
         .unwrap()
@@ -1579,20 +1580,20 @@ async fn compaction_and_fork_spine() {
     let mut parent_run_3 = None;
     while let Some(event) = stream.next().await {
         match event {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::SummaryCompleted,
+            RunEvent::Observation {
+                observation: RunObservation::SummaryCompleted,
                 ..
             } => saw_summary = true,
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::PatchDisposition { disposition, .. },
+            RunEvent::Observation {
+                observation: RunObservation::PatchDisposition { disposition, .. },
                 ..
             } => patch_dispositions.push(disposition),
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::UsageReport(report),
+            RunEvent::Observation {
+                observation: RunObservation::UsageReport(report),
                 ..
             } => assert!(report.gap.is_none()),
-            HarnessRunEvent::Result(event) => parent_run_3 = Some(event.result),
-            HarnessRunEvent::Observation { .. } => (),
+            RunEvent::Result(event) => parent_run_3 = Some(event.result),
+            RunEvent::Observation { .. } => (),
         }
     }
     let parent_run_3 = parent_run_3.unwrap();
@@ -1747,7 +1748,7 @@ async fn compaction_and_fork_spine() {
                 lineage: child_lineage,
                 usage: &child_run_1.usage,
                 snapshot: &child_run_1.usage_snapshot,
-                pending: &child_run_1.pending,
+                pending: &child_run_1.pending_usage,
                 resumed_from: 0,
                 calls: &[
                     ExpectedCall {
@@ -1775,7 +1776,7 @@ async fn compaction_and_fork_spine() {
                 lineage: child_lineage,
                 usage: &child_run_2.usage,
                 snapshot: &child_run_2.usage_snapshot,
-                pending: &child_run_2.pending,
+                pending: &child_run_2.pending_usage,
                 resumed_from: 2,
                 calls: &[ExpectedCall {
                     reason: NewGenerationReason::Primary,
@@ -1792,7 +1793,7 @@ async fn compaction_and_fork_spine() {
                 lineage: parent_lineage,
                 usage: &parent_run_1.usage,
                 snapshot: &parent_run_1.usage_snapshot,
-                pending: &parent_run_1.pending,
+                pending: &parent_run_1.pending_usage,
                 resumed_from: 0,
                 calls: &[
                     ExpectedCall {
@@ -1820,7 +1821,7 @@ async fn compaction_and_fork_spine() {
                 lineage: parent_lineage,
                 usage: &parent_run_2.usage,
                 snapshot: &parent_run_2.usage_snapshot,
-                pending: &parent_run_2.pending,
+                pending: &parent_run_2.pending_usage,
                 resumed_from: 2,
                 calls: &[ExpectedCall {
                     reason: NewGenerationReason::Primary,
@@ -1837,7 +1838,7 @@ async fn compaction_and_fork_spine() {
                 lineage: parent_lineage,
                 usage: &parent_run_3.usage,
                 snapshot: &parent_run_3.usage_snapshot,
-                pending: &parent_run_3.pending,
+                pending: &parent_run_3.pending_usage,
                 resumed_from: 3,
                 calls: &[
                     ExpectedCall {
@@ -1887,7 +1888,7 @@ async fn compaction_and_fork_spine() {
             lineage: &fork_target.scope.lineage_id,
             usage: &forked_run.usage,
             snapshot: &forked_run.usage_snapshot,
-            pending: &forked_run.pending,
+            pending: &forked_run.pending_usage,
             resumed_from: 0,
             calls: &[ExpectedCall {
                 reason: NewGenerationReason::Primary,

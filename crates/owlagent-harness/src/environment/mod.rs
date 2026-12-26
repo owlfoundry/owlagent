@@ -27,7 +27,7 @@ pub use catalog::{
     Environment, EnvironmentController, EnvironmentMount, EnvironmentOutline, MountCatalog,
     MountId, MountOutline, Selector,
 };
-pub use computer::ComputerTools;
+pub use computer::ComputerCapability;
 pub use files::{
     AppliedFileChange, EnvironmentFileRef, FileChangeAction, FileEntry, FileKind, FileOperation,
     FileRequest, FileResponse, SearchHit,
@@ -44,7 +44,7 @@ pub use shell::{
     DiscoveredProcess, NativeExit, ProcessControl, ProcessObservation, ProcessOperation,
     ProcessResult, ProcessTreeCleanup, ShellRequest,
 };
-pub use tools::EnvironmentTools;
+pub use tools::EnvironmentCapability;
 
 pub(crate) use catalog::EnvironmentOwner;
 #[cfg(feature = "realtime")]

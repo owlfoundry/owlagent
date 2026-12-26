@@ -33,7 +33,7 @@ use tokio::{
 use super::*;
 use crate::environment::{
     ProcessTreeCleanup,
-    envd::{Envd, EnvdAccess, EnvdConfig, EnvdReferences},
+    envd::{EnvdAccess, EnvdConfig, EnvdEnvironmentSource, EnvdReferences},
 };
 
 const ID: &str = "envd-loopback";
@@ -797,7 +797,11 @@ impl Fixture {
         self.envd_mount(actions, commands).0
     }
 
-    fn envd_mount(&self, actions: &[Action], commands: bool) -> (EnvironmentMount, Arc<Envd>) {
+    fn envd_mount(
+        &self,
+        actions: &[Action],
+        commands: bool,
+    ) -> (EnvironmentMount, Arc<EnvdEnvironmentSource>) {
         let (style, _, root, _) = self.scenario.cwd.layout();
         let target = TargetEvidence {
             namespace: "envd".into(),
@@ -808,7 +812,7 @@ impl Fixture {
         let device = self.device.clone();
         let store = self.store.clone();
         let opened = self.opened.clone();
-        let source = Envd::new(
+        let source = EnvdEnvironmentSource::new(
             EnvdConfig {
                 descriptor: EnvironmentDescriptor {
                     target: target.clone(),
@@ -919,7 +923,7 @@ async fn run(
     mode: PermissionMode,
     scripted: Arc<ScriptedModel>,
     actions: &[Action],
-) -> (TestHost, Arc<TestExecution>, HarnessRunResult<String>) {
+) -> (TestHost, Arc<TestExecution>, RunResult<String>) {
     let gate = Arc::new(TestExecution::default());
     let host = TestHost::new(scripted).with_execution(gate.clone(), false);
     let bindings = host
@@ -927,7 +931,7 @@ async fn run(
         .0
         .replace_host_configuration(host_config())
         .with_tool_reviewer(ToolReviewer::default())
-        .with_environment(MountCatalog::new([fixture.mount(actions, true)], None).unwrap())
+        .bind_mounts(MountCatalog::new([fixture.mount(actions, true)], None).unwrap())
         .0;
     let run = agent(mode)
         .run(input())
@@ -1796,9 +1800,10 @@ async fn loopback_retained_shell_keeps_live_default_after_run_close() {
         gate.fault_gate(GateFault::PauseBeforeClaim);
         let host = TestHost::new(model([tool("shell_exec", &shell), text("done")]))
             .with_execution(gate.clone(), true);
-        let (bindings, controller) = host.checkpoint_bindings().0.with_environment(
-            MountCatalog::new([fixture.mount(&[Action::Shell], true)], None).unwrap(),
-        );
+        let (bindings, controller) = host
+            .checkpoint_bindings()
+            .0
+            .bind_mounts(MountCatalog::new([fixture.mount(&[Action::Shell], true)], None).unwrap());
         let runner = agent(PermissionMode::Allow);
         let (result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
             gate.wait_for_gate().await;

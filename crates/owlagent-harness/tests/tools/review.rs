@@ -1,15 +1,15 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::ModelUsageSource;
 use owlagent_harness::{
-    HarnessRunEvent,
-    run::{BudgetLimits, HarnessObservation, HostConfiguration, RunLimits},
+    RunEvent,
+    run::{BudgetLimits, HostConfiguration, RunLimits, RunObservation},
     tools::ToolReviewer,
 };
 use owlagent_model::{
-    AdmittedGeneration, GenerationAdmission, GenerationAdmissionRequest, ModelFuture,
-    testing::StepBarrier,
+    AdmittedGeneration, GenerationAdmission, GenerationAdmissionRequest, testing::StepBarrier,
 };
 
 use super::*;
@@ -30,7 +30,7 @@ fn reviewed(
     }
     let decode = decode.clone();
     let dispatch = dispatch.clone();
-    let tool = Tool::standalone(
+    let tool = Tool::raw_standalone(
         d,
         move |mut value| {
             decode.fetch_add(1, Ordering::SeqCst);
@@ -46,7 +46,7 @@ fn reviewed(
         },
         |()| Ok(vec![Content::Text("safe result".into())]),
     )
-    .review_arguments(|args| json!({ "value": args["value"] }));
+    .redact_review_args(|args| json!({ "value": args["value"] }));
     builder().tool(tool).build().unwrap()
 }
 
@@ -79,12 +79,12 @@ async fn coverage_rechecks_validated_default_without_decoding_twice_or_leaking_r
             .stream();
         let result = loop {
             match stream.next().await.unwrap() {
-                HarnessRunEvent::Observation {
-                    observation: HarnessObservation::ModelTextDelta { text, .. },
+                RunEvent::Observation {
+                    observation: RunObservation::ModelTextDelta { text, .. },
                     ..
                 } => assert!(!text.contains("internal-review-only")),
-                HarnessRunEvent::Result(event) => break event.result,
-                HarnessRunEvent::Observation { .. } => (),
+                RunEvent::Result(event) => break event.result,
+                RunEvent::Observation { .. } => (),
             }
         };
         assert_eq!(result.output.as_deref(), Some("done"));
@@ -131,7 +131,7 @@ impl GenerationAdmission for BlockReview {
     fn admit(
         &self,
         request: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         if request.reason == NewGenerationReason::Review {
             Box::pin(async { Err(failure("reject_review_generation")) })
         } else {
@@ -152,7 +152,7 @@ async fn host_review_admission_failure_is_terminal_and_bypasses_policy_fallback(
         .bindings()
         .0
         .with_tool_reviewer(ToolReviewer::default())
-        .with_model_call_check(Arc::new(BlockReview(host)));
+        .with_generation_admission(Arc::new(BlockReview(host)));
     let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "model_call_check_failed")
@@ -188,7 +188,7 @@ async fn review_timeout_uses_failure_policy_without_emitting_its_interrupted_pre
     assert_eq!(decode.load(Ordering::SeqCst), 0);
     assert_eq!(dispatch.load(Ordering::SeqCst), 0);
     assert!(
-        !serde_json::to_string(&result.history)
+        !serde_json::to_string(&result.public_history)
             .unwrap()
             .contains("private review prefix")
     );
@@ -250,7 +250,7 @@ impl owlagent_harness::usage::UsageDeltaReporter for RejectReviewAck {
         after_sequence: u64,
         scope: owlagent_core::UsageScope,
         records: Vec<owlagent_core::ModelUsageRecord>,
-    ) -> ModelFuture<'_, Result<owlagent_harness::usage::UsageAck, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<owlagent_harness::usage::UsageAck, SafeFailure>> {
         let review = records
             .iter()
             .any(|record| record.source == ModelUsageSource::Review);
@@ -289,7 +289,7 @@ async fn required_review_ack_failure_stops_before_validation_and_dispatch() {
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "usage_report_failed")
     );
     assert_eq!(model.received().len(), 2);
-    assert_eq!(result.pending.acknowledged_through, 1);
+    assert_eq!(result.pending_usage.acknowledged_through, 1);
     assert_eq!(decode.load(Ordering::SeqCst), 0);
     assert_eq!(dispatch.load(Ordering::SeqCst), 0);
 }
@@ -300,7 +300,7 @@ impl GenerationAdmission for PendingReview {
     fn admit(
         &self,
         request: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         if request.reason == NewGenerationReason::Review {
             Box::pin(std::future::pending())
         } else {
@@ -325,7 +325,7 @@ async fn unfenced_review_timeout_is_fatal_and_preserves_pending_admission() {
     let bindings = host
         .bindings()
         .0
-        .with_model_call_check(Arc::new(PendingReview(host)))
+        .with_generation_admission(Arc::new(PendingReview(host)))
         .with_tool_reviewer(ToolReviewer {
             timeout: Duration::from_secs(1),
             ..ToolReviewer::default()
@@ -334,8 +334,8 @@ async fn unfenced_review_timeout_is_fatal_and_preserves_pending_admission() {
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "model_call_check_failed")
     );
-    assert_eq!(result.pending.unfenced.len(), 1);
-    assert!(result.pending.unfenced[0].1.is_none());
+    assert_eq!(result.pending_usage.unfenced.len(), 1);
+    assert!(result.pending_usage.unfenced[0].1.is_none());
     assert_eq!(model.received().len(), 1);
     assert_eq!(dispatch.load(Ordering::SeqCst), 0);
     assert_eq!(

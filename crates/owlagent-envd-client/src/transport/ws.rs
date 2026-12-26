@@ -18,7 +18,7 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    Client, Config, Error,
+    Client, Config, TransportError,
     framed::{FirstWrite, Framed, ReadWire, Wire, WriteWire},
 };
 use crate::protocol::Limits;
@@ -35,7 +35,7 @@ pub async fn accept<S, F>(
     config: Config,
     handshake_deadline: Duration,
     authorize: F,
-) -> Result<Client, Error>
+) -> Result<Client, TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: FnOnce(&HeaderValue) -> bool + Send + Unpin,
@@ -88,12 +88,12 @@ where
         accept_hdr_async_with_config(stream, callback, Some(options)),
     )
     .await
-    .map_err(|_| Error::Rejected)?
-    .map_err(|_| Error::Rejected)?;
+    .map_err(|_| TransportError::Rejected)?
+    .map_err(|_| TransportError::Rejected)?;
     let (sink, stream) = socket.split();
     Client::new(
         Framed::start(Reader { stream, limits }, Writer(sink), config)?
-            .with_reverse_credential(reverse_credential.ok_or(Error::Rejected)?),
+            .with_reverse_credential(reverse_credential.ok_or(TransportError::Rejected)?),
         config,
     )
 }
@@ -104,13 +104,13 @@ struct Reader<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ReadWire for Reader<S> {
-    async fn read(&mut self) -> Result<Wire, Error> {
+    async fn read(&mut self) -> Result<Wire, TransportError> {
         match self
             .stream
             .next()
             .await
-            .ok_or(Error::Disconnected)?
-            .map_err(|_| Error::Disconnected)?
+            .ok_or(TransportError::Disconnected)?
+            .map_err(|_| TransportError::Disconnected)?
         {
             Message::Text(text) if text.len() <= self.limits.response => {
                 Ok(Wire::Control(text.into()))
@@ -118,7 +118,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ReadWire for Reader<S> 
             Message::Binary(body) => Ok(Wire::Binary(body)),
             Message::Ping(_) => Ok(Wire::Ping),
             Message::Pong(_) => Ok(Wire::Pong),
-            _ => Err(Error::Disconnected),
+            _ => Err(TransportError::Disconnected),
         }
     }
 }
@@ -126,17 +126,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ReadWire for Reader<S> 
 struct Writer<S>(SplitSink<WebSocketStream<S>, Message>);
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<S> {
-    async fn write(&mut self, packet: Wire, begin: &mut FirstWrite<'_>) -> Result<(), Error> {
+    async fn write(
+        &mut self,
+        packet: Wire,
+        begin: &mut FirstWrite<'_>,
+    ) -> Result<(), TransportError> {
         let message = match packet {
-            Wire::Control(body) => Message::Text(body.try_into().map_err(|_| Error::Disconnected)?),
+            Wire::Control(body) => {
+                Message::Text(body.try_into().map_err(|_| TransportError::Disconnected)?)
+            }
             Wire::Binary(body) => Message::Binary(body),
             // Tungstenite queues the automatic pong when the ping is read.
-            Wire::Ping => return self.0.flush().await.map_err(|_| Error::Disconnected),
-            Wire::Pong => return Err(Error::Disconnected),
+            Wire::Ping => {
+                return self
+                    .0
+                    .flush()
+                    .await
+                    .map_err(|_| TransportError::Disconnected);
+            }
+            Wire::Pong => return Err(TransportError::Disconnected),
         };
         poll_fn(|cx| Pin::new(&mut self.0).poll_ready(cx))
             .await
-            .map_err(|_| Error::Disconnected)?;
+            .map_err(|_| TransportError::Disconnected)?;
         let mut message = Some(message);
         let mut started = Ok(());
         begin(&mut || {
@@ -144,7 +156,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<S>
                 Pin::new(&mut self.0).start_send(message.take().expect("first websocket handoff"));
             true
         })?;
-        started.map_err(|_| Error::Disconnected)?;
-        self.0.flush().await.map_err(|_| Error::Disconnected)
+        started.map_err(|_| TransportError::Disconnected)?;
+        self.0
+            .flush()
+            .await
+            .map_err(|_| TransportError::Disconnected)
     }
 }

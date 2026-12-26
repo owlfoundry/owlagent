@@ -7,15 +7,14 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
+use owlagent_core::BoxFuture;
 use owlagent_core::{
-    Content, EffectDisposition, ErrorKind, InputId, InputKey, InputSource, ModelUsageSource,
-    ProviderOrigin, SafeFailure,
+    Content, EffectDisposition, ErrorKind, ModelUsageSource, ProviderOrigin, SafeFailure,
 };
 use owlagent_model::{
-    CancellationToken, ModelCapabilities, ModelFuture, ModelProfile, ModelRoute,
-    NewGenerationReason, Support,
+    CancellationToken, ModelCapabilities, ModelProfile, ModelRoute, NewGenerationReason, Support,
     adapters::{EndpointPolicy, StaticApiKey, TransportLimits},
-    realtime::CodexLiveModel,
+    realtime::OpenAiRealtime,
     testing::{ScriptedModel, Step},
 };
 use serde_json::{Value, json};
@@ -29,9 +28,9 @@ use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use crate::{
     AgentBuilder,
     capability::{Capability, CapabilityId},
-    composition::{ModelCostPolicy, OutputContract},
+    composition::OutputContract,
     environment::{
-        Action, ComputerTools,
+        Action, ComputerCapability,
         desktop::{DesktopFrame, FrameGeometry, NativeGeometry},
     },
     failure,
@@ -40,9 +39,9 @@ use crate::{
         LiveSession, OverlayItem, OverlayUpdate, Point,
     },
     run::{
-        AgentContext, AttemptFacts, ContextContribution, HarnessRunEvent, HarnessRunResult,
-        InstructionBlock, ModelRequestFacts, ModelResponseFacts, RunBindings, RunDisposition,
-        RunIdentity, RunInput, RunOverrides, RunUse, StepFacts,
+        AgentContext, AttemptFacts, ContextContribution, InstructionBlock, ModelRequestFacts,
+        ModelResponseFacts, RunBindings, RunDisposition, RunEvent, RunIdentity, RunInput,
+        RunResult, RunUse, StepFacts,
     },
     testing::{TestExecution, TestHost},
     tools::{
@@ -88,6 +87,33 @@ fn live_script(
     LiveSession<String>,
     Arc<ScriptedModel>,
 ) {
+    let (model, profile) = realtime_model(listener);
+    let execution = Arc::new(TestExecution::default());
+    let script = Arc::new(ScriptedModel::from_steps(review_steps).with_profile(profile));
+    let host = TestHost::new(script.clone())
+        .with_local_network()
+        .with_execution(execution.clone(), true);
+    let agent = configure(
+        AgentBuilder::new("realtime-loopback")
+            .default_dependencies(|| ())
+            .output(OutputContract::text())
+            .unpriced()
+            .tool_permissions(ToolPermissions {
+                default: PermissionMode::Allow,
+                ..ToolPermissions::default()
+            }),
+    )
+    .build()
+    .unwrap();
+    let (bindings, cancellation) = host.bindings();
+    let session = agent
+        .live(RunInput::keyed_text("loopback", "input", "begin"), model)
+        .desktop(desktop)
+        .host(bind(bindings, execution));
+    (host, cancellation, session, script)
+}
+
+fn realtime_model(listener: &TcpListener) -> (Arc<OpenAiRealtime>, ModelProfile) {
     let profile = ModelProfile {
         route: ModelRoute {
             model_id: "live-fixture".into(),
@@ -112,7 +138,7 @@ fn live_script(
             ..ModelCapabilities::default()
         },
     };
-    let model = CodexLiveModel::bind(
+    let model = OpenAiRealtime::bind(
         profile.clone(),
         &format!("ws://{}/realtime", listener.local_addr().unwrap()),
         &EndpointPolicy {
@@ -127,43 +153,37 @@ fn live_script(
         Arc::new(StaticApiKey::new("fixture-key").unwrap()),
     )
     .unwrap();
-    let execution = Arc::new(TestExecution::default());
-    let script = Arc::new(ScriptedModel::from_steps(review_steps).with_profile(profile));
-    let host = TestHost::new(script.clone())
-        .with_local_network()
-        .with_execution(execution.clone(), true);
-    let agent = configure(
-        AgentBuilder::new("realtime-loopback")
-            .default_dependencies(|| ())
-            .output(OutputContract::text())
-            .cost_policy(ModelCostPolicy::Disabled)
-            .tool_permissions(ToolPermissions {
-                default: PermissionMode::Allow,
-                ..ToolPermissions::default()
-            }),
-    )
-    .build()
-    .unwrap();
-    let (bindings, cancellation) = host.bindings();
-    let session = agent.live(
-        (),
-        RunInput {
-            key: InputKey {
-                source: InputSource::new("loopback"),
-                input_id: InputId::new("input"),
-            },
-            content: vec![Content::Text("begin".into())],
-        },
-        bind(bindings, execution),
-        RunOverrides::default(),
-        Arc::new(model),
-        Some(desktop),
-    );
-    (host, cancellation, session, script)
+    (Arc::new(model), profile)
+}
+
+#[tokio::test]
+async fn live_requires_declared_dependencies_before_connecting() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (model, profile) = realtime_model(&listener);
+    let host = TestHost::new(Arc::new(
+        ScriptedModel::from_steps([]).with_profile(profile),
+    ))
+    .with_local_network();
+    let agent = AgentBuilder::new("typed-live")
+        .deps::<u8>()
+        .output(OutputContract::text())
+        .build()
+        .unwrap();
+    let result = agent
+        .live("begin", model)
+        .overrides(crate::run::RunOverrides::default())
+        .host(host.bindings().0)
+        .collect()
+        .await
+        .unwrap();
+    let RunDisposition::Failed(failure) = result.outcome.disposition() else {
+        panic!("binding must fail before opening the provider connection");
+    };
+    assert_eq!(failure.code, "run_dependencies_missing");
 }
 
 fn write_tool(invoked: Arc<AtomicUsize>) -> Tool<()> {
-    Tool::<()>::standalone(
+    Tool::<()>::raw_standalone(
         ToolDeclaration::new(
             "write_entry",
             json!({"type":"object","additionalProperties":false}),
@@ -237,13 +257,13 @@ async fn finish(peer: &mut Peer, status: &str) {
     emit(peer, json!({"type":"response.done","response":{"id":"provider-response","status":status,"usage":{"input_tokens":20,"output_tokens":6}}})).await;
 }
 
-async fn terminal(mut session: LiveSession<String>) -> HarnessRunResult<String> {
+async fn terminal(mut session: LiveSession<String>) -> RunResult<String> {
     let mut terminal = None;
     while let Some(event) = timeout(Duration::from_secs(30), session.next())
         .await
         .unwrap()
     {
-        if let HarnessRunEvent::Result(event) = event {
+        if let RunEvent::Result(event) = event {
             assert!(terminal.replace(event.result).is_none());
         }
     }
@@ -348,7 +368,7 @@ struct NativeSession {
     handle: LiveHandle,
     desktop: DesktopController,
     cancel: CancellationToken,
-    terminal: tokio::task::JoinHandle<HarnessRunResult<String>>,
+    terminal: tokio::task::JoinHandle<RunResult<String>>,
     native: Arc<Native>,
     frames: tokio::sync::mpsc::Sender<DesktopFrame>,
 }
@@ -376,8 +396,8 @@ impl NativeSession {
         let (_, cancel, session, script) = live_script(
             &listener,
             LiveDesktopConfig::new(DesktopMode::Control).native_share(share, Arc::new(|_, _| true)),
-            |builder| configure(builder.capability_arc(Arc::new(ComputerTools::default()))),
-            move |bindings, execution| bind(bindings.with_environment(catalog).0, execution),
+            |builder| configure(builder.capability_arc(Arc::new(ComputerCapability::default()))),
+            move |bindings, execution| bind(bindings.with_mounts(catalog), execution),
             review_steps,
         );
         let handle = session.handle();
@@ -430,7 +450,7 @@ impl NativeSession {
         result(&mut self.peer, tag).await
     }
 
-    async fn close(self) -> HarnessRunResult<String> {
+    async fn close(self) -> RunResult<String> {
         self.handle.close();
         self.terminal.await.unwrap()
     }
@@ -596,10 +616,7 @@ async fn peer_eof_fences_a_waiting_input_before_its_permit() {
     live.frame(1).await;
     let target = live.desktop.target();
     let mut overlays = live.desktop.subscribe_overlays(Arc::new(|_| true));
-    live.desktop
-        .overlay()
-        .overlay_set(target, overlay_point())
-        .unwrap();
+    live.desktop.overlay().set(target, overlay_point()).unwrap();
     assert_eq!(overlays.changed().await.unwrap().items.len(), 1);
     live.native.hold_before_step.store(1, SeqCst);
     live.propose("waiting", &click()).await;
@@ -634,7 +651,7 @@ impl EffectGate for RecordingGate {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         self.intents.lock().unwrap().push(intent.clone());
         self.execution.before_effect(intent)
     }
@@ -643,7 +660,7 @@ impl EffectGate for RecordingGate {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.execution.record(intent, evidence)
     }
 
@@ -651,7 +668,7 @@ impl EffectGate for RecordingGate {
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         self.execution.reconcile(caller, intent)
     }
 }
@@ -757,7 +774,7 @@ impl EffectGate for DispatchGate {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         Box::pin(async move {
             if intent.effect.method == "computer_click" && self.delay_click {
                 self.click_waiting.add_permits(1);
@@ -792,7 +809,7 @@ impl EffectGate for DispatchGate {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.execution.record(intent, evidence)
     }
 
@@ -800,7 +817,7 @@ impl EffectGate for DispatchGate {
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         self.execution.reconcile(caller, intent)
     }
 }
@@ -969,7 +986,7 @@ async fn desktop_supplement_requires_the_original_share_and_current_observe_gran
                 // This boundary drains the prior screenshot call before the tool starts.
                 declaration.ordering = crate::tools::OrderingPolicy::BatchSequential;
                 let (entered, release) = (entered.clone(), release.clone());
-                builder.tool(Tool::<()>::standalone(
+                builder.tool(Tool::<()>::raw_standalone(
                     declaration,
                     Ok::<Value, _>,
                     None,
@@ -1159,7 +1176,7 @@ fn assert_review_operands(script: &ScriptedModel, private: &str) {
 async fn non_desktop_unknown_effect_cannot_claim_recoverable_input_freeze() {
     let mut live = NativeSession::new(
         |builder| {
-            builder.tool(Tool::<()>::standalone(
+            builder.tool(Tool::<()>::raw_standalone(
                 ToolDeclaration::new(
                     "unknown_write",
                     json!({"type":"object","additionalProperties":false}),
@@ -1241,7 +1258,7 @@ async fn native_cleanup_remains_owned_after_cancellation() {
     live.cancel.cancel();
     live.native.release.add_permits(1);
     eventually(|| live.native.cleanups.load(SeqCst) == 1).await;
-    assert!(live.desktop.input_reports().borrow().is_none());
+    assert!(live.desktop.subscribe_input_reports().latest().is_none());
     live.native.release.add_permits(1);
     let report = wait_report(&live.desktop).await;
     assert!(report.result.unwrap().input_cleanup_complete);
@@ -1280,7 +1297,7 @@ struct RoundHooks {
 }
 
 impl RoundHooks {
-    fn record(&self, event: &'static str) -> ModelFuture<'_, Result<(), SafeFailure>> {
+    fn record(&self, event: &'static str) -> BoxFuture<'_, Result<(), SafeFailure>> {
         self.events.lock().unwrap().push(event);
         Box::pin(async { Ok(()) })
     }
@@ -1295,7 +1312,7 @@ impl Capability for RoundHooks {
         &'a self,
         _: AgentContext<'a>,
         step: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async {
             assert_eq!(self.events.lock().unwrap().last(), Some(&"step enter"));
             Ok(if step.ordinal == 0 {
@@ -1310,7 +1327,7 @@ impl Capability for RoundHooks {
         &'a self,
         _: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<ContextContribution, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<ContextContribution, SafeFailure>> {
         Box::pin(async {
             Ok(ContextContribution {
                 instructions: vec![InstructionBlock {
@@ -1333,42 +1350,42 @@ impl Capability for RoundHooks {
         &'a self,
         _: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.record("step enter")
     }
     fn on_step_exit<'a>(
         &'a self,
         _: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.record("step exit")
     }
     fn on_attempt_enter<'a>(
         &'a self,
         _: AgentContext<'a>,
         _: &'a AttemptFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.record("attempt enter")
     }
     fn on_attempt_exit<'a>(
         &'a self,
         _: AgentContext<'a>,
         _: &'a AttemptFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.record("attempt exit")
     }
     fn on_model_request<'a>(
         &'a self,
         _: AgentContext<'a>,
         _: &'a ModelRequestFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.record("request")
     }
     fn on_model_response<'a>(
         &'a self,
         _: AgentContext<'a>,
         _: &'a ModelResponseFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         let recorded = self.record("response");
         Box::pin(async move {
             recorded.await?;
@@ -1513,7 +1530,7 @@ async fn overlay_uses_native_permission_identity_and_remains_outside_history() {
             assert!(next(&mut peer).await.is_none());
             assert_eq!(overlays.changed().await.unwrap().items, []);
         }
-        let history = serde_json::to_string(&terminal.await.unwrap().history).unwrap();
+        let history = serde_json::to_string(&terminal.await.unwrap().public_history).unwrap();
         assert!(
             !history.contains("transient-marker") && !history.contains("overlay_set"),
             "{history}"
@@ -1524,7 +1541,7 @@ async fn overlay_uses_native_permission_identity_and_remains_outside_history() {
 #[cfg(feature = "codeact")]
 mod codeact_response {
     use super::*;
-    use crate::run::HarnessObservation;
+    use crate::run::RunObservation;
     use crate::{
         capability::codeact::{
             CodeActCallbacks, CodeActCapability, CodeActFault, CodeActLimits, CodeActRequest,
@@ -1532,7 +1549,7 @@ mod codeact_response {
         },
         environment::{
             EnvironmentBinding, EnvironmentMount, EnvironmentSource, MountCatalog,
-            direct_local::DirectLocal,
+            direct_local::LocalEnvironmentSource,
         },
     };
     use tokio::sync::Notify;
@@ -1562,7 +1579,7 @@ mod codeact_response {
         fn evaluate(
             &self,
             request: CodeActRequest,
-        ) -> ModelFuture<'static, Result<Value, CodeActFault>> {
+        ) -> BoxFuture<'static, Result<Value, CodeActFault>> {
             let runtime = self.0.clone();
             Box::pin(async move {
                 request.callbacks.store("kept", json!(1)).unwrap();
@@ -1573,7 +1590,7 @@ mod codeact_response {
             })
         }
 
-        fn close(&self) -> ModelFuture<'static, ()> {
+        fn close(&self) -> BoxFuture<'static, ()> {
             Box::pin(std::future::ready(()))
         }
     }
@@ -1597,7 +1614,7 @@ mod codeact_response {
     fn local_program(directory: &tempfile::TempDir) -> MountCatalog {
         std::fs::write(directory.path().join("program"), "[]").unwrap();
         let root = directory.path().to_str().unwrap();
-        let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+        let source = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
         let descriptor = source.descriptor();
         MountCatalog::new(
             [EnvironmentMount {
@@ -1620,15 +1637,15 @@ mod codeact_response {
     async fn finish_round(
         mut session: LiveSession<String>,
         handle: &LiveHandle,
-    ) -> HarnessRunResult<String> {
+    ) -> RunResult<String> {
         loop {
             match session.next().await.unwrap() {
-                HarnessRunEvent::Observation {
-                    observation: HarnessObservation::UsageReport(_),
+                RunEvent::Observation {
+                    observation: RunObservation::UsageReport(_),
                     ..
                 } => handle.close(),
-                HarnessRunEvent::Result(event) => return event.result,
-                HarnessRunEvent::Observation { .. } => (),
+                RunEvent::Result(event) => return event.result,
+                RunEvent::Observation { .. } => (),
             }
         }
     }
@@ -1653,7 +1670,7 @@ mod codeact_response {
                     })
             },
             |bindings, _| {
-                let (bindings, _) = bindings.with_environment(local_program(&directory));
+                let (bindings, _) = bindings.bind_mounts(local_program(&directory));
                 TestHost::authorize_bindings(
                     bindings,
                     Arc::new({

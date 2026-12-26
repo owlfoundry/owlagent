@@ -377,7 +377,7 @@ mod tests {
     use crate::{
         AgentBuilder,
         checkpoint::{BoundaryKind, EffectFrontier, Frontier},
-        composition::{ModelCostPolicy, OutputContract},
+        composition::OutputContract,
         run::{BindPlan, HostConfiguration, RunOverrides},
         testing::TestHost,
         tools::{
@@ -401,7 +401,7 @@ mod tests {
         let host = TestHost::new(Arc::new(TestModel::new()));
         let definition = AgentBuilder::new("fixture")
             .output(OutputContract::text())
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .build()
             .unwrap();
         let bindings = host

@@ -3,10 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     ContributionKey, ErrorKind, ModelUsageRecord, RunId, SafeFailure, UsageScope, UsageSnapshot,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 
 use super::UsageRecoveryHandle;
@@ -33,30 +34,24 @@ pub trait UsageDeltaReporter: Send + Sync {
         after_sequence: u64,
         scope: UsageScope,
         changed: Vec<ModelUsageRecord>,
-    ) -> ModelFuture<'_, Result<UsageAck, SafeFailure>>;
+    ) -> BoxFuture<'_, Result<UsageAck, SafeFailure>>;
 
     /// Look up the exact outstanding write without changing durable state.
     /// `None` requires proof that no part of the offer was committed and that it cannot commit later.
-    fn reconcile(
-        &self,
-        _offer: UsageAck,
-    ) -> ModelFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
+    fn reconcile(&self, _offer: UsageAck) -> BoxFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
         Box::pin(async { Err(report_failure()) })
     }
 }
 
-pub trait UsageReporter: Send + Sync {
+pub trait UsageSnapshotReporter: Send + Sync {
     fn report(
         &self,
         writer: RunId,
         snapshot: UsageSnapshot,
-    ) -> ModelFuture<'_, Result<UsageAck, SafeFailure>>;
+    ) -> BoxFuture<'_, Result<UsageAck, SafeFailure>>;
 
     /// Look up the offered full snapshot by scope, writer and interval.
-    fn reconcile(
-        &self,
-        _offer: UsageAck,
-    ) -> ModelFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
+    fn reconcile(&self, _offer: UsageAck) -> BoxFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
         Box::pin(async { Err(report_failure()) })
     }
 }
@@ -64,7 +59,7 @@ pub trait UsageReporter: Send + Sync {
 #[derive(Clone, Default)]
 pub(crate) struct Reporters {
     pub(crate) delta: Option<Arc<dyn UsageDeltaReporter>>,
-    pub(crate) full: Option<Arc<dyn UsageReporter>>,
+    pub(crate) full: Option<Arc<dyn UsageSnapshotReporter>>,
 }
 
 impl Reporters {

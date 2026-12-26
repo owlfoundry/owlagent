@@ -5,19 +5,19 @@ description: Bind Direct Local, Envd, Docker, or E2B as a scoped execution mount
 
 # Environments
 
-Read `notes.txt` from two directories without exposing a shell. The base build includes Direct Local. Create the two directories below with different file contents, and register `EnvironmentTools::default()` on the agent. The host supplies a separate `Arc<EnvironmentAuthority>` for each mount.
+Read `notes.txt` from two directories without exposing a shell. The base build includes Direct Local. Create the two directories below with different file contents, and register `EnvironmentCapability::default()` on the agent. The host supplies a separate `Arc<EnvironmentAuthority>` for each mount.
 
 ## Select the mount first
 
 ```rust
 use owlagent::harness::environment::{
     EnvironmentAuthority, EnvironmentBinding, EnvironmentMount,
-    EnvironmentSource, MountCatalog, direct_local::DirectLocal,
+    EnvironmentSource, MountCatalog, direct_local::LocalEnvironmentSource,
 };
 use std::sync::Arc;
 
 fn local(alias: &str, root: &str, grant: Arc<EnvironmentAuthority>) -> EnvironmentMount {
-    let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+    let source = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
     EnvironmentMount {
         alias: alias.into(), working_directory: None,
@@ -36,7 +36,7 @@ let mounts = MountCatalog::new([
     local("draft", "/srv/draft", draft_grant),
     local("review", "/srv/review", review_grant),
 ], Some("draft"))?;
-let (bindings, controller) = bindings.with_environment(mounts);
+let (bindings, controller) = bindings.bind_mounts(mounts);
 ```
 
 With `file_read`, `{"path":"notes.txt"}` reads from `draft` and `{"alias":"review","path":"notes.txt"}` reads from `review`. A single mount is its own default. With several mounts and no default, omission fails. An unknown alias fails even if the path exists elsewhere.
@@ -86,11 +86,11 @@ Only inventoried files can appear in the catalog. Reading a selected skill check
 
 ## Choose an execution source
 
-| Source       | Facade feature | Host binding                                                                                                                                             |
-| ------------ | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Direct Local | Base           | Existing local root, working directory, and optional supported Shell setup; `DirectLocal::new(root, cwd, None)` opens a file-only fixture without Shell. |
-| Envd         | `envd-client`  | EIP v1 endpoint, authorized Session, and scoped execution mount.                                                                                         |
-| Docker       | `docker`       | Selected endpoint and fixed existing container.                                                                                                          |
-| E2B          | `e2b`          | Account and fixed existing sandbox.                                                                                                                      |
+| Source       | Facade feature | Host binding                                                                                                                                                        |
+| ------------ | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Direct Local | Base           | Existing local root, working directory, and optional supported Shell setup; `LocalEnvironmentSource::new(root, cwd, None)` opens a file-only fixture without Shell. |
+| Envd         | `envd-client`  | EIP v1 endpoint, authorized Session, and scoped execution mount.                                                                                                    |
+| Docker       | `docker`       | Selected endpoint and fixed existing container.                                                                                                                     |
+| E2B          | `e2b`          | Account and fixed existing sandbox.                                                                                                                                 |
 
 Next: [connect a browser over Envd](./browser-and-realtime).

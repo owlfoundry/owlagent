@@ -8,7 +8,7 @@ use tokio::io::{
 };
 
 use super::{
-    Client, Config, Error,
+    Client, Config, TransportError,
     framed::{FirstWrite, Framed, ReadWire, Wire, WriteWire},
 };
 use crate::protocol::Limits;
@@ -27,7 +27,7 @@ pub fn bind(
     stdout: impl AsyncRead + Unpin + Send + 'static,
     stdin: impl AsyncWrite + Unpin + Send + 'static,
     config: Config,
-) -> Result<Client, Error> {
+) -> Result<Client, TransportError> {
     let reader = Reader {
         input: BufReader::new(stdout),
         limits: config.checked()?,
@@ -43,7 +43,7 @@ struct Reader<R> {
 }
 
 impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
-    async fn read(&mut self) -> Result<Wire, Error> {
+    async fn read(&mut self) -> Result<Wire, TransportError> {
         self.header.clear();
         let mut line_start = 0;
         let mut lines = 0;
@@ -52,7 +52,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
                 .input
                 .fill_buf()
                 .await
-                .map_err(|_| Error::Disconnected)?;
+                .map_err(|_| TransportError::Disconnected)?;
             let remaining = (HEADER_LIMIT - self.header.len())
                 .min(LINE_LIMIT - (self.header.len() - line_start));
             let bounded = &available[..available.len().min(remaining)];
@@ -61,7 +61,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
                 .position(|&byte| byte == b'\n')
                 .map_or(bounded.len(), |end| end + 1);
             if count == 0 || !bounded[..count].is_ascii() {
-                return Err(Error::Disconnected);
+                return Err(TransportError::Disconnected);
             }
             self.header.extend_from_slice(&bounded[..count]);
             self.input.consume(count);
@@ -71,7 +71,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
             if self.header.ends_with(b"\r\n") {
                 lines += 1;
                 if lines > HEADER_COUNT {
-                    return Err(Error::Disconnected);
+                    return Err(TransportError::Disconnected);
                 }
                 line_start = self.header.len();
             }
@@ -81,7 +81,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
         self.input
             .read_exact(&mut body)
             .await
-            .map_err(|_| Error::Disconnected)?;
+            .map_err(|_| TransportError::Disconnected)?;
         if binary {
             Ok(Wire::Binary(body.into()))
         } else {
@@ -90,46 +90,50 @@ impl<R: AsyncRead + Unpin + Send + 'static> ReadWire for Reader<R> {
     }
 }
 
-fn headers(header: &[u8], limits: Limits) -> Result<(usize, bool), Error> {
-    let header = std::str::from_utf8(header).map_err(|_| Error::Disconnected)?;
+fn headers(header: &[u8], limits: Limits) -> Result<(usize, bool), TransportError> {
+    let header = std::str::from_utf8(header).map_err(|_| TransportError::Disconnected)?;
     let mut names = HashSet::new();
     let mut length = None;
     let mut binary = false;
     for line in header.split("\r\n") {
-        let (name, value) = line.split_once(':').ok_or(Error::Disconnected)?;
+        let (name, value) = line.split_once(':').ok_or(TransportError::Disconnected)?;
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             || !value
                 .bytes()
                 .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
         {
-            return Err(Error::Disconnected);
+            return Err(TransportError::Disconnected);
         }
         let name = name.to_ascii_lowercase();
         if names.len() == HEADER_COUNT || !names.insert(name.clone()) {
-            return Err(Error::Disconnected);
+            return Err(TransportError::Disconnected);
         }
         let value = value.trim_matches([' ', '\t']);
         if value.is_empty() || value.contains('\t') {
-            return Err(Error::Disconnected);
+            return Err(TransportError::Disconnected);
         }
         match name.as_str() {
             "content-length" => {
                 if !value.bytes().all(|b| b.is_ascii_digit())
                     || value.len() > 1 && value.starts_with('0')
                 {
-                    return Err(Error::Disconnected);
+                    return Err(TransportError::Disconnected);
                 }
-                length = Some(value.parse::<usize>().map_err(|_| Error::Disconnected)?);
+                length = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| TransportError::Disconnected)?,
+                );
             }
             "content-type" if value.eq_ignore_ascii_case(BINARY) => binary = true,
             "content-type"
                 if value.eq_ignore_ascii_case(JSON)
                     || value.eq_ignore_ascii_case("application/json") => {}
             "content-type" | "authorization" | "content-encoding" | "transfer-encoding" => {
-                return Err(Error::Disconnected);
+                return Err(TransportError::Disconnected);
             }
-            _ if name.starts_with("eip-") => return Err(Error::Disconnected),
+            _ if name.starts_with("eip-") => return Err(TransportError::Disconnected),
             _ => (),
         }
     }
@@ -143,17 +147,21 @@ fn headers(header: &[u8], limits: Limits) -> Result<(usize, bool), Error> {
                 .contains(n)
         })
         .map(|n| (n, binary))
-        .ok_or(Error::Disconnected)
+        .ok_or(TransportError::Disconnected)
 }
 
 struct Writer<W>(W);
 
 impl<W: AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<W> {
-    async fn write(&mut self, packet: Wire, begin: &mut FirstWrite<'_>) -> Result<(), Error> {
+    async fn write(
+        &mut self,
+        packet: Wire,
+        begin: &mut FirstWrite<'_>,
+    ) -> Result<(), TransportError> {
         let (body, content_type): (Bytes, &str) = match packet {
             Wire::Control(body) => (body, JSON),
             Wire::Binary(body) => (body, BINARY),
-            _ => return Err(Error::Disconnected),
+            _ => return Err(TransportError::Disconnected),
         };
         let header = format!(
             "Content-Length: {}\r\nContent-Type: {content_type}\r\n\r\n",
@@ -169,7 +177,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<W> {
             })?;
             match write {
                 Poll::Ready(Ok(count)) if count != 0 => Poll::Ready(Ok(count)),
-                Poll::Ready(_) => Poll::Ready(Err(Error::Disconnected)),
+                Poll::Ready(_) => Poll::Ready(Err(TransportError::Disconnected)),
                 Poll::Pending => Poll::Pending,
             }
         })
@@ -177,12 +185,15 @@ impl<W: AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<W> {
         self.0
             .write_all(&header.as_bytes()[written..])
             .await
-            .map_err(|_| Error::Disconnected)?;
+            .map_err(|_| TransportError::Disconnected)?;
         self.0
             .write_all(&body)
             .await
-            .map_err(|_| Error::Disconnected)?;
-        self.0.flush().await.map_err(|_| Error::Disconnected)
+            .map_err(|_| TransportError::Disconnected)?;
+        self.0
+            .flush()
+            .await
+            .map_err(|_| TransportError::Disconnected)
     }
 }
 
@@ -260,7 +271,7 @@ mod tests {
         let mut drained = [1u8; 64];
         peer.read_exact(&mut drained).await.unwrap();
         assert_eq!(full, drained);
-        assert!(matches!(effect.await, Err(Error::NotAdmitted)));
+        assert!(matches!(effect.await, Err(TransportError::NotAdmitted)));
         assert!(
             timeout(Duration::from_millis(50), peer.read_u8())
                 .await
@@ -321,7 +332,7 @@ async fn rejects_oversized_header_without_waiting_for_terminator_or_eof() {
         };
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(1), reader.read()).await,
-            Ok(Err(Error::Disconnected))
+            Ok(Err(TransportError::Disconnected))
         ));
         drop(writer);
     }

@@ -13,25 +13,25 @@ description: 按需启用统一入口的 feature，了解每项集成的依赖�
 
 ```toml
 [dependencies]
-owlagent = { version = "0.1", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.2", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 ```rust
 use owlagent::{
-    envd_client::tunnel::Browser,
-    harness::browser::EnvdSource,
+    envd_client::tunnel::BrowserSlot,
+    harness::browser::EnvdBrowserSource,
 };
 
-fn cdp_source(tunnel: Browser) -> EnvdSource {
-    EnvdSource::new(tunnel, None)
+fn cdp_source(tunnel: BrowserSlot) -> EnvdBrowserSource {
+    EnvdBrowserSource::new(tunnel, None)
 }
 ```
 
-两个功能齐全时可以导入这些类型。去掉 `envd-client` 后，浏览器模块仍在，但 `EnvdSource` 不可用。宿主还需提供获准的隧道并绑定浏览器访问范围。
+两个功能齐全时可以导入这些类型。去掉 `envd-client` 后，浏览器模块仍在，但 `EnvdBrowserSource` 不可用。宿主还需提供获准的隧道并绑定浏览器访问范围。
 
 ```mermaid 两项功能共同启用隧道适配器，实际访问由宿主授权。
 flowchart TD
-    B[browser] --> A[EnvdSource]
+    B[browser] --> A[EnvdBrowserSource]
     E[envd-client] --> A
     A --> C[浏览器目录]
 ```

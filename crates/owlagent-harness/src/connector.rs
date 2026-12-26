@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{ErrorKind, SafeFailure};
-use owlagent_model::ModelFuture;
 use serde_json::Value;
 
 use crate::{
@@ -110,38 +110,38 @@ pub trait ConnectorProvider: Send + Sync {
         &'a self,
         scope: &'a SetupScope,
         credentials: Option<&'a Value>,
-    ) -> ModelFuture<'a, Result<SetupStarted, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<SetupStarted, SafeFailure>>;
     fn inspect_setup<'a>(
         &'a self,
         scope: &'a SetupScope,
         callback: &'a Value,
-    ) -> ModelFuture<'a, Result<InspectedAccount, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<InspectedAccount, SafeFailure>>;
     fn catalog_page<'a>(
         &'a self,
         scope: &'a SetupScope,
         pinned_version: Option<&'a str>,
         cursor: Option<&'a str>,
-    ) -> ModelFuture<'a, Result<CatalogPage, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<CatalogPage, SafeFailure>>;
     fn tool_detail<'a>(
         &'a self,
         scope: &'a SetupScope,
         version: &'a str,
         name: &'a str,
-    ) -> ModelFuture<'a, Result<ToolDetail, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<ToolDetail, SafeFailure>>;
     fn dispatch<'a>(
         &'a self,
         scope: &'a SetupScope,
         version: &'a str,
         tool: &'a str,
         arguments: Value,
-    ) -> ModelFuture<'a, Result<Value, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<Value, SafeFailure>>;
     /// Verify against the connection's credentials and the exact received bytes before decoding.
     fn verify_event<'a>(
         &'a self,
         connection: &'a SetupScope,
         payload: &'a [u8],
         signature: &'a [u8],
-    ) -> ModelFuture<'a, Result<VerifiedEvent, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<VerifiedEvent, SafeFailure>>;
     fn event_schema(&self, version: &str) -> Option<&Value>;
     /// # Errors
     /// Rejects an authenticated event unsupported by the declared event schema and routing.
@@ -167,14 +167,14 @@ pub trait ConnectorHost: Send + Sync {
     fn activate<'a>(
         &'a self,
         account: &'a InspectedAccount,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>>;
+    ) -> BoxFuture<'a, Result<(), SafeFailure>>;
     /// Atomically deduplicate within the authenticated connection. `false` is a duplicate.
     fn deliver_once<'a>(
         &'a self,
         connection: &'a SetupScope,
         event_id: &'a str,
         result: Untrusted<Value>,
-    ) -> ModelFuture<'a, Result<bool, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<bool, SafeFailure>>;
 }
 
 pub struct Connector<'a> {
@@ -528,7 +528,7 @@ mod tests {
         fn activate<'a>(
             &'a self,
             account: &'a InspectedAccount,
-        ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
             Box::pin(async move {
                 assert!(self.current_setup(&account.scope));
                 self.activations.fetch_add(1, Ordering::SeqCst);
@@ -540,7 +540,7 @@ mod tests {
             scope: &'a SetupScope,
             event: &'a str,
             result: Untrusted<Value>,
-        ) -> ModelFuture<'a, Result<bool, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<bool, SafeFailure>> {
             Box::pin(async move {
                 assert!(result.untrusted && result.source == scope.provider_type);
                 Ok(self
@@ -560,7 +560,7 @@ mod tests {
             &'a self,
             _: &'a SetupScope,
             _: Option<&'a Value>,
-        ) -> ModelFuture<'a, Result<SetupStarted, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<SetupStarted, SafeFailure>> {
             Box::pin(async {
                 Ok(SetupStarted {
                     expected_metadata: BTreeMap::from([("tenant".into(), "exact".into())]),
@@ -571,7 +571,7 @@ mod tests {
             &'a self,
             scope: &'a SetupScope,
             callback: &'a Value,
-        ) -> ModelFuture<'a, Result<InspectedAccount, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<InspectedAccount, SafeFailure>> {
             Box::pin(async move {
                 self.inspections.fetch_add(1, Ordering::SeqCst);
                 Ok(InspectedAccount {
@@ -588,7 +588,7 @@ mod tests {
             _: &'a SetupScope,
             pinned: Option<&'a str>,
             cursor: Option<&'a str>,
-        ) -> ModelFuture<'a, Result<CatalogPage, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<CatalogPage, SafeFailure>> {
             Box::pin(async move {
                 let (version, name, next) = if cursor.is_none() {
                     assert_eq!(pinned, None);
@@ -612,7 +612,7 @@ mod tests {
             _: &'a SetupScope,
             version: &'a str,
             name: &'a str,
-        ) -> ModelFuture<'a, Result<ToolDetail, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<ToolDetail, SafeFailure>> {
             Box::pin(async move {
                 assert_eq!((version, name), ("v1", "sparse"));
                 Ok(ToolDetail {
@@ -628,7 +628,7 @@ mod tests {
             _: &'a str,
             _: &'a str,
             _: Value,
-        ) -> ModelFuture<'a, Result<Value, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<Value, SafeFailure>> {
             panic!("a drifting catalog must not be dispatched")
         }
         fn verify_event<'a>(
@@ -636,7 +636,7 @@ mod tests {
             connection: &'a SetupScope,
             payload: &'a [u8],
             signature: &'a [u8],
-        ) -> ModelFuture<'a, Result<VerifiedEvent, SafeFailure>> {
+        ) -> BoxFuture<'a, Result<VerifiedEvent, SafeFailure>> {
             Box::pin(async move {
                 if payload != SIGNED_BYTES || signature != connection.instance.as_bytes() {
                     return Err(binding());

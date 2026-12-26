@@ -1,8 +1,9 @@
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -156,7 +157,7 @@ impl SkillSource for McpSkills {
         run: &'a RunIdentity,
         limits: SkillLimits,
         deadline: Instant,
-    ) -> ModelFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
         Box::pin(async move {
             let server = &self.server;
             if run != &server.run || !server.allows(McpUse::SkillCatalog) {
@@ -223,7 +224,7 @@ impl SkillSource for McpSkills {
         reference: &'a SkillRef,
         limits: SkillLimits,
         deadline: Instant,
-    ) -> ModelFuture<'a, Result<SkillContent, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<SkillContent, SafeFailure>> {
         Box::pin(async move {
             if run != &self.server.run {
                 return Err(denied());

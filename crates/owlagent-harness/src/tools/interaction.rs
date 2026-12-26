@@ -1,5 +1,5 @@
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::ModelFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -14,12 +14,12 @@ use crate::{
 
 /// Exposes `ask_user_question` and, by default, `ask_user_question_async`.
 /// The Host submits a structured reply as [`ExternalResult::Answer`].
-pub struct UserInteraction {
+pub struct UserInteractionCapability {
     id: CapabilityId,
     asynchronous: bool,
 }
 
-impl Default for UserInteraction {
+impl Default for UserInteractionCapability {
     fn default() -> Self {
         Self {
             id: CapabilityId::new("owlagent.user_interaction"),
@@ -28,7 +28,7 @@ impl Default for UserInteraction {
     }
 }
 
-impl UserInteraction {
+impl UserInteractionCapability {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -42,7 +42,7 @@ impl UserInteraction {
     }
 }
 
-impl Capability for UserInteraction {
+impl Capability for UserInteractionCapability {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
@@ -51,7 +51,7 @@ impl Capability for UserInteraction {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         let mut tools = Toolset::default().external(
             declaration(
                 "ask_user_question",

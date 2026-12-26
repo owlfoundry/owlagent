@@ -14,8 +14,8 @@ use super::{
 use crate::{
     capability::{Capability, CapabilityId, CapabilityState, FrozenCapability, FrozenCodec},
     run::{
-        BoundRun, HarnessRunResult, HarnessRunStream, ModelRequirements, RunBindings, RunInput,
-        RunLimits, RunOverrides, StreamTruncated,
+        BoundRun, ModelRequirements, RunBindings, RunInput, RunLimits, RunOverrides, RunResult,
+        RunStream, StreamTruncated,
     },
     tools::{ReviewPolicy, Tool, ToolOverride, ToolPermissions, registration::RegisteredTool},
 };
@@ -145,27 +145,14 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
         crate::run::RunBuilder::new(self.definition.clone(), request)
     }
 
-    /// Bind one duplex Run. Poll the returned stream while using its manual input handle.
+    /// Start a duplex Run. Bind the builder to a Host, then poll its stream while using its input handle.
     #[cfg(feature = "realtime")]
-    #[must_use]
     pub fn live(
         &self,
-        deps: D,
-        input: RunInput,
-        bindings: RunBindings<'_>,
-        overrides: RunOverrides,
-        live_model: Arc<owlagent_model::realtime::CodexLiveModel>,
-        desktop: Option<crate::realtime::LiveDesktopConfig>,
-    ) -> crate::realtime::LiveSession<O> {
-        let (start, handle) = crate::run::realtime::LiveStart::new(live_model, desktop);
-        let stream = crate::run::start_typed(
-            &self.definition,
-            crate::run::RunStart::Realtime(input, start),
-            bindings,
-            overrides,
-            Some(Arc::new(deps)),
-        );
-        crate::run::realtime::LiveSession::new(stream, handle)
+        input: impl Into<RunInput>,
+        realtime_model: Arc<owlagent_model::realtime::OpenAiRealtime>,
+    ) -> crate::run::LiveRunBuilder<D, O> {
+        crate::run::LiveRunBuilder::new(self.definition.clone(), input.into(), realtime_model)
     }
 }
 
@@ -206,7 +193,7 @@ impl AgentDefinition {
         &self.0.output.schema
     }
     #[must_use]
-    pub fn requirements(&self) -> &ModelRequirements {
+    pub fn model_requirements(&self) -> &ModelRequirements {
         &self.0.models
     }
     #[must_use]
@@ -256,7 +243,7 @@ impl AgentDefinition {
         input: RunInput,
         bindings: RunBindings<'_>,
         overrides: RunOverrides,
-    ) -> HarnessRunStream<AcceptedOutput> {
+    ) -> RunStream<AcceptedOutput> {
         crate::run::start(
             self,
             crate::run::RunStart::Fresh(input),
@@ -271,7 +258,7 @@ impl AgentDefinition {
         input: RunInput,
         bindings: RunBindings<'_>,
         overrides: RunOverrides,
-    ) -> impl Future<Output = Result<HarnessRunResult<AcceptedOutput>, StreamTruncated>> + Send + 'static
+    ) -> impl Future<Output = Result<RunResult<AcceptedOutput>, StreamTruncated>> + Send + 'static
     {
         self.stream_erased(input, bindings, overrides).collect()
     }
@@ -282,7 +269,7 @@ impl AgentDefinition {
         request: crate::checkpoint::RestoreRequest,
         bindings: RunBindings<'_>,
         overrides: RunOverrides,
-    ) -> HarnessRunStream<AcceptedOutput> {
+    ) -> RunStream<AcceptedOutput> {
         crate::run::start(
             self,
             crate::run::RunStart::Restore(request),
@@ -297,7 +284,7 @@ impl AgentDefinition {
         request: crate::checkpoint::RestoreRequest,
         bindings: RunBindings<'_>,
         overrides: RunOverrides,
-    ) -> impl Future<Output = Result<HarnessRunResult<AcceptedOutput>, StreamTruncated>> + Send + 'static
+    ) -> impl Future<Output = Result<RunResult<AcceptedOutput>, StreamTruncated>> + Send + 'static
     {
         self.stream_erased_from(request, bindings, overrides)
             .collect()
@@ -496,7 +483,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
     }
 
     /// Validate typed JSON output and opt into publishing the serialized value.
-    pub fn output_public_json<
+    pub fn output_json_public<
         T: serde::de::DeserializeOwned
             + serde::Serialize
             + schemars::JsonSchema
@@ -510,14 +497,11 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
     }
 
     pub fn unpriced(self) -> Self {
-        self.cost_policy(ModelCostPolicy::Disabled)
+        self.pricing(ModelCostPolicy::Disabled)
     }
 
-    pub fn pricing(self, catalog: impl Into<ModelCostPolicy>) -> Self {
-        self.cost_policy(catalog.into())
-    }
-
-    pub fn cost_policy(mut self, policy: ModelCostPolicy) -> Self {
+    pub fn pricing(mut self, policy: impl Into<ModelCostPolicy>) -> Self {
+        let policy = policy.into();
         self.policies.push(policy);
         self
     }
@@ -548,7 +532,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
         self
     }
 
-    pub fn tool_text0<F, Fut, R>(
+    pub fn tool_no_args<F, Fut, R>(
         self,
         name: impl Into<String>,
         description: impl Into<String>,
@@ -559,7 +543,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
         Fut: Future<Output = R> + Send + 'static,
         R: crate::tools::IntoToolOutput + 'static,
     {
-        self.tool(Tool::text0(name, description, invoke))
+        self.tool(Tool::no_args(name, description, invoke))
     }
 
     pub fn tool_fn<A, F, Fut, R>(
@@ -574,7 +558,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
         Fut: Future<Output = R> + Send + 'static,
         R: crate::tools::IntoToolOutput + 'static,
     {
-        self.tool(Tool::typed(name, description, invoke))
+        self.tool(Tool::from_fn(name, description, invoke))
     }
 
     pub fn tool_with_deps<A, F, Fut, R>(
@@ -757,7 +741,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
 }
 
 impl<D: Any + Send + Sync> AgentBuilder<D, String> {
-    pub fn text_output(self) -> Self {
+    pub fn output_text(self) -> Self {
         self.output(OutputContract::text())
     }
 }

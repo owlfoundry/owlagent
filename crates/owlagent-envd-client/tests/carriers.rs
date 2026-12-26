@@ -7,7 +7,7 @@ use owlagent_envd_client::{
     eipd::{Frame, Kind, ResetStatus, Selectors},
     inventory::METHODS,
     protocol::{Effect, Session, SessionId},
-    transport::{Client, Config, Error, ReaderKind, http, stdio, ws},
+    transport::{Client, Config, ReaderKind, TransportError, http, stdio, ws},
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -162,11 +162,11 @@ async fn boot(client: &Client) -> (Session, Session) {
     };
     assert!(matches!(
         client.open_writer(&unbound, "writer").await,
-        Err(Error::Attachment)
+        Err(TransportError::Attachment)
     ));
     assert!(matches!(
         client.call(None, "device.describe", json!({})).await,
-        Err(Error::Attachment)
+        Err(TransportError::Attachment)
     ));
     client.call(None, "initialize", initialize()).await.unwrap();
     (
@@ -249,7 +249,7 @@ async fn verify_readers(client: &Client, session: &Session) {
         assert_eq!(received, bytes);
         let closed = reader.close(&OperationId::new("close-op")).await;
         if matches!(handle, "bad-digest" | "bad-count" | "obs-size") {
-            assert!(matches!(closed, Err(Error::Integrity)));
+            assert!(matches!(closed, Err(TransportError::Integrity)));
         } else {
             closed.unwrap();
         }
@@ -275,7 +275,10 @@ async fn verify_readers(client: &Client, session: &Session) {
         .unwrap();
     for handle in ["screen-oversized", "screen-gap", "screen-tail"] {
         let mut reader = client.open_reader(session, handle, kind).await.unwrap();
-        assert!(matches!(reader.next_frame().await, Err(Error::Transfer)));
+        assert!(matches!(
+            reader.next_frame().await,
+            Err(TransportError::Transfer)
+        ));
     }
 }
 
@@ -730,7 +733,7 @@ async fn framed_progress(client: Client, mut peer: Peer) {
         let bad_sender = async {
             let mut bad = client.open_writer(&b, "bad-credit").await.unwrap();
             bad.send(Bytes::from_static(b"abc")).await.unwrap();
-            assert!(matches!(bad.seal().await, Err(Error::Transfer)));
+            assert!(matches!(bad.seal().await, Err(TransportError::Transfer)));
         };
         let bad_mock = async {
             let bad = peer.attach("bad-credit").await;
@@ -774,7 +777,7 @@ async fn framed_error_isolation(client: &Client, peer: &mut Peer, a: &Session, b
             peer.send(frame.into(), false).await;
         }
     );
-    assert!(matches!(invalid, Err(Error::InvalidResponse(_))));
+    assert!(matches!(invalid, Err(TransportError::InvalidResponse(_))));
     let (valid, ()) = tokio::join!(
         client.call(Some(b), "file.stat", stat_params("/after-malformed")),
         peer.handle_control("file.stat")
@@ -788,7 +791,7 @@ async fn framed_error_isolation(client: &Client, peer: &mut Peer, a: &Session, b
         }
     );
     let error = failure.unwrap_err();
-    assert!(matches!(error, Error::Disconnected));
+    assert!(matches!(error, TransportError::Disconnected));
     assert_eq!(error.effect(), Effect::UnknownEffect);
 }
 
@@ -863,7 +866,7 @@ async fn reverse_ws_rejects_wrong_upgrade_and_redacts_credential() {
             .is_err()
     );
     let error = host.await.unwrap().unwrap_err();
-    assert!(matches!(error, Error::Rejected));
+    assert!(matches!(error, TransportError::Rejected));
     assert!(!format!("{error:?} {error}").contains(AUTH));
 }
 
@@ -1235,7 +1238,7 @@ async fn scoped_bad_route_or_payload_fences_only_that_session() {
                         peer.send(body.into(), false).await;
                     }
                 );
-                assert!(matches!(result, Err(Error::InvalidResponse(_))));
+                assert!(matches!(result, Err(TransportError::InvalidResponse(_))));
             }
             _ => {
                 let unknown = Selectors::new("A", "not-owned").unwrap();
@@ -1250,10 +1253,13 @@ async fn scoped_bad_route_or_payload_fences_only_that_session() {
             }
         }
         keepalive(&client, &mut peer, &b).await;
-        assert!(matches!(waiter.await.unwrap(), Err(Error::Disconnected)));
+        assert!(matches!(
+            waiter.await.unwrap(),
+            Err(TransportError::Disconnected)
+        ));
         assert!(matches!(
             client.call(Some(&a), "session.keepalive", json!({})).await,
-            Err(Error::Attachment)
+            Err(TransportError::Attachment)
         ));
         // A response for the cancelled in-flight sibling stays retired.
         peer.answer(&pending, control_result(&pending)).await;
@@ -1275,7 +1281,10 @@ async fn unclaimed_sessions_and_screen_reader_cleanup_the_exact_resource() {
         .await
     });
     let opened = peer.control().await;
-    assert!(matches!(fresh.await.unwrap(), Err(Error::Disconnected)));
+    assert!(matches!(
+        fresh.await.unwrap(),
+        Err(TransportError::Disconnected)
+    ));
     peer.answer(&opened, control_result(&opened)).await;
     let cleanup = peer.control().await;
     assert_eq!(cleanup["method"], "session.close");
@@ -1409,7 +1418,7 @@ async fn writer_open_settles_during_a_takeover_that_is_rejected() {
                 "retry_hint":"never","dispatch_stage":"pre_dispatch"}}});
         peer.send(rejected.to_string().into(), false).await;
         let error = attach.await.unwrap().unwrap_err();
-        assert!(matches!(error, Error::Remote(_)));
+        assert!(matches!(error, TransportError::Remote(_)));
         assert_eq!(error.effect(), Effect::NotDispatched);
 
         if !cancelled {
@@ -1454,7 +1463,7 @@ async fn writer_open_with_no_payload_budget_reports_unknown_effect_and_resets() 
         }
     );
     let error = result.unwrap_err();
-    assert!(matches!(error, Error::InvalidResponse(_)));
+    assert!(matches!(error, TransportError::InvalidResponse(_)));
     assert_eq!(error.effect(), Effect::UnknownEffect);
     let reset = peer.data(Kind::Reset).await;
     assert_eq!(reset.selectors, selectors);
@@ -1491,18 +1500,18 @@ async fn fenced_sessions_release_slots_without_confirming_remote_cleanup() {
                 peer.answer(&request, json!({"alive":"invalid"})).await;
             }
         );
-        assert!(matches!(invalid, Err(Error::InvalidResponse(_))));
+        assert!(matches!(invalid, Err(TransportError::InvalidResponse(_))));
         assert!(matches!(
             client
                 .call(Some(&session), "session.close", json!({}))
                 .await,
-            Err(Error::Attachment)
+            Err(TransportError::Attachment)
         ));
         assert!(matches!(
             client
                 .call(Some(&session), "session.attach", json!({}))
                 .await,
-            Err(Error::Attachment)
+            Err(TransportError::Attachment)
         ));
     }
 
@@ -1532,7 +1541,7 @@ async fn fenced_sessions_release_slots_without_confirming_remote_cleanup() {
     assert_eq!(invalid.unwrap_err().effect(), Effect::UnknownEffect);
     assert!(matches!(
         client.call(Some(&next), "session.attach", json!({})).await,
-        Err(Error::Attachment)
+        Err(TransportError::Attachment)
     ));
     next.owner_epoch = NonZeroU64::new(3).unwrap();
     attach_session(&client, &mut peer, &next).await;
@@ -1565,12 +1574,12 @@ async fn failed_sealed_writer_and_finite_reader_cannot_publish_or_accept() {
         .commit(&OperationId::new("never-published"))
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::NotAdmitted));
+    assert!(matches!(error, TransportError::NotAdmitted));
     assert_eq!(error.effect(), Effect::NotDispatched);
     assert!(matches!(client.call(Some(&a), "file.commit_writer", json!({
         "context":{"operation_id":"raw-commit"}, "writer":"failed-writer", "transferred_bytes":0,
         "transfer_digest":{"algorithm":"sha256", "value":"0".repeat(64)}
-    })).await, Err(Error::NotAdmitted)));
+    })).await, Err(TransportError::NotAdmitted)));
     keepalive(&client, &mut peer, &a).await; // An unexpected commit packet would be consumed instead.
 
     let (reader, selectors) = tokio::join!(
@@ -1592,7 +1601,7 @@ async fn failed_sealed_writer_and_finite_reader_cannot_publish_or_accept() {
     keepalive(&client, &mut peer, &b).await;
     assert!(matches!(
         reader.close(&OperationId::new("never-accepted")).await,
-        Err(Error::NotAdmitted)
+        Err(TransportError::NotAdmitted)
     ));
     keepalive(&client, &mut peer, &a).await;
 }
@@ -1636,7 +1645,7 @@ async fn commit_integrity_mismatch_keeps_remote_receipt_and_uncertain_effect() {
         };
         let (error, ()) = tokio::join!(writer, mock);
         assert_eq!(error.effect(), Effect::UnknownEffect);
-        let Error::CommitIntegrity(receipt) = error else {
+        let TransportError::CommitIntegrity(receipt) = error else {
             panic!("missing remote commit receipt")
         };
         assert_eq!(receipt.operation_id, OperationId::new("commit-op"));
@@ -1665,7 +1674,10 @@ async fn closed_scopes_retire_waiters_release_keepalive_lanes_and_absorb_late_re
         assert_eq!(closed.unwrap()["closed"], true);
     }
     for waiter in waiters {
-        assert!(matches!(waiter.await.unwrap(), Err(Error::Disconnected)));
+        assert!(matches!(
+            waiter.await.unwrap(),
+            Err(TransportError::Disconnected)
+        ));
     }
     let (c, ()) = tokio::join!(
         open_session(&client, "C"),
@@ -1682,7 +1694,10 @@ async fn closed_scopes_retire_waiters_release_keepalive_lanes_and_absorb_late_re
             .await
     });
     let timed_out = peer.control().await;
-    assert!(matches!(silent.await.unwrap(), Err(Error::Disconnected)));
+    assert!(matches!(
+        silent.await.unwrap(),
+        Err(TransportError::Disconnected)
+    ));
     // The timeout must release the keepalive lane without a reply or a scope close.
     let barrier = async {
         let new = peer.control().await;
@@ -1713,7 +1728,7 @@ async fn transfer_progress_deadline_is_independent_of_live_screen_silence() {
         }
         assert!(matches!(
             writer.send(Bytes::from_static(b"y")).await,
-            Err(Error::Transfer)
+            Err(TransportError::Transfer)
         ));
     };
     let mock = async {
@@ -1733,7 +1748,10 @@ async fn transfer_progress_deadline_is_independent_of_live_screen_silence() {
         peer.attach("no-chunks")
     );
     let mut reader = reader.unwrap();
-    assert!(matches!(reader.next_chunk().await, Err(Error::Transfer)));
+    assert!(matches!(
+        reader.next_chunk().await,
+        Err(TransportError::Transfer)
+    ));
     let reset = peer.data(Kind::Reset).await;
     assert_eq!(reset.selectors, selectors);
     peer.frame(&selectors, Kind::Reset, 0, Bytes::new(), reset.reset)
@@ -1783,7 +1801,7 @@ async fn acquired_result_already_queued_for_nonpolling_waiter_is_still_cleaned()
                 .call(Some(&queued), "session.keepalive", json!({}))
                 .await
             {
-                Err(Error::Attachment) => tokio::task::yield_now().await,
+                Err(TransportError::Attachment) => tokio::task::yield_now().await,
                 reply => {
                     assert_eq!(reply.unwrap()["alive"], true);
                     break;

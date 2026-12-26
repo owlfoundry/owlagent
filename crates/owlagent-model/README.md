@@ -11,8 +11,9 @@ provider suspension, or interruption. The Host owns budget reservations and reco
 Run driver separately decides whether to accept a completed candidate.
 
 Use `adapters::openai::OpenAiResponses` for OpenAI Responses over HTTP or WebSocket and
-`OpenAiChatCompletions` for Chat Completions-compatible HTTP routes. Bind an exact endpoint and
-Host credential source. `EndpointPolicy` applies the Host's destination and proxy rules;
+`OpenAiChatCompletions` for Chat Completions-compatible HTTP routes. For the official API, use
+`from_env(model_id)` and convert the adapter with `into_binding()`. For a custom route, bind an
+exact endpoint and Host credential source. `EndpointPolicy` applies the Host's destination and proxy rules;
 `TransportLimits` bounds I/O. An explicit WebSocket request stays on WebSocket.
 `ResponsesTransport::PreferWsAllowHttp` can switch transports before create only with a current
 Host reuse authorization. The stream reports its actual transport and observed service tier.
@@ -37,7 +38,7 @@ operate before exposing a stream and obtain fresh admission from a Host-reprojec
 
 ## Duplex realtime
 
-Enable `realtime` on `owlagent-model` or `owlagent`. Bind a `realtime::CodexLiveModel` with a
+Enable `realtime` on `owlagent-model` or `owlagent`. Bind a `realtime::OpenAiRealtime` with a
 profile that declares duplex support, an exact query-free WebSocket endpoint, and Host-scoped
 authentication. The adapter adds the selected model to the credential target before connecting.
 `connect` returns a `RealtimeSession` after the provider confirms manual response creation.

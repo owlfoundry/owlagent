@@ -30,12 +30,12 @@ For a live UI, enable `stream-protocol`. The host filters AG-UI 1.0 events for e
 Reuse the provider `model` from [Getting started](./getting-started). `agent.run(input)` returns a `RunBuilder`. Call `.embedded(...)` for one local run or `.host(bindings)` to apply application policy.
 
 ```rust
-use owlagent::{Agent, LocalHost};
+use owlagent::{Agent, EmbeddedHost};
 
 let agent = Agent::builder("repeat").build()?;
-let binding = model.binding();
+let binding = model.into_binding();
 for input in ["Say hello", "Say goodbye"] {
-    let host = LocalHost::new(binding.clone());
+    let host = EmbeddedHost::new(binding.clone());
     let result = agent.run(input).embedded(host).await?;
     println!("{}", result.into_output()?);
 }

@@ -9,6 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use owlagent::BoxFuture;
 use owlagent::{
     core::{
         BytesValue, CallDisposition, Content, CurrencyCode, EffectDisposition, HistoryScope,
@@ -31,9 +32,8 @@ use owlagent::{
     },
     model::{
         CancellationToken, DispatchStream, EstablishError, FinishReason, GenerationAdmission,
-        Model, ModelFuture, ModelProfile, ModelProfileOverride, ModelRoute, ModelStream,
-        ModelStreamRequest, PartId, PartKind, PartValue, ProviderEvent, ReplayBytes, Support,
-        Transport, establish,
+        Model, ModelProfile, ModelProfileOverride, ModelRoute, ModelStream, ModelStreamRequest,
+        PartId, PartKind, PartValue, ProviderEvent, ReplayBytes, Support, Transport, establish,
     },
     storage::{
         reference::InMemoryStateBlobStore,
@@ -101,7 +101,7 @@ impl Model for LocalModel {
         request: ModelStreamRequest,
         admission: &'a dyn GenerationAdmission,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+    ) -> BoxFuture<'a, Result<ModelStream, EstablishError>> {
         Box::pin(establish(
             &self.profile,
             request,
@@ -196,7 +196,7 @@ impl EffectGate for SingleEffect {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         Box::pin(async move {
             let mut claim = self.0.lock().unwrap();
             if let Some((original, evidence)) = claim.as_ref() {
@@ -230,7 +230,7 @@ impl EffectGate for SingleEffect {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let mut claim = self.0.lock().unwrap();
             let (original, current) = claim.as_mut().expect("effect was admitted");
@@ -244,7 +244,7 @@ impl EffectGate for SingleEffect {
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         Box::pin(async move {
             assert_eq!(caller, &intent.run);
             let claim = self.0.lock().unwrap();
@@ -268,7 +268,7 @@ impl MemorySink {
 }
 
 impl BoundarySink for MemorySink {
-    fn publish(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+    fn publish(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
         Box::pin(async move {
             let mut committed = self.committed.lock().unwrap();
             let revision = committed
@@ -284,7 +284,7 @@ impl BoundarySink for MemorySink {
         })
     }
 
-    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
         Box::pin(async move {
             self.committed
                 .lock()
@@ -316,7 +316,7 @@ fn quote(amount: u64) -> ModelCostQuote {
 )]
 async fn hosted_flow_commits_a_local_tool_run_with_exact_usage_and_sealed_replay() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let lookup = Tool::standalone(
+    let lookup = Tool::raw_standalone(
         ToolDeclaration::new(
             "local_lookup",
             json!({"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}),
@@ -335,7 +335,7 @@ async fn hosted_flow_commits_a_local_tool_run_with_exact_usage_and_sealed_replay
     );
     let agent: Agent<(), String> = AgentBuilder::new("hosted-flow")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::VersionedCustom {
+        .pricing(ModelCostPolicy::VersionedCustom {
             revision: REVISION.into(),
             evaluate: Arc::new(|input| {
                 quote(input.usage.input_tokens.unwrap() + input.usage.output_tokens.unwrap())

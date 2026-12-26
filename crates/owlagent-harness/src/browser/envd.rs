@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use owlagent_envd_client::tunnel::{Browser, BrowserMode, BrowserState, Tunnel};
+use owlagent_envd_client::tunnel::{BrowserMode, BrowserSlot, BrowserState, Tunnel};
 
 use super::{BrowserError, BrowserSource, CDP_BYTES, CdpSendPermit, CdpTransport};
 
@@ -9,8 +9,8 @@ const PREPARATION_TIMEOUT: Duration = Duration::from_secs(125);
 const DESCRIBE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Lazy acquisition of a Host-authorized Device browser slot.
-pub struct EnvdSource {
-    browser: Browser,
+pub struct EnvdBrowserSource {
+    browser: BrowserSlot,
     acquisition: Acquisition,
 }
 
@@ -19,10 +19,10 @@ enum Acquisition {
     Retained(String),
 }
 
-impl EnvdSource {
+impl EnvdBrowserSource {
     /// Authorize preparation on first use. An omitted mode follows the Device policy.
     #[must_use]
-    pub fn new(browser: Browser, mode: Option<BrowserMode>) -> Self {
+    pub fn new(browser: BrowserSlot, mode: Option<BrowserMode>) -> Self {
         Self {
             browser,
             acquisition: Acquisition::Fresh(mode, None),
@@ -41,7 +41,7 @@ impl EnvdSource {
 
     /// Reclaim only a retained slot using its original continuity key.
     #[must_use]
-    pub fn resume(browser: Browser, continuity_key: String) -> Self {
+    pub fn resume(browser: BrowserSlot, continuity_key: String) -> Self {
         Self {
             browser,
             acquisition: Acquisition::Retained(continuity_key),
@@ -88,7 +88,7 @@ impl EnvdSource {
     }
 }
 
-impl BrowserSource for EnvdSource {
+impl BrowserSource for EnvdBrowserSource {
     fn ensure_ready(&self) -> BoxFuture<'_, Result<Arc<dyn CdpTransport>, BrowserError>> {
         Box::pin(async move {
             let state = self
@@ -140,7 +140,9 @@ impl CdpTransport for Tunnel {
             self.send_guarded(message.into(), move |write| {
                 permit.commit(|| {
                     write().map_err(|error| match error {
-                        owlagent_envd_client::transport::Error::NotAdmitted => disconnected(),
+                        owlagent_envd_client::transport::TransportError::NotAdmitted => {
+                            disconnected()
+                        }
                         _ => BrowserError::unknown("browser_disconnected"),
                     })
                 })

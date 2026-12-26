@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_harness::{
     capability::{
         CapabilityId,
@@ -14,11 +15,10 @@ use owlagent_harness::{
     },
     environment::{
         EnvironmentBinding, EnvironmentMount, EnvironmentSource, MountCatalog,
-        direct_local::DirectLocal,
+        direct_local::LocalEnvironmentSource,
     },
     tools::{DeferWhen, EffectOwner, OrderingPolicy},
 };
-use owlagent_model::ModelFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -106,10 +106,7 @@ impl CodeActRuntime for Runtime {
 }
 
 impl CodeActSession for Session {
-    fn evaluate(
-        &self,
-        request: CodeActRequest,
-    ) -> ModelFuture<'static, Result<Value, CodeActFault>> {
+    fn evaluate(&self, request: CodeActRequest) -> BoxFuture<'static, Result<Value, CodeActFault>> {
         let reached = self.reached.clone();
         let release = self.release.clone();
         *self.late.lock().unwrap() = Some(request.callbacks.clone());
@@ -198,7 +195,7 @@ impl CodeActSession for Session {
         })
     }
 
-    fn close(&self) -> ModelFuture<'static, ()> {
+    fn close(&self) -> BoxFuture<'static, ()> {
         self.closed.fetch_add(1, Ordering::SeqCst);
         self.did_close.notify_one();
         Box::pin(std::future::ready(()))
@@ -217,7 +214,7 @@ fn eligible(name: &str) -> ToolDeclaration {
 
 fn local_mount(directory: &tempfile::TempDir) -> EnvironmentMount {
     let root = directory.path().to_str().unwrap();
-    let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+    let source = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
     EnvironmentMount {
         alias: "work".into(),
@@ -244,7 +241,7 @@ fn approved_object_tool(calls: Arc<AtomicUsize>) -> Tool<()> {
     let mut tool = eligible("save_object");
     tool.permission = PermissionMode::Ask;
     tool.supports_object_refs = true;
-    Tool::standalone(
+    Tool::raw_standalone(
         tool,
         |value| {
             serde_json::from_value::<ObjectArgument>(value).map_err(|_| failure("expected_uri"))
@@ -283,7 +280,7 @@ async fn codeact_tool_directory_redacts_referenced_literal_defaults() {
     ]))
     .with_execution(Arc::new(TestExecution::default()), false);
     let agent = builder()
-        .text_output()
+        .output_text()
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .tool(counting_tool(member, &Arc::new(AtomicUsize::new(0)), true))
         .build()
@@ -329,7 +326,7 @@ async fn codeact_dispatches_direct_and_proxy_as_distinct_children_without_extra_
     ]))
     .with_execution(execution.clone(), false);
     let agent = builder()
-        .text_output()
+        .output_text()
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .tool(counting_tool(eligible("write"), &calls, true))
         .tool(counting_tool(member, &calls, true))
@@ -414,7 +411,7 @@ async fn inline_approvals_are_recorded_once_on_the_runner_and_callback_spans() {
             .with_execution(Arc::new(TestExecution::default()), false);
         let agent = builder()
             .otel(config)
-            .text_output()
+            .output_text()
             .tool_permissions(ToolPermissions {
                 default: PermissionMode::Ask,
                 ..Default::default()
@@ -514,7 +511,7 @@ async fn first_codeact_output_uses_the_existing_validator_and_single_function_re
             .with_execution(Arc::new(TestExecution::default()), false);
         let mut agent = builder().output(counted_output(validations.clone()));
         if catch_failure {
-            agent = agent.tool(Tool::standalone(
+            agent = agent.tool(Tool::raw_standalone(
                 eligible("fail_target"),
                 Ok,
                 None,
@@ -573,7 +570,7 @@ async fn retained_inline_claim_survives_a_receipt_and_fences_late_state_writes()
     ]))
     .with_execution(execution.clone(), true);
     let agent = builder()
-        .text_output()
+        .output_text()
         .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Inline])
                 .with_release_after(Duration::from_millis(100)),
@@ -689,7 +686,7 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
     ]))
     .with_execution(Arc::new(TestExecution::default()), false);
     let agent = builder()
-        .text_output()
+        .output_text()
         .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Program]).with_limits(CodeActLimits {
                 source_bytes: 256,
@@ -702,7 +699,7 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
         .bindings()
         .0
         .with_codeact_runtime(runtime.clone())
-        .with_environment(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
+        .bind_mounts(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
     let replace = Arc::new(AtomicBool::new(false));
     let next = Mutex::new(Some(local_mount(&replacement)));
     let bindings = TestHost::authorize_bindings(
@@ -791,7 +788,7 @@ async fn foreground_children_pass_a_later_barrier_but_unknown_evidence_stops_the
         ]))
         .with_execution(execution.clone(), false);
         let agent = builder()
-            .text_output()
+            .output_text()
             .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
             .tool(counting_tool(eligible("target"), &calls, true))
             .build()
@@ -819,7 +816,7 @@ async fn foreground_children_pass_a_later_barrier_but_unknown_evidence_stops_the
         ]))
         .with_execution(execution.clone(), false);
         let barrier_agent = builder()
-            .text_output()
+            .output_text()
             .tool(counting_tool(declaration, &barrier_calls, true))
             .build()
             .unwrap();
@@ -921,12 +918,12 @@ async fn timeout_and_memory_limit_cancel_and_join_eight_outstanding_callbacks() 
                     cancellation.cancelled().await;
                     active.fetch_sub(1, Ordering::SeqCst);
                     Err(failure("cancelled_callback"))
-                }) as ModelFuture<'static, Result<(), SafeFailure>>
+                }) as BoxFuture<'static, Result<(), SafeFailure>>
             }
         };
-        let tool = Tool::standalone(eligible("block"), Ok, None, handler, |()| Ok(Vec::new()));
+        let tool = Tool::raw_standalone(eligible("block"), Ok, None, handler, |()| Ok(Vec::new()));
         let agent = builder()
-            .text_output()
+            .output_text()
             .tool(tool)
             .capability_arc(Arc::new(
                 CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
@@ -980,7 +977,7 @@ async fn callback_at_its_reply_ceiling_is_charged_to_cumulative_traffic() {
     let argument_bytes = serde_json::to_vec(&("data", json!({}))).unwrap().len();
     let calls = Arc::new(AtomicUsize::new(0));
     let dispatched = calls.clone();
-    let tool = Tool::standalone(
+    let tool = Tool::raw_standalone(
         eligible("data"),
         Ok,
         None,
@@ -991,7 +988,7 @@ async fn callback_at_its_reply_ceiling_is_charged_to_cumulative_traffic() {
         move |()| Ok(payload.clone()),
     );
     let agent = builder()
-        .text_output()
+        .output_text()
         .tool(tool)
         .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
@@ -1037,7 +1034,7 @@ async fn a_runtime_panic_closes_the_owned_session_and_leaves_unknown_evidence() 
     let bindings = host.bindings().0.with_codeact_runtime(runtime.clone());
     let ordering = execution.ordering(&bindings.identity().history.thread_id);
     let agent = builder()
-        .text_output()
+        .output_text()
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .build()
         .unwrap();
@@ -1066,7 +1063,7 @@ async fn inline_approval_never_replaces_an_external_obligation() {
         let mut declaration = eligible("save_object");
         declaration.permission = permission;
         declaration.supports_object_refs = true;
-        let tool = Tool::standalone(
+        let tool = Tool::raw_standalone(
             declaration,
             move |value| {
                 let mut argument = serde_json::from_value::<ObjectArgument>(value).unwrap();
@@ -1090,7 +1087,7 @@ async fn inline_approval_never_replaces_an_external_obligation() {
         let mut static_deferred = eligible("wait_for_host");
         static_deferred.defer = true;
         let agent = builder()
-            .text_output()
+            .output_text()
             .tool(tool)
             .tool(counting_tool(static_deferred, &calls, true))
             .tool_review_policy(ReviewPolicy {
@@ -1155,7 +1152,7 @@ async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
                 },
                 |_| None,
             ))
-            .tool(Tool::standalone(
+            .tool(Tool::raw_standalone(
                 target,
                 Ok,
                 None,
@@ -1180,7 +1177,7 @@ async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
         if review {
             bindings = bindings
                 .with_tool_reviewer(ToolReviewer::default())
-                .with_model_call_check(Arc::new(super::review::BlockReview(host)));
+                .with_generation_admission(Arc::new(super::review::BlockReview(host)));
         }
         let result = agent.run(input()).host(bindings).await.unwrap();
         let expected = if review {
@@ -1290,7 +1287,7 @@ async fn oversized_callback_errors_and_results_seal_the_invocation() {
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let agent = builder()
-            .text_output()
+            .output_text()
             .tool(counting_tool(eligible("target"), &calls, true))
             .capability_arc(Arc::new(
                 CodeActCapability::new([CodeActRunner::Inline]).with_limits(limits),
@@ -1358,7 +1355,7 @@ impl EnvironmentSource for ProgramReadiness {
         &self,
         state: Option<owlagent_harness::checkpoint::PortableState>,
         cancellation: owlagent_model::CancellationToken,
-    ) -> ModelFuture<
+    ) -> BoxFuture<
         '_,
         Result<
             Box<dyn owlagent_harness::environment::EnvironmentConnector>,
@@ -1397,12 +1394,12 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
         let called = Arc::new(Notify::new());
         let dispatched = called.clone();
         let agent = builder()
-            .text_output()
+            .output_text()
             .tool_permissions(ToolPermissions {
                 rules: [("tool/native/run_program".into(), mode)].into(),
                 ..Default::default()
             })
-            .tool(Tool::standalone(
+            .tool(Tool::raw_standalone(
                 eligible("child"),
                 Ok,
                 None,
@@ -1443,7 +1440,7 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
         let (bindings, _) = host
             .bindings()
             .0
-            .with_environment(MountCatalog::new([mount], Some("work")).unwrap());
+            .bind_mounts(MountCatalog::new([mount], Some("work")).unwrap());
         let bindings = bindings
             .with_tool_reviewer(ToolReviewer::default())
             .with_codeact_runtime(runtime.clone())
@@ -1566,7 +1563,7 @@ async fn nested_admission_at_the_scope_deadline_does_not_fail_the_run() {
     let calls = Arc::new(AtomicUsize::new(0));
     let runtime = Arc::new(Runtime::default());
     let agent = builder()
-        .text_output()
+        .output_text()
         .tool(counting_tool(eligible("nested"), &calls, true))
         .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
@@ -1652,8 +1649,7 @@ async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_c
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let mount = ProgramReadiness::mount(&directory, entered.clone(), Some(release.clone()));
-    let (bindings, _) =
-        fresh(&host).with_environment(MountCatalog::new([mount], Some("work")).unwrap());
+    let (bindings, _) = fresh(&host).bind_mounts(MountCatalog::new([mount], Some("work")).unwrap());
     let runtime = Arc::new(Runtime::default());
     let coordinate = async {
         entered.notified().await;
@@ -1672,7 +1668,7 @@ async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_c
         )
         .await;
         let (bindings, _) = successor(&host, &cut)
-            .with_environment(MountCatalog::new([local_mount(&directory)], Some("work")).unwrap());
+            .bind_mounts(MountCatalog::new([local_mount(&directory)], Some("work")).unwrap());
         let restored = agent
             .resume(request(&cut, |_| approving()))
             .overrides(overrides())
@@ -1733,7 +1729,7 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
             ..Default::default()
         })
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
-        .tool(Tool::standalone(
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("release", json!({"type":"object"})),
             Ok,
             None,
@@ -1785,7 +1781,7 @@ async fn nested_approval_pumps_a_previous_independent_callback_to_its_reply() {
     let release = runtime.release.clone();
     let agent = builder()
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
-        .tool(Tool::standalone(
+        .tool(Tool::raw_standalone(
             first,
             Ok,
             None,

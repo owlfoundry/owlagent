@@ -615,7 +615,7 @@ mod tests {
             .into_iter()
             .map(|name| format!("managed/{name}"))
             .collect();
-        let tool = Tool::<()>::standalone(
+        let tool = Tool::<()>::raw_standalone(
             declaration,
             Ok::<Value, _>,
             None,

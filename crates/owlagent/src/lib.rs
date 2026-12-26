@@ -25,17 +25,26 @@ pub use owlagent_storage as storage;
 #[cfg(feature = "stream-protocol")]
 pub use owlagent_stream_protocol as stream_protocol;
 
-pub use owlagent_core::{Content, SafeFailure, Usage};
+pub use owlagent_core::{BoxFuture, Content, SafeFailure, Usage};
+#[cfg(feature = "realtime")]
+pub use owlagent_harness::run::LiveRunBuilder;
 pub use owlagent_harness::{
-    Agent, AgentBuilder, AgentDefinition, HarnessRunEvent, HarnessRunResult, HarnessRunStream,
-    RunInput,
+    Agent, AgentBuilder, AgentDefinition, RunEvent, RunInput, RunResult, RunStream,
     composition::BuildError,
-    run::{CheckpointBinding, LocalHost, RunBindings, RunBuilder, RunIncomplete, RunResultView},
+    run::{
+        CheckpointBinding, EmbeddedHost, IntoOutputError, RunBindings, RunBuilder, RunResultView,
+    },
     tools::{IntoToolOutput, Json, Tool, ToolCallContext, Toolset},
 };
+#[cfg(feature = "realtime")]
+pub use owlagent_model::realtime::OpenAiRealtime;
 pub use owlagent_model::{
     CancellationToken, Model, ModelBinding,
-    adapters::{anthropic::AnthropicMessages, google::GoogleGemini, openai::OpenAiResponses},
+    adapters::{
+        anthropic::AnthropicMessages,
+        google::GoogleGenerateContent,
+        openai::{OpenAiChatCompletions, OpenAiResponses},
+    },
 };
 #[cfg(feature = "prices-refresh")]
 pub use owlagent_prices::PriceCache;
@@ -65,15 +74,15 @@ mod tests {
         same_type_id::<super::Toolset<()>, harness::tools::Toolset<()>>();
         same_type_id::<super::ToolCallContext, harness::tools::ToolCallContext>();
         same_type_id::<super::Json<()>, harness::tools::Json<()>>();
-        same_type_id::<super::LocalHost<'static>, harness::run::LocalHost<'static>>();
+        same_type_id::<super::EmbeddedHost<'static>, harness::run::EmbeddedHost<'static>>();
         same_type_id::<super::RunInput, harness::RunInput>();
         same_type_id::<super::RunBuilder<(), String>, harness::run::RunBuilder<(), String>>();
         same_type_id::<super::RunBindings<'static>, harness::run::RunBindings<'static>>();
-        same_type_id::<super::RunIncomplete<String>, harness::run::RunIncomplete<String>>();
+        same_type_id::<super::IntoOutputError<String>, harness::run::IntoOutputError<String>>();
         same_type_id::<super::CheckpointBinding, harness::run::CheckpointBinding>();
-        same_type_id::<super::HarnessRunResult<String>, harness::HarnessRunResult<String>>();
-        same_type_id::<super::HarnessRunEvent<String>, harness::HarnessRunEvent<String>>();
-        same_type_id::<super::HarnessRunStream<String>, harness::HarnessRunStream<String>>();
+        same_type_id::<super::RunResult<String>, harness::RunResult<String>>();
+        same_type_id::<super::RunEvent<String>, harness::RunEvent<String>>();
+        same_type_id::<super::RunStream<String>, harness::RunStream<String>>();
         same_type_id::<super::Content, owlagent_core::Content>();
         same_type_id::<super::Usage, owlagent_core::Usage>();
         same_type_id::<super::SafeFailure, owlagent_core::SafeFailure>();
@@ -81,8 +90,20 @@ mod tests {
         same_type_id::<super::ModelBinding<'static>, model::ModelBinding<'static>>();
         same_type_id::<super::CancellationToken, model::CancellationToken>();
         same_type_id::<super::OpenAiResponses, model::adapters::openai::OpenAiResponses>();
+        same_type_id::<super::OpenAiChatCompletions, model::adapters::openai::OpenAiChatCompletions>(
+        );
         same_type_id::<super::AnthropicMessages, model::adapters::anthropic::AnthropicMessages>();
-        same_type_id::<super::GoogleGemini, model::adapters::google::GoogleGemini>();
+        same_type_id::<super::GoogleGenerateContent, model::adapters::google::GoogleGenerateContent>(
+        );
+        #[cfg(feature = "realtime")]
+        {
+            same_type_id::<super::OpenAiRealtime, model::adapters::openai::realtime::OpenAiRealtime>(
+            );
+            same_type_id::<
+                super::LiveRunBuilder<(), String>,
+                harness::run::LiveRunBuilder<(), String>,
+            >();
+        }
         #[cfg(feature = "prices-refresh")]
         same_type_id::<super::PriceCache, owlagent_prices::PriceCache>();
     }
@@ -99,10 +120,7 @@ mod tests {
         same::<owlagent_envd_client::session::Device, super::envd_client::session::Device>();
         #[cfg(feature = "stream-protocol")]
         {
-            same::<
-                owlagent_stream_protocol::HarnessAguiStreamObserver,
-                super::stream_protocol::HarnessAguiStreamObserver,
-            >();
+            same::<owlagent_stream_protocol::AguiObserver, super::stream_protocol::AguiObserver>();
             same::<
                 owlagent_stream_protocol::display::DisplayFold,
                 super::stream_protocol::display::DisplayFold,
@@ -158,7 +176,7 @@ mod tests {
     #[cfg(feature = "prices-refresh")]
     #[tokio::test]
     async fn prices_refresh_exposes_a_host_owned_cache() {
-        let cache = super::prices::PriceCache::github().open().await.unwrap();
+        let cache = super::prices::PriceCache::builder().open().await.unwrap();
         assert_eq!(
             cache.handle().current().source_kind,
             super::prices::PriceSourceKind::Bundled
@@ -169,8 +187,8 @@ mod tests {
     #[test]
     fn oauth_feature_exposes_the_same_model_types() {
         assert_eq!(
-            std::any::TypeId::of::<super::model::oauth::OAuthAuthSource>(),
-            std::any::TypeId::of::<owlagent_model::oauth::OAuthAuthSource>(),
+            std::any::TypeId::of::<super::model::oauth::OAuthSource>(),
+            std::any::TypeId::of::<owlagent_model::oauth::OAuthSource>(),
         );
     }
 
@@ -187,10 +205,10 @@ mod tests {
     #[test]
     fn envd_feature_exposes_the_same_protocol_at_both_boundaries() {
         fn assert_execution_source<S: super::harness::environment::EnvironmentSource>() {}
-        assert_execution_source::<super::harness::environment::envd::Envd>();
+        assert_execution_source::<super::harness::environment::envd::EnvdEnvironmentSource>();
         assert_eq!(
             super::envd_client::EIP_VERSION,
-            super::harness::environment::envd::EIP_VERSION
+            super::harness::environment::envd::client::EIP_VERSION
         );
     }
 
@@ -207,9 +225,10 @@ mod tests {
     #[test]
     fn browser_and_envd_share_the_same_browser_source() {
         let _: fn(
-            super::envd_client::tunnel::Browser,
+            super::envd_client::tunnel::BrowserSlot,
             Option<super::envd_client::tunnel::BrowserMode>,
-        ) -> owlagent_harness::browser::EnvdSource = super::harness::browser::EnvdSource::new;
+        ) -> owlagent_harness::browser::EnvdBrowserSource =
+            super::harness::browser::EnvdBrowserSource::new;
     }
 
     #[cfg(feature = "otel")]

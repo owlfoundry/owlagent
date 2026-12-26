@@ -9,8 +9,9 @@ use std::{
     time::Duration,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::OperationId;
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use uuid::Uuid;
 
 use crate::{checkpoint::PortableState, run::EgressPolicy};
@@ -32,12 +33,12 @@ pub struct NativeShell {
 /// Inert configuration of one local root. Its generation is minted for this source, never
 /// inferred from a filesystem path or exported as portable provider state.
 #[derive(Clone)]
-pub struct DirectLocal {
+pub struct LocalEnvironmentSource {
     descriptor: EnvironmentDescriptor,
     shell: Option<NativeShell>,
 }
 
-impl DirectLocal {
+impl LocalEnvironmentSource {
     /// Create a single file-only mount rooted at an existing native directory.
     /// # Errors
     /// Rejects invalid native paths and paths that do not identify a directory.
@@ -126,7 +127,7 @@ impl DirectLocal {
     }
 }
 
-impl EnvironmentSource for DirectLocal {
+impl EnvironmentSource for LocalEnvironmentSource {
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.descriptor.clone()
     }
@@ -147,7 +148,7 @@ impl EnvironmentSource for DirectLocal {
         &self,
         restored: Option<PortableState>,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(EnvironmentError::Cancelled);
@@ -160,11 +161,11 @@ impl EnvironmentSource for DirectLocal {
     }
 }
 
-impl EnvironmentConnector for DirectLocal {
+impl EnvironmentConnector for LocalEnvironmentSource {
     fn open(
         self: Box<Self>,
         cancel: CancellationToken,
-    ) -> ModelFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
+    ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
         Box::pin(async move {
             let config = *self;
             let root = config.descriptor.root.clone();
@@ -187,7 +188,7 @@ impl EnvironmentConnector for DirectLocal {
 }
 
 struct LocalExecution {
-    config: DirectLocal,
+    config: LocalEnvironmentSource,
     root: files::LocalFiles,
     processes: process::Processes,
 }
@@ -249,7 +250,7 @@ impl EnvironmentExecution for LocalExecution {
         &self,
         request: FileRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<FileResponse>> {
+    ) -> BoxFuture<'_, Result<FileResponse>> {
         Box::pin(self.file_job(request, cancel, || true))
     }
 
@@ -258,7 +259,7 @@ impl EnvironmentExecution for LocalExecution {
         request: FileRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<FileResponse>> {
+    ) -> BoxFuture<'a, Result<FileResponse>> {
         // A borrowed callback stays with the caller. If its future is dropped,
         // the worker fails closed at the next check instead of applying a stale decision.
         let (checks, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -283,7 +284,7 @@ impl EnvironmentExecution for LocalExecution {
         cancel: CancellationToken,
         _operation: &'a OperationId,
         authorized: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> ModelFuture<'a, Result<FileResponse>> {
+    ) -> BoxFuture<'a, Result<FileResponse>> {
         Box::pin(self.file_job(request, cancel, move || authorized()))
     }
 
@@ -291,7 +292,7 @@ impl EnvironmentExecution for LocalExecution {
         &self,
         request: ShellRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         Box::pin(self.shell_checked(request, cancel, &|| true))
     }
 
@@ -300,7 +301,7 @@ impl EnvironmentExecution for LocalExecution {
         request: ShellRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<ProcessResult>> {
+    ) -> BoxFuture<'a, Result<ProcessResult>> {
         Box::pin(self.shell_checked(request, cancel, effect.authorized))
     }
 
@@ -308,7 +309,7 @@ impl EnvironmentExecution for LocalExecution {
         &self,
         request: ProcessControl,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         Box::pin(self.processes.control(request, cancel, &|| true))
     }
 
@@ -317,11 +318,11 @@ impl EnvironmentExecution for LocalExecution {
         request: ProcessControl,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<ProcessResult>> {
+    ) -> BoxFuture<'a, Result<ProcessResult>> {
         Box::pin(self.processes.control(request, cancel, effect.authorized))
     }
 
-    fn close(&self) -> ModelFuture<'_, Result<()>> {
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.processes.close())
     }
 }

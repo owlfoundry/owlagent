@@ -30,12 +30,12 @@ flowchart TD
 沿用[快速开始](./getting-started)里的供应商模型 `model`。`agent.run(input)` 返回 `RunBuilder`。用 `.embedded(...)` 发起一次本地运行，或用 `.host(bindings)` 应用宿主策略。
 
 ```rust
-use owlagent::{Agent, LocalHost};
+use owlagent::{Agent, EmbeddedHost};
 
 let agent = Agent::builder("repeat").build()?;
-let binding = model.binding();
+let binding = model.into_binding();
 for input in ["Say hello", "Say goodbye"] {
-    let host = LocalHost::new(binding.clone());
+    let host = EmbeddedHost::new(binding.clone());
     let result = agent.run(input).embedded(host).await?;
     println!("{}", result.into_output()?);
 }

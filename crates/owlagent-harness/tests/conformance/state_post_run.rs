@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{BlobIntegrity, BlobRef, BytesValue, CutId, SafeFailure};
 use owlagent_harness::{
     capability::{
@@ -12,7 +13,7 @@ use owlagent_harness::{
     run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunOverrides},
     testing::{TestHost, TestRunContext},
 };
-use owlagent_model::{CancellationToken, ModelFuture, testing::TestModel};
+use owlagent_model::{CancellationToken, testing::TestModel};
 use owlagent_storage::state::{PinId, StateBlobStore};
 use serde_json::json;
 
@@ -376,7 +377,7 @@ impl PostRunParticipant for RecordedPostRun {
     fn invoke<'a>(
         &'a mut self,
         context: PostRunContext<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             self.events.push(format!("post:{}", self.id));
             assert_eq!(context.identity.run_id.as_str(), "post-run");

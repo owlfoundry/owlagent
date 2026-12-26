@@ -4,7 +4,7 @@ use owlagent_storage::{
         ChangeSet, DEFAULT_WRITE_BYTES, ExpectedFile, FileConflictKind, FileDependencies,
         FileMemoryStore, FileMutation, FileMutationOutcome, MutationOrigin,
     },
-    reference::{DirectoryFileStore, InMemoryFileStore},
+    reference::{InMemoryFileStore, LocalDirFileStore},
 };
 
 const ORIGIN: MutationOrigin<'static> = MutationOrigin {
@@ -128,14 +128,14 @@ async fn stores_share_the_same_atomic_contract() {
     let in_memory = InMemoryFileStore::default();
     conformance(&in_memory, &in_memory).await;
     let root = tempfile::tempdir().unwrap();
-    let directory = DirectoryFileStore::open(root.path(), "scope", DEFAULT_WRITE_BYTES)
+    let directory = LocalDirFileStore::open(root.path(), "scope", DEFAULT_WRITE_BYTES)
         .await
         .unwrap();
-    let outside = DirectoryFileStore::open(root.path(), "scope", 1)
+    let outside = LocalDirFileStore::open(root.path(), "scope", 1)
         .await
         .unwrap();
     // Inbound external change needs a normal limit, but the lowered-limit handle can still read the result.
-    let writer = DirectoryFileStore::open(root.path(), "scope", DEFAULT_WRITE_BYTES)
+    let writer = LocalDirFileStore::open(root.path(), "scope", DEFAULT_WRITE_BYTES)
         .await
         .unwrap();
     conformance(&directory, &writer).await;
@@ -148,7 +148,7 @@ async fn stores_share_the_same_atomic_contract() {
             .text,
         "same contents"
     );
-    let unrelated = DirectoryFileStore::open(root.path(), "other tenant", 1)
+    let unrelated = LocalDirFileStore::open(root.path(), "other tenant", 1)
         .await
         .unwrap()
         .list()
@@ -161,7 +161,7 @@ async fn stores_share_the_same_atomic_contract() {
 async fn directory_process_cas() {
     if let Some(root) = std::env::var_os("OWL_MEMORY_CAS_DIRECTORY") {
         let store =
-            DirectoryFileStore::open(std::path::PathBuf::from(root), "scope", DEFAULT_WRITE_BYTES)
+            LocalDirFileStore::open(std::path::PathBuf::from(root), "scope", DEFAULT_WRITE_BYTES)
                 .await
                 .unwrap();
         let (version, text) = (
@@ -188,7 +188,7 @@ async fn directory_process_cas() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let directory = DirectoryFileStore::open(root.path(), "scope", DEFAULT_WRITE_BYTES)
+    let directory = LocalDirFileStore::open(root.path(), "scope", DEFAULT_WRITE_BYTES)
         .await
         .unwrap();
     let version = put(&directory, "file", ExpectedFile::Absent, "initial").await;
@@ -233,7 +233,7 @@ async fn directory_rejects_linked_root() {
     let link = root.path().join("alias");
     std::os::unix::fs::symlink(shadow.path(), &link).unwrap();
     assert!(matches!(
-        DirectoryFileStore::open(link, "scope", DEFAULT_WRITE_BYTES).await,
+        LocalDirFileStore::open(link, "scope", DEFAULT_WRITE_BYTES).await,
         Err(StoreError::Integrity)
     ));
     assert!(std::fs::read_dir(shadow.path()).unwrap().next().is_none());

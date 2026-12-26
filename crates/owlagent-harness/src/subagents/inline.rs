@@ -5,18 +5,19 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CutId, EffectDisposition, ErrorKind, HistoryScope, InputId, InputKey, InputSource, LineageId,
     RunId, SafeFailure, ThreadId,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use owlagent_storage::state::StateBlobStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    HarnessRunEvent,
+    RunEvent,
     checkpoint::{
         CheckpointCandidate, CheckpointHandle, CheckpointStatus, PassiveChild, PortableState,
         Publication, PublicationSelection, RestoreRequest,
@@ -24,7 +25,7 @@ use crate::{
     environment::{Action, MountId},
     failure,
     run::{
-        EventHeader, HarnessObservation, RunBindings, RunDisposition, RunIdentity, RunMode,
+        EventHeader, RunBindings, RunDisposition, RunIdentity, RunMode, RunObservation,
         RunOverrides,
     },
 };
@@ -72,7 +73,7 @@ pub struct InlineApprovalRequest {
 }
 
 pub type InlineApprover =
-    dyn Fn(InlineApprovalRequest) -> ModelFuture<'static, Option<InlineApproval>> + Send + Sync;
+    dyn Fn(InlineApprovalRequest) -> BoxFuture<'static, Option<InlineApproval>> + Send + Sync;
 
 pub struct InlineInvocation {
     pub parent: ParentCall,
@@ -97,7 +98,7 @@ pub trait InlineHost: Send + Sync {
     fn resources(&self, _invocation: &InlineInvocation) -> InlineResources {
         InlineResources::default()
     }
-    fn claim(&self, invocation: &InlineInvocation) -> ModelFuture<'_, Result<(), SafeFailure>>;
+    fn claim(&self, invocation: &InlineInvocation) -> BoxFuture<'_, Result<(), SafeFailure>>;
     /// # Errors
     /// Rejects a child whose required resources cannot be bound.
     fn bind(&self, invocation: &InlineInvocation) -> Result<RunBindings<'static>, SafeFailure>;
@@ -233,7 +234,7 @@ impl Drop for Claim {
 
 pub(crate) struct ChildEvent {
     pub(crate) header: EventHeader,
-    pub(crate) observation: HarnessObservation,
+    pub(crate) observation: RunObservation,
 }
 
 pub(crate) struct InlineRun {
@@ -340,16 +341,16 @@ impl InlineRun {
                 }
             };
             match event.ok_or_else(|| unknown_child_effect("child_stream_truncated"))? {
-                HarnessRunEvent::Observation {
+                RunEvent::Observation {
                     header,
                     observation,
                 } => {
                     self.send(
                         ChildEvent {
                             header,
-                            observation: if matches!(observation, HarnessObservation::RunStarted) {
+                            observation: if matches!(observation, RunObservation::RunStarted) {
                                 started = true;
-                                HarnessObservation::ChildStarted {
+                                RunObservation::ChildStarted {
                                     name: edge.name.clone(),
                                 }
                             } else {
@@ -361,7 +362,7 @@ impl InlineRun {
                     )
                     .await?;
                 }
-                HarnessRunEvent::Result(event) => break event,
+                RunEvent::Result(event) => break event,
             }
         };
         let result = terminal.result;
@@ -374,12 +375,12 @@ impl InlineRun {
             ChildEvent {
                 header: terminal.header,
                 observation: if started {
-                    HarnessObservation::ChildFinished {
+                    RunObservation::ChildFinished {
                         disposition: result.outcome.disposition().clone(),
                         execution_obligations: result.execution_obligations.clone(),
                     }
                 } else {
-                    HarnessObservation::ChildPrestartFailed {
+                    RunObservation::ChildPrestartFailed {
                         name: edge.name.clone(),
                         disposition: Box::new(result.outcome.disposition().clone()),
                         execution_obligations: result.execution_obligations.clone(),
@@ -445,7 +446,7 @@ impl InlineRun {
         edge: &ChildEdge,
         context: AppliedContext,
         cancel: &CancellationToken,
-    ) -> Result<crate::HarnessRunStream<crate::composition::AcceptedOutput>, SafeFailure> {
+    ) -> Result<crate::RunStream<crate::composition::AcceptedOutput>, SafeFailure> {
         let resources = self.host.resources(invocation);
         let mut bindings = self.host.bind(invocation)?;
         #[cfg(feature = "otel")]
@@ -467,13 +468,13 @@ impl InlineRun {
         bindings.host.deferred_tools_supported = false;
         bindings.host.limits.intersect(&edge.limits);
         bindings.reporters = self.live.reporters.clone();
-        match (&bindings.model_call_check, &self.live.generation) {
+        match (&bindings.generation_admission, &self.live.generation) {
             // Distinct admission gates allocate distinct single-owner generation permits.
             // Neither may be silently dropped or asked to allocate an unused permit.
             (Some(child), Some(parent)) if !Arc::ptr_eq(child, parent) => {
                 return Err(child_error("child_generation_admission_conflict"));
             }
-            (None, parent) => bindings.model_call_check.clone_from(parent),
+            (None, parent) => bindings.generation_admission.clone_from(parent),
             _ => (),
         }
         bindings.execution.gate.clone_from(&self.live.effect_gate);

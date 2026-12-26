@@ -197,7 +197,7 @@ fn tool_for_source(
     }
     let decode = counts.clone();
     let invoke = counts.clone();
-    Tool::standalone(
+    Tool::raw_standalone(
         declaration,
         move |value| {
             decode.decode.fetch_add(1, Ordering::SeqCst);
@@ -411,7 +411,7 @@ async fn reference_encoding_is_cached_bounded_and_private_to_the_actual_target()
     }
 }
 
-fn assert_effect_succeeded(result: &HarnessRunResult<String>, execution: &TestExecution) {
+fn assert_effect_succeeded(result: &RunResult<String>, execution: &TestExecution) {
     let ordering = execution.ordering(&result.outcome.identity().history.thread_id);
     let state = ordering.snapshot();
     assert_eq!(
@@ -423,13 +423,13 @@ fn assert_effect_succeeded(result: &HarnessRunResult<String>, execution: &TestEx
 }
 
 fn assert_payload_is_private(
-    result: &HarnessRunResult<String>,
+    result: &RunResult<String>,
     model: &ScriptedModel,
     host: &TestHost,
     uri: &str,
 ) {
     assert!(
-        !serde_json::to_string(&result.history)
+        !serde_json::to_string(&result.public_history)
             .unwrap()
             .contains(ENCODED)
     );
@@ -543,7 +543,7 @@ async fn direct_reference_cap_and_disclosure_preserve_the_real_completion() {
         let invoke = calls.clone();
         let mut declaration = ToolDeclaration::new("store", json!({"type":"object"}));
         declaration.supports_object_refs = true;
-        let registered = Tool::standalone(
+        let registered = Tool::raw_standalone(
             declaration,
             |value| serde_json::from_value::<OneField>(value).map_err(|_| failure("test_decode")),
             Some(|value: &mut OneField, visit| visit(&mut value.field)),
@@ -669,7 +669,7 @@ async fn revocation_during_payload_read_prevents_dispatch_without_a_second_read(
     assert_eq!(counts.decode.load(Ordering::SeqCst), 1);
     assert_eq!(counts.dispatch.load(Ordering::SeqCst), 0);
     let entry = &execution
-        .ordering(&result.history.scope.thread_id)
+        .ordering(&result.public_history.scope.thread_id)
         .snapshot()
         .entries[0];
     assert_eq!(
@@ -713,7 +713,7 @@ async fn export_resolver_observes_a_catalog_mapping_added_after_binding() {
         let catalog = catalog.clone();
         move |locator| catalog.lock().unwrap().get(locator).cloned()
     });
-    let publish = Tool::standalone(
+    let publish = Tool::raw_standalone(
         ToolDeclaration::new("publish", json!({"type":"object"})),
         Ok::<Value, _>,
         None,
@@ -755,7 +755,7 @@ async fn object_management_reports_missing_and_orphan_store_bindings() {
     let agent = AgentBuilder::new("objects")
         .capability_arc(Arc::new(capability.clone()))
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let model = Arc::new(ScriptedModel::from_steps([]));
@@ -810,10 +810,11 @@ pub(super) fn local_mount(
     directory: &tempfile::TempDir,
 ) -> owlagent_harness::environment::EnvironmentMount {
     use owlagent_harness::environment::{
-        EnvironmentBinding, EnvironmentMount, EnvironmentSource, direct_local::DirectLocal,
+        EnvironmentBinding, EnvironmentMount, EnvironmentSource,
+        direct_local::LocalEnvironmentSource,
     };
     let root = directory.path().to_str().unwrap();
-    let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+    let source = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
     EnvironmentMount {
         alias: "work".into(),
@@ -874,8 +875,8 @@ async fn local_asset_promotion_failure_preserves_import_and_unknown_effect() {
         let (bindings, _) = host
             .bindings()
             .0
-            .bind_object_store(&capability, export.clone())
-            .with_environment(
+            .with_object_store_export(export.clone())
+            .bind_mounts(
                 MountCatalog::new([local_mount(&sibling), selected], Some("work")).unwrap(),
             );
         let result = agent.run(input()).host(bindings).await.unwrap();
@@ -939,8 +940,8 @@ async fn local_asset_import_cannot_read_through_a_replaced_pin() {
     let (bindings, environment) = host
         .bindings()
         .0
-        .bind_object_store(&capability, dynamic_export(store.clone()))
-        .with_environment(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
+        .with_object_store_export(dynamic_export(store.clone()))
+        .bind_mounts(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
     let agent = builder()
         .capability_arc(Arc::new(capability))
         .build()

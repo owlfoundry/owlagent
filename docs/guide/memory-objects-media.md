@@ -13,9 +13,9 @@ Register `ObjectStoreCapability` as `objects` and `FileMemoryCapability` as `mem
 
 ```rust
 let bindings = bindings
-    .bind(&memory, memory_mounts)
-    .bind_object_store(&objects, export);
-let (bindings, controller) = bindings.with_environment(catalog);
+    .with_capability_input(&memory, memory_mounts)
+    .with_object_store_export(export);
+let (bindings, controller) = bindings.bind_mounts(catalog);
 ```
 
 Call `asset_ref` with this input:

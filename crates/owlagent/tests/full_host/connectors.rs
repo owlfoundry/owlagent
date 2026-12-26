@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use owlagent::BoxFuture;
 use owlagent::{
     core::{CallDisposition, Content, SafeFailure},
     harness::{
@@ -17,16 +18,15 @@ use owlagent::{
                 CodeActRuntime, CodeActSession,
             },
         },
-        composition::ModelCostPolicy,
         mcp::{
-            ContextualMcp, HttpBinding, McpBinding, McpHost, McpIdentity, McpRunInput,
+            HttpBinding, McpBinding, McpCapability, McpHost, McpIdentity, McpRunInput,
             McpTransport, McpUse, PROTOCOL_VERSION, ProxyRouting,
         },
         run::{RunDisposition, RunIdentity},
         schema::{SchemaCompiler, SchemaValidator},
         tools::{CodeActToolPolicy, Tool, ToolDeclaration},
     },
-    model::{ModelFuture, testing::ScriptedModel},
+    model::testing::ScriptedModel,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -56,7 +56,7 @@ impl McpHost for LoopbackHost {
         &'a self,
         _: &'a RunIdentity,
         source: &'a str,
-    ) -> ModelFuture<'a, Result<McpBinding, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<McpBinding, SafeFailure>> {
         Box::pin(async move {
             assert_eq!(source, "loopback");
             let endpoint = format!("http://{}/mcp", self.0);
@@ -162,10 +162,7 @@ impl CodeActRuntime for SingleCallback {
 }
 
 impl CodeActSession for SingleCallback {
-    fn evaluate(
-        &self,
-        request: CodeActRequest,
-    ) -> ModelFuture<'static, Result<Value, CodeActFault>> {
+    fn evaluate(&self, request: CodeActRequest) -> BoxFuture<'static, Result<Value, CodeActFault>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             assert_eq!(request.source, "one-approved-callback");
@@ -191,7 +188,7 @@ impl CodeActSession for SingleCallback {
         })
     }
 
-    fn close(&self) -> ModelFuture<'static, ()> {
+    fn close(&self) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
 }
@@ -204,12 +201,12 @@ async fn full_host_dispatches_mcp_and_codeact_as_separate_tools() {
     let address = listener.local_addr().unwrap();
     let mcp_calls = Arc::new(AtomicUsize::new(0));
     let server = tokio::spawn(mcp_server(listener, mcp_calls.clone()));
-    let mcp = Arc::new(ContextualMcp::new("loopback", "fixture").unwrap());
+    let mcp = Arc::new(McpCapability::new("loopback", "fixture").unwrap());
     let runtime = Arc::new(SingleCallback::default());
     let callback_calls = Arc::new(AtomicUsize::new(0));
     let mut declaration = ToolDeclaration::new("local_echo", empty_object());
     declaration.codeact = CodeActToolPolicy::Inline;
-    let callback = Tool::standalone(
+    let callback = Tool::raw_standalone(
         declaration,
         Ok::<Value, SafeFailure>,
         None,
@@ -224,7 +221,7 @@ async fn full_host_dispatches_mcp_and_codeact_as_separate_tools() {
         |()| Ok(vec![Content::Text("local response".into())]),
     );
     let agent: Agent<(), String> = AgentBuilder::new("connector-host")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(callback)
         .capability_arc(mcp.clone())
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
@@ -239,7 +236,7 @@ async fn full_host_dispatches_mcp_and_codeact_as_separate_tools() {
     let bindings = host
         .checkpoint_bindings()
         .0
-        .with_input(
+        .with_erased_capability_input(
             mcp.id().clone(),
             McpRunInput(Arc::new(LoopbackHost(address))),
         )
@@ -267,7 +264,10 @@ async fn full_host_dispatches_mcp_and_codeact_as_separate_tools() {
     assert_eq!(runtime.0.load(Ordering::Relaxed), 1);
     assert_eq!(callback_calls.load(Ordering::Relaxed), 1);
     let received = model.received();
-    let cut = host.checkpoints().head(&result.history.scope).unwrap();
+    let cut = host
+        .checkpoints()
+        .head(&result.public_history.scope)
+        .unwrap();
     let replies = replies(&cut.state().history)
         .filter(|reply| {
             received[..2]

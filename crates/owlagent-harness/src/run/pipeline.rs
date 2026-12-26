@@ -510,7 +510,7 @@ impl RunDriver {
             Box::pin(async move {
                 Ok(Box::new(move |context: DispatchContext| {
                     Box::pin(delegation.run(context.cancellation))
-                        as owlagent_model::ModelFuture<'static, EffectEvidence>
+                        as owlagent_core::BoxFuture<'static, EffectEvidence>
                 }) as Dispatch)
             })
         });
@@ -1114,7 +1114,7 @@ pub(super) fn bind_invocation(
                                 false,
                             )
                         })
-                            as owlagent_model::ModelFuture<'static, EffectEvidence>
+                            as owlagent_core::BoxFuture<'static, EffectEvidence>
                     },
                 ) as Dispatch);
             }
@@ -1190,10 +1190,10 @@ pub(super) fn bind_invocation(
                         deadline,
                     };
                     Box::pin(async move { result(call, execute(context).await, &encoded, false) })
-                        as owlagent_model::ModelFuture<'static, EffectEvidence>
+                        as owlagent_core::BoxFuture<'static, EffectEvidence>
                 },
             ) as Dispatch)
-        }) as owlagent_model::ModelFuture<'static, Result<Dispatch, SafeFailure>>
+        }) as owlagent_core::BoxFuture<'static, Result<Dispatch, SafeFailure>>
     });
     let supervision = if computer_mutation {
         EffectSupervision::ComputerMutation(input_queue)

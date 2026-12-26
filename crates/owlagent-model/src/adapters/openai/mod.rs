@@ -19,7 +19,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchObservation, DispatchRequest,
     DispatchStream, EstablishError, FinishReason, GenerationAdmission, LocatorTarget, Model,
     ModelFuture, ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest,
     PrimaryFailureCause, ProviderEvent, Rejection, Support, Transport,
@@ -218,7 +218,7 @@ impl OpenAiResponses {
 
     /// Consume this adapter and derive egress from its bound transport destinations.
     #[must_use]
-    pub fn binding(self) -> crate::ModelBinding<'static> {
+    pub fn into_binding(self) -> crate::ModelBinding<'static> {
         let egress = super::endpoint::binding_egress(
             std::iter::once(&self.common.http.endpoint)
                 .chain(self.websocket.iter().map(|(endpoint, _)| endpoint)),
@@ -438,10 +438,10 @@ impl OpenAiResponses {
                         .await
                         .map_err(|mut error| {
                             if !permit_switch
-                                && error.disposition == DispatchFailure::ReplayableUnavailable
+                                && error.disposition == DispatchDisposition::ReplayableUnavailable
                             {
                                 error.disposition =
-                                    DispatchFailure::Rejected(Rejection::Availability);
+                                    DispatchDisposition::Rejected(Rejection::Availability);
                             }
                             error
                         })?,
@@ -505,7 +505,7 @@ impl OpenAiResponses {
             && let Some(ticket) = auth.recovery
         {
             ticket.note_rejection();
-            if error.disposition == DispatchFailure::ReplayableNeverStarted {
+            if error.disposition == DispatchDisposition::ReplayableNeverStarted {
                 attempt.record(ticket);
             }
         }
@@ -672,6 +672,32 @@ pub struct OpenAiChatCompletions {
 }
 
 impl OpenAiChatCompletions {
+    /// Bind the named model to the official HTTPS Chat Completions API.
+    /// # Errors
+    /// Rejects missing or invalid credentials and an invalid binding.
+    pub fn from_env(model_id: impl Into<String>) -> Result<Self, SafeFailure> {
+        let endpoint = "https://api.openai.com/v1/chat/completions";
+        Self::bind(
+            super::env_profile(model_id, "openai", "chat", endpoint),
+            endpoint,
+            ChatCompletionsOptions::default(),
+            &EndpointPolicy::default(),
+            TransportLimits::default(),
+            Arc::new(super::StaticApiKey::new(&super::env_key(
+                "OPENAI_API_KEY",
+            )?)?),
+        )
+    }
+
+    /// Consume this adapter and derive egress from its bound transport and credentials.
+    #[must_use]
+    pub fn into_binding(self) -> crate::ModelBinding<'static> {
+        let egress = super::endpoint::binding_egress(
+            std::iter::once(&self.common.http.endpoint),
+            self.common.http.auth.as_ref(),
+        );
+        crate::ModelBinding::new(Arc::new(self), egress)
+    }
     /// # Errors
     /// Rejects an invalid HTTP endpoint, policy, or conflicting compatibility setting.
     pub fn bind(
@@ -865,7 +891,7 @@ impl Decoder {
                         *native_effects = observed;
                     } else {
                         events.push_front(ProviderEvent::Metadata {
-                            update: crate::Metadata::default(),
+                            update: crate::ProviderMetadataUpdate::default(),
                             usage: None,
                             native_effects: observed,
                         });
@@ -946,7 +972,7 @@ async fn open(
     if cause.is_some_and(|cause| matches!(cause.http_status, Some(502 | 504))) {
         let mut error = after_send(protocol("openai_gateway_uncertain")).with_cause(cause);
         if let Some(observed) = initial {
-            error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
+            error.disposition = DispatchDisposition::UncertainObserved(Box::new(observed));
         }
         return Err(error);
     }
@@ -1035,7 +1061,7 @@ fn unauthorized_error(body: Option<Value>, decoder: &mut Decoder) -> DispatchErr
         let mut events = events::Events::new();
         decoder.decode(&Frame::Json(Value::Object(body)), &mut events);
         if let Some(observed) = events.front().and_then(DispatchObservation::from_event) {
-            error.disposition = DispatchFailure::UncertainObserved(Box::new(observed));
+            error.disposition = DispatchDisposition::UncertainObserved(Box::new(observed));
         }
     }
     error

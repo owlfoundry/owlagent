@@ -48,8 +48,9 @@ pub(crate) fn suspension_tail(
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use owlagent_core::BoxFuture;
 use owlagent_model::{
-    AdmittedGeneration, ContinuationRebindProof, GenerationBinding, ModelFuture, StreamAssembler,
+    AdmittedGeneration, ContinuationRebindProof, GenerationBinding, StreamAssembler,
     UsageWriterFence,
 };
 
@@ -88,6 +89,13 @@ impl RestoreRequest {
             deferred: None,
         }
     }
+
+    /// Attach fresh semantic input to this continuation.
+    #[must_use]
+    pub fn with_input(mut self, input: impl Into<RunInput>) -> Self {
+        self.input = Some(input.into());
+        self
+    }
 }
 
 /// Host-authenticated accepted input evidence newer than or already present in the cut.
@@ -122,13 +130,13 @@ pub trait RestoreAuthority: Send + Sync {
         identity: &'a RunIdentity,
         selection: &'a PublicationSelection,
         request: &'a RestoreRequest,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>>;
+    ) -> BoxFuture<'a, Result<(), SafeFailure>>;
 
     /// Reattach the original hold after fencing its prior writer.
     fn rebind<'a>(
         &'a self,
         _request: ContinuationBinding<'a>,
-    ) -> ModelFuture<'a, Result<ReattachedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<ReattachedGeneration, SafeFailure>> {
         Box::pin(async { Err(usage_resume_required()) })
     }
 }
@@ -145,7 +153,7 @@ pub(crate) async fn hydrate_input(run: &LiveRun, input: &mut RunInput) -> Result
 
 pub(crate) struct DetachedRestore {
     pub(crate) state: HarnessState,
-    pub(crate) patch_observations: Vec<crate::run::HarnessObservation>,
+    pub(crate) patch_observations: Vec<crate::run::RunObservation>,
     pub(crate) suspension: Option<Box<ProviderSuspension>>,
     pub(crate) routes: Option<SuspendedRoutes>,
     pub(crate) public_parts: BTreeMap<owlagent_model::PartId, bool>,
@@ -469,9 +477,9 @@ fn apply_compaction(
     run: &LiveRun,
     state: &mut HarnessState,
     request: &RestoreRequest,
-) -> Result<Vec<crate::run::HarnessObservation>, SafeFailure> {
+) -> Result<Vec<crate::run::RunObservation>, SafeFailure> {
     use super::PatchDisposition;
-    use crate::run::{HarnessObservation, PatchStatus, compaction};
+    use crate::run::{PatchStatus, RunObservation, compaction};
     let retained = state
         .context
         .as_ref()
@@ -505,7 +513,7 @@ fn apply_compaction(
             |current, staged, _| std::mem::swap(current, staged),
         )?
     };
-    let mut observations = vec![HarnessObservation::PatchDisposition {
+    let mut observations = vec![RunObservation::PatchDisposition {
         patch_id: patch.patch_id.clone(),
         disposition: PatchStatus::from(&disposition),
     }];

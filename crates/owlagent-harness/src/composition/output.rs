@@ -1,7 +1,8 @@
 use std::{any::Any, marker::PhantomData, sync::Arc};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{ErrorKind, SafeFailure};
-use owlagent_model::{ModelFuture, ToolSchemaSpec};
+use owlagent_model::ToolSchemaSpec;
 use serde_json::Value;
 
 use crate::failure;
@@ -58,7 +59,7 @@ impl AcceptedOutput {
     }
 }
 
-type Accept = dyn Fn(OutputCandidate) -> ModelFuture<'static, Result<AcceptedOutput, SafeFailure>>
+type Accept = dyn Fn(OutputCandidate) -> BoxFuture<'static, Result<AcceptedOutput, SafeFailure>>
     + Send
     + Sync;
 
@@ -161,7 +162,7 @@ impl<O: Any + Send + Sync> OutputContract<O> {
     pub fn with_async_validator(
         schema: OutputSchema,
         decode: impl Fn(OutputCandidate) -> Result<O, SafeFailure> + Send + Sync + 'static,
-        validate: impl for<'a> Fn(&'a O) -> ModelFuture<'a, Result<(), SafeFailure>>
+        validate: impl for<'a> Fn(&'a O) -> BoxFuture<'a, Result<(), SafeFailure>>
         + Send
         + Sync
         + 'static,

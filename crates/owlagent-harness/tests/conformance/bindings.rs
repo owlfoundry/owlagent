@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     ContributionKey, ModelAttemptId, ModelCallId, ResponseId, SafeFailure, UsageId, UsageRecordId,
 };
@@ -21,8 +22,8 @@ use owlagent_harness::{
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
-    GenerationBinding, GenerationLimits, Model, ModelFuture, ModelProfileOverride, ModelRoute,
-    ModelSelector, NewGenerationReason, ProviderCatalog, Support, testing::TestModel,
+    GenerationBinding, GenerationLimits, Model, ModelProfileOverride, ModelRoute, ModelSelector,
+    NewGenerationReason, ProviderCatalog, Support, testing::TestModel,
 };
 use owlagent_storage::{
     StoreError,
@@ -280,7 +281,8 @@ fn selected_routes_must_resolve_and_match_the_concrete_adapter_on_each_bind() {
             agent.definition(),
             with_model(
                 "catalog",
-                ModelBinding::new(model.clone(), EgressPolicy::LocalOnly).with_catalog(&catalog),
+                ModelBinding::new(model.clone(), EgressPolicy::LocalOnly)
+                    .with_provider_catalog(&catalog),
             ),
             RunOverrides {
                 model: model_selection,
@@ -383,7 +385,7 @@ fn resolved_profile_cannot_expand_the_concrete_adapter() {
     oversized.capabilities.context_limit = Some(401);
     let mut catalog = ProviderCatalog::default();
     catalog.insert(&oversized, []).unwrap();
-    let widened = bind(model_binding().with_catalog(&catalog));
+    let widened = bind(model_binding().with_provider_catalog(&catalog));
     assert_eq!(
         widened.err().unwrap().code,
         "model_adapter_profile_mismatch"
@@ -476,8 +478,8 @@ async fn scoped_resources_check_current_authority_even_with_an_earlier_binding()
     )
     .with_state_store(owner.clone(), store.clone())
     .with_state_store(sibling_id.clone(), store)
-    .with_input(owner, 17_u32)
-    .with_input(sibling_id, 22_u32);
+    .with_erased_capability_input(owner, 17_u32)
+    .with_erased_capability_input(sibling_id, 22_u32);
     let entered = TestRunContext::bind(
         agent.definition(),
         run_bindings,
@@ -508,7 +510,7 @@ impl GenerationAdmission for RotatingCheck {
     fn admit(
         &self,
         request: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         Box::pin(async move {
             if self.calls.fetch_add(1, SeqCst) > 0 {
                 self.route_authorized.store(false, SeqCst);
@@ -557,7 +559,7 @@ async fn generation_checks_requiredness_local_limits_and_live_route_even_after_a
     let agent = text_builder()
         .limits(budget.clone())
         .model_requirements(ModelRequirements {
-            require_model_call_check: true,
+            require_generation_admission: true,
             ..Default::default()
         })
         .build()
@@ -588,7 +590,7 @@ async fn generation_checks_requiredness_local_limits_and_live_route_even_after_a
         Arc::new(move |_, use_| !matches!(use_, RunUse::Model(_)) || route_authorized.load(SeqCst)),
         CancellationToken::new(),
     )
-    .with_model_call_check(check.clone());
+    .with_generation_admission(check.clone());
     let entered = TestRunContext::bind(
         agent.definition(),
         bound,

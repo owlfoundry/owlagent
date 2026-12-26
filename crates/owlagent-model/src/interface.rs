@@ -22,13 +22,13 @@ use crate::admission::admission_failure;
 use crate::{
     AdmissionGuard, BudgetDisposition, DispatchEvidence, FinishReason, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
-    GenerationPath, Metadata, ModelCapabilities, ModelProfile, NativeEffectEvidence, PartDelta,
-    PartId, PartKind, PartValue, PreDispatchReuseProof, PreparedModelRequest, ProviderEvent,
-    ProviderSuspension, StreamAssembler, Support, failure,
+    GenerationPath, ModelCapabilities, ModelProfile, NativeEffectEvidence, PartDelta, PartId,
+    PartKind, PartValue, PreDispatchReuseProof, PreparedModelRequest, ProviderEvent,
+    ProviderMetadataUpdate, ProviderSuspension, StreamAssembler, Support, failure,
     stream::{ModelStreamEvent, ReplayBytes, protocol},
 };
 
-pub type ModelFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type ModelFuture<'a, T> = owlagent_core::BoxFuture<'a, T>;
 pub type ProviderEventStream = Pin<Box<dyn Stream<Item = ProviderEvent> + Send + 'static>>;
 pub type ReuseAuthorization = dyn FnOnce(&GenerationBinding) -> bool + Send;
 
@@ -225,7 +225,7 @@ pub struct DispatchStream {
     pub provider_response_id: Option<String>,
     pub eof_is_success: bool,
     /// Observations already read during establishment, retained even when the stream is dropped.
-    pub initial_metadata: Metadata,
+    pub initial_metadata: ProviderMetadataUpdate,
     pub initial_usage: Option<UsageUpdate>,
     pub initial_native_effects: Vec<NativeEffectEvidence>,
     pub(crate) on_complete: Option<Box<dyn FnOnce() + Send>>,
@@ -243,7 +243,7 @@ impl DispatchStream {
             served_id: None,
             provider_response_id: None,
             eof_is_success: false,
-            initial_metadata: Metadata::default(),
+            initial_metadata: ProviderMetadataUpdate::default(),
             initial_usage: None,
             initial_native_effects: Vec::new(),
             on_complete: None,
@@ -255,7 +255,7 @@ impl DispatchStream {
 pub struct DispatchError {
     pub cause: Option<PrimaryFailureCause>,
     pub failure: Box<SafeFailure>,
-    pub disposition: DispatchFailure,
+    pub disposition: DispatchDisposition,
 }
 
 /// Adapter evidence about the primary failure. This carries no provider text and does not
@@ -335,7 +335,7 @@ impl PrimaryFailureKind {
 
 impl DispatchError {
     #[must_use]
-    pub fn new(failure: SafeFailure, disposition: DispatchFailure) -> Self {
+    pub fn new(failure: SafeFailure, disposition: DispatchDisposition) -> Self {
         Self {
             cause: PrimaryFailureCause::from_safe_code(&failure),
             failure: Box::new(failure),
@@ -353,7 +353,7 @@ impl DispatchError {
 /// Valid provider observations from an unsuccessful dispatch, independent of retry eligibility.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DispatchObservation {
-    pub metadata: Metadata,
+    pub metadata: ProviderMetadataUpdate,
     pub usage: Option<UsageUpdate>,
     pub native_effects: Vec<NativeEffectEvidence>,
 }
@@ -378,7 +378,7 @@ impl DispatchObservation {
 
 /// Positive evidence for establishment failure. A generic timeout or lost ACK is `Uncertain`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DispatchFailure {
+pub enum DispatchDisposition {
     NeverStarted,
     /// The adapter proved never-started, request replayability and retry eligibility.
     ReplayableNeverStarted,
@@ -623,14 +623,14 @@ where
         Ok(stream) => stream,
         Err(error) => {
             match &error.disposition {
-                DispatchFailure::Uncertain | DispatchFailure::UncertainObserved(_) => {
+                DispatchDisposition::Uncertain | DispatchDisposition::UncertainObserved(_) => {
                     guard.dispatch_possible();
                 }
                 _ => guard.proved_not_dispatched(),
             }
             let rejection = match error.disposition {
-                DispatchFailure::Rejected(rejection) => Some(rejection),
-                DispatchFailure::ReplayableUnavailable => Some(Rejection::Availability),
+                DispatchDisposition::Rejected(rejection) => Some(rejection),
+                DispatchDisposition::ReplayableUnavailable => Some(Rejection::Availability),
                 _ => None,
             };
             let cause = error
@@ -639,8 +639,8 @@ where
             if first_dispatch
                 && matches!(
                     error.disposition,
-                    DispatchFailure::ReplayableNeverStarted
-                        | DispatchFailure::ReplayableUnavailable
+                    DispatchDisposition::ReplayableNeverStarted
+                        | DispatchDisposition::ReplayableUnavailable
                 )
                 && guard.evidence().dispatch == DispatchEvidence::NotDispatched
                 && !cancel.is_cancelled()
@@ -654,7 +654,7 @@ where
                     rejection,
                 });
             }
-            if let DispatchFailure::UncertainObserved(observed) = error.disposition {
+            if let DispatchDisposition::UncertainObserved(observed) = error.disposition {
                 let metadata = sanitized_metadata(observed.metadata);
                 guard.observe_metadata(
                     metadata.served_id,
@@ -675,7 +675,7 @@ where
         }
     };
     guard.dispatched();
-    let initial_metadata = sanitized_metadata(Metadata {
+    let initial_metadata = sanitized_metadata(ProviderMetadataUpdate {
         served_id: opened.initial_metadata.served_id.or(opened.served_id),
         provider_response_id: opened
             .initial_metadata
@@ -773,7 +773,7 @@ pub(crate) async fn admit_new(
     Ok(permit.into_guard())
 }
 
-pub(crate) fn sanitized_metadata(mut metadata: Metadata) -> Metadata {
+pub(crate) fn sanitized_metadata(mut metadata: ProviderMetadataUpdate) -> ProviderMetadataUpdate {
     fn valid(value: &str) -> bool {
         !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
     }
@@ -1121,10 +1121,10 @@ impl ModelStream {
 
     fn observe_frame(
         &mut self,
-        update: Metadata,
+        update: ProviderMetadataUpdate,
         usage: Option<&UsageUpdate>,
         native_effects: Vec<NativeEffectEvidence>,
-    ) -> Result<Metadata, SafeFailure> {
+    ) -> Result<ProviderMetadataUpdate, SafeFailure> {
         self.guard
             .as_mut()
             .expect("live guard")
@@ -1136,7 +1136,7 @@ impl ModelStream {
         Ok(update)
     }
 
-    fn observe_metadata(&mut self, update: Metadata) -> Metadata {
+    fn observe_metadata(&mut self, update: ProviderMetadataUpdate) -> ProviderMetadataUpdate {
         let update = sanitized_metadata(update);
         let guard = self.guard.as_mut().expect("live guard");
         guard.observe_metadata(

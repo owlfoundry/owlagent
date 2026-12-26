@@ -1,7 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::OperationId;
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 
 use crate::{checkpoint::PortableState, run::EgressPolicy};
@@ -257,14 +258,14 @@ pub trait EnvironmentSource: Send + Sync {
         &self,
         restored: Option<PortableState>,
         cancellation: CancellationToken,
-    ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>>;
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>>;
 }
 
 pub trait EnvironmentConnector: Send + Sync {
     fn open(
         self: Box<Self>,
         cancellation: CancellationToken,
-    ) -> ModelFuture<'static, Result<Box<dyn EnvironmentExecution>>>;
+    ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>>;
 }
 
 #[derive(Clone, Debug)]
@@ -323,7 +324,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _request: FileRequest,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<FileResponse>> {
+    ) -> BoxFuture<'_, Result<FileResponse>> {
         unsupported()
     }
 
@@ -331,7 +332,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _request: ShellRequest,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         unsupported()
     }
 
@@ -339,7 +340,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _request: ProcessControl,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         unsupported()
     }
 
@@ -348,7 +349,7 @@ pub trait EnvironmentExecution: Send + Sync {
         request: FileRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<FileResponse>> {
+    ) -> BoxFuture<'a, Result<FileResponse>> {
         Box::pin(async move {
             check_effect(&cancel, effect.authorized)?;
             self.files(request, cancel).await
@@ -363,7 +364,7 @@ pub trait EnvironmentExecution: Send + Sync {
         cancel: CancellationToken,
         operation: &'a OperationId,
         authorized: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> ModelFuture<'a, Result<FileResponse>> {
+    ) -> BoxFuture<'a, Result<FileResponse>> {
         Box::pin(async move {
             self.files_for(
                 request,
@@ -382,7 +383,7 @@ pub trait EnvironmentExecution: Send + Sync {
         request: ShellRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<ProcessResult>> {
+    ) -> BoxFuture<'a, Result<ProcessResult>> {
         Box::pin(async move {
             check_effect(&cancel, effect.authorized)?;
             self.shell(request, cancel).await
@@ -394,7 +395,7 @@ pub trait EnvironmentExecution: Send + Sync {
         request: ProcessControl,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<ProcessResult>> {
+    ) -> BoxFuture<'a, Result<ProcessResult>> {
         Box::pin(async move {
             check_effect(&cancel, effect.authorized)?;
             self.process(request, cancel).await
@@ -405,7 +406,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _limit: usize,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<Vec<DiscoveredProcess>>> {
+    ) -> BoxFuture<'_, Result<Vec<DiscoveredProcess>>> {
         unsupported()
     }
 
@@ -413,7 +414,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _request: PortRequest,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<PortObservation>> {
+    ) -> BoxFuture<'_, Result<PortObservation>> {
         unsupported()
     }
 
@@ -421,7 +422,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _request: PortRequest,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<PortObservation>> {
+    ) -> BoxFuture<'_, Result<PortObservation>> {
         unsupported()
     }
 
@@ -429,7 +430,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _request: super::AccessibilityRequest,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<serde_json::Value>> {
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
         unsupported()
     }
 
@@ -439,14 +440,14 @@ pub trait EnvironmentExecution: Send + Sync {
         _operation: &'a OperationId,
         _permit: super::desktop::InputPermit,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<super::AccessibilityMutationResult>> {
+    ) -> BoxFuture<'a, Result<super::AccessibilityMutationResult>> {
         unsupported()
     }
 
     fn describe_computer(
         &self,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<super::desktop::ComputerDescription>> {
+    ) -> BoxFuture<'_, Result<super::desktop::ComputerDescription>> {
         unsupported()
     }
 
@@ -455,7 +456,7 @@ pub trait EnvironmentExecution: Send + Sync {
         _target_id: Option<&'a str>,
         _max_dimension: u16,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<super::desktop::ObservedComputer>> {
+    ) -> BoxFuture<'a, Result<super::desktop::ObservedComputer>> {
         unsupported()
     }
 
@@ -465,7 +466,7 @@ pub trait EnvironmentExecution: Send + Sync {
         _region: super::desktop::Region,
         _max_dimension: u16,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<super::desktop::ComputerImage>> {
+    ) -> BoxFuture<'a, Result<super::desktop::ComputerImage>> {
         unsupported()
     }
 
@@ -477,7 +478,7 @@ pub trait EnvironmentExecution: Send + Sync {
         _operation: &'a OperationId,
         _permit: super::desktop::InputPermit,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<super::desktop::ComputerActionResult>> {
+    ) -> BoxFuture<'a, Result<super::desktop::ComputerActionResult>> {
         unsupported()
     }
 
@@ -485,7 +486,7 @@ pub trait EnvironmentExecution: Send + Sync {
         &self,
         _max_bytes: usize,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<super::desktop::ClipboardRead>> {
+    ) -> BoxFuture<'_, Result<super::desktop::ClipboardRead>> {
         unsupported()
     }
 
@@ -495,7 +496,7 @@ pub trait EnvironmentExecution: Send + Sync {
         _operation: &'a OperationId,
         _permit: super::desktop::InputPermit,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<super::desktop::ComputerActionResult>> {
+    ) -> BoxFuture<'a, Result<super::desktop::ComputerActionResult>> {
         unsupported()
     }
 
@@ -505,16 +506,16 @@ pub trait EnvironmentExecution: Send + Sync {
         _display: &'a str,
         _capture: super::desktop::ScreenCapture,
         _cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<Box<dyn super::desktop::ScreenStream>>> {
+    ) -> BoxFuture<'a, Result<Box<dyn super::desktop::ScreenStream>>> {
         unsupported()
     }
 
     /// Retire access and finish owned cleanup, without destroying a Host-managed target.
-    fn close(&self) -> ModelFuture<'_, Result<()>> {
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
 }
 
-fn unsupported<T>() -> ModelFuture<'static, Result<T>> {
+fn unsupported<T>() -> BoxFuture<'static, Result<T>> {
     Box::pin(async { Err(EnvironmentError::Unsupported) })
 }

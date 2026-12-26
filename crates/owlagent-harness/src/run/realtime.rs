@@ -8,6 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BytesValue, CallArguments, CallDisposition, CallKey, Content, EffectDisposition, ErrorKind,
     MediaSource, Message, RequestPart, ResponseId, ResponsePart, SafeFailure, ToolCallPart,
@@ -16,10 +17,9 @@ use owlagent_core::{
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
-    ModelFuture, NewGenerationReason, ResponseCandidate, StreamMetadata, ToolKind, ToolSchemaSpec,
-    Transport,
+    NewGenerationReason, ResponseCandidate, StreamMetadata, ToolKind, ToolSchemaSpec, Transport,
     realtime::{
-        CodexLiveModel, InputReceipt, LiveCall, OutputMode, OutputPart, Playback, RealtimeBinding,
+        InputReceipt, LiveCall, OpenAiRealtime, OutputMode, OutputPart, Playback, RealtimeBinding,
         RealtimeClose, RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput,
         RealtimeResultImage, RealtimeSession, RealtimeToolResult, ResponseEnd, ResponseOutcome,
         ResultDelivery,
@@ -30,9 +30,8 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    AttemptFacts, ContextData, EnteredRun, HarnessObservation, HarnessRunEvent, HarnessRunResult,
-    HarnessRunStream, ModelRequestFacts, ModelResponseFacts, RunDisposition, StepFacts,
-    StreamTruncated,
+    AttemptFacts, ContextData, EnteredRun, ModelRequestFacts, ModelResponseFacts, RunDisposition,
+    RunEvent, RunObservation, RunResult, RunStream, StepFacts, StreamTruncated,
     bindings::{
         AdmissionState, GateExpectation, GenerationGate, LiveRun, check_running, interrupted,
     },
@@ -177,12 +176,12 @@ pub enum LiveOutput {
 /// Poll this stream while issuing input through its separate handle. The Run result uses
 /// the ordinary terminal boundary; live media is not the Agent's typed business output.
 pub struct LiveSession<O> {
-    stream: HarnessRunStream<O>,
+    stream: RunStream<O>,
     handle: LiveHandle,
 }
 
 impl<O> LiveSession<O> {
-    pub(crate) fn new(stream: HarnessRunStream<O>, handle: LiveHandle) -> Self {
+    pub(crate) fn new(stream: RunStream<O>, handle: LiveHandle) -> Self {
         Self { stream, handle }
     }
 
@@ -203,9 +202,9 @@ impl<O> LiveSession<O> {
 
     /// # Errors
     /// The stream closed without a terminal result.
-    pub async fn collect(mut self) -> Result<HarnessRunResult<O>, StreamTruncated> {
+    pub async fn collect(mut self) -> Result<RunResult<O>, StreamTruncated> {
         while let Some(event) = self.next().await {
-            if let HarnessRunEvent::Result(event) = event {
+            if let RunEvent::Result(event) = event {
                 return Ok(event.result);
             }
         }
@@ -214,7 +213,7 @@ impl<O> LiveSession<O> {
 }
 
 impl<O> Stream for LiveSession<O> {
-    type Item = HarnessRunEvent<O>;
+    type Item = RunEvent<O>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.get_mut().stream).poll_next(cx)
@@ -387,7 +386,7 @@ impl LiveControl {
 }
 
 pub(crate) struct LiveStart {
-    model: Arc<CodexLiveModel>,
+    model: Arc<OpenAiRealtime>,
     requests: mpsc::Receiver<Generate>,
     control: Arc<LiveControl>,
     connected: watch::Sender<Option<Connection>>,
@@ -396,7 +395,7 @@ pub(crate) struct LiveStart {
 
 impl LiveStart {
     pub(crate) fn new(
-        model: Arc<CodexLiveModel>,
+        model: Arc<OpenAiRealtime>,
         desktop: Option<LiveDesktopConfig>,
     ) -> (Self, LiveHandle) {
         let (request, requests) = mpsc::channel(1);
@@ -450,7 +449,7 @@ impl GenerationAdmission for LiveAdmission {
     fn admit(
         &self,
         request: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         Box::pin(async move {
             let reserved = self
                 .next
@@ -532,7 +531,7 @@ impl RunDriver {
         &'a mut self,
         entered: &'a mut EnteredRun,
         mut start: LiveStart,
-    ) -> ModelFuture<'a, Result<Option<AcceptedOutput>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Option<AcceptedOutput>, SafeFailure>> {
         Box::pin(async move {
             let live = entered.live().clone();
             let profile = start.model.profile();
@@ -897,7 +896,7 @@ impl RunDriver {
         let desktop = start.control.desktop.clone();
         let live = entered.live().clone();
         let environment = desktop_environment(&live);
-        let mut frame_write: Option<ModelFuture<'static, ()>> = None;
+        let mut frame_write: Option<BoxFuture<'static, ()>> = None;
         let LiveRounds { first, active } = rounds;
         loop {
             let steering = active
@@ -956,7 +955,7 @@ impl RunDriver {
                     Some(event) => if let Some(active) = active.as_mut() && !active.current.fence.is_cancelled()
                         && let Some(output) = active.observe(event)
                     {
-                        self.emit(HarnessObservation::LiveOutput(output), true).await;
+                        self.emit(RunObservation::LiveOutput(output), true).await;
                     },
                     None => {
                         start.control.close();
@@ -1106,7 +1105,7 @@ impl RunDriver {
         {
             Ok(call_id) => {
                 self.emit(
-                    HarnessObservation::ModelRequest {
+                    RunObservation::ModelRequest {
                         attempt: binding.attempt.clone(),
                         call_id,
                         transport: Some(Transport::WebSocket),
@@ -1236,7 +1235,7 @@ impl RunDriver {
             .await;
         if accepted.is_err() {
             self.emit(
-                HarnessObservation::ModelResponse {
+                RunObservation::ModelResponse {
                     response: candidate.id.clone(),
                     accepted: false,
                 },
@@ -1261,7 +1260,7 @@ impl RunDriver {
             self.emit_memory().await;
         }
         self.emit(
-            HarnessObservation::ModelResponse {
+            RunObservation::ModelResponse {
                 response: candidate.id.clone(),
                 accepted: true,
             },
@@ -1615,7 +1614,7 @@ pub(super) fn validate_overlay(
         .realtime_desktop
         .clone()
         .ok_or_else(|| desktop_failure(DesktopError::Denied))?;
-    let tool = Tool::<()>::standalone(
+    let tool = Tool::<()>::raw_standalone(
         target.candidate.tool.declaration.clone(),
         decode_overlay,
         None,

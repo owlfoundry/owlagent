@@ -206,7 +206,7 @@ impl PriceCacheBuilder {
 impl PriceCache {
     /// Use the public raw GitHub v3 feed, one-hour freshness, and one-minute failure backoff.
     #[must_use]
-    pub fn github() -> PriceCacheBuilder {
+    pub fn builder() -> PriceCacheBuilder {
         PriceCacheBuilder {
             source: None,
             ttl: DEFAULT_REFRESH_TTL,

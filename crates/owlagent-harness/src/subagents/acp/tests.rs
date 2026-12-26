@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::ThreadId;
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -182,7 +183,7 @@ struct Approvals {
 
 #[cfg(unix)]
 impl PromptCallbacks for Approvals {
-    fn permission(&self, _callback: Callback) -> ModelFuture<'_, Option<String>> {
+    fn permission(&self, _callback: Callback) -> BoxFuture<'_, Option<String>> {
         Box::pin(async {
             self.entered.fetch_add(1, Ordering::SeqCst);
             self.notify.notify_one();
@@ -191,7 +192,7 @@ impl PromptCallbacks for Approvals {
         })
     }
 
-    fn dispatch(&self, _: Callback) -> ModelFuture<'_, Result<Value, CallbackError>> {
+    fn dispatch(&self, _: Callback) -> BoxFuture<'_, Result<Value, CallbackError>> {
         Box::pin(async { panic!("late callbacks cannot dispatch") })
     }
 }
@@ -278,11 +279,11 @@ struct NextRead;
 
 #[cfg(unix)]
 impl PromptCallbacks for NextRead {
-    fn permission(&self, _: Callback) -> ModelFuture<'_, Option<String>> {
+    fn permission(&self, _: Callback) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
     }
 
-    fn dispatch(&self, callback: Callback) -> ModelFuture<'_, Result<Value, CallbackError>> {
+    fn dispatch(&self, callback: Callback) -> BoxFuture<'_, Result<Value, CallbackError>> {
         Box::pin(async move {
             assert_eq!(callback.request_id, "standard");
             assert_eq!(callback.params["path"], "/next");
@@ -345,7 +346,7 @@ async fn cancelled_turn_without_boundary_retires_before_writing_another_prompt()
 
 struct NoDispatch;
 impl ToolDispatcher for NoDispatch {
-    fn dispatch(&self, _: DispatchTool) -> ModelFuture<'_, Result<Value, CallbackError>> {
+    fn dispatch(&self, _: DispatchTool) -> BoxFuture<'_, Result<Value, CallbackError>> {
         panic!("unadmitted route dispatched")
     }
 }
@@ -405,7 +406,7 @@ struct TerminalHost {
 }
 
 impl environment::EnvironmentHost for TerminalHost {
-    fn permission(&self, _: Callback) -> ModelFuture<'_, Option<String>> {
+    fn permission(&self, _: Callback) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
     }
 
@@ -439,7 +440,7 @@ impl environment::EnvironmentHost for TerminalHost {
     fn authorize<'a>(
         &'a self,
         authorization: environment::Authorization<'a>,
-    ) -> ModelFuture<'a, Option<environment::Permit>> {
+    ) -> BoxFuture<'a, Option<environment::Permit>> {
         Box::pin(async move {
             if authorization.callback.method == "terminal/wait_for_exit"
                 && let Some(milliseconds) = authorization.operands["parameters"]["wait_ms"].as_u64()
@@ -465,7 +466,7 @@ impl environment::EnvironmentHost for TerminalHost {
         &self,
         _: owlagent_core::OperationId,
         disposition: owlagent_core::EffectDisposition,
-    ) -> ModelFuture<'_, ()> {
+    ) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             assert!(matches!(
                 disposition,
@@ -521,13 +522,13 @@ fn terminal_callback(scope: &CallbackScope, method: &str, params: Value) -> Call
 #[cfg(unix)]
 #[tokio::test]
 async fn long_terminal_pages_both_streams_and_waits_for_incomplete_utf8() {
-    use crate::environment::direct_local::{DirectLocal, NativeShell};
+    use crate::environment::direct_local::{LocalEnvironmentSource, NativeShell};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let root_str = root.to_str().unwrap();
     let source = Arc::new(
-        DirectLocal::new(
+        LocalEnvironmentSource::new(
             root_str,
             root_str,
             Some(NativeShell {
@@ -624,7 +625,7 @@ impl EnvironmentSource for SettledTerminal {
         &self,
         _: Option<PortableState>,
         _: CancellationToken,
-    ) -> ModelFuture<'_, crate::environment::Result<Box<dyn EnvironmentConnector>>> {
+    ) -> BoxFuture<'_, crate::environment::Result<Box<dyn EnvironmentConnector>>> {
         Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn EnvironmentConnector>) })
     }
 }
@@ -633,7 +634,7 @@ impl EnvironmentConnector for SettledTerminal {
     fn open(
         self: Box<Self>,
         _: CancellationToken,
-    ) -> ModelFuture<'static, crate::environment::Result<Box<dyn EnvironmentExecution>>> {
+    ) -> BoxFuture<'static, crate::environment::Result<Box<dyn EnvironmentExecution>>> {
         Box::pin(async move { Ok(self as Box<dyn EnvironmentExecution>) })
     }
 }
@@ -688,7 +689,7 @@ impl EnvironmentExecution for SettledTerminal {
         &self,
         request: ShellRequest,
         _: CancellationToken,
-    ) -> ModelFuture<'_, crate::environment::Result<ProcessResult>> {
+    ) -> BoxFuture<'_, crate::environment::Result<ProcessResult>> {
         let pages = self
             .truncated
             .then(|| [eof_page("out", 0, 8), eof_page("err", 0, 3)]);
@@ -699,7 +700,7 @@ impl EnvironmentExecution for SettledTerminal {
         &self,
         control: ProcessControl,
         _: CancellationToken,
-    ) -> ModelFuture<'_, crate::environment::Result<ProcessResult>> {
+    ) -> BoxFuture<'_, crate::environment::Result<ProcessResult>> {
         let pages = match control.operation {
             ProcessOperation::Wait {
                 stdout_offset,

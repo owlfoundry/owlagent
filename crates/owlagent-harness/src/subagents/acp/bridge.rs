@@ -6,7 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_core::BoxFuture;
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -121,7 +122,7 @@ impl DispatchTool {
 /// Recheck live authority, decode and validate arguments, and run permission and
 /// effect gates before dispatch. `approval unavailable` must deny, never suspend.
 pub trait ToolDispatcher: Send + Sync {
-    fn dispatch(&self, tool: DispatchTool) -> ModelFuture<'_, Result<Value, CallbackError>>;
+    fn dispatch(&self, tool: DispatchTool) -> BoxFuture<'_, Result<Value, CallbackError>>;
 }
 
 struct ResolvedTool {

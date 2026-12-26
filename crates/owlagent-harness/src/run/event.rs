@@ -23,11 +23,17 @@ impl RunInput {
     /// Start a fresh text invocation with a unique local input key.
     #[must_use]
     pub fn text(text: impl Into<String>) -> Self {
-        Self::keyed(
-            "local",
-            uuid::Uuid::new_v4().to_string(),
-            vec![Content::Text(text.into())],
-        )
+        Self::keyed_text("local", uuid::Uuid::new_v4().to_string(), text)
+    }
+
+    /// Create text input with a stable source and ID for Host-side deduplication.
+    #[must_use]
+    pub fn keyed_text(
+        source: impl Into<String>,
+        id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self::keyed(source, id, vec![Content::Text(text.into())])
     }
 
     /// Preserve the caller's stable source and ID for Host-side deduplication.
@@ -146,13 +152,13 @@ impl From<&owlagent_core::CallReply> for PublicReply {
 /// Safe observations. Canonical replay parts and provider payload metadata stay in the driver.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum HarnessObservation {
+pub enum RunObservation {
     RunStarted,
     /// Child observations have their own header while the enclosing event is sequenced by the root.
     Child {
         parent_run: RunId,
         header: EventHeader,
-        observation: Box<HarnessObservation>,
+        observation: Box<RunObservation>,
     },
     ChildStarted {
         name: String,
@@ -294,27 +300,27 @@ impl From<&crate::checkpoint::PatchDisposition> for PatchStatus {
     }
 }
 
-pub enum HarnessRunEvent<O> {
+pub enum RunEvent<O> {
     Observation {
         header: EventHeader,
-        observation: HarnessObservation,
+        observation: RunObservation,
     },
-    Result(Box<HarnessRunResultEvent<O>>),
+    Result(Box<RunResultEvent<O>>),
 }
 
-pub struct HarnessRunResultEvent<O> {
+pub struct RunResultEvent<O> {
     pub header: EventHeader,
-    pub result: HarnessRunResult<O>,
+    pub result: RunResult<O>,
 }
 
-pub struct HarnessRunResult<O> {
+pub struct RunResult<O> {
     pub outcome: RunOutcome,
     pub output: Option<O>,
     pub public_view: Option<serde_json::Value>,
-    pub history: CanonicalHistory,
+    pub public_history: CanonicalHistory,
     pub usage: BudgetUsage,
     pub usage_snapshot: UsageSnapshot,
-    pub pending: PendingUsage,
+    pub pending_usage: PendingUsage,
     pub execution_obligations: Vec<crate::tools::ExecutionObligation>,
     pub checkpoint: crate::checkpoint::CheckpointHandle,
     pub steering: crate::steering::SteeringHandle,
@@ -333,7 +339,7 @@ pub enum RunResultView<'a, O> {
     Cancelled,
 }
 
-impl<O> HarnessRunResult<O> {
+impl<O> RunResult<O> {
     #[must_use]
     pub fn view(&self) -> RunResultView<'_, O> {
         match self.outcome.disposition() {
@@ -350,27 +356,27 @@ impl<O> HarnessRunResult<O> {
     /// Extract a completed business value. A completed live session can have no output.
     /// # Errors
     /// Returns the full terminal result when it did not produce a completed business value.
-    pub fn into_output(mut self) -> Result<O, RunIncomplete<O>> {
+    pub fn into_output(mut self) -> Result<O, IntoOutputError<O>> {
         if matches!(self.outcome.disposition(), RunDisposition::Completed)
             && let Some(output) = self.output.take()
         {
             return Ok(output);
         }
-        Err(RunIncomplete(Box::new(self)))
+        Err(IntoOutputError(Box::new(self)))
     }
 }
 
 /// A settled Run that did not return a completed business value.
-pub struct RunIncomplete<O>(Box<HarnessRunResult<O>>);
+pub struct IntoOutputError<O>(Box<RunResult<O>>);
 
-impl<O> RunIncomplete<O> {
+impl<O> IntoOutputError<O> {
     #[must_use]
-    pub fn result(&self) -> &HarnessRunResult<O> {
+    pub fn result(&self) -> &RunResult<O> {
         &self.0
     }
 
     #[must_use]
-    pub fn into_result(self) -> HarnessRunResult<O> {
+    pub fn into_result(self) -> RunResult<O> {
         *self.0
     }
 
@@ -383,15 +389,15 @@ impl<O> RunIncomplete<O> {
     }
 }
 
-impl<O> std::fmt::Debug for RunIncomplete<O> {
+impl<O> std::fmt::Debug for IntoOutputError<O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RunIncomplete")
+        f.debug_struct("IntoOutputError")
             .field("disposition", self.0.outcome.disposition())
             .finish_non_exhaustive()
     }
 }
 
-impl<O> std::fmt::Display for RunIncomplete<O> {
+impl<O> std::fmt::Display for IntoOutputError<O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0.view() {
             RunResultView::Completed(_) => {
@@ -405,8 +411,25 @@ impl<O> std::fmt::Display for RunIncomplete<O> {
     }
 }
 
-impl<O> std::error::Error for RunIncomplete<O> {
+impl<O> std::error::Error for IntoOutputError<O> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.failure().map(|error| error as _)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyed_text_preserves_caller_identity_and_content() {
+        let input = RunInput::keyed_text("web", "message-1", "hello");
+        assert_eq!(
+            input,
+            RunInput::keyed("web", "message-1", vec![Content::Text("hello".into())])
+        );
+        let local = RunInput::text("hello");
+        assert_eq!(local.key.source, InputSource::new("local"));
+        assert_ne!(RunInput::text("hello").key, local.key);
     }
 }

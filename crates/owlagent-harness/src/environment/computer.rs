@@ -7,10 +7,11 @@ use std::{
     time::Duration,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     BytesValue, Content, EffectDisposition, ErrorKind, MediaSource, OperationId, SafeFailure,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -33,12 +34,12 @@ use super::{
 };
 
 /// Explicit opt-in for Computer tools on configured mounts. This does not grant mount access.
-pub struct ComputerTools {
+pub struct ComputerCapability {
     id: CapabilityId,
     coordinates: CoordinateSpace,
 }
 
-impl Default for ComputerTools {
+impl Default for ComputerCapability {
     fn default() -> Self {
         Self {
             id: CapabilityId::new("computer"),
@@ -47,7 +48,7 @@ impl Default for ComputerTools {
     }
 }
 
-impl ComputerTools {
+impl ComputerCapability {
     #[must_use]
     pub const fn with_coordinate_space(mut self, coordinates: CoordinateSpace) -> Self {
         self.coordinates = coordinates;
@@ -55,7 +56,7 @@ impl ComputerTools {
     }
 }
 
-impl Capability for ComputerTools {
+impl Capability for ComputerCapability {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
@@ -71,7 +72,7 @@ impl Capability for ComputerTools {
         &'a self,
         context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, std::result::Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, std::result::Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             let Some(environment) = context.environment() else {
                 return Ok(Vec::new());

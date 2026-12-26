@@ -369,12 +369,12 @@ fn deserialize_ceiling<'de, D: Deserializer<'de>>(
 /// Immutable revision and exact Host rules.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PricingCatalog {
+pub struct HostTariffCatalog {
     revision: String,
     rules: Vec<PricingRuleFamily>,
 }
 
-impl PricingCatalog {
+impl HostTariffCatalog {
     #[must_use]
     pub fn new(revision: String, rules: Vec<PricingRuleFamily>) -> Self {
         Self { revision, rules }
@@ -424,7 +424,7 @@ pub trait CostCatalogSource: Send + Sync + fmt::Debug {
     fn current_catalog(&self) -> std::sync::Arc<dyn CostCatalog>;
 }
 
-impl CostCatalog for PricingCatalog {
+impl CostCatalog for HostTariffCatalog {
     fn revision(&self) -> &str {
         self.revision()
     }
@@ -491,7 +491,7 @@ pub enum ModelCostQuote {
 
 /// Selects one tariff and partitions normalized usage once, without changing accounting evidence.
 #[must_use]
-pub fn evaluate_cost(catalog: &PricingCatalog, input: &ModelCostInput) -> ModelCostQuote {
+pub fn evaluate_cost(catalog: &HostTariffCatalog, input: &ModelCostInput) -> ModelCostQuote {
     evaluate_cost_rules(catalog.rules(), catalog.revision(), input)
 }
 

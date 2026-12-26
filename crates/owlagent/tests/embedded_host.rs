@@ -5,8 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent::BoxFuture;
 use owlagent::{
-    Agent, CancellationToken, LocalHost, Model, ModelBinding, RunInput, Tool, ToolCallContext,
+    Agent, CancellationToken, EmbeddedHost, Model, ModelBinding, RunInput, Tool, ToolCallContext,
     Toolset,
     core::{CallDisposition, Content, Message, ProviderOrigin, RequestPart},
     harness::{
@@ -16,8 +17,8 @@ use owlagent::{
     },
     model::{
         DispatchStream, EstablishError, FinishReason, GenerationAdmission, ModelCapabilities,
-        ModelFuture, ModelProfile, ModelRoute, ModelStream, ModelStreamRequest, PartKind,
-        PartValue, ProviderEvent, Support, Transport, establish,
+        ModelProfile, ModelRoute, ModelStream, ModelStreamRequest, PartKind, PartValue,
+        ProviderEvent, Support, Transport, establish,
     },
 };
 use schemars::JsonSchema;
@@ -91,7 +92,7 @@ impl Model for Script {
         request: ModelStreamRequest,
         admission: &'a dyn GenerationAdmission,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ModelStream, EstablishError>> {
+    ) -> BoxFuture<'a, Result<ModelStream, EstablishError>> {
         Box::pin(establish(
             &self.profile,
             request,
@@ -223,7 +224,7 @@ async fn embedded_typed_tools_get_distinct_effect_identity_for_concurrent_equal_
             },
             ..RunOverrides::default()
         })
-        .embedded(LocalHost::new(script.binding()))
+        .embedded(EmbeddedHost::new(script.binding()))
         .await
         .unwrap();
     assert!(matches!(result.view(), RunResultView::Completed(Some(_))));
@@ -245,7 +246,7 @@ async fn embedded_typed_tools_get_distinct_effect_identity_for_concurrent_equal_
 #[tokio::test]
 async fn embedded_host_hides_external_tools_and_does_not_admit_forged_calls() {
     let agent = Agent::builder("restricted")
-        .tool_text0("ping", "Ping", || async { "pong" })
+        .tool_no_args("ping", "Ping", || async { "pong" })
         .tool(Tool::external(
             ToolDeclaration::new("outside", json!({"type":"object"})),
             ExternalContract::new("outside-v1", json!({"type":"object"}), Ok, |_, _| {
@@ -253,7 +254,7 @@ async fn embedded_host_hides_external_tools_and_does_not_admit_forged_calls() {
             }),
             ExternalDelivery::Blocking,
         ))
-        .output_public_json::<Answer>()
+        .output_json_public::<Answer>()
         .build()
         .unwrap();
     let mut script = Script::new(json!({"count": 0, "private": "explicitly-public"}));
@@ -328,6 +329,6 @@ async fn schema_validation_precedes_deserialization_and_terminal_failure_retains
     ));
     let original = incomplete.into_result();
     assert_eq!(original.usage.requests, 1);
-    assert_ne!(original.history.messages, []);
+    assert_ne!(original.public_history.messages, []);
     assert_eq!(original.execution_obligations, []);
 }
