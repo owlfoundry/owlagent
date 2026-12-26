@@ -761,10 +761,10 @@ fn input(key: &str) -> crate::RunInput {
 )]
 async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresses() {
     use crate::{
-        HarnessBuilder, HarnessRunEvent,
+        AgentBuilder, HarnessRunEvent,
         capability::browser::BrowserUseCapability,
         composition::{ModelCostPolicy, OutputContract},
-        run::{BrowserHumanControlPhase, HarnessObservation, RunOverrides},
+        run::{BrowserHumanControlPhase, HarnessObservation},
         steering::{HandoffAction, HandoffMode, SteeringAdmission, SteeringOptions},
         testing::{TestExecution, TestHost},
         tools::{PermissionMode, ToolPermissions},
@@ -801,23 +801,18 @@ async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresse
     let host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), true);
     let catalog_bindings = host.bindings().0.with_browsers(catalog);
     let ordering = catalog_bindings.execution.ordering.clone().unwrap();
-    let agent = HarnessBuilder::new("browser-fixture")
+    let agent = AgentBuilder::new("browser-fixture")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
         .output(OutputContract::text())
-        .capability(Arc::new(BrowserUseCapability::default()))
+        .capability_arc(Arc::new(BrowserUseCapability::default()))
         .tool_permissions(ToolPermissions {
             default: PermissionMode::Allow,
             ..ToolPermissions::default()
         })
         .build()
         .unwrap();
-    let mut stream = agent.stream(
-        (),
-        input("initial"),
-        catalog_bindings,
-        RunOverrides::default(),
-    );
+    let mut stream = agent.run(input("initial")).host(catalog_bindings).stream();
     let steering = stream.steering();
     let end = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -903,16 +898,16 @@ async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresse
     assert_eq!(end.1.execution_obligations, Vec::new());
 }
 
-fn run_builder() -> crate::HarnessBuilder<(), String> {
+fn run_builder() -> crate::AgentBuilder<(), String> {
     use crate::{
         capability::browser::BrowserUseCapability,
         composition::{ModelCostPolicy, OutputContract},
     };
-    crate::HarnessBuilder::new("browser-fixture")
+    crate::AgentBuilder::new("browser-fixture")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
         .output(OutputContract::text())
-        .capability(Arc::new(BrowserUseCapability::default()))
+        .capability_arc(Arc::new(BrowserUseCapability::default()))
 }
 
 fn allowed_run() -> crate::Agent<(), String> {
@@ -928,10 +923,7 @@ fn allowed_run() -> crate::Agent<(), String> {
 
 #[tokio::test(start_paused = true)]
 async fn real_run_rechecks_short_effect_permit_at_actual_browser_send() {
-    use crate::{
-        run::RunOverrides,
-        testing::{GateFault, TestExecution, TestHost},
-    };
+    use crate::testing::{GateFault, TestExecution, TestHost};
     use owlagent_core::EffectDisposition;
     use owlagent_model::testing::ScriptedModel;
     let release = Arc::new(Notify::new());
@@ -967,10 +959,7 @@ async fn real_run_rechecks_short_effect_permit_at_actual_browser_send() {
         tokio::time::advance(Duration::from_millis(251)).await;
         release.notify_one();
     };
-    let (result, ()) = tokio::join!(
-        agent.run((), input("expiry"), bindings, RunOverrides::default()),
-        browser
-    );
+    let (result, ()) = tokio::join!(agent.run(input("expiry")).host(bindings), browser);
     let result = result.unwrap();
     assert_eq!(
         result.output.as_deref(),
@@ -993,10 +982,7 @@ async fn real_run_rechecks_short_effect_permit_at_actual_browser_send() {
 
 #[tokio::test(start_paused = true)]
 async fn real_run_unknown_effect_stops_other_browser_writes_in_the_same_batch() {
-    use crate::{
-        run::RunOverrides,
-        testing::{GateFault, TestExecution, TestHost},
-    };
+    use crate::testing::{GateFault, TestExecution, TestHost};
     use owlagent_core::EffectDisposition;
     use owlagent_model::testing::ScriptedModel;
     let (transport, mut commands, _wire) = carrier(None);
@@ -1014,7 +1000,7 @@ async fn real_run_unknown_effect_stops_other_browser_writes_in_the_same_batch() 
     ]));
     let host = TestHost::new(model).with_execution(execution.clone(), true);
     let bindings = host.bindings().0.with_browsers(fixture_catalog(&scope));
-    let result = Box::pin(allowed_run().run((), input("batch"), bindings, RunOverrides::default()))
+    let result = Box::pin(allowed_run().run(input("batch")).host(bindings))
         .await
         .unwrap();
     assert!(result.output.is_none());
@@ -1033,7 +1019,7 @@ async fn real_run_unknown_effect_stops_other_browser_writes_in_the_same_batch() 
 async fn browser_frontier_progresses_while_later_call_waits_for_a_peer_barrier() {
     use crate::{
         checkpoint::EffectFrontier,
-        run::{RunOverrides, RunUse},
+        run::RunUse,
         testing::{TestExecution, TestHost},
         tools::{
             Admission, AdmissionKey, EffectEvidence, EffectOwner, EffectTarget, OrderingPolicy,
@@ -1137,7 +1123,7 @@ async fn browser_frontier_progresses_while_later_call_waits_for_a_peer_barrier()
     });
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        allowed_run().run((), input("peer-barrier"), bindings, RunOverrides::default()),
+        allowed_run().run(input("peer-barrier")).host(bindings),
     )
     .await
     .unwrap()
@@ -1217,7 +1203,6 @@ async fn prepare_private_browser_records(scope: &Arc<BrowserScope>, wire: &mpsc:
 )]
 async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_proxy() {
     use crate::{
-        run::RunOverrides,
         testing::{TestExecution, TestHost},
         tools::{
             PermissionMode, ReviewAction, ReviewPolicy, ToolGroup, ToolOverride, ToolPermissions,
@@ -1311,14 +1296,9 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
                     Box::pin(std::future::ready(false))
                 }
             }));
-        let result = Box::pin(builder.build().unwrap().run(
-            (),
-            input("read"),
-            bindings,
-            RunOverrides::default(),
-        ))
-        .await
-        .unwrap();
+        let result = Box::pin(builder.build().unwrap().run(input("read")).host(bindings))
+            .await
+            .unwrap();
         assert_eq!(
             result.output.as_deref(),
             Some("done"),
@@ -1375,10 +1355,7 @@ async fn real_run_denied_browser_reads_hide_locally_cached_content_direct_and_pr
 
 #[tokio::test]
 async fn browser_preflight_refusals_do_not_consume_correction_budget() {
-    use crate::{
-        run::RunOverrides,
-        testing::{TestExecution, TestHost},
-    };
+    use crate::testing::{TestExecution, TestHost};
     use owlagent_model::testing::ScriptedModel;
 
     let (transport, _commands, _replies) = carrier(None);
@@ -1398,7 +1375,7 @@ async fn browser_preflight_refusals_do_not_consume_correction_budget() {
     let execution = Arc::new(TestExecution::default());
     let host = TestHost::new(model).with_execution(execution.clone(), true);
     let bindings = host.bindings().0.with_browsers(fixture_catalog(&scope));
-    let result = Box::pin(allowed_run().run((), input("read"), bindings, RunOverrides::default()))
+    let result = Box::pin(allowed_run().run(input("read")).host(bindings))
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
@@ -1417,7 +1394,6 @@ async fn browser_preflight_refusals_do_not_consume_correction_budget() {
 #[tokio::test]
 async fn real_run_projects_a_browser_screenshot_larger_than_structured_result_limit() {
     use crate::{
-        run::RunOverrides,
         testing::{TestExecution, TestHost},
         tools::{PermissionMode, ToolPermissions},
     };
@@ -1470,12 +1446,11 @@ async fn real_run_projects_a_browser_screenshot_larger_than_structured_result_li
         })
         .build()
         .unwrap();
-    let result = Box::pin(agent.run(
-        (),
-        input("screenshot"),
-        host.bindings().0.with_browsers(fixture_catalog(&scope)),
-        RunOverrides::default(),
-    ))
+    let result = Box::pin(
+        agent
+            .run(input("screenshot"))
+            .host(host.bindings().0.with_browsers(fixture_catalog(&scope))),
+    )
     .await
     .unwrap();
     browser.await.unwrap();
@@ -1730,14 +1705,9 @@ fn upload_model(
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "same real export exercises navigation and acknowledged delivery"
-)]
 async fn real_run_object_export_revalidates_staging_and_records_an_ack_without_private_paths() {
     use crate::{
         capability::CapabilityId,
-        run::RunOverrides,
         testing::{TestExecution, TestHost},
     };
     use owlagent_core::{EffectDisposition, TerminalEffectOutcome};
@@ -1795,15 +1765,7 @@ async fn real_run_object_export_revalidates_staging_and_records_an_ack_without_p
             }
         };
         let agent = allowed_run();
-        let (result, ()) = tokio::join!(
-            agent.run(
-                (),
-                input("object-export"),
-                bindings,
-                RunOverrides::default()
-            ),
-            browser
-        );
+        let (result, ()) = tokio::join!(agent.run(input("object-export")).host(bindings), browser);
         let result = result.unwrap();
         assert_eq!(
             result.output.as_deref(),
@@ -2189,14 +2151,14 @@ async fn inline_child_navigation_preserves_child_provenance_and_parent_cleanup()
         .bindings()
         .0
         .with_browsers(fixture_catalog(&child))
-        .with_host_configuration(HostConfiguration {
+        .replace_host_configuration(HostConfiguration {
             mode: RunMode::InlineChild,
             ..HostConfiguration::default()
         })
         .with_parent_configuration(&parent_configuration);
     let identity = bindings.identity.clone();
     let agent = allowed_run();
-    let mut stream = agent.stream((), input("inline-child"), bindings, RunOverrides::default());
+    let mut stream = agent.run(input("inline-child")).host(bindings).stream();
     let run = async {
         loop {
             match stream.next().await.unwrap() {
@@ -2859,7 +2821,7 @@ fn wait_args(timeout: f64) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn real_run_wait_binds_before_polling_and_stops_at_navigation_unknown_or_timeout() {
-    use crate::{run::RunOverrides, testing::TestExecution};
+    use crate::testing::TestExecution;
     use owlagent_core::{EffectDisposition, TerminalEffectOutcome};
     for reason in [
         "reference_unavailable",
@@ -2908,10 +2870,7 @@ async fn real_run_wait_binds_before_polling_and_stops_at_navigation_unknown_or_t
             .await;
         };
         let agent = allowed_run();
-        let (result, ()) = tokio::join!(
-            agent.run((), input(reason), bindings, RunOverrides::default()),
-            browser
-        );
+        let (result, ()) = tokio::join!(agent.run(input(reason)).host(bindings), browser);
         let result = result.unwrap();
         let gates = execution.gate_records();
         let (_, evidence) = gates
@@ -2955,7 +2914,7 @@ async fn wait_approval_interrupted_by_first_takeover_reenters_handback() {
 async fn wait_approval_handback(replaced: bool) {
     use crate::{
         HarnessRunEvent,
-        run::{BrowserHumanControlPhase, HarnessObservation, RunOverrides},
+        run::{BrowserHumanControlPhase, HarnessObservation},
         testing::{TestExecution, TestHost},
         tools::{PermissionMode, ToolPermissions},
     };
@@ -3003,12 +2962,7 @@ async fn wait_approval_handback(replaced: bool) {
         })
         .build()
         .unwrap();
-    let mut stream = agent.stream(
-        (),
-        input("wait-approval"),
-        bindings,
-        RunOverrides::default(),
-    );
+    let mut stream = agent.run(input("wait-approval")).host(bindings).stream();
     let waiting = Notify::new();
     let resumed = Notify::new();
     let run = async {
@@ -3137,14 +3091,9 @@ impl owlagent_storage::object::ObjectStore for ReadPausedStore {
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "same real export crosses the final read under three authority changes"
-)]
 async fn real_run_rechecks_upload_disclosure_after_the_last_object_read() {
     use crate::{
         capability::CapabilityId,
-        run::RunOverrides,
         testing::{GateFault, TestExecution, TestHost},
     };
     use owlagent_core::EffectDisposition;
@@ -3213,12 +3162,7 @@ async fn real_run_rechecks_upload_disclosure_after_the_last_object_read() {
         let agent = allowed_run();
         let (result, ()) = tokio::time::timeout(
             Duration::from_secs(20),
-            Box::pin(async {
-                tokio::join!(
-                    agent.run((), input(fault), bindings, RunOverrides::default()),
-                    during_read
-                )
-            }),
+            Box::pin(async { tokio::join!(agent.run(input(fault)).host(bindings), during_read) }),
         )
         .await
         .unwrap();
@@ -3251,7 +3195,7 @@ async fn real_run_rechecks_upload_disclosure_after_the_last_object_read() {
 
 #[tokio::test(start_paused = true)]
 async fn real_run_wait_keeps_acknowledged_and_inflight_read_evidence_on_takeover() {
-    use crate::{run::RunOverrides, testing::TestExecution};
+    use crate::testing::TestExecution;
     use owlagent_core::{EffectDisposition, TerminalEffectOutcome};
     for sent_evaluate in [false, true] {
         let block = (!sent_evaluate).then(|| Arc::new(Notify::new()));
@@ -3282,15 +3226,8 @@ async fn real_run_wait_keeps_acknowledged_and_inflight_read_evidence_on_takeover
             (task, query)
         };
         let agent = allowed_run();
-        let (result, (takeover, query)) = tokio::join!(
-            agent.run(
-                (),
-                input("poll-takeover"),
-                bindings,
-                RunOverrides::default()
-            ),
-            intervene
-        );
+        let (result, (takeover, query)) =
+            tokio::join!(agent.run(input("poll-takeover")).host(bindings), intervene);
         let result = result.unwrap();
         let gates = execution.gate_records();
         assert_eq!(gates.len(), 1);
@@ -3324,10 +3261,7 @@ async fn real_run_wait_keeps_acknowledged_and_inflight_read_evidence_on_takeover
 
 #[tokio::test(start_paused = true)]
 async fn real_run_url_wait_matches_a_route_change_in_the_same_document() {
-    use crate::{
-        run::RunOverrides,
-        testing::{GateFault, TestExecution},
-    };
+    use crate::testing::{GateFault, TestExecution};
     let (transport, commands, wire) = carrier(None);
     let scope = ready_global_scope(transport);
     let runtime = scope.runtime.clone();
@@ -3355,15 +3289,7 @@ async fn real_run_url_wait_matches_a_route_change_in_the_same_document() {
         execution.resume_gate();
     };
     let agent = allowed_run();
-    let (result, ()) = tokio::join!(
-        agent.run(
-            (),
-            input("same-document"),
-            bindings,
-            RunOverrides::default()
-        ),
-        route
-    );
+    let (result, ()) = tokio::join!(agent.run(input("same-document")).host(bindings), route);
     assert_eq!(result.unwrap().output.as_deref(), Some("done"));
     let gates = execution.gate_records();
     let evidence = serde_json::to_string(gates[0].1.reply.as_ref().unwrap()).unwrap();

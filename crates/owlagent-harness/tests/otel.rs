@@ -22,12 +22,12 @@ use owlagent_core::{
     UsageUpdate, UsageUpdateMode,
 };
 use owlagent_harness::{
-    HarnessBuilder, RunInput,
+    AgentBuilder, RunInput,
     capability::{Capability, CapabilityBinding, CapabilityId},
     checkpoint::BoundaryKind,
     composition::{BuildError, ModelCostPolicy},
     otel::{CapturePolicy, MetricsLevel, OtelConfig, TraceContent, TraceLevel},
-    run::{AgentContext, BindContext, RunDisposition, RunOverrides},
+    run::{AgentContext, BindContext, RunDisposition},
     testing::{TestExecution, TestHost},
     tools::{Tool, ToolDeclaration},
 };
@@ -37,8 +37,8 @@ use owlagent_model::{
 };
 use serde_json::{Value, json};
 
-fn builder() -> HarnessBuilder {
-    HarnessBuilder::new("otel-test").cost_policy(ModelCostPolicy::Disabled)
+fn builder() -> AgentBuilder {
+    AgentBuilder::new("otel-test").cost_policy(ModelCostPolicy::Disabled)
 }
 
 fn input(content: Vec<Content>) -> RunInput {
@@ -220,15 +220,11 @@ async fn projection_levels_bound_fresh_text_and_exclude_private_sources() {
         let parent_id = parent.span_context().span_id();
         let parent_context = Context::new().with_remote_span_context(parent.span_context().clone());
         let run = agent
-            .run(
-                (),
-                input(vec![
-                    Content::Text(first.clone()),
-                    Content::Text("🦉excluded-tail".into()),
-                ]),
-                host.bindings().0.with_otel_parent(parent_context),
-                RunOverrides::default(),
-            )
+            .run(input(vec![
+                Content::Text(first.clone()),
+                Content::Text("🦉excluded-tail".into()),
+            ]))
+            .host(host.bindings().0.with_otel_parent(parent_context))
             .await
             .unwrap();
         assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
@@ -349,12 +345,9 @@ async fn metrics_only_observes_final_classification_and_balances_cancelled_runs(
     let agent = builder().otel(metrics.config()).build().unwrap();
     let host = TestHost::new(model([vec![Step::Pause(waiter)]]));
     let (bindings, cancel) = host.bindings();
-    let run = agent.run(
-        (),
-        input(vec![Content::Text("request".into())]),
-        bindings,
-        RunOverrides::default(),
-    );
+    let run = agent
+        .run(input(vec![Content::Text("request".into())]))
+        .host(bindings);
     let (cancelled, ()) = tokio::join!(run, async {
         tokio::time::timeout(std::time::Duration::from_secs(5), barrier.arrived())
             .await
@@ -379,7 +372,7 @@ async fn metrics_only_observes_final_classification_and_balances_cancelled_runs(
     ] {
         let agent = builder()
             .otel(metrics.config())
-            .capability(Arc::new(FailureHook {
+            .capability_arc(Arc::new(FailureHook {
                 id: CapabilityId::new(id),
                 bind,
             }))
@@ -387,12 +380,8 @@ async fn metrics_only_observes_final_classification_and_balances_cancelled_runs(
             .unwrap();
         let host = TestHost::new(model(steps));
         let failed = agent
-            .run(
-                (),
-                input(vec![Content::Text("request".into())]),
-                host.bindings().0,
-                RunOverrides::default(),
-            )
+            .run(input(vec![Content::Text("request".into())]))
+            .host(host.bindings().0)
             .await
             .unwrap();
         assert!(
@@ -515,12 +504,8 @@ async fn exporter_errors_leave_admission_accounting_and_publication_unchanged() 
         );
         let host = TestHost::new(model([steps]));
         let run = agent
-            .run(
-                (),
-                input(vec![Content::Text("request".into())]),
-                host.checkpoint_bindings().0,
-                RunOverrides::default(),
-            )
+            .run(input(vec![Content::Text("request".into())]))
+            .host(host.checkpoint_bindings().0)
             .await
             .unwrap();
         let cut = host.checkpoints().head(&run.history.scope).unwrap();
@@ -566,7 +551,7 @@ async fn lazy_poll_and_synchronous_bind_failure_keep_explicit_parent() {
     let (provider, exporter) = tracer();
     let agent = builder()
         .otel(trace_config(provider.clone()))
-        .capability(Arc::new(FailureHook {
+        .capability_arc(Arc::new(FailureHook {
             id: CapabilityId::new("bind-fault"),
             bind: true,
         }))
@@ -580,20 +565,16 @@ async fn lazy_poll_and_synchronous_bind_failure_keep_explicit_parent() {
             Context::new().with_remote_span_context(parent.span_context().clone()),
         )
     };
-    drop(agent.stream(
-        (),
-        input(vec![Content::Text("request".into())]),
-        binding(),
-        RunOverrides::default(),
-    ));
+    drop(
+        agent
+            .run(input(vec![Content::Text("request".into())]))
+            .host(binding())
+            .stream(),
+    );
     assert_eq!(exporter.get_finished_spans().unwrap().len(), 0);
     let run = agent
-        .run(
-            (),
-            input(vec![Content::Text("request".into())]),
-            binding(),
-            RunOverrides::default(),
-        )
+        .run(input(vec![Content::Text("request".into())]))
+        .host(binding())
         .await
         .unwrap();
     assert!(matches!(
@@ -636,12 +617,8 @@ async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
         );
         let host = TestHost::new(model([script]));
         let run = agent
-            .run(
-                (),
-                input(vec![Content::Text("request".into())]),
-                host.bindings().0.with_otel_session_id("host-trace-session"),
-                RunOverrides::default(),
-            )
+            .run(input(vec![Content::Text("request".into())]))
+            .host(host.bindings().0.with_otel_session_id("host-trace-session"))
             .await
             .unwrap();
         assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
@@ -674,12 +651,8 @@ async fn refused_admission_has_an_attempt_but_no_dispatched_chat() {
     let host = TestHost::new(model.clone());
     host.reject_admission(true);
     let run = agent
-        .run(
-            (),
-            input(vec![Content::Text("request".into())]),
-            host.bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input(vec![Content::Text("request".into())]))
+        .host(host.bindings().0)
         .await
         .unwrap();
     assert!(matches!(

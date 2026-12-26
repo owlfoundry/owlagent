@@ -47,7 +47,7 @@ async fn streaming_preempt_retains_usage_and_incorporates_the_input_once() {
     let model = Arc::new(ScriptedModel::from_steps([first, second]));
     let host =
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), true);
-    let stream = text_agent().stream((), input(), host.bindings().0, RunOverrides::default());
+    let stream = text_agent().run(input()).host(host.bindings().0).stream();
     let handle = stream.steering();
     assert!(model.received().is_empty());
     let task = tokio::spawn(drain(stream));
@@ -100,7 +100,7 @@ async fn plain_validator_fence_orders_acceptance_and_terminal_close() {
             },
             |_| None,
         );
-        let agent = HarnessBuilder::new("validator-fence")
+        let agent = AgentBuilder::new("validator-fence")
             .output(output)
             .cost_policy(ModelCostPolicy::Disabled)
             .build()
@@ -110,7 +110,7 @@ async fn plain_validator_fence_orders_acceptance_and_terminal_close() {
             turn("second", FinishReason::Stop),
         ]));
         let host = TestHost::new(model.clone());
-        let stream = agent.stream((), input(), host.bindings().0, RunOverrides::default());
+        let stream = agent.run(input()).host(host.bindings().0).stream();
         let handle = stream.steering();
         let task = tokio::spawn(drain(stream));
         observed.await.unwrap();
@@ -173,7 +173,7 @@ async fn recovery_defaults_closed_and_shares_streak_with_output_limit() {
         let bindings = host
             .checkpoint_bindings()
             .0
-            .with_host_configuration(HostConfiguration {
+            .replace_host_configuration(HostConfiguration {
                 required_boundaries: [BoundaryKind::ReadyForModel].into_iter().collect(),
                 ..Default::default()
             })
@@ -182,8 +182,7 @@ async fn recovery_defaults_closed_and_shares_streak_with_output_limit() {
                 retry_output_limit: true,
                 ..Default::default()
             }));
-        let (events, result) =
-            drain(text_agent().stream((), input(), bindings, RunOverrides::default())).await;
+        let (events, result) = drain(text_agent().run(input()).host(bindings).stream()).await;
         assert_eq!(model.received().len(), expected);
         let cuts = host.checkpoints().retained();
         assert_eq!(
@@ -243,13 +242,11 @@ async fn recovery_ready_cut_restores_a_recovery_admission_without_reoffering_inp
     let (bindings, cancellation) = host.checkpoint_bindings();
     let bindings = bindings.with_model_recovery(Some(ModelRecoveryPolicy::default()));
     let agent = text_agent();
-    let ((_, failed), ()) = tokio::join!(
-        drain(agent.stream((), input(), bindings, RunOverrides::default())),
-        async {
+    let ((_, failed), ()) =
+        tokio::join!(drain(agent.run(input()).host(bindings).stream()), async {
             pause.arrived().await.unwrap();
             cancellation.cancel();
-        },
-    );
+        },);
     let cut = checkpoints.head(&failed.history.scope).unwrap();
     assert!(matches!(
         cut.state().frontier,
@@ -266,12 +263,8 @@ async fn recovery_ready_cut_restores_a_recovery_admission_without_reoffering_inp
     let host = host.with_model(model.clone());
     let bindings = host.successor_bindings(&cold).unwrap().0;
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(Arc::new(cold)),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(Arc::new(cold)))
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(restored.output.as_deref(), Some("restored"));
@@ -310,7 +303,7 @@ async fn uncertainty_does_not_authorize_a_second_dispatch() {
         .0
         .with_model_recovery(Some(ModelRecoveryPolicy::default()));
     let agent = text_agent();
-    let (_, result) = drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    let (_, result) = drain(agent.run(input()).host(bindings).stream()).await;
     assert!(matches!(
         result.outcome.disposition(),
         RunDisposition::Failed(_)
@@ -329,8 +322,7 @@ async fn uncertainty_does_not_authorize_a_second_dispatch() {
     let mut request = owlagent_harness::checkpoint::RestoreRequest::new(cut.clone());
     request.input = Some(offer("unverified-restore", HandoffMode::Queued).input);
     let bindings = host.successor_bindings(&cut).unwrap().0;
-    let (_, restored) =
-        drain(agent.stream_from((), request, bindings, RunOverrides::default())).await;
+    let (_, restored) = drain(agent.resume(request).host(bindings).stream()).await;
     assert_eq!(failed(&restored).code, failed(&result).code);
     assert_eq!(model.received().len(), 1);
 }
@@ -369,7 +361,7 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
         let bindings = host
             .checkpoint_bindings()
             .0
-            .with_host_configuration(HostConfiguration {
+            .replace_host_configuration(HostConfiguration {
                 required_boundaries: [BoundaryKind::ReadyForModel, BoundaryKind::Terminal]
                     .into_iter()
                     .collect(),
@@ -392,12 +384,12 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
                 Box::pin(std::future::ready(Ok(())))
             }));
         }
-        let (_, result) = drain(text_agent().stream(
-            (),
-            input(),
-            bindings.with_model_recovery(Some(policy)),
-            RunOverrides::default(),
-        ))
+        let (_, result) = drain(
+            text_agent()
+                .run(input())
+                .host(bindings.with_model_recovery(Some(policy)))
+                .stream(),
+        )
         .await;
         assert_eq!(checks.load(Ordering::SeqCst), usize::from(verified));
         let turns = model.received();
@@ -458,12 +450,8 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
         request.input = Some(offer("after-native-cut", HandoffMode::Queued).input);
         if !verified {
             let unverified = text_agent()
-                .run_from(
-                    (),
-                    request.clone(),
-                    host.successor_bindings(&cold).unwrap().0,
-                    RunOverrides::default(),
-                )
+                .resume(request.clone())
+                .host(host.successor_bindings(&cold).unwrap().0)
                 .await
                 .unwrap();
             assert_eq!(failed(&unverified).code, "model_recovery_unresolved");
@@ -480,10 +468,7 @@ async fn exact_verification_allows_a_new_projection_without_reoffering_user_inpu
                 ..Default::default()
             });
         }
-        let resumed = text_agent()
-            .run_from((), request, bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let resumed = text_agent().resume(request).host(bindings).await.unwrap();
         assert_eq!(
             resumed.output.as_deref(),
             Some(if verified { "successor" } else { "verified" })
@@ -515,7 +500,7 @@ async fn preempt_does_not_consume_or_reset_the_primary_recovery_streak() {
             max_attempts: 2,
             ..Default::default()
         }));
-    let stream = text_agent().stream((), input(), bindings, RunOverrides::default());
+    let stream = text_agent().run(input()).host(bindings).stream();
     let handle = stream.steering();
     let ((events, result), receipt) = tokio::join!(drain(stream), async {
         pause.arrived().await.unwrap();
@@ -575,12 +560,11 @@ async fn run_cancellation_and_deadline_both_interrupt_backoff_before_the_factory
             },
             ..Default::default()
         };
-        let mut stream = text_agent().stream(
-            (),
-            input(),
-            bindings.with_model_recovery(Some(policy)),
-            overrides,
-        );
+        let mut stream = text_agent()
+            .run(input())
+            .overrides(overrides)
+            .host(bindings.with_model_recovery(Some(policy)))
+            .stream();
         let result = loop {
             match stream.next().await.unwrap() {
                 HarnessRunEvent::Observation {
@@ -623,7 +607,7 @@ async fn output_correction_and_primary_recovery_keep_separate_budgets() {
         },
         |_| None,
     );
-    let agent = HarnessBuilder::new("separate-budgets")
+    let agent = AgentBuilder::new("separate-budgets")
         .output(output)
         .max_output_retries(1)
         .cost_policy(ModelCostPolicy::Disabled)
@@ -643,8 +627,7 @@ async fn output_correction_and_primary_recovery_keep_separate_budgets() {
             max_attempts: 2,
             ..Default::default()
         }));
-    let (events, result) =
-        drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    let (events, result) = drain(agent.run(input()).host(bindings).stream()).await;
     assert_eq!(result.output.as_deref(), Some("accepted"));
     assert_eq!(
         events
@@ -697,7 +680,7 @@ async fn a_preempted_unfenced_admission_never_starts_a_replacement() {
         .0
         .with_model_call_check(admission.clone())
         .with_model_recovery(Some(ModelRecoveryPolicy::default()));
-    let stream = text_agent().stream((), input(), bindings, RunOverrides::default());
+    let stream = text_agent().run(input()).host(bindings).stream();
     let handle = stream.steering();
     let ((_, result), receipt) = tokio::join!(drain(stream), async {
         admission.entered.notified().await;
@@ -742,9 +725,9 @@ async fn required_cleanup_failure_takes_precedence_over_primary_recovery() {
         }
     }
 
-    let agent = HarnessBuilder::new("cleanup-before-recovery")
+    let agent = AgentBuilder::new("cleanup-before-recovery")
         .output(OutputContract::text())
-        .capability(Arc::new(FailingCleanup(CapabilityId::new(
+        .capability_arc(Arc::new(FailingCleanup(CapabilityId::new(
             "required-cleanup",
         ))))
         .cost_policy(ModelCostPolicy::Disabled)
@@ -759,7 +742,7 @@ async fn required_cleanup_failure_takes_precedence_over_primary_recovery() {
         .bindings()
         .0
         .with_model_recovery(Some(ModelRecoveryPolicy::default()));
-    let (_, result) = drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    let (_, result) = drain(agent.run(input()).host(bindings).stream()).await;
     assert_eq!(failed(&result).code, "required_cleanup");
     assert_eq!(model.received().len(), 1);
 }
@@ -791,12 +774,12 @@ async fn recovery_factory_error_and_cancellation_never_dispatch_a_replacement() 
             }))),
             ..Default::default()
         };
-        let task = tokio::spawn(drain(text_agent().stream(
-            (),
-            input(),
-            bindings.with_model_recovery(Some(policy)),
-            RunOverrides::default(),
-        )));
+        let task = tokio::spawn(drain(
+            text_agent()
+                .run(input())
+                .host(bindings.with_model_recovery(Some(policy)))
+                .stream(),
+        ));
         entry.await.unwrap();
         if cancel {
             token.cancel();
@@ -836,12 +819,12 @@ async fn cancelled_open_generation_requires_cold_verification_before_new_input_d
         }
         let (bindings, token) = host.checkpoint_bindings();
         let identity = bindings.identity().clone();
-        let bindings = bindings.with_host_configuration(HostConfiguration {
+        let bindings = bindings.replace_host_configuration(HostConfiguration {
             required_boundaries: [BoundaryKind::Terminal].into_iter().collect(),
             ..Default::default()
         });
         let agent = text_agent();
-        let stream = agent.stream((), input(), bindings, RunOverrides::default());
+        let stream = agent.run(input()).host(bindings).stream();
         let handle = stream.steering();
         let task = tokio::spawn(drain(stream));
         barrier.arrived().await.unwrap();
@@ -871,12 +854,8 @@ async fn cancelled_open_generation_requires_cold_verification_before_new_input_d
         );
         let restore = RestoreRequest::new(cold.clone());
         let refused = agent
-            .run_from(
-                (),
-                restore.clone(),
-                host.successor_bindings(&cold).unwrap().0,
-                RunOverrides::default(),
-            )
+            .resume(restore.clone())
+            .host(host.successor_bindings(&cold).unwrap().0)
             .await
             .unwrap();
         assert_eq!(failed(&refused).code, "model_recovery_unresolved");
@@ -888,15 +867,15 @@ async fn cancelled_open_generation_requires_cold_verification_before_new_input_d
             })),
             ..Default::default()
         };
-        let stream = agent.stream_from(
-            (),
-            restore,
-            host.successor_bindings(&cold)
-                .unwrap()
-                .0
-                .with_model_recovery(policy),
-            RunOverrides::default(),
-        );
+        let stream = agent
+            .resume(restore)
+            .host(
+                host.successor_bindings(&cold)
+                    .unwrap()
+                    .0
+                    .with_model_recovery(policy),
+            )
+            .stream();
         let restored_handle = stream.steering();
         let (_, restored) = drain(stream).await;
         assert_eq!(restored.output.as_deref(), Some("restored"));
@@ -931,7 +910,7 @@ async fn strict_preempt_settles_full_queue_before_the_consumer_resumes() {
     let host =
         TestHost::new(Arc::new(model)).with_execution(Arc::new(TestExecution::default()), true);
     let (bindings, cancellation) = host.bindings();
-    let mut stream = text_agent().stream((), input(), bindings, RunOverrides::default());
+    let mut stream = text_agent().run(input()).host(bindings).stream();
     assert!(matches!(
         stream.next().await,
         Some(HarnessRunEvent::Observation {
@@ -992,7 +971,7 @@ async fn recovery_waits_for_the_delay_reported_in_its_observation() {
         max_delay: Duration::from_secs(60),
         ..Default::default()
     });
-    let mut stream = text_agent().stream((), input(), bindings, RunOverrides::default());
+    let mut stream = text_agent().run(input()).host(bindings).stream();
     let delay = loop {
         if let HarnessRunEvent::Observation {
             observation:
@@ -1174,12 +1153,10 @@ async fn anthropic_wire_retains_the_prompt_for_ordinary_continuation_only() {
         let mut initial = input();
         let prompt = "original question to retain";
         initial.content = vec![Content::Text(prompt.into())];
-        let mut stream = text_agent().stream(
-            (),
-            initial,
-            host.bindings().0.with_model_recovery(policy),
-            RunOverrides::default(),
-        );
+        let mut stream = text_agent()
+            .run(initial)
+            .host(host.bindings().0.with_model_recovery(policy))
+            .stream();
         if mode == AnthropicReplacement::Preempt {
             let handle = stream.steering();
             timeout(Duration::from_secs(2), async {
@@ -1312,12 +1289,12 @@ async fn google_array_billing_failure_is_not_retried_under_recovery_policy() {
     };
     let (events, result) = timeout(
         Duration::from_secs(2),
-        drain(text_agent().stream(
-            (),
-            input(),
-            host.bindings().0.with_model_recovery(policy),
-            RunOverrides::default(),
-        )),
+        drain(
+            text_agent()
+                .run(input())
+                .host(host.bindings().0.with_model_recovery(policy))
+                .stream(),
+        ),
     )
     .await
     .unwrap();

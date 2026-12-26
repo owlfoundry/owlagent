@@ -1,7 +1,7 @@
 use owlagent::{
     core::{Content, InputId, InputKey, InputSource},
     harness::{
-        Agent, HarnessBuilder, RunInput, composition::ModelCostPolicy,
+        Agent, AgentBuilder, RunInput, composition::ModelCostPolicy,
         testing::TestHost,
     },
     model::testing::TestModel,
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let agent: Agent<(), String> = HarnessBuilder::new("hello")
+    let agent: Agent<(), String> = AgentBuilder::new("hello")
         .cost_policy(ModelCostPolicy::Disabled)
         .text_output()
         .build()

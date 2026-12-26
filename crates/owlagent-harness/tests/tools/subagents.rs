@@ -43,33 +43,33 @@ fn edge(name: &str, child: &Agent<(), String>) -> ChildEdge {
 
 #[test]
 fn rejects_duplicate_edges_and_logical_cycles_at_build() {
-    let leaf = HarnessBuilder::<(), String>::new("leaf")
+    let leaf = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
-    let nested = HarnessBuilder::<(), String>::new("nested")
+    let nested = AgentBuilder::new("nested")
         .cost_policy(ModelCostPolicy::Disabled)
-        .child(edge("under", &leaf))
+        .subagent_edge(edge("under", &leaf))
         .build()
         .unwrap();
     assert!(matches!(
-        HarnessBuilder::<(), String>::new("leaf")
+        AgentBuilder::new("leaf")
             .cost_policy(ModelCostPolicy::Disabled)
-            .child(edge("back", &nested))
+            .subagent_edge(edge("back", &nested))
             .build(),
         Err(BuildError::ChildCycle)
     ));
     assert!(matches!(
         builder()
-            .child(edge("same", &leaf))
-            .child(edge("same", &leaf))
+            .subagent_edge(edge("same", &leaf))
+            .subagent_edge(edge("same", &leaf))
             .build(),
         Err(BuildError::DuplicateChildName)
     ));
     assert_eq!(
         builder()
-            .child(edge("one", &leaf))
-            .child(edge("two", &leaf))
+            .subagent_edge(edge("one", &leaf))
+            .subagent_edge(edge("two", &leaf))
             .build()
             .unwrap()
             .definition()
@@ -147,7 +147,7 @@ impl InlineHost for InlineFixture {
                 })
             })
         }))
-        .with_host_configuration(owlagent_harness::run::HostConfiguration {
+        .replace_host_configuration(owlagent_harness::run::HostConfiguration {
             mode: RunMode::Standalone,
             deferred_tools_supported: true,
             ..owlagent_harness::run::HostConfiguration::default()
@@ -193,7 +193,7 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
     tool.permission = PermissionMode::Ask;
     #[cfg(feature = "otel")]
     let (_provider, spans, config) = super::trace_fixture();
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .default_dependencies(|| ())
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(counting_tool(tool, &count, true));
@@ -201,8 +201,8 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
     let child = child.otel(config());
     let child = child.build().unwrap();
     let parent = builder()
-        .child(edge("one", &child))
-        .child(edge("two", &child));
+        .subagent_edge(edge("one", &child))
+        .subagent_edge(edge("two", &child));
     #[cfg(feature = "otel")]
     let parent = parent.otel(config());
     let parent = parent.build().unwrap();
@@ -224,12 +224,10 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
             text("two done"),
         ]))
     });
-    let mut stream = parent.stream(
-        (),
-        input(),
-        host.bindings().0.with_inline_host(child_host),
-        RunOverrides::default(),
-    );
+    let mut stream = parent
+        .run(input())
+        .host(host.bindings().0.with_inline_host(child_host))
+        .stream();
     let mut last = 0;
     let mut child_ids = BTreeSet::new();
     let mut done = BTreeSet::new();
@@ -463,13 +461,16 @@ async fn operator_recovers_lost_admission_and_top_level_wait_yields_only_observa
     let mut approval = ToolDeclaration::new("child_approval", json!({"type":"object"}));
     approval.permission = PermissionMode::Ask;
     approval.version = "approval-v1".into();
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .output(output_contract())
         .tool(counting_tool(approval, &calls, true))
         .build()
         .unwrap();
-    let parent = builder().child(edge("one", &child)).build().unwrap();
+    let parent = builder()
+        .subagent_edge(edge("one", &child))
+        .build()
+        .unwrap();
     let host = TestHost::new(model([
         argument_turn("delegate_async", &json!({"name":"one","task":"first"})),
         argument_turn(
@@ -503,12 +504,10 @@ async fn operator_recovers_lost_admission_and_top_level_wait_yields_only_observa
         cancelled: AtomicUsize::new(0),
     });
     let (bindings, _) = host.checkpoint_bindings();
-    let stream = parent.stream(
-        (),
-        input(),
-        bindings.with_subagent_operator(operator.clone()),
-        RunOverrides::default(),
-    );
+    let stream = parent
+        .run(input())
+        .host(bindings.with_subagent_operator(operator.clone()))
+        .stream();
     let steering = stream.steering();
     let (result, receipt) = tokio::join!(
         async {
@@ -573,7 +572,9 @@ async fn exercise_independent_child(
     let input = queued.plan.context.clone().into_input(input().key);
     assert_eq!(queued.definition.id(), child.definition().id());
     let issue = child
-        .run((), input, bindings, deferred::overrides())
+        .run(input)
+        .overrides(deferred::overrides())
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(issue.outcome.disposition(), &RunDisposition::Suspended);
@@ -586,7 +587,9 @@ async fn exercise_independent_child(
     let winner = deferred::successor(host, &waiting);
     let stale = deferred::successor(host, &waiting);
     let complete = child
-        .run_from((), feedback.clone(), winner, deferred::overrides())
+        .resume(feedback.clone())
+        .overrides(deferred::overrides())
+        .host(winner)
         .await
         .unwrap();
     assert_eq!(complete.output.as_deref(), Some("child completed"));
@@ -597,7 +600,9 @@ async fn exercise_independent_child(
     assert_ne!(&complete.outcome.identity().run_id, &operator.initial.run);
     let completed = host.checkpoints().head(scope).unwrap();
     let loser = child
-        .run_from((), feedback, stale, deferred::overrides())
+        .resume(feedback)
+        .overrides(deferred::overrides())
+        .host(stale)
         .await
         .unwrap();
     assert!(
@@ -609,15 +614,15 @@ async fn exercise_independent_child(
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     operator.head.lock().unwrap().replace(completed.clone());
-    let resume = || subagents::Resume {
-        plan: queued.plan.clone(),
-        #[cfg(feature = "otel")]
-        otel_link: None,
-        definition: queued.definition.clone(),
-        predecessor: subagents::Predecessor {
-            execution: operator.initial.execution.clone(),
-            cut: completed.cut_id().clone(),
-        },
+    let resume = || {
+        subagents::Resume::new(
+            queued.plan.clone(),
+            queued.definition.clone(),
+            subagents::Predecessor {
+                execution: operator.initial.execution.clone(),
+                cut: completed.cut_id().clone(),
+            },
+        )
     };
     let Admission::Accepted(linked) = operator.resume(resume()).await else {
         panic!("linked resume")
@@ -733,7 +738,7 @@ fn inline_reference(parts: Vec<RequestPart>) -> String {
 )]
 async fn interrupted_inline_race_reconciles_the_original_effect_before_reusing_the_cut() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(counting_tool(
             ToolDeclaration::new("escaped_action", json!({"type":"object"})),
@@ -742,7 +747,10 @@ async fn interrupted_inline_race_reconciles_the_original_effect_before_reusing_t
         ))
         .build()
         .unwrap();
-    let parent = builder().child(edge("one", &child)).build().unwrap();
+    let parent = builder()
+        .subagent_edge(edge("one", &child))
+        .build()
+        .unwrap();
     let (mut barrier, waiter) = owlagent_model::testing::StepBarrier::pair();
     let resume = std::iter::once(Step::Pause(waiter))
         .chain(text("child advanced"))
@@ -793,14 +801,12 @@ async fn interrupted_inline_race_reconciles_the_original_effect_before_reusing_t
     ]))
     .with_execution(execution, false);
     let first = parent
-        .run(
-            (),
-            input(),
+        .run(input())
+        .host(
             host.checkpoint_bindings()
                 .0
                 .with_effect_gate(gate.clone())
                 .with_inline_host(child_host.clone()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -821,14 +827,11 @@ async fn interrupted_inline_race_reconciles_the_original_effect_before_reusing_t
         .with_effect_gate(gate.clone())
         .with_inline_host(child_host.clone());
     let second = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(
-            parent.run_from((), restore, bindings, RunOverrides::default()),
-            async {
-                barrier.arrived().await.unwrap();
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-                cancel.cancel();
-            }
-        )
+        tokio::join!(parent.resume(restore).host(bindings), async {
+            barrier.arrived().await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            cancel.cancel();
+        })
         .0
         .unwrap()
     })
@@ -853,15 +856,13 @@ async fn interrupted_inline_race_reconciles_the_original_effect_before_reusing_t
         text("done"),
     ]));
     let result = parent
-        .run_from(
-            (),
-            restore_input(&head, "recover"),
+        .resume(restore_input(&head, "recover"))
+        .host(
             host.successor_bindings(&head)
                 .unwrap()
                 .0
                 .with_effect_gate(gate)
                 .with_inline_host(child_host),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -891,14 +892,14 @@ async fn inline_environment_cannot_follow_a_replaced_mount() {
             .collect(),
         text("child done"),
     ]);
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
-        .capability(Arc::new(EnvironmentTools::default()))
+        .capability_arc(Arc::new(EnvironmentTools::default()))
         .build()
         .unwrap();
     let parent = builder()
-        .child(edge("one", &child))
-        .capability(Arc::new(EnvironmentTools::default()))
+        .subagent_edge(edge("one", &child))
+        .capability_arc(Arc::new(EnvironmentTools::default()))
         .build()
         .unwrap();
     let (mut root_barrier, root_waiter) = owlagent_model::testing::StepBarrier::pair();
@@ -925,25 +926,21 @@ async fn inline_environment_cannot_follow_a_replaced_mount() {
     let child_host = Arc::new(InlineFixture {
         resources: Arc::new(move |_| {
             let id = grant.lock().unwrap().unwrap();
-            subagents::InlineResources {
-                environment: Some(subagents::BorrowEnvironment {
-                    mounts: BTreeSet::from([id]),
-                    default: Some(id),
-                    actions: BTreeSet::from([Action::Stat]),
-                }),
-                ..subagents::InlineResources::default()
-            }
+            let mut resources = subagents::InlineResources::default();
+            resources.environment = Some(subagents::BorrowEnvironment {
+                mounts: BTreeSet::from([id]),
+                default: Some(id),
+                actions: BTreeSet::from([Action::Stat]),
+            });
+            resources
         }),
         ..InlineFixture::new(child_model.clone())
     });
     let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(
-            parent.run(
-                (),
-                input(),
-                bindings.with_inline_host(child_host),
-                RunOverrides::default(),
-            ),
+            parent
+                .run(input())
+                .host(bindings.with_inline_host(child_host)),
             async {
                 root_barrier.arrived().await.unwrap();
                 let original = controller
@@ -999,15 +996,15 @@ async fn inline_browser_requires_explicit_delegation() {
         },
         capability::browser::BrowserUseCapability,
     };
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
-        .capability(Arc::new(BrowserUseCapability::new([BrowserTool::Tabs])))
+        .capability_arc(Arc::new(BrowserUseCapability::new([BrowserTool::Tabs])))
         .build()
         .unwrap();
     let parent = builder()
-        .capability(Arc::new(BrowserUseCapability::new([BrowserTool::Tabs])))
-        .child(edge("empty", &child))
-        .child(edge("granted", &child))
+        .capability_arc(Arc::new(BrowserUseCapability::new([BrowserTool::Tabs])))
+        .subagent_edge(edge("empty", &child))
+        .subagent_edge(edge("granted", &child))
         .build()
         .unwrap();
     let host = TestHost::new(model([
@@ -1027,26 +1024,22 @@ async fn inline_browser_requires_explicit_delegation() {
     );
     let child_model = model([text("granted child done")]);
     let child_host = Arc::new(InlineFixture {
-        resources: Arc::new(|invocation| subagents::InlineResources {
-            browsers: (invocation.edge == "granted")
-                .then(|| subagents::BorrowBrowser {
+        resources: Arc::new(|invocation| {
+            let mut resources = subagents::InlineResources::default();
+            if invocation.edge == "granted" {
+                resources.browsers.push(subagents::BorrowBrowser {
                     key: "fixture".into(),
                     targets: BTreeSet::from(["owned-tab".into()]),
                     tools: BTreeSet::from([BrowserTool::Tabs]),
-                })
-                .into_iter()
-                .collect(),
-            ..subagents::InlineResources::default()
+                });
+            }
+            resources
         }),
         ..InlineFixture::new(child_model.clone())
     });
     let result = parent
-        .run(
-            (),
-            input(),
-            bindings.with_inline_host(child_host),
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(bindings.with_inline_host(child_host))
         .await
         .unwrap();
     assert_eq!(
@@ -1081,16 +1074,19 @@ async fn inline_checkpoint_keeps_externalized_grandchild_through_recursive_fork(
         run::{CheckpointBlobs, HostConfiguration},
     };
     use owlagent_storage::state::StateBlobStore;
-    let leaf = HarnessBuilder::<(), String>::new("leaf")
+    let leaf = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
-    let branch = HarnessBuilder::<(), String>::new("branch")
+    let branch = AgentBuilder::new("branch")
         .cost_policy(ModelCostPolicy::Disabled)
-        .child(edge("leaf", &leaf))
+        .subagent_edge(edge("leaf", &leaf))
         .build()
         .unwrap();
-    let parent = builder().child(edge("branch", &branch)).build().unwrap();
+    let parent = builder()
+        .subagent_edge(edge("branch", &branch))
+        .build()
+        .unwrap();
     let branch_host = Arc::new(InlineFixture {
         nested: Some(Arc::new(InlineFixture::new(model([text("leaf done")])))),
         ..InlineFixture::new(model([
@@ -1109,15 +1105,13 @@ async fn inline_checkpoint_keeps_externalized_grandchild_through_recursive_fork(
         ..HostConfiguration::default()
     };
     let result = parent
-        .run(
-            (),
-            input(),
+        .run(input())
+        .host(
             host.bindings()
                 .0
                 .with_checkpoint_store(source.clone())
-                .with_host_configuration(config)
+                .replace_host_configuration(config)
                 .with_inline_host(branch_host),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -1220,7 +1214,7 @@ async fn external_during_inline_approval(permission: PermissionMode, effective_e
             DeferWhen::Continue
         }
     });
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(tool)
         .tool_review_policy(ReviewPolicy {
@@ -1229,7 +1223,10 @@ async fn external_during_inline_approval(permission: PermissionMode, effective_e
         })
         .build()
         .unwrap();
-    let parent = builder().child(edge("one", &child)).build().unwrap();
+    let parent = builder()
+        .subagent_edge(edge("one", &child))
+        .build()
+        .unwrap();
     let external = if effective_external {
         json!({"normalize":true})
     } else {
@@ -1253,12 +1250,8 @@ async fn external_during_inline_approval(permission: PermissionMode, effective_e
     let host = TestHost::new(model([delegate_turn(None), text("root result")]))
         .with_execution(Arc::new(TestExecution::default()), false);
     let result = parent
-        .run(
-            (),
-            input(),
-            host.bindings().0.with_inline_host(child_host),
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(host.bindings().0.with_inline_host(child_host))
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("root result"));
@@ -1287,7 +1280,7 @@ async fn child_unknown_keeps_original_correlation_and_fences_the_parent_batch() 
     use owlagent_core::EffectDisposition::UnknownEffect;
 
     let dispatches = Arc::new(AtomicUsize::new(0));
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(counting_tool(
             ToolDeclaration::new("escaped_action", json!({"type":"object"})),
@@ -1300,7 +1293,7 @@ async fn child_unknown_keeps_original_correlation_and_fences_the_parent_batch() 
     after.ordering = OrderingPolicy::Barrier;
     let parent = builder()
         .tool(counting_tool(after, &dispatches, true))
-        .child(edge("one", &child))
+        .subagent_edge(edge("one", &child))
         .build()
         .unwrap();
     let child_host = Arc::new(InlineFixture::new(model([argument_turn(
@@ -1315,15 +1308,15 @@ async fn child_unknown_keeps_original_correlation_and_fences_the_parent_batch() 
     });
     let parent_model = model([delegate_turn(Some("after"))]);
     let host = TestHost::new(parent_model.clone()).with_execution(execution, false);
-    let mut stream = parent.stream(
-        (),
-        input(),
-        host.bindings()
-            .0
-            .with_effect_gate(gate.clone())
-            .with_inline_host(child_host),
-        RunOverrides::default(),
-    );
+    let mut stream = parent
+        .run(input())
+        .host(
+            host.bindings()
+                .0
+                .with_effect_gate(gate.clone())
+                .with_inline_host(child_host),
+        )
+        .stream();
     let mut child_obligations = None;
     let result = loop {
         match stream.next().await.unwrap() {
@@ -1387,11 +1380,14 @@ impl GenerationAdmission for DenyChildGeneration {
 
 #[tokio::test]
 async fn child_generation_gate_still_denies_when_parent_has_no_generation_gate() {
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
-    let parent = builder().child(edge("one", &child)).build().unwrap();
+    let parent = builder()
+        .subagent_edge(edge("one", &child))
+        .build()
+        .unwrap();
     let gate = Arc::new(DenyChildGeneration(AtomicUsize::new(0)));
     let child_model = model([text("should not reach adapter")]);
     let child_host = Arc::new(InlineFixture {
@@ -1418,10 +1414,7 @@ async fn child_generation_gate_still_denies_when_parent_has_no_generation_gate()
     .with_effect_gate(execution)
     .with_thread_ordering(ordering)
     .with_inline_host(child_host);
-    let result = parent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = parent.run(input()).host(bindings).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("root result"));
     assert_eq!(gate.0.load(Ordering::SeqCst), 1);
     assert!(child_model.received().is_empty());
@@ -1434,12 +1427,12 @@ async fn child_generation_gate_still_denies_when_parent_has_no_generation_gate()
 async fn deferred_approval_resumes_delegate_exactly_once() {
     use super::deferred::{approving, fresh, head, overrides, request, successor};
 
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
     let parent = builder()
-        .child(edge("one", &child))
+        .subagent_edge(edge("one", &child))
         .tool_permissions(ToolPermissions {
             rules: [("tool/native/delegate".into(), PermissionMode::Ask)].into(),
             ..ToolPermissions::default()
@@ -1451,12 +1444,9 @@ async fn deferred_approval_resumes_delegate_exactly_once() {
     let host = TestHost::new(model([delegate_turn(None), text("root result")]))
         .with_execution(Arc::new(TestExecution::default()), false);
     let issued = parent
-        .run(
-            (),
-            input(),
-            fresh(&host).with_inline_host(child_host.clone()),
-            overrides(),
-        )
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host).with_inline_host(child_host.clone()))
         .await
         .unwrap();
     assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
@@ -1464,12 +1454,9 @@ async fn deferred_approval_resumes_delegate_exactly_once() {
     let cut = head(&host, &issued);
     let approval = request(&cut, |_| approving());
     let completed = parent
-        .run_from(
-            (),
-            approval.clone(),
-            successor(&host, &cut).with_inline_host(child_host.clone()),
-            overrides(),
-        )
+        .resume(approval.clone())
+        .overrides(overrides())
+        .host(successor(&host, &cut).with_inline_host(child_host.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -1483,12 +1470,9 @@ async fn deferred_approval_resumes_delegate_exactly_once() {
         CallDisposition::Returned
     ));
     let duplicate = parent
-        .run_from(
-            (),
-            approval,
-            successor(&host, &cut).with_inline_host(child_host),
-            overrides(),
-        )
+        .resume(approval)
+        .overrides(overrides())
+        .host(successor(&host, &cut).with_inline_host(child_host))
         .await
         .unwrap();
     assert!(
@@ -1502,7 +1486,7 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
     use super::deferred::{fresh, overrides};
 
     let dispatched = Arc::new(AtomicUsize::new(0));
-    let child = HarnessBuilder::<(), String>::new("leaf")
+    let child = AgentBuilder::new("leaf")
         .cost_policy(ModelCostPolicy::Disabled)
         .tool(counting_tool(
             ToolDeclaration::new("child_work", json!({"type":"object"})),
@@ -1516,7 +1500,7 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
     reviewed.version = "1".into();
     let not_approved = Arc::new(AtomicUsize::new(0));
     let parent = builder()
-        .child(edge("one", &child))
+        .subagent_edge(edge("one", &child))
         .tool(counting_tool(reviewed, &not_approved, true))
         .tool_review_policy(ReviewPolicy {
             at_threshold: ReviewAction::Ask,
@@ -1535,14 +1519,15 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
         .collect();
     let host = TestHost::new(model([delegate_turn(Some("reviewed")), slow_review]))
         .with_execution(Arc::new(TestExecution::default()), false);
-    let mut stream = parent.stream(
-        (),
-        input(),
-        fresh(&host)
-            .with_tool_reviewer(ToolReviewer::default())
-            .with_inline_host(child_host),
-        overrides(),
-    );
+    let mut stream = parent
+        .run(input())
+        .overrides(overrides())
+        .host(
+            fresh(&host)
+                .with_tool_reviewer(ToolReviewer::default())
+                .with_inline_host(child_host),
+        )
+        .stream();
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         let mut in_review = false;
         let mut observations = 0;
@@ -1585,13 +1570,13 @@ async fn real_async_submission_carries_only_a_detached_tool_link() {
     use owlagent_harness::otel::OtelConfig;
     for (trace_parent, invalid_context) in [(true, false), (false, false), (false, true)] {
         let (_provider, spans, config) = super::trace_fixture();
-        let child = HarnessBuilder::<(), String>::new("trace-child")
+        let child = AgentBuilder::new("trace-child")
             .default_dependencies(|| ())
             .cost_policy(ModelCostPolicy::Disabled)
             .otel(config())
             .build()
             .unwrap();
-        let parent = builder().child(edge("trace-child", &child));
+        let parent = builder().subagent_edge(edge("trace-child", &child));
         let parent = if trace_parent {
             parent.otel(config())
         } else if invalid_context {
@@ -1626,12 +1611,8 @@ async fn real_async_submission_carries_only_a_detached_tool_link() {
             cancelled: AtomicUsize::new(0),
         });
         let result = parent
-            .run(
-                (),
-                input(),
-                host.bindings().0.with_subagent_operator(operator.clone()),
-                RunOverrides::default(),
-            )
+            .run(input())
+            .host(host.bindings().0.with_subagent_operator(operator.clone()))
             .await
             .unwrap();
         assert_eq!(result.output.as_deref(), Some("parent done"));
@@ -1645,12 +1626,8 @@ async fn real_async_submission_carries_only_a_detached_tool_link() {
         };
         let child_input = queued.plan.context.into_input(input().key);
         let result = child
-            .run(
-                (),
-                child_input,
-                bindings.with_otel_link(link),
-                RunOverrides::default(),
-            )
+            .run(child_input)
+            .host(bindings.with_otel_link(link))
             .await
             .unwrap();
         assert_eq!(result.output.as_deref(), Some("child done"));

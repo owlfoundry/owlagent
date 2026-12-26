@@ -5,28 +5,20 @@ description: Follow the eight-crate dependency graph and see how OwlAgent separa
 
 # Architecture
 
-Build a definition once and start two independent runs. The base harness owns execution. The host owns identities, grants, and the storage transaction. This example reuses `prompt()` and the `testing` imports from [Getting started](./getting-started).
+Build the definition once and bind the context for each run. This example uses the model from [Getting started](./getting-started).
 
 ## Freeze behavior, bind per run
 
 ```rust
-let agent: Agent<(), String> = HarnessBuilder::new("repeat")
-    .cost_policy(ModelCostPolicy::Disabled)
-    .text_output()
-    .build().unwrap();
-let host = TestHost::new(Arc::new(TestModel::new()));
-for _ in 0..2 {
-    let (bindings, _) = host.bindings();
-    let result = agent.run((), prompt(), bindings, Default::default()).await.unwrap();
-    println!("{}", result.output.unwrap());
+let agent = Agent::builder("repeat").build()?;
+let binding = model.binding();
+for input in ["Say hello", "Say goodbye"] {
+    let result = agent.run(input).embedded(binding.clone()).await?;
+    println!("{}", result.into_output()?);
 }
 ```
 
-`build()` freezes the output contract and capabilities. `bindings()` allocates fresh thread, lineage, run, and cancellation identities. Expect `Test response 0` twice; neither call reads the other's history. To continue a committed run, use [run_from](./host-runs).
-
-::: warning Definition error
-Choose exactly one cost policy, even if it is `Disabled`. Omitting it or registering two policies fails at build time, before a model can run.
-:::
+Each embedded run starts with a fresh identity and history. An application Host can supply its own bindings and use [`run_from`](./host-runs) to continue from committed history. Text output and disabled pricing are the defaults; opt in to pricing with `.pricing(...)`.
 
 ## Crate dependencies
 

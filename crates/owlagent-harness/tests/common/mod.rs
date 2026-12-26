@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use owlagent_core::{ErrorKind, HistoryScope, LineageId, RunId, SafeFailure, ThreadId};
 use owlagent_harness::{
-    HarnessBuilder,
+    AgentBuilder,
     capability::{Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, StateCodec},
     composition::ModelCostPolicy,
     run::{
@@ -103,8 +103,8 @@ impl Capability for TestCapability {
     }
 }
 
-pub fn text_builder() -> HarnessBuilder {
-    HarnessBuilder::<(), String>::new("text-agent")
+pub fn text_builder() -> AgentBuilder {
+    AgentBuilder::new("text-agent")
         .instructions("Return an answer.")
         .default_dependencies(|| ())
         .text_output()

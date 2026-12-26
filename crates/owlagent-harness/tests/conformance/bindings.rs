@@ -117,7 +117,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
         TestRunContext::bind(
             child.definition(),
             bindings("child")
-                .with_host_configuration(host.clone())
+                .replace_host_configuration(host.clone())
                 .with_parent_configuration(parent.configuration()),
             overrides,
             &state,
@@ -204,7 +204,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
     assert_eq!(
         TestRunContext::bind(
             child.definition(),
-            bindings("no-sink").with_host_configuration(supported.clone()),
+            bindings("no-sink").replace_host_configuration(supported.clone()),
             deferred.clone(),
             &state,
         )
@@ -218,7 +218,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
         TestHost::new(Arc::new(TestModel::new()))
             .checkpoint_bindings()
             .0
-            .with_host_configuration(supported),
+            .replace_host_configuration(supported),
         deferred,
         &state,
     )
@@ -236,7 +236,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
     let mut owner = TestCapability::new("network", &Events::default());
     owner.requirements.egress = EgressPolicy::AllowedHosts(set(["outside"]));
     let restricted = text_builder()
-        .capability(Arc::new(owner))
+        .capability_arc(Arc::new(owner))
         .limits(parent.configuration().limits().clone())
         .build()
         .unwrap();
@@ -454,8 +454,8 @@ async fn scoped_resources_check_current_authority_even_with_an_earlier_binding()
     }));
     let sibling_id = sibling.id.clone();
     let agent = text_builder()
-        .capability(Arc::new(caller))
-        .capability(Arc::new(sibling))
+        .capability_arc(Arc::new(caller))
+        .capability_arc(Arc::new(sibling))
         .build()
         .unwrap();
     let missing = TestRunContext::bind(

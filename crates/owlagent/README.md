@@ -19,7 +19,7 @@ Replace `src/main.rs` with:
 use owlagent::{
     core::{Content, InputId, InputKey, InputSource},
     harness::{
-        Agent, HarnessBuilder, RunInput, composition::ModelCostPolicy,
+        Agent, AgentBuilder, RunInput, composition::ModelCostPolicy,
         testing::TestHost,
     },
     model::testing::TestModel,
@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let agent: Agent<(), String> = HarnessBuilder::new("hello")
+    let agent: Agent<(), String> = AgentBuilder::new("hello")
         .cost_policy(ModelCostPolicy::Disabled)
         .text_output()
         .build()
@@ -38,7 +38,7 @@ async fn main() {
         .custom_output("Hello from OwlAgent".into());
     let (bindings, _) = TestHost::new(Arc::new(model)).bindings();
     let result = agent
-        .run((), prompt(), bindings, Default::default())
+        .run(prompt()).host(bindings)
         .await
         .unwrap();
     println!("{}", result.output.unwrap());

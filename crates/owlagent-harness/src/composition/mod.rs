@@ -11,7 +11,7 @@ pub use cost::{
     CatalogModelCostCapability, CostEvaluator, MODEL_COST_CAPABILITY_ID, ModelCostCapability,
     ModelCostPolicy, NoModelCostCapability,
 };
-pub use definition::{Agent, AgentDefinition, BuildError, HarnessBuilder};
+pub use definition::{Agent, AgentBuilder, AgentDefinition, BuildError};
 pub use output::{AcceptedOutput, JsonProjection, OutputCandidate, OutputContract, OutputSchema};
 
 pub(crate) use definition::DependencyValue;

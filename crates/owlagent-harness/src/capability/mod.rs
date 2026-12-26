@@ -17,8 +17,11 @@ pub use objects::ObjectStoreCapability;
 mod post_run;
 mod state;
 
+#[cfg(feature = "browser")]
+pub use lifecycle::BrowserRequirement;
 pub use lifecycle::{
     Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
+    TypedCapabilityInput,
 };
 pub use post_run::{
     PostRunContext, PostRunIssue, PostRunOutcome, PostRunParticipant, PostRunSession, SettledFacts,

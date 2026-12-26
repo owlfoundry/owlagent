@@ -35,10 +35,10 @@ let bindings = bindings.with_browsers(catalog);
 
 ```rust
 use std::sync::Arc;
-use owlagent::harness::{HarnessBuilder, environment::ComputerTools};
+use owlagent::harness::{AgentBuilder, environment::ComputerTools};
 
-let builder: HarnessBuilder = HarnessBuilder::new("desktop")
-    .capability(Arc::new(ComputerTools::default()));
+let builder: AgentBuilder = AgentBuilder::new("desktop")
+    .capability_arc(Arc::new(ComputerTools::default()));
 ```
 
 | 用途       | 工具                                                                  |

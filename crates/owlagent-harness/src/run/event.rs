@@ -1,11 +1,12 @@
 use owlagent_core::{
-    CallArguments, CallDisposition, CallKey, CanonicalHistory, Content, InputKey, ModelAttemptId,
-    ModelCallId, ObjectRef, ResponseId, RunId, ThreadId, UsageSnapshot,
+    CallArguments, CallDisposition, CallKey, CanonicalHistory, Content, InputId, InputKey,
+    InputSource, ModelAttemptId, ModelCallId, ObjectRef, ResponseId, RunId, SafeFailure, ThreadId,
+    UsageSnapshot,
 };
 use owlagent_model::{NewGenerationReason, Transport};
 use time::OffsetDateTime;
 
-use super::{BudgetUsage, RunOutcome};
+use super::{BudgetUsage, RunDisposition, RunOutcome};
 use crate::{
     capability::PostRunSession,
     usage::{PendingUsage, UsageDisplay},
@@ -16,6 +17,42 @@ use crate::{
 pub struct RunInput {
     pub key: InputKey,
     pub content: Vec<Content>,
+}
+
+impl RunInput {
+    /// Start a fresh text invocation with a unique local input key.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::keyed(
+            "local",
+            uuid::Uuid::new_v4().to_string(),
+            vec![Content::Text(text.into())],
+        )
+    }
+
+    /// Preserve the caller's stable source and ID for Host-side deduplication.
+    #[must_use]
+    pub fn keyed(source: impl Into<String>, id: impl Into<String>, content: Vec<Content>) -> Self {
+        Self {
+            key: InputKey {
+                source: InputSource::new(source),
+                input_id: InputId::new(id),
+            },
+            content,
+        }
+    }
+}
+
+impl From<&str> for RunInput {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<String> for RunInput {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +145,7 @@ impl From<&owlagent_core::CallReply> for PublicReply {
 
 /// Safe observations. Canonical replay parts and provider payload metadata stay in the driver.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HarnessObservation {
     RunStarted,
     /// Child observations have their own header while the enclosing event is sequenced by the root.
@@ -283,4 +321,92 @@ pub struct HarnessRunResult<O> {
     pub unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub post_run: Option<PostRunSession>,
     pub deferred: Option<crate::tools::DeferredToolRequests>,
+}
+
+/// The settled disposition and its typed output or continuation evidence.
+#[non_exhaustive]
+pub enum RunResultView<'a, O> {
+    Completed(Option<&'a O>),
+    Deferred(&'a crate::tools::DeferredToolRequests),
+    ProviderSuspended,
+    Failed(&'a SafeFailure),
+    Cancelled,
+}
+
+impl<O> HarnessRunResult<O> {
+    #[must_use]
+    pub fn view(&self) -> RunResultView<'_, O> {
+        match self.outcome.disposition() {
+            RunDisposition::Completed => RunResultView::Completed(self.output.as_ref()),
+            RunDisposition::Suspended => self
+                .deferred
+                .as_ref()
+                .map_or(RunResultView::ProviderSuspended, RunResultView::Deferred),
+            RunDisposition::Failed(error) => RunResultView::Failed(error),
+            RunDisposition::Cancelled => RunResultView::Cancelled,
+        }
+    }
+
+    /// Extract a completed business value. A completed live session can have no output.
+    /// # Errors
+    /// Returns the full terminal result when it did not produce a completed business value.
+    pub fn into_output(mut self) -> Result<O, RunIncomplete<O>> {
+        if matches!(self.outcome.disposition(), RunDisposition::Completed)
+            && let Some(output) = self.output.take()
+        {
+            return Ok(output);
+        }
+        Err(RunIncomplete(Box::new(self)))
+    }
+}
+
+/// A settled Run that did not return a completed business value.
+pub struct RunIncomplete<O>(Box<HarnessRunResult<O>>);
+
+impl<O> RunIncomplete<O> {
+    #[must_use]
+    pub fn result(&self) -> &HarnessRunResult<O> {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_result(self) -> HarnessRunResult<O> {
+        *self.0
+    }
+
+    #[must_use]
+    pub fn failure(&self) -> Option<&SafeFailure> {
+        match self.0.outcome.disposition() {
+            RunDisposition::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl<O> std::fmt::Debug for RunIncomplete<O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunIncomplete")
+            .field("disposition", self.0.outcome.disposition())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<O> std::fmt::Display for RunIncomplete<O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.view() {
+            RunResultView::Completed(_) => {
+                f.write_str("The Run completed without a business value.")
+            }
+            RunResultView::Deferred(_) => f.write_str("The Run awaits deferred tool work."),
+            RunResultView::ProviderSuspended => f.write_str("The model suspended the Run."),
+            RunResultView::Failed(error) => std::fmt::Display::fmt(error, f),
+            RunResultView::Cancelled => f.write_str("The Run was cancelled."),
+        }
+    }
+}
+
+impl<O> std::error::Error for RunIncomplete<O> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.failure().map(|error| error as _)
+    }
 }

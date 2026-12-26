@@ -27,7 +27,7 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 use crate::{
-    HarnessBuilder,
+    AgentBuilder,
     capability::{Capability, CapabilityId},
     composition::{ModelCostPolicy, OutputContract},
     environment::{
@@ -69,7 +69,7 @@ fn live(listener: &TcpListener, invoked: Arc<AtomicUsize>) -> (TestHost, LiveSes
 fn live_with(
     listener: &TcpListener,
     desktop: LiveDesktopConfig,
-    configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
+    configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
     bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
 ) -> (TestHost, CancellationToken, LiveSession<String>) {
     let (host, cancel, session, _) = live_script(listener, desktop, configure, bind, Vec::new());
@@ -79,7 +79,7 @@ fn live_with(
 fn live_script(
     listener: &TcpListener,
     desktop: LiveDesktopConfig,
-    configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
+    configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
     bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
     review_steps: Vec<Vec<Step>>,
 ) -> (
@@ -133,7 +133,7 @@ fn live_script(
         .with_local_network()
         .with_execution(execution.clone(), true);
     let agent = configure(
-        HarnessBuilder::new("realtime-loopback")
+        AgentBuilder::new("realtime-loopback")
             .default_dependencies(|| ())
             .output(OutputContract::text())
             .cost_policy(ModelCostPolicy::Disabled)
@@ -335,7 +335,12 @@ async fn barge_in_before_response_commit_discards_the_proposed_effect() {
     assert_eq!(terminal.usage.requests, 1);
     assert_eq!(terminal.usage.tokens.output_tokens, Some(6));
     assert_eq!(terminal.outcome.disposition(), &RunDisposition::Completed);
-    assert!(terminal.output.is_none());
+    let incomplete = terminal.into_output().unwrap_err();
+    assert!(matches!(
+        incomplete.result().view(),
+        crate::run::RunResultView::Completed(None)
+    ));
+    assert!(incomplete.failure().is_none());
 }
 
 struct NativeSession {
@@ -350,14 +355,14 @@ struct NativeSession {
 
 impl NativeSession {
     async fn new(
-        configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
+        configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
         bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
     ) -> Self {
         Self::new_with_script(configure, bind, Vec::new()).await.0
     }
 
     async fn new_with_script(
-        configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
+        configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
         bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
         review_steps: Vec<Vec<Step>>,
     ) -> (Self, Arc<ScriptedModel>) {
@@ -371,7 +376,7 @@ impl NativeSession {
         let (_, cancel, session, script) = live_script(
             &listener,
             LiveDesktopConfig::new(DesktopMode::Control).native_share(share, Arc::new(|_, _| true)),
-            |builder| configure(builder.capability(Arc::new(ComputerTools::default()))),
+            |builder| configure(builder.capability_arc(Arc::new(ComputerTools::default()))),
             move |bindings, execution| bind(bindings.with_environment(catalog).0, execution),
             review_steps,
         );
@@ -1391,7 +1396,7 @@ async fn second_manual_response_cannot_use_the_previous_rounds_dynamic_tools() {
     let (_, _, session) = live_with(
         &listener,
         LiveDesktopConfig::new(DesktopMode::Guide),
-        |builder| builder.capability(hooks.clone()),
+        |builder| builder.capability_arc(hooks.clone()),
         |bindings, _| bindings,
     );
     let handle = session.handle();
@@ -1437,7 +1442,7 @@ async fn response_hook_can_veto_native_effects_before_dispatch() {
         events: Mutex::default(),
     });
     let mut live = NativeSession::new(
-        |builder| builder.capability(hooks.clone()),
+        |builder| builder.capability_arc(hooks.clone()),
         |bindings, _| bindings,
     )
     .await;
@@ -1641,7 +1646,7 @@ mod codeact_response {
             LiveDesktopConfig::new(DesktopMode::Guide),
             |builder| {
                 builder
-                    .capability(Arc::new(CodeActCapability::new([CodeActRunner::Program])))
+                    .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Program])))
                     .tool_permissions(ToolPermissions {
                         rules: [("tool/native/run_program".into(), PermissionMode::Ask)].into(),
                         ..Default::default()
@@ -1711,7 +1716,9 @@ mod codeact_response {
     async fn nested_screenshots_follow_admission_order_and_stay_out_of_vm_media() {
         let runtime = Arc::new(Runtime::default());
         let mut live = NativeSession::new(
-            |builder| builder.capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline]))),
+            |builder| {
+                builder.capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            },
             |bindings, _| bindings.with_codeact_runtime(Arc::new(Session(runtime.clone()))),
         )
         .await;
@@ -1786,7 +1793,7 @@ mod codeact_response {
         let output_bytes = 256;
         let mut live = NativeSession::new(
             |builder| {
-                builder.capability(Arc::new(
+                builder.capability_arc(Arc::new(
                     CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
                         output_bytes,
                         ..CodeActLimits::default()
@@ -1835,7 +1842,7 @@ mod codeact_response {
         let mut live = NativeSession::new(
             |builder| {
                 builder
-                    .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+                    .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
                     .tool_permissions(ToolPermissions {
                         default: PermissionMode::Allow,
                         rules: [("tool/computer/computer_click".into(), PermissionMode::Ask)]
@@ -1909,7 +1916,9 @@ mod codeact_response {
         let (_, _, session) = live_with(
             &listener,
             LiveDesktopConfig::new(DesktopMode::Guide),
-            |builder| builder.capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline]))),
+            |builder| {
+                builder.capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            },
             |bindings, _| bindings.with_codeact_runtime(Arc::new(Session(runtime.clone()))),
         );
         let handle = session.handle();

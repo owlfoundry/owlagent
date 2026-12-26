@@ -22,6 +22,11 @@ allow = [
     "Zlib",
 ]
 
+# The offline schema resolver uses this permissively licensed URI dependency.
+[[licenses.exceptions]]
+name = "borrow-or-share"
+allow = ["MIT-0"]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"

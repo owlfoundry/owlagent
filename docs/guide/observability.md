@@ -21,7 +21,7 @@ let agent = builder.otel(otel).build()?;
 let bindings = bindings
     .with_otel_parent(parent_context)
     .with_otel_session_id("review-session-42");
-let result = agent.run((), input, bindings, Default::default()).await?;
+let result = agent.run(input).host(bindings).await?;
 ```
 
 Look for `harness.run` under the parent trace and `execute_tool` for an actual invocation. `Standard` and `Full` allow a bounded `session.id`; the fallback is a valid thread ID. It never becomes a metric dimension. For metrics, supply `with_meter_provider` and set `metrics` to `Some(MetricsLevel::Standard)`.

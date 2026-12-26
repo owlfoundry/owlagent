@@ -64,6 +64,10 @@ impl ClientTools {
     }
 }
 
+impl crate::capability::TypedCapabilityInput for ClientTools {
+    type Input = ClientToolsInput;
+}
+
 impl Capability for ClientTools {
     fn id(&self) -> &CapabilityId {
         &self.id
@@ -89,7 +93,7 @@ impl Capability for ClientTools {
             &self.defaults
         };
         let mut ids = BTreeSet::new();
-        let mut registrations = Toolset::default();
+        let mut registrations = Toolset::<()>::default();
         for tool in tools {
             if tool.source.trim().is_empty()
                 || tool.name.trim().is_empty()
@@ -121,6 +125,8 @@ impl Capability for ClientTools {
             .scratch::<Vec<super::registration::RegisteredTool>>()
             .expect("ClientTools owns its binding scratch")
             .clone();
-        Box::pin(std::future::ready(Ok(vec![Toolset(registrations)])))
+        Box::pin(std::future::ready(Ok(vec![Toolset::from_registered(
+            registrations,
+        )])))
     }
 }

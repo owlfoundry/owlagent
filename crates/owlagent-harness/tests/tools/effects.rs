@@ -102,13 +102,11 @@ async fn gate_retry_spends_the_actual_target_budget_and_suppresses_every_output(
             let host = TestHost::new(model((0..=limit).map(|_| turn())))
                 .with_execution(Arc::new(TestExecution::default()), false);
             let result = agent
-                .run(
-                    (),
-                    input(),
+                .run(input())
+                .host(
                     host.bindings()
                         .0
                         .with_effect_gate(Arc::new(CorrectBeforeDispatch)),
-                    RunOverrides::default(),
                 )
                 .await
                 .unwrap();
@@ -252,14 +250,12 @@ async fn exhausted_gate_retry_stops_pending_dispatch_but_keeps_started_sibling_r
             host.bindings()
         };
         let result = agent
-            .run(
-                (),
-                input(),
+            .run(input())
+            .host(
                 bindings
                     .0
                     .with_effect_gate(gate)
                     .with_tool_object_export(export),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -420,12 +416,8 @@ async fn handler_errors_preserve_explicit_effect_evidence_at_each_boundary() {
         let host = TestHost::new(model([argument_turn("work", &json!({})), text("done")]))
             .with_execution(execution.clone(), false);
         let result = agent
-            .run(
-                (),
-                input(),
-                host.bindings().0.with_effect_gate(gate.clone()),
-                RunOverrides::default(),
-            )
+            .run(input())
+            .host(host.bindings().0.with_effect_gate(gate.clone()))
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);

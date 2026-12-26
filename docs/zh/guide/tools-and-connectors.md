@@ -5,25 +5,20 @@ description: 用独立的宿主授权和执行策略接入本地函数及外部�
 
 # 工具与连接器
 
-先为智能体开放一个 Rust 函数，再按需接入远程工具和回调。基础版本支持本地工具、Web 和连接器接口。宿主负责授权、执行顺序和副作用准入。下例使用 `serde_json` 和已配置计价策略的 `HarnessBuilder<(), String>`。
+用异步 Rust 闭包给智能体添加本地工具。通过 `LocalHost` 运行时，静态注册的本地工具可直接执行。
 
 ## 注册本地函数
 
 ```rust
-use owlagent::{core::Content, harness::tools::{Tool, ToolDeclaration}};
-use serde_json::{Value, json};
+use owlagent::Agent;
 
-let ping = Tool::standalone(
-    ToolDeclaration::new("ping", json!({"type":"object", "properties":{}})),
-    Ok::<Value, _>,
-    None,
-    |_, _| Box::pin(async { Ok(()) }),
-    |()| Ok(vec![Content::Text("pong".into())]),
-);
-let agent = builder.tool(ping).build()?;
+let agent = Agent::builder("status")
+    .tool_text0("ping", "Return service status", || async { "pong" })
+    .build()?;
+let text = agent.run("Call ping").embedded(model.binding()).await?.into_output()?;
 ```
 
-让模型用 `{}` 调用 `ping`，工具回复里应出现 `pong`。检查工具本身的结果，再核对模型最终答复。
+带参数的工具用 `tool_fn`；参数类型派生 `Deserialize`、`Serialize` 和 `JsonSchema`。使用 `tool_with_context` 可获取本次调用的 `operation_id`、目标身份、取消令牌和期限。使用 `Toolset` 把相关工具分组注册。
 
 ```mermaid 发现阶段展示脱敏后的定义，执行仍需针对原目标授权。
 flowchart TD
@@ -43,7 +38,7 @@ flowchart TD
 ```rust
 use owlagent::{
     core::PrivateNetworkAccess,
-    harness::{capability::Capability, run::HostConfiguration},
+    harness::run::HostConfiguration,
 };
 
 let mut host: HostConfiguration = local_run_policy;
@@ -54,9 +49,9 @@ match &mut host.limits.allowed_hosts {
 }
 host.limits.private_network_access.get_or_insert(PrivateNetworkAccess::AllowLocal);
 let bindings = bindings
-    .with_input(mcp.id().clone(), mcp_input)
+    .bind(&mcp, mcp_input)
     .with_codeact_runtime(runtime)
-    .with_host_configuration(host);
+    .replace_host_configuration(host);
 ```
 
 - **MCP：** 只保留未指定 `audience`，或受众合法且包含 `assistant` 的内容块。仅面向用户、受众为空或格式错误的块都会被丢弃。协议层 `_meta` 不进入模型内容，`structuredContent` 仍按业务数据处理。
@@ -64,7 +59,7 @@ let bindings = bindings
 - **Web 和连接器：** 搜索和抓取由 `WebProvider` 提供。为 `ConnectorProvider`、`ConnectorHost` 固定账号和目录版本。接收 webhook 时先验证原始消息并去重，再投递。
 
 ::: warning 直连网络
-`with_host_configuration` 会替换整份宿主配置。不要用 `HostConfiguration::default()` 覆盖已有的主机限制、预算、授权和必需检查。
+`replace_host_configuration` 会替换整份宿主配置。不要用 `HostConfiguration::default()` 覆盖已有的主机限制、预算、授权和必需检查。
 
 直连默认采用 `PrivateNetworkAccess::Deny`。`AllowLocal` 作用于整次运行，不限于某个 MCP 服务。上例保留显式的 `Deny`，也不会把已被排除的回环地址加回允许列表。云元数据地址始终被拒绝。每次连接前都要复核重定向目标和解析出的地址。
 :::

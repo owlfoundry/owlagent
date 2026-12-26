@@ -43,7 +43,17 @@ impl ResourceRequirement {
     }
 }
 
+/// A browser catalog must be bound explicitly for a capability that uses browsers.
+#[cfg(feature = "browser")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BrowserRequirement {
+    #[default]
+    Unused,
+    Required,
+}
+
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CapabilityRequirements {
     pub dependencies: bool,
     pub host_input: ResourceRequirement,
@@ -51,7 +61,7 @@ pub struct CapabilityRequirements {
     pub object_store: ResourceRequirement,
     pub environment: ResourceRequirement,
     #[cfg(feature = "browser")]
-    pub browsers: ResourceRequirement,
+    pub browsers: BrowserRequirement,
     pub grants: BTreeSet<String>,
     pub egress: EgressPolicy,
     pub cleanup_required: bool,
@@ -66,12 +76,17 @@ impl Default for CapabilityRequirements {
             object_store: ResourceRequirement::Unused,
             environment: ResourceRequirement::Unused,
             #[cfg(feature = "browser")]
-            browsers: ResourceRequirement::Unused,
+            browsers: BrowserRequirement::Unused,
             grants: BTreeSet::new(),
             egress: EgressPolicy::LocalOnly,
             cleanup_required: true,
         }
     }
+}
+
+/// Declare the Host-supplied input stored under this capability's `Capability::id`.
+pub trait TypedCapabilityInput: Capability {
+    type Input: Send + Sync + 'static;
 }
 
 /// Fresh owner-local scratch and an optional, independent post-Run participant.

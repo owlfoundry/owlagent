@@ -5,6 +5,7 @@ pub(crate) mod bindings;
 mod boundary;
 #[cfg(feature = "browser")]
 mod browser_effect;
+mod builder;
 #[cfg(feature = "codeact")]
 pub(crate) mod codeact;
 pub(crate) mod compaction;
@@ -16,6 +17,7 @@ mod event;
 pub(crate) mod execution;
 mod generation;
 mod lifecycle;
+mod local;
 mod media;
 mod memory;
 mod output;
@@ -28,12 +30,16 @@ mod skills;
 mod step;
 mod stream;
 
+pub use boundary::CheckpointBinding;
+pub use builder::{BoundInvocation, RunBuilder};
 pub use compaction::CompactionBinding;
 pub use event::{
     BrowserHumanControlPhase, EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult,
     HarnessRunResultEvent, MemoryDelivery, MemoryStatus, ModelPartKey, PatchStatus, PublicCall,
-    PublicCallRoute, PublicPartKind, PublicReply, PublicResultPart, RunInput,
+    PublicCallRoute, PublicPartKind, PublicReply, PublicResultPart, RunIncomplete, RunInput,
+    RunResultView,
 };
+pub use local::LocalHost;
 pub use projection::{
     CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,
     EstimateRequestTokens, InstructionBlock, InstructionPlacement, RequestContext,
@@ -60,4 +66,6 @@ pub use lifecycle::{CleanupIssue, RunDisposition, RunOutcome};
 pub(crate) use configuration::valid_selector;
 pub(crate) use lifecycle::{BindPlan, BoundRun, EnteredRun};
 
-pub(crate) use stream::{RunStart, start, typed};
+#[cfg(feature = "realtime")]
+pub(crate) use stream::start_typed;
+pub(crate) use stream::{RunStart, start};

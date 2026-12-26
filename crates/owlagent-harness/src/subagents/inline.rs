@@ -51,6 +51,7 @@ pub struct BorrowBrowser {
 }
 
 #[derive(Default)]
+#[non_exhaustive]
 pub struct InlineResources {
     pub environment: Option<BorrowEnvironment>,
     #[cfg(feature = "browser")]

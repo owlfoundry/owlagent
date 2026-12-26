@@ -25,6 +25,23 @@ pub use owlagent_storage as storage;
 #[cfg(feature = "stream-protocol")]
 pub use owlagent_stream_protocol as stream_protocol;
 
+pub use owlagent_core::{Content, SafeFailure, Usage};
+pub use owlagent_harness::{
+    Agent, AgentBuilder, AgentDefinition, HarnessRunEvent, HarnessRunResult, HarnessRunStream,
+    RunInput,
+    composition::BuildError,
+    run::{CheckpointBinding, LocalHost, RunBindings, RunBuilder, RunIncomplete, RunResultView},
+    tools::{IntoToolOutput, Json, Tool, ToolCallContext, Toolset},
+};
+pub use owlagent_model::{
+    CancellationToken, Model, ModelBinding,
+    adapters::{anthropic::AnthropicMessages, google::GoogleGemini, openai::OpenAiResponses},
+};
+#[cfg(feature = "prices-refresh")]
+pub use owlagent_prices::PriceCache;
+#[cfg(feature = "prices")]
+pub use owlagent_prices::bundled as bundled_prices;
+
 #[cfg(test)]
 mod tests {
     // `Into` could accept conversions between different types; this only accepts identity.
@@ -32,6 +49,43 @@ mod tests {
     impl<T: ?Sized> Same<T> for T {}
 
     fn same<Direct: ?Sized, Facade: ?Sized + Same<Direct>>() {}
+
+    #[test]
+    fn root_api_preserves_the_owning_type_ids() {
+        fn same_type_id<A: ?Sized + 'static, B: ?Sized + 'static>() {
+            assert_eq!(std::any::TypeId::of::<A>(), std::any::TypeId::of::<B>());
+        }
+        use owlagent_harness as harness;
+        use owlagent_model as model;
+        same_type_id::<super::Agent, harness::Agent>();
+        same_type_id::<super::AgentBuilder, harness::AgentBuilder>();
+        same_type_id::<super::AgentDefinition, harness::AgentDefinition>();
+        same_type_id::<super::BuildError, harness::composition::BuildError>();
+        same_type_id::<super::Tool<()>, harness::tools::Tool<()>>();
+        same_type_id::<super::Toolset<()>, harness::tools::Toolset<()>>();
+        same_type_id::<super::ToolCallContext, harness::tools::ToolCallContext>();
+        same_type_id::<super::Json<()>, harness::tools::Json<()>>();
+        same_type_id::<super::LocalHost<'static>, harness::run::LocalHost<'static>>();
+        same_type_id::<super::RunInput, harness::RunInput>();
+        same_type_id::<super::RunBuilder<(), String>, harness::run::RunBuilder<(), String>>();
+        same_type_id::<super::RunBindings<'static>, harness::run::RunBindings<'static>>();
+        same_type_id::<super::RunIncomplete<String>, harness::run::RunIncomplete<String>>();
+        same_type_id::<super::CheckpointBinding, harness::run::CheckpointBinding>();
+        same_type_id::<super::HarnessRunResult<String>, harness::HarnessRunResult<String>>();
+        same_type_id::<super::HarnessRunEvent<String>, harness::HarnessRunEvent<String>>();
+        same_type_id::<super::HarnessRunStream<String>, harness::HarnessRunStream<String>>();
+        same_type_id::<super::Content, owlagent_core::Content>();
+        same_type_id::<super::Usage, owlagent_core::Usage>();
+        same_type_id::<super::SafeFailure, owlagent_core::SafeFailure>();
+        same_type_id::<dyn super::Model, dyn model::Model>();
+        same_type_id::<super::ModelBinding<'static>, model::ModelBinding<'static>>();
+        same_type_id::<super::CancellationToken, model::CancellationToken>();
+        same_type_id::<super::OpenAiResponses, model::adapters::openai::OpenAiResponses>();
+        same_type_id::<super::AnthropicMessages, model::adapters::anthropic::AnthropicMessages>();
+        same_type_id::<super::GoogleGemini, model::adapters::google::GoogleGemini>();
+        #[cfg(feature = "prices-refresh")]
+        same_type_id::<super::PriceCache, owlagent_prices::PriceCache>();
+    }
 
     #[test]
     fn reexports_owning_crate_types_without_wrappers() {

@@ -6,7 +6,7 @@ use std::{
 
 use owlagent_core::{BytesValue, SafeFailure};
 use owlagent_harness::{
-    HarnessBuilder,
+    AgentBuilder,
     capability::{CapabilityBinding, CapabilityId, CapabilityState, Namespace, StateCodec},
     composition::ModelCostPolicy,
     run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunOverrides},
@@ -69,10 +69,11 @@ async fn overlapping_runs_isolate_scratch_and_state_while_attempts_reuse_binding
             Ok(())
         })
     }));
-    let agent = HarnessBuilder::<String>::new("concurrent")
+    let agent = AgentBuilder::new("concurrent")
+        .deps::<String>()
         .cost_policy(ModelCostPolicy::Disabled)
         .text_output()
-        .capability(Arc::new(owner))
+        .capability_arc(Arc::new(owner))
         .build()
         .unwrap();
     let id = CapabilityId::new("isolated");
@@ -144,9 +145,9 @@ async fn partial_entry_unwinds_only_successes_and_preserves_primary_failure() {
         }
     }));
     let agent = text_builder()
-        .capability(Arc::new(a))
-        .capability(Arc::new(b))
-        .capability(Arc::new(TestCapability::new("C", &events)))
+        .capability_arc(Arc::new(a))
+        .capability_arc(Arc::new(b))
+        .capability_arc(Arc::new(TestCapability::new("C", &events)))
         .build()
         .unwrap();
     let result = TestRunContext::bind(
@@ -219,9 +220,9 @@ async fn cancellation_during_entry_still_runs_bounded_cleanup() {
         }
     }));
     let agent = text_builder()
-        .capability(Arc::new(a))
-        .capability(Arc::new(b))
-        .capability(Arc::new(TestCapability::new("C", &events)))
+        .capability_arc(Arc::new(a))
+        .capability_arc(Arc::new(b))
+        .capability_arc(Arc::new(TestCapability::new("C", &events)))
         .build()
         .unwrap();
     let bindings = RunBindings::new(
@@ -272,8 +273,8 @@ async fn cleanup_issues_accumulate_and_required_failures_only_replace_clean_disp
         Arc::new(cap)
     };
     let agent = text_builder()
-        .capability(make("required", "required_failed", true))
-        .capability(make("best-effort", "diagnostic_failed", false))
+        .capability_arc(make("required", "required_failed", true))
+        .capability_arc(make("best-effort", "diagnostic_failed", false))
         .build()
         .unwrap();
     for (candidate, final_result) in [
@@ -324,7 +325,7 @@ async fn cleanup_issues_accumulate_and_required_failures_only_replace_clean_disp
         );
     }
     let optional = text_builder()
-        .capability(make("optional", "optional_failed", false))
+        .capability_arc(make("optional", "optional_failed", false))
         .build()
         .unwrap();
     let outcome = TestRunContext::bind(
@@ -357,8 +358,8 @@ async fn a_stalled_exit_does_not_consume_earlier_owners_cleanup_time() {
     let mut stalled = TestCapability::new("stalled", &events);
     stalled.exit = Some(Box::new(|_, _| Box::pin(pending())));
     let agent = text_builder()
-        .capability(Arc::new(first))
-        .capability(Arc::new(stalled))
+        .capability_arc(Arc::new(first))
+        .capability_arc(Arc::new(stalled))
         .build()
         .unwrap();
     let entered = TestRunContext::bind(

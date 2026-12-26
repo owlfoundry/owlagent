@@ -5,14 +5,15 @@ description: Bind model profiles and credentials, choose a test fixture, and rep
 
 # Models and testing
 
-Check exactly what a model received before debugging a provider. Enable `testing` and reuse the text agent and `prompt()` from [Getting started](./getting-started). The host supplies an identity and an authorization callback; the following fixture needs no API key.
+Enable `testing` to inspect exactly what a scripted model receives. This example needs no API key.
 
 ## Capture one prepared request
 
 ```rust
+use std::sync::Arc;
 use owlagent::{
-    harness::run::{EgressPolicy, ModelBinding, RunBindings},
-    model::{CancellationToken, FinishReason, PartKind, PartValue, ProviderEvent,
+    Agent, ModelBinding, harness::run::EgressPolicy,
+    model::{FinishReason, PartKind, PartValue, ProviderEvent,
             testing::{ScriptedModel, Step}},
 };
 
@@ -25,12 +26,10 @@ let model = Arc::new(ScriptedModel::from_steps([vec![
         reason: FinishReason::Stop, safe_detail: None,
     }),
 ]]));
-let bindings = RunBindings::new(
-    identity, ModelBinding::new(model.clone(), EgressPolicy::LocalOnly),
-    authority, CancellationToken::new(),
-);
-let result = agent.run((), prompt(), bindings, Default::default()).await.unwrap();
-assert_eq!(result.output.as_deref(), Some("ready"));
+let agent = Agent::builder("fixture").build()?;
+let binding = ModelBinding::new(model.clone(), EgressPolicy::LocalOnly);
+let result = agent.run("Say ready").embedded(binding).await?;
+assert_eq!(result.into_output()?, "ready");
 assert_eq!(model.received().len(), 1);
 ```
 

@@ -19,7 +19,7 @@ let edge = ChildEdge::new(
     },
     "reports-read",
 );
-let parent = builder.child(edge).build()?;
+let parent = builder.subagent_edge(edge).build()?;
 let bindings = bindings
     .with_inline_host(inline_host)
     .with_subagent_operator(operator);

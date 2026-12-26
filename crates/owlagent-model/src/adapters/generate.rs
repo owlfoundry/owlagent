@@ -29,8 +29,14 @@ pub(super) struct HttpModel {
 }
 
 impl HttpModel {
-    pub const fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
-        self.connection.endpoint.private_network_access
+    pub fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
+        self.connection
+            .endpoint
+            .effective_private_network_access(self.connection.auth.as_ref())
+    }
+
+    pub(super) fn egress(&self) -> crate::EgressPolicy {
+        super::endpoint::binding_egress([&self.connection.endpoint], self.connection.auth.as_ref())
     }
 
     pub fn bind(

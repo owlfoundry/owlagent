@@ -95,7 +95,8 @@ impl BrowserOperation {
                         #[cfg(feature = "codeact")]
                         codeact_lease: None,
                         effect: operation.original.effect.clone(),
-                        cancellation: operation.lease.cancellation().clone(),
+                        cancellation: operation.lease.cancellation().child_token(),
+                        deadline: operation.lease.deadline(),
                         browser: Some(begin),
                         desktop: None,
                         #[cfg(feature = "mcp")]

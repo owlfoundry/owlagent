@@ -8,7 +8,7 @@ use owlagent_core::{
     evaluate_cost,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, RunInput,
+    Agent, AgentBuilder, RunInput,
     capability::{CapabilityId, CapabilityState, ResourceRequirement},
     composition::{
         BuildError, MODEL_COST_CAPABILITY_ID, ModelCostCapability, ModelCostPolicy,
@@ -76,8 +76,9 @@ async fn typed_and_erased_share_the_contract_and_dependency_boundary() {
             Ok(())
         })
     }));
-    let agent = HarnessBuilder::<Deps, Option<Business>>::new("business")
-        .capability(Arc::new(owner))
+    let agent = AgentBuilder::new("business")
+        .deps::<Deps>()
+        .capability_arc(Arc::new(owner))
         .output(contract)
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
@@ -206,7 +207,7 @@ async fn typed_and_erased_share_the_contract_and_dependency_boundary() {
 
 #[tokio::test]
 async fn string_output_defaults_to_text_and_runs() {
-    let agent = Agent::<(), String>::builder("default-text")
+    let agent = Agent::builder("default-text")
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
@@ -219,7 +220,8 @@ async fn string_output_defaults_to_text_and_runs() {
         content: vec![Content::Text("hello".into())],
     };
     let result = agent
-        .run((), input, bindings("default-text"), RunOverrides::default())
+        .run(input)
+        .host(bindings("default-text"))
         .await
         .unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
@@ -227,16 +229,9 @@ async fn string_output_defaults_to_text_and_runs() {
 }
 
 #[test]
-fn cost_and_output_slots_reject_absence_and_conflicts() {
-    let builder = || HarnessBuilder::<(), String>::new("slot-test");
+fn cost_and_output_slots_default_and_reject_conflicts() {
+    let builder = || AgentBuilder::new("slot-test");
     let policy = || ModelCostPolicy::Disabled;
-    assert_eq!(
-        HarnessBuilder::<(), Value>::new("slot-test")
-            .cost_policy(policy())
-            .build()
-            .err(),
-        Some(BuildError::OutputContracts(0))
-    );
     assert_eq!(
         builder()
             .text_output()
@@ -246,10 +241,7 @@ fn cost_and_output_slots_reject_absence_and_conflicts() {
             .err(),
         Some(BuildError::OutputContracts(2))
     );
-    assert_eq!(
-        builder().text_output().build().err(),
-        Some(BuildError::CostPolicies(0))
-    );
+    assert!(builder().build().is_ok());
     assert_eq!(
         builder()
             .text_output()
@@ -263,7 +255,7 @@ fn cost_and_output_slots_reject_absence_and_conflicts() {
         builder()
             .text_output()
             .cost_policy(policy())
-            .capability(Arc::new(ModelCostCapability::new(policy())))
+            .capability_arc(Arc::new(ModelCostCapability::new(policy())))
             .build()
             .err(),
         Some(BuildError::CostPolicies(2))
@@ -276,7 +268,7 @@ fn cost_and_output_slots_reject_absence_and_conflicts() {
     let catalog = Arc::new(PricingCatalog::new("pinned".into(), vec![]));
     let agent = builder()
         .text_output()
-        .capability(Arc::new(ModelCostCapability::new(
+        .capability_arc(Arc::new(ModelCostCapability::new(
             ModelCostPolicy::Catalog(catalog.clone()),
         )))
         .build()
@@ -313,9 +305,9 @@ async fn stable_topology_always_uses_the_earliest_ready_declaration() {
     let mut a = TestCapability::new("A", &events);
     a.dependencies = vec![CapabilityId::new("B")];
     let agent = text_builder()
-        .capability(Arc::new(a))
-        .capability(Arc::new(TestCapability::new("B", &events)))
-        .capability(Arc::new(TestCapability::new("C", &events)))
+        .capability_arc(Arc::new(a))
+        .capability_arc(Arc::new(TestCapability::new("B", &events)))
+        .capability_arc(Arc::new(TestCapability::new("C", &events)))
         .build()
         .unwrap();
     assert_eq!(
@@ -356,35 +348,41 @@ fn invalid_graphs_and_skipped_predecessors_fail_before_binding_owners() {
     };
     let id = CapabilityId::new;
     assert_eq!(
-        text_builder().capability(cap("A", &["B"])).build().err(),
+        text_builder()
+            .capability_arc(cap("A", &["B"]))
+            .build()
+            .err(),
         Some(BuildError::MissingDependency {
             owner: id("A"),
             dependency: id("B")
         })
     );
     assert_eq!(
-        text_builder().capability(cap("A", &["A"])).build().err(),
+        text_builder()
+            .capability_arc(cap("A", &["A"]))
+            .build()
+            .err(),
         Some(BuildError::SelfDependency(id("A")))
     );
     assert_eq!(
         text_builder()
-            .capability(cap("A", &["B"]))
-            .capability(cap("B", &["A"]))
+            .capability_arc(cap("A", &["B"]))
+            .capability_arc(cap("B", &["A"]))
             .build()
             .err(),
         Some(BuildError::DependencyCycle)
     );
     assert_eq!(
         text_builder()
-            .capability(cap("A", &[]))
-            .capability(cap("A", &[]))
+            .capability_arc(cap("A", &[]))
+            .capability_arc(cap("A", &[]))
             .build()
             .err(),
         Some(BuildError::DuplicateCapability(id("A")))
     );
     assert_eq!(
         text_builder()
-            .capability(cap(MODEL_COST_CAPABILITY_ID, &[]))
+            .capability_arc(cap(MODEL_COST_CAPABILITY_ID, &[]))
             .build()
             .err(),
         Some(BuildError::ReservedCapability(id(MODEL_COST_CAPABILITY_ID)))
@@ -393,9 +391,9 @@ fn invalid_graphs_and_skipped_predecessors_fail_before_binding_owners() {
     let mut optional = TestCapability::new("optional", &events);
     optional.requirements.host_input = ResourceRequirement::SkipIfMissing;
     let agent = text_builder()
-        .capability(cap("unrelated", &[]))
-        .capability(cap("consumer", &["optional"]))
-        .capability(Arc::new(optional))
+        .capability_arc(cap("unrelated", &[]))
+        .capability_arc(cap("consumer", &["optional"]))
+        .capability_arc(Arc::new(optional))
         .build()
         .unwrap();
     let result = TestRunContext::bind(

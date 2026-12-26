@@ -17,16 +17,13 @@ use owlagent::{
         SafeFailure, TerminalEffectOutcome, ThreadId, Usage, UsageUpdate, UsageUpdateMode,
     },
     harness::{
-        Agent, HarnessBuilder,
+        Agent, AgentBuilder,
         checkpoint::{
             BoundaryKind, BoundarySink, CheckpointCandidate, CheckpointCompatibility,
             CheckpointStatus, Frontier, Publication, PublicationReceipt, PublicationSelection,
         },
         composition::{ModelCostPolicy, OutputContract},
-        run::{
-            EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunIdentity, RunInput,
-            RunOverrides,
-        },
+        run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunIdentity, RunInput},
         tools::{
             EffectEvidence, EffectGate, EffectIntent, EffectPermit, GateDecision, ThreadOrdering,
             Tool, ToolDeclaration,
@@ -336,7 +333,7 @@ async fn hosted_flow_commits_a_local_tool_run_with_exact_usage_and_sealed_replay
         },
         |()| Ok(vec![Content::Text("found owl".into())]),
     );
-    let agent: Agent<(), String> = HarnessBuilder::new("hosted-flow")
+    let agent: Agent<(), String> = AgentBuilder::new("hosted-flow")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::VersionedCustom {
             revision: REVISION.into(),
@@ -399,10 +396,7 @@ async fn hosted_flow_commits_a_local_tool_run_with_exact_usage_and_sealed_replay
         },
         content: vec![Content::Text("Look up owl".into())],
     };
-    let result = agent
-        .run((), input, bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input).host(bindings).await.unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
     assert_eq!(result.output.as_deref(), Some("Hosted flow complete"));
     assert_eq!(calls.load(Ordering::Relaxed), 1);

@@ -26,6 +26,29 @@ pub struct ObjectExport {
 }
 
 impl ObjectExport {
+    /// Bind an already scoped store and remember only references explicitly published by it.
+    /// The store still authorizes every read. Native tool substitution remains opt-in.
+    #[must_use]
+    pub fn direct(store: Arc<dyn ObjectStore>) -> Self {
+        let references = Arc::new(std::sync::Mutex::new(HashMap::<ObjectUri, ObjectRef>::new()));
+        let published = references.clone();
+        Self {
+            store,
+            resolve: Arc::new(move |uri| references.lock().ok()?.get(uri).cloned()),
+            max_dispatch_bytes: 64 * 1024,
+            rules: ObjectRefTools::default(),
+            authorize: Arc::new(|_, _, _| true),
+            publish: Some(Arc::new(move |uri, reference| {
+                published.lock().is_ok_and(|mut index| {
+                    index
+                        .entry(uri.clone())
+                        .or_insert_with(|| reference.clone())
+                        == reference
+                })
+            })),
+        }
+    }
+
     /// Bind Host-maintained reference associations for newly visible objects. Publishing
     /// must reject a conflicting association without replacing the original catalog identity.
     #[must_use]

@@ -75,6 +75,7 @@ pub(crate) struct ErasedOutputContract {
     pub(crate) projection: JsonProjection,
     pub(crate) allow_auto_output_tool: bool,
     pub(crate) schema: OutputSchema,
+    pub(crate) invalid_schema: bool,
     accept: Box<Accept>,
 }
 
@@ -126,6 +127,7 @@ pub struct OutputContract<O> {
 }
 
 impl<O: Any + Send + Sync> OutputContract<O> {
+    /// Register a custom decoder. The caller owns schema conformance and conversion.
     pub fn new(
         schema: OutputSchema,
         decode: impl Fn(OutputCandidate) -> Result<O, SafeFailure> + Send + Sync + 'static,
@@ -169,6 +171,7 @@ impl<O: Any + Send + Sync> OutputContract<O> {
         Self {
             erased: ErasedOutputContract {
                 schema,
+                invalid_schema: false,
                 projection: JsonProjection::default(),
                 allow_auto_output_tool: false,
                 accept: Box::new(move |candidate| {
@@ -202,4 +205,38 @@ impl OutputContract<String> {
             |text| Some(Value::String(text.clone())),
         )
     }
+}
+
+impl<O: serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static>
+    OutputContract<O>
+{
+    pub(crate) fn json(public_view: impl Fn(&O) -> Option<Value> + Send + Sync + 'static) -> Self {
+        let schema = crate::schema::for_type::<O>();
+        let validator = crate::schema::compile_local(&schema);
+        let invalid_schema = validator.is_none();
+        let mut contract = Self::new(
+            OutputSchema::Json(schema),
+            move |candidate| {
+                let OutputCandidate::Json(value) = candidate else {
+                    unreachable!("representation checked by the contract");
+                };
+                if !validator.as_ref().is_some_and(|validate| validate(&value)) {
+                    return Err(invalid_json_output());
+                }
+                serde_json::from_value(value).map_err(|_| invalid_json_output())
+            },
+            |_| Ok(()),
+            public_view,
+        );
+        contract.erased.invalid_schema = invalid_schema;
+        contract
+    }
+}
+
+fn invalid_json_output() -> SafeFailure {
+    failure(
+        ErrorKind::OutputOrLimit,
+        "output_validation_failed",
+        "The output does not match the declared JSON contract.",
+    )
 }

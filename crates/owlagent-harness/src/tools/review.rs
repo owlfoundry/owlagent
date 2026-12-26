@@ -64,8 +64,13 @@ impl Default for ReviewPolicy {
 }
 
 impl ReviewPolicy {
-    pub(crate) fn decision(&self, identity: &str, risk: Option<Risk>) -> Option<ReviewAction> {
-        let (threshold, at_threshold, on_failure) = self.effective_rule(identity);
+    pub(crate) fn decision(
+        &self,
+        identity: &str,
+        defaults: Option<&ReviewRule>,
+        risk: Option<Risk>,
+    ) -> Option<ReviewAction> {
+        let (threshold, at_threshold, on_failure) = self.effective_rule(identity, defaults);
         match risk {
             None => Some(on_failure),
             Some(risk) if risk >= threshold => Some(at_threshold),
@@ -73,13 +78,22 @@ impl ReviewPolicy {
         }
     }
 
-    pub(crate) fn effective_rule(&self, identity: &str) -> (Risk, ReviewAction, ReviewAction) {
+    pub(crate) fn effective_rule(
+        &self,
+        identity: &str,
+        defaults: Option<&ReviewRule>,
+    ) -> (Risk, ReviewAction, ReviewAction) {
         let rule = select(&self.rules, identity);
         (
-            rule.and_then(|r| r.threshold).unwrap_or(self.threshold),
+            rule.and_then(|r| r.threshold)
+                .or_else(|| defaults.and_then(|r| r.threshold))
+                .unwrap_or(self.threshold),
             rule.and_then(|r| r.at_threshold)
+                .or_else(|| defaults.and_then(|r| r.at_threshold))
                 .unwrap_or(self.at_threshold),
-            rule.and_then(|r| r.on_failure).unwrap_or(self.on_failure),
+            rule.and_then(|r| r.on_failure)
+                .or_else(|| defaults.and_then(|r| r.on_failure))
+                .unwrap_or(self.on_failure),
         )
     }
 }

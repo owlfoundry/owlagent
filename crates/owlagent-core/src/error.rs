@@ -85,3 +85,33 @@ impl SafeFailure {
         }
     }
 }
+
+impl std::fmt::Display for SafeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for SafeFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_failure_is_a_standard_error() {
+        fn run() -> Result<(), Box<dyn std::error::Error>> {
+            Err(SafeFailure::new(
+                ErrorKind::Internal,
+                "safe",
+                "Public message.",
+            ))?;
+            Ok(())
+        }
+
+        let error = run().unwrap_err();
+        assert_eq!(error.to_string(), "safe: Public message.");
+        assert!(error.downcast_ref::<SafeFailure>().is_some());
+        assert!(error.source().is_none());
+    }
+}

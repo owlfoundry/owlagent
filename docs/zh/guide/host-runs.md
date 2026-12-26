@@ -12,12 +12,10 @@ description: 通过 OwlAgent 的宿主接口绑定权限、提交检查点，并
 用 `selection` 记录会话范围、写入者 epoch 和起始版本，`compatibility` 记录定义与输出版本。运行任务持续消费事件流；另一个输入任务用 `SteeringAdmission` 和 `SteeringOptions` 调用 `submit`。
 
 ```rust
-let bindings = bindings
-    .with_boundary_sink(sink)
-    .with_publication_selection(selection)
-    .with_checkpoint_compatibility(compatibility)
-    .with_checkpoint_store(store);
-let stream = agent.stream((), input, bindings, Default::default());
+use owlagent::CheckpointBinding;
+
+let bindings = bindings.checkpoint(CheckpointBinding::new(selection, compatibility, sink, store));
+let stream = agent.run(input).host(bindings).stream();
 let steering = stream.steering();
 
 // In the input task, while the run task drains `stream`:
@@ -45,7 +43,7 @@ use owlagent::harness::checkpoint::RestoreRequest;
 let mut request = RestoreRequest::new(committed_cut);
 request.input = Some(next_input);
 let bindings = successor.with_restore_authority(restore_authority);
-let result = agent.run_from((), request, bindings, Default::default()).await?;
+let result = agent.resume(request).host(bindings).await?;
 ```
 
 ::: danger 工具执行结果不明

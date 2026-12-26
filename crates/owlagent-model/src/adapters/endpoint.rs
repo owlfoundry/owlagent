@@ -192,6 +192,42 @@ impl BoundEndpoint {
         })
     }
 
+    /// A proxy owns its own DNS and outbound connections. It cannot prove a private-address ban.
+    pub(super) fn effective_private_network_access(
+        &self,
+        auth: &dyn super::AuthSource,
+    ) -> PrivateNetworkAccess {
+        if self.via_proxy || !auth.is_network_free() {
+            PrivateNetworkAccess::AllowLocal
+        } else {
+            self.private_network_access
+        }
+    }
+}
+
+pub(super) fn binding_egress<'a>(
+    endpoints: impl IntoIterator<Item = &'a BoundEndpoint>,
+    auth: &dyn super::AuthSource,
+) -> crate::EgressPolicy {
+    if !auth.is_network_free() {
+        return crate::EgressPolicy::Unrestricted;
+    }
+    let mut hosts = std::collections::BTreeSet::new();
+    for endpoint in endpoints {
+        if endpoint.via_proxy {
+            return crate::EgressPolicy::Unrestricted;
+        }
+        let url = endpoint.target.parsed_url();
+        let host = url.host_str().expect("a bound endpoint has a host");
+        hosts.insert(
+            url.port()
+                .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
+        );
+    }
+    crate::EgressPolicy::AllowedHosts(hosts)
+}
+
+impl BoundEndpoint {
     #[cfg(feature = "realtime")]
     pub(super) fn bind_live(
         raw: &str,

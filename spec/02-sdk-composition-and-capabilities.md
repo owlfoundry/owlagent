@@ -7,25 +7,29 @@ invocation and result extraction provide the type boundary.
 ## SDK surface
 
 Define an Agent once, supply dependencies and input per Run, then choose streaming or collection.
-A text Agent can use default dependency and text output contracts.
+`Agent::builder` and `AgentBuilder::new` start with `()` dependencies and text output.
+Select a dependency type with `deps::<D>()` and provide its value on the typed `RunBuilder`.
+Erased callers bind dependency values through `RunBindings`.
 
-| Surface                   | Caller supplies                                                | Observable contract                                        |
-| ------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------- |
-| `Agent<D, O>`             | Dependency type and output contract                            | Typed invocation and output access                         |
-| Typed tool registration   | Tool identity, argument schema, callable and result conversion | Validated arguments and scoped access to `D`               |
-| Typed output registration | Schema, conversion and validators                              | An accepted result has type `O`                            |
-| `HarnessBuilder`          | Definitions and ordered contributions                          | A validated reusable composition                           |
-| `AgentDefinition`         | Frozen behavior and requirements                               | Erased execution contract for a Host                       |
-| `RunBindings`             | Current authorities and live resources                         | One binding scope per Run                                  |
-| `HarnessRunStream`        | One admitted invocation                                        | Ordered observations and one terminal outcome when drained |
+| Surface                   | Caller supplies                                                 | Observable contract                                                       |
+| ------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `Agent<D, O>`             | Dependency type and output contract                             | Typed invocation and output access                                        |
+| Typed tool registration   | Tool identity, argument schema, callable and result conversion  | Validated arguments and scoped access to `D`                              |
+| Typed output registration | Schema, conversion and validators                               | An accepted result has type `O`                                           |
+| `AgentBuilder`            | Definitions and ordered contributions                           | A validated reusable composition                                          |
+| `AgentDefinition`         | Frozen behavior and requirements                                | Erased execution contract for a Host                                      |
+| `RunBuilder`              | Input, typed dependencies, optional overrides and selected Host | One fresh invocation; resume requires explicitly authorized Host bindings |
+| `RunBindings`             | Current authorities and live resources                          | One binding scope per Run                                                 |
+| `HarnessRunStream`        | One admitted invocation                                         | Ordered observations and one terminal outcome when drained                |
 
 A collecting call drains the same execution that a streaming call exposes incrementally.
 The caller chooses one consumption path for an invocation.
 Reading a terminal result or converting it to the typed view never starts another Run.
 
-Completion exposes validated output, correlation, public history and usage. Suspension carries
-continuation obligations; failure carries a safe cause. Cancellation has its own disposition.
-Only completion carries `O`, including when `O` permits a null value.
+Completion exposes correlation, public history, usage, and any validated output. Business output
+can appear only on completion; a live session can complete without a business value. Suspension
+preserves deferred work or provider continuation evidence; failure carries a safe cause.
+`into_output` returns the validated business value or preserves the full result as `RunIncomplete`.
 
 ### Typed registration
 
@@ -54,6 +58,9 @@ marks `owlagent.result_omitted` without changing the typed outcome.
 `AgentDefinition` identifies reusable behavior independently of a Run, Model route, principal
 or display label. Concurrent Runs can share a definition.
 A Host that changes behavior creates a new definition and selects it at a new admission boundary.
+The Harness writes a typed capability input only to the slot identified by `Capability::id`.
+Admission still checks whether that input is authorized for this Run. The object-store capability
+uses a dedicated binding for its store and export catalog.
 
 | Definition owns                                      | Run binding supplies                                 |
 | ---------------------------------------------------- | ---------------------------------------------------- |
@@ -69,7 +76,7 @@ A captured resource shared across Runs must explicitly support that sharing and 
 Conversation state, live contexts, approval decisions and active sessions stay outside the definition.
 A checkpoint references behavior identity where required; it never serializes executable definitions.
 
-`HarnessBuilder` validates the complete contribution set before exposing a definition.
+`AgentBuilder` validates the complete contribution set before exposing a definition.
 Validation rejects duplicate identities, incompatible dependency contracts, ambiguous registrations,
 missing required collaborators, and conflicting ownership of a reserved role.
 A failed build leaves earlier definitions usable and publishes no partially composed Agent.
@@ -120,24 +127,24 @@ replace defaults; independent restrictions intersect, including limits inherited
 `RunBindings` supplies the live authority and services for that invocation. Reload affects later
 admissions. Revocation and tighter resource policy take effect at the owner before further use.
 
-| Input or service                   | Owner and requirement                                            | Absence or restriction                                             |
-| ---------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `ModelCostCapability`              | Builder selects one immutable policy, including explicit opt-out | Missing or conflicting policy fails build                          |
-| `allowed_hosts`                    | Host egress ceiling in the captured configuration                | Inherit policy; reject adapters unable to enforce it               |
-| `private_network_access`           | Frozen direct connection address ceiling                         | `Deny` unless the root Host allows local access; inherit or narrow |
-| `deferred_tools_supported`         | Host and mode must support suspension                            | Disable when absent and in every inline child                      |
-| Admission scope                    | Host binds Thread, Run, principal, limits and cancellation       | Reject missing required identity or authority                      |
-| Dependencies and metadata          | Host binds the declared `D` and authorized inputs                | Use a declared default or fail binding                             |
-| Model routes and credentials       | Host binds a Model, resolver or catalog route                    | Reject unsupported choices before generation                       |
-| `model_call_check`                 | Host selects a per-generation admission check                    | Local limits still apply; missing mandatory check fails binding    |
-| `usage_reporter`                   | Host may require direct durable accounting                       | Local accounting only, or binding failure if required              |
-| `ToolExecutionRuntime`             | Host binds retained work and strict steering                     | Foreground only; reject required transfer                          |
-| Reviewers and interaction handlers | Host binds collaborators required by tool policy                 | Apply declared failure policy; no implicit approval                |
-| Resource access                    | Host scopes Environments, browsers, memory and objects           | Reject missing required resources; omit optional capabilities      |
-| Continuation                       | Host selects predecessor, blobs and resume evidence              | Missing required evidence blocks restore                           |
-| `BoundarySink`                     | Host selects required publication cuts                           | Local progress only; block transitions requiring publication       |
-| `EffectGate`                       | Host supplies the required intent policy for managed effects     | A missing required gate blocks dispatch                            |
-| Public observation and diagnostics | Host chooses optional audiences and sinks                        | Local execution remains available without observers                |
+| Input or service                   | Owner and requirement                                        | Absence or restriction                                               |
+| ---------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `ModelCostCapability`              | Builder can select one immutable valuation policy            | Omitted policy disables valuation; conflicting selections fail build |
+| `allowed_hosts`                    | Host egress ceiling in the captured configuration            | Inherit policy; reject adapters unable to enforce it                 |
+| `private_network_access`           | Frozen direct connection address ceiling                     | `Deny` unless the root Host allows local access; inherit or narrow   |
+| `deferred_tools_supported`         | Host and mode must support suspension                        | Disable when absent and in every inline child                        |
+| Admission scope                    | Host binds Thread, Run, principal, limits and cancellation   | Reject missing required identity or authority                        |
+| Dependencies and metadata          | Host binds the declared `D` and authorized inputs            | Use a declared default or fail binding                               |
+| Model routes and credentials       | Host binds a Model, resolver or catalog route                | Reject unsupported choices before generation                         |
+| `model_call_check`                 | Host selects a per-generation admission check                | Local limits still apply; missing mandatory check fails binding      |
+| `usage_reporter`                   | Host may require direct durable accounting                   | Local accounting only, or binding failure if required                |
+| `ToolExecutionRuntime`             | Host binds retained work and strict steering                 | Foreground only; reject required transfer                            |
+| Reviewers and interaction handlers | Host binds collaborators required by tool policy             | Apply declared failure policy; no implicit approval                  |
+| Resource access                    | Host scopes Environments, browsers, memory and objects       | Reject missing required resources; omit optional capabilities        |
+| Continuation                       | Host selects predecessor, blobs and resume evidence          | Missing required evidence blocks restore                             |
+| `BoundarySink`                     | Host selects required publication cuts                       | Local progress only; block transitions requiring publication         |
+| `EffectGate`                       | Host supplies the required intent policy for managed effects | A missing required gate blocks dispatch                              |
+| Public observation and diagnostics | Host chooses optional audiences and sinks                    | Local execution remains available without observers                  |
 
 `allowed_hosts` limits destination names; it is not evidence about resolved addresses.
 `PrivateNetworkAccess::Deny` permits only public unicast; `AllowLocal` permits local addresses.

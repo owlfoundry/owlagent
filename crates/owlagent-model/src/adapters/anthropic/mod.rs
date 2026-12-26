@@ -52,6 +52,35 @@ pub struct AnthropicMessages {
 }
 
 impl AnthropicMessages {
+    /// Bind the named model to the official HTTPS API with environment credentials.
+    /// # Errors
+    /// Rejects missing or invalid credentials and an invalid binding.
+    pub fn from_env(model_id: impl Into<String>) -> Result<Self, SafeFailure> {
+        Self::bind(
+            super::env_profile(
+                model_id,
+                "anthropic",
+                "anthropic-messages",
+                "https://api.anthropic.com",
+            ),
+            None,
+            MessagesOptions::default(),
+            &EndpointPolicy::default(),
+            TransportLimits::default(),
+            Arc::new(super::StaticApiKey::header(
+                "x-api-key",
+                &super::env_key("ANTHROPIC_API_KEY")?,
+            )?),
+        )
+    }
+
+    /// Consume this adapter and derive egress from its bound transport destinations.
+    #[must_use]
+    pub fn binding(self) -> crate::ModelBinding<'static> {
+        let egress = self.model.egress();
+        crate::ModelBinding::new(Arc::new(self), egress)
+    }
+
     /// Binds `/v1/messages` at the given base URL (or `https://api.anthropic.com`).
     /// Use the bound profile to prepare requests. The profile's account must match the opaque
     /// credential scope returned by `auth`, which supplies `x-api-key` or

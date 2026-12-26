@@ -21,7 +21,7 @@ let agent = builder.otel(otel).build()?;
 let bindings = bindings
     .with_otel_parent(parent_context)
     .with_otel_session_id("review-session-42");
-let result = agent.run((), input, bindings, Default::default()).await?;
+let result = agent.run(input).host(bindings).await?;
 ```
 
 在父链路下查找 `harness.run`，实际调用工具时还会产生 `execute_tool`。`Standard` 和 `Full` 允许记录长度受限的 `session.id`，未指定时可使用有效的会话线程 ID。该标识不作为指标维度。需要指标时通过 `with_meter_provider` 注入 Provider，并把 `metrics` 设为 `Some(MetricsLevel::Standard)`。

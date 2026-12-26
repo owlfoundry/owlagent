@@ -35,10 +35,10 @@ In an ordinary Run that registers only `ComputerTools`, if several mounts are vi
 
 ```rust
 use std::sync::Arc;
-use owlagent::harness::{HarnessBuilder, environment::ComputerTools};
+use owlagent::harness::{AgentBuilder, environment::ComputerTools};
 
-let builder: HarnessBuilder = HarnessBuilder::new("desktop")
-    .capability(Arc::new(ComputerTools::default()));
+let builder: AgentBuilder = AgentBuilder::new("desktop")
+    .capability_arc(Arc::new(ComputerTools::default()));
 ```
 
 | Task                        | Tools                                                                 |

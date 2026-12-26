@@ -28,11 +28,13 @@ genai-prices = "0.4.1"
 hex = "0.4"
 insta = { version = "1", default-features = false, features = ["json", "redactions"] }
 iso_currency = "0.7"
+jsonschema = { version = "0.67", default-features = false }
 num-bigint = "0.5"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
 pretty_assertions = "1"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["http2", "stream", "rustls-tls-webpki-roots"] }
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"

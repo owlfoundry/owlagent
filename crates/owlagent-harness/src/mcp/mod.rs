@@ -205,6 +205,10 @@ struct Scratch {
     validators: catalog::Validators,
 }
 
+impl crate::capability::TypedCapabilityInput for ContextualMcp {
+    type Input = McpRunInput;
+}
+
 impl Capability for ContextualMcp {
     fn id(&self) -> &CapabilityId {
         &self.id

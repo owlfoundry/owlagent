@@ -16,7 +16,7 @@ use owlagent_core::{
     RequestUsage, ResponseStatus, RetryHint, SafeFailure, Usage, UsageUpdate, UsageUpdateMode,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, HarnessRunEvent, HarnessRunResult, HarnessRunStream, RunInput,
+    Agent, AgentBuilder, HarnessRunEvent, HarnessRunResult, HarnessRunStream, RunInput,
     capability::{
         Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, PostRunContext,
         PostRunParticipant,
@@ -52,7 +52,7 @@ fn input() -> RunInput {
 }
 
 fn text_agent() -> Agent<(), String> {
-    HarnessBuilder::new("test")
+    AgentBuilder::new("test")
         .instructions("文")
         .default_dependencies(|| ())
         .output(OutputContract::text())
@@ -153,12 +153,12 @@ async fn driver_projects_definition_instructions_for_a_developer_only_route() {
             .collect()])
         .with_profile(profile),
     );
-    let (_, result) = drain(text_agent().stream(
-        (),
-        input(),
-        TestHost::new(model.clone()).bindings().0,
-        RunOverrides::default(),
-    ))
+    let (_, result) = drain(
+        text_agent()
+            .run(input())
+            .host(TestHost::new(model.clone()).bindings().0)
+            .stream(),
+    )
     .await;
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
     let received = model.received();
@@ -193,8 +193,7 @@ async fn native_media_urls_are_checked_without_an_optional_media_projection() {
             .with_provider_file_authorizer(Arc::new(|_, _, _| {
                 panic!("ordinary URL must not enter provider-file authorization");
             }));
-        let (_, result) =
-            drain(text_agent().stream((), request, bindings, RunOverrides::default())).await;
+        let (_, result) = drain(text_agent().run(request).host(bindings).stream()).await;
         assert_eq!(failed(&result).code, "invalid_media_url", "{url}");
         assert_eq!(host.evidence().admissions.len(), 0);
         assert_eq!(model.received().len(), 0);
@@ -206,7 +205,7 @@ async fn lazy_start_and_no_started_for_failed_preflight() {
     let host = TestHost::new(Arc::new(TestModel::new()));
     let agent = text_agent();
     let (bindings, cancellation) = host.bindings();
-    let stream = agent.stream((), input(), bindings, RunOverrides::default());
+    let stream = agent.run(input()).host(bindings).stream();
     let recovery = stream.usage_recovery();
     drop(stream);
     tokio::task::yield_now().await;
@@ -216,26 +215,23 @@ async fn lazy_start_and_no_started_for_failed_preflight() {
 
     let (bindings, token) = host.bindings();
     token.cancel();
-    let (events, result) =
-        drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    let (events, result) = drain(agent.run(input()).host(bindings).stream()).await;
     assert_eq!(events.len(), 0);
     assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
 
     let (bindings, _) = host.bindings();
     let mut invalid = input();
     invalid.content.clear();
-    let (events, result) =
-        drain(agent.stream((), invalid, bindings, RunOverrides::default())).await;
+    let (events, result) = drain(agent.run(invalid).host(bindings).stream()).await;
     assert_eq!(events.len(), 0);
     assert_eq!(failed(&result).code, "invalid_run_input");
 
     let (bindings, _) = host.clone().with_reporting(TestReporting::None).bindings();
-    let bindings = bindings.with_host_configuration(HostConfiguration {
+    let bindings = bindings.replace_host_configuration(HostConfiguration {
         require_usage_reporting: true,
         ..Default::default()
     });
-    let (events, result) =
-        drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    let (events, result) = drain(agent.run(input()).host(bindings).stream()).await;
     assert_eq!(events.len(), 0);
     assert_eq!(failed(&result).code, "usage_reporter_missing");
     assert_eq!(host.evidence().admissions.len(), 0);
@@ -256,7 +252,14 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
         },
         ..Default::default()
     };
-    let (events, result) = drain(agent.stream((), input(), bindings, overrides)).await;
+    let (events, result) = drain(
+        agent
+            .run(input())
+            .overrides(overrides)
+            .host(bindings)
+            .stream(),
+    )
+    .await;
     assert_eq!(
         events,
         [
@@ -271,8 +274,7 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
 
     let (bindings, _) = host.bindings();
     host.reject_admission(true);
-    let (events, result) =
-        drain(agent.stream((), input(), bindings, RunOverrides::default())).await;
+    let (events, result) = drain(agent.run(input()).host(bindings).stream()).await;
     assert_eq!(
         events,
         [
@@ -291,19 +293,20 @@ async fn zero_budget_and_denied_host_admission_have_started_but_no_accounting() 
 async fn deferred_requires_a_checkpoint_sink_even_with_host_support() {
     let host = TestHost::new(Arc::new(TestModel::new()));
     let (bindings, _) = host.bindings();
-    let bindings = bindings.with_host_configuration(HostConfiguration {
+    let bindings = bindings.replace_host_configuration(HostConfiguration {
         deferred_tools_supported: true,
         ..Default::default()
     });
-    let (events, result) = drain(text_agent().stream(
-        (),
-        input(),
-        bindings,
-        RunOverrides {
-            deferred_tools: Some(true),
-            ..Default::default()
-        },
-    ))
+    let (events, result) = drain(
+        text_agent()
+            .run(input())
+            .overrides(RunOverrides {
+                deferred_tools: Some(true),
+                ..Default::default()
+            })
+            .host(bindings)
+            .stream(),
+    )
     .await;
     assert_eq!(events.len(), 0);
     assert_eq!(failed(&result).code, "checkpoint_sink_required");
@@ -355,10 +358,9 @@ impl Capability for Lifecycle {
         &self.id
     }
     fn requirements(&self) -> CapabilityRequirements {
-        CapabilityRequirements {
-            cleanup_required: self.required,
-            ..Default::default()
-        }
+        let mut requirements = CapabilityRequirements::default();
+        requirements.cleanup_required = self.required;
+        requirements
     }
     fn bind(&self, _: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
         self.note("bind")?;
@@ -379,7 +381,7 @@ impl Capability for Lifecycle {
 fn owners(
     fail: Option<&'static str>,
     required: bool,
-) -> (HarnessBuilder<(), String>, Arc<Lifecycle>) {
+) -> (AgentBuilder<(), String>, Arc<Lifecycle>) {
     let a = Arc::new(Lifecycle {
         id: CapabilityId::new("a"),
         log: Arc::default(),
@@ -395,11 +397,11 @@ fn owners(
         post: a.post.clone(),
     });
     (
-        HarnessBuilder::new("test")
+        AgentBuilder::new("test")
             .output(OutputContract::text())
             .cost_policy(ModelCostPolicy::Disabled)
-            .capability(a.clone())
-            .capability(b),
+            .capability_arc(a.clone())
+            .capability_arc(b),
         a,
     )
 }
@@ -410,10 +412,7 @@ async fn inner_lifecycles_are_ordered_and_required_exit_failure_revokes_output()
         let (builder, a) = owners(Some("attempt_exit"), required);
         let agent = builder.build().unwrap();
         let host = TestHost::new(Arc::new(TestModel::new()));
-        let result = agent
-            .run((), input(), host.bindings().0, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(host.bindings().0).await.unwrap();
         assert_eq!(
             a.log
                 .lock()
@@ -460,12 +459,14 @@ async fn failed_entry_only_unwinds_successfully_entered_owners() {
     for phase in ["bind", "run_enter", "step_enter", "attempt_enter"] {
         let (builder, a) = owners(Some(phase), true);
         let host = TestHost::new(Arc::new(TestModel::new()));
-        let (events, result) = drain(builder.build().unwrap().stream(
-            (),
-            input(),
-            host.bindings().0,
-            RunOverrides::default(),
-        ))
+        let (events, result) = drain(
+            builder
+                .build()
+                .unwrap()
+                .run(input())
+                .host(host.bindings().0)
+                .stream(),
+        )
         .await;
         assert_eq!(failed(&result).code, phase);
         if matches!(phase, "step_enter" | "attempt_enter") {
@@ -579,7 +580,7 @@ async fn native_json_contract_accepts_fragmented_google_wire_output() {
     )
     .unwrap();
     let host = TestHost::new(Arc::new(model)).with_local_network();
-    let agent = HarnessBuilder::new("wire")
+    let agent = AgentBuilder::new("wire")
         .output(OutputContract::new(
             OutputSchema::Json(schema),
             |candidate| {
@@ -594,10 +595,7 @@ async fn native_json_contract_accepts_fragmented_google_wire_output() {
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
-    let result = agent
-        .run((), input(), host.bindings().0, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(host.bindings().0).await.unwrap();
     server.await.unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
     assert_eq!(result.output, Some(json!({"answer":42})));
@@ -623,17 +621,14 @@ async fn typed_and_erased_results_keep_present_null_and_validate_once_per_run() 
             |_| Some(Value::Null),
         )
         .json_projection(projection);
-        let agent = HarnessBuilder::new("typed")
+        let agent = AgentBuilder::new("typed")
             .default_dependencies(|| ())
             .output(contract)
             .cost_policy(ModelCostPolicy::Disabled)
             .build()
             .unwrap();
         let host = TestHost::new(Arc::new(TestModel::new().custom_output(Value::Null)));
-        let typed = agent
-            .run((), input(), host.bindings().0, RunOverrides::default())
-            .await
-            .unwrap();
+        let typed = agent.run(input()).host(host.bindings().0).await.unwrap();
         assert!(matches!(typed.output, Some(NonJson(None))));
         assert_eq!(typed.public_view, Some(Value::Null));
         let (_, erased) = drain(agent.definition().stream_erased(
@@ -669,7 +664,7 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
         .collect();
     let model = Arc::new(ScriptedModel::from_steps([bad, good]));
     let host = TestHost::new(model.clone()).with_reporting(TestReporting::Both);
-    let agent = HarnessBuilder::new("bounded")
+    let agent = AgentBuilder::new("bounded")
         .max_output_retries(1)
         .output(
             OutputContract::new(
@@ -683,8 +678,7 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
-    let (events, result) =
-        drain(agent.stream((), input(), host.bindings().0, RunOverrides::default())).await;
+    let (events, result) = drain(agent.run(input()).host(host.bindings().0).stream()).await;
     assert_eq!(result.output, Some(Some(None)));
     assert_eq!(result.usage.requests, 2);
     assert_eq!(result.usage.tokens.input_tokens, Some(4));
@@ -743,7 +737,7 @@ async fn exhausted_and_indeterminate_budgets_and_never_hint_stop_retries() {
             },
             |()| None,
         );
-        let agent = HarnessBuilder::new("retries")
+        let agent = AgentBuilder::new("retries")
             .max_output_retries(retries)
             .limits(RunLimits {
                 budget: BudgetLimits {
@@ -756,10 +750,7 @@ async fn exhausted_and_indeterminate_budgets_and_never_hint_stop_retries() {
             .output(contract)
             .build()
             .unwrap();
-        let result = agent
-            .run((), input(), host.bindings().0, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(host.bindings().0).await.unwrap();
         assert_eq!(failed(&result).code, code);
         assert_eq!(result.usage.requests, 1);
         assert_eq!(host.evidence().admissions.len(), 1);
@@ -791,7 +782,8 @@ async fn unsupported_calls_do_not_accept_mixed_responses_or_create_returns() {
             .collect();
         let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
         let result = text_agent()
-            .run((), input(), host.bindings().0, RunOverrides::default())
+            .run(input())
+            .host(host.bindings().0)
             .await
             .unwrap();
         assert_eq!(failed(&result).code, "unsupported_tool_surface");
@@ -809,12 +801,8 @@ async fn unsupported_calls_do_not_accept_mixed_responses_or_create_returns() {
 async fn truncation_is_a_model_failure_and_possible_dispatch_counts() {
     let model = ScriptedModel::from_steps([vec![Step::Truncate]]);
     let result = text_agent()
-        .run(
-            (),
-            input(),
-            TestHost::new(Arc::new(model)).bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(TestHost::new(Arc::new(model)).bindings().0)
         .await
         .unwrap();
     assert_eq!(failed(&result).kind, ErrorKind::ModelOrTransport);
@@ -828,12 +816,12 @@ async fn truncation_is_a_model_failure_and_possible_dispatch_counts() {
             failure: Box::new(error("dispatch", ErrorKind::ModelOrTransport)),
             disposition,
         })]);
-        let (events, result) = drain(text_agent().stream(
-            (),
-            input(),
-            TestHost::new(Arc::new(model)).bindings().0,
-            RunOverrides::default(),
-        ))
+        let (events, result) = drain(
+            text_agent()
+                .run(input())
+                .host(TestHost::new(Arc::new(model)).bindings().0)
+                .stream(),
+        )
         .await;
         assert_eq!(result.usage.requests, count);
         assert_eq!(
@@ -859,12 +847,12 @@ async fn cancellation_in_the_provider_poll_keeps_the_final_usage_update() {
             .inspect(move |_| info.cancel.cancel())
     });
     // Cancelling only the provider classifies a model failure, not a Host cancellation.
-    let (events, result) = drain(text_agent().stream(
-        (),
-        input(),
-        TestHost::new(Arc::new(model)).bindings().0,
-        RunOverrides::default(),
-    ))
+    let (events, result) = drain(
+        text_agent()
+            .run(input())
+            .host(TestHost::new(Arc::new(model)).bindings().0)
+            .stream(),
+    )
     .await;
     assert_eq!(failed(&result).code, "model_cancelled");
     assert_eq!(result.usage.tokens.input_tokens, Some(17));
@@ -932,11 +920,12 @@ async fn dropping_a_blocked_stream_detaches_usage_and_cleans_up_without_its_cons
     let host = TestHost::new(Arc::new(model));
     let (bindings, parent) = host.bindings();
     let (builder, observer) = owners(None, true);
-    let mut stream =
-        builder
-            .build()
-            .unwrap()
-            .stream((), input(), bindings, RunOverrides::default());
+    let mut stream = builder
+        .build()
+        .unwrap()
+        .run(input())
+        .host(bindings)
+        .stream();
     let recovery = stream.usage_recovery();
     assert!(matches!(
         stream.next().await,
@@ -964,7 +953,7 @@ async fn cancelled_reporting_continues_the_same_inflight_offer_with_a_five_secon
         let (bindings, cancellation) = host.bindings();
         host.pause_next_report();
         let agent = text_agent();
-        let stream = agent.stream((), input(), bindings, RunOverrides::default());
+        let stream = agent.run(input()).host(bindings).stream();
         let recovery = stream.usage_recovery();
         let task = tokio::spawn(drain(stream));
         host.wait_for_reports(1).await;
@@ -996,16 +985,13 @@ async fn lost_ack_is_reconciled_before_a_later_delta_without_repeating_model_wor
         |()| Err(error("business", ErrorKind::OutputOrLimit)),
         |()| None,
     );
-    let agent = HarnessBuilder::new("lost-ack")
+    let agent = AgentBuilder::new("lost-ack")
         .max_output_retries(1)
         .output(contract)
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
-    let result = agent
-        .run((), input(), host.bindings().0, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(host.bindings().0).await.unwrap();
     assert_eq!(failed(&result).code, "business");
     assert_eq!(result.pending.unconfirmed, None);
     let evidence = host.evidence();
@@ -1049,7 +1035,8 @@ async fn stop_with_native_activity_retains_provider_evidence_but_never_accepts()
         .chain(native)
         .collect()])));
     let result = text_agent()
-        .run((), input(), host.bindings().0, RunOverrides::default())
+        .run(input())
+        .host(host.bindings().0)
         .await
         .unwrap();
     assert_eq!(failed(&result).code, "unsupported_tool_surface");
@@ -1076,7 +1063,7 @@ async fn tool_stop_and_nonbusiness_terminal_reasons_never_validate_or_retry() {
             .chain([finish(reason)])
             .collect()]);
         let host = TestHost::new(Arc::new(model));
-        let agent = HarnessBuilder::new("business")
+        let agent = AgentBuilder::new("business")
             .max_output_retries(3)
             .cost_policy(ModelCostPolicy::Disabled)
             .output(OutputContract::new(
@@ -1087,10 +1074,7 @@ async fn tool_stop_and_nonbusiness_terminal_reasons_never_validate_or_retry() {
             ))
             .build()
             .unwrap();
-        let result = agent
-            .run((), input(), host.bindings().0, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(host.bindings().0).await.unwrap();
         assert_eq!(failed(&result).code, code);
         assert_eq!(host.evidence().admissions.len(), 1);
     }
@@ -1106,8 +1090,7 @@ async fn provider_suspension_keeps_its_hold_and_private_recovery_evidence() {
         })),
     ];
     let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
-    let (_, result) =
-        drain(text_agent().stream((), input(), host.bindings().0, RunOverrides::default())).await;
+    let (_, result) = drain(text_agent().run(input()).host(host.bindings().0).stream()).await;
     assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
     assert_eq!(result.usage.tokens.input_tokens, Some(9));
     let suspension = result.pending.suspension().unwrap();
@@ -1133,12 +1116,14 @@ async fn host_cancel_and_drain_returns_one_cancelled_terminal_and_no_post_run() 
     let host = TestHost::new(Arc::new(ScriptedModel::from_steps([steps])));
     let (bindings, token) = host.bindings();
     let (builder, _) = owners(None, true);
-    let task = tokio::spawn(drain(builder.build().unwrap().stream(
-        (),
-        input(),
-        bindings,
-        RunOverrides::default(),
-    )));
+    let task = tokio::spawn(drain(
+        builder
+            .build()
+            .unwrap()
+            .run(input())
+            .host(bindings)
+            .stream(),
+    ));
     barrier.arrived().await.unwrap();
     token.cancel();
     let (_, result) = task.await.unwrap();
@@ -1180,12 +1165,12 @@ async fn required_terminal_rejection_classifies_all_outcomes_after_cleanup() {
             ..HostConfiguration::default()
         };
         let (builder, owner) = owners((case == "failed").then_some("attempt_exit"), true);
-        let stream = builder.build().unwrap().stream(
-            (),
-            input(),
-            bindings.with_host_configuration(config),
-            RunOverrides::default(),
-        );
+        let stream = builder
+            .build()
+            .unwrap()
+            .run(input())
+            .host(bindings.replace_host_configuration(config))
+            .stream();
         let task = tokio::spawn(drain(stream));
         if case == "cancelled" {
             barrier.arrived().await.unwrap();
@@ -1261,9 +1246,7 @@ async fn panic_in_the_producer_truncates_instead_of_inventing_a_terminal() {
         )
     });
     let host = TestHost::new(Arc::new(fixture));
-    let result = text_agent()
-        .run((), input(), host.bindings().0, RunOverrides::default())
-        .await;
+    let result = text_agent().run(input()).host(host.bindings().0).await;
     assert!(matches!(result, Err(owlagent_harness::StreamTruncated)));
     assert_eq!(host.evidence().abandoned.len(), 1);
 }
@@ -1271,7 +1254,7 @@ async fn panic_in_the_producer_truncates_instead_of_inventing_a_terminal() {
 #[tokio::test]
 async fn display_sees_reported_usage_in_full_reporter_mode() {
     let host = TestHost::new(Arc::new(TestModel::new())).with_reporting(TestReporting::Full);
-    let mut stream = text_agent().stream((), input(), host.bindings().0, RunOverrides::default());
+    let mut stream = text_agent().run(input()).host(host.bindings().0).stream();
     let mut report_seen = false;
     while let Some(event) = stream.next().await {
         match event {
@@ -1353,9 +1336,9 @@ async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modalit
             ],
         }],
     );
-    let agent = HarnessBuilder::new("priced")
+    let agent = AgentBuilder::new("priced")
         .output(OutputContract::text())
-        .capability(Arc::new(CatalogModelCostCapability::new(Arc::new(catalog))))
+        .capability_arc(Arc::new(CatalogModelCostCapability::new(Arc::new(catalog))))
         .build()
         .unwrap();
     let mut quote = ModelCostInput {
@@ -1400,9 +1383,9 @@ async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modalit
             ..
         }
     ));
-    let disabled = HarnessBuilder::<(), String>::new("disabled")
+    let disabled = AgentBuilder::new("disabled")
         .output(OutputContract::text())
-        .capability(Arc::new(NoModelCostCapability::new()))
+        .capability_arc(Arc::new(NoModelCostCapability::new()))
         .build()
         .unwrap();
     assert_eq!(
@@ -1420,12 +1403,8 @@ async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modalit
     };
     let model = TestModel::new().usage(vec![metered]);
     let result = agent
-        .run(
-            (),
-            input(),
-            TestHost::new(Arc::new(model)).bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(TestHost::new(Arc::new(model)).bindings().0)
         .await
         .unwrap();
     assert!(result.output.is_some());
@@ -1471,13 +1450,13 @@ async fn a_failed_or_mismatched_required_ack_cannot_advance_or_fund_a_retry() {
             .bindings()
             .0
             .with_usage_delta_reporter(Arc::new(WrongAck(mismatch)))
-            .with_host_configuration(HostConfiguration {
+            .replace_host_configuration(HostConfiguration {
                 require_usage_reporting: true,
                 ..Default::default()
             });
         let calls = Arc::new(AtomicUsize::new(0));
         let validator_calls = calls.clone();
-        let agent = HarnessBuilder::new("required-ack")
+        let agent = AgentBuilder::new("required-ack")
             .max_output_retries(1)
             .cost_policy(ModelCostPolicy::Disabled)
             .output(OutputContract::new(
@@ -1491,10 +1470,7 @@ async fn a_failed_or_mismatched_required_ack_cannot_advance_or_fund_a_retry() {
             ))
             .build()
             .unwrap();
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(failed(&result).code, "usage_report_failed");
         assert_eq!(result.pending.acknowledged_through, 0);
@@ -1525,7 +1501,9 @@ async fn measured_usage_beyond_the_limit_is_retained_in_full() {
         ..RunOverrides::default()
     };
     let result = text_agent()
-        .run((), input(), host.bindings().0, overrides)
+        .run(input())
+        .overrides(overrides)
+        .host(host.bindings().0)
         .await
         .unwrap();
     assert_eq!(failed(&result).code, "usage_limit_exceeded");
@@ -1557,7 +1535,7 @@ async fn real_host_cancel_during_admission_preserves_unknown_hold_without_counti
     let host = TestHost::new(Arc::new(TestModel::new()));
     let (bindings, token) = host.bindings();
     let bindings = bindings.with_model_call_check(check.clone());
-    let task = tokio::spawn(text_agent().run((), input(), bindings, RunOverrides::default()));
+    let task = tokio::spawn(text_agent().run(input()).host(bindings).stream().collect());
     check.0.notified().await;
     token.cancel();
     let result = task.await.unwrap().unwrap();
@@ -1575,11 +1553,12 @@ async fn full_queue_cancel_can_settle_before_consumer_drains_queued_events() {
     let host = TestHost::new(Arc::new(model));
     let (bindings, token) = host.bindings();
     let (builder, _) = owners(None, true);
-    let mut stream =
-        builder
-            .build()
-            .unwrap()
-            .stream((), input(), bindings, RunOverrides::default());
+    let mut stream = builder
+        .build()
+        .unwrap()
+        .run(input())
+        .host(bindings)
+        .stream();
     assert!(matches!(
         stream.next().await,
         Some(HarnessRunEvent::Observation {
@@ -1670,7 +1649,7 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
     }
     let host = TestHost::new(Arc::new(TestModel::new()));
     let (bindings, token) = host.bindings();
-    let agent = HarnessBuilder::new("cleanup")
+    let agent = AgentBuilder::new("cleanup")
         .cost_policy(ModelCostPolicy::Disabled)
         .output(OutputContract::new(
             OutputSchema::Text,
@@ -1680,16 +1659,13 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
             |()| Ok(()),
             |()| None,
         ))
-        .capability(Arc::new(CancelOnStepExit {
+        .capability_arc(Arc::new(CancelOnStepExit {
             id: CapabilityId::new("cancel"),
             host: token,
         }))
         .build()
         .unwrap();
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert_eq!(result.outcome.disposition(), &RunDisposition::Cancelled);
     assert_eq!(
         result.pending.cleanup[0].failure.code,
@@ -1764,7 +1740,7 @@ async fn file_understanding_uses_its_reader_route_before_content_filter_and_rech
             .with_execution(Arc::new(TestExecution::default()), false);
         let scope = Arc::new(AtomicUsize::new(0));
         let toggle = scope.clone();
-        let agent = HarnessBuilder::new("reader-fixture")
+        let agent = AgentBuilder::new("reader-fixture")
             .tool(Tool::standalone(
                 ToolDeclaration::new("advance", json!({"type":"object"})),
                 Ok::<Value, SafeFailure>,
@@ -1813,10 +1789,7 @@ async fn file_understanding_uses_its_reader_route_before_content_filter_and_rech
                     }),
                 },
             );
-        let result = agent
-            .run((), input, bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input).host(bindings).await.unwrap();
         if allowed {
             assert_eq!(reader.received().len(), reads);
             let requests = primary.received();

@@ -296,12 +296,8 @@ async fn front_gate_and_permit_denials_read_no_object_bytes_on_direct_or_proxy_p
             }
             let host = TestHost::new(model([turn, text("done")])).with_execution(execution, false);
             let result = agent
-                .run(
-                    (),
-                    input(),
-                    host.bindings().0.with_tool_object_export(export),
-                    RunOverrides::default(),
-                )
+                .run(input())
+                .host(host.bindings().0.with_tool_object_export(export))
                 .await
                 .unwrap();
             if let Some(expected) = reason {
@@ -382,14 +378,12 @@ async fn reference_encoding_is_cached_bounded_and_private_to_the_actual_target()
             ..HostConfiguration::default()
         };
         let result = agent
-            .run(
-                (),
-                input(),
+            .run(input())
+            .host(
                 host.checkpoint_bindings()
                     .0
-                    .with_host_configuration(config)
+                    .replace_host_configuration(config)
                     .with_tool_object_export(export),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -481,10 +475,7 @@ async fn disabled_and_unsupported_reference_paths_never_inspect_or_read_objects(
         } else {
             bindings
         };
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         assert!(
             matches!(disposition(&reply_group(&result, 0)[0]), CallDisposition::Failed(error) if error.code == code)
         );
@@ -524,10 +515,7 @@ async fn threshold_denial_precedes_validation_and_object_lookup_on_both_routes()
             .0
             .with_tool_object_export(export)
             .with_tool_reviewer(owlagent_harness::tools::ToolReviewer::default());
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         assert!(
             matches!(disposition(&reply_group(&result, 0)[0]), CallDisposition::Denied { reason } if reason == "tool_review_denied")
         );
@@ -570,12 +558,8 @@ async fn direct_reference_cap_and_disclosure_preserve_the_real_completion() {
         let execution = Arc::new(TestExecution::default());
         let host = TestHost::new(model.clone()).with_execution(execution.clone(), false);
         let result = agent
-            .run(
-                (),
-                input(),
-                host.bindings().0.with_tool_object_export(export),
-                RunOverrides::default(),
-            )
+            .run(input())
+            .host(host.bindings().0.with_tool_object_export(export))
             .await
             .unwrap();
         assert_eq!(result.output.as_deref(), Some("done"));
@@ -634,12 +618,8 @@ async fn equally_specific_allow_globs_deny_until_a_stronger_match() {
             ]))
             .with_execution(Arc::new(TestExecution::default()), false);
             let result = agent
-                .run(
-                    (),
-                    input(),
-                    host.bindings().0.with_tool_object_export(export),
-                    RunOverrides::default(),
-                )
+                .run(input())
+                .host(host.bindings().0.with_tool_object_export(export))
                 .await
                 .unwrap();
             let expected = usize::from(narrower.is_some());
@@ -675,12 +655,9 @@ async fn revocation_during_payload_read_prevents_dispatch_without_a_second_read(
     ]))
     .with_execution(execution.clone(), false);
     let (result, ()) = tokio::join!(
-        agent.run(
-            (),
-            input(),
-            host.bindings().0.with_tool_object_export(export),
-            RunOverrides::default()
-        ),
+        agent
+            .run(input())
+            .host(host.bindings().0.with_tool_object_export(export)),
         async {
             pause.started.notified().await;
             allowed.store(false, Ordering::SeqCst);
@@ -719,10 +696,7 @@ async fn owner_store_and_export_conflict_in_either_binding_order() {
                 .with_owner_object_export(owner.clone(), export.clone())
         };
         let agent = builder().build().unwrap();
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         assert!(
             matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "tool_object_store_mismatch")
         );
@@ -765,12 +739,8 @@ async fn export_resolver_observes_a_catalog_mapping_added_after_binding() {
     ]))
     .with_execution(Arc::new(TestExecution::default()), false);
     let result = agent
-        .run(
-            (),
-            input(),
-            host.bindings().0.with_tool_object_export(export),
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(host.bindings().0.with_tool_object_export(export))
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
@@ -782,18 +752,15 @@ async fn export_resolver_observes_a_catalog_mapping_added_after_binding() {
 async fn object_management_reports_missing_and_orphan_store_bindings() {
     use owlagent_harness::capability::{CapabilityId, ObjectStoreCapability};
     let capability = ObjectStoreCapability::default();
-    let agent = HarnessBuilder::new("objects")
-        .capability(Arc::new(capability.clone()))
+    let agent = AgentBuilder::new("objects")
+        .capability_arc(Arc::new(capability.clone()))
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
         .unwrap();
     let model = Arc::new(ScriptedModel::from_steps([]));
     let host = TestHost::new(model.clone());
-    let result = agent
-        .run((), input(), host.bindings().0, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(host.bindings().0).await.unwrap();
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "capability_object_store_missing")
     );
@@ -812,10 +779,7 @@ async fn object_management_reports_missing_and_orphan_store_bindings() {
         .0
         .with_object_store(capability.owner().clone(), store.clone())
         .with_object_store(CapabilityId::new("absent"), store);
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(
         matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "capability_object_store_orphaned")
     );
@@ -895,7 +859,7 @@ async fn local_asset_promotion_failure_preserves_import_and_unknown_effect() {
         let export = dynamic_export(store.clone());
         let capability = ObjectStoreCapability::default();
         let agent = builder()
-            .capability(Arc::new(capability.clone()))
+            .capability_arc(Arc::new(capability.clone()))
             .build()
             .unwrap();
         let sibling = tempfile::tempdir().unwrap();
@@ -910,14 +874,11 @@ async fn local_asset_promotion_failure_preserves_import_and_unknown_effect() {
         let (bindings, _) = host
             .bindings()
             .0
-            .with_owner_object_export(capability.owner().clone(), export.clone())
+            .bind_object_store(&capability, export.clone())
             .with_environment(
                 MountCatalog::new([local_mount(&sibling), selected], Some("work")).unwrap(),
             );
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         let objects = store.list(0, None).await.unwrap();
         assert_eq!(objects.len(), 1, "{:?}", result.outcome.disposition());
         assert_eq!(objects[0].retention, ObjectRetention::Temporary);
@@ -978,10 +939,13 @@ async fn local_asset_import_cannot_read_through_a_replaced_pin() {
     let (bindings, environment) = host
         .bindings()
         .0
-        .with_owner_object_export(capability.owner().clone(), dynamic_export(store.clone()))
+        .bind_object_store(&capability, dynamic_export(store.clone()))
         .with_environment(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
-    let agent = builder().capability(Arc::new(capability)).build().unwrap();
-    let run = agent.run((), input(), bindings, RunOverrides::default());
+    let agent = builder()
+        .capability_arc(Arc::new(capability))
+        .build()
+        .unwrap();
+    let run = agent.run(input()).host(bindings);
     let mutate = async {
         execution.wait_for_gate().await;
         environment.replace(local_mount(&replacement)).unwrap();

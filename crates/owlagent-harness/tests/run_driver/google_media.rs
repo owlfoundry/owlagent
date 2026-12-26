@@ -103,7 +103,7 @@ async fn project_followup(duplicate: bool) -> [Value; 2] {
         image(&[4, 5, 6]),
     ];
     let expected_reply = returned.clone();
-    let agent = HarnessBuilder::new("google-media-wire")
+    let agent = AgentBuilder::new("google-media-wire")
         .default_dependencies(|| ())
         .text_output()
         .cost_policy(ModelCostPolicy::Disabled)
@@ -131,7 +131,7 @@ async fn project_followup(duplicate: bool) -> [Value; 2] {
     let mut initial = input();
     initial.content = vec![Content::Text("initial input".into()), original.clone()];
     let expected_initial = initial.content.clone();
-    let stream = agent.stream((), initial, bindings, RunOverrides::default());
+    let stream = agent.run(initial).host(bindings).stream();
     let steering = stream.steering();
     let mut draining = tokio::spawn(drain(stream));
     tokio::select! {

@@ -284,18 +284,14 @@ async fn codeact_tool_directory_redacts_referenced_literal_defaults() {
     .with_execution(Arc::new(TestExecution::default()), false);
     let agent = builder()
         .text_output()
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .tool(counting_tool(member, &Arc::new(AtomicUsize::new(0)), true))
         .build()
         .unwrap();
     let runtime = Arc::new(Runtime::default());
     let result = agent
-        .run(
-            (),
-            input(),
-            host.bindings().0.with_codeact_runtime(runtime.clone()),
-            RunOverrides::default(),
-        )
+        .run(input())
+        .host(host.bindings().0.with_codeact_runtime(runtime.clone()))
         .await
         .unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));
@@ -334,7 +330,7 @@ async fn codeact_dispatches_direct_and_proxy_as_distinct_children_without_extra_
     .with_execution(execution.clone(), false);
     let agent = builder()
         .text_output()
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .tool(counting_tool(eligible("write"), &calls, true))
         .tool(counting_tool(member, &calls, true))
         .tool(approved_object_tool(object_calls.clone()))
@@ -367,10 +363,7 @@ async fn codeact_dispatches_direct_and_proxy_as_distinct_children_without_extra_
             }
         }));
     let scope = bindings.identity().history.clone();
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
         3,
@@ -426,7 +419,7 @@ async fn inline_approvals_are_recorded_once_on_the_runner_and_callback_spans() {
                 default: PermissionMode::Ask,
                 ..Default::default()
             })
-            .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
             .tool(counting_tool(
                 eligible("inspect"),
                 &Arc::new(AtomicUsize::new(0)),
@@ -442,10 +435,7 @@ async fn inline_approvals_are_recorded_once_on_the_runner_and_callback_spans() {
         } else {
             bindings
         };
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         assert_eq!(result.output.as_deref(), Some("done"));
         assert_eq!(
             runtime.opened.load(Ordering::SeqCst),
@@ -539,16 +529,14 @@ async fn first_codeact_output_uses_the_existing_validator_and_single_function_re
             capability.with_limits(five_byte_results())
         };
         let result = agent
-            .capability(Arc::new(capability))
+            .capability_arc(Arc::new(capability))
             .build()
             .unwrap()
-            .run(
-                (),
-                input(),
+            .run(input())
+            .host(
                 host.bindings()
                     .0
                     .with_codeact_runtime(Arc::new(Runtime::default())),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -586,7 +574,7 @@ async fn retained_inline_claim_survives_a_receipt_and_fences_late_state_writes()
     .with_execution(execution.clone(), true);
     let agent = builder()
         .text_output()
-        .capability(Arc::new(
+        .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Inline])
                 .with_release_after(Duration::from_millis(100)),
         ))
@@ -597,10 +585,7 @@ async fn retained_inline_claim_survives_a_receipt_and_fences_late_state_writes()
         .0
         .with_codeact_runtime(runtime.clone());
     let ordering = execution.ordering(&bindings.identity().history.thread_id);
-    let result = agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(matches!(
         disposition(&reply_group(&result, 0)[0]),
         CallDisposition::Retained { .. }
@@ -641,14 +626,12 @@ async fn retained_inline_claim_survives_a_receipt_and_fences_late_state_writes()
         "while-retained",
     );
     let blocked = agent
-        .run_from(
-            (),
-            restore,
+        .resume(restore)
+        .host(
             successor.with_compaction(owlagent_harness::run::CompactionBinding {
                 summary_timeout: Some(Duration::from_secs(2)),
                 ..Default::default()
             }),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -671,10 +654,7 @@ async fn retained_inline_claim_survives_a_receipt_and_fences_late_state_writes()
         blocked.checkpoint.latest_candidate().unwrap(),
         "after-drain",
     );
-    let resumed = agent
-        .run_from((), restore, successor, RunOverrides::default())
-        .await
-        .unwrap();
+    let resumed = agent.resume(restore).host(successor).await.unwrap();
     let replies = reply_group(&resumed, 2);
     assert!(
         matches!(&replies[..], [RequestPart::ToolReturn(reply)] if matches!(&reply.content[..], [Content::Structured {value, .. }] if value == &json!(7)))
@@ -710,7 +690,7 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
     .with_execution(Arc::new(TestExecution::default()), false);
     let agent = builder()
         .text_output()
-        .capability(Arc::new(
+        .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Program]).with_limits(CodeActLimits {
                 source_bytes: 256,
                 ..Default::default()
@@ -747,7 +727,7 @@ async fn programs_use_bound_file_bytes_and_reject_oversize_source_before_creatin
             }
         }),
     );
-    let running = tokio::spawn(agent.run((), input(), bindings, RunOverrides::default()));
+    let running = tokio::spawn(agent.run(input()).host(bindings).stream().collect());
     tokio::time::timeout(Duration::from_secs(2), async {
         while runtime.opened.load(Ordering::SeqCst) < 2 {
             tokio::task::yield_now().await;
@@ -812,7 +792,7 @@ async fn foreground_children_pass_a_later_barrier_but_unknown_evidence_stops_the
         .with_execution(execution.clone(), false);
         let agent = builder()
             .text_output()
-            .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
             .tool(counting_tool(eligible("target"), &calls, true))
             .build()
             .unwrap();
@@ -829,12 +809,7 @@ async fn foreground_children_pass_a_later_barrier_but_unknown_evidence_stops_the
         }
         let scope = bindings.identity().history.clone();
         let ordering = execution.ordering(&scope.thread_id);
-        let running = tokio::spawn(agent.clone().run(
-            (),
-            input(),
-            bindings,
-            RunOverrides::default(),
-        ));
+        let running = tokio::spawn(agent.clone().run(input()).host(bindings).stream().collect());
         runtime.reached.notified().await;
         let mut declaration = ToolDeclaration::new("fence", json!({"type":"object"}));
         declaration.ordering = OrderingPolicy::Barrier;
@@ -849,8 +824,13 @@ async fn foreground_children_pass_a_later_barrier_but_unknown_evidence_stops_the
             .build()
             .unwrap();
         let (barrier_bindings, cancel) = barrier_host.thread_bindings(&scope);
-        let barrier =
-            tokio::spawn(barrier_agent.run((), input(), barrier_bindings, RunOverrides::default()));
+        let barrier = tokio::spawn(
+            barrier_agent
+                .run(input())
+                .host(barrier_bindings)
+                .stream()
+                .collect(),
+        );
         tokio::time::timeout(Duration::from_secs(2), async {
             while ordering.snapshot().entries.len() < 2 {
                 tokio::task::yield_now().await;
@@ -910,12 +890,8 @@ async fn assert_unknown_child_is_not_replayed(
         .0
         .with_codeact_runtime(runtime);
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(cut),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(cut))
+        .host(bindings)
         .await
         .unwrap();
     assert!(matches!(
@@ -952,7 +928,7 @@ async fn timeout_and_memory_limit_cancel_and_join_eight_outstanding_callbacks() 
         let agent = builder()
             .text_output()
             .tool(tool)
-            .capability(Arc::new(
+            .capability_arc(Arc::new(
                 CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
                     wall_time: Duration::from_secs(5),
                     ..Default::default()
@@ -968,12 +944,11 @@ async fn timeout_and_memory_limit_cancel_and_join_eight_outstanding_callbacks() 
             text("finished"),
         ]))
         .with_execution(execution.clone(), false);
-        let running = tokio::spawn(agent.run(
-            (),
-            input(),
-            host.bindings().0.with_codeact_runtime(runtime.clone()),
-            RunOverrides::default(),
-        ));
+        let running = tokio::spawn(
+            agent
+                .run(input())
+                .host(host.bindings().0.with_codeact_runtime(runtime.clone())),
+        );
         reached.notified().await;
         assert_eq!(active.load(Ordering::SeqCst), 8);
         if exhaust {
@@ -1018,7 +993,7 @@ async fn callback_at_its_reply_ceiling_is_charged_to_cumulative_traffic() {
     let agent = builder()
         .text_output()
         .tool(tool)
-        .capability(Arc::new(
+        .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
                 result_bytes,
                 traffic_bytes: 2 * (argument_bytes + result_bytes) - 1,
@@ -1034,13 +1009,11 @@ async fn callback_at_its_reply_ceiling_is_charged_to_cumulative_traffic() {
     let host = TestHost::new(model([argument_turn("run_code", &args), text("finished")]))
         .with_execution(Arc::new(TestExecution::default()), false);
     let result = agent
-        .run(
-            (),
-            input(),
+        .run(input())
+        .host(
             host.bindings()
                 .0
                 .with_codeact_runtime(Arc::new(Runtime::default())),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -1065,13 +1038,10 @@ async fn a_runtime_panic_closes_the_owned_session_and_leaves_unknown_evidence() 
     let ordering = execution.ordering(&bindings.identity().history.thread_id);
     let agent = builder()
         .text_output()
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .build()
         .unwrap();
-    agent
-        .run((), input(), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    agent.run(input()).host(bindings).await.unwrap();
     assert_eq!(runtime.closed.load(Ordering::SeqCst), 1);
     assert_eq!(
         ordering.snapshot().entries[0].operations[0].disposition,
@@ -1127,7 +1097,7 @@ async fn inline_approval_never_replaces_an_external_obligation() {
                 on_failure: ReviewAction::Ask,
                 ..Default::default()
             })
-            .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
             .build()
             .unwrap();
         let args = inline(&json!([
@@ -1138,14 +1108,13 @@ async fn inline_approval_never_replaces_an_external_obligation() {
         let host = TestHost::new(model([argument_turn("run_code", &args), text("done")]))
             .with_execution(Arc::new(TestExecution::default()), false);
         let result = agent
-            .run(
-                (),
-                input(),
+            .run(input())
+            .overrides(overrides())
+            .host(
                 fresh(&host)
                     .with_tool_object_export(export)
                     .with_codeact_runtime(Arc::new(Runtime::default()))
                     .with_codeact_approval(Arc::new(|_| Box::pin(async { true }))),
-                overrides(),
             )
             .await
             .unwrap();
@@ -1193,7 +1162,7 @@ async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
                 |_: Value, _| Box::pin(async { Err(failure("required_target_failed")) }),
                 |()| Ok(Vec::new()),
             ))
-            .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+            .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
             .build()
             .unwrap();
         let mut args = inline(&json!([
@@ -1213,10 +1182,7 @@ async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
                 .with_tool_reviewer(ToolReviewer::default())
                 .with_model_call_check(Arc::new(super::review::BlockReview(host)));
         }
-        let result = agent
-            .run((), input(), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input()).host(bindings).await.unwrap();
         let expected = if review {
             "model_call_check_failed"
         } else {
@@ -1257,16 +1223,13 @@ async fn submitted_output_survives_a_sibling_wait_and_validates_once_on_restore(
     let agent = builder()
         .output(counted_output(validations.clone()))
         .tool(counting_tool(waiting, &calls, true))
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .build()
         .unwrap();
     let issued = agent
-        .run(
-            (),
-            input(),
-            fresh(&host).with_codeact_runtime(runtime.clone()),
-            overrides(),
-        )
+        .run(input())
+        .overrides(overrides())
+        .host(fresh(&host).with_codeact_runtime(runtime.clone()))
         .await
         .unwrap();
     assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
@@ -1275,12 +1238,9 @@ async fn submitted_output_survives_a_sibling_wait_and_validates_once_on_restore(
     let bytes = serde_json::to_vec(head(&host, &issued).as_ref()).unwrap();
     let cut = Arc::new(serde_json::from_slice::<CheckpointCandidate>(&bytes).unwrap());
     let restored = agent
-        .run_from(
-            (),
-            request(&cut, |_| approving()),
-            successor(&host, &cut).with_codeact_runtime(runtime.clone()),
-            overrides(),
-        )
+        .resume(request(&cut, |_| approving()))
+        .overrides(overrides())
+        .host(successor(&host, &cut).with_codeact_runtime(runtime.clone()))
         .await
         .unwrap();
     assert_eq!(restored.output.as_deref(), Some("checkpoint answer"));
@@ -1332,7 +1292,7 @@ async fn oversized_callback_errors_and_results_seal_the_invocation() {
         let agent = builder()
             .text_output()
             .tool(counting_tool(eligible("target"), &calls, true))
-            .capability(Arc::new(
+            .capability_arc(Arc::new(
                 CodeActCapability::new([CodeActRunner::Inline]).with_limits(limits),
             ))
             .build()
@@ -1343,13 +1303,11 @@ async fn oversized_callback_errors_and_results_seal_the_invocation() {
         ]))
         .with_execution(Arc::new(TestExecution::default()), false);
         let result = agent
-            .run(
-                (),
-                input(),
+            .run(input())
+            .host(
                 host.bindings()
                     .0
                     .with_codeact_runtime(Arc::new(Runtime::default())),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -1454,7 +1412,7 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
                 },
                 |()| Ok(Vec::new()),
             ))
-            .capability(Arc::new(
+            .capability_arc(Arc::new(
                 CodeActCapability::new([CodeActRunner::Inline, CodeActRunner::Program])
                     .with_limits(CodeActLimits {
                         wall_time: Duration::from_secs(2),
@@ -1497,22 +1455,19 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
                 }
             }));
         let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(
-                agent.run((), input(), bindings, RunOverrides::default()),
-                async {
-                    runtime.reached.notified().await;
-                    if mode != PermissionMode::Review {
-                        preparing.notified().await;
-                    }
-                    runtime.release.notify_one();
-                    tokio::time::timeout(Duration::from_secs(1), called.notified())
-                        .await
-                        .unwrap();
-                    if mode == PermissionMode::Review {
-                        review.arrived().await.unwrap();
-                    }
-                },
-            )
+            tokio::join!(agent.run(input()).host(bindings), async {
+                runtime.reached.notified().await;
+                if mode != PermissionMode::Review {
+                    preparing.notified().await;
+                }
+                runtime.release.notify_one();
+                tokio::time::timeout(Duration::from_secs(1), called.notified())
+                    .await
+                    .unwrap();
+                if mode == PermissionMode::Review {
+                    review.arrived().await.unwrap();
+                }
+            },)
         })
         .await
         .unwrap();
@@ -1613,7 +1568,7 @@ async fn nested_admission_at_the_scope_deadline_does_not_fail_the_run() {
     let agent = builder()
         .text_output()
         .tool(counting_tool(eligible("nested"), &calls, true))
-        .capability(Arc::new(
+        .capability_arc(Arc::new(
             CodeActCapability::new([CodeActRunner::Inline]).with_limits(CodeActLimits {
                 wall_time: Duration::from_secs(2),
                 ..Default::default()
@@ -1626,13 +1581,10 @@ async fn nested_admission_at_the_scope_deadline_does_not_fail_the_run() {
         .with_execution(Arc::new(TestExecution::default()), false);
     let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
         tokio::join!(
-            agent.run(
-                (),
-                input(),
+            agent.run(input()).host(
                 host.checkpoint_bindings()
                     .0
-                    .with_codeact_runtime(runtime.clone()),
-                RunOverrides::default()
+                    .with_codeact_runtime(runtime.clone())
             ),
             async {
                 runtime.reached.notified().await;
@@ -1676,7 +1628,7 @@ async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_c
     let agent = builder()
         .output(counted_output(validations.clone()))
         .tool(counting_tool(waiting, &calls, true))
-        .capability(Arc::new(CodeActCapability::new([
+        .capability_arc(Arc::new(CodeActCapability::new([
             CodeActRunner::Inline,
             CodeActRunner::Program,
         ])))
@@ -1722,12 +1674,9 @@ async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_c
         let (bindings, _) = successor(&host, &cut)
             .with_environment(MountCatalog::new([local_mount(&directory)], Some("work")).unwrap());
         let restored = agent
-            .run_from(
-                (),
-                request(&cut, |_| approving()),
-                bindings.with_codeact_runtime(runtime.clone()),
-                overrides(),
-            )
+            .resume(request(&cut, |_| approving()))
+            .overrides(overrides())
+            .host(bindings.with_codeact_runtime(runtime.clone()))
             .await
             .unwrap();
         assert_eq!(
@@ -1741,12 +1690,12 @@ async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_c
         assert_eq!(runtime.opened.load(Ordering::SeqCst), 1);
         assert_eq!(reply_group(&restored, 0).len(), 3);
     };
-    let issuing = Box::pin(agent.run(
-        (),
-        input(),
-        bindings.with_codeact_runtime(runtime.clone()),
-        overrides(),
-    ));
+    let issuing = Box::pin(
+        agent
+            .run(input())
+            .overrides(overrides())
+            .host(bindings.with_codeact_runtime(runtime.clone())),
+    );
     tokio::time::timeout(Duration::from_secs(3), async {
         tokio::select! {
             issued = issuing => panic!("issuer finished early: {:?}", issued.unwrap().outcome.disposition()),
@@ -1783,7 +1732,7 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
             rules: [("tool/native/run_code".into(), PermissionMode::Review)].into(),
             ..Default::default()
         })
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .tool(Tool::standalone(
             ToolDeclaration::new("release", json!({"type":"object"})),
             Ok,
@@ -1805,7 +1754,7 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
     // before that release, without entering a second reviewer or opening a session.
     let result = tokio::time::timeout(
         Duration::from_secs(1),
-        Box::pin(agent.run((), input(), bindings, RunOverrides::default())),
+        Box::pin(agent.run(input()).host(bindings)),
     )
     .await
     .unwrap()
@@ -1835,7 +1784,7 @@ async fn nested_approval_pumps_a_previous_independent_callback_to_its_reply() {
     second.permission = PermissionMode::Ask;
     let release = runtime.release.clone();
     let agent = builder()
-        .capability(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
         .tool(Tool::standalone(
             first,
             Ok,
@@ -1879,7 +1828,7 @@ async fn nested_approval_pumps_a_previous_independent_callback_to_its_reply() {
     let thread = bindings.identity().history.thread_id.clone();
     let result = tokio::time::timeout(
         Duration::from_secs(1),
-        Box::pin(agent.run((), input(), bindings, RunOverrides::default())),
+        Box::pin(agent.run(input()).host(bindings)),
     )
     .await
     .unwrap()

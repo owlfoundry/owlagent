@@ -15,13 +15,13 @@ use owlagent_core::{
     ToolCallPart, ToolReturnPart,
 };
 use owlagent_harness::{
-    Agent, HarnessBuilder, RunInput,
+    Agent, AgentBuilder, RunInput,
     capability::media::{NativeImageKey, NativeImageSaver, NativeImageStatus},
     checkpoint::{BoundaryKind, CheckpointCandidate, EffectFrontier, Frontier, RestoreRequest},
     composition::{ModelCostPolicy, OutputContract},
     run::{
         EgressPolicy, HarnessRunResult, HostConfiguration, ModelBinding, RunBindings,
-        RunDisposition, RunIdentity, RunOverrides, RunUse,
+        RunDisposition, RunIdentity, RunUse,
     },
     testing::{
         AdmitFault, CutFault, ExecutionEvent, GateFault, TestExecution, TestHost, TestInvocation,
@@ -41,7 +41,7 @@ fn fixture(retained: bool) -> (Agent<(), String>, TestHost, Arc<TestExecution>) 
     let execution = Arc::new(TestExecution::default());
     let host =
         TestHost::new(Arc::new(TestModel::new())).with_execution(execution.clone(), retained);
-    let agent = HarnessBuilder::new("fixture")
+    let agent = AgentBuilder::new("fixture")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
@@ -255,7 +255,7 @@ async fn required_before_effect_cut_withholds_gate_and_reconciles_exact_ack() {
         let (bindings, _) = host.checkpoint_bindings();
         let target = Arc::new(Target::default());
         let bindings = prepared_execution(
-            bindings.with_host_configuration(required()),
+            bindings.replace_host_configuration(required()),
             Some(response("call", 1)),
             vec![invocation(
                 tool(call("call", 0), &["target"], "operation"),
@@ -264,10 +264,7 @@ async fn required_before_effect_cut_withholds_gate_and_reconciles_exact_ack() {
                 TargetMode::Immediate,
             )],
         );
-        let result = agent
-            .run((), input("input"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input("input")).host(bindings).await.unwrap();
         assert_eq!(
             execution
                 .events()
@@ -326,7 +323,7 @@ async fn gate_faults_and_lost_intent_never_dispatch() {
         let bindings = prepared_execution(
             host.checkpoint_bindings()
                 .0
-                .with_host_configuration(required()),
+                .replace_host_configuration(required()),
             Some(response("call", 1)),
             vec![invocation(
                 tool(call("call", 0), &["target"], "operation"),
@@ -335,10 +332,7 @@ async fn gate_faults_and_lost_intent_never_dispatch() {
                 TargetMode::Immediate,
             )],
         );
-        let result = agent
-            .run((), input("input"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input("input")).host(bindings).await.unwrap();
         assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
         assert_eq!(target.cleanups.load(Ordering::Relaxed), 1);
         assert!(
@@ -375,10 +369,7 @@ async fn identical_admission_reuses_evidence_but_changed_operands_conflict() {
                 })
                 .into(),
         );
-        let result = agent
-            .run((), input("input"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input("input")).host(bindings).await.unwrap();
         assert_eq!(target.dispatches.load(Ordering::Relaxed), 1);
         assert_eq!(target.cleanups.load(Ordering::Relaxed), 2);
         assert_eq!(
@@ -415,7 +406,7 @@ async fn foreground_signals_then_drains_before_and_after_send() {
         }
         let (bindings, cancellation) = host.checkpoint_bindings();
         let bindings = prepared_execution(
-            bindings.with_host_configuration(required()),
+            bindings.replace_host_configuration(required()),
             Some(response("call", 1)),
             vec![invocation(
                 tool(call("call", 0), &["target"], "operation"),
@@ -424,7 +415,7 @@ async fn foreground_signals_then_drains_before_and_after_send() {
                 TargetMode::CancelUnknown,
             )],
         );
-        let task = tokio::spawn(agent.run((), input("input"), bindings, RunOverrides::default()));
+        let task = tokio::spawn(agent.run(input("input")).host(bindings).stream().collect());
         if sent {
             target.sent.notified().await;
         } else {
@@ -465,7 +456,7 @@ async fn admission_loss_never_lends_the_scope_to_two_owners() {
         let bindings = prepared_execution(
             host.checkpoint_bindings()
                 .0
-                .with_host_configuration(required()),
+                .replace_host_configuration(required()),
             Some(response("call", 1)),
             vec![
                 invocation(
@@ -477,10 +468,7 @@ async fn admission_loss_never_lends_the_scope_to_two_owners() {
                 .retain(now() + Duration::from_secs(10)),
             ],
         );
-        let result = agent
-            .run((), input("input"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input("input")).host(bindings).await.unwrap();
         assert_eq!(
             execution.close(now() + Duration::from_secs(1)).await,
             CloseStatus::Closed
@@ -526,7 +514,7 @@ async fn mcp_wait_error_returns_without_publishing_a_receipt_or_resolving_the_ef
         );
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            agent.run((), input("input"), bindings, RunOverrides::default()),
+            agent.run(input("input")).host(bindings),
         )
         .await
         .expect("an errored wait must not hang the foreground")
@@ -574,7 +562,7 @@ async fn mcp_wait_error_preserves_an_available_original_result_without_a_receipt
         );
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            agent.run((), input("input"), bindings, RunOverrides::default()),
+            agent.run(input("input")).host(bindings),
         )
         .await
         .expect("an errored wait must not hang the foreground")
@@ -610,10 +598,7 @@ async fn foreground_release_and_completion_each_freeze_one_canonical_reply() {
                 .retain(now() + wait),
             ],
         );
-        let result = agent
-            .run((), input("input"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input("input")).host(bindings).await.unwrap();
         let canonical = latest_replies(&result);
         assert_eq!(canonical.len(), 1);
         if ready_wins {
@@ -667,10 +652,7 @@ async fn retained_lease_loss_before_send_or_completion_never_publishes_a_result(
                 .retain(now()),
             ],
         );
-        let result = agent
-            .run((), input("input"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input("input")).host(bindings).await.unwrap();
         if sent {
             target.sent.notified().await;
         } else {
@@ -716,10 +698,7 @@ async fn cancel_and_close_are_idempotent_and_do_not_rewrite_release() {
             .retain(now()),
         ],
     );
-    let result = agent
-        .run((), input("input"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("input")).host(bindings).await.unwrap();
     target.sent.notified().await;
     let control = control(&result);
     let receipt = execution.release_or_result(&control).await.unwrap();
@@ -772,10 +751,7 @@ async fn media_and_nested_operations_own_distinct_effects_without_new_tool_surfa
             ),
         ],
     );
-    let result = agent
-        .run((), input("input"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("input")).host(bindings).await.unwrap();
     assert_eq!(target.dispatches.load(Ordering::Relaxed), 3);
     assert_eq!(
         execution
@@ -801,10 +777,7 @@ async fn media_and_nested_operations_own_distinct_effects_without_new_tool_surfa
             TargetMode::Immediate,
         )],
     );
-    let result = agent
-        .run((), input("media"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("media")).host(bindings).await.unwrap();
     assert_eq!(target.dispatches.load(Ordering::Relaxed), 4);
     assert_eq!(latest_replies(&result), []);
     assert!(host.checkpoints().retained().iter().any(|cut| matches!(&cut.state().frontier, Frontier::BeforeEffect { effect } if matches!(effect.owner, EffectOwner::MediaSave { .. }))));
@@ -834,20 +807,13 @@ async fn restored_open_batch_preserves_sibling_and_never_replays_lost_effect() {
             ),
         ],
     );
-    let result = agent
-        .run((), input("input"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("input")).host(bindings).await.unwrap();
     let cut = host.checkpoints().head(&result.history.scope).unwrap();
     assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
     let (bindings, _) = host.successor_bindings(&cut).unwrap();
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(cut),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(cut))
+        .host(bindings)
         .await
         .unwrap();
     let replies = latest_replies(&restored);
@@ -892,10 +858,7 @@ async fn a_cancelled_cross_run_barrier_keeps_old_and_new_successors_behind_retai
             .retain(now()),
         ],
     );
-    let first_result = agent
-        .run((), input("first"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let first_result = agent.run(input("first")).host(bindings).await.unwrap();
     let scope = &first_result.history.scope;
     let control = control(&first_result);
     let ordering = execution.ordering(&scope.thread_id);
@@ -914,7 +877,7 @@ async fn a_cancelled_cross_run_barrier_keeps_old_and_new_successors_behind_retai
             TargetMode::Immediate,
         )],
     );
-    let barrier_run = tokio::spawn(agent.run_from((), request, bindings, RunOverrides::default()));
+    let barrier_run = tokio::spawn(agent.resume(request).host(bindings).stream().collect());
     ranked(&ordering, 2).await;
     let next = Arc::new(Target::default());
     let build = |id, policy, target: &Arc<Target>| {
@@ -928,7 +891,7 @@ async fn a_cancelled_cross_run_barrier_keeps_old_and_new_successors_behind_retai
                 TargetMode::Immediate,
             )],
         );
-        tokio::spawn(agent.run((), input(id), bindings, RunOverrides::default()))
+        tokio::spawn(agent.run(input(id)).host(bindings).stream().collect())
     };
     let old = build("older-successor", OrderingPolicy::Independent, &next);
     ranked(&ordering, 3).await;
@@ -977,10 +940,7 @@ async fn authoritative_resolution_and_dependency_release_are_not_replay_permissi
                 TargetMode::Immediate,
             )],
         );
-        let result = agent
-            .run((), input("input"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = agent.run(input("input")).host(bindings).await.unwrap();
         let scope = &result.history.scope;
         let ordering = execution.ordering(&scope.thread_id);
         let entry = ordering.snapshot().entries.remove(0);
@@ -994,8 +954,13 @@ async fn authoritative_resolution_and_dependency_release_are_not_replay_permissi
                 TargetMode::Immediate,
             )],
         );
-        let waiting =
-            tokio::spawn(agent.run((), input("barrier"), bindings, RunOverrides::default()));
+        let waiting = tokio::spawn(
+            agent
+                .run(input("barrier"))
+                .host(bindings)
+                .stream()
+                .collect(),
+        );
         ranked(&ordering, 2).await;
         assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
         let proof = EffectDisposition::NotDispatched;
@@ -1034,10 +999,7 @@ async fn authoritative_resolution_and_dependency_release_are_not_replay_permissi
                 TargetMode::Immediate,
             )],
         );
-        agent
-            .run((), input("duplicate"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        agent.run(input("duplicate")).host(bindings).await.unwrap();
         assert_eq!(target.dispatches.load(Ordering::Relaxed), 1);
     }
 }
@@ -1059,10 +1021,7 @@ async fn nested_effect_inherits_the_original_execution_without_a_second_receipt(
             .retain(now()),
         ],
     );
-    let original = agent
-        .run((), input("outer"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let original = agent.run(input("outer")).host(bindings).await.unwrap();
     parent.sent.notified().await;
     let control = control(&original);
     let lease = execution.original_lease(&control).unwrap();
@@ -1083,10 +1042,7 @@ async fn nested_effect_inherits_the_original_execution_without_a_second_receipt(
             .retain(now()),
         ],
     );
-    let nested = agent
-        .run((), input("nested"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let nested = agent.run(input("nested")).host(bindings).await.unwrap();
     assert_eq!(inner.dispatches.load(Ordering::Relaxed), 1);
     assert_eq!(
         execution
@@ -1132,7 +1088,7 @@ async fn a_runtime_cleans_up_an_accepted_scope_when_the_cut_is_unknown() {
     let bindings = prepared_execution(
         host.checkpoint_bindings()
             .0
-            .with_host_configuration(required()),
+            .replace_host_configuration(required()),
         Some(response("call", 1)),
         vec![
             invocation(
@@ -1144,10 +1100,7 @@ async fn a_runtime_cleans_up_an_accepted_scope_when_the_cut_is_unknown() {
             .retain(now()),
         ],
     );
-    let result = agent
-        .run((), input("input"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("input")).host(bindings).await.unwrap();
     assert!(matches!(
         result.outcome.disposition(),
         RunDisposition::Failed(_)
@@ -1189,7 +1142,7 @@ async fn an_uncooperative_foreground_send_preserves_unknown_even_after_local_cle
         },
     );
     let bindings = prepared_execution(bindings, Some(response("call", 1)), vec![target]);
-    let task = tokio::spawn(agent.run((), input("input"), bindings, RunOverrides::default()));
+    let task = tokio::spawn(agent.run(input("input")).host(bindings).stream().collect());
     sent.notified().await;
     cancel.cancel();
     let result = task.await.unwrap().unwrap();
@@ -1211,12 +1164,8 @@ async fn an_uncooperative_foreground_send_preserves_unknown_even_after_local_cle
 async fn checkpoint_parser_accepts_empty_legacy_obligations_and_rejects_orphan_operations() {
     let (agent, host, _) = fixture(false);
     let result = agent
-        .run(
-            (),
-            input("input"),
-            host.checkpoint_bindings().0,
-            RunOverrides::default(),
-        )
+        .run(input("input"))
+        .host(host.checkpoint_bindings().0)
         .await
         .unwrap();
     let cut = result.checkpoint.latest_candidate().unwrap();
@@ -1249,7 +1198,7 @@ async fn runtime_loss_before_release_keeps_only_an_unowned_obligation() {
             .retain(now() + Duration::from_secs(30)),
         ],
     );
-    let task = tokio::spawn(agent.run((), input("input"), bindings, RunOverrides::default()));
+    let task = tokio::spawn(agent.run(input("input")).host(bindings).stream().collect());
     execution.wait_for_gate().await;
     execution.lose_supervision();
     let result = task.await.unwrap().unwrap();
@@ -1291,10 +1240,7 @@ async fn a_permit_returned_in_the_cancel_poll_never_dispatches() {
             TargetMode::Immediate,
         )],
     );
-    let result = agent
-        .run((), input("call"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("call")).host(bindings).await.unwrap();
     assert!(matches!(
         result.outcome.disposition(),
         RunDisposition::Cancelled
@@ -1328,10 +1274,7 @@ async fn retained_hold(
             .retain(now()),
         ],
     );
-    let result = agent
-        .run((), input("retained"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("retained")).host(bindings).await.unwrap();
     (result, target)
 }
 
@@ -1361,8 +1304,13 @@ async fn restoring_an_older_cut_cannot_settle_another_runs_live_barrier() {
             TargetMode::Hold,
         )],
     );
-    let barrier_run =
-        tokio::spawn(agent.run((), input("barrier"), bindings, RunOverrides::default()));
+    let barrier_run = tokio::spawn(
+        agent
+            .run(input("barrier"))
+            .host(bindings)
+            .stream()
+            .collect(),
+    );
     ranked(&ordering, 2).await;
     let next = Arc::new(Target::default());
     let bindings = prepared_execution(
@@ -1377,7 +1325,7 @@ async fn restoring_an_older_cut_cannot_settle_another_runs_live_barrier() {
     );
     let mut request = RestoreRequest::new(cut);
     request.input = Some(input("next"));
-    let next_run = tokio::spawn(agent.run_from((), request, bindings, RunOverrides::default()));
+    let next_run = tokio::spawn(agent.resume(request).host(bindings).stream().collect());
     ranked(&ordering, 3).await;
     let state = ordering.snapshot();
     assert_eq!(state.entries[1].owner, ExecutionOwner::Foreground);
@@ -1436,12 +1384,8 @@ async fn cold_before_effect_restore_recovers_the_frozen_receipt_after_completion
             .0
             .with_thread_ordering(ordering.clone());
         let restored = agent
-            .run_from(
-                (),
-                RestoreRequest::new(cut),
-                bindings,
-                RunOverrides::default(),
-            )
+            .resume(RestoreRequest::new(cut))
+            .host(bindings)
             .await
             .unwrap();
         assert_eq!(latest_replies(&restored), expected);
@@ -1498,7 +1442,7 @@ async fn a_cold_rebound_runtime_wakes_its_waiting_barrier_after_owner_cleanup() 
         }
         let mut request = RestoreRequest::new(cut);
         request.input = Some(input("barrier"));
-        let run = tokio::spawn(agent.run_from((), request, bindings, RunOverrides::default()));
+        let run = tokio::spawn(agent.resume(request).host(bindings).stream().collect());
         ranked(&ordering, 2).await;
         let state = ordering.snapshot();
         let observed = if pending_known {
@@ -1590,10 +1534,7 @@ async fn cold_runtime_recovery_preserves_ready_retry_and_failed_replies() {
             Some(response("call", 1)),
             vec![target],
         );
-        let original = agent
-            .run((), input("call"), bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let original = agent.run(input("call")).host(bindings).await.unwrap();
         let before = original.checkpoint.latest_candidate().unwrap();
         let Some(Message::Request(expected)) = before.state().history.messages.last() else {
             panic!("expected the original typed reply");
@@ -1611,12 +1552,8 @@ async fn cold_runtime_recovery_preserves_ready_retry_and_failed_replies() {
             .0
             .with_thread_ordering(ordering.clone());
         let restored = agent
-            .run_from(
-                (),
-                RestoreRequest::new(cut),
-                bindings,
-                RunOverrides::default(),
-            )
+            .resume(RestoreRequest::new(cut))
+            .host(bindings)
             .await
             .unwrap();
         let after = restored.checkpoint.latest_candidate().unwrap();
@@ -1655,7 +1592,7 @@ async fn cold_restore_after_gate_ack_without_a_send_marker_preserves_uncertainty
     );
     let (bindings, cancel) = host.checkpoint_bindings();
     let bindings = prepared_execution(bindings, Some(response("call", 1)), vec![target]);
-    let run = tokio::spawn(agent.run((), input("call"), bindings, RunOverrides::default()));
+    let run = tokio::spawn(agent.run(input("call")).host(bindings).stream().collect());
     ack.notified().await;
     let [cut] = host
         .checkpoints()
@@ -1674,12 +1611,8 @@ async fn cold_restore_after_gate_ack_without_a_send_marker_preserves_uncertainty
         .0
         .with_thread_ordering(ordering.clone());
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(cut),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(cut))
+        .host(bindings)
         .await
         .unwrap();
     assert!(matches!(
@@ -1719,10 +1652,7 @@ async fn a_duplicate_cannot_read_the_original_reply_after_reconcile_authority_is
             TargetMode::Immediate,
         )],
     );
-    let original = agent
-        .run((), input("call"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let original = agent.run(input("call")).host(bindings).await.unwrap();
     assert_eq!(
         latest_replies(&original)[0].content,
         [Content::Text("private-result".into())]
@@ -1760,10 +1690,7 @@ async fn a_duplicate_cannot_read_the_original_reply_after_reconcile_authority_is
             TargetMode::Immediate,
         )],
     );
-    let denied = agent
-        .run((), input("duplicate"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let denied = agent.run(input("duplicate")).host(bindings).await.unwrap();
     assert!(
         matches!(denied.outcome.disposition(), RunDisposition::Failed(error) if error.code == "execution_recovery_denied")
     );
@@ -1808,10 +1735,7 @@ async fn batch_and_recovery_fold_distinct_targets_reusing_one_operation_id() {
             ),
         ],
     );
-    let result = agent
-        .run((), input("call"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let result = agent.run(input("call")).host(bindings).await.unwrap();
     let expected = CallDisposition::Interrupted {
         effect: sent,
         operations: vec![OperationId::new("shared-op")],
@@ -1827,12 +1751,8 @@ async fn batch_and_recovery_fold_distinct_targets_reusing_one_operation_id() {
         .0
         .with_thread_ordering(ordering.clone());
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(cut),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(cut))
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(latest_replies(&restored)[0].disposition, expected);
@@ -1871,10 +1791,7 @@ async fn cold_restore_gets_open_foreground_receipts_before_closed_result_lookups
             })
             .collect(),
     );
-    let original = agent
-        .run((), input("call"), bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let original = agent.run(input("call")).host(bindings).await.unwrap();
     for target in &targets {
         target.sent.notified().await;
     }
@@ -1908,12 +1825,8 @@ async fn cold_restore_gets_open_foreground_receipts_before_closed_result_lookups
         .0
         .with_thread_ordering(fresh_ordering(&original.history.scope));
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(cut),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(cut))
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(
@@ -2040,7 +1953,7 @@ async fn native_image_restore_after_output_rejection_reuses_the_original_respons
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let validator = attempts.clone();
-    let agent = HarnessBuilder::new("images")
+    let agent = AgentBuilder::new("images")
         .output(OutputContract::new(
             OutputSchema::Text,
             |value| match value {
@@ -2072,13 +1985,11 @@ async fn native_image_restore_after_output_rejection_reuses_the_original_respons
         host.checkpoints().fault_next(kind, CutFault::Reject);
     }
     let original = agent
-        .run(
-            (),
-            input("draw"),
+        .run(input("draw"))
+        .host(
             host.checkpoint_bindings()
                 .0
                 .with_native_image_saver(sink.clone()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -2096,12 +2007,8 @@ async fn native_image_restore_after_output_rejection_reuses_the_original_respons
         .with_thread_ordering(fresh_ordering(scope))
         .with_native_image_saver(sink.clone());
     let restored = agent
-        .run_from(
-            (),
-            RestoreRequest::new(cut),
-            bindings,
-            RunOverrides::default(),
-        )
+        .resume(RestoreRequest::new(cut))
+        .host(bindings)
         .await
         .unwrap();
     assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
@@ -2132,7 +2039,7 @@ async fn native_image_restore_after_output_rejection_reuses_the_original_respons
 #[tokio::test]
 async fn native_image_cancellation_drains_without_publication() {
     use owlagent_model::testing::ScriptedModel;
-    let agent = HarnessBuilder::new("images")
+    let agent = AgentBuilder::new("images")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
@@ -2144,12 +2051,9 @@ async fn native_image_cancellation_drains_without_publication() {
         ..ImageSink::default()
     });
     let (bindings, cancel) = host.checkpoint_bindings();
-    let run = agent.run(
-        (),
-        input("draw"),
-        bindings.with_native_image_saver(sink.clone()),
-        RunOverrides::default(),
-    );
+    let run = agent
+        .run(input("draw"))
+        .host(bindings.with_native_image_saver(sink.clone()));
     let control = async {
         sink.entered.notified().await;
         cancel.cancel();
@@ -2170,7 +2074,7 @@ async fn native_image_cancellation_drains_without_publication() {
 async fn latest_native_image_terminal_restores_without_reverifying_the_completed_model() {
     use owlagent_model::testing::ScriptedModel;
     for lose_receipt in [false, true] {
-        let agent = HarnessBuilder::new("images")
+        let agent = AgentBuilder::new("images")
             .output(OutputContract::text())
             .cost_policy(ModelCostPolicy::Disabled)
             .build()
@@ -2184,13 +2088,11 @@ async fn latest_native_image_terminal_restores_without_reverifying_the_completed
             ..ImageSink::default()
         });
         let original = agent
-            .run(
-                (),
-                input("draw"),
+            .run(input("draw"))
+            .host(
                 host.checkpoint_bindings()
                     .0
                     .with_native_image_saver(sink.clone()),
-                RunOverrides::default(),
             )
             .await
             .unwrap();
@@ -2220,12 +2122,8 @@ async fn latest_native_image_terminal_restores_without_reverifying_the_completed
         if lose_receipt {
             sink.uncertain_lookup.store(true, Ordering::Relaxed);
             let still_uncertain = agent
-                .run_from(
-                    (),
-                    RestoreRequest::new(cut.clone()),
-                    bind(),
-                    RunOverrides::default(),
-                )
+                .resume(RestoreRequest::new(cut.clone()))
+                .host(bind())
                 .await
                 .unwrap();
             assert!(
@@ -2241,12 +2139,8 @@ async fn latest_native_image_terminal_restores_without_reverifying_the_completed
             assert_eq!(model.received().len(), 1);
         }
         let restored = agent
-            .run_from(
-                (),
-                RestoreRequest::new(cut.clone()),
-                bind(),
-                RunOverrides::default(),
-            )
+            .resume(RestoreRequest::new(cut.clone()))
+            .host(bind())
             .await
             .unwrap();
         assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
@@ -2266,7 +2160,7 @@ async fn latest_native_image_terminal_restores_without_reverifying_the_completed
 #[tokio::test]
 async fn an_unsavable_image_leaves_no_model_or_saver_reconciliation_on_restore() {
     use owlagent_model::testing::ScriptedModel;
-    let agent = HarnessBuilder::new("images")
+    let agent = AgentBuilder::new("images")
         .output(OutputContract::text())
         .cost_policy(ModelCostPolicy::Disabled)
         .build()
@@ -2279,13 +2173,11 @@ async fn an_unsavable_image_leaves_no_model_or_saver_reconciliation_on_restore()
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
     let sink = Arc::new(ImageSink::default());
     let original = agent
-        .run(
-            (),
-            input("url image"),
+        .run(input("url image"))
+        .host(
             host.checkpoint_bindings()
                 .0
                 .with_native_image_saver(sink.clone()),
-            RunOverrides::default(),
         )
         .await
         .unwrap();
@@ -2305,10 +2197,7 @@ async fn an_unsavable_image_leaves_no_model_or_saver_reconciliation_on_restore()
         .with_native_image_saver(sink.clone());
     let mut restore = RestoreRequest::new(cut);
     restore.input = Some(input("inline image"));
-    let restored = agent
-        .run_from((), restore, bindings, RunOverrides::default())
-        .await
-        .unwrap();
+    let restored = agent.resume(restore).host(bindings).await.unwrap();
     assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
     assert_eq!(model.received().len(), 2);
     assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);

@@ -682,10 +682,9 @@ mod tests {
 
     async fn unreaped_shell_start(retained: bool) {
         use crate::{
-            HarnessBuilder, RunInput,
+            AgentBuilder, RunInput,
             composition::{ModelCostPolicy, OutputContract},
             environment::EnvironmentTools,
-            run::RunOverrides,
             testing::{ExecutionEvent, TestExecution, TestHost},
             tools::{ExecutionControl, ExecutionObligation, ExecutionStatus, ToolExecutionRuntime},
         };
@@ -705,11 +704,11 @@ mod tests {
             .checkpoint_bindings()
             .0
             .with_environment(MountCatalog::new([mount], None).unwrap());
-        let runner = HarnessBuilder::new("unreaped-shell")
+        let runner = AgentBuilder::new("unreaped-shell")
             .default_dependencies(|| ())
             .cost_policy(ModelCostPolicy::Disabled)
             .output(OutputContract::text())
-            .capability(Arc::new(EnvironmentTools::default()))
+            .capability_arc(Arc::new(EnvironmentTools::default()))
             .build()
             .unwrap();
         let input = RunInput {
@@ -719,10 +718,7 @@ mod tests {
             },
             content: vec![Content::Text("Run fixture tool.".into())],
         };
-        let result = runner
-            .run((), input, bindings, RunOverrides::default())
-            .await
-            .unwrap();
+        let result = runner.run(input).host(bindings).await.unwrap();
         if retained {
             let [ExecutionObligation::RetainedPending { execution: id, .. }] =
                 result.execution_obligations.as_slice()

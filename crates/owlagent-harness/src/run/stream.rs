@@ -7,7 +7,6 @@ use std::{
 };
 
 use futures_core::Stream;
-use futures_util::StreamExt;
 use owlagent_core::UsageId;
 use owlagent_model::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
@@ -77,9 +76,49 @@ impl Launch {
 pub(crate) fn start<O>(
     definition: &AgentDefinition,
     start: RunStart,
+    bindings: RunBindings<'_>,
+    overrides: RunOverrides,
+    project: fn(AcceptedOutput) -> O,
+) -> HarnessRunStream<O> {
+    start_inner(
+        definition,
+        start,
+        bindings,
+        overrides,
+        project,
+        InvocationDependencies::Erased,
+    )
+}
+
+pub(crate) fn start_typed<O: std::any::Any + Send + Sync>(
+    definition: &AgentDefinition,
+    start: RunStart,
+    bindings: RunBindings<'_>,
+    overrides: RunOverrides,
+    dependencies: Option<crate::composition::DependencyValue>,
+) -> HarnessRunStream<O> {
+    start_inner(
+        definition,
+        start,
+        bindings,
+        overrides,
+        typed::<O>,
+        InvocationDependencies::Typed(dependencies),
+    )
+}
+
+enum InvocationDependencies {
+    Erased,
+    Typed(Option<crate::composition::DependencyValue>),
+}
+
+fn start_inner<O>(
+    definition: &AgentDefinition,
+    start: RunStart,
     mut bindings: RunBindings<'_>,
     overrides: RunOverrides,
     project: fn(AcceptedOutput) -> O,
+    dependencies: InvocationDependencies,
 ) -> HarnessRunStream<O> {
     let identity = bindings.identity.clone();
     #[cfg(feature = "otel")]
@@ -99,19 +138,36 @@ pub(crate) fn start<O>(
     let store = bindings.checkpoint.store.clone();
     #[cfg(feature = "realtime")]
     let mut realtime = None;
-    let launch = match start {
-        #[cfg(feature = "realtime")]
-        RunStart::Realtime(input, live) => {
-            realtime = Some(live);
-            definition
-                .bind(bindings, overrides, &CapabilityState::default())
-                .map(|bound| Launch::Fresh(Box::new(bound), input))
+    let dependency_conflict = match dependencies {
+        InvocationDependencies::Erased => false,
+        InvocationDependencies::Typed(dependencies) => {
+            let duplicate = bindings.dependencies.is_some();
+            bindings.dependencies = dependencies;
+            duplicate
         }
-        RunStart::Fresh(input) => definition
-            .bind(bindings, overrides, &CapabilityState::default())
-            .map(|bound| Launch::Fresh(Box::new(bound), input)),
-        RunStart::Restore(request) => BindPlan::resolve(definition.clone(), bindings, overrides)
-            .map(|plan| Launch::Restore(Box::new(plan), request)),
+    };
+    let launch = if dependency_conflict {
+        Err(super::configuration::binding_failure(
+            "typed_run_dependencies_in_bindings",
+            "Use RunBuilder::deps to supply dependencies to a typed Run.",
+        ))
+    } else {
+        match start {
+            #[cfg(feature = "realtime")]
+            RunStart::Realtime(input, live) => {
+                realtime = Some(live);
+                definition
+                    .bind(bindings, overrides, &CapabilityState::default())
+                    .map(|bound| Launch::Fresh(Box::new(bound), input))
+            }
+            RunStart::Fresh(input) => definition
+                .bind(bindings, overrides, &CapabilityState::default())
+                .map(|bound| Launch::Fresh(Box::new(bound), input)),
+            RunStart::Restore(request) => {
+                BindPlan::resolve(definition.clone(), bindings, overrides)
+                    .map(|plan| Launch::Restore(Box::new(plan), request))
+            }
+        }
     };
     let steering = AdmissionOwner::new(
         runtime,
@@ -179,12 +235,20 @@ impl<O> HarnessRunStream<O> {
     /// # Errors
     /// Returns `StreamTruncated` if the driver did not publish a settled local terminal.
     pub async fn collect(mut self) -> Result<HarnessRunResult<O>, StreamTruncated> {
-        while let Some(event) = self.next().await {
-            if let HarnessRunEvent::Result(event) = event {
-                return Ok(event.result);
+        poll_fn(|cx| self.poll_result(cx)).await
+    }
+
+    pub(super) fn poll_result(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<HarnessRunResult<O>, StreamTruncated>> {
+        loop {
+            match std::task::ready!(Pin::new(&mut *self).poll_next(cx)) {
+                Some(HarnessRunEvent::Result(event)) => return Poll::Ready(Ok(event.result)),
+                Some(HarnessRunEvent::Observation { .. }) => {}
+                None => return Poll::Ready(Err(StreamTruncated)),
             }
         }
-        Err(StreamTruncated)
     }
 }
 
