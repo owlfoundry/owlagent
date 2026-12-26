@@ -1,117 +1,125 @@
 ---
-title: Tools, MCP, CodeAct, Web, and connectors
-description: Expose local functions and external capabilities under separate Host authority and execution policies.
+title: Rust tools, MCP, CodeAct and connectors
+description: Register typed Rust functions, inspect cancellation, adapt raw JSON tools and bind external integrations per run.
 ---
 
 # Tools and connectors
 
-Use an async Rust closure to add a local tool. Static local tools can run directly through `EmbeddedHost`.
+A tool is a function the model can request by name. The harness validates its arguments, checks permission and returns its reply to the model. Start with a small toolset and add run-specific context where needed.
 
 ## Register a local function
 
-In the [provider CLI](./getting-started), replace `src/main.rs` with the example below. Add `serde` with `derive` and `schemars` 1. Tool arguments and final output have separate types:
-
-```bash
-cargo add serde --features derive
-cargo add schemars@1
-```
+Add Serde with `derive`, Schemars 1 and `serde_json` to the [quickstart project](./getting-started). This module exposes four tools for a single repository. Each function asks for just the inputs it uses.
 
 ```rust
-use owlagent::{Agent, EmbeddedHost, OpenAiResponses, Tool, Toolset};
+use owlagent::{Agent, BuildError, Json, SafeFailure, Tool, ToolCallContext, Toolset};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
+struct Deps { repo: String }
 #[derive(Deserialize, Serialize, JsonSchema)]
-struct Pair { left: i32, right: i32 }
+struct Issue { id: u32 }
 
-#[derive(Deserialize, JsonSchema)]
-struct Answer { sum: i64 }
+fn tools() -> Toolset<Deps> {
+    Toolset::new()
+        .tool(Tool::no_args("ping", "Check availability", || async { "ready" }))
+        .tool(Tool::from_fn("label", "Format a number", |i: Issue| async move {
+            format!("#{}", i.id)
+        }))
+        .tool(Tool::with_deps("issue", "Format an issue ID",
+            |d: Arc<Deps>, i: Issue| async move { format!("{}#{}", d.repo, i.id) }))
+        .tool(Tool::with_context("inspect", "Inspect an issue",
+            |d: Arc<Deps>, i: Issue, ctx: ToolCallContext| async move {
+                eprintln!("inspect {:?}, due {:?}", ctx.operation_id(), ctx.deadline());
+                if ctx.is_cancelled() {
+                    return Err(SafeFailure::new(owlagent::core::ErrorKind::ToolOrExecution,
+                        "inspection_stopped", "Inspection stopped."));
+                }
+                Ok(Json(serde_json::json!({"repo": d.repo, "id": i.id})))
+            }))
+}
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let tools = Toolset::new()
-        .tool(Tool::no_args("ping", "Check service status", || async { "pong" }))
-        .tool(Tool::from_fn("add", "Add two integers", |p: Pair| async move {
-            (i64::from(p.left) + i64::from(p.right)).to_string()
-        }));
-    let agent = Agent::builder("calculator")
-        .toolset(tools)
-        .output_json::<Answer>()
-        .build()?;
-    let model = OpenAiResponses::from_env("gpt-5.4")?;
-    let host = EmbeddedHost::new(model.into_binding());
-    let answer = agent.run("Use add to sum 19 and 23.")
-        .embedded(host).await?.into_output()?;
-    println!("{}", answer.sum);
-    Ok(())
+fn reporter() -> Result<Agent<Deps, String>, BuildError> {
+    Agent::builder("issues").deps::<Deps>().toolset(tools()).build()
 }
 ```
 
-`Tool::from_fn` validates arguments against the schema before decoding them. `output_json` validates the final result and omits a public view by default. Use `output_json_with_view` to select public fields or `output_json_public` to publish the entire serializable value.
+Call `reporter()?.run("Inspect issue 42").deps(Deps { repo: "owl".into() }).embedded(model).await?` with the binding from the quickstart. Reuse `tools()` in another builder with the same `D`.
 
-For cancellation and deadlines, use `Tool::with_context`. Its callback receives `Arc<D>`, the arguments, and a `ToolCallContext` with `operation_id()` for log correlation.
+| Constructor    | Callback receives            | Use it for                              |
+| -------------- | ---------------------------- | --------------------------------------- |
+| `no_args`      | `()` (no parameters)         | A status check                          |
+| `from_fn`      | `A`                          | A pure calculation                      |
+| `with_deps`    | `Arc<D>, A`                  | A scoped client or configuration        |
+| `with_context` | `Arc<D>, A, ToolCallContext` | A cancellable operation with a deadline |
 
-To correlate calls in your host logs, register this `add` in place of the previous one:
+Use an object argument type with `Deserialize`, `Serialize` and `JsonSchema`. The schema describes the call to the model. `ToolCallContext` exposes the cancellation token through read-only `is_cancelled()` and `cancelled().await`. For a long read, race that future against the read with `tokio::select!`. Correlate retries using `operation_id()` and log `occurrence()` to distinguish calls with identical inputs.
 
-```rust
-use owlagent::ToolCallContext;
+## Return useful content
 
-let add = Tool::with_context(
-    "add", "Add two integers",
-    |_, p: Pair, ctx: ToolCallContext| async move {
-        eprintln!("add: {:?}", ctx.operation_id());
-        (i64::from(p.left) + i64::from(p.right)).to_string()
-    },
-);
-let tools = Toolset::new().tool(add);
-```
+`IntoToolOutput` converts a return value to canonical content. Return `String` or `&str` for text, `Json<T>` for a serializable object, `Vec<Content>` for multiple parts, or `()` for an empty reply. `Result<T, E>` requires `T: IntoToolOutput` and `E: Into<SafeFailure>`. Map provider diagnostics to a safe code and message before returning them.
 
-## Bind MCP and CodeAct independently
-
-Enable `mcp` for `McpCapability` and a host-supplied `McpRunInput` with transport, grants, and a schema compiler. Enable `codeact` for `CodeActCapability` and an `Arc<dyn CodeActRuntime>`.
-
-Use a dedicated local run for this example. The host has approved the MCP loopback endpoint `127.0.0.1` and prepared `local_run_policy` for this run. Intersect its allowed hosts with the loopback address and bind the configuration once:
-
-```rust
-use owlagent::{
-    core::PrivateNetworkAccess,
-    harness::run::HostConfiguration,
-};
-
-let mut host: HostConfiguration = local_run_policy;
-let loopback = "127.0.0.1";
-match &mut host.limits.allowed_hosts {
-    Some(hosts) => hosts.retain(|name| name == loopback),
-    None => host.limits.allowed_hosts = Some([loopback.to_owned()].into()),
-}
-host.limits.private_network_access.get_or_insert(PrivateNetworkAccess::AllowLocal);
-let bindings = bindings
-    .with_capability_input(&mcp, mcp_input)
-    .with_codeact_runtime(runtime)
-    .replace_host_configuration(host);
-```
-
-- **MCP:** Only blocks without `audience` or with a valid audience including `assistant` reach the model. User-only, empty, and malformed audiences are dropped. Protocol `_meta` stays out of model content; `structuredContent` remains application data.
-- **CodeAct:** `run_code` executes supplied source. For `run_program`, use `{"alias":"review","path":"report.py"}`. The alias selects only the UTF-8 program source. Nested calls select their own mounts and require their own grants. Permit inline callbacks explicitly with `CodeActToolPolicy::Inline`.
-- **Web and connectors:** Bind `WebProvider` for search or retrieval. Bind `ConnectorProvider` and `ConnectorHost` to a pinned account and catalog. Verify webhook envelopes and deduplicate events before delivery.
-
-::: warning Direct network access
-`replace_host_configuration` replaces the entire host configuration. Do not overwrite existing host restrictions, budgets, grants, or required checks with `HostConfiguration::default()`.
-
-Direct connections default to `PrivateNetworkAccess::Deny`. `AllowLocal` applies to the entire run, not just one MCP server. The example preserves an explicit `Deny` and keeps loopback blocked if the original allowlist excluded it. Cloud metadata addresses remain blocked. Recheck redirects and resolved addresses before connecting.
-:::
+The tool reply feeds the next model request. Use [structured output](./agents-and-outputs) to validate the final answer your application receives.
 
 ## Customize decoding and discovery
 
-For custom decoding or result conversion, pass a declaration, decoder, invocation function, and result projection to `Tool::raw`.
+`Tool::raw` separates declaration, decoding, invocation and output projection. Adapt an existing JSON API by mapping its wire value at these boundaries:
 
-```mermaid Discovery shows a redacted definition. Execution still requires a grant for the original target.
-flowchart TD
-    D[Discovery] --> T[Resolved tool]
-    T --> A[Host grant]
-    A --> R[Tool result]
+```rust
+use owlagent::{Content, Tool, harness::tools::ToolDeclaration};
+use serde_json::{Value, json};
+
+fn echo() -> Tool<()> {
+    Tool::raw(
+        ToolDeclaration::new("echo", json!({
+            "type":"object", "properties":{"text":{"type":"string"}}, "required":["text"]
+        })),
+        Ok::<Value, _>,
+        |_, args, _| Box::pin(async move { Ok(args["text"].clone()) }),
+        |value| Ok(vec![Content::Text(value.to_string())]),
+    )
+}
 ```
 
-For a large definition, call `describe_tool` with `group`, `name`, and an RFC 6901 `pointer` such as `/schema/properties/key`. Selection runs on a redacted copy and does not follow `$ref`. Oversized objects and arrays return child pointers; long strings page by Unicode scalar offset. Pass the returned `scope` and `next_offset` as the next request's `scope` and `offset`.
+With tool discovery enabled, the model calls `describe_tool` to expand a large schema on demand. It supplies `group`, `name` and an RFC 6901 `pointer`, for example `/schema/properties/text`. Discovery works on a redacted copy. Follow child pointers for large containers; for long strings, return the previous `scope` and `next_offset` as `scope` and `offset`. Execution checks the grant for the original target.
 
-Next: [delegate a scoped task](./subagents).
+## Bind MCP and CodeAct independently
+
+Enable `mcp` for a remote tool server and `codeact` for a host-managed code runner. The combined example takes an MCP host and runtime that your application has already scoped. Register the same capability whose ID you bind:
+
+```rust
+use owlagent::{Agent, RunBindings, RunStream};
+use owlagent::harness::{
+    capability::codeact::{CodeActCapability, CodeActRunner, CodeActRuntime},
+    mcp::{McpCapability, McpHost, McpRunInput},
+};
+use std::sync::Arc;
+
+fn connected(host: RunBindings<'_>, server: Arc<dyn McpHost>, runtime: Arc<dyn CodeActRuntime>,
+             grants: std::collections::BTreeSet<String>)
+    -> Result<RunStream<String>, Box<dyn std::error::Error>>
+{
+    let mcp = McpCapability::new("tickets", "desk")?.with_grants(grants);
+    let host = host.with_capability_input(&mcp, McpRunInput(server))
+        .with_codeact_runtime(runtime);
+    let agent = Agent::builder("desk")
+        .capability(mcp)
+        .capability(CodeActCapability::new([CodeActRunner::Inline]))
+        .build()?;
+    Ok(agent.run("Count open tickets by priority").host(host).stream())
+}
+```
+
+- **MCP:** Supply the transport, tool grants and schema compiler through the host. Use a distinct lowercase prefix per server. Route assistant-visible content to the model and retain protocol metadata in the application.
+- **CodeAct:** `Inline` enables `run_code`. Add `Program` for `run_program` and select a UTF-8 source file by alias and path. Grant each nested tool its target mount and explicitly allow inline callbacks with `CodeActToolPolicy::Inline`.
+
+::: warning Authorizing a local MCP endpoint
+For approved loopback MCP, dedicate a run to that endpoint, intersect `RunLimits.allowed_hosts` with the approved hosts and apply `PrivateNetworkAccess::AllowLocal` at run scope. Preserve stricter tenant restrictions. Check redirects and resolved addresses on each hop.
+:::
+
+## Route Web requests and connector calls
+
+1. For public lookups, use `owlagent::harness::web`. Construct `WebAccess::new(provider, limits)` from a `WebProvider` and the effective run limits. Choose `search` for discovery and `scrape` for a specific page.
+2. For account-backed actions, use `owlagent::harness::connector`. Pair a `ConnectorProvider` with a `ConnectorHost`. Complete `start_setup` and `complete_setup` for the user's scope. Pin the account and the version returned by `tool_catalog` before `dispatch`.
+3. For inbound events, call `verify_event` and deduplicate the verified envelope before delivery. For write operations, add [human review](./human-in-the-loop-and-steering).

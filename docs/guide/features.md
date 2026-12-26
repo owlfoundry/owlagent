@@ -5,7 +5,18 @@ description: Select facade features and see which integrations, crate reexports,
 
 # Feature matrix
 
-Choose the smallest build that supports your host. `default = []` includes `core`, `model`, `storage`, and `harness`. A Hosted Flow can bind its own model, tools, and checkpoint sink with this base. Use the [feature picker](/#features) to generate a manifest.
+Choose the smallest build that supports your host. `default = []` includes `core`, `model`, `storage`, and `harness`. A backend service can bind its own model, tools, and checkpoint sink with this base. Use the [feature picker](/#features) to generate a manifest.
+
+## Choose a build for your application
+
+| Scenario                                     | Features                            | Reason                                            |
+| -------------------------------------------- | ----------------------------------- | ------------------------------------------------- |
+| Local functions and a hosted model           | Base                                | Includes all four text adapters                   |
+| Offline tests                                | `testing`                           | Adds deterministic model and host fixtures        |
+| [Coding CLI](./app-cli-agent)                | `prices-refresh`                    | Adds a cached catalog and includes offline prices |
+| [Service with live UI](./app-hosted-service) | `stream-protocol`, `prices-refresh` | Adds event projection and refreshed estimates     |
+
+Cargo combines feature requests across dependents. Put `testing` in `[dev-dependencies]` when fixtures belong to tests. Select `full` to compile the 12 runtime integrations together; add `prices` or `prices-refresh` and `testing` separately as needed.
 
 ## Add an Envd browser
 
@@ -27,7 +38,7 @@ fn cdp_source(tunnel: BrowserSlot) -> EnvdBrowserSource {
 }
 ```
 
-The import works with both features. Remove `envd-client` and the browser module still exists, but `EnvdBrowserSource` does not. Your host must supply the admitted tunnel and bind a browser scope.
+`browser` provides CDP tools. Adding `envd-client` exposes `EnvdBrowserSource`. Pass the admitted tunnel and bind a browser scope for the current run.
 
 ```mermaid Both features enable the tunnel adapter. Only a host grant permits use.
 flowchart TD
@@ -59,13 +70,13 @@ flowchart TD
 
 ## Verify isolation
 
-Run these in the OwlAgent checkout, not the consumer crate:
+Run these from the OwlAgent repository root:
 
 ```bash
 cargo tree --locked -p owlagent --no-default-features -e normal --format '{p} [{f}]'
 cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --format '{p} [{f}]'
 ```
 
-Neither graph should include `owlagent-stream-protocol`. `realtime` and `acp` add projections only when that dependency is enabled separately. `full` excludes prices and testing. `prices-refresh` includes `prices`.
+Compare the graphs. `realtime` and `acp` use weak feature forwarding: the stream crate appears when you also select `stream-protocol`. Repeat the second command with `--features realtime,stream-protocol` to see the new dependency.
 
 Next: [supply run authority](./host-runs).

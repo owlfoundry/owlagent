@@ -10,33 +10,43 @@ const guideGroups: { title: Label; pages: { slug: string; title: Label }[] }[] =
     title: { en: "Start here", zh: "开始使用" },
     pages: [
       { slug: "getting-started", title: { en: "Getting started", zh: "快速入门" } },
+      { slug: "core-concepts", title: { en: "Core concepts", zh: "核心概念" } },
       { slug: "architecture", title: { en: "Architecture", zh: "架构" } },
-      { slug: "features", title: { en: "Feature matrix", zh: "Feature 矩阵" } },
+      { slug: "features", title: { en: "Feature matrix", zh: "Cargo 功能矩阵" } },
     ],
   },
   {
-    title: { en: "Embedding", zh: "嵌入应用" },
+    title: { en: "Building agents", zh: "构建智能体" },
+    pages: [
+      { slug: "agents-and-outputs", title: { en: "Agents and outputs", zh: "智能体与输出" } },
+      { slug: "tools-and-connectors", title: { en: "Tools and connectors", zh: "工具与连接器" } },
+      { slug: "models-and-testing", title: { en: "Models and testing", zh: "模型与测试" } },
+      { slug: "human-in-the-loop-and-steering", title: { en: "Human review and steering", zh: "人工审批与即时引导" } },
+    ],
+  },
+  {
+    title: { en: "Embedding & runtimes", zh: "宿主嵌入与运行时" },
     pages: [
       { slug: "host-runs", title: { en: "Host runs", zh: "宿主运行" } },
-      { slug: "models-and-testing", title: { en: "Models and testing", zh: "模型与测试" } },
       { slug: "environments", title: { en: "Environments", zh: "执行环境" } },
       { slug: "browser-and-realtime", title: { en: "Browser and Live Desktop", zh: "浏览器与实时桌面" } },
-    ],
-  },
-  {
-    title: { en: "Capabilities", zh: "能力集成" },
-    pages: [
       { slug: "memory-objects-media", title: { en: "Memory, objects, and media", zh: "记忆、对象与媒体" } },
-      { slug: "tools-and-connectors", title: { en: "Tools and connectors", zh: "工具与连接器" } },
       { slug: "subagents", title: { en: "Subagents", zh: "子智能体" } },
     ],
   },
   {
-    title: { en: "Observing runs", zh: "运行观测" },
+    title: { en: "Observing & operating", zh: "观测与运营" },
     pages: [
       { slug: "usage-and-pricing", title: { en: "Usage and pricing", zh: "用量与计价" } },
       { slug: "observability", title: { en: "Observability", zh: "可观测性" } },
       { slug: "stream-and-display", title: { en: "Stream and display", zh: "流与展示" } },
+    ],
+  },
+  {
+    title: { en: "Building applications", zh: "下游应用实战" },
+    pages: [
+      { slug: "app-cli-agent", title: { en: "Local coding assistant", zh: "本地编码助手" } },
+      { slug: "app-hosted-service", title: { en: "Multi-tenant service", zh: "多租户服务" } },
     ],
   },
 ];

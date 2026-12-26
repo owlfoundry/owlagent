@@ -1,117 +1,125 @@
 ---
-title: 工具、MCP、CodeAct、Web 与连接器
-description: 用独立的宿主授权和执行策略接入本地函数及外部能力。
+title: Rust 工具、MCP、CodeAct 与连接器
+description: 注册类型化 Rust 函数，处理取消信号，适配原始 JSON 接口，并按次绑定外部集成。
 ---
 
 # 工具与连接器
 
-用异步 Rust 闭包给智能体添加本地工具。通过 `EmbeddedHost` 运行时，静态注册的本地工具可直接执行。
+工具是模型可以按名称请求调用的函数。执行框架校验参数、检查权限，把执行结果交还给模型。先组合一组小工具，再根据需要传入运行上下文。
 
 ## 注册本地函数
 
-在[真实模型 CLI](./getting-started) 项目中，用下面的示例替换 `src/main.rs`。添加 `serde`（启用 `derive`）和 `schemars` 1。工具参数和最终输出各有自己的类型：
-
-```bash
-cargo add serde --features derive
-cargo add schemars@1
-```
+在[入门项目](./getting-started)中加入带 `derive` 的 Serde、Schemars 1 和 `serde_json`。下面为同一个仓库提供四个工具，每个回调按需取参。
 
 ```rust
-use owlagent::{Agent, EmbeddedHost, OpenAiResponses, Tool, Toolset};
+use owlagent::{Agent, BuildError, Json, SafeFailure, Tool, ToolCallContext, Toolset};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
+struct Deps { repo: String }
 #[derive(Deserialize, Serialize, JsonSchema)]
-struct Pair { left: i32, right: i32 }
+struct Issue { id: u32 }
 
-#[derive(Deserialize, JsonSchema)]
-struct Answer { sum: i64 }
+fn tools() -> Toolset<Deps> {
+    Toolset::new()
+        .tool(Tool::no_args("ping", "Check availability", || async { "ready" }))
+        .tool(Tool::from_fn("label", "Format a number", |i: Issue| async move {
+            format!("#{}", i.id)
+        }))
+        .tool(Tool::with_deps("issue", "Format an issue ID",
+            |d: Arc<Deps>, i: Issue| async move { format!("{}#{}", d.repo, i.id) }))
+        .tool(Tool::with_context("inspect", "Inspect an issue",
+            |d: Arc<Deps>, i: Issue, ctx: ToolCallContext| async move {
+                eprintln!("inspect {:?}, due {:?}", ctx.operation_id(), ctx.deadline());
+                if ctx.is_cancelled() {
+                    return Err(SafeFailure::new(owlagent::core::ErrorKind::ToolOrExecution,
+                        "inspection_stopped", "Inspection stopped."));
+                }
+                Ok(Json(serde_json::json!({"repo": d.repo, "id": i.id})))
+            }))
+}
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let tools = Toolset::new()
-        .tool(Tool::no_args("ping", "Check service status", || async { "pong" }))
-        .tool(Tool::from_fn("add", "Add two integers", |p: Pair| async move {
-            (i64::from(p.left) + i64::from(p.right)).to_string()
-        }));
-    let agent = Agent::builder("calculator")
-        .toolset(tools)
-        .output_json::<Answer>()
-        .build()?;
-    let model = OpenAiResponses::from_env("gpt-5.4")?;
-    let host = EmbeddedHost::new(model.into_binding());
-    let answer = agent.run("Use add to sum 19 and 23.")
-        .embedded(host).await?.into_output()?;
-    println!("{}", answer.sum);
-    Ok(())
+fn reporter() -> Result<Agent<Deps, String>, BuildError> {
+    Agent::builder("issues").deps::<Deps>().toolset(tools()).build()
 }
 ```
 
-`Tool::from_fn` 先按 Schema 校验参数，再反序列化。`output_json` 校验最终结果，默认不生成公开视图。用 `output_json_with_view` 选择公开字段，或用 `output_json_public` 公开整个可序列化结果。
+沿用入门项目的模型绑定，调用 `reporter()?.run("Inspect issue 42").deps(Deps { repo: "owl".into() }).embedded(model).await?`。其他使用相同 `D` 的智能体也可以复用 `tools()`。
 
-工具需要检查取消状态或截止时间时，用 `Tool::with_context`。回调依次接收 `Arc<D>`、参数和 `ToolCallContext`，可以通过 `operation_id()` 关联日志。
+| 构造方法       | 回调参数                     | 适用场景                     |
+| -------------- | ---------------------------- | ---------------------------- |
+| `no_args`      | 无参数                       | 检查状态                     |
+| `from_fn`      | `A`                          | 纯计算                       |
+| `with_deps`    | `Arc<D>, A`                  | 使用带权限范围的客户端或配置 |
+| `with_context` | `Arc<D>, A, ToolCallContext` | 带截止时间、可取消的操作     |
 
-注册下面的 `add` 来替换上面的同名工具，可在宿主日志中关联每次调用：
+参数采用实现 `Deserialize`、`Serialize` 和 `JsonSchema` 的对象类型，模型据此了解调用格式。`ToolCallContext` 通过 `is_cancelled()` 和 `cancelled().await` 提供对取消令牌的只读访问。耗时读取可用 `tokio::select!` 同时等待数据和取消信号。用 `operation_id()` 关联操作日志，用 `occurrence()` 区分参数相同的不同调用。
 
-```rust
-use owlagent::ToolCallContext;
+## 组织工具结果
 
-let add = Tool::with_context(
-    "add", "Add two integers",
-    |_, p: Pair, ctx: ToolCallContext| async move {
-        eprintln!("add: {:?}", ctx.operation_id());
-        (i64::from(p.left) + i64::from(p.right)).to_string()
-    },
-);
-let tools = Toolset::new().tool(add);
-```
+`IntoToolOutput` 把返回值转成统一的内容格式。文本用 `String` 或 `&str`，可序列化对象用 `Json<T>`，多段结果用 `Vec<Content>`，空回复用 `()`。`Result<T, E>` 要求 `T: IntoToolOutput`、`E: Into<SafeFailure>`。对接外部服务时先把诊断信息转换成适合展示的错误码和消息。
 
-## 分别绑定 MCP 和 CodeAct
-
-启用 `mcp` 后注册 `McpCapability`，由宿主通过 `McpRunInput` 提供传输、授权和 Schema 编译器。启用 `codeact` 后注册 `CodeActCapability`，绑定 `Arc<dyn CodeActRuntime>`。
-
-下例只用于专门访问本地服务的运行。宿主已批准 MCP 回环端点 `127.0.0.1`，并为本次运行准备好 `local_run_policy`。保留原有策略，将允许的主机范围与该地址取交集，再一次性绑定配置：
-
-```rust
-use owlagent::{
-    core::PrivateNetworkAccess,
-    harness::run::HostConfiguration,
-};
-
-let mut host: HostConfiguration = local_run_policy;
-let loopback = "127.0.0.1";
-match &mut host.limits.allowed_hosts {
-    Some(hosts) => hosts.retain(|name| name == loopback),
-    None => host.limits.allowed_hosts = Some([loopback.to_owned()].into()),
-}
-host.limits.private_network_access.get_or_insert(PrivateNetworkAccess::AllowLocal);
-let bindings = bindings
-    .with_capability_input(&mcp, mcp_input)
-    .with_codeact_runtime(runtime)
-    .replace_host_configuration(host);
-```
-
-- **MCP：** 只保留未指定 `audience`，或受众合法且包含 `assistant` 的内容块。仅面向用户、受众为空或格式错误的块都会被丢弃。协议层 `_meta` 不进入模型内容，`structuredContent` 仍按业务数据处理。
-- **CodeAct：** `run_code` 执行传入的代码。调用 `run_program` 可传 `{"alias":"review","path":"report.py"}`。别名只决定从哪里读取 UTF-8 源码；嵌套调用各自选择挂载并接受授权。允许内联回调时显式设置 `CodeActToolPolicy::Inline`。
-- **Web 和连接器：** 搜索和抓取由 `WebProvider` 提供。为 `ConnectorProvider`、`ConnectorHost` 固定账号和目录版本。接收 webhook 时先验证原始消息并去重，再投递。
-
-::: warning 直连网络
-`replace_host_configuration` 会替换整份宿主配置。不要用 `HostConfiguration::default()` 覆盖已有的主机限制、预算、授权和必需检查。
-
-直连默认采用 `PrivateNetworkAccess::Deny`。`AllowLocal` 作用于整次运行，不限于某个 MCP 服务。上例保留显式的 `Deny`，也不会把已被排除的回环地址加回允许列表。云元数据地址始终被拒绝。每次连接前都要复核重定向目标和解析出的地址。
-:::
+工具回复会进入下一次模型请求。应用最终收到的答案可用[结构化输出](./agents-and-outputs)校验。
 
 ## 自定义解码与工具发现
 
-要自行解码或转换结果，用 `Tool::raw` 传入声明、解码器、执行函数和结果映射函数。
+`Tool::raw` 将声明、解码、执行和结果转换拆开。对接已有的 JSON 接口时，可在这些环节转换数据：
 
-```mermaid 发现阶段展示脱敏后的定义，执行仍需针对原目标授权。
-flowchart TD
-    D[工具发现] --> T[确定目标]
-    T --> A[宿主授权]
-    A --> R[工具结果]
+```rust
+use owlagent::{Content, Tool, harness::tools::ToolDeclaration};
+use serde_json::{Value, json};
+
+fn echo() -> Tool<()> {
+    Tool::raw(
+        ToolDeclaration::new("echo", json!({
+            "type":"object", "properties":{"text":{"type":"string"}}, "required":["text"]
+        })),
+        Ok::<Value, _>,
+        |_, args, _| Box::pin(async move { Ok(args["text"].clone()) }),
+        |value| Ok(vec![Content::Text(value.to_string())]),
+    )
+}
 ```
 
-定义过大时，向 `describe_tool` 传入 `group`、`name` 和 RFC 6901 `pointer`，例如 `/schema/properties/key`。指针在脱敏后的副本上取值，不会沿 `$ref` 跳转。大型对象或数组返回子指针，长字符串按 Unicode 标量值分页。下一次请求使用上页的 `scope`，将 `next_offset` 传给 `offset`。
+启用工具发现后，模型按需调用 `describe_tool` 展开大型 Schema，传入 `group`、`name` 和 RFC 6901 `pointer`，例如 `/schema/properties/text`。发现阶段读取脱敏副本。大型容器按子指针继续展开；长字符串用上一页的 `scope` 和 `next_offset` 作为下一页的 `scope` 和 `offset`。执行时按原始目标检查授权。
 
-下一步：[委派有权限边界的任务](./subagents)。
+## 分别绑定 MCP 和 CodeAct
+
+远端工具服务器使用 `mcp`，宿主管理的代码执行器使用 `codeact`。下面组合两者，接收应用已限定范围的 MCP 宿主和运行时。绑定输入时使用注册能力的同一标识：
+
+```rust
+use owlagent::{Agent, RunBindings, RunStream};
+use owlagent::harness::{
+    capability::codeact::{CodeActCapability, CodeActRunner, CodeActRuntime},
+    mcp::{McpCapability, McpHost, McpRunInput},
+};
+use std::sync::Arc;
+
+fn connected(host: RunBindings<'_>, server: Arc<dyn McpHost>, runtime: Arc<dyn CodeActRuntime>,
+             grants: std::collections::BTreeSet<String>)
+    -> Result<RunStream<String>, Box<dyn std::error::Error>>
+{
+    let mcp = McpCapability::new("tickets", "desk")?.with_grants(grants);
+    let host = host.with_capability_input(&mcp, McpRunInput(server))
+        .with_codeact_runtime(runtime);
+    let agent = Agent::builder("desk")
+        .capability(mcp)
+        .capability(CodeActCapability::new([CodeActRunner::Inline]))
+        .build()?;
+    Ok(agent.run("Count open tickets by priority").host(host).stream())
+}
+```
+
+- **MCP：** 宿主提供传输、工具授权和 Schema 编译器。给每台服务器分配独立的小写字母前缀。模型读取对助手可见的内容，协议元数据留在应用中。
+- **CodeAct：** `Inline` 提供 `run_code`。添加 `Program` 后，可用 `run_program` 按别名和路径选择 UTF-8 源文件。各层工具按目标挂载单独授权，允许内联回调时指定 `CodeActToolPolicy::Inline`。
+
+::: warning 授权本地 MCP 端点
+MCP 需要访问已获批的回环端点时，为该端点单独开一次运行。将 `RunLimits.allowed_hosts` 与获批主机取交集，按运行范围应用 `PrivateNetworkAccess::AllowLocal`。保留租户更严格的限制，逐跳检查重定向和解析地址。
+:::
+
+## 路由 Web 请求和连接器调用
+
+1. 查询公开信息使用 `owlagent::harness::web`。以 `WebProvider` 和本次运行的有效限制创建 `WebAccess::new(provider, limits)`。用 `search` 发现页面，再用 `scrape` 读取指定页面。
+2. 操作账户资源使用 `owlagent::harness::connector`。配对 `ConnectorProvider` 和 `ConnectorHost`。按用户访问范围调用 `start_setup`、`complete_setup`。先固定账户和 `tool_catalog` 返回的版本，再调用 `dispatch`。
+3. 收到外部事件后，调用 `verify_event` 验证事件信封，去重后再投递。写操作可接入[人工审批](./human-in-the-loop-and-steering)。

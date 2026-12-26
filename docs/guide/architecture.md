@@ -5,9 +5,9 @@ description: See how the typed agent SDK and production execution harness fit in
 
 # Architecture
 
-## Layered architecture and host ecosystem
-
 OwlAgent embeds a **typed agent SDK** and a **production execution harness** in your Rust process. The host can be a service, a CLI or TUI agent, a desktop assistant, or a multi-agent workspace using OwlSpace Hosted Flow. It owns identity, permissions, durable storage, and the UI.
+
+## Layered architecture and host ecosystem
 
 ```mermaid The host grants access for each run and commits the checkpoint it accepts.
 flowchart TD
@@ -27,27 +27,54 @@ For a live UI, enable `stream-protocol`. The host filters AG-UI 1.0 events for e
 
 ## Freeze behavior, bind per run
 
-Reuse the provider `model` from [Getting started](./getting-started). `agent.run(input)` returns a `RunBuilder`. Call `.embedded(...)` for one local run or `.host(bindings)` to apply application policy.
+Pass a binding from [Getting started](./getting-started) to `repeat`. `agent.run(input)` returns a `RunBuilder`. Call `.embedded(...)` for one local run or `.host(bindings)` to apply application policy.
 
 ```rust
-use owlagent::{Agent, EmbeddedHost};
+use owlagent::{Agent, EmbeddedHost, ModelBinding};
 
-let agent = Agent::builder("repeat").build()?;
-let binding = model.into_binding();
-for input in ["Say hello", "Say goodbye"] {
-    let host = EmbeddedHost::new(binding.clone());
-    let result = agent.run(input).embedded(host).await?;
-    println!("{}", result.into_output()?);
+async fn repeat(binding: ModelBinding<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let agent = Agent::builder("repeat").build()?;
+    for input in ["Say hello", "Say goodbye"] {
+        let host = EmbeddedHost::new(binding.clone());
+        let result = agent.run(input).embedded(host).await?;
+        println!("{}", result.into_output()?);
+    }
+    Ok(())
 }
 ```
 
 Each embedded run starts with a fresh identity and history. An application Host can supply its own bindings and use [`agent.resume(request).host(bindings)`](./host-runs) to continue from committed history. Text output and disabled pricing are the defaults; opt in to pricing with `.pricing(...)`.
 
+## Life of a run
+
+1. **Admit.** Check identity, model route and limits. A restore also authenticates the selected predecessor and rebinds resources.
+2. **Prepare.** Project history, current instructions and authorized tools into a model request. Each primary attempt has its own cancellation scope.
+3. **Settle.** The harness groups tool calls from an accepted model response. For human approval, commit the waiting checkpoint. A new run verifies and claims the feedback, then settles the original batch. Once all replies are in, validate any available output or send the next model request if needed.
+4. **Deliver.** Validate the final answer and drain the stream to its terminal result. The host records the committed revision separately from the business outcome.
+
+```mermaid A new run can pick up pending work from a committed checkpoint.
+flowchart TD
+    A[Admission] --> B[Model request]
+    B --> C{Response}
+    C -->|Tool calls| D[Settle batch]
+    D -->|All replies in| R{Output ready?}
+    R -->|Yes| F
+    R -->|Another turn| B
+    D -->|Approval needed| E[Commit checkpoint]
+    E --> N[Admit a new run]
+    N --> V[Verify and claim feedback]
+    V --> D
+    C -->|Answer| F[Validate output]
+    F --> G[RunResult]
+```
+
+See [review and steering](./human-in-the-loop-and-steering) for the difference between pausing a batch and interrupting generation.
+
 ## Crate dependencies
 
 The two layers share code: `owlagent-harness` implements both `Agent` composition and execution. Each arrow below points to a dependency. Dashed edges require features. Labels omit the `owlagent-` prefix except for the facade.
 
-```mermaid The observer depends on the harness. A host can run without a display.
+```mermaid The optional display observer depends on the harness.
 flowchart TD
     facade[owlagent] --> core[core]
     facade --> model[model]

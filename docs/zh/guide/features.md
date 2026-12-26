@@ -1,11 +1,22 @@
 ---
-title: OwlAgent Cargo feature 矩阵
-description: 按需启用统一入口的 feature，了解每项集成的依赖、导出和宿主绑定。
+title: OwlAgent Cargo 功能矩阵
+description: 按需启用 Cargo 功能，了解每项集成的依赖、导出和宿主绑定。
 ---
 
-# Feature 矩阵
+# Cargo 功能矩阵
 
-先从宿主需要的最小功能集开始。`default = []` 已提供 `core`、`model`、`storage` 和 `harness`。Hosted Flow 可直接绑定自己的模型、工具和检查点提交端。用[功能选配器](/zh/#features)生成依赖声明。
+先从宿主需要的最小功能集开始。`default = []` 已提供 `core`、`model`、`storage` 和 `harness`。后端服务可直接绑定自己的模型、工具和检查点提交端。用[功能选配器](/zh/#features)生成依赖声明。
+
+## 按应用选择组合
+
+| 场景                                     | 功能                                | 选择依据                             |
+| ---------------------------------------- | ----------------------------------- | ------------------------------------ |
+| 本地函数和在线模型                       | 基础包                              | 已含四种文本适配器                   |
+| 离线测试                                 | `testing`                           | 提供可复现的模型和宿主测试组件       |
+| [编码 CLI](./app-cli-agent)              | `prices-refresh`                    | 提供价格缓存，包含离线价格           |
+| [带实时界面的服务](./app-hosted-service) | `stream-protocol`、`prices-refresh` | 投影界面事件，按更新后的价格估算费用 |
+
+Cargo 会合并依赖方请求的功能。测试专用的 `testing` 放在 `[dev-dependencies]` 里。需要同时编译 12 项运行时集成时选 `full`，价格和测试功能按需另加 `prices` 或 `prices-refresh`、`testing`。
 
 ## 接入 Envd 浏览器
 
@@ -27,7 +38,7 @@ fn cdp_source(tunnel: BrowserSlot) -> EnvdBrowserSource {
 }
 ```
 
-两个功能齐全时可以导入这些类型。去掉 `envd-client` 后，浏览器模块仍在，但 `EnvdBrowserSource` 不可用。宿主还需提供获准的隧道并绑定浏览器访问范围。
+`browser` 提供 CDP 工具，再启用 `envd-client` 即可使用 `EnvdBrowserSource`。宿主传入获准的隧道，并为本次运行绑定浏览器访问范围。
 
 ```mermaid 两项功能共同启用隧道适配器，实际访问由宿主授权。
 flowchart TD
@@ -66,6 +77,6 @@ cargo tree --locked -p owlagent --no-default-features -e normal --format '{p} [{
 cargo tree --locked -p owlagent --no-default-features --features realtime -e normal --format '{p} [{f}]'
 ```
 
-两份依赖图里都不应出现 `owlagent-stream-protocol`。`realtime` 和 `acp` 仅在单独启用流协议后才增加对应投影。`full` 不含计价和测试，`prices-refresh` 已包含 `prices`。
+对比依赖图。`realtime` 和 `acp` 采用弱转发，单独选中 `stream-protocol` 才会引入流协议包。把第二条命令改成 `--features realtime,stream-protocol`，即可看到新增依赖。
 
 下一步：[绑定运行权限](./host-runs)。

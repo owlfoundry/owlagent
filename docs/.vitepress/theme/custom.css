@@ -67,3 +67,38 @@ body :focus-visible { outline: 2px solid var(--vp-c-brand-1); outline-offset: 3p
 .vp-doc .custom-block { border: 0; border-left: 3px solid var(--vp-c-brand-1); border-radius: 0 8px 8px 0; }
 .vp-doc .custom-block.warning { border-color: var(--oa-warning); }
 .vp-doc .custom-block.danger { border-color: var(--oa-danger); }
+
+/* Article rhythm and reading surfaces */
+.vp-doc :is(h1, h2, h3) { text-wrap: balance; overflow-wrap: anywhere; }
+.vp-doc h1 { font-size: clamp(30px, 3vw, 38px); line-height: 1.22; }
+.vp-doc h1 + p { font-size: 18px; color: var(--vp-c-text-2); margin: 20px 0 28px; }
+.vp-doc h2 { margin-top: 44px; padding-top: 28px; line-height: 1.35; }
+.vp-doc h3 { margin-top: 30px; }
+.vp-doc div[class*='language-'], .vp-code-group .tabs {
+  border: 1px solid var(--vp-c-divider); border-radius: 12px;
+}
+.vp-doc div[class*='language-'] > .lang { top: 8px; right: 14px; color: var(--vp-c-text-3); font-weight: 600; }
+.vp-doc div[class*='language-'] pre { padding-block: 28px 20px; }
+.vp-doc .vp-code-group .tabs { border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--vp-c-bg-alt); }
+.vp-doc .vp-code-group .tabs label { font-weight: 600; }
+.vp-doc .vp-code-group .tabs input:checked + label { color: var(--vp-c-brand-1); }
+.vp-doc .vp-code-group div[class*='language-'] { border-radius: 0 0 12px 12px; }
+.vp-doc .custom-block { border-radius: 10px; padding: 16px 20px; box-shadow: inset 0 0 0 1px var(--vp-c-divider); }
+.vp-doc .custom-block.tip .custom-block-title { color: var(--vp-c-brand-1); }
+.vp-doc .custom-block.warning .custom-block-title { color: var(--oa-warning); }
+.vp-doc .custom-block.danger .custom-block-title { color: var(--oa-danger); }
+.vp-doc table { margin-block: 24px; border-radius: 10px; }
+.vp-doc :is(th, td) { text-align: start; vertical-align: top; padding: 11px 14px; line-height: 1.6; }
+.vp-doc tr:hover td { background: var(--vp-c-bg-alt); }
+.VPSidebar .VPSidebarItem .link { border-radius: 7px; padding: 3px 10px; margin-left: -10px; }
+.VPSidebar .VPSidebarItem.is-active > .item .link { background: var(--vp-c-brand-soft); box-shadow: inset 3px 0 var(--vp-c-brand-1); }
+.VPDocAsideOutline .outline-link { white-space: normal; line-height: 1.5; padding-block: 6px; }
+.VPDocFooter .pager-link { border-radius: 12px; background: var(--vp-c-bg-alt); }
+.VPDocFooter .pager-link:hover { background: var(--vp-c-brand-soft); }
+@media (max-width: 639px) {
+  .vp-doc div[class*='language-'], .vp-doc .vp-code-group .tabs { margin-inline: -10px; }
+  .vp-doc div[class*='language-'] code { font-size: 13px; }
+  .vp-doc h1 + p { font-size: 17px; }
+  .vp-doc .vp-code-group .tabs { padding-inline: 8px; flex-wrap: wrap; }
+  .vp-doc .vp-code-group .tabs label { padding: 0 8px; font-size: 12px; }
+}

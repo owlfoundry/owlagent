@@ -10,9 +10,9 @@ const presets = [
     host: zh ? "运行身份、模型和权限检查" : "Run identity, model, and permission check",
   },
   {
-    name: "Hosted Flow",
-    features: [],
-    host: zh ? "模型、工具、检查点提交端和私有存储" : "Model, tools, boundary sink, and private storage",
+    name: zh ? "在线服务" : "Hosted UI",
+    features: ["stream-protocol"],
+    host: zh ? "模型、检查点存储和事件日志" : "Model, checkpoint store and event journal",
   },
   {
     name: zh ? "多挂载与浏览器" : "Multi-Mount & Browser",
@@ -38,8 +38,8 @@ const features = computed(() => {
 });
 const toml = computed(() => {
   const names = features.value.map(name => `"${name}"`).join(", ");
-  const options = names ? `, features = [${names}]` : "";
-  return `[dependencies]\nowlagent = { version = "0.2", default-features = false${options} }`;
+  const options = names ? `\nfeatures = [${names}]` : "";
+  return `[dependencies.owlagent]\nversion = "0.2"\ndefault-features = false${options}`;
 });
 
 function fullExample() {
@@ -65,7 +65,7 @@ function fullExample() {
         </fieldset>
         <fieldset class="extras">
           <legend>{{ zh ? '独立选项' : 'Add-ons' }}</legend>
-          <label><input v-model="prices" type="checkbox" />{{ zh ? '离线价格' : 'Offline prices' }}</label>
+          <label><input type="checkbox" :disabled="refresh" :checked="refresh || prices" @change="prices = !prices" />{{ zh ? '离线价格' : 'Offline prices' }}</label>
           <label><input v-model="refresh" type="checkbox" />{{ zh ? 'HTTP 刷新（含离线价格）' : 'HTTP refresh (includes offline prices)' }}</label>
           <label><input v-model="testing" type="checkbox" />{{ zh ? '确定性测试' : 'Deterministic testing' }}</label>
         </fieldset>
@@ -81,9 +81,10 @@ function fullExample() {
         </div>
         <div class="details" aria-live="polite" aria-atomic="true">
           <div>
-            <h3>{{ zh ? '已编译能力' : 'Compiled in' }}</h3>
+            <h3>{{ zh ? '编译后可用' : 'Compiled in' }}</h3>
             <ul>
               <li>{{ zh ? '模型、工具、本地挂载和检查点接口' : 'Models, tools, local mounts, and checkpoint APIs' }}</li>
+              <li v-if="selected === 1">AG-UI 1.0 + DisplayFold</li>
               <li v-if="selected === 2">{{ zh ? 'CDP 浏览器与 EIP v1 客户端' : 'CDP browser and EIP v1 client' }}</li>
               <li v-if="selected === 3">{{ zh ? '全部 12 项运行时集成' : 'All 12 runtime integrations' }}</li>
               <li v-if="prices || refresh">{{ zh ? '内置价格目录' : 'Bundled catalog' }}{{ refresh ? ' + PriceCache' : '' }}</li>
@@ -91,7 +92,7 @@ function fullExample() {
             </ul>
           </div>
           <div>
-            <h3>{{ zh ? '宿主仍须提供' : 'Your host provides' }}</h3>
+            <h3>{{ zh ? '由宿主提供' : 'Your host provides' }}</h3>
             <ul>
               <li>{{ presets[selected].host }}</li>
               <li v-if="prices || refresh">{{ zh ? '价格版本与计价策略' : 'Catalog revision and cost policy' }}</li>

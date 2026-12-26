@@ -1,7 +1,7 @@
 ---
 layout: home
 title: Rust agent SDK and harness
-description: Run an agent offline, choose Cargo features, and connect models, tools and checkpoint storage to your Rust application.
+description: Build a Rust coding assistant or multi-tenant agent service with typed tools, offline tests, checkpoint recovery, human review and live event streams.
 markdownStyles: false
 ---
 

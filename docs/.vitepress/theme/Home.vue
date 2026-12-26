@@ -1,27 +1,26 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
 import ArchitectureDiagram from "./ArchitectureDiagram.vue";
 import CopyButton from "./CopyButton.vue";
 import FeaturePicker from "./FeaturePicker.vue";
-import program from "./quickstart.txt?raw";
+import HeroShowcase from "./HeroShowcase.vue";
 import "./home.css";
 
 const { zh = false } = defineProps<{ zh?: boolean }>();
 const guide = zh ? "/zh/guide/" : "/guide/";
-const repo = "https://github.com/owlfoundry/owlagent";
-const expanded = ref(false);
-const excerpt = program
-  .slice(program.indexOf("    let agent"), program.indexOf("    Ok(())"))
-  .trimEnd().replace(/^    /gm, "");
-const pieces = computed(() => (expanded.value ? program.trimEnd() : excerpt)
-  .split(/("[^"]*"|\b(?:async|fn|let|use|await)\b|\b[A-Z]\w*\b)/g));
-const groups = [
-  ["models-and-testing", "Models & testing", "模型与测试", "Replay provider responses or test with a local model.", "用本地模型测试，或回放供应商响应。"],
-  ["tools-and-connectors", "Tools & connectors", "工具与连接器", "Register Rust tools, connect MCP, or bind CodeAct.", "注册 Rust 工具、连接 MCP 或绑定 CodeAct。"],
-  ["environments", "Mounts & browsers", "挂载与浏览器", "Route a file by alias and grant access to a CDP page.", "按别名选择文件挂载，授予浏览器页面访问权限。"],
-  ["memory-objects-media", "Memory & media", "记忆与媒体", "Recall records and send images by object reference.", "检索记忆记录，通过对象引用传递图片。"],
-  ["subagents", "Delegation & recovery", "委派与恢复", "Scope child runs and reconcile work after a restart.", "限定子任务权限，重启后核对执行结果。"],
-  ["stream-and-display", "Usage & display", "用量与展示", "Meter generations and restore an AG-UI view.", "记录每次生成的用量，恢复 AG-UI 视图。"],
+const install = "cargo add owlagent@0.2\ncargo add tokio --features rt,macros";
+const capabilities = [
+  ["agents-and-outputs", "Typed Rust SDK", "类型化 Rust SDK", "Give tools a schema and get a validated Rust value back from the model.", "用 Rust 类型描述工具参数，直接取出通过校验的结构化结果。", "M7 4H4v16h3m10-16h3v16h-3M8 9l4-2 4 2v6l-4 2-4-2zM8 9l4 2 4-2m-4 2v6"],
+  ["models-and-testing", "Models & offline tests", "多供应商与离线测试", "Switch between OpenAI, Anthropic and Google. Inspect the same requests in local tests.", "切换 OpenAI、Anthropic 和 Google，在本地测试中逐条核对模型请求。", "M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"],
+  ["human-in-the-loop-and-steering", "Checkpoints & steering", "检查点与即时引导", "Steer a generation in flight or resume from a committed checkpoint after approval.", "生成过程中随时补充指令。等待审批时保存检查点，获批后接着执行。", "M4 10a8 8 0 1 1 1 7M4 4v6h6m2-3v5l3 2"],
+  ["environments", "Sandboxes & browser CDP", "多挂载沙箱与浏览器 CDP", "Route files across mounts and bind an authorized browser session for a task.", "按挂载别名读写文件，为当前任务绑定已授权的浏览器会话。", "M3 4h18v16H3zM3 9h18M7 6.5h.1M7 13l2 2-2 2m5 0h4"],
+  ["usage-and-pricing", "Usage & pricing", "用量与计价", "Track tokens per generation and pin a PriceCache snapshot for cost estimates.", "按次记录生成用量，固定 PriceCache 快照，估算本次运行的费用。", "M4 3v17h17M8 16v-4m5 4V9m5 7V5"],
+  ["stream-and-display", "Resumable AG-UI 1.0", "可恢复的 AG-UI 1.0 事件流", "Restore a viewer’s screen from a snapshot and replay events after the last cursor.", "从快照还原界面，按游标补齐断线期间错过的事件。", "M2 12h4l3-8 5 16 3-8h5M19 9l3 3-3 3"],
+];
+const apps = [
+  ["app-cli-agent", "Local coding assistant", "本地 CLI 编码助手", "Inspect a workspace, stream tool progress to the terminal and print the cost at exit.", "读取工作区，向终端输出工具进度，退出时汇总费用。", "EmbeddedHost", "prices-refresh"],
+  ["app-hosted-service", "Multi-tenant service", "多租户生产服务", "Share an agent across tenants, commit checkpoints in a transaction and resume over HTTP.", "多租户共用智能体定义，在事务中提交检查点，通过 HTTP 恢复审批。", "RunBindings", "prices-refresh, stream-protocol"],
+  ["browser-and-realtime", "Desktop & browser copilot", "桌面与浏览器副驾驶", "Bind a CDP page and share a live desktop.", "绑定 CDP 页面，接入实时桌面。", "RunBindings", "browser, realtime"],
+  ["stream-and-display", "Reconnectable web UI", "支持断线重连的 Web 界面", "Resume a live event stream in a new tab.", "在新标签页中接续实时事件流。", "RunBindings", "stream-protocol"],
 ];
 </script>
 
@@ -29,69 +28,47 @@ const groups = [
   <main class="oa-home">
     <section class="intro">
       <div>
-        <p class="eyebrow">{{ zh ? 'OwlAgent / 进程内 Rust 核心' : 'OwlAgent / In-process Rust' }}</p>
-        <h1>{{ zh ? '在 Rust 应用里运行智能体。' : 'Run agents inside your Rust app.' }}</h1>
-        <p class="lead">{{ zh ? '用类型化 Agent SDK 定义行为，由进程内的生产级执行框架调用模型和工具。你的应用负责授权、提交检查点。' : 'Define behavior with a typed agent SDK. The production execution harness coordinates model calls and tools in your process. Your app grants access and commits checkpoints.' }}</p>
+        <p class="badge">v0.2 · Rust SDK &amp; Harness</p>
+        <h1>{{ zh ? '用 Rust 构建' : 'Build agents' }}<br><span>{{ zh ? '可恢复的智能体' : 'that resume.' }}</span></h1>
+        <p class="lead">{{ zh ? '从类型化工具和结构化输出，到支持审批、沙箱和检查点恢复的多租户服务。OwlAgent 在你的 Rust 进程里运行，权限和数据由应用掌握。' : 'From typed tools and structured outputs to multi-tenant services with approvals, sandboxes, and checkpoint recovery. OwlAgent runs in your Rust process, with your permissions and storage.' }}</p>
         <div class="actions">
           <a class="action primary" :href="guide + 'getting-started'">{{ zh ? '快速入门' : 'Get started' }} <span aria-hidden="true">→</span></a>
           <a class="action" href="#features">{{ zh ? '选择功能' : 'Choose features' }}</a>
         </div>
+        <div class="install"><code>{{ install }}</code><CopyButton :zh="zh" :text="install" :label="zh ? '复制' : 'Copy'" /></div>
       </div>
-      <div class="code-panel sample">
-        <div class="bar">
-          <strong>main.rs</strong>
-          <CopyButton :zh="zh" :text="program" :label="zh ? '复制完整程序' : 'Copy full program'" />
-        </div>
-        <pre id="example" tabindex="0"><code><span v-for="(part, i) in pieces" :key="i" :class="i % 2 ? (part.startsWith('&quot;') ? 'literal' : 'symbol') : ''">{{ part }}</span></code></pre>
-        <button type="button" class="expand" aria-controls="example" :aria-expanded="expanded" @click="expanded = !expanded">
-          <span aria-hidden="true">{{ expanded ? '−' : '+' }}</span>
-          {{ expanded ? (zh ? '收起程序' : 'Show excerpt') : (zh ? '展开完整程序' : 'Show full program') }}
-        </button>
-        <a class="setup" :href="guide + 'getting-started'">{{ zh ? '离线配置' : 'Offline setup' }} ↗</a>
-        <div class="output"><span>{{ zh ? '预期输出' : 'Output' }}</span> <code>Hello from OwlAgent</code></div>
+      <HeroShowcase :zh="zh" />
+    </section>
+    <section class="band">
+      <p class="eyebrow">{{ zh ? '核心能力' : 'Capabilities' }}</p>
+      <h2>{{ zh ? '从工具调用到运行恢复' : 'From tool call to recovery' }}</h2>
+      <div class="topics">
+        <a v-for="[slug, en, cn, detail, summary, icon] in capabilities" :key="slug" :href="guide + slug">
+          <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path :d="icon" /></svg>
+          <h3>{{ zh ? cn : en }}</h3><p>{{ zh ? summary : detail }}</p>
+        </a>
       </div>
     </section>
-
+    <section class="band">
+      <p class="eyebrow">{{ zh ? '应用蓝图' : 'Blueprints' }}</p>
+      <h2>{{ zh ? '用 OwlAgent 构建真实应用' : 'What you can build' }}</h2>
+      <div class="topics apps">
+        <a v-for="[slug, en, cn, detail, summary, host, features] in apps" :key="slug" :href="guide + slug">
+          <h3>{{ zh ? cn : en }}</h3><p>{{ zh ? summary : detail }}</p>
+          <div><code>{{ host }}</code><code>{{ features }}</code></div>
+        </a>
+      </div>
+    </section>
     <FeaturePicker :zh="zh" />
-
     <section class="band">
       <p class="eyebrow">{{ zh ? '运行架构' : 'Architecture' }}</p>
       <h2>{{ zh ? '嵌入宿主的两层核心' : 'Two layers inside your host' }}</h2>
       <ArchitectureDiagram :zh="zh" />
-      <ul class="flow">
-        <li>
-          <h3>{{ zh ? 'SDK 定义行为' : 'The SDK defines behavior' }}</h3>
-          <p>{{ zh ? '组合工具集，为多次运行复用同一个类型化定义。' : 'Compose toolsets and reuse one typed definition across runs.' }}</p>
-          <a :href="guide + 'architecture'">{{ zh ? '查看分层架构' : 'Explore the architecture' }} →</a>
-        </li>
-        <li>
-          <h3>{{ zh ? '宿主授权并提交' : 'The host controls access' }}</h3>
-          <p>{{ zh ? '执行框架在授权范围内运行，将候选检查点交给宿主提交。' : 'The harness works within each grant and returns checkpoints for the host to commit.' }}</p>
-          <a :href="guide + 'host-runs'">{{ zh ? '管理运行与恢复' : 'Manage runs and recovery' }} →</a>
-        </li>
-        <li>
-          <h3>{{ zh ? '展示层恢复视图' : 'The display restores a view' }}</h3>
-          <p>{{ zh ? '重放受众可见的事件即可恢复界面，无需再次调用模型。' : 'Replay visible events for a viewer without calling the model again.' }}</p>
-          <a :href="guide + 'stream-and-display'">{{ zh ? '接入 AG-UI' : 'Connect AG-UI' }} →</a>
-        </li>
-      </ul>
+      <nav class="pathways" :aria-label="zh ? '深入阅读' : 'Explore further'">
+        <a :href="guide + 'core-concepts'">{{ zh ? '核心概念' : 'Core concepts' }} →</a>
+        <a :href="guide + 'architecture'">{{ zh ? '架构详解' : 'Inside the architecture' }} →</a>
+        <a :href="guide + 'host-runs'">{{ zh ? '管理运行与恢复' : 'Runs and recovery' }} →</a>
+      </nav>
     </section>
-
-    <section class="band">
-      <p class="eyebrow">{{ zh ? '集成指南' : 'Integration guides' }}</p>
-      <h2>{{ zh ? '接入应用所需的能力' : 'Connect your runtime' }}</h2>
-      <div class="topics">
-        <a v-for="[slug, en, cn, detail, summary] in groups" :key="slug" :href="guide + slug">
-          <h3>{{ zh ? cn : en }} <span aria-hidden="true">↗</span></h3>
-          <p>{{ zh ? summary : detail }}</p>
-        </a>
-      </div>
-    </section>
-    <nav class="pathways" :aria-label="zh ? '快速链接' : 'Quick links'">
-      <a :href="guide + 'getting-started'">{{ zh ? '快速入门' : 'Getting started' }}</a>
-      <a :href="guide + 'architecture'">{{ zh ? '架构' : 'Architecture' }}</a>
-      <a :href="repo + '/tree/main/spec'">{{ zh ? '规范' : 'Spec' }} ↗</a>
-      <a :href="repo">GitHub ↗</a>
-    </nav>
   </main>
 </template>

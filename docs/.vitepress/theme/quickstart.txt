@@ -1,23 +1,16 @@
-use owlagent::{
-    Agent, EmbeddedHost, ModelBinding,
-    model::{EgressPolicy, testing::TestModel},
-};
-use std::sync::Arc;
+use owlagent::{Agent, OpenAiResponses};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = TestModel::new()
-        .custom_output("Hello from OwlAgent".into());
-    let host = EmbeddedHost::new(ModelBinding::new(
-        Arc::new(model), EgressPolicy::LocalOnly,
-    ));
-
-    let agent = Agent::builder("hello")
+    let model =
+        OpenAiResponses::from_env("gpt-5.4")?;
+    let agent = Agent::builder("assistant")
+        .instructions("Reply in one sentence.")
         .build()?;
-    let reply = agent.run("Say hello")
-        .embedded(host)
-        .await?
-        .into_output()?;
+
+    let reply = agent.run("What is Rust?")
+        .embedded(model.into_binding())
+        .await?.into_output()?;
     println!("{reply}");
     Ok(())
 }
