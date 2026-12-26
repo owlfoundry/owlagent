@@ -9,15 +9,15 @@ Connect a run to an existing request trace. Enable `otel`. The host supplies its
 
 ## Attach the provider before build
 
-Use a builder with a cost policy. Configure trace detail separately from content capture, then pass the parent on each run:
+Configure trace detail separately from content capture, then pass the parent on each run:
 
 ```rust
-use owlagent::harness::otel::{OtelConfig, TraceContent, TraceLevel};
+use owlagent::{Agent, harness::otel::{OtelConfig, TraceContent, TraceLevel}};
 
 let mut otel = OtelConfig::default().with_tracer_provider(host_tracer_provider);
 otel.trace_level = Some(TraceLevel::Verbose);
 otel.trace_content = Some(TraceContent::Standard);
-let agent = builder.otel(otel).build()?;
+let agent = Agent::builder("review").otel(otel).build()?;
 let bindings = bindings
     .with_otel_parent(parent_context)
     .with_otel_session_id("review-session-42");

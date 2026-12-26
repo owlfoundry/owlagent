@@ -13,7 +13,7 @@ description: 按需启用统一入口的 feature，了解每项集成的依赖�
 
 ```toml
 [dependencies]
-owlagent = { git = "https://github.com/owlfoundry/owlagent", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.1", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 ```rust
@@ -52,8 +52,8 @@ flowchart TD
 | `otel`             | `harness::otel` 和 OpenTelemetry API                                                               | Provider 句柄和采集策略                   |
 | `realtime`         | 双工模型和实时桌面；弱转发到流协议 crate                                                           | 会话、屏幕共享与获准的输入路径            |
 | `stream-protocol`  | 导出 `stream_protocol`，提供 AG-UI 与 `DisplayFold`                                                | 面向受众的处理器、持久日志与投递          |
-| `prices`           | 导出 `prices`，提供离线价格快照和编译器                                                            | 目录选择与版本固定                        |
-| `prices-refresh`   | `prices` 加 HTTP 刷新                                                                              | 刷新调度、HTTP 策略和覆盖规则             |
+| `prices`           | 用 `bundled_prices()` 和 `genai-prices` 0.4.1 离线估价                                             | 目录选择与版本固定                        |
+| `prices-refresh`   | `prices` 加 `PriceCache`，默认缓存一小时                                                           | 刷新调度、HTTP 策略和覆盖规则             |
 | `testing`          | 模型和 Harness 的测试夹具模块                                                                      | 脚本输入和测试状态                        |
 | `full`             | 恰好包含 `acp,browser,codeact,docker,e2b,envd-client,mcp,mem0,oauth,otel,realtime,stream-protocol` | 按单次运行实际需要绑定能力                |
 

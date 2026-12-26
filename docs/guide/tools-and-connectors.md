@@ -9,25 +9,62 @@ Use an async Rust closure to add a local tool. Static local tools can run direct
 
 ## Register a local function
 
+In the [provider CLI](./getting-started), replace `src/main.rs` with the example below. Add `serde` with `derive` and `schemars` 1. Tool arguments and final output have separate types:
+
+```bash
+cargo add serde --features derive
+cargo add schemars@1
+```
+
 ```rust
-use owlagent::Agent;
+use owlagent::{Agent, LocalHost, OpenAiResponses, Tool, Toolset};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
-let agent = Agent::builder("status")
-    .tool_text0("ping", "Return service status", || async { "pong" })
-    .build()?;
-let text = agent.run("Call ping").embedded(model.binding()).await?.into_output()?;
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct Pair { left: i32, right: i32 }
+
+#[derive(Deserialize, JsonSchema)]
+struct Answer { sum: i64 }
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tools = Toolset::new()
+        .tool(Tool::text0("ping", "Check service status", || async { "pong" }))
+        .tool(Tool::typed("add", "Add two integers", |p: Pair| async move {
+            (i64::from(p.left) + i64::from(p.right)).to_string()
+        }));
+    let agent = Agent::builder("calculator")
+        .toolset(tools)
+        .output_json::<Answer>()
+        .build()?;
+    let model = OpenAiResponses::from_env("gpt-5.4")?;
+    let host = LocalHost::new(model.binding());
+    let answer = agent.run("Use add to sum 19 and 23.")
+        .embedded(host).await?.into_output()?;
+    println!("{}", answer.sum);
+    Ok(())
+}
 ```
 
-For arguments, derive `Deserialize`, `Serialize`, and `JsonSchema` on the argument type and use `tool_fn`. Use `tool_with_context` to receive the operation ID, target occurrence, cancellation, and deadline. Group related tools with `Toolset`.
+`Tool::typed` validates arguments against the schema before decoding them. `output_json` validates the final result and omits a public view by default. Use `output_json_with_view` to select public fields or `output_public_json` to publish the entire serializable value.
 
-```mermaid Discovery shows a redacted definition. Execution still requires a grant for the original target.
-flowchart TD
-    D[Discovery] --> T[Resolved tool]
-    T --> A[Host grant]
-    A --> R[Tool result]
+For cancellation and deadlines, use `Tool::with_context`. Its callback receives `Arc<D>`, the arguments, and a `ToolCallContext` with `operation_id()` for log correlation.
+
+To correlate calls in your host logs, register this `add` in place of the previous one:
+
+```rust
+use owlagent::ToolCallContext;
+
+let add = Tool::with_context(
+    "add", "Add two integers",
+    |_, p: Pair, ctx: ToolCallContext| async move {
+        eprintln!("add: {:?}", ctx.operation_id());
+        (i64::from(p.left) + i64::from(p.right)).to_string()
+    },
+);
+let tools = Toolset::new().tool(add);
 ```
-
-For a large definition, call `describe_tool` with `group`, `name`, and an RFC 6901 `pointer` such as `/schema/properties/key`. Selection runs on a redacted copy and does not follow `$ref`. Oversized objects and arrays return child pointers; long strings page by Unicode scalar offset. Pass the returned `scope` and `next_offset` as the next request's `scope` and `offset`.
 
 ## Bind MCP and CodeAct independently
 
@@ -63,5 +100,18 @@ let bindings = bindings
 
 Direct connections default to `PrivateNetworkAccess::Deny`. `AllowLocal` applies to the entire run, not just one MCP server. The example preserves an explicit `Deny` and keeps loopback blocked if the original allowlist excluded it. Cloud metadata addresses remain blocked. Recheck redirects and resolved addresses before connecting.
 :::
+
+## Customize decoding and discovery
+
+For custom decoding or result conversion, pass a declaration, decoder, invocation function, and result projection to `Tool::new`.
+
+```mermaid Discovery shows a redacted definition. Execution still requires a grant for the original target.
+flowchart TD
+    D[Discovery] --> T[Resolved tool]
+    T --> A[Host grant]
+    A --> R[Tool result]
+```
+
+For a large definition, call `describe_tool` with `group`, `name`, and an RFC 6901 `pointer` such as `/schema/properties/key`. Selection runs on a redacted copy and does not follow `$ref`. Oversized objects and arrays return child pointers; long strings page by Unicode scalar offset. Pass the returned `scope` and `next_offset` as the next request's `scope` and `offset`.
 
 Next: [delegate a scoped task](./subagents).

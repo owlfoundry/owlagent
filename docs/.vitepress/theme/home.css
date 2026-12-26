@@ -89,9 +89,7 @@
 .oa-home .flow li { display: flex; flex-direction: column; align-items: start; }
 .oa-home .flow p, .oa-home .topics p { margin-top: 10px; font-size: 16px; font-weight: 400; }
 .oa-home .flow p { margin-bottom: 20px; }
-.oa-home .flow :is(strong, a) { margin-top: auto; color: var(--vp-c-brand-1); font-weight: 600; }
-.oa-home .flow span { display: inline-block; }
-.oa-home .commit-path { display: inline-block; padding: 8px 14px; background: var(--vp-c-brand-soft); border-radius: 6px; font-size: 14px; }
+.oa-home .flow a { margin-top: auto; }
 .oa-home .topics h3 { display: flex; justify-content: space-between; color: var(--vp-c-text-1); }
 .oa-home .topics span, .oa-home .topics a:hover h3 { color: var(--vp-c-brand-1); }
 .oa-home .topics a:hover { text-decoration: none; }
@@ -103,7 +101,6 @@
   .oa-home .lead { text-wrap: balance; max-width: none; }
   .oa-home .topics { grid-template-columns: 1fr 1fr; }
   .oa-home .flow { grid-template-columns: 1fr; }
-  .oa-home .flow span { transform: rotate(90deg); }
 }
 @media (max-width: 639px) {
   .oa-home { width: calc(100% - 40px); }
@@ -112,6 +109,7 @@
   .oa-home .action { padding: 0 13px; gap: 8px; }
   .oa-home .topics, .oa-home .details { grid-template-columns: 1fr; }
   .oa-home .bar, .oa-home .output, .oa-home pre { padding-inline: 14px; }
+  .oa-home .sample pre { font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .oa-home .expand { margin-inline: 14px; }
   .oa-home .pathways { gap: 16px 24px; }
 }

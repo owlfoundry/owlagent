@@ -5,16 +5,15 @@ description: Inspect usage evidence, estimate costs with a bundled catalog, and 
 
 # Usage and pricing
 
-Authorize each generation before dispatch and calculate its cost from a fixed catalog. The base harness meters usage. Enable `prices` for the offline catalog and provide `admission: Arc<dyn GenerationAdmission>` from your host.
+Authorize each generation before dispatch and calculate its cost from a fixed catalog. The base harness meters usage. Enable `prices` for the offline `genai-prices` 0.4.1 catalog and provide `admission: Arc<dyn GenerationAdmission>` from your host.
 
 ## Pin prices to a definition
 
 ```rust
-use owlagent::{AgentBuilder, bundled_prices};
+use owlagent::{Agent, bundled_prices};
 
-let catalog = bundled_prices();
-let agent = AgentBuilder::new("metered")
-    .pricing(catalog.clone())
+let agent = Agent::builder("metered")
+    .pricing(bundled_prices())
     .build()?;
 let bindings = bindings.with_model_call_check(admission);
 let result = agent.run(input).host(bindings).await?;
@@ -29,7 +28,7 @@ flowchart TD
     C[Pinned catalog] --> U
 ```
 
-`Some(0)` is a measured zero. `None` means the counter is unknown. Imported prices produce `Estimated` quotes. Exact Host tariffs produce `Applied` quotes. A declined quote carries no amount. For a host tariff that must survive recovery, use `ModelCostPolicy::VersionedCustom` with a stable revision.
+`Some(0)` is a measured zero. `None` means the counter is unknown. Imported prices produce `ModelCostQuote::Estimated` quotes. Exact Host tariffs produce `ModelCostQuote::Applied` quotes. A declined quote carries no amount. For a host tariff that must survive recovery, use `ModelCostPolicy::VersionedCustom` with a stable revision.
 
 ## Refresh on your schedule
 
@@ -37,15 +36,19 @@ Enable `prices-refresh` instead of `prices`. Use one `PriceCache` for the raw Gi
 
 ```rust
 use std::sync::Arc;
-use owlagent::{AgentBuilder, PriceCache};
+use owlagent::{Agent, PriceCache, harness::composition::ModelCostPolicy};
 
 let cache = PriceCache::github().open().await?;
-let agent = AgentBuilder::new("metered")
-    .pricing(Arc::new(cache.handle()) as Arc<dyn owlagent::core::CostCatalogSource>)
+let agent = Agent::builder("metered")
+    .pricing(ModelCostPolicy::Live(Arc::new(cache.handle())))
     .build()?;
 cache.refresh_if_due().await?;
 ```
 
-Each root Run captures the current snapshot at admission, and its inline children use the same revision. If a provider suspends, keep its catalog and pass it to `RunBindings::with_cost_catalog` to resume after the cache advances. A failed refresh keeps the last usable snapshot. Use `HttpPriceSource::new_with_access` with `PrivateNetworkAccess::AllowLocal` for an approved private HTTPS mirror; metadata addresses remain blocked. Use `set_overlay` for exact Host overrides.
+Opening the cache loads the bundle or a valid disk snapshot without HTTP. A successful check, including HTTP 304, renews freshness. A failed refresh keeps the last usable snapshot.
+
+Each root run captures the current snapshot at admission, and its inline children use the same revision. If a provider suspends, keep its catalog and pass it to `RunBindings::with_cost_catalog` to resume after the cache advances.
+
+Use `HttpPriceSource::new_with_access` with `PrivateNetworkAccess::AllowLocal` for an approved private HTTPS mirror; metadata addresses remain blocked. Use `set_overlay` for exact Host overrides.
 
 Next: [trace generation latency](./observability).

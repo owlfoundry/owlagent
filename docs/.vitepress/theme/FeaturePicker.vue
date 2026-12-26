@@ -39,7 +39,7 @@ const features = computed(() => {
 const toml = computed(() => {
   const names = features.value.map(name => `"${name}"`).join(", ");
   const options = names ? `, features = [${names}]` : "";
-  return `[dependencies]\nowlagent = { git = "https://github.com/owlfoundry/owlagent", default-features = false${options} }`;
+  return `[dependencies]\nowlagent = { version = "0.1", default-features = false${options} }`;
 });
 
 function fullExample() {
@@ -86,7 +86,7 @@ function fullExample() {
               <li>{{ zh ? '模型、工具、本地挂载和检查点接口' : 'Models, tools, local mounts, and checkpoint APIs' }}</li>
               <li v-if="selected === 2">{{ zh ? 'CDP 浏览器与 EIP v1 客户端' : 'CDP browser and EIP v1 client' }}</li>
               <li v-if="selected === 3">{{ zh ? '全部 12 项运行时集成' : 'All 12 runtime integrations' }}</li>
-              <li v-if="prices || refresh">{{ zh ? '内置价格目录' : 'Bundled catalog' }}{{ refresh ? ' + HTTP' : '' }}</li>
+              <li v-if="prices || refresh">{{ zh ? '内置价格目录' : 'Bundled catalog' }}{{ refresh ? ' + PriceCache' : '' }}</li>
               <li v-if="testing">TestHost + TestModel</li>
             </ul>
           </div>

@@ -9,15 +9,15 @@ description: 注入追踪和指标 Provider，控制采集内容，查看真实�
 
 ## 在构建前绑定 Provider
 
-从已设定计价策略的构建器开始。分别设置追踪详细程度与内容采集范围，每次运行再传入父上下文：
+分别设置追踪详细程度与内容采集范围，每次运行再传入父上下文：
 
 ```rust
-use owlagent::harness::otel::{OtelConfig, TraceContent, TraceLevel};
+use owlagent::{Agent, harness::otel::{OtelConfig, TraceContent, TraceLevel}};
 
 let mut otel = OtelConfig::default().with_tracer_provider(host_tracer_provider);
 otel.trace_level = Some(TraceLevel::Verbose);
 otel.trace_content = Some(TraceContent::Standard);
-let agent = builder.otel(otel).build()?;
+let agent = Agent::builder("review").otel(otel).build()?;
 let bindings = bindings
     .with_otel_parent(parent_context)
     .with_otel_session_id("review-session-42");

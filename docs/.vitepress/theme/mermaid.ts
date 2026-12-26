@@ -14,6 +14,8 @@ export async function renderMermaid(id: string, graph: string, dark: boolean): P
     darkMode: dark,
     background: color("bg"),
     primaryColor: color("brand-soft"),
+    clusterBkg: color("bg-soft"),
+    clusterBorder: color("border"),
     primaryBorderColor: color("brand-1"),
     primaryTextColor: color("text-1"),
     textColor: color("text-1"),

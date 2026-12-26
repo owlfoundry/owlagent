@@ -34,11 +34,11 @@ Register `ComputerTools` when building the agent, then bind a host-managed mount
 In an ordinary Run that registers only `ComputerTools`, if several mounts are visible and none is the default, the Host supplies their aliases in the model context; desktop discovery does not require file or command tools.
 
 ```rust
-use std::sync::Arc;
-use owlagent::harness::{AgentBuilder, environment::ComputerTools};
+use owlagent::{Agent, harness::environment::ComputerTools};
 
-let builder: AgentBuilder = AgentBuilder::new("desktop")
-    .capability_arc(Arc::new(ComputerTools::default()));
+let agent = Agent::builder("desktop")
+    .capability(ComputerTools::default())
+    .build()?;
 ```
 
 | Task                        | Tools                                                                 |
