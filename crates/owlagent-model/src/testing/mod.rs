@@ -10,7 +10,7 @@ use futures_core::Stream;
 use owlagent_core::{ErrorKind, ModelAttemptId, ModelCallId, ProviderOrigin, ResponseId};
 
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, ModelProfile,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchRequest, ModelProfile,
     ModelProfileOverride, ModelRoute, ProviderEvent, Support, failure,
 };
 
@@ -87,7 +87,7 @@ fn fixture_dispatch_error(code: &str) -> DispatchError {
             code,
             "In-memory Model fixture could not produce a turn.",
         )),
-        disposition: DispatchFailure::NeverStarted,
+        disposition: DispatchDisposition::NeverStarted,
     }
 }
 

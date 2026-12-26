@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::ModelFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,14 +35,14 @@ pub struct ClientToolsInput(pub Vec<ClientTool>);
 
 type ResolveContract = dyn Fn(&ClientTool) -> Option<ExternalContract> + Send + Sync;
 
-pub struct ClientTools {
+pub struct ClientToolsCapability {
     id: CapabilityId,
     defaults: Vec<ClientTool>,
     allow_override: bool,
     resolve: Arc<ResolveContract>,
 }
 
-impl ClientTools {
+impl ClientToolsCapability {
     /// `resolve` authenticates and validates the complete advertised contract. Return `None`
     /// for unsupported declarations; do not supply a permissive fallback validator.
     pub fn new(
@@ -64,11 +64,11 @@ impl ClientTools {
     }
 }
 
-impl crate::capability::TypedCapabilityInput for ClientTools {
+impl crate::capability::TypedCapabilityInput for ClientToolsCapability {
     type Input = ClientToolsInput;
 }
 
-impl Capability for ClientTools {
+impl Capability for ClientToolsCapability {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
@@ -120,10 +120,10 @@ impl Capability for ClientTools {
         &'a self,
         mut context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         let registrations = context
             .scratch::<Vec<super::registration::RegisteredTool>>()
-            .expect("ClientTools owns its binding scratch")
+            .expect("ClientToolsCapability owns its binding scratch")
             .clone();
         Box::pin(std::future::ready(Ok(vec![Toolset::from_registered(
             registrations,

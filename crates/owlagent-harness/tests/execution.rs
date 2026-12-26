@@ -18,10 +18,10 @@ use owlagent_harness::{
     Agent, AgentBuilder, RunInput,
     capability::media::{NativeImageKey, NativeImageSaver, NativeImageStatus},
     checkpoint::{BoundaryKind, CheckpointCandidate, EffectFrontier, Frontier, RestoreRequest},
-    composition::{ModelCostPolicy, OutputContract},
+    composition::OutputContract,
     run::{
-        EgressPolicy, HarnessRunResult, HostConfiguration, ModelBinding, RunBindings,
-        RunDisposition, RunIdentity, RunUse,
+        EgressPolicy, HostConfiguration, ModelBinding, RunBindings, RunDisposition, RunIdentity,
+        RunResult, RunUse,
     },
     testing::{
         AdmitFault, CutFault, ExecutionEvent, GateFault, TestExecution, TestHost, TestInvocation,
@@ -43,7 +43,7 @@ fn fixture(retained: bool) -> (Agent<(), String>, TestHost, Arc<TestExecution>) 
         TestHost::new(Arc::new(TestModel::new())).with_execution(execution.clone(), retained);
     let agent = AgentBuilder::new("fixture")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     (agent, host, execution)
@@ -207,7 +207,7 @@ fn replies(messages: &[Message]) -> Vec<&ToolReturnPart> {
         .collect()
 }
 
-fn latest_replies(result: &HarnessRunResult<String>) -> Vec<ToolReturnPart> {
+fn latest_replies(result: &RunResult<String>) -> Vec<ToolReturnPart> {
     replies(
         &result
             .checkpoint
@@ -230,13 +230,13 @@ fn successor(scope: &HistoryScope) -> RunIdentity {
     }
 }
 
-fn control(result: &HarnessRunResult<String>) -> ExecutionControl {
+fn control(result: &RunResult<String>) -> ExecutionControl {
     let latest = latest_replies(result);
     let CallDisposition::Retained { execution_id } = &latest.last().unwrap().disposition else {
         panic!("expected retained reply, got {latest:?}")
     };
     ExecutionControl {
-        caller: successor(&result.history.scope),
+        caller: successor(&result.public_history.scope),
         execution: execution_id.clone(),
     }
 }
@@ -808,7 +808,10 @@ async fn restored_open_batch_preserves_sibling_and_never_replays_lost_effect() {
         ],
     );
     let result = agent.run(input("input")).host(bindings).await.unwrap();
-    let cut = host.checkpoints().head(&result.history.scope).unwrap();
+    let cut = host
+        .checkpoints()
+        .head(&result.public_history.scope)
+        .unwrap();
     assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
     let (bindings, _) = host.successor_bindings(&cut).unwrap();
     let restored = agent
@@ -859,7 +862,7 @@ async fn a_cancelled_cross_run_barrier_keeps_old_and_new_successors_behind_retai
         ],
     );
     let first_result = agent.run(input("first")).host(bindings).await.unwrap();
-    let scope = &first_result.history.scope;
+    let scope = &first_result.public_history.scope;
     let control = control(&first_result);
     let ordering = execution.ordering(&scope.thread_id);
     let head = host.checkpoints().head(scope).unwrap();
@@ -941,7 +944,7 @@ async fn authoritative_resolution_and_dependency_release_are_not_replay_permissi
             )],
         );
         let result = agent.run(input("input")).host(bindings).await.unwrap();
-        let scope = &result.history.scope;
+        let scope = &result.public_history.scope;
         let ordering = execution.ordering(&scope.thread_id);
         let entry = ordering.snapshot().entries.remove(0);
         let bindings = prepared_execution(
@@ -1029,7 +1032,7 @@ async fn nested_effect_inherits_the_original_execution_without_a_second_receipt(
     // This separately driven fixture publishes only local diagnostic cuts. The selected history
     // remains the originating call's single receipt while its owner calls a nested target.
     let bindings = prepared_execution(
-        host.thread_bindings(&original.history.scope).0,
+        host.thread_bindings(&original.public_history.scope).0,
         Some(response("call", 1)),
         vec![
             invocation(
@@ -1060,7 +1063,7 @@ async fn nested_effect_inherits_the_original_execution_without_a_second_receipt(
         }]
     ));
     let state = execution
-        .ordering(&original.history.scope.thread_id)
+        .ordering(&original.public_history.scope.thread_id)
         .snapshot();
     assert_eq!(state.entries[1].parent, Some(state.entries[0].position));
     assert_eq!(
@@ -1259,7 +1262,7 @@ async fn a_permit_returned_in_the_cancel_poll_never_dispatches() {
 async fn retained_hold(
     agent: &Agent<(), String>,
     host: &TestHost,
-) -> (HarnessRunResult<String>, Arc<Target>) {
+) -> (RunResult<String>, Arc<Target>) {
     let target = Arc::new(Target::default());
     let bindings = prepared_execution(
         host.checkpoint_bindings().0,
@@ -1290,7 +1293,7 @@ async fn restoring_an_older_cut_cannot_settle_another_runs_live_barrier() {
     let (agent, host, execution) = fixture(true);
     let (original, retained) = retained_hold(&agent, &host).await;
     retained.sent.notified().await;
-    let scope = &original.history.scope;
+    let scope = &original.public_history.scope;
     let cut = host.checkpoints().head(scope).unwrap();
     let ordering = execution.ordering(&scope.thread_id);
     let barrier = Arc::new(Target::default());
@@ -1353,7 +1356,10 @@ async fn cold_before_effect_restore_recovers_the_frozen_receipt_after_completion
             .fault_next(BoundaryKind::Terminal, CutFault::Reject);
         let (original, target) = retained_hold(&agent, &host).await;
         target.sent.notified().await;
-        let cut = host.checkpoints().head(&original.history.scope).unwrap();
+        let cut = host
+            .checkpoints()
+            .head(&original.public_history.scope)
+            .unwrap();
         assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
         assert!(cut.state().execution.entries[0].receipt.is_none());
         let control = control(&original);
@@ -1377,7 +1383,7 @@ async fn cold_before_effect_restore_recovers_the_frozen_receipt_after_completion
         if stall_result {
             execution.miss_next_result(true);
         }
-        let ordering = fresh_ordering(&original.history.scope);
+        let ordering = fresh_ordering(&original.public_history.scope);
         let bindings = host
             .successor_bindings(&cut)
             .unwrap()
@@ -1408,7 +1414,10 @@ async fn a_cold_rebound_runtime_wakes_its_waiting_barrier_after_owner_cleanup() 
         if before_claim {
             execution.wait_for_gate().await;
         }
-        let cut = host.checkpoints().head(&original.history.scope).unwrap();
+        let cut = host
+            .checkpoints()
+            .head(&original.public_history.scope)
+            .unwrap();
         assert_eq!(
             cut.kind(),
             if before_claim {
@@ -1417,7 +1426,7 @@ async fn a_cold_rebound_runtime_wakes_its_waiting_barrier_after_owner_cleanup() 
                 BoundaryKind::Terminal
             }
         );
-        let ordering = fresh_ordering(&original.history.scope);
+        let ordering = fresh_ordering(&original.public_history.scope);
         let barrier = Arc::new(Target::default());
         let bindings = prepared_execution(
             host.successor_bindings(&cut)
@@ -1539,13 +1548,16 @@ async fn cold_runtime_recovery_preserves_ready_retry_and_failed_replies() {
         let Some(Message::Request(expected)) = before.state().history.messages.last() else {
             panic!("expected the original typed reply");
         };
-        let cut = host.checkpoints().head(&original.history.scope).unwrap();
+        let cut = host
+            .checkpoints()
+            .head(&original.public_history.scope)
+            .unwrap();
         assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
         assert_eq!(
             cut.state().execution.entries[0].owner,
             ExecutionOwner::Runtime
         );
-        let ordering = fresh_ordering(&original.history.scope);
+        let ordering = fresh_ordering(&original.public_history.scope);
         let bindings = host
             .successor_bindings(&cut)
             .unwrap()
@@ -1660,7 +1672,7 @@ async fn a_duplicate_cannot_read_the_original_reply_after_reconcile_authority_is
     let queried = Arc::new(AtomicBool::new(false));
     let called = queried.clone();
     let bindings = RunBindings::new(
-        successor(&original.history.scope),
+        successor(&original.public_history.scope),
         ModelBinding::new(Arc::new(TestModel::new()), EgressPolicy::LocalOnly),
         Arc::new(move |caller, action| {
             if let RunUse::Reconcile {
@@ -1678,7 +1690,7 @@ async fn a_duplicate_cannot_read_the_original_reply_after_reconcile_authority_is
         }),
         CancellationToken::new(),
     )
-    .with_thread_ordering(execution.ordering(&original.history.scope.thread_id))
+    .with_thread_ordering(execution.ordering(&original.public_history.scope.thread_id))
     .with_effect_gate(execution.clone());
     let bindings = prepared_execution(
         bindings,
@@ -1742,9 +1754,12 @@ async fn batch_and_recovery_fold_distinct_targets_reusing_one_operation_id() {
     };
     assert_eq!(latest_replies(&result)[0].disposition, expected);
     assert_eq!(target.dispatches.load(Ordering::Relaxed), 0);
-    let cut = host.checkpoints().head(&result.history.scope).unwrap();
+    let cut = host
+        .checkpoints()
+        .head(&result.public_history.scope)
+        .unwrap();
     assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
-    let ordering = fresh_ordering(&result.history.scope);
+    let ordering = fresh_ordering(&result.public_history.scope);
     let bindings = host
         .successor_bindings(&cut)
         .unwrap()
@@ -1802,7 +1817,10 @@ async fn cold_restore_gets_open_foreground_receipts_before_closed_result_lookups
             .iter()
             .all(|part| matches!(part.disposition, CallDisposition::Retained { .. }))
     );
-    let cut = host.checkpoints().head(&original.history.scope).unwrap();
+    let cut = host
+        .checkpoints()
+        .head(&original.public_history.scope)
+        .unwrap();
     assert_eq!(cut.kind(), BoundaryKind::BeforeEffect);
     let Some(owlagent_core::FrontierEvidence::Interrupted {
         completed_replies,
@@ -1823,7 +1841,7 @@ async fn cold_restore_gets_open_foreground_receipts_before_closed_result_lookups
         .successor_bindings(&cut)
         .unwrap()
         .0
-        .with_thread_ordering(fresh_ordering(&original.history.scope));
+        .with_thread_ordering(fresh_ordering(&original.public_history.scope));
     let restored = agent
         .resume(RestoreRequest::new(cut))
         .host(bindings)
@@ -1857,7 +1875,7 @@ impl NativeImageSaver for ImageSink {
     fn status<'a>(
         &'a self,
         key: &'a NativeImageKey,
-    ) -> owlagent_model::ModelFuture<'a, Result<NativeImageStatus, SafeFailure>> {
+    ) -> owlagent_core::BoxFuture<'a, Result<NativeImageStatus, SafeFailure>> {
         Box::pin(async move {
             if self.uncertain_lookup.swap(false, Ordering::Relaxed) {
                 return Ok(NativeImageStatus::Uncertain);
@@ -1878,7 +1896,7 @@ impl NativeImageSaver for ImageSink {
         mime: &'a str,
         data: bytes::Bytes,
         cancel: CancellationToken,
-    ) -> owlagent_model::ModelFuture<'a, Result<String, SafeFailure>> {
+    ) -> owlagent_core::BoxFuture<'a, Result<String, SafeFailure>> {
         Box::pin(async move {
             assert_eq!(mime, "image/png");
             assert_eq!(&data[..], b"test image payload");
@@ -1974,7 +1992,7 @@ async fn native_image_restore_after_output_rejection_reuses_the_original_respons
             |_| None,
         ))
         .max_output_retries(0)
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let model = Arc::new(ScriptedModel::from_steps([image_turn()]));
@@ -1995,7 +2013,7 @@ async fn native_image_restore_after_output_rejection_reuses_the_original_respons
         .unwrap();
     assert_ne!(original.outcome.disposition(), &RunDisposition::Completed);
     assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
-    let scope = &original.history.scope;
+    let scope = &original.public_history.scope;
     let cut = host.checkpoints().head(scope).unwrap();
     assert!(
         matches!(&cut.state().frontier, Frontier::BeforeEffect { effect } if matches!(effect.owner, EffectOwner::MediaSave { .. }))
@@ -2015,7 +2033,7 @@ async fn native_image_restore_after_output_rejection_reuses_the_original_respons
     assert_eq!(model.received().len(), 1);
     assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
-    let Message::Response(public) = restored.history.messages.last().unwrap() else {
+    let Message::Response(public) = restored.public_history.messages.last().unwrap() else {
         panic!("response")
     };
     assert_eq!(
@@ -2041,7 +2059,7 @@ async fn native_image_cancellation_drains_without_publication() {
     use owlagent_model::testing::ScriptedModel;
     let agent = AgentBuilder::new("images")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let host = TestHost::new(Arc::new(ScriptedModel::from_steps([image_turn()])))
@@ -2076,7 +2094,7 @@ async fn latest_native_image_terminal_restores_without_reverifying_the_completed
     for lose_receipt in [false, true] {
         let agent = AgentBuilder::new("images")
             .output(OutputContract::text())
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .build()
             .unwrap();
         let model = Arc::new(ScriptedModel::from_steps([image_turn()]));
@@ -2104,7 +2122,7 @@ async fn latest_native_image_terminal_restores_without_reverifying_the_completed
             sink.attempts.load(Ordering::Relaxed),
             usize::from(lose_receipt)
         );
-        let scope = &original.history.scope;
+        let scope = &original.public_history.scope;
         let head = host.checkpoints().head(scope).unwrap();
         assert_eq!(head.kind(), BoundaryKind::Terminal);
         assert!(head.state().unresolved_primary.is_none());
@@ -2147,7 +2165,7 @@ async fn latest_native_image_terminal_restores_without_reverifying_the_completed
         assert_eq!(restored.output.as_deref(), Some("done"));
         assert_eq!(model.received().len(), 1);
         assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
-        let Message::Response(response) = restored.history.messages.last().unwrap() else {
+        let Message::Response(response) = restored.public_history.messages.last().unwrap() else {
             panic!("response")
         };
         assert_eq!(
@@ -2162,7 +2180,7 @@ async fn an_unsavable_image_leaves_no_model_or_saver_reconciliation_on_restore()
     use owlagent_model::testing::ScriptedModel;
     let agent = AgentBuilder::new("images")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let model = Arc::new(ScriptedModel::from_steps([
@@ -2187,7 +2205,10 @@ async fn an_unsavable_image_leaves_no_model_or_saver_reconciliation_on_restore()
     );
     assert_eq!(sink.attempts.load(Ordering::Relaxed), 0);
     assert_eq!(original.execution_obligations, []);
-    let cut = host.checkpoints().head(&original.history.scope).unwrap();
+    let cut = host
+        .checkpoints()
+        .head(&original.public_history.scope)
+        .unwrap();
     assert_eq!(cut.kind(), BoundaryKind::Terminal);
     assert!(cut.state().unresolved_primary.is_none());
     let bindings = host

@@ -11,7 +11,7 @@ use serde::de;
 use serde_json::Value;
 
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PreparedModelRequest,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchRequest, PreparedModelRequest,
     PrimaryFailureCause, PrimaryFailureKind, ProviderEvent,
     projection::{is_protected_header, projection_failure},
     stream::protocol,
@@ -281,11 +281,11 @@ fn error_code_kind(code: &str) -> Option<PrimaryFailureKind> {
 }
 
 pub(super) fn before_send(failure: SafeFailure) -> DispatchError {
-    DispatchError::new(failure, DispatchFailure::NeverStarted)
+    DispatchError::new(failure, DispatchDisposition::NeverStarted)
 }
 
 pub(super) fn after_send(failure: SafeFailure) -> DispatchError {
-    DispatchError::new(failure, DispatchFailure::Uncertain)
+    DispatchError::new(failure, DispatchDisposition::Uncertain)
 }
 
 pub(super) async fn authorize_headers(

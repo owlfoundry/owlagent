@@ -5,11 +5,11 @@ use reqwest::{StatusCode, header::HeaderMap};
 use serde_json::Value;
 
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchObservation, DispatchRequest,
-    DispatchStream, EstablishError, FinishReason, GenerationAdmission, Metadata, ModelProfile,
-    ModelStream, ModelStreamRequest, OutputRequirement, PartDelta, PartId, PartKind, PartValue,
-    PrimaryFailureCause, ProviderEvent, Transport, interface::establish_trusted,
-    projection::projection_failure, stream::protocol,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchObservation, DispatchRequest,
+    DispatchStream, EstablishError, FinishReason, GenerationAdmission, ModelProfile, ModelStream,
+    ModelStreamRequest, OutputRequirement, PartDelta, PartId, PartKind, PartValue,
+    PrimaryFailureCause, ProviderEvent, ProviderMetadataUpdate, Transport,
+    interface::establish_trusted, projection::projection_failure, stream::protocol,
 };
 
 use super::{
@@ -313,7 +313,7 @@ async fn read(
 fn observed_error(failure: ReadFailure, events: &Events) -> DispatchError {
     let mut error = failure.after_send();
     if let Some(evidence) = events.front().and_then(DispatchObservation::from_event) {
-        error.disposition = DispatchFailure::UncertainObserved(Box::new(evidence));
+        error.disposition = DispatchDisposition::UncertainObserved(Box::new(evidence));
     }
     error
 }
@@ -399,12 +399,13 @@ pub(super) fn count(value: &Value, field: &str) -> Result<Option<u64>, SafeFailu
 
 pub(super) fn metadata(
     events: &mut Events,
-    update: Metadata,
+    update: ProviderMetadataUpdate,
     usage: Option<RequestUsage>,
     position: &mut u64,
     native_effects: Vec<crate::NativeEffectEvidence>,
 ) {
-    if update != Metadata::default() || usage.is_some() || !native_effects.is_empty() {
+    if update != ProviderMetadataUpdate::default() || usage.is_some() || !native_effects.is_empty()
+    {
         let usage = usage.map(|usage| {
             *position += 1;
             Box::new(UsageUpdate {

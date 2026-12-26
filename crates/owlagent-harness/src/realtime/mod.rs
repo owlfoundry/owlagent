@@ -10,8 +10,8 @@ pub use desktop::{
     InputReportSubscription, InputSettlement, LiveDesktopConfig,
 };
 pub use overlay::{
-    OverlayCapability, OverlayItem, OverlaySnapshot, OverlaySubscription, OverlayTarget,
-    OverlayUpdate, OverlayView, OverlayViewer, Point,
+    OverlayHandle, OverlayItem, OverlaySnapshot, OverlaySubscription, OverlayTarget, OverlayUpdate,
+    OverlayView, OverlayViewer, Point,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]

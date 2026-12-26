@@ -10,17 +10,15 @@ use owlagent_core::{
     CallDisposition, Content, ErrorKind, InputId, InputKey, InputSource, SafeFailure,
 };
 use owlagent_harness::{
-    Agent, AgentBuilder, HarnessRunEvent, RunInput,
+    Agent, AgentBuilder, RunEvent, RunInput,
     browser::{
         BrowserBinding, BrowserCatalog, BrowserRuntime, BrowserScope, BrowserTool, TabAccess,
-        WebSocketSource,
+        WebSocketBrowserSource,
     },
-    capability::browser::BrowserUseCapability,
+    capability::browser::BrowserCapability,
     checkpoint::{CheckpointCandidate, RestoreRequest},
-    composition::{ModelCostPolicy, OutputCandidate, OutputContract, OutputSchema},
-    run::{
-        HarnessObservation, HostConfiguration, RunBindings, RunDisposition, RunOverrides, RunUse,
-    },
+    composition::{OutputCandidate, OutputContract, OutputSchema},
+    run::{HostConfiguration, RunBindings, RunDisposition, RunObservation, RunOverrides, RunUse},
     testing::{TestExecution, TestHost},
     tools::{
         ApprovalDecision, DeferredFeedback, DeferredToolEntry, DeferredToolResume, PermissionMode,
@@ -33,7 +31,7 @@ use owlagent_model::{
     testing::{ScriptedModel, Step},
 };
 use owlagent_stream_protocol::{
-    AguiEventProcessor, HarnessAguiObserver,
+    AguiEventProcessor, AguiObserver,
     consumer::StreamConsumer,
     display::{
         DisplayFold, DisplayIdentity, FrameCorrelation, FramePosition, ItemStatus, ItemValue,
@@ -52,9 +50,9 @@ fn input() -> RunInput {
     }
 }
 
-fn observer(bindings: &RunBindings<'_>) -> HarnessAguiObserver {
+fn observer(bindings: &RunBindings<'_>) -> AguiObserver {
     let identity = bindings.identity();
-    HarnessAguiObserver::new(identity.history.thread_id.clone(), identity.run_id.clone())
+    AguiObserver::single_run(identity.history.thread_id.clone(), identity.run_id.clone())
 }
 
 fn call_parts(id: u32, name: &str, output: bool, arguments: &Value) -> [Step; 2] {
@@ -98,18 +96,18 @@ fn fold(consumer: &mut StreamConsumer, events: impl IntoIterator<Item = Event>) 
 async fn reviewer_arguments_never_escape_in_public_calls() {
     const BROWSER_SECRET: &str = "private-browser-password-sentinel";
     const TOOL_SECRET: &str = "private-denied-argument-sentinel";
-    let private = Tool::standalone(
+    let private = Tool::raw_standalone(
         ToolDeclaration::new("private", json!({"type":"object"})),
         Ok::<Value, SafeFailure>,
         None,
         |_: Value, _| Box::pin(async { panic!("denied tool must not execute") }),
         |()| Ok(Vec::new()),
     )
-    .review_arguments(Value::clone);
+    .redact_review_args(Value::clone);
     let agent = AgentBuilder::new("private-tools")
         .tool(private)
-        .capability_arc(Arc::new(BrowserUseCapability::new([BrowserTool::Act])))
-        .cost_policy(ModelCostPolicy::Disabled)
+        .capability_arc(Arc::new(BrowserCapability::new([BrowserTool::Act])))
+        .unpriced()
         .build()
         .unwrap();
     let mut first = Vec::from(call_parts(
@@ -139,7 +137,7 @@ async fn reviewer_arguments_never_escape_in_public_calls() {
     let host = TestHost::new(Arc::new(ScriptedModel::from_steps([first, second])))
         .with_execution(Arc::new(TestExecution::default()), false);
     let scope = BrowserScope::new(
-        BrowserRuntime::new(Arc::new(WebSocketSource::new("ws://127.0.0.1:1"))),
+        BrowserRuntime::new(Arc::new(WebSocketBrowserSource::new("ws://127.0.0.1:1"))),
         TabAccess::Owned,
         vec!["owned-tab".into()],
     );
@@ -154,17 +152,17 @@ async fn reviewer_arguments_never_escape_in_public_calls() {
     let mut denials = 0;
     let mut wire = Vec::new();
     while let Some(item) = stream.next().await {
-        if let HarnessRunEvent::Observation { observation, .. } = &item {
+        if let RunEvent::Observation { observation, .. } = &item {
             let public = format!("{observation:?}");
             assert!(!public.contains(BROWSER_SECRET) && !public.contains(TOOL_SECRET));
             match observation {
-                HarnessObservation::CallsAccepted {
+                RunObservation::CallsAccepted {
                     calls: accepted, ..
                 } => {
                     assert!(accepted.iter().all(|call| call.arguments.is_none()));
                     calls.extend(accepted.iter().map(|call| call.name.clone()));
                 }
-                HarnessObservation::CallReplied(reply)
+                RunObservation::CallReplied(reply)
                     if matches!(reply.disposition, Some(CallDisposition::Denied { .. })) =>
                 {
                     denials += 1;
@@ -214,7 +212,7 @@ async fn denied_and_skipped_siblings_project_one_classified_result_each() {
     fn unused(name: &str, configure: impl FnOnce(&mut ToolDeclaration)) -> Tool<()> {
         let mut declaration = ToolDeclaration::new(name, json!({"type":"object"}));
         configure(&mut declaration);
-        Tool::standalone(
+        Tool::raw_standalone(
             declaration,
             |value: Value| {
                 if value.get("invalid").is_some() {
@@ -233,7 +231,7 @@ async fn denied_and_skipped_siblings_project_one_classified_result_each() {
         )
     }
     let agent = AgentBuilder::new("classified-results")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(unused("denied", |tool| {
             tool.permission = PermissionMode::Deny;
         }))
@@ -305,7 +303,7 @@ fn approval_agent(count: Arc<AtomicUsize>) -> Agent<(), String> {
     let mut declaration = ToolDeclaration::new("write", json!({"type":"object"}));
     declaration.permission = PermissionMode::Ask;
     declaration.version = "fixture".into();
-    let tool = Tool::standalone(
+    let tool = Tool::raw_standalone(
         declaration,
         Ok::<Value, SafeFailure>,
         None,
@@ -338,7 +336,7 @@ fn approval_agent(count: Arc<AtomicUsize>) -> Agent<(), String> {
         |_| None,
     );
     AgentBuilder::new("approval")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(tool)
         .output(output)
         .build()
@@ -408,7 +406,7 @@ async fn restored_approval_replies_under_original_id_and_publishes_delayed_outpu
         let batch = first.observe(&item).unwrap();
         fold(&mut consumer, batch.durable);
         associations.extend(batch.associations);
-        if let HarnessRunEvent::Result(event) = item {
+        if let RunEvent::Result(event) = item {
             assert_eq!(
                 event.result.outcome.disposition(),
                 &RunDisposition::Suspended
@@ -443,14 +441,14 @@ async fn restored_approval_replies_under_original_id_and_publishes_delayed_outpu
         wire.extend(projected.durable);
         successors.extend(projected.associations);
         match item {
-            HarnessRunEvent::Observation {
-                observation: HarnessObservation::ModelRequest { .. },
+            RunEvent::Observation {
+                observation: RunObservation::ModelRequest { .. },
                 ..
             } => panic!("settlement dispatched a model"),
-            HarnessRunEvent::Result(event) => {
+            RunEvent::Result(event) => {
                 assert_eq!(event.result.output.as_deref(), Some("original"));
             }
-            HarnessRunEvent::Observation { .. } => (),
+            RunEvent::Observation { .. } => (),
         }
     }
     resumed.finish().unwrap();
@@ -509,7 +507,7 @@ async fn restored_provider_part_can_end_as_its_first_frame() {
     ]));
     let host = TestHost::new(model.clone());
     let agent = AgentBuilder::new("continuation")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let first = agent
@@ -535,7 +533,7 @@ async fn restored_provider_part_can_end_as_its_first_frame() {
             event,
             Event::TextMessageStart { .. } | Event::TextMessageEnd { .. }
         )));
-        if let HarnessRunEvent::Result(event) = item {
+        if let RunEvent::Result(event) = item {
             assert_eq!(event.result.output.as_deref(), Some("existing prefix"));
             completed = true;
         }

@@ -6,8 +6,9 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use owlagent_core::BoxFuture;
 use owlagent_core::{Content, EffectDisposition, OperationId};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
 
 use crate::{
@@ -49,7 +50,7 @@ pub enum PathUse {
 }
 
 pub trait EnvironmentHost: Send + Sync {
-    fn permission(&self, callback: Callback) -> ModelFuture<'_, Option<String>>;
+    fn permission(&self, callback: Callback) -> BoxFuture<'_, Option<String>>;
     /// Lexical style used by this peer. Local executable/session settings are separate.
     fn peer_path_style(&self, _scope: &CallbackScope) -> PathStyle {
         PathStyle::NATIVE
@@ -66,10 +67,8 @@ pub trait EnvironmentHost: Send + Sync {
     fn terminal_command(&self, _callback: &Callback) -> Option<String> {
         None
     }
-    fn authorize<'a>(&'a self, authorization: Authorization<'a>)
-    -> ModelFuture<'a, Option<Permit>>;
-    fn settle(&self, operation: OperationId, disposition: EffectDisposition)
-    -> ModelFuture<'_, ()>;
+    fn authorize<'a>(&'a self, authorization: Authorization<'a>) -> BoxFuture<'a, Option<Permit>>;
+    fn settle(&self, operation: OperationId, disposition: EffectDisposition) -> BoxFuture<'_, ()>;
 }
 
 struct Terminal {
@@ -106,7 +105,7 @@ impl OutputStream {
         let closed = page["observation_closed"] == true || page["eof"] == true;
         let below_end = next < self.observed_end;
         self.state = if below_end && advanced {
-            // DirectLocal's EOF can accompany a page with more retained data.
+            // LocalEnvironmentSource's EOF can accompany a page with more retained data.
             // Envd's EOF can fall short of the produced end after native truncation.
             ReadState::More
         } else if closed {
@@ -489,11 +488,11 @@ impl EnvironmentCallbacks {
 }
 
 impl PromptCallbacks for EnvironmentCallbacks {
-    fn permission(&self, callback: Callback) -> ModelFuture<'_, Option<String>> {
+    fn permission(&self, callback: Callback) -> BoxFuture<'_, Option<String>> {
         self.host.permission(callback)
     }
 
-    fn dispatch(&self, callback: Callback) -> ModelFuture<'_, Result<Value, CallbackError>> {
+    fn dispatch(&self, callback: Callback) -> BoxFuture<'_, Result<Value, CallbackError>> {
         Box::pin(async move {
             {
                 let mut terminals = self.terminals.lock().expect("ACP terminals");
@@ -528,7 +527,7 @@ impl PromptCallbacks for EnvironmentCallbacks {
         })
     }
 
-    fn finish(&self, scope: &CallbackScope) -> ModelFuture<'_, Result<(), CallbackError>> {
+    fn finish(&self, scope: &CallbackScope) -> BoxFuture<'_, Result<(), CallbackError>> {
         let scope = scope.clone();
         Box::pin(async move {
             // A dropped callback future may have started an effect. Recover its

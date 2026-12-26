@@ -762,11 +762,11 @@ mod tests {
     fn reference_template() -> (Reference, MountId) {
         use crate::environment::{
             EnvironmentBinding, EnvironmentMount, EnvironmentSource, MountCatalog,
-            direct_local::DirectLocal,
+            direct_local::LocalEnvironmentSource,
         };
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().to_str().unwrap();
-        let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+        let source = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
         let descriptor = source.descriptor();
         let config = EnvironmentMount {
             alias: "primary".into(),

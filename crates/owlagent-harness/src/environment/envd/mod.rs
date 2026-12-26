@@ -4,7 +4,7 @@ mod computer;
 mod files;
 mod process;
 
-pub use owlagent_envd_client::*;
+pub use owlagent_envd_client as client;
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -16,8 +16,9 @@ use std::{
     time::Duration,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{BytesValue, OperationId};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -33,15 +34,16 @@ use super::{
     },
     path::AbsolutePath,
 };
+use client::{inventory, protocol, session, transport};
 use inventory::Capabilities;
 use protocol::{Effect, ErrorKind, Receipt, ReceiptOutcome, ReceiptStage};
 use session::{
     Acquire, Device, OriginalOperation, ReadySession, Recovery, SessionEvidence, SessionPolicy,
     fresh_operation,
 };
-use transport::Error;
+use transport::TransportError as Error;
 
-type Prepare = dyn Fn(Option<String>, CancellationToken) -> ModelFuture<'static, Result<EnvdAccess>>
+type Prepare = dyn Fn(Option<String>, CancellationToken) -> BoxFuture<'static, Result<EnvdAccess>>
     + Send
     + Sync;
 
@@ -73,13 +75,13 @@ pub struct EnvdReferences {
 
 /// Inert Envd mount binding. A Host may reuse one initialized Device across many mounts.
 #[derive(Clone)]
-pub struct Envd {
+pub struct EnvdEnvironmentSource {
     config: EnvdConfig,
     prepare: Arc<Prepare>,
     desktop: Arc<computer::Journal>,
 }
 
-impl Envd {
+impl EnvdEnvironmentSource {
     /// # Errors
     /// Rejects an invalid fixed scope without opening or preparing the target.
     pub fn new(mut config: EnvdConfig, prepare: Arc<Prepare>) -> Result<Self> {
@@ -216,7 +218,7 @@ fn valid_ref(value: &str) -> bool {
     !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
 
-impl EnvironmentSource for Envd {
+impl EnvironmentSource for EnvdEnvironmentSource {
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.config.descriptor.clone()
     }
@@ -236,7 +238,7 @@ impl EnvironmentSource for Envd {
         &self,
         restored: Option<PortableState>,
         cancellation: CancellationToken,
-    ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
         Box::pin(async move {
             let recovery_key = portable_key(restored.as_ref())?;
             let access = (self.prepare)(recovery_key.clone(), cancellation).await?;
@@ -261,7 +263,7 @@ impl EnvironmentConnector for Connector {
     fn open(
         self: Box<Self>,
         cancellation: CancellationToken,
-    ) -> ModelFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
+    ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
         Box::pin(async move {
             let Self {
                 config,
@@ -565,7 +567,7 @@ impl EnvironmentExecution for Execution {
         display: &'a str,
         capture: super::desktop::ScreenCapture,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<Box<dyn super::desktop::ScreenStream>>> {
+    ) -> BoxFuture<'a, Result<Box<dyn super::desktop::ScreenStream>>> {
         Box::pin(async move { self.screen(display, capture, &cancel).await })
     }
 
@@ -573,7 +575,7 @@ impl EnvironmentExecution for Execution {
         &self,
         request: super::AccessibilityRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<serde_json::Value>> {
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move { self.read_desktop_accessibility(request, &cancel).await })
     }
 
@@ -583,7 +585,7 @@ impl EnvironmentExecution for Execution {
         operation: &'a OperationId,
         permit: super::desktop::InputPermit,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<super::AccessibilityMutationResult>> {
+    ) -> BoxFuture<'a, Result<super::AccessibilityMutationResult>> {
         Box::pin(async move {
             self.mutate_desktop_accessibility(request, operation, permit, &cancel)
                 .await
@@ -593,7 +595,7 @@ impl EnvironmentExecution for Execution {
     fn describe_computer(
         &self,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ComputerDescription>> {
+    ) -> BoxFuture<'_, Result<ComputerDescription>> {
         Box::pin(async move { self.describe_desktop(&cancel).await })
     }
 
@@ -602,7 +604,7 @@ impl EnvironmentExecution for Execution {
         target_id: Option<&'a str>,
         max_dimension: u16,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ObservedComputer>> {
+    ) -> BoxFuture<'a, Result<ObservedComputer>> {
         Box::pin(async move {
             self.observe_desktop(target_id, max_dimension, &cancel)
                 .await
@@ -615,7 +617,7 @@ impl EnvironmentExecution for Execution {
         region: Region,
         max_dimension: u16,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ComputerImage>> {
+    ) -> BoxFuture<'a, Result<ComputerImage>> {
         Box::pin(async move {
             self.zoom_desktop(anchor, region, max_dimension, &cancel)
                 .await
@@ -629,7 +631,7 @@ impl EnvironmentExecution for Execution {
         operation: &'a OperationId,
         permit: InputPermit,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ComputerActionResult>> {
+    ) -> BoxFuture<'a, Result<ComputerActionResult>> {
         Box::pin(async move {
             self.input_desktop(anchor, input, operation, permit, &cancel)
                 .await
@@ -640,7 +642,7 @@ impl EnvironmentExecution for Execution {
         &self,
         max_bytes: usize,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ClipboardRead>> {
+    ) -> BoxFuture<'_, Result<ClipboardRead>> {
         Box::pin(async move { self.read_desktop_clipboard(max_bytes, &cancel).await })
     }
 
@@ -650,7 +652,7 @@ impl EnvironmentExecution for Execution {
         operation: &'a OperationId,
         permit: InputPermit,
         cancel: CancellationToken,
-    ) -> ModelFuture<'a, Result<ComputerActionResult>> {
+    ) -> BoxFuture<'a, Result<ComputerActionResult>> {
         Box::pin(async move {
             self.write_desktop_clipboard(text, operation, permit, &cancel)
                 .await
@@ -673,7 +675,7 @@ impl EnvironmentExecution for Execution {
         &self,
         req: FileRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<FileResponse>> {
+    ) -> BoxFuture<'_, Result<FileResponse>> {
         Box::pin(async move { self.file(req, &cancel, unmanaged(&fresh_operation())).await })
     }
     fn files_for<'a>(
@@ -681,14 +683,14 @@ impl EnvironmentExecution for Execution {
         req: FileRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<FileResponse>> {
+    ) -> BoxFuture<'a, Result<FileResponse>> {
         Box::pin(async move { self.file(req, &cancel, effect).await })
     }
     fn shell(
         &self,
         req: ShellRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         Box::pin(async move {
             self.start(req, &cancel, unmanaged(&fresh_operation()))
                 .await
@@ -699,14 +701,14 @@ impl EnvironmentExecution for Execution {
         req: ShellRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<ProcessResult>> {
+    ) -> BoxFuture<'a, Result<ProcessResult>> {
         Box::pin(async move { self.start(req, &cancel, effect).await })
     }
     fn process(
         &self,
         req: ProcessControl,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         Box::pin(async move {
             if matches!(req.operation, super::ProcessOperation::Release) {
                 return self.release_owned(&req.process).await;
@@ -720,14 +722,14 @@ impl EnvironmentExecution for Execution {
         req: ProcessControl,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<ProcessResult>> {
+    ) -> BoxFuture<'a, Result<ProcessResult>> {
         Box::pin(async move { self.control(req, &cancel, effect).await })
     }
     fn inspect_port(
         &self,
         mut req: PortRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<PortObservation>> {
+    ) -> BoxFuture<'_, Result<PortObservation>> {
         req.wait = Duration::ZERO;
         Box::pin(async move { self.port(req, &cancel).await })
     }
@@ -735,10 +737,10 @@ impl EnvironmentExecution for Execution {
         &self,
         req: PortRequest,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<PortObservation>> {
+    ) -> BoxFuture<'_, Result<PortObservation>> {
         Box::pin(async move { self.port(req, &cancel).await })
     }
-    fn close(&self) -> ModelFuture<'_, Result<()>> {
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             if self.drain_processes().await.is_err() {
                 self.cleanup_failed();
@@ -883,11 +885,11 @@ fn egress(native: &Value) -> EgressPolicy {
     }
 }
 
-fn session_error(error: &session::Error) -> EnvironmentError {
+fn session_error(error: &session::SessionError) -> EnvironmentError {
     match error {
-        session::Error::Cleanup => EnvironmentError::Cleanup,
-        session::Error::Policy => EnvironmentError::Stale,
-        session::Error::Absent => EnvironmentError::State,
+        session::SessionError::Cleanup => EnvironmentError::Cleanup,
+        session::SessionError::Policy => EnvironmentError::Stale,
+        session::SessionError::Absent => EnvironmentError::State,
         _ => EnvironmentError::Unavailable,
     }
 }

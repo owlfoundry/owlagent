@@ -25,8 +25,8 @@ use crate::{
 };
 
 pub use rotation::{
-    AccessGrantSource, AtomicRecord, AtomicStore, Reservation, Resolution, RotationOwner, SdkStore,
-    StoreError, Version,
+    AccessGrantSource, AtomicRecord, AtomicStore, Reservation, Resolution, RotationOwner,
+    SingleOwnerStore, StoreError, Version,
 };
 pub use token::{BearerTokenExchange, RefreshExchange, RefreshFailure, Replacement, TokenEndpoint};
 
@@ -247,7 +247,7 @@ impl OAuthTarget {
         })
     }
 
-    /// Bind the live WebSocket grant to the same model query constructed by `CodexLiveModel`.
+    /// Bind the live WebSocket grant to the same model query constructed by `OpenAiRealtime`.
     ///
     /// # Errors
     /// Rejects an invalid route, missing account or a URL with a caller-supplied query.
@@ -278,12 +278,12 @@ impl OAuthTarget {
 }
 
 /// The opt-in OAuth implementation of [`AuthSource`].
-pub struct OAuthAuthSource {
+pub struct OAuthSource {
     targets: Vec<OAuthTarget>,
     owner: Arc<RotationOwner>,
 }
 
-impl OAuthAuthSource {
+impl OAuthSource {
     /// # Errors
     /// Rejects empty grants and grants that do not match the owner's account and provider family.
     pub fn bind(owner: Arc<RotationOwner>, targets: Vec<OAuthTarget>) -> Result<Self, OAuthError> {
@@ -299,7 +299,7 @@ impl OAuthAuthSource {
     }
 }
 
-impl AuthSource for OAuthAuthSource {
+impl AuthSource for OAuthSource {
     fn headers<'a>(
         &'a self,
         target: &'a AuthorizedTarget,

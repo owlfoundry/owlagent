@@ -29,7 +29,7 @@ use tokio_tungstenite::{
 
 use crate::{
     session::{Device, DeviceIdentity},
-    transport::Error,
+    transport::TransportError,
 };
 
 const PROTOCOL: &str = "a13n.cdp.v1";
@@ -130,7 +130,7 @@ impl Registry {
 
 /// Host capability for the browser slot of one admitted reverse EIP attachment.
 #[derive(Clone)]
-pub struct Browser {
+pub struct BrowserSlot {
     device: Device,
     registry: Arc<Registry>,
 }
@@ -138,20 +138,23 @@ pub struct Browser {
 impl Device {
     /// # Errors
     /// Browser methods require the Device's authenticated reverse WebSocket carrier.
-    pub fn browser(&self) -> Result<Browser, Error> {
-        let attachment = self.client.reverse_attachment().ok_or(Error::Attachment)?;
+    pub fn browser(&self) -> Result<BrowserSlot, TransportError> {
+        let attachment = self
+            .client
+            .reverse_attachment()
+            .ok_or(TransportError::Attachment)?;
         if *attachment.stopped.borrow() {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
-        Ok(Browser {
+        Ok(BrowserSlot {
             device: self.clone(),
             registry: self.browser_registry.clone(),
         })
     }
 }
 
-impl Browser {
-    async fn call(&self, name: &str, mut params: Value) -> Result<BrowserState, Error> {
+impl BrowserSlot {
+    async fn call(&self, name: &str, mut params: Value) -> Result<BrowserState, TransportError> {
         let DeviceIdentity { id, generation } = self.device.identity();
         params["expected_device_id"] = json!(id);
         params["expected_generation"] = json!(generation);
@@ -167,17 +170,17 @@ impl Browser {
         Ok(state)
     }
 
-    fn verify(&self, state: &BrowserState) -> Result<(), Error> {
+    fn verify(&self, state: &BrowserState) -> Result<(), TransportError> {
         if Arc::ptr_eq(&self.registry, &state.1) && self.device.matches_result(&state.0) {
             Ok(())
         } else {
-            Err(Error::Attachment)
+            Err(TransportError::Attachment)
         }
     }
 
     /// # Errors
     /// Reports a failed or mismatched observation of the current slot, including idle slots.
-    pub async fn describe(&self) -> Result<BrowserState, Error> {
+    pub async fn describe(&self) -> Result<BrowserState, TransportError> {
         self.call("browser.describe", json!({})).await
     }
 
@@ -187,10 +190,10 @@ impl Browser {
         &self,
         expected: &BrowserState,
         mode: Option<BrowserMode>,
-    ) -> Result<BrowserState, Error> {
+    ) -> Result<BrowserState, TransportError> {
         self.verify(expected)?;
         if !expected.idle() && mode.is_some_and(|mode| json!(mode) != expected.0["mode"]) {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         let state = self
             .call(
@@ -212,7 +215,7 @@ impl Browser {
         &self,
         expected: &BrowserState,
         action: BrowserStop,
-    ) -> Result<BrowserState, Error> {
+    ) -> Result<BrowserState, TransportError> {
         self.verify(expected)?;
         let state = self
             .call(
@@ -238,10 +241,10 @@ impl Browser {
     ///
     /// # Errors
     /// Rejects an already claimed or non-prepared slot, invalid acknowledgement or late upgrade.
-    pub async fn open(&self, prepared: &BrowserState) -> Result<Tunnel, Error> {
+    pub async fn open(&self, prepared: &BrowserState) -> Result<Tunnel, TransportError> {
         self.verify(prepared)?;
         if prepared.phase() != "prepared" {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         self.open_claim(prepared, None).await
     }
@@ -254,7 +257,7 @@ impl Browser {
         &self,
         state: &BrowserState,
         continuity_key: &str,
-    ) -> Result<Tunnel, Error> {
+    ) -> Result<Tunnel, TransportError> {
         self.verify(state)?;
         if !(1..=256).contains(&continuity_key.len())
             || !continuity_key
@@ -262,7 +265,7 @@ impl Browser {
                 .all(|byte| (0x21..=0x7e).contains(&byte))
             || !(state.phase() == "prepared" || state.retained_disconnect())
         {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         self.open_claim(state, Some(continuity_key)).await
     }
@@ -271,12 +274,12 @@ impl Browser {
         &self,
         expected: &BrowserState,
         continuity_key: Option<&str>,
-    ) -> Result<Tunnel, Error> {
+    ) -> Result<Tunnel, TransportError> {
         let mut attachment = self
             .device
             .client
             .reverse_attachment()
-            .ok_or(Error::Attachment)?;
+            .ok_or(TransportError::Attachment)?;
         let slot = expected.slot();
         let token = uuid::Uuid::new_v4().to_string();
         let (accept, inbound) = oneshot::channel();
@@ -284,7 +287,7 @@ impl Browser {
         {
             let mut claim = self.registry.lock();
             if claim.is_some() || *attachment.stopped.borrow() {
-                return Err(Error::Attachment);
+                return Err(TransportError::Attachment);
             }
             *claim = Some(Claim {
                 slot: slot.to_owned(),
@@ -311,9 +314,8 @@ impl Browser {
             let reply = time::timeout(WRITE, self.call(method, params)).await;
             let (opening, reconciled) = match reply {
                 Ok(Ok(state)) => (state, false),
-                Ok(Err(Error::Disconnected | Error::InvalidResponse(_))) | Err(_) => {
-                    (self.describe().await?, true)
-                }
+                Ok(Err(TransportError::Disconnected | TransportError::InvalidResponse(_)))
+                | Err(_) => (self.describe().await?, true),
                 Ok(Err(error)) => return Err(error),
             };
             if opening.slot() != slot
@@ -325,13 +327,13 @@ impl Browser {
             {
                 return Err(crate::session::invalid());
             }
-            inbound.await.map_err(|_| Error::Disconnected)
+            inbound.await.map_err(|_| TransportError::Disconnected)
         };
         let outcome = tokio::select! {
             biased;
-            _ = attachment.stopped.wait_for(|stopped| *stopped) => return Err(Error::Disconnected),
-            _ = revocation.wait_for(|revoked| *revoked) => return Err(Error::Rejected),
-            result = time::timeout(MESSAGE, native) => result.map_err(|_| Error::Disconnected)??,
+            _ = attachment.stopped.wait_for(|stopped| *stopped) => return Err(TransportError::Disconnected),
+            _ = revocation.wait_for(|revoked| *revoked) => return Err(TransportError::Rejected),
+            result = time::timeout(MESSAGE, native) => result.map_err(|_| TransportError::Disconnected)??,
         };
         // Linearize publication against slot replacement and explicit revocation.
         let current = self.registry.lock();
@@ -341,7 +343,7 @@ impl Browser {
                 claim.token != token || claim.inbound.is_some() || *claim.revoked.borrow()
             })
         {
-            return Err(Error::Rejected);
+            return Err(TransportError::Rejected);
         }
         guard.token = None;
         Ok(outcome)
@@ -352,7 +354,7 @@ impl Browser {
     ///
     /// # Errors
     /// Rejects an unauthorized, malformed, duplicate or late upgrade.
-    pub async fn accept<S>(&self, stream: S) -> Result<(), Error>
+    pub async fn accept<S>(&self, stream: S) -> Result<(), TransportError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -360,7 +362,7 @@ impl Browser {
             .device
             .client
             .reverse_attachment()
-            .ok_or(Error::Attachment)?;
+            .ok_or(TransportError::Attachment)?;
         let mut admission = None;
         let callback = |request: &Request, mut response: Response| {
             let headers = request.headers();
@@ -405,14 +407,14 @@ impl Browser {
         let mut stopped = attachment.stopped.clone();
         let socket = tokio::select! {
             biased;
-            _ = stopped.wait_for(|lost| *lost) => return Err(Error::Disconnected),
+            _ = stopped.wait_for(|lost| *lost) => return Err(TransportError::Disconnected),
             result = time::timeout(WRITE, accept_hdr_async_with_config(stream, callback, Some(options))) => {
-                result.map_err(|_| Error::Rejected)?.map_err(|_| Error::Rejected)?
+                result.map_err(|_| TransportError::Rejected)?.map_err(|_| TransportError::Rejected)?
             }
         };
-        let (inbound, mut revoked, token) = admission.ok_or(Error::Rejected)?;
+        let (inbound, mut revoked, token) = admission.ok_or(TransportError::Rejected)?;
         if *revoked.borrow() || *attachment.stopped.borrow() {
-            return Err(Error::Rejected);
+            return Err(TransportError::Rejected);
         }
         let (writer, reader) = socket.split();
         let (send, outgoing) = mpsc::channel(1);
@@ -424,7 +426,7 @@ impl Browser {
             closed,
         };
         if inbound.send(client).is_err() {
-            return Err(Error::Rejected);
+            return Err(TransportError::Rejected);
         }
         let registry = self.registry.clone();
         tokio::spawn(async move {
@@ -468,8 +470,9 @@ impl Drop for Admission<'_> {
 }
 
 type Rejection = Box<dyn Any + Send>;
-type WriteResult = Result<Result<(), Rejection>, Error>;
-type SendGuard = Box<dyn FnOnce(&mut dyn FnMut() -> Result<(), Error>) -> Option<Rejection> + Send>;
+type WriteResult = Result<Result<(), Rejection>, TransportError>;
+type SendGuard =
+    Box<dyn FnOnce(&mut dyn FnMut() -> Result<(), TransportError>) -> Option<Rejection> + Send>;
 
 struct Outgoing(Bytes, SendGuard, oneshot::Sender<WriteResult>);
 
@@ -483,7 +486,7 @@ pub struct Tunnel {
 impl Tunnel {
     /// # Errors
     /// Rejects an empty, oversized or non-UTF-8 message, or an incomplete delivery.
-    pub async fn send(&self, message: Bytes) -> Result<(), Error> {
+    pub async fn send(&self, message: Bytes) -> Result<(), TransportError> {
         match self
             .send_guarded(message, |write| {
                 let _ = write();
@@ -499,7 +502,7 @@ impl Tunnel {
     /// Call `guard` once at the first fragment's synchronous write boundary. The guard
     /// must perform the supplied write synchronously or reject without calling it.
     /// Returning an admission error without writing does not close the tunnel. The write
-    /// callback returns `Error::NotAdmitted` if close or revoke wins before the first fragment.
+    /// callback returns `TransportError::NotAdmitted` if close or revoke wins before the first fragment.
     ///
     /// # Errors
     /// The outer result reports invalid messages and transport failures. The inner
@@ -507,31 +510,35 @@ impl Tunnel {
     pub async fn send_guarded<E: Send + 'static>(
         &self,
         message: Bytes,
-        guard: impl FnOnce(&mut dyn FnMut() -> Result<(), Error>) -> Result<(), E> + Send + 'static,
-    ) -> Result<Result<(), E>, Error> {
+        guard: impl FnOnce(&mut dyn FnMut() -> Result<(), TransportError>) -> Result<(), E>
+        + Send
+        + 'static,
+    ) -> Result<Result<(), E>, TransportError> {
         if *self.closed.borrow() {
-            return Err(Error::Disconnected);
+            return Err(TransportError::Disconnected);
         }
         if message.is_empty()
             || message.len() > MAX_MESSAGE
             || std::str::from_utf8(&message).is_err()
         {
-            return Err(Error::Transfer);
+            return Err(TransportError::Transfer);
         }
         let (done, result) = oneshot::channel();
-        let guard = Box::new(move |write: &mut dyn FnMut() -> Result<(), Error>| {
-            guard(write).err().map(|error| Box::new(error) as Rejection)
-        });
+        let guard = Box::new(
+            move |write: &mut dyn FnMut() -> Result<(), TransportError>| {
+                guard(write).err().map(|error| Box::new(error) as Rejection)
+            },
+        );
         self.send
             .send(Outgoing(message, guard, done))
             .await
-            .map_err(|_| Error::Disconnected)?;
-        match result.await.map_err(|_| Error::Disconnected)?? {
+            .map_err(|_| TransportError::Disconnected)?;
+        match result.await.map_err(|_| TransportError::Disconnected)?? {
             Ok(()) => Ok(Ok(())),
             Err(error) => error
                 .downcast::<E>()
                 .map(|error| Err(*error))
-                .map_err(|_| Error::Rejected),
+                .map_err(|_| TransportError::Rejected),
         }
     }
 
@@ -672,17 +679,17 @@ async fn send_messages(
         let mut started = None;
         let mut stopped = false;
         let rejection = guard(&mut || {
-            let frame = first.take().ok_or(Error::Transfer)?;
+            let frame = first.take().ok_or(TransportError::Transfer)?;
             // Linearize the first write with close/revoke without holding watch
             // guards while the caller can itself close or revoke the tunnel.
             let states = cut.each_ref().map(watch::Receiver::borrow);
             if states.iter().any(|closed| **closed) {
                 stopped = true;
-                return Err(Error::NotAdmitted);
+                return Err(TransportError::NotAdmitted);
             }
             let result = Pin::new(&mut *socket)
                 .start_send(frame)
-                .map_err(|_| Error::Disconnected);
+                .map_err(|_| TransportError::Disconnected);
             started = Some(result.is_ok());
             result
         });
@@ -691,7 +698,8 @@ async fn send_messages(
         }
         match started {
             None => {
-                let _ = done.send(rejection.map_or(Err(Error::Rejected), |error| Ok(Err(error))));
+                let _ = done
+                    .send(rejection.map_or(Err(TransportError::Rejected), |error| Ok(Err(error))));
                 continue;
             }
             Some(false) => return CloseCode::Error,

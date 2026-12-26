@@ -5,7 +5,7 @@ description: 用独立的宿主授权和执行策略接入本地函数及外部�
 
 # 工具与连接器
 
-用异步 Rust 闭包给智能体添加本地工具。通过 `LocalHost` 运行时，静态注册的本地工具可直接执行。
+用异步 Rust 闭包给智能体添加本地工具。通过 `EmbeddedHost` 运行时，静态注册的本地工具可直接执行。
 
 ## 注册本地函数
 
@@ -17,7 +17,7 @@ cargo add schemars@1
 ```
 
 ```rust
-use owlagent::{Agent, LocalHost, OpenAiResponses, Tool, Toolset};
+use owlagent::{Agent, EmbeddedHost, OpenAiResponses, Tool, Toolset};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +30,8 @@ struct Answer { sum: i64 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Toolset::new()
-        .tool(Tool::text0("ping", "Check service status", || async { "pong" }))
-        .tool(Tool::typed("add", "Add two integers", |p: Pair| async move {
+        .tool(Tool::no_args("ping", "Check service status", || async { "pong" }))
+        .tool(Tool::from_fn("add", "Add two integers", |p: Pair| async move {
             (i64::from(p.left) + i64::from(p.right)).to_string()
         }));
     let agent = Agent::builder("calculator")
@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .output_json::<Answer>()
         .build()?;
     let model = OpenAiResponses::from_env("gpt-5.4")?;
-    let host = LocalHost::new(model.binding());
+    let host = EmbeddedHost::new(model.into_binding());
     let answer = agent.run("Use add to sum 19 and 23.")
         .embedded(host).await?.into_output()?;
     println!("{}", answer.sum);
@@ -47,7 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Tool::typed` 先按 Schema 校验参数，再反序列化。`output_json` 校验最终结果，默认不生成公开视图。用 `output_json_with_view` 选择公开字段，或用 `output_public_json` 公开整个可序列化结果。
+`Tool::from_fn` 先按 Schema 校验参数，再反序列化。`output_json` 校验最终结果，默认不生成公开视图。用 `output_json_with_view` 选择公开字段，或用 `output_json_public` 公开整个可序列化结果。
 
 工具需要检查取消状态或截止时间时，用 `Tool::with_context`。回调依次接收 `Arc<D>`、参数和 `ToolCallContext`，可以通过 `operation_id()` 关联日志。
 
@@ -68,7 +68,7 @@ let tools = Toolset::new().tool(add);
 
 ## 分别绑定 MCP 和 CodeAct
 
-启用 `mcp` 后注册 `ContextualMcp`，由宿主通过 `McpRunInput` 提供传输、授权和 Schema 编译器。启用 `codeact` 后注册 `CodeActCapability`，绑定 `Arc<dyn CodeActRuntime>`。
+启用 `mcp` 后注册 `McpCapability`，由宿主通过 `McpRunInput` 提供传输、授权和 Schema 编译器。启用 `codeact` 后注册 `CodeActCapability`，绑定 `Arc<dyn CodeActRuntime>`。
 
 下例只用于专门访问本地服务的运行。宿主已批准 MCP 回环端点 `127.0.0.1`，并为本次运行准备好 `local_run_policy`。保留原有策略，将允许的主机范围与该地址取交集，再一次性绑定配置：
 
@@ -86,7 +86,7 @@ match &mut host.limits.allowed_hosts {
 }
 host.limits.private_network_access.get_or_insert(PrivateNetworkAccess::AllowLocal);
 let bindings = bindings
-    .bind(&mcp, mcp_input)
+    .with_capability_input(&mcp, mcp_input)
     .with_codeact_runtime(runtime)
     .replace_host_configuration(host);
 ```
@@ -103,7 +103,7 @@ let bindings = bindings
 
 ## 自定义解码与工具发现
 
-要自行解码或转换结果，用 `Tool::new` 传入声明、解码器、执行函数和结果映射函数。
+要自行解码或转换结果，用 `Tool::raw` 传入声明、解码器、执行函数和结果映射函数。
 
 ```mermaid 发现阶段展示脱敏后的定义，执行仍需针对原目标授权。
 flowchart TD

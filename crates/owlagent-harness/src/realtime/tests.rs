@@ -18,10 +18,10 @@ async fn overlay_replacement_retains_the_watermark_after_clear_and_ttl() {
         virtual_cursor: None,
     };
     assert_eq!(
-        desktop.overlay().overlay_set(target, update(17)),
+        desktop.overlay().set(target, update(17)),
         Err(DesktopError::InvalidOverlay)
     );
-    desktop.overlay().overlay_set(target, update(16)).unwrap();
+    desktop.overlay().set(target, update(16)).unwrap();
     let old = receiver.changed().await.unwrap();
     let mut view = OverlayView::default();
     view.select(target);
@@ -30,7 +30,7 @@ async fn overlay_replacement_retains_the_watermark_after_clear_and_ttl() {
     tokio::time::advance(std::time::Duration::from_secs(3)).await;
     assert!(view.visible().is_none());
     assert!(!view.apply(old.clone()));
-    desktop.overlay().overlay_set(target, update(1)).unwrap();
+    desktop.overlay().set(target, update(1)).unwrap();
     desktop.pause();
     let clear = receiver.changed().await.unwrap();
     assert!(view.apply(clear));
@@ -41,7 +41,7 @@ async fn overlay_replacement_retains_the_watermark_after_clear_and_ttl() {
     assert!(!view.apply(old));
     let other = DesktopController::new(LiveDesktopConfig::new(DesktopMode::Guide));
     assert_eq!(
-        other.overlay().overlay_set(target, update(1)),
+        other.overlay().set(target, update(1)),
         Err(DesktopError::StaleMount)
     );
 }
@@ -62,8 +62,9 @@ mod native {
     };
 
     use bytes::Bytes;
+    use owlagent_core::BoxFuture;
     use owlagent_core::{OperationId, TerminalEffectOutcome};
-    use owlagent_model::{CancellationToken, ModelFuture, realtime::InputReceipt};
+    use owlagent_model::{CancellationToken, realtime::InputReceipt};
     use serde_json::{Value, json};
     use tokio::{
         sync::{Semaphore, mpsc},
@@ -150,7 +151,7 @@ mod native {
             &self,
             _: Option<PortableState>,
             _: CancellationToken,
-        ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+        ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
             Box::pin(async { Ok(Box::new(self.clone()) as _) })
         }
     }
@@ -159,7 +160,7 @@ mod native {
         fn open(
             self: Box<Self>,
             _: CancellationToken,
-        ) -> ModelFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
+        ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
             Box::pin(async { Ok(self as _) })
         }
     }
@@ -176,7 +177,7 @@ mod native {
             &self,
             request: AccessibilityRequest,
             _: CancellationToken,
-        ) -> ModelFuture<'_, Result<Value>> {
+        ) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async move {
                 assert_eq!(request.action(), Action::ComputerA11YRoots);
                 Ok(json!({"roots":[node()]}))
@@ -189,7 +190,7 @@ mod native {
             operation: &'a OperationId,
             permit: InputPermit,
             _: CancellationToken,
-        ) -> ModelFuture<'a, Result<AccessibilityMutationResult>> {
+        ) -> BoxFuture<'a, Result<AccessibilityMutationResult>> {
             Box::pin(async move {
                 assert_eq!(request.action(), Action::ComputerAxValueStringSet);
                 assert_eq!(request.arguments()["node"], node());
@@ -223,7 +224,7 @@ mod native {
             _: &'a str,
             capture: ScreenCapture,
             _: CancellationToken,
-        ) -> ModelFuture<'a, Result<Box<dyn ScreenStream>>> {
+        ) -> BoxFuture<'a, Result<Box<dyn ScreenStream>>> {
             Box::pin(async move {
                 assert_eq!(
                     (
@@ -241,7 +242,7 @@ mod native {
             _: Option<&'a str>,
             _: u16,
             _: CancellationToken,
-        ) -> ModelFuture<'a, Result<ObservedComputer>> {
+        ) -> BoxFuture<'a, Result<ObservedComputer>> {
             Box::pin(async {
                 if self.0.hold_observe.swap(false, SeqCst) {
                     self.0.observing.add_permits(1);
@@ -269,7 +270,7 @@ mod native {
             operation: &'a OperationId,
             permit: InputPermit,
             _: CancellationToken,
-        ) -> ModelFuture<'a, Result<ComputerActionResult>> {
+        ) -> BoxFuture<'a, Result<ComputerActionResult>> {
             Box::pin(async move {
                 let step = self.0.step_attempts.fetch_add(1, SeqCst) + 1;
                 if step == self.0.hold_before_step.load(SeqCst) {
@@ -340,13 +341,13 @@ mod native {
     }
 
     impl ScreenStream for Provider {
-        fn next(&mut self, _: CancellationToken) -> ModelFuture<'_, Result<Option<DesktopFrame>>> {
+        fn next(&mut self, _: CancellationToken) -> BoxFuture<'_, Result<Option<DesktopFrame>>> {
             Box::pin(async {
                 self.0.frame_requests.add_permits(1);
                 Ok(self.0.frames.lock().await.recv().await)
             })
         }
-        fn close(&mut self) -> ModelFuture<'_, Result<()>> {
+        fn close(&mut self) -> BoxFuture<'_, Result<()>> {
             Box::pin(async { Ok(()) })
         }
     }

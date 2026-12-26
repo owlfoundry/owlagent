@@ -22,7 +22,7 @@ task, provider connection, or interpreter. A Host that needs continuity across w
 supplies a durable intent/record boundary and a provider recovery route for any work it claims
 to recover.
 
-`LocalHost` supplies ordering and a per-Run effect gate for statically declared local application
+`EmbeddedHost` supplies ordering and a per-Run effect gate for statically declared local application
 tools. It grants no dynamic or external execution authority and has no durable recovery boundary.
 
 ## Identity and correlation

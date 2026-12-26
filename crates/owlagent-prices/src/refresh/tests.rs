@@ -95,7 +95,7 @@ async fn hourly_ttl_coalesces_concurrent_refresh_and_revalidates_without_revisio
         unchanged(),
         price_body(4, "ETag: \"v2\"\r\n"),
     ]);
-    let cache = PriceCache::github()
+    let cache = PriceCache::builder()
         .source(HttpPriceSource::loopback(addr))
         .open()
         .await
@@ -168,7 +168,7 @@ async fn disk_restart_reuses_fresh_body_and_validator_and_ignores_corruption() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("prices.cache");
     let open = || {
-        PriceCache::github()
+        PriceCache::builder()
             .source(HttpPriceSource::loopback(addr))
             .disk(path.clone())
             .open()
@@ -223,7 +223,7 @@ async fn failed_refreshes_enter_backoff_and_retain_snapshot_and_etag() {
         Box::new(oversized_chunked_response),
         unchanged(),
     ]);
-    let cache = PriceCache::github()
+    let cache = PriceCache::builder()
         .source(HttpPriceSource::loopback(addr))
         .open()
         .await
@@ -277,7 +277,7 @@ async fn http_guards_reject_unsolicited_validators_redirects_and_encoded_bodies(
         }),
         unchanged(),
     ]);
-    let cache = PriceCache::github()
+    let cache = PriceCache::builder()
         .source(HttpPriceSource::loopback(addr))
         .open()
         .await
@@ -334,7 +334,7 @@ async fn cancellation_and_concurrent_overlay_preserve_last_good_state() {
         }),
         price_body(4, "ETag: \"v2\"\r\n"),
     ]);
-    let cache = PriceCache::github()
+    let cache = PriceCache::builder()
         .source(HttpPriceSource::loopback(addr))
         .open()
         .await
@@ -391,7 +391,7 @@ fn public_mirror_urls_cannot_embed_credentials_or_use_plain_http() {
 #[tokio::test]
 async fn coalesced_callers_observe_the_shared_error_then_backoff_reuses_old_snapshot() {
     let (addr, server) = loopback(vec![reply("503 Service Unavailable", "", String::new())]);
-    let cache = PriceCache::github()
+    let cache = PriceCache::builder()
         .source(HttpPriceSource::loopback(addr))
         .open()
         .await
@@ -426,7 +426,7 @@ async fn scheduled_refresh_recomputes_its_deadline_when_force_refresh_clears_bac
         }),
     ]);
     let ttl = Duration::from_secs(2);
-    let cache = PriceCache::github()
+    let cache = PriceCache::builder()
         .source(HttpPriceSource::loopback(addr))
         .ttl(ttl)
         .open()

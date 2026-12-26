@@ -105,9 +105,9 @@ async fn project_followup(duplicate: bool) -> [Value; 2] {
     let expected_reply = returned.clone();
     let agent = AgentBuilder::new("google-media-wire")
         .default_dependencies(|| ())
-        .text_output()
-        .cost_policy(ModelCostPolicy::Disabled)
-        .tool(Tool::standalone(
+        .output_text()
+        .unpriced()
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("show_image", json!({"type":"object"})),
             Ok::<_, SafeFailure>,
             None,

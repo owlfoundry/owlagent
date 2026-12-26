@@ -19,7 +19,7 @@ mod typed;
 
 pub use typed::{IntoToolOutput, Json, ToolCallContext};
 
-pub use client::{ClientTool, ClientTools, ClientToolsInput};
+pub use client::{ClientTool, ClientToolsCapability, ClientToolsInput};
 pub use deferred::{
     AcceptedFeedback, ApprovalDecision, ApprovalProposal, ApprovalReason, DeferWhen, DeferredBatch,
     DeferredBinding, DeferredFeedback, DeferredRequest, DeferredRequestKind, DeferredRoute,
@@ -30,7 +30,7 @@ pub use deferred::{
 pub use effect::{
     EffectEvidence, EffectGate, EffectIntent, EffectOwner, EffectPermit, EffectTarget, GateDecision,
 };
-pub use interaction::UserInteraction;
+pub use interaction::UserInteractionCapability;
 pub use objects::{
     ObjectExport, ObjectExportAuthority, ObjectExportResolver, ObjectRefTools,
     ObjectReferencePublisher,
@@ -48,7 +48,7 @@ pub use registration::{
 pub(crate) use review::{Assessment, ReviewRequest};
 pub use review::{ReviewAction, ReviewPolicy, ReviewRule, Risk, ToolReviewer};
 pub use runtime::{
-    Admission, AdmissionDecision, AdmissionStatus, CloseStatus, ExecutionControl, ExecutionLease,
-    ExecutionStatus, ExternalAdmission, Foreground, OwnedInvocation, ReleaseReceipt,
-    RetainedResult, ToolExecutionRuntime,
+    AdmissionDecision, AdmissionRequest, AdmissionStatus, CloseStatus, ExecutionControl,
+    ExecutionLease, ExecutionStatus, ExternalAdmission, Foreground, OwnedInvocation,
+    ReleaseReceipt, RetainedResult, ToolExecutionRuntime,
 };

@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     ContextBreakdown, ErrorKind, ModelCostInput, ModelCostQuote, ModelUsageRecord,
     ModelUsageSource, PricingProvenance, RequestUsage, SafeFailure, TargetOccurrence,
@@ -12,14 +13,13 @@ use owlagent_core::{
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
-    GenerationPath, ModelFuture, ModelStreamEvent, ModelStreamRequest, NewGenerationReason,
-    PartDelta, PartKind, PartValue, PreparedModelRequest, ResponseCandidate, StreamDisposition,
-    StreamMetadata,
+    GenerationPath, ModelStreamEvent, ModelStreamRequest, NewGenerationReason, PartDelta, PartKind,
+    PartValue, PreparedModelRequest, ResponseCandidate, StreamDisposition, StreamMetadata,
 };
 use time::OffsetDateTime;
 
 use super::{
-    CleanupIssue, HarnessObservation,
+    CleanupIssue, RunObservation,
     bindings::{
         AdmissionState, BoundModel, GateExpectation, GenerationGate, LiveRun, check_running,
         interrupted,
@@ -69,7 +69,7 @@ impl GenerationAdmission for ContinuationAdmission {
     fn admit(
         &self,
         _: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         Box::pin(async { Err(crate::usage::usage_resume_required()) })
     }
 }
@@ -125,7 +125,7 @@ impl GenerationAdmission for TracedAdmission<'_> {
     fn admit(
         &self,
         request: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         Box::pin(async move {
             // The gate's final checks have passed and its locks have been released.
             let permit = self.gate.admit(request).await?;
@@ -199,7 +199,7 @@ impl RunDriver {
                     },
                 );
                 self.emit(
-                    HarnessObservation::ModelPartStarted {
+                    RunObservation::ModelPartStarted {
                         key: key(*id),
                         kind,
                     },
@@ -252,11 +252,8 @@ impl RunDriver {
                 }
                 // A restored part can finish without publishing anything in this Run.
                 if part.opened_here {
-                    self.emit(
-                        HarnessObservation::ModelPartFinished { key: key(*id) },
-                        true,
-                    )
-                    .await;
+                    self.emit(RunObservation::ModelPartFinished { key: key(*id) }, true)
+                        .await;
                 }
             }
             _ => (),
@@ -264,11 +261,8 @@ impl RunDriver {
     }
 
     async fn emit_argument_progress(&mut self, key: super::ModelPartKey, bytes: usize) {
-        self.emit(
-            HarnessObservation::ToolArgumentsProgress { key, bytes },
-            true,
-        )
-        .await;
+        self.emit(RunObservation::ToolArgumentsProgress { key, bytes }, true)
+            .await;
     }
 
     async fn emit_public_delta(
@@ -278,21 +272,21 @@ impl RunDriver {
         delta: String,
     ) {
         let observation = if kind == super::PublicPartKind::Text {
-            HarnessObservation::ModelTextDelta {
+            RunObservation::ModelTextDelta {
                 attempt: key.attempt,
                 response: key.response,
                 part: key.part,
                 text: delta,
             }
         } else {
-            HarnessObservation::ModelPartDelta { key, delta }
+            RunObservation::ModelPartDelta { key, delta }
         };
         self.emit(observation, true).await;
     }
 
     async fn finish_public_attempt(&mut self, binding: &GenerationBinding) {
         self.emit(
-            HarnessObservation::ModelAttemptFinished {
+            RunObservation::ModelAttemptFinished {
                 attempt: binding.attempt.clone(),
                 response: binding.response.clone(),
             },
@@ -498,7 +492,7 @@ impl RunDriver {
                 if let Some(evidence) = evidence {
                     if evidence.request_count() != 0 {
                         self.emit(
-                            HarnessObservation::ModelRequest {
+                            RunObservation::ModelRequest {
                                 attempt: binding.attempt.clone(),
                                 call_id: evidence.call_id.clone(),
                                 transport: None,
@@ -602,7 +596,7 @@ impl RunDriver {
         };
         recovery.lock().pending.provisional = Some(provisional.clone());
         self.emit(
-            HarnessObservation::ModelRequest {
+            RunObservation::ModelRequest {
                 attempt: binding.attempt.clone(),
                 call_id: opened.call_id.clone(),
                 transport: Some(opened.transport),

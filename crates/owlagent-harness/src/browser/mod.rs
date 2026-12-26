@@ -14,9 +14,11 @@ mod tools;
 mod transport;
 mod uploads;
 
-pub use catalog::{BrowserBinding, BrowserCatalog, BrowserRuntime, BrowserSource, WebSocketSource};
+pub use catalog::{
+    BrowserBinding, BrowserCatalog, BrowserRuntime, BrowserSource, WebSocketBrowserSource,
+};
 #[cfg(all(feature = "browser", feature = "envd"))]
-pub use envd::EnvdSource;
+pub use envd::EnvdBrowserSource;
 pub use human_control::{ControlState, HandbackNotice, HumanControlPolicy};
 pub use scope::{BrowserScope, TabAccess};
 pub use tools::BrowserTool;

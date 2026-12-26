@@ -1,9 +1,9 @@
 use std::{collections::VecDeque, sync::Mutex};
 
 use crate::{
-    CancellationToken, DispatchError, DispatchStream, EstablishError, GenerationAdmission,
-    Metadata, Model, ModelFuture, ModelProfile, ModelStream, ModelStreamRequest,
-    PreparedModelRequest, Transport, establish,
+    CancellationToken, DispatchError, DispatchStream, EstablishError, GenerationAdmission, Model,
+    ModelFuture, ModelProfile, ModelStream, ModelStreamRequest, PreparedModelRequest,
+    ProviderMetadataUpdate, Transport, establish,
 };
 
 use super::{RequestInfo, fixture_dispatch_error, fixture_profile};
@@ -37,7 +37,7 @@ struct State {
 #[derive(Debug)]
 pub struct ScriptedModel {
     profile: ModelProfile,
-    continuation_metadata: Metadata,
+    continuation_metadata: ProviderMetadataUpdate,
     state: Mutex<State>,
 }
 
@@ -45,7 +45,7 @@ impl ScriptedModel {
     pub fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
         Self {
             profile: fixture_profile(),
-            continuation_metadata: Metadata::default(),
+            continuation_metadata: ProviderMetadataUpdate::default(),
             state: Mutex::new(State {
                 turns: turns.into_iter().collect(),
                 received: Vec::new(),
@@ -65,7 +65,7 @@ impl ScriptedModel {
 
     /// Supply explicit observations at establishment of each resumed stream.
     #[must_use]
-    pub fn with_continuation_metadata(mut self, metadata: Metadata) -> Self {
+    pub fn with_continuation_metadata(mut self, metadata: ProviderMetadataUpdate) -> Self {
         self.continuation_metadata = metadata;
         self
     }

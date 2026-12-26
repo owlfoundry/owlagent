@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     BrowserBinding, BrowserCatalog, BrowserError, BrowserRun, BrowserRuntime, BrowserScope,
     BrowserSource, BrowserTool, CallPolicy, CdpSendPermit, CdpTransport, ControlState, Dispatch,
-    TabAccess, WebSocketSource, WebSocketTransport,
+    TabAccess, WebSocketBrowserSource, WebSocketTransport,
     catalog::CommandTarget,
     cdp::{CdpClient, Command},
 };
@@ -571,7 +571,7 @@ async fn chromium_observe_act_and_retire_references() {
     })
     .await
     .unwrap();
-    let runtime = BrowserRuntime::new(Arc::new(WebSocketSource::new_with_access(
+    let runtime = BrowserRuntime::new(Arc::new(WebSocketBrowserSource::new_with_access(
         endpoint,
         owlagent_core::PrivateNetworkAccess::AllowLocal,
     )));
@@ -761,10 +761,10 @@ fn input(key: &str) -> crate::RunInput {
 )]
 async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresses() {
     use crate::{
-        AgentBuilder, HarnessRunEvent,
-        capability::browser::BrowserUseCapability,
-        composition::{ModelCostPolicy, OutputContract},
-        run::{BrowserHumanControlPhase, HarnessObservation},
+        AgentBuilder, RunEvent,
+        capability::browser::BrowserCapability,
+        composition::OutputContract,
+        run::{BrowserHumanControlPhase, RunObservation},
         steering::{HandoffAction, HandoffMode, SteeringAdmission, SteeringOptions},
         testing::{TestExecution, TestHost},
         tools::{PermissionMode, ToolPermissions},
@@ -803,9 +803,9 @@ async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresse
     let ordering = catalog_bindings.execution.ordering.clone().unwrap();
     let agent = AgentBuilder::new("browser-fixture")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .output(OutputContract::text())
-        .capability_arc(Arc::new(BrowserUseCapability::default()))
+        .capability_arc(Arc::new(BrowserCapability::default()))
         .tool_permissions(ToolPermissions {
             default: PermissionMode::Allow,
             ..ToolPermissions::default()
@@ -816,9 +816,9 @@ async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresse
     let steering = stream.steering();
     let end = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let HarnessRunEvent::Observation {
+            if let RunEvent::Observation {
                 observation:
-                    HarnessObservation::BrowserHumanControl {
+                    RunObservation::BrowserHumanControl {
                         phase: BrowserHumanControlPhase::Waiting,
                         browser_key,
                         ..
@@ -872,16 +872,16 @@ async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresse
         let mut yielded = false;
         loop {
             match stream.next().await.unwrap() {
-                HarnessRunEvent::Observation {
+                RunEvent::Observation {
                     observation:
-                        HarnessObservation::BrowserHumanControl {
+                        RunObservation::BrowserHumanControl {
                             phase: BrowserHumanControlPhase::Yielded,
                             ..
                         },
                     ..
                 } => yielded = true,
-                HarnessRunEvent::Result(result) => break (yielded, result.result),
-                HarnessRunEvent::Observation { .. } => (),
+                RunEvent::Result(result) => break (yielded, result.result),
+                RunEvent::Observation { .. } => (),
             }
         }
     })
@@ -899,15 +899,12 @@ async fn real_run_yields_only_for_immediate_steering_and_other_browser_progresse
 }
 
 fn run_builder() -> crate::AgentBuilder<(), String> {
-    use crate::{
-        capability::browser::BrowserUseCapability,
-        composition::{ModelCostPolicy, OutputContract},
-    };
+    use crate::{capability::browser::BrowserCapability, composition::OutputContract};
     crate::AgentBuilder::new("browser-fixture")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .output(OutputContract::text())
-        .capability_arc(Arc::new(BrowserUseCapability::default()))
+        .capability_arc(Arc::new(BrowserCapability::default()))
 }
 
 fn allowed_run() -> crate::Agent<(), String> {
@@ -1022,8 +1019,8 @@ async fn browser_frontier_progresses_while_later_call_waits_for_a_peer_barrier()
         run::RunUse,
         testing::{TestExecution, TestHost},
         tools::{
-            Admission, AdmissionKey, EffectEvidence, EffectOwner, EffectTarget, OrderingPolicy,
-            ordering::Reservation,
+            AdmissionKey, AdmissionRequest, EffectEvidence, EffectOwner, EffectTarget,
+            OrderingPolicy, ordering::Reservation,
         },
     };
     use owlagent_core::{
@@ -1079,7 +1076,7 @@ async fn browser_frontier_progresses_while_later_call_waits_for_a_peer_barrier()
                 let mut origin = run.clone();
                 origin.run_id = RunId::new("peer-run");
                 let operation = OperationId::new("peer-barrier");
-                let barrier = Admission {
+                let barrier = AdmissionRequest {
                     key: AdmissionKey {
                         scope: origin.history.clone(),
                         owner: owner.clone(),
@@ -2094,8 +2091,7 @@ async fn delegated_scope_shares_tabs_but_not_cleanup_or_observation_authority() 
 )]
 async fn inline_child_navigation_preserves_child_provenance_and_parent_cleanup() {
     use crate::{
-        HarnessRunEvent,
-        composition::ModelCostPolicy,
+        RunEvent,
         run::{
             HostConfiguration, ModelRequirements, RunConfiguration, RunLimits, RunMode,
             RunOverrides,
@@ -2134,7 +2130,7 @@ async fn inline_child_navigation_preserves_child_provenance_and_parent_cleanup()
             dialect: "fixture".into(),
             id: "test-model".into(),
         },
-        &ModelCostPolicy::Disabled,
+        &crate::composition::ModelCostPolicy::Disabled,
     )
     .unwrap();
     let execution = Arc::new(TestExecution::default());
@@ -2162,10 +2158,10 @@ async fn inline_child_navigation_preserves_child_provenance_and_parent_cleanup()
     let run = async {
         loop {
             match stream.next().await.unwrap() {
-                HarnessRunEvent::Observation { header, .. } => {
+                RunEvent::Observation { header, .. } => {
                     assert_eq!(header.run_id, identity.run_id);
                 }
-                HarnessRunEvent::Result(event) => {
+                RunEvent::Result(event) => {
                     assert_eq!(event.header.run_id, identity.run_id);
                     break event.result;
                 }
@@ -2913,8 +2909,8 @@ async fn wait_approval_interrupted_by_first_takeover_reenters_handback() {
 )]
 async fn wait_approval_handback(replaced: bool) {
     use crate::{
-        HarnessRunEvent,
-        run::{BrowserHumanControlPhase, HarnessObservation},
+        RunEvent,
+        run::{BrowserHumanControlPhase, RunObservation},
         testing::{TestExecution, TestHost},
         tools::{PermissionMode, ToolPermissions},
     };
@@ -2968,24 +2964,24 @@ async fn wait_approval_handback(replaced: bool) {
     let run = async {
         loop {
             match stream.next().await.unwrap() {
-                HarnessRunEvent::Observation {
+                RunEvent::Observation {
                     observation:
-                        HarnessObservation::BrowserHumanControl {
+                        RunObservation::BrowserHumanControl {
                             phase: BrowserHumanControlPhase::Waiting,
                             ..
                         },
                     ..
                 } => waiting.notify_one(),
-                HarnessRunEvent::Observation {
+                RunEvent::Observation {
                     observation:
-                        HarnessObservation::BrowserHumanControl {
+                        RunObservation::BrowserHumanControl {
                             phase: BrowserHumanControlPhase::Resumed,
                             ..
                         },
                     ..
                 } => resumed.notify_one(),
-                HarnessRunEvent::Observation { .. } => (),
-                HarnessRunEvent::Result(event) => break event.result,
+                RunEvent::Observation { .. } => (),
+                RunEvent::Result(event) => break event.result,
             }
         }
     };

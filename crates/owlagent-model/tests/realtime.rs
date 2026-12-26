@@ -14,7 +14,7 @@ use owlagent_model::{
     ModelProfile, ModelRoute, NewGenerationReason, Support, ToolKind, ToolSchemaSpec,
     adapters::{AuthSource, EndpointPolicy, StaticApiKey, TransportLimits, openai::ModelAffinity},
     realtime::{
-        CodexLiveModel, InputReceipt, LiveCall, OutputMode, Playback, RealtimeBinding,
+        InputReceipt, LiveCall, OpenAiRealtime, OutputMode, Playback, RealtimeBinding,
         RealtimeConfig, RealtimeEvent, RealtimeInput, RealtimeResultImage, RealtimeSession,
         RealtimeToolResult, ResponseEnd, ResponseOutcome, ResultDelivery,
     },
@@ -111,8 +111,8 @@ async fn listen() -> TcpListener {
 fn url(listener: &TcpListener) -> String {
     format!("ws://{}/realtime", listener.local_addr().unwrap())
 }
-fn model(listener: &TcpListener, limits: TransportLimits) -> CodexLiveModel {
-    CodexLiveModel::bind(profile(), &url(listener), &policy(), limits, static_auth()).unwrap()
+fn model(listener: &TcpListener, limits: TransportLimits) -> OpenAiRealtime {
+    OpenAiRealtime::bind(profile(), &url(listener), &policy(), limits, static_auth()).unwrap()
 }
 
 async fn accept_with(listener: &TcpListener, bearer: &'static str) -> Peer {
@@ -211,7 +211,7 @@ async fn done(ws: &mut Peer, id: &str, status: &str) {
 }
 
 async fn connect(
-    model: &CodexLiveModel,
+    model: &OpenAiRealtime,
     config: RealtimeConfig,
     admission: Arc<Admission>,
     cancel: CancellationToken,
@@ -242,12 +242,12 @@ async fn manual_mode_gate_fails_closed_and_duplex_is_explicit() {
         profile.capabilities.duplex = duplex;
         profile.capabilities.websocket = Support::Yes;
         assert!(
-            CodexLiveModel::bind(profile, &url(&listener), &policy(), limits(), static_auth())
+            OpenAiRealtime::bind(profile, &url(&listener), &policy(), limits(), static_auth())
                 .is_err()
         );
     }
     assert!(
-        CodexLiveModel::bind(
+        OpenAiRealtime::bind(
             profile(),
             &format!("{}?model=untrusted", url(&listener)),
             &policy(),
@@ -1677,8 +1677,9 @@ mod oauth {
     use owlagent_model::{
         ModelFuture, Transport,
         oauth::{
-            CredentialScope, CredentialSet, OAuthAuthSource, OAuthTarget, RefreshExchange,
-            RefreshFailure, Replacement, RotationOwner, SdkStore, StoreError, TokenEndpoint,
+            CredentialScope, CredentialSet, OAuthSource, OAuthTarget, RefreshExchange,
+            RefreshFailure, Replacement, RotationOwner, SingleOwnerStore, StoreError,
+            TokenEndpoint,
         },
     };
     use std::{
@@ -1692,7 +1693,7 @@ mod oauth {
 
     struct Store(Mutex<CredentialSet>);
 
-    impl SdkStore for Store {
+    impl SingleOwnerStore for Store {
         fn load<'a>(
             &'a self,
             _: &'a CredentialScope,
@@ -1756,7 +1757,7 @@ mod oauth {
         let endpoint =
             TokenEndpoint::new(scope.clone(), "https://issuer.example/token", false).unwrap();
         let exchange = Arc::new(Exchange::default());
-        let owner = RotationOwner::sdk_managed(
+        let owner = RotationOwner::single_owner(
             scope,
             Arc::new(Store(Mutex::new(credentials))),
             endpoint,
@@ -1765,7 +1766,7 @@ mod oauth {
         )
         .unwrap();
         (
-            Arc::new(OAuthAuthSource::bind(owner, vec![target]).unwrap()),
+            Arc::new(OAuthSource::bind(owner, vec![target]).unwrap()),
             exchange,
         )
     }
@@ -1801,7 +1802,7 @@ mod oauth {
             let raw = url(&listener);
             let target = OAuthTarget::for_live(&profile().route, &raw, true).unwrap();
             let (auth, exchange) = source(target);
-            let model = CodexLiveModel::bind(profile(), &raw, &policy(), limits(), auth).unwrap();
+            let model = OpenAiRealtime::bind(profile(), &raw, &policy(), limits(), auth).unwrap();
             let server = tokio::spawn(async move {
                 unauthorized(&listener, "Bearer before").await;
                 if second_rejection {
@@ -1841,7 +1842,7 @@ mod oauth {
             let raw = url(&listener);
             let (auth, exchange) =
                 source(OAuthTarget::for_live(&profile().route, &raw, true).unwrap());
-            let model = CodexLiveModel::bind(profile(), &raw, &policy(), limits(), auth).unwrap();
+            let model = OpenAiRealtime::bind(profile(), &raw, &policy(), limits(), auth).unwrap();
             let server = tokio::spawn(async move {
                 let mut ws = accept_with(&listener, "Bearer before").await;
                 if after_ready {
@@ -1917,7 +1918,7 @@ mod oauth {
         ] {
             let (auth, exchange) = source(target);
             let model =
-                CodexLiveModel::bind(profile.clone(), &raw, &policy(), limits(), auth).unwrap();
+                OpenAiRealtime::bind(profile.clone(), &raw, &policy(), limits(), auth).unwrap();
             let result = model
                 .connect(
                     config(),

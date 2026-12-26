@@ -25,7 +25,7 @@ use crate::environment::{
 };
 
 use super::{
-    DesktopError, OverlayCapability, OverlaySnapshot, OverlaySubscription, OverlayTarget,
+    DesktopError, OverlayHandle, OverlaySnapshot, OverlaySubscription, OverlayTarget,
     OverlayUpdate, OverlayViewer,
 };
 
@@ -459,8 +459,8 @@ impl DesktopController {
     }
 
     #[must_use]
-    pub fn overlay(&self) -> OverlayCapability {
-        OverlayCapability(self.clone())
+    pub fn overlay(&self) -> OverlayHandle {
+        OverlayHandle(self.clone())
     }
 
     #[must_use]
@@ -480,8 +480,8 @@ impl DesktopController {
     /// Observe input settlement through a raw watch receiver. Drop any watch
     /// reference before calling other APIs or awaiting; prefer owned reports from
     /// [`Self::subscribe_input_reports`].
-    #[must_use]
-    pub fn input_reports(&self) -> watch::Receiver<Option<InputSettlement>> {
+    #[cfg(test)]
+    fn input_reports(&self) -> watch::Receiver<Option<InputSettlement>> {
         self.0.reports.subscribe()
     }
 
@@ -1002,6 +1002,7 @@ mod tests {
         let desktop = DesktopController::new(
             LiveDesktopConfig::new(DesktopMode::Control).native_share(share, Arc::new(|_, _| true)),
         );
+        assert!(desktop.input_reports().borrow().is_none());
         let stamp = desktop.stamp();
         let old_basis = Basis {
             execution: lease.evidence(),

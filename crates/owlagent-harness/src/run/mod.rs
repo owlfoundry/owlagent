@@ -13,11 +13,11 @@ pub(crate) mod configuration;
 mod context;
 mod deferred;
 mod driver;
+mod embedded;
 mod event;
 pub(crate) mod execution;
 mod generation;
 mod lifecycle;
-mod local;
 mod media;
 mod memory;
 mod output;
@@ -31,15 +31,16 @@ mod step;
 mod stream;
 
 pub use boundary::CheckpointBinding;
+#[cfg(feature = "realtime")]
+pub use builder::LiveRunBuilder;
 pub use builder::{BoundInvocation, RunBuilder};
 pub use compaction::CompactionBinding;
+pub use embedded::EmbeddedHost;
 pub use event::{
-    BrowserHumanControlPhase, EventHeader, HarnessObservation, HarnessRunEvent, HarnessRunResult,
-    HarnessRunResultEvent, MemoryDelivery, MemoryStatus, ModelPartKey, PatchStatus, PublicCall,
-    PublicCallRoute, PublicPartKind, PublicReply, PublicResultPart, RunIncomplete, RunInput,
-    RunResultView,
+    BrowserHumanControlPhase, EventHeader, IntoOutputError, MemoryDelivery, MemoryStatus,
+    ModelPartKey, PatchStatus, PublicCall, PublicCallRoute, PublicPartKind, PublicReply,
+    PublicResultPart, RunEvent, RunInput, RunObservation, RunResult, RunResultEvent, RunResultView,
 };
-pub use local::LocalHost;
 pub use projection::{
     CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,
     EstimateRequestTokens, InstructionBlock, InstructionPlacement, RequestContext,
@@ -53,7 +54,7 @@ pub use skills::{
     SkillSelection, SkillSource,
 };
 pub use step::{AttemptFacts, ModelRequestFacts, ModelResponseFacts, StepFacts};
-pub use stream::{HarnessRunStream, StreamTruncated};
+pub use stream::{RunStream, StreamTruncated};
 
 pub use bindings::{ModelBinding, RunAuthority, RunBindings, RunIdentity, RunUse};
 pub use configuration::{
@@ -66,6 +67,4 @@ pub use lifecycle::{CleanupIssue, RunDisposition, RunOutcome};
 pub(crate) use configuration::valid_selector;
 pub(crate) use lifecycle::{BindPlan, BoundRun, EnteredRun};
 
-#[cfg(feature = "realtime")]
-pub(crate) use stream::start_typed;
 pub(crate) use stream::{RunStart, start};

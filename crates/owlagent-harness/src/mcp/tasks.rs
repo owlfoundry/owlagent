@@ -5,11 +5,12 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CallDisposition, CallKey, CallReply, Content, EffectDisposition, ErrorKind, ExecutionId,
     OperationId, SafeFailure, TerminalEffectOutcome, ToolReturnPart,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -19,7 +20,7 @@ use crate::{
     failure,
     run::{RunIdentity, RunLimits},
     schema::fingerprint,
-    tools::{Admission, AdmissionKey, EffectEvidence, ExecutionLease},
+    tools::{AdmissionKey, AdmissionRequest, EffectEvidence, ExecutionLease},
     web::Untrusted,
 };
 
@@ -117,13 +118,13 @@ pub trait McpSupervision: Send + Sync {
         association: &'a TaskAssociation,
         lease: &'a ExecutionLease,
         snapshot: &'a TaskRecord,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>>;
+    ) -> BoxFuture<'a, Result<(), SafeFailure>>;
     /// Read the pending snapshot from the same execution record under its current lease.
     fn load<'a>(
         &'a self,
         association: &'a TaskAssociation,
         lease: &'a ExecutionLease,
-    ) -> ModelFuture<'a, Result<Option<TaskRecord>, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<Option<TaskRecord>, SafeFailure>>;
     /// Stage the terminal observation in the same execution record under its current lease.
     /// The runtime must not expose a ready result until the owned scope records its effect and
     /// settles cleanup and ordering. A replacement owner applies the same fences before publishing.
@@ -133,7 +134,7 @@ pub trait McpSupervision: Send + Sync {
         association: &'a TaskAssociation,
         lease: &'a ExecutionLease,
         result: &'a TaskSettlement,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>>;
+    ) -> BoxFuture<'a, Result<(), SafeFailure>>;
 }
 
 struct Snapshot {
@@ -1290,7 +1291,7 @@ impl super::catalog::Registration {
 pub async fn await_original_task(
     host: Arc<dyn McpHost>,
     journal: &dyn McpSupervision,
-    admission: &Admission,
+    admission: &AdmissionRequest,
     lease: Arc<ExecutionLease>,
     run: RunIdentity,
     run_limits: &RunLimits,

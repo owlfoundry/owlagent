@@ -36,9 +36,9 @@ const CLOSE: &str = "session.close";
 const SESSION_METHODS: [&str; 4] = [READINESS, KEEPALIVE, CLOSE, DETACH];
 
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub enum SessionError {
     #[error(transparent)]
-    Transport(#[from] transport::Error),
+    Transport(#[from] transport::TransportError),
     #[error("EIP target or Session policy did not match the authorized binding")]
     Policy,
     #[error("EIP acquisition or epoch reservation was not confirmed by the Host")]
@@ -76,10 +76,10 @@ impl Device {
         client: Client,
         expected: DeviceIdentity,
         host: Capabilities,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, SessionError> {
         let device = Self::initialize_on(client, Some(&expected.id), host).await?;
         if device.identity != expected {
-            return Err(Error::Policy);
+            return Err(SessionError::Policy);
         }
         Ok(device)
     }
@@ -88,7 +88,7 @@ impl Device {
     ///
     /// # Errors
     /// Rejects a used carrier or an incompatible Device descriptor.
-    pub async fn register(client: Client, host: Capabilities) -> Result<Self, Error> {
+    pub async fn register(client: Client, host: Capabilities) -> Result<Self, SessionError> {
         Self::initialize_on(client, None, host).await
     }
 
@@ -96,7 +96,7 @@ impl Device {
         client: Client,
         expected: Option<&str>,
         host: Capabilities,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, SessionError> {
         client.manage(host.clone())?;
         let mut params =
             json!({"client": {"name": "owlagent", "version": env!("CARGO_PKG_VERSION")}});
@@ -110,7 +110,7 @@ impl Device {
             generation: native["generation"]
                 .as_u64()
                 .and_then(NonZeroU64::new)
-                .ok_or(Error::Policy)?,
+                .ok_or(SessionError::Policy)?,
         };
         let limits = effective_limits(client.limits(), &native)?;
         let methods = advertised(&native)?.intersect(&host);
@@ -145,13 +145,13 @@ impl Device {
         &self,
         name: &str,
         params: Value,
-    ) -> Result<Value, transport::Error> {
+    ) -> Result<Value, transport::TransportError> {
         let spec = self.methods.require(name)?;
         if spec.scope != Scope::Device
             || !name.starts_with("browser.")
             || self.client.reverse_attachment().is_none()
         {
-            return Err(transport::Error::Attachment);
+            return Err(transport::TransportError::Attachment);
         }
         self.client.managed_call(None, name, params).await
     }
@@ -168,27 +168,27 @@ impl Device {
         mut recovery: Recovery,
         mode: Acquire,
         previous_owner: Option<&ReadySession>,
-    ) -> Result<ReadySession, Error> {
+    ) -> Result<ReadySession, SessionError> {
         policy.check(self)?;
         if let Some(bound) = recovery.state.identity()
             && bound != &self.identity
         {
-            return Err(Error::Policy);
+            return Err(SessionError::Policy);
         }
         match &recovery.state {
-            Acquisition::Opening { .. } => return Err(Error::Unresolved),
+            Acquisition::Opening { .. } => return Err(SessionError::Unresolved),
             Acquisition::Bound(original) => {
                 let original = original.clone();
                 match self
                     .attach(policy, &mut recovery, original, previous_owner)
                     .await
                 {
-                    Err(Error::Absent) if mode == Acquire::Ordinary => (),
+                    Err(SessionError::Absent) if mode == Acquire::Ordinary => (),
                     lease => return lease,
                 }
             }
             Acquisition::Vacant | Acquisition::Retired { .. } if mode == Acquire::Exact => {
-                return Err(Error::Absent);
+                return Err(SessionError::Absent);
             }
             Acquisition::Vacant | Acquisition::Retired { .. } => (),
         }
@@ -199,7 +199,7 @@ impl Device {
         &self,
         policy: &SessionPolicy,
         mut recovery: Recovery,
-    ) -> Result<ReadySession, Error> {
+    ) -> Result<ReadySession, SessionError> {
         let mut required = policy.required_methods.clone();
         for name in SESSION_METHODS {
             if !required.iter().any(|required| required == name) {
@@ -239,7 +239,7 @@ impl Device {
         .await;
         if result.is_err() {
             scope.close().await?;
-            if !matches!(result, Err(Error::Reservation)) {
+            if !matches!(result, Err(SessionError::Reservation)) {
                 recovery.retire(&self.identity).await?;
             }
         }
@@ -252,7 +252,7 @@ impl Device {
         recovery: &mut Recovery,
         original: SessionEvidence,
         previous_owner: Option<&ReadySession>,
-    ) -> Result<ReadySession, Error> {
+    ) -> Result<ReadySession, SessionError> {
         policy.verify(self, &original)?;
         let prior = original.selector()?;
         if let Some(owner) = previous_owner {
@@ -260,20 +260,21 @@ impl Device {
                 || owner.selector().id != prior.id
                 || owner.selector().owner_epoch > prior.owner_epoch
             {
-                return Err(Error::Policy);
+                return Err(SessionError::Policy);
             }
             owner.fence();
         }
         self.client.fence_for_attach(
             &prior,
-            Limits::descriptor(&original.native["limits"]).map_err(transport::Error::from)?,
+            Limits::descriptor(&original.native["limits"])
+                .map_err(transport::TransportError::from)?,
         );
         let epoch = prior
             .owner_epoch
             .get()
             .checked_add(1)
             .and_then(NonZeroU64::new)
-            .ok_or(Error::Reservation)?;
+            .ok_or(SessionError::Reservation)?;
         let mut reserved = original.clone();
         reserved.epoch = epoch;
         recovery.change(Acquisition::Bound(reserved)).await?;
@@ -289,7 +290,7 @@ impl Device {
             Ok(value) => value,
             Err(error) if self.proves_absence(&proposed, &error) => {
                 recovery.retire(&self.identity).await?;
-                return Err(Error::Absent);
+                return Err(SessionError::Absent);
             }
             Err(error) => return Err(error.into()),
         };
@@ -318,8 +319,8 @@ impl Device {
         evidence: &SessionEvidence,
         scope: &mut ScopeLease,
         recovery: Recovery,
-    ) -> Result<ReadySession, Error> {
-        let session = scope.session.as_ref().ok_or(Error::Policy)?;
+    ) -> Result<ReadySession, SessionError> {
+        let session = scope.session.as_ref().ok_or(SessionError::Policy)?;
         let ready = self
             .client
             .managed_call(
@@ -332,7 +333,7 @@ impl Device {
             || !self.matches_result(&ready)
             || ready["session_id"] != session.id.as_str()
         {
-            return Err(Error::Policy);
+            return Err(SessionError::Policy);
         }
         self.client.ready(session)?;
         let lease = Lease {
@@ -357,8 +358,8 @@ impl Device {
             && value["generation"].as_u64() == Some(self.identity.generation.get())
     }
 
-    fn matches_error(&self, error: &transport::Error) -> bool {
-        let transport::Error::Remote(error) = error else {
+    fn matches_error(&self, error: &transport::TransportError) -> bool {
+        let transport::TransportError::Remote(error) = error else {
             return true;
         };
         match (&error.device_id, error.generation) {
@@ -370,30 +371,30 @@ impl Device {
         }
     }
 
-    fn proves_absence(&self, session: &Session, error: &transport::Error) -> bool {
-        matches!(error, transport::Error::Remote(remote) if matches!(remote.kind, ErrorKind::SessionExpired | ErrorKind::SessionNotFound)
+    fn proves_absence(&self, session: &Session, error: &transport::TransportError) -> bool {
+        matches!(error, transport::TransportError::Remote(remote) if matches!(remote.kind, ErrorKind::SessionExpired | ErrorKind::SessionNotFound)
             && remote.session_id.as_deref().is_none_or(|id| id == session.id.as_str()))
             && self.matches_error(error)
     }
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, SessionError> {
     value[key]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or(Error::Policy)
+        .ok_or(SessionError::Policy)
 }
 
-fn advertised(value: &Value) -> Result<Capabilities, Error> {
+fn advertised(value: &Value) -> Result<Capabilities, SessionError> {
     let methods = value["available_methods"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str);
-    Capabilities::advertised(methods).map_err(|error| transport::Error::from(error).into())
+    Capabilities::advertised(methods).map_err(|error| transport::TransportError::from(error).into())
 }
 
-fn effective_limits(ceiling: Limits, descriptor: &Value) -> Result<Limits, Error> {
+fn effective_limits(ceiling: Limits, descriptor: &Value) -> Result<Limits, SessionError> {
     Limits::descriptor(&descriptor["limits"])
         .map(|native| ceiling.intersect(native))
         .and_then(|limits| {
@@ -403,7 +404,7 @@ fn effective_limits(ceiling: Limits, descriptor: &Value) -> Result<Limits, Error
                 Ok(limits)
             }
         })
-        .map_err(|error| transport::Error::InvalidResponse(error).into())
+        .map_err(|error| transport::TransportError::InvalidResponse(error).into())
 }
 
 #[must_use]
@@ -425,7 +426,7 @@ pub struct SessionPolicy {
 }
 
 impl SessionPolicy {
-    fn check(&self, device: &Device) -> Result<(), Error> {
+    fn check(&self, device: &Device) -> Result<(), SessionError> {
         if !matches!(self.path_style.as_str(), "posix" | "windows")
             || !self.configuration.is_object()
             || self
@@ -436,10 +437,10 @@ impl SessionPolicy {
                         .is_some_and(|cwd| is_eip_working_directory(&self.path_style, cwd))
                 })
         {
-            return Err(Error::Policy);
+            return Err(SessionError::Policy);
         }
         Capabilities::advertised(self.required_methods.iter().map(String::as_str))
-            .map_err(transport::Error::from)?;
+            .map_err(transport::TransportError::from)?;
         for name in self
             .required_methods
             .iter()
@@ -449,7 +450,7 @@ impl SessionPolicy {
             if method(name).is_none_or(|spec| spec.scope != Scope::Session)
                 || device.methods.require(name).is_err()
             {
-                return Err(Error::Policy);
+                return Err(SessionError::Policy);
             }
         }
         Ok(())
@@ -459,7 +460,7 @@ impl SessionPolicy {
         &self,
         device: &Device,
         evidence: &SessionEvidence,
-    ) -> Result<(Capabilities, Limits), Error> {
+    ) -> Result<(Capabilities, Limits), SessionError> {
         let native = &evidence.native;
         let config = &self.configuration;
         let boundary = &native["boundary"];
@@ -493,7 +494,7 @@ impl SessionPolicy {
                 && native["egress"]["destinations"] != config["egress"]["destinations"]
             || !(self.check)(native)
         {
-            return Err(Error::Policy);
+            return Err(SessionError::Policy);
         }
         let effective = device.methods.intersect(&advertised(native)?);
         for name in self
@@ -502,7 +503,9 @@ impl SessionPolicy {
             .map(String::as_str)
             .chain(SESSION_METHODS)
         {
-            effective.require(name).map_err(transport::Error::from)?;
+            effective
+                .require(name)
+                .map_err(transport::TransportError::from)?;
         }
         Ok((effective, effective_limits(device.limits, native)?))
     }
@@ -568,14 +571,14 @@ pub struct SessionEvidence {
 }
 
 impl SessionEvidence {
-    fn new(device: &Device, native: Value) -> Result<Self, Error> {
+    fn new(device: &Device, native: Value) -> Result<Self, SessionError> {
         if !device.matches_result(&native) {
-            return Err(Error::Policy);
+            return Err(SessionError::Policy);
         }
         let epoch = native["owner_epoch"]
             .as_u64()
             .and_then(NonZeroU64::new)
-            .ok_or(Error::Policy)?;
+            .ok_or(SessionError::Policy)?;
         Ok(Self {
             device: device.identity.clone(),
             epoch,
@@ -593,15 +596,15 @@ impl SessionEvidence {
         self.epoch
     }
 
-    fn selector(&self) -> Result<Session, Error> {
+    fn selector(&self) -> Result<Session, SessionError> {
         Ok(Session {
             id: crate::protocol::SessionId::new(text(&self.native, "session_id")?)
-                .map_err(transport::Error::from)?,
+                .map_err(transport::TransportError::from)?,
             owner_epoch: self.epoch,
         })
     }
 
-    fn verify_attach(&self, original: &Self) -> Result<(), Error> {
+    fn verify_attach(&self, original: &Self) -> Result<(), SessionError> {
         let fields = [
             "device_id",
             "generation",
@@ -615,7 +618,9 @@ impl SessionEvidence {
             "execution_features",
             "lifecycle",
         ];
-        let limits = self.native["limits"].as_object().ok_or(Error::Policy)?;
+        let limits = self.native["limits"]
+            .as_object()
+            .ok_or(SessionError::Policy)?;
         if fields
             .iter()
             .any(|field| self.native[field] != original.native[field])
@@ -627,7 +632,7 @@ impl SessionEvidence {
             })
             || !advertised(&self.native)?.is_subset(&advertised(&original.native)?)
         {
-            return Err(Error::Policy);
+            return Err(SessionError::Policy);
         }
         Ok(())
     }
@@ -700,19 +705,19 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    async fn change(&mut self, next: Acquisition) -> Result<(), Error> {
+    async fn change(&mut self, next: Acquisition) -> Result<(), SessionError> {
         if !self
             .store
             .compare_exchange(self.state.clone(), next.clone())
             .await
         {
-            return Err(Error::Reservation);
+            return Err(SessionError::Reservation);
         }
         self.state = next;
         Ok(())
     }
 
-    async fn retire(&mut self, device: &DeviceIdentity) -> Result<(), Error> {
+    async fn retire(&mut self, device: &DeviceIdentity) -> Result<(), SessionError> {
         self.change(Acquisition::Retired {
             device: device.clone(),
             revision: fresh_operation(),
@@ -729,8 +734,9 @@ struct ScopeLease {
 }
 
 impl ScopeLease {
-    fn new(device: Device, session: Session, kind: Cleanup) -> Result<Self, Error> {
-        let runtime = Handle::try_current().map_err(|_| transport::Error::Configuration)?;
+    fn new(device: Device, session: Session, kind: Cleanup) -> Result<Self, SessionError> {
+        let runtime =
+            Handle::try_current().map_err(|_| transport::TransportError::Configuration)?;
         Ok(Self {
             device,
             session: Some(session),
@@ -739,7 +745,7 @@ impl ScopeLease {
         })
     }
 
-    async fn close(&mut self) -> Result<(), Error> {
+    async fn close(&mut self) -> Result<(), SessionError> {
         let Some(session) = self.session.take() else {
             return Ok(());
         };
@@ -759,7 +765,11 @@ impl Drop for ScopeLease {
     }
 }
 
-async fn close_scope(device: &Device, session: &Session, kind: Cleanup) -> Result<(), Error> {
+async fn close_scope(
+    device: &Device,
+    session: &Session,
+    kind: Cleanup,
+) -> Result<(), SessionError> {
     let _fence = device.client.fence_on_drop(session);
     let result = device
         .client
@@ -768,7 +778,7 @@ async fn close_scope(device: &Device, session: &Session, kind: Cleanup) -> Resul
     match result {
         Ok(value) if value[kind.field()] == true => Ok(()),
         Err(error) if kind == Cleanup::Close && device.proves_absence(session, &error) => Ok(()),
-        _ => Err(Error::Cleanup),
+        _ => Err(SessionError::Cleanup),
     }
 }
 
@@ -833,7 +843,7 @@ async fn close_ready(
     device: Device,
     session: Session,
     mut recovery: Recovery,
-) -> Result<(), Error> {
+) -> Result<(), SessionError> {
     close_scope(&device, &session, recovery.close).await?;
     if recovery.close == Cleanup::Close {
         recovery.retire(&device.identity).await?;
@@ -910,7 +920,7 @@ impl ReadySession {
                         until = sent + idle;
                         delay = (sent + interval).saturating_duration_since(Instant::now());
                     }
-                    Ok(Err(transport::Error::Busy)) if Instant::now() < until => { delay = (interval / 3).max(Duration::from_micros(1)); }
+                    Ok(Err(transport::TransportError::Busy)) if Instant::now() < until => { delay = (interval / 3).max(Duration::from_micros(1)); }
                     _ => {
                         if let Some(owner) = owner.upgrade() { Self(owner).stop(LeaseState::Lost); }
                         break;
@@ -924,20 +934,20 @@ impl ReadySession {
     ///
     /// # Errors
     /// Reports inability to confirm cleanup or persist verified retirement.
-    pub async fn close(&self) -> Result<(), Error> {
+    pub async fn close(&self) -> Result<(), SessionError> {
         // Recoverable transfers and other borrowers keep the old epoch alive until they drain.
         if self.0.active()
             && self.0.recovery.close == Cleanup::Detach
             && Arc::strong_count(&self.0) != 1
         {
-            return Err(Error::Cleanup);
+            return Err(SessionError::Cleanup);
         }
         if !self.0.stop(LeaseState::Closing) {
             let state = self.0.state.load(Ordering::Acquire);
             return if state == LeaseState::Cleaned as u8 || state == LeaseState::Transferred as u8 {
                 Ok(())
             } else {
-                Err(Error::Cleanup)
+                Err(SessionError::Cleanup)
             };
         }
         // Start cleanup once even if the caller stops awaiting confirmation.
@@ -960,7 +970,7 @@ impl ReadySession {
                 result
             })
             .await
-            .map_err(|_| Error::Cleanup)?
+            .map_err(|_| SessionError::Cleanup)?
     }
 
     /// # Errors
@@ -969,10 +979,10 @@ impl ReadySession {
         &self,
         name: &str,
         params: P,
-    ) -> Result<Value, transport::Error> {
+    ) -> Result<Value, transport::TransportError> {
         self.methods().require(name)?;
         if !self.0.active() || name.starts_with("session.") {
-            return Err(transport::Error::Attachment);
+            return Err(transport::TransportError::Attachment);
         }
         self.device()
             .client
@@ -988,7 +998,7 @@ impl ReadySession {
         name: &str,
         params: P,
         guard: DispatchGuard,
-    ) -> Result<Value, transport::Error> {
+    ) -> Result<Value, transport::TransportError> {
         self.methods().require(name)?;
         if !self.0.active()
             || !name.starts_with("computer.")
@@ -996,7 +1006,7 @@ impl ReadySession {
                 method.replay_class == crate::inventory::ReplayClass::TerminalEvidence
             })
         {
-            return Err(transport::Error::NotAdmitted);
+            return Err(transport::TransportError::NotAdmitted);
         }
         self.device()
             .client
@@ -1006,11 +1016,15 @@ impl ReadySession {
 
     /// # Errors
     /// Rejects a retired lease or failed native reader attachment.
-    pub async fn reader(&self, handle: &str, kind: ReaderKind) -> Result<Reader, transport::Error> {
+    pub async fn reader(
+        &self,
+        handle: &str,
+        kind: ReaderKind,
+    ) -> Result<Reader, transport::TransportError> {
         self.methods().require(kind.open_method())?;
         self.methods().require(kind.close_method())?;
         if !self.0.active() {
-            return Err(transport::Error::Attachment);
+            return Err(transport::TransportError::Attachment);
         }
         self.device()
             .client
@@ -1027,11 +1041,11 @@ impl ReadySession {
         &self,
         handle: &str,
         kind: ReaderKind,
-    ) -> Result<Reader, transport::Error> {
+    ) -> Result<Reader, transport::TransportError> {
         self.methods().require(kind.open_method())?;
         self.methods().require(kind.close_method())?;
         if !self.0.active() {
-            return Err(transport::Error::Attachment);
+            return Err(transport::TransportError::Attachment);
         }
         self.device()
             .client
@@ -1043,9 +1057,9 @@ impl ReadySession {
     ///
     /// # Errors
     /// Reports an inactive Session, unrecognized handle or unconfirmed native cleanup.
-    pub async fn discard_reader(&self, handle: &str) -> Result<(), transport::Error> {
+    pub async fn discard_reader(&self, handle: &str) -> Result<(), transport::TransportError> {
         if !self.0.active() {
-            return Err(transport::Error::Attachment);
+            return Err(transport::TransportError::Attachment);
         }
         self.device()
             .client
@@ -1055,10 +1069,10 @@ impl ReadySession {
 
     /// # Errors
     /// Rejects a retired lease or failed native writer attachment.
-    pub async fn writer(&self, handle: &str) -> Result<Writer, transport::Error> {
+    pub async fn writer(&self, handle: &str) -> Result<Writer, transport::TransportError> {
         self.methods().require("file.open_writer")?;
         if !self.0.active() {
-            return Err(transport::Error::Attachment);
+            return Err(transport::TransportError::Attachment);
         }
         self.device()
             .client
@@ -1072,7 +1086,7 @@ impl ReadySession {
         &self,
         receipt: &Receipt,
         original: &OriginalOperation<'_>,
-    ) -> Result<(), transport::Error> {
+    ) -> Result<(), transport::TransportError> {
         let identity = self.device().identity();
         if receipt.device_id != identity.id
             || receipt.generation != identity.generation.get()
@@ -1095,7 +1109,7 @@ impl ReadySession {
     pub async fn receipt(
         &self,
         original: &OriginalOperation<'_>,
-    ) -> Result<Receipt, transport::Error> {
+    ) -> Result<Receipt, transport::TransportError> {
         let result = self.call("receipt.get", json!({"context": {"operation_id": fresh_operation()}, "operation_id": original.id})).await?;
         let receipt = Receipt::deserialize(&result["receipt"]).map_err(|_| invalid())?;
         self.verify_receipt(&receipt, original)?;
@@ -1109,20 +1123,20 @@ impl ReadySession {
     pub async fn resolve_start(
         &self,
         original: &OriginalOperation<'_>,
-    ) -> Result<Value, transport::Error> {
+    ) -> Result<Value, transport::TransportError> {
         if original.method != "process.start" {
-            return Err(transport::Error::Attachment);
+            return Err(transport::TransportError::Attachment);
         }
         let until = Instant::now() + self.device().client.deadline();
         time::timeout_at(until, self.resolve_start_until(original))
             .await
-            .unwrap_or(Err(transport::Error::Disconnected))
+            .unwrap_or(Err(transport::TransportError::Disconnected))
     }
 
     async fn resolve_start_until(
         &self,
         original: &OriginalOperation<'_>,
-    ) -> Result<Value, transport::Error> {
+    ) -> Result<Value, transport::TransportError> {
         loop {
             let resolved = self
                 .call("process.resolve_start", json!({
@@ -1135,7 +1149,7 @@ impl ReadySession {
                     let direct: Receipt =
                         serde_json::from_value(value["receipt"].clone()).map_err(|_| invalid())?;
                     self.verify_receipt(&direct, original)?;
-                    let queried = queried.map_err(|_| transport::Error::Disconnected)?;
+                    let queried = queried.map_err(|_| transport::TransportError::Disconnected)?;
                     let process = &value["process"];
                     if start_succeeded(&direct)
                         && start_succeeded(&queried)
@@ -1147,15 +1161,15 @@ impl ReadySession {
                     }
                     return Err(invalid());
                 }
-                Err(transport::Error::Remote(error))
+                Err(transport::TransportError::Remote(error))
                     if error.kind == ErrorKind::OperationInProgress =>
                 {
-                    if matches!(queried, Err(transport::Error::InvalidResponse(_))) {
+                    if matches!(queried, Err(transport::TransportError::InvalidResponse(_))) {
                         return Err(invalid());
                     }
                     time::sleep(Duration::from_millis(20)).await;
                 }
-                Err(transport::Error::Remote(error)) => {
+                Err(transport::TransportError::Remote(error)) => {
                     if let Some(evidence) = &error.receipt {
                         self.verify_receipt(evidence, original)?;
                         let terminal_failure = matches!(
@@ -1188,16 +1202,16 @@ impl ReadySession {
                                     evidence.stage == queried.stage
                                         && evidence.outcome == queried.outcome
                                 }
-                                Err(transport::Error::InvalidResponse(_)) => false,
+                                Err(transport::TransportError::InvalidResponse(_)) => false,
                                 Err(_) => true,
                             };
                         if confirmed_failure || correlated_resource {
-                            return Err(transport::Error::Remote(error));
+                            return Err(transport::TransportError::Remote(error));
                         }
                     }
-                    return Err(transport::Error::Disconnected);
+                    return Err(transport::TransportError::Disconnected);
                 }
-                Err(_) => return Err(transport::Error::Disconnected),
+                Err(_) => return Err(transport::TransportError::Disconnected),
             }
         }
     }
@@ -1219,6 +1233,6 @@ pub struct OriginalOperation<'a> {
     pub digest: Option<&'a str>,
 }
 
-pub(crate) fn invalid() -> transport::Error {
-    transport::Error::InvalidResponse(ProtocolError::Payload)
+pub(crate) fn invalid() -> transport::TransportError {
+    transport::TransportError::InvalidResponse(ProtocolError::Payload)
 }

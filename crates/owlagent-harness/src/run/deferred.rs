@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use time::Duration;
 
 use super::{
-    EnteredRun, HarnessObservation, RunIdentity, StepFacts,
+    EnteredRun, RunIdentity, RunObservation, StepFacts,
     batch::{FunctionState, reply_policy, resolved_tool, skipped},
     bindings::{LiveRun, check_running, interrupted},
     driver::{RunDriver, StepEnd, checkpoint_reason},
@@ -455,7 +455,7 @@ impl RunDriver {
             self.observed_calls
                 .extend(calls.iter().map(|call| call.key.clone()));
             self.emit(
-                HarnessObservation::DeferredCallsResumed {
+                RunObservation::DeferredCallsResumed {
                     origin_run: batch.origin_run.expect("authenticated cut supplies origin"),
                     response: response.id.clone(),
                     calls,

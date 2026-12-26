@@ -4,7 +4,7 @@ use owlagent_core::{CallKey, Message, RequestPart, ResponsePart, SafeFailure, Us
 use serde_json::{Value, json};
 
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchStream, EstablishError,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchStream, EstablishError,
     FinishReason, GenerationAdmission, Model, ModelFuture, ModelProfile, ModelProfileOverride,
     ModelStream, ModelStreamRequest, OutputRequirement, PartDelta, PartId, PartKind, PartValue,
     PreparedModelRequest, ProviderEvent, SuspensionRequirements, ToolChoice, ToolKind,
@@ -109,7 +109,7 @@ impl TestModel {
             return Err(DispatchError {
                 cause: None,
                 failure: Box::new(failure.clone()),
-                disposition: DispatchFailure::NeverStarted,
+                disposition: DispatchDisposition::NeverStarted,
             });
         }
         let mut events = Vec::new();

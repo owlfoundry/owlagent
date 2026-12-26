@@ -76,7 +76,7 @@ impl AnthropicMessages {
 
     /// Consume this adapter and derive egress from its bound transport destinations.
     #[must_use]
-    pub fn binding(self) -> crate::ModelBinding<'static> {
+    pub fn into_binding(self) -> crate::ModelBinding<'static> {
         let egress = self.model.egress();
         crate::ModelBinding::new(Arc::new(self), egress)
     }

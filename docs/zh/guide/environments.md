@@ -5,19 +5,19 @@ description: 在 OwlAgent 运行中绑定 Direct Local、Envd、Docker 或 E2B�
 
 # 执行环境
 
-读取两个目录下同名的 `notes.txt`，无需开放 Shell。基础版本已含 Direct Local。先创建下例中的两个目录，写入内容不同的同名文件，并为智能体注册 `EnvironmentTools::default()`。宿主为两个挂载分别提供 `Arc<EnvironmentAuthority>`。
+读取两个目录下同名的 `notes.txt`，无需开放 Shell。基础版本已含 Direct Local。先创建下例中的两个目录，写入内容不同的同名文件，并为智能体注册 `EnvironmentCapability::default()`。宿主为两个挂载分别提供 `Arc<EnvironmentAuthority>`。
 
 ## 先选择挂载
 
 ```rust
 use owlagent::harness::environment::{
     EnvironmentAuthority, EnvironmentBinding, EnvironmentMount,
-    EnvironmentSource, MountCatalog, direct_local::DirectLocal,
+    EnvironmentSource, MountCatalog, direct_local::LocalEnvironmentSource,
 };
 use std::sync::Arc;
 
 fn local(alias: &str, root: &str, grant: Arc<EnvironmentAuthority>) -> EnvironmentMount {
-    let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+    let source = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
     EnvironmentMount {
         alias: alias.into(), working_directory: None,
@@ -36,7 +36,7 @@ let mounts = MountCatalog::new([
     local("draft", "/srv/draft", draft_grant),
     local("review", "/srv/review", review_grant),
 ], Some("draft"))?;
-let (bindings, controller) = bindings.with_environment(mounts);
+let (bindings, controller) = bindings.bind_mounts(mounts);
 ```
 
 调用 `file_read` 时，`{"path":"notes.txt"}` 读取 `draft` 中的文件，`{"alias":"review","path":"notes.txt"}` 读取 `review` 中的文件。只有一个挂载时会自动选中它。多个挂载未设默认项时，省略别名会失败。别名不存在时，即使其他挂载里有同名文件，也不会改读其他位置。
@@ -86,11 +86,11 @@ let bindings = bindings.with_request_context(context);
 
 ## 选择执行源
 
-| 执行源       | 统一入口的 feature | 宿主绑定                                                                                                          |
-| ------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| Direct Local | 基础能力           | 现有本地根目录、工作目录和可选的受支持 Shell；`DirectLocal::new(root, cwd, None)` 可用于不启用 Shell 的文件测试。 |
-| Envd         | `envd-client`      | EIP v1 端点、已获授权的 Session 和有明确范围的执行挂载。                                                          |
-| Docker       | `docker`           | 选定的端点和固定的现有容器。                                                                                      |
-| E2B          | `e2b`              | 帐号和固定的现有沙箱。                                                                                            |
+| 执行源       | 统一入口的 feature | 宿主绑定                                                                                                                     |
+| ------------ | ------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Direct Local | 基础能力           | 现有本地根目录、工作目录和可选的受支持 Shell；`LocalEnvironmentSource::new(root, cwd, None)` 可用于不启用 Shell 的文件测试。 |
+| Envd         | `envd-client`      | EIP v1 端点、已获授权的 Session 和有明确范围的执行挂载。                                                                     |
+| Docker       | `docker`           | 选定的端点和固定的现有容器。                                                                                                 |
+| E2B          | `e2b`              | 帐号和固定的现有沙箱。                                                                                                       |
 
 下一步：[经 Envd 连接浏览器](./browser-and-realtime)。

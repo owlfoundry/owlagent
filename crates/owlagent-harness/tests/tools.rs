@@ -8,8 +8,8 @@ use owlagent_core::{
     OutputSettlement, RequestPart, RetryHint, SafeFailure, validate_batch_for_request,
 };
 use owlagent_harness::{
-    Agent, AgentBuilder, HarnessRunResult, RunInput,
-    composition::{ModelCostPolicy, OutputCandidate, OutputContract, OutputSchema},
+    Agent, AgentBuilder, RunInput, RunResult,
+    composition::{OutputCandidate, OutputContract, OutputSchema},
     run::{RunDisposition, RunOverrides},
     testing::{TestExecution, TestHost},
     tools::{PermissionMode, Tool, ToolDeclaration, ToolGroup},
@@ -179,12 +179,12 @@ fn trace_fixture() -> (
 fn builder() -> AgentBuilder<(), String> {
     AgentBuilder::new("tool-conformance")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
 }
 
 fn counting_tool(d: ToolDeclaration, calls: &Arc<AtomicUsize>, decode: bool) -> Tool<()> {
     let calls = calls.clone();
-    Tool::standalone(
+    Tool::raw_standalone(
         d,
         move |value| {
             if decode {
@@ -206,13 +206,13 @@ fn model(turns: impl IntoIterator<Item = Vec<Step>>) -> Arc<ScriptedModel> {
     Arc::new(ScriptedModel::from_steps(turns))
 }
 
-async fn run(agent: &Agent<(), String>, host: &TestHost) -> HarnessRunResult<String> {
+async fn run(agent: &Agent<(), String>, host: &TestHost) -> RunResult<String> {
     Box::pin(agent.run(input()).host(host.bindings().0))
         .await
         .unwrap()
 }
 
-fn reply_group(result: &HarnessRunResult<String>, index: usize) -> Vec<RequestPart> {
+fn reply_group(result: &RunResult<String>, index: usize) -> Vec<RequestPart> {
     let mut index = index;
     let terminal = result.checkpoint.latest_candidate().unwrap();
     let history = &terminal.state().history;
@@ -514,7 +514,7 @@ impl owlagent_harness::capability::Capability for RotatingTools {
         &'a self,
         context: owlagent_harness::run::AgentContext<'a>,
         step: &'a owlagent_harness::run::StepFacts,
-    ) -> owlagent_model::ModelFuture<'a, Result<Vec<owlagent_harness::tools::Toolset>, SafeFailure>>
+    ) -> owlagent_core::BoxFuture<'a, Result<Vec<owlagent_harness::tools::Toolset>, SafeFailure>>
     {
         assert_eq!(context.owner(), &self.id);
         assert!(context.deps::<()>().is_none());

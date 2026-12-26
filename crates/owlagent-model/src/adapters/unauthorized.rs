@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    DispatchError, DispatchFailure,
+    DispatchDisposition, DispatchError,
     oauth::{OAuthError, RecoveryTicket},
 };
 
@@ -57,11 +57,11 @@ impl Unauthorized {
             let mut error = DispatchError {
                 cause: None,
                 failure: Box::new(OAuthError::Reauthenticate.into()),
-                disposition: DispatchFailure::NeverStarted,
+                disposition: DispatchDisposition::NeverStarted,
             };
             if self.replayable_body && attempt.can_recover() {
                 attempt.record(self.ticket);
-                error.disposition = DispatchFailure::ReplayableNeverStarted;
+                error.disposition = DispatchDisposition::ReplayableNeverStarted;
             }
             return error;
         }

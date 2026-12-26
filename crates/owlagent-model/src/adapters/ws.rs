@@ -25,7 +25,7 @@ use tokio_tungstenite::{
 use super::endpoint::{BoundEndpoint, IoScope, address_denied, is_address_denied};
 use super::http::{ReadFailure, after_send, before_send, extract_http_cause, transport_cause};
 use crate::{
-    CancellationToken, DispatchError, DispatchFailure, DispatchRequest, PrimaryFailureCause,
+    CancellationToken, DispatchDisposition, DispatchError, DispatchRequest, PrimaryFailureCause,
     PrimaryFailureKind, projection::projection_failure, stream::protocol,
 };
 
@@ -263,9 +263,9 @@ pub(super) async fn upgrade_socket(
             cause: Some(extract_http_cause(status, None)),
             failure: Box::new(crate::oauth::OAuthError::Reauthenticate.into()),
             disposition: if replayable {
-                DispatchFailure::ReplayableNeverStarted
+                DispatchDisposition::ReplayableNeverStarted
             } else {
-                DispatchFailure::NeverStarted
+                DispatchDisposition::NeverStarted
             },
         });
     }
@@ -293,7 +293,7 @@ fn handshake_unavailable() -> DispatchError {
     DispatchError {
         cause: None,
         failure: Box::new(protocol("provider_websocket_unavailable")),
-        disposition: DispatchFailure::ReplayableUnavailable,
+        disposition: DispatchDisposition::ReplayableUnavailable,
     }
 }
 

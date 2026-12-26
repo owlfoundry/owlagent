@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use owlagent_core::Usage;
 use owlagent_harness::{
-    run::{HarnessRunResult, PublicCallRoute, RunDisposition},
+    run::{PublicCallRoute, RunDisposition, RunResult},
     tools::{DeferredRequest, DeferredRequestKind},
     usage::UsageDisplay,
 };
@@ -12,9 +12,9 @@ use crate::wire::{
     BaseEvent, Event, Interrupt, NonNullJson, RunFinishedOutcome, TokenCount, TokenUsage,
 };
 
-use super::{Batch, Error, HarnessAguiStreamObserver, ScopedCall, Source, ordered_children};
+use super::{AguiObserver, Batch, Error, ScopedCall, Source, ordered_children};
 
-impl HarnessAguiStreamObserver {
+impl AguiObserver {
     pub(super) fn usage(
         &mut self,
         source: &Source<'_>,
@@ -123,7 +123,7 @@ impl HarnessAguiStreamObserver {
     pub(super) fn terminal<O>(
         &mut self,
         source: &Source<'_>,
-        result: &HarnessRunResult<O>,
+        result: &RunResult<O>,
         batch: &mut Batch,
     ) -> Result<(), Error> {
         let usage = self.terminal_usage()?;

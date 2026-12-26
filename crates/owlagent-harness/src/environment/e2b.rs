@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_core::BoxFuture;
+use owlagent_model::CancellationToken;
 use reqwest::{
     Client, RequestBuilder, Response, StatusCode, Url,
     header::{self, HeaderValue},
@@ -168,7 +169,7 @@ impl EnvironmentSource for E2bEnvironmentSource {
         &self,
         restored: Option<PortableState>,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
         Box::pin(async move {
             if restored.is_some() {
                 return Err(Error::State);
@@ -185,7 +186,7 @@ impl EnvironmentConnector for E2bEnvironmentSource {
     fn open(
         self: Box<Self>,
         cancel: CancellationToken,
-    ) -> ModelFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
+    ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);

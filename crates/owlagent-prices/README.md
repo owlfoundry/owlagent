@@ -36,7 +36,7 @@ artifact. Open without network access, then refresh at a Host-selected boundary:
 use std::path::PathBuf;
 use owlagent_prices::PriceCache;
 
-let cache = PriceCache::github()
+let cache = PriceCache::builder()
     .disk(PathBuf::from("prices.cache"))
     .open()
     .await?;

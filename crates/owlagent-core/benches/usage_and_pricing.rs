@@ -29,7 +29,7 @@ fn measure<T>(
 
 use owlagent_core::{
     ContextBreakdown, ContextGroup, ContextOccurrence, ContextTextKind, CurrencyCode,
-    DimensionTariff, ModalityUsage, ModelCostInput, ModelCostQuote, PricingBand, PricingCatalog,
+    DimensionTariff, HostTariffCatalog, ModalityUsage, ModelCostInput, ModelCostQuote, PricingBand,
     PricingMatcher, PricingRuleFamily, PricingTier, ProviderOrigin, RawUsageReport,
     SubsetInclusion, Usage,
     UsageCounter::{self, CacheRead, CacheWrite, InputAudio, InputOther},
@@ -94,7 +94,7 @@ fn measure_accounting() {
     });
     let rate = DimensionTariff::Rate("0.05".parse().unwrap());
     let included = DimensionTariff::Included;
-    let catalog = PricingCatalog::new(
+    let catalog = HostTariffCatalog::new(
         "bench".into(),
         vec![PricingRuleFamily {
             matcher: PricingMatcher {

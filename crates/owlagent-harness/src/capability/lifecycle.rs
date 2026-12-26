@@ -1,7 +1,7 @@
 use std::{any::Any, collections::BTreeSet, sync::Arc};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::ModelFuture;
 use serde::{Deserialize, Serialize};
 
 use super::{PostRunParticipant, StateCodec, state::FrozenCodec};
@@ -55,7 +55,7 @@ pub enum BrowserRequirement {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct CapabilityRequirements {
-    pub dependencies: bool,
+    pub agent_deps: bool,
     pub host_input: ResourceRequirement,
     pub state_store: ResourceRequirement,
     pub object_store: ResourceRequirement,
@@ -70,7 +70,7 @@ pub struct CapabilityRequirements {
 impl Default for CapabilityRequirements {
     fn default() -> Self {
         Self {
-            dependencies: false,
+            agent_deps: false,
             host_input: ResourceRequirement::Unused,
             state_store: ResourceRequirement::Unused,
             object_store: ResourceRequirement::Unused,
@@ -158,7 +158,7 @@ pub trait Capability: Send + Sync {
     fn on_run_enter<'a>(
         &'a self,
         _context: AgentContext<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -168,7 +168,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _disposition: &'a RunDisposition,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -183,7 +183,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<crate::tools::Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<crate::tools::Toolset>, SafeFailure>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
@@ -192,7 +192,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::StepFacts,
-    ) -> ModelFuture<'a, Result<crate::run::ContextContribution, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<crate::run::ContextContribution, SafeFailure>> {
         Box::pin(std::future::ready(Ok(
             crate::run::ContextContribution::default(),
         )))
@@ -202,7 +202,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::StepFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -210,7 +210,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::StepFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -218,7 +218,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::AttemptFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -226,7 +226,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::AttemptFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -234,7 +234,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::ModelRequestFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -242,7 +242,7 @@ pub trait Capability: Send + Sync {
         &'a self,
         _context: AgentContext<'a>,
         _facts: &'a crate::run::ModelResponseFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(Ok(())))
     }
 }

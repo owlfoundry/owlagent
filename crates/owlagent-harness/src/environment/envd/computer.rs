@@ -23,7 +23,7 @@ use owlagent_envd_client::{
     esf1::MAX_PAYLOAD,
     protocol::{Effect, Receipt, ReceiptOutcome, ReceiptStage, SessionId},
     session::{DeviceIdentity, OriginalOperation, ReadySession, fresh_operation},
-    transport::{DispatchGuard, Error, Reader, ReaderKind},
+    transport::{DispatchGuard, Reader, ReaderKind, TransportError as Error},
 };
 
 fn default_scroll_units() -> Vec<ScrollUnit> {
@@ -758,7 +758,7 @@ mod screen {
             ScreenStream,
         },
     };
-    use owlagent_model::ModelFuture;
+    use owlagent_core::BoxFuture;
     use serde_json::json;
 
     impl Execution {
@@ -815,7 +815,7 @@ mod screen {
         fn next(
             &mut self,
             cancel: CancellationToken,
-        ) -> ModelFuture<'_, Result<Option<DesktopFrame>>> {
+        ) -> BoxFuture<'_, Result<Option<DesktopFrame>>> {
             Box::pin(async move {
                 let reader = self.reader.as_mut().ok_or(EnvironmentError::Stale)?;
                 let frame = tokio::select! {
@@ -846,7 +846,7 @@ mod screen {
             })
         }
 
-        fn close(&mut self) -> ModelFuture<'_, Result<()>> {
+        fn close(&mut self) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
                 if let Some(reader) = self.reader.take() {
                     reader.close(&fresh_operation()).await.map_err(|error| {

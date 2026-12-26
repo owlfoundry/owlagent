@@ -1,7 +1,8 @@
 use std::{sync::Arc, time::Instant};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{CallReply, Content, ExecutionId, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -10,7 +11,7 @@ use crate::{checkpoint::EffectFrontier, run::RunIdentity};
 
 /// Immutable invocation identity, known before the runtime is contacted.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Admission {
+pub struct AdmissionRequest {
     pub key: AdmissionKey,
     pub origin: RunIdentity,
     pub policy: OrderingPolicy,
@@ -20,7 +21,7 @@ pub struct Admission {
 /// A durable external request, not an owned invocation or a completion dependency.
 #[derive(Clone)]
 pub struct ExternalAdmission {
-    pub admission: Admission,
+    pub admission: AdmissionRequest,
     pub expires_at: OffsetDateTime,
     pub(crate) contract: ExternalContract,
     pub(crate) max_result_bytes: usize,
@@ -210,12 +211,12 @@ impl ExecutionLease {
 /// The accepted owner consumes this scope once. It cannot dispatch until the driver sends an
 /// activation after the exact cut. Dropping a start signal causes cleanup, not a target call.
 pub struct OwnedInvocation {
-    start: Box<dyn FnOnce(Arc<ExecutionLease>) -> ModelFuture<'static, EffectEvidence> + Send>,
+    start: Box<dyn FnOnce(Arc<ExecutionLease>) -> BoxFuture<'static, EffectEvidence> + Send>,
 }
 
 impl OwnedInvocation {
     pub(crate) fn new(
-        start: impl FnOnce(Arc<ExecutionLease>) -> ModelFuture<'static, EffectEvidence> + Send + 'static,
+        start: impl FnOnce(Arc<ExecutionLease>) -> BoxFuture<'static, EffectEvidence> + Send + 'static,
     ) -> Self {
         Self {
             start: Box::new(start),
@@ -224,7 +225,7 @@ impl OwnedInvocation {
 
     /// Poll until owner cleanup has settled. The runtime must still check its exact lease when
     /// publishing completion to its record. Lease loss cannot turn uncertainty into refusal.
-    pub fn execute(self, lease: Arc<ExecutionLease>) -> ModelFuture<'static, EffectEvidence> {
+    pub fn execute(self, lease: Arc<ExecutionLease>) -> BoxFuture<'static, EffectEvidence> {
         (self.start)(lease)
     }
 }
@@ -248,7 +249,7 @@ pub trait ToolExecutionRuntime: Send + Sync {
     fn admit_external<'a>(
         &'a self,
         _admission: &'a ExternalAdmission,
-    ) -> ModelFuture<'a, AdmissionStatus> {
+    ) -> BoxFuture<'a, AdmissionStatus> {
         Box::pin(async { AdmissionStatus::Refused })
     }
 
@@ -256,8 +257,8 @@ pub trait ToolExecutionRuntime: Send + Sync {
     fn reconcile_external<'a>(
         &'a self,
         _caller: &'a RunIdentity,
-        _admission: &'a Admission,
-    ) -> ModelFuture<'a, Result<AdmissionStatus, SafeFailure>> {
+        _admission: &'a AdmissionRequest,
+    ) -> BoxFuture<'a, Result<AdmissionStatus, SafeFailure>> {
         Box::pin(async { Ok(AdmissionStatus::Unknown) })
     }
 
@@ -266,40 +267,40 @@ pub trait ToolExecutionRuntime: Send + Sync {
     /// record or original owner can still account for the invocation and settle cleanup.
     fn admit<'a>(
         &'a self,
-        admission: &'a Admission,
+        admission: &'a AdmissionRequest,
         invocation: OwnedInvocation,
-    ) -> ModelFuture<'a, AdmissionDecision>;
+    ) -> BoxFuture<'a, AdmissionDecision>;
     /// Resolve the same admission key and immutable target without invoking it again.
     fn reconcile<'a>(
         &'a self,
         caller: &'a RunIdentity,
-        admission: &'a Admission,
-    ) -> ModelFuture<'a, Result<AdmissionStatus, SafeFailure>>;
+        admission: &'a AdmissionRequest,
+    ) -> BoxFuture<'a, Result<AdmissionStatus, SafeFailure>>;
     fn inspect<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>>;
     /// Observe only; reaching the observation deadline does not cancel the execution.
     fn wait<'a>(
         &'a self,
         control: &'a ExecutionControl,
         deadline: Instant,
-    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>>;
     fn result<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<RetainedResult, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<RetainedResult, SafeFailure>>;
     fn cancel<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>>;
     /// Linearize release against ready publication on the same execution record. Repeated
     /// authorized calls return the original decision: a ready reply or the same immutable
     /// receipt, even once `result` can return a later completion.
     fn release_or_result<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<Foreground, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<Foreground, SafeFailure>>;
     /// Seal admission once, then drain or transfer resources. Not a per-Run lifecycle hook.
-    fn close(&self, deadline: Instant) -> ModelFuture<'_, CloseStatus>;
+    fn close(&self, deadline: Instant) -> BoxFuture<'_, CloseStatus>;
 }

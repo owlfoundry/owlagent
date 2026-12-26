@@ -233,14 +233,14 @@ impl ProviderSuspension {
 
 /// Request-local provider metadata. Absent fields leave previously observed values intact.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Metadata {
+pub struct ProviderMetadataUpdate {
     pub served_id: Option<String>,
     pub provider_response_id: Option<String>,
     #[serde(default, skip_serializing_if = "PriceContext::is_empty")]
     pub price_context: PriceContext,
 }
 
-impl Metadata {
+impl ProviderMetadataUpdate {
     #[must_use]
     pub fn service_tier(&self) -> Option<&str> {
         self.price_context.service_tier()
@@ -265,7 +265,7 @@ pub enum ModelStreamEvent<S = ()> {
     Usage(UsageUpdate),
     /// Report a wire frame's metadata and usage together before its content events.
     Metadata {
-        update: Metadata,
+        update: ProviderMetadataUpdate,
         usage: Option<Box<UsageUpdate>>,
         /// Native effects already observed in this frame, carried into the accounting guard.
         #[serde(skip)]
@@ -296,7 +296,7 @@ pub enum ProviderEvent {
     },
     Usage(UsageUpdate),
     Metadata {
-        update: Metadata,
+        update: ProviderMetadataUpdate,
         usage: Option<Box<UsageUpdate>>,
         native_effects: Vec<NativeEffectEvidence>,
     },

@@ -18,7 +18,7 @@ use crate::environment::{
 use owlagent_envd_client::{
     protocol::{ReceiptOutcome, ReceiptStage},
     session::{OriginalOperation, ReadySession, fresh_operation},
-    transport::{Error, ReaderKind},
+    transport::{ReaderKind, TransportError as Error},
 };
 
 const WALK_PAGES: usize = 4096;

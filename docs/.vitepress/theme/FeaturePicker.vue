@@ -39,7 +39,7 @@ const features = computed(() => {
 const toml = computed(() => {
   const names = features.value.map(name => `"${name}"`).join(", ");
   const options = names ? `, features = [${names}]` : "";
-  return `[dependencies]\nowlagent = { version = "0.1", default-features = false${options} }`;
+  return `[dependencies]\nowlagent = { version = "0.2", default-features = false${options} }`;
 });
 
 function fullExample() {

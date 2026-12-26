@@ -9,18 +9,18 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use owlagent_harness::{
     capability::Capability,
     mcp::{
-        Answer, AnswerKind, ContextualMcp, Elicitation, InteractionHost, InteractionScope,
-        McpBinding, McpHost, McpIdentity, McpRunInput, McpToolPolicy, McpTransport, McpUse,
+        Answer, AnswerKind, Elicitation, InteractionHost, InteractionScope, McpBinding,
+        McpCapability, McpHost, McpIdentity, McpRunInput, McpToolPolicy, McpTransport, McpUse,
         StdioBinding,
     },
     run::{ContextRetention, RequestContext, RunIdentity, SkillRef, SkillRevision, SkillSelection},
     schema::{SchemaCompiler, SchemaValidator},
 };
-use owlagent_model::ModelFuture;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -84,7 +84,7 @@ impl McpHost for Host {
         &'a self,
         _: &'a RunIdentity,
         _: &'a str,
-    ) -> ModelFuture<'a, Result<McpBinding, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<McpBinding, SafeFailure>> {
         Box::pin(async move {
             Ok(McpBinding {
                 account: "account".into(),
@@ -142,7 +142,7 @@ impl InteractionHost for Host {
         &'a self,
         _: &'a InteractionScope,
         prompts: &'a [Elicitation],
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             self.offered
                 .lock()
@@ -156,7 +156,7 @@ impl InteractionHost for Host {
         &'a self,
         _: &'a InteractionScope,
         keys: &'a [&'a str],
-    ) -> ModelFuture<'a, Result<Vec<Answer>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Answer>, SafeFailure>> {
         Box::pin(async move {
             let key = match keys {
                 ["confirm", "second"] => "confirm",
@@ -216,7 +216,7 @@ fn subprocess_host(
 )]
 async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_skills() {
     let executable = fixture_python();
-    let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
+    let capability = Arc::new(McpCapability::new("fixture", "local").unwrap());
     let agent = builder()
         .capability_arc(capability.clone())
         .build()
@@ -236,7 +236,7 @@ async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_ski
         let bindings = host
             .bindings()
             .0
-            .with_input(capability.id().clone(), McpRunInput(server.clone()))
+            .with_erased_capability_input(capability.id().clone(), McpRunInput(server.clone()))
             .with_request_context(RequestContext {
                 selected_skills: selected.then(|| vec![server.selection()]),
                 ..Default::default()
@@ -334,7 +334,7 @@ async fn stdio_discloses_only_assistant_content_before_history_and_model_project
     use owlagent_core::{CallDisposition, Content, RequestPart};
 
     let python = fixture_python();
-    let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
+    let capability = Arc::new(McpCapability::new("fixture", "local").unwrap());
     #[cfg(feature = "otel")]
     let (_provider, spans, config) = super::trace_fixture();
     let agent = builder().capability_arc(capability.clone());
@@ -350,14 +350,14 @@ async fn stdio_discloses_only_assistant_content_before_history_and_model_project
         let bindings = host
             .bindings()
             .0
-            .with_input(capability.id().clone(), McpRunInput(server));
+            .with_erased_capability_input(capability.id().clone(), McpRunInput(server));
         let mut stream = agent.run(input()).host(bindings).stream();
         let result = loop {
             match stream.next().await.expect("terminal public event") {
-                owlagent_harness::run::HarnessRunEvent::Observation { observation, .. } => {
+                owlagent_harness::run::RunEvent::Observation { observation, .. } => {
                     assert!(!format!("{observation:?}").contains("hidden-"));
                 }
-                owlagent_harness::run::HarnessRunEvent::Result(event) => break event.result,
+                owlagent_harness::run::RunEvent::Result(event) => break event.result,
             }
         };
         #[cfg(feature = "otel")]
@@ -439,7 +439,7 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
     let calls = Arc::new(AtomicUsize::new(0));
     let mut child = ToolDeclaration::new("local_child", json!({"type":"object"}));
     child.codeact = CodeActToolPolicy::Inline;
-    let capability = Arc::new(ContextualMcp::new("fixture", "local").unwrap());
+    let capability = Arc::new(McpCapability::new("fixture", "local").unwrap());
     let agent = builder()
         .capability_arc(capability.clone())
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
@@ -451,7 +451,7 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
     let bindings = host
         .bindings()
         .0
-        .with_input(capability.id().clone(), McpRunInput(server))
+        .with_erased_capability_input(capability.id().clone(), McpRunInput(server))
         .with_codeact_runtime(Arc::new(Runtime::default()));
     let result = Box::pin(agent.run(input()).host(bindings)).await.unwrap();
     assert_eq!(result.output.as_deref(), Some("done"));

@@ -7,8 +7,8 @@ use owlagent_core::{
 use serde_json::Value;
 
 use crate::{
-    FinishReason, Metadata, PartDelta, PartId, PartKind, PartValue, ProviderEvent, normalize_usage,
-    stream::protocol,
+    FinishReason, PartDelta, PartId, PartKind, PartValue, ProviderEvent, ProviderMetadataUpdate,
+    normalize_usage, stream::protocol,
 };
 
 pub(super) type Events = VecDeque<ProviderEvent>;
@@ -81,7 +81,7 @@ impl EventState {
             self.response_id.get_or_insert_with(|| id.to_owned());
         }
         self.position = self.position.checked_add(1).ok_or_else(invalid)?;
-        let update = Metadata {
+        let update = ProviderMetadataUpdate {
             served_id: optional_str(value, "model")?.map(str::to_owned),
             provider_response_id: id.map(str::to_owned),
             price_context: super::super::generate::price_context(
@@ -99,7 +99,7 @@ impl EventState {
                 &usage_report(&value["usage"], chat)?,
             )))
         };
-        if update != Metadata::default() || usage.is_some() {
+        if update != ProviderMetadataUpdate::default() || usage.is_some() {
             events.push_back(ProviderEvent::Metadata {
                 update,
                 usage,

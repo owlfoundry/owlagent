@@ -17,22 +17,22 @@ telemetry exporter can fail while accounting continues.
 
 ## Process-local Run stream
 
-`HarnessRunStream` serves one logical Run and one consumer. A collecting caller drains the same
+`RunStream` serves one logical Run and one consumer. A collecting caller drains the same
 stream. The Harness validates each public observation and records its Thread, Run, production
 sequence and occurrence time. Delivery follows production order, including across interrupted
 attempts. The Host owns durable journals, cursors and fan-out.
 
-| Observation             | Meaning                                                                    |
-| ----------------------- | -------------------------------------------------------------------------- |
-| `run_started`           | Preparation succeeded, including a Run with zero requests                  |
-| `model_request`         | Request progress and actual transport, such as HTTP or WebSocket           |
-| Model and tool events   | Parts and deltas, acceptance or rejection, calls, returns and pending work |
-| `recovery`              | Scheduled retry with attempt, limit, delay and optional reason             |
-| `delegation`            | Child Run identity and start, completion, failure or cancellation          |
-| `context`               | Memory delivery, compaction or Environment topology changes                |
-| `usage_report`          | Bounded changes for display after direct accounting                        |
-| Transient observations  | Tool progress, desktop overlays and browser control waits                  |
-| `HarnessRunResultEvent` | Classified local outcome after required cleanup attempts                   |
+| Observation            | Meaning                                                                    |
+| ---------------------- | -------------------------------------------------------------------------- |
+| `run_started`          | Preparation succeeded, including a Run with zero requests                  |
+| `model_request`        | Request progress and actual transport, such as HTTP or WebSocket           |
+| Model and tool events  | Parts and deltas, acceptance or rejection, calls, returns and pending work |
+| `recovery`             | Scheduled retry with attempt, limit, delay and optional reason             |
+| `delegation`           | Child Run identity and start, completion, failure or cancellation          |
+| `context`              | Memory delivery, compaction or Environment topology changes                |
+| `usage_report`         | Bounded changes for display after direct accounting                        |
+| Transient observations | Tool progress, desktop overlays and browser control waits                  |
+| `RunResultEvent`       | Classified local outcome after required cleanup attempts                   |
 
 Use one increasing root sequence for ordered observations, assigning a root position to each
 forwarded inline child item. Preserve the child's own `(thread_id, run_id, sequence)` separately.
@@ -56,7 +56,7 @@ classification distinct from system failure when projecting the [public display]
 ### Terminal delivery
 
 After cause classification and all required cleanup attempts, a drained stream emits exactly
-one `HarnessRunResultEvent`. Its disposition is `completed`, `suspended`, `failed` or
+one `RunResultEvent`. Its disposition is `completed`, `suspended`, `failed` or
 `cancelled`. Preserve the primary cause, cleanup issues, outstanding owners and uncertain
 effects. A required cleanup failure changes otherwise clean completion or suspension to `failed`;
 a cancelled Run remains `cancelled`. Transferred work can still be active at this boundary.
@@ -68,8 +68,10 @@ Treat that sequence as truncated. Later Host delivery errors cannot create anoth
 ## Generation admission
 
 Every new generation goes through one admission boundary before provider dispatch. Apply the
-current route, disclosure, usage and capacity limits. Call `RunBindings.model_call_check` when
-bound. A missing required check fails binding; optional absence leaves local limits in force.
+current route, disclosure, usage and capacity limits. Call the `GenerationAdmission` supplied
+with `RunBindings::with_generation_admission` when bound. `require_generation_admission` in
+`ModelRequirements` or `HostConfiguration` makes its absence a binding failure; otherwise
+local limits remain in force.
 A Host check can authorize directly or return a `RequestBudget` reservation for this generation.
 
 ```mermaid
@@ -103,7 +105,7 @@ Apply the [model admission rules](04-models-providers-and-output.md#generation-a
 
 - A primary request, output retry or driver recovery starts a new generation. Each fallback
   candidate and each effective exact repair, including a 400 item-count overlay trim, gets a
-  fresh `call_id`, `ModelCallCheck` and budget even within one `ModelAttempt`.
+  fresh `call_id`, `GenerationAdmission` and budget even within one `ModelAttempt`.
 - A credential refresh is not a generation. An eligible authentication replay, transport retry
   or handshake fallback retains the original admission only under current authority and proof
   that generation never began. If it may have begun, reconcile the original request rather than
@@ -197,7 +199,7 @@ before admission; accounting identities and observed counts are required evidenc
 A bound Host reporter receives new or changed contributions before their display delivery.
 `UsageDeltaReporter` is preferred when both interfaces are available. It receives a scope, the
 exclusive `after_sequence` and changed records through the inclusive `scope.sequence`.
-`UsageReporter` instead receives a detached complete `UsageSnapshot`. Without an optional
+`UsageSnapshotReporter` instead receives a detached complete `UsageSnapshot`. Without an optional
 reporter, the Harness still accounts locally; missing required reporting fails binding.
 
 ### Acknowledgement
@@ -250,9 +252,9 @@ bindings. The Host owns the current writer fence and durable acknowledgement evi
   Verify the exact predecessor and fence the prior writer before admitting changes. A provider
   suspension requires this mode; reject missing or incompatible continuity before dispatch with
   `usage_resume_required`.
-- `HarnessRunResult.usage` and `usage_records` cover local work. For a generation continued
-  across Runs, keep its full cumulative record in the ledger. Display only this Run's increment
-  over the verified entry baseline. Omit an indeterminate difference rather than recounting an
+- `result.usage` reports the increment for this Run. `result.usage_snapshot.records` contains
+  cumulative ledger records, including the full record of a generation continued across Runs.
+  Use the increment for per-Run totals; summing snapshots would count earlier work again. Omit an indeterminate difference rather than recounting an
   earlier Run or publishing a negative count. If a resumed provider reports a served model that
   conflicts with the published attribution, retain the new evidence as an accounting gap and
   fail the generation without repricing the original record.
@@ -280,7 +282,7 @@ adds missing context keys without overwriting provider observations.
 
 ### Exact Host tariffs
 
-`PricingCatalog` matches exactly one provider/model/route family active at request start.
+`HostTariffCatalog` matches exactly one provider/model/route family active at request start.
 A rule's start is inclusive and its end exclusive. Use an exact served tier, treating OpenAI
 `fast` as `priority`. Only absent, `default`, `standard` or `on_demand` can fall back to the
 untiered rule. Within a tier, use the smallest eligible inclusive input ceiling.
@@ -288,7 +290,7 @@ untiered rule. Within a tier, use the smallest eligible inclusive input ceiling.
 Partition inclusive counts once. Separately priced modality and cache or reasoning axes
 require the intersection or an explicit tariff covering it. Compute exact decimal amounts
 with the rule's divisor and rounding policy. Keep currencies separate. Exact rules can
-price total cache writes. A `PricingCatalog` band with any explicit `CacheWrite5m` or
+price total cache writes. A `HostTariffCatalog` band with any explicit `CacheWrite5m` or
 `CacheWrite1h` tariff declines with `UnpricedUsage`; `PriceOverlay::set` rejects such bands.
 Use `genai-prices` estimates or a `VersionedCustom` policy for retention-specific rates.
 
@@ -311,8 +313,8 @@ can use Gemini Developer API rates, without forwarding the Vertex tier as a Deve
 label. An exact whole-key `PriceOverlay` takes precedence using the original provider and
 model; an empty override masks the key.
 
-With `refresh`, `PriceCache::github()` selects the raw GitHub v3 feed, a one-hour freshness
-window and a one-minute failure backoff. The Host calls refresh or explicitly runs a
+With `refresh`, `PriceCache::builder()` selects `DEFAULT_SOURCE_URL`, the raw GitHub v3 feed,
+with a one-hour freshness window and a one-minute failure backoff. The Host calls refresh or explicitly runs a
 cancellable timer. Readers obtain one immutable snapshot without I/O. Concurrent due checks
 share one HTTP request. A valid same-source HTTP 304 renews freshness without changing the
 revision; a valid HTTP 200 replaces the source as a unit. Fetch, validation and disk errors

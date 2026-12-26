@@ -14,6 +14,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use owlagent::BoxFuture;
 use owlagent::{
     core::{
         BytesValue, CallDisposition, CanonicalHistory, Content, InputId, InputKey, InputSource,
@@ -21,7 +22,7 @@ use owlagent::{
         SafeFailure, ToolReturnPart, Usage, UsageUpdate, UsageUpdateMode,
     },
     harness::{
-        Agent, AgentBuilder, HarnessRunEvent, RunInput,
+        Agent, AgentBuilder, RunEvent, RunInput,
         capability::{
             MemoryAccess, ObjectStoreCapability,
             file_memory::{FileMemoryCapability, FileMemoryMount, FileMemoryMounts},
@@ -31,7 +32,7 @@ use owlagent::{
         composition::ModelCostPolicy,
         environment::{
             EnvironmentBinding, EnvironmentMount, EnvironmentSource, MountCatalog,
-            direct_local::DirectLocal,
+            direct_local::LocalEnvironmentSource,
         },
         otel::{
             OtelConfig, TraceLevel,
@@ -46,7 +47,7 @@ use owlagent::{
         tools::{ObjectExport, ObjectRefTools},
     },
     model::{
-        CancellationToken, FinishReason, ModelFuture, PartKind, PartValue, ProviderEvent, Support,
+        CancellationToken, FinishReason, PartKind, PartValue, ProviderEvent, Support,
         testing::{ScriptedModel, Step, fixture_profile},
     },
     prices,
@@ -59,7 +60,7 @@ use owlagent::{
         reference::{InMemoryFileStore, InMemoryObjectStore},
     },
     stream_protocol::{
-        AguiEventProcessor, HarnessAguiStreamObserver,
+        AguiEventProcessor, AguiObserver,
         correlation::CallAssociation,
         display::{
             ContentAvailability, DisplayFold, DisplayIdentity, FrameCorrelation, FramePosition,
@@ -174,7 +175,7 @@ fn execution_host(model: Arc<ScriptedModel>) -> (TestHost, Arc<TestExecution>) {
 
 fn local_mount(directory: &tempfile::TempDir) -> MountCatalog {
     let root = directory.path().to_str().unwrap();
-    let source = Arc::new(DirectLocal::new(root, root, None).unwrap());
+    let source = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
     let descriptor = source.descriptor();
     MountCatalog::new(
         [EnvironmentMount {
@@ -255,7 +256,7 @@ impl InlineHost for ChildHost {
         Ok("child-reader".into())
     }
 
-    fn claim(&self, invocation: &InlineInvocation) -> ModelFuture<'_, Result<(), SafeFailure>> {
+    fn claim(&self, invocation: &InlineInvocation) -> BoxFuture<'_, Result<(), SafeFailure>> {
         assert_eq!(invocation.child.principal, "child-reader");
         self.claims.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(()) })
@@ -393,10 +394,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
     let export = object_export(store.clone());
     let objects = Arc::new(ObjectStoreCapability::default());
     let memory = Arc::new(FileMemoryCapability::default());
-    let child: Agent<(), String> = AgentBuilder::new("reader")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .build()
-        .unwrap();
+    let child: Agent<(), String> = AgentBuilder::new("reader").unpriced().build().unwrap();
     let child_host = Arc::new(ChildHost {
         model: Arc::new(ScriptedModel::from_steps([text_turn("Child report")])),
         claims: AtomicUsize::new(0),
@@ -415,7 +413,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
     let mut otel = OtelConfig::default().with_tracer_provider(tracer.clone());
     otel.trace_level = Some(TraceLevel::Verbose);
     let agent: Agent<(), String> = AgentBuilder::new("full-host")
-        .cost_policy(ModelCostPolicy::Catalog(catalog.clone()))
+        .pricing(ModelCostPolicy::Catalog(catalog.clone()))
         .otel(otel)
         .capability_arc(objects.clone())
         .capability_arc(memory.clone())
@@ -447,7 +445,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
         .checkpoint_bindings()
         .0
         .with_owner_object_export(objects.owner().clone(), export.clone())
-        .with_input(memory.owner().clone(), file_memory().await)
+        .with_erased_capability_input(memory.owner().clone(), file_memory().await)
         .with_inline_host(child_host.clone())
         .with_media_projection(MediaProjection {
             content: ContentFilter {
@@ -457,7 +455,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
             },
             ..MediaProjection::default()
         })
-        .with_environment(local_mount(&root))
+        .bind_mounts(local_mount(&root))
         .0;
     let mut prompt = input();
     // A valid 1x1 grayscale PNG. The projection omits it; canonical history retains it.
@@ -475,7 +473,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
         processor_version: "audience-v1".into(),
         retention_version: "retention-v1".into(),
     };
-    let mut observer = HarnessAguiStreamObserver::new(display.thread.clone(), display.run.clone())
+    let mut observer = AguiObserver::run_tree(display.thread.clone(), display.run.clone())
         .with_processor(Audience);
     let mut frames = Vec::new();
     let mut calls = Vec::new();
@@ -485,7 +483,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
         let batch = observer.observe(&item).unwrap();
         frames.extend(batch.durable);
         calls.extend(batch.associations);
-        if let HarnessRunEvent::Result(event) = item {
+        if let RunEvent::Result(event) = item {
             assert!(terminal.replace(event.result).is_none());
         }
     }
@@ -493,7 +491,10 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
     let result = terminal.expect("root terminal");
     assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
     assert_eq!(result.output.as_deref(), Some(FINAL));
-    let cut = host.checkpoints().head(&result.history.scope).unwrap();
+    let cut = host
+        .checkpoints()
+        .head(&result.public_history.scope)
+        .unwrap();
     assert_eq!(cut.kind(), BoundaryKind::Terminal);
     let canonical = &cut.state().history;
     assert_eq!(calls.len(), 2);
@@ -590,10 +591,10 @@ async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_rev
         prices::{PriceCache, PriceKey, PriceOverlay},
     };
 
-    let cache = PriceCache::github().open().await.unwrap();
+    let cache = PriceCache::builder().open().await.unwrap();
     let original = cache.current();
     let agent = AgentBuilder::new("price-admission")
-        .cost_policy(ModelCostPolicy::Live(Arc::new(cache.handle())))
+        .pricing(ModelCostPolicy::Live(Arc::new(cache.handle())))
         .build()
         .unwrap();
     let make_host = || {
@@ -680,7 +681,7 @@ fn pricing_profile() -> owlagent::model::ModelProfile {
 
 #[cfg(feature = "prices-refresh")]
 fn pricing_suspension(observed: &owlagent::core::PriceContext) -> ScriptedModel {
-    use owlagent::model::{Metadata, PartDelta, SuspensionRequirements};
+    use owlagent::model::{PartDelta, ProviderMetadataUpdate, SuspensionRequirements};
 
     let mut suspension = metered(vec![
         Step::Emit(ProviderEvent::PartStart {
@@ -699,9 +700,9 @@ fn pricing_suspension(observed: &owlagent::core::PriceContext) -> ScriptedModel 
     suspension.insert(
         0,
         Step::Emit(ProviderEvent::Metadata {
-            update: Metadata {
+            update: ProviderMetadataUpdate {
                 price_context: observed.clone(),
-                ..Metadata::default()
+                ..ProviderMetadataUpdate::default()
             },
             usage: None,
             native_effects: Vec::new(),

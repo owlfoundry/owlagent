@@ -11,9 +11,9 @@ Rebuild a viewer's tool progress after reconnecting without running the tool twi
 
 ```rust
 use futures_util::StreamExt;
-use owlagent::stream_protocol::HarnessAguiStreamObserver;
+use owlagent::stream_protocol::AguiObserver;
 
-let mut observer = HarnessAguiStreamObserver::new(
+let mut observer = AguiObserver::run_tree(
     display.thread.clone(), display.run.clone(),
 ).with_processor(audience);
 let mut stream = agent.run(input).host(bindings).stream();

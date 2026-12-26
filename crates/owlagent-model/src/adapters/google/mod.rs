@@ -45,9 +45,6 @@ pub struct GenerateContentOptions {
     pub vertex_headers: BTreeMap<String, String>,
 }
 
-/// Google Gemini through Generative Language or a Host-bound Vertex deployment.
-pub type GoogleGemini = GoogleGenerateContent;
-
 pub struct GoogleGenerateContent {
     model: HttpModel,
     deployment: GoogleDeployment,
@@ -84,7 +81,7 @@ impl GoogleGenerateContent {
 
     /// Consume this adapter and derive egress from its bound transport destinations.
     #[must_use]
-    pub fn binding(self) -> crate::ModelBinding<'static> {
+    pub fn into_binding(self) -> crate::ModelBinding<'static> {
         let egress = self.model.egress();
         crate::ModelBinding::new(Arc::new(self), egress)
     }

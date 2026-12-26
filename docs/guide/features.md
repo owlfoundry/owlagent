@@ -13,25 +13,25 @@ For an already authorized EIP v1 session with a CDP tunnel, select both features
 
 ```toml
 [dependencies]
-owlagent = { version = "0.1", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.2", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 ```rust
 use owlagent::{
-    envd_client::tunnel::Browser,
-    harness::browser::EnvdSource,
+    envd_client::tunnel::BrowserSlot,
+    harness::browser::EnvdBrowserSource,
 };
 
-fn cdp_source(tunnel: Browser) -> EnvdSource {
-    EnvdSource::new(tunnel, None)
+fn cdp_source(tunnel: BrowserSlot) -> EnvdBrowserSource {
+    EnvdBrowserSource::new(tunnel, None)
 }
 ```
 
-The import works with both features. Remove `envd-client` and the browser module still exists, but `EnvdSource` does not. Your host must supply the admitted tunnel and bind a browser scope.
+The import works with both features. Remove `envd-client` and the browser module still exists, but `EnvdBrowserSource` does not. Your host must supply the admitted tunnel and bind a browser scope.
 
 ```mermaid Both features enable the tunnel adapter. Only a host grant permits use.
 flowchart TD
-    B[browser] --> A[EnvdSource]
+    B[browser] --> A[EnvdBrowserSource]
     E[envd-client] --> A
     A --> C[Browser catalog]
 ```

@@ -341,8 +341,8 @@ When a cleanup deadline expires, fence late writes and identify each outstanding
 uncertain effect. A transferred execution can outlive its Run. A deadline proves neither
 non-dispatch nor rollback.
 
-After cause classification and all required cleanup attempts, a drained `HarnessRunStream`
-delivers exactly one `HarnessRunResultEvent`, including when cleanup failed or work remains
+After cause classification and all required cleanup attempts, a drained `RunStream`
+delivers exactly one `RunResultEvent`, including when cleanup failed or work remains
 under an identified owner. Preserve the primary cause and structured cleanup issues. A required
 cleanup failure turns otherwise clean completion or suspension into `failed`; cancellation stays
 `cancelled`. Preserve pending obligations on either path.

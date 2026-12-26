@@ -6,8 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{BytesValue, ErrorKind, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
 
 use super::{
@@ -140,11 +141,8 @@ pub trait CodeActRuntime: Send + Sync {
 /// An isolated interpreter instance. `close` is an awaitable, idempotent teardown: it
 /// interrupts outstanding evaluation and joins runtime-owned work even if `evaluate` is pending.
 pub trait CodeActSession: Send + Sync {
-    fn evaluate(
-        &self,
-        request: CodeActRequest,
-    ) -> ModelFuture<'static, Result<Value, CodeActFault>>;
-    fn close(&self) -> ModelFuture<'static, ()>;
+    fn evaluate(&self, request: CodeActRequest) -> BoxFuture<'static, Result<Value, CodeActFault>>;
+    fn close(&self) -> BoxFuture<'static, ()>;
 }
 
 /// Only admitted data and opaque per-invocation callbacks enter the runtime. Captured output
@@ -162,8 +160,7 @@ pub use crate::run::codeact::CodeActCallbacks;
 
 /// Host-only inline decision. A missing handler or negative answer denies the callback;
 /// these requests cannot be consumed by a later Run.
-pub type CodeActApproval =
-    dyn Fn(CodeActApprovalRequest) -> ModelFuture<'static, bool> + Send + Sync;
+pub type CodeActApproval = dyn Fn(CodeActApprovalRequest) -> BoxFuture<'static, bool> + Send + Sync;
 
 pub struct CodeActApprovalRequest {
     pub run: crate::run::RunIdentity,
@@ -264,7 +261,7 @@ impl Capability for CodeActCapability {
     fn on_run_enter<'a>(
         &'a self,
         context: AgentContext<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         let outcome = context.claim_codeact_writer();
         Box::pin(std::future::ready(outcome))
     }
@@ -273,7 +270,7 @@ impl Capability for CodeActCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         let bound = context
             .scratch::<Arc<Bound>>()
             .expect("bound CodeAct")
@@ -315,7 +312,7 @@ impl Capability for CodeActCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _: &'a RunDisposition,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         let bound = context
             .scratch::<Arc<Bound>>()
             .expect("bound CodeAct")

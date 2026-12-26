@@ -12,15 +12,15 @@ description: 通过 OwlAgent 的宿主接口绑定权限、提交检查点，并
 从[多租户示例](./getting-started)的 `RunBindings::new` 开始。`ordering` 负责同一会话内的执行顺序，`gate` 记录工具操作的认领和结果。用宿主分配的稳定请求 ID 构造输入，便于宿主去重：
 
 ```rust
-use owlagent::{Content, RunInput};
+use owlagent::RunInput;
 
-let input = RunInput::keyed("api", request_id, vec![Content::Text(prompt)]);
+let input = RunInput::keyed_text("api", request_id, prompt);
 let bindings = bindings
     .replace_host_configuration(tenant_policy)
-    .execution(ordering, gate);
+    .with_execution_guards(ordering, gate);
 ```
 
-`replace_host_configuration` 会替换整份宿主策略，包括预算和必需检查。只想收紧限制时用 `restrict_host_limits`。对需要运行时输入的能力，用 `bindings.bind(&capability, input)` 绑定对应类型，例如 [MCP 和 CodeAct](./tools-and-connectors)。
+`replace_host_configuration` 会替换整份宿主策略，包括预算和准入要求。设置 `HostConfiguration::require_generation_admission` 后，必须通过 `with_generation_admission` 提供生成准入检查。只想收紧限制时用 `restrict_host_limits`。对需要运行时输入的能力，用 `bindings.with_capability_input(&capability, input)` 绑定对应类型，例如 [MCP 和 CodeAct](./tools-and-connectors)。
 
 ## 在运行中接纳输入
 
@@ -29,7 +29,7 @@ let bindings = bindings
 ```rust
 use owlagent::CheckpointBinding;
 
-let bindings = bindings.checkpoint(CheckpointBinding::new(selection, compatibility, sink, store));
+let bindings = bindings.with_checkpoint(CheckpointBinding::new(selection, compatibility, sink, store));
 let stream = agent.run(input).host(bindings).stream();
 let steering = stream.steering();
 
@@ -55,13 +55,12 @@ flowchart TD
 ```rust
 use owlagent::harness::checkpoint::RestoreRequest;
 
-let mut request = RestoreRequest::new(committed_cut);
-request.input = Some(next_input);
+let request = RestoreRequest::new(committed_cut).with_input(next_input);
 let bindings = successor.with_restore_authority(restore_authority);
 let result = agent.resume(request).host(bindings).await?;
 ```
 
-对 `result` 调用 `into_output()` 可取出已完成的输出。若运行暂停、失败、取消，或已完成但没有输出，返回的 `RunIncomplete` 仍保留完整结果。用 `result().view()` 区分延后工具请求、供应商暂停等状态，再用 `into_result()` 取回用量和续跑证据。
+对 `result` 调用 `into_output()` 可取出已完成的输出。若运行暂停、失败、取消，或已完成但没有输出，返回的 `IntoOutputError` 仍保留完整结果。用 `result().view()` 区分延后工具请求、供应商暂停等状态，再用 `into_result()` 取回用量和续跑证据。
 
 ::: danger 工具执行结果不明
 审批通过只说明允许执行。再次派发前，要通过原来的 `ToolExecutionRuntime` 和 `EffectGate` 核对实际结果。延后审批的回复必须匹配已发布的请求和执行进度。

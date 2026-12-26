@@ -27,8 +27,8 @@ use tokio::{
 };
 
 use super::{
-    Carrier, Client, Config, Data, Dispatch, Error, RESOURCE_SLOTS, TRANSFER_SLOTS,
-    TransferOptions, acquisition,
+    Carrier, Client, Config, Data, Dispatch, RESOURCE_SLOTS, TRANSFER_SLOTS, TransferOptions,
+    TransportError, acquisition,
 };
 use crate::{
     eipd::Selectors,
@@ -52,16 +52,19 @@ impl Resolve for ExternalResolver {
     }
 }
 
-fn send_error(error: &reqwest::Error) -> Error {
+fn send_error(error: &reqwest::Error) -> TransportError {
     for source in std::iter::successors(error.source(), |source| (*source).source()) {
         if source.is::<AddressDenied>() {
-            return Error::AddressDenied;
+            return TransportError::AddressDenied;
         }
-        if matches!(source.downcast_ref::<Error>(), Some(Error::NotAdmitted)) {
-            return Error::NotAdmitted;
+        if matches!(
+            source.downcast_ref::<TransportError>(),
+            Some(TransportError::NotAdmitted)
+        ) {
+            return TransportError::NotAdmitted;
         }
     }
-    Error::Disconnected
+    TransportError::Disconnected
 }
 
 const CONTROL: &str = "/eip/control";
@@ -79,7 +82,7 @@ pub fn connect(
     bearer: &str,
     allow_private_plaintext: bool,
     config: Config,
-) -> Result<Client, Error> {
+) -> Result<Client, TransportError> {
     connect_with_access(
         origin,
         bearer,
@@ -99,24 +102,26 @@ pub fn connect_with_access(
     allow_private_plaintext: bool,
     config: Config,
     access: PrivateNetworkAccess,
-) -> Result<Client, Error> {
+) -> Result<Client, TransportError> {
     let origin = endpoint(origin, allow_private_plaintext)?;
     if let Some(ip) = origin
         .host_str()
         .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
     {
-        access.check(ip).map_err(|_| Error::AddressDenied)?;
+        access
+            .check(ip)
+            .map_err(|_| TransportError::AddressDenied)?;
     }
     if origin.scheme() == "http" && origin.host_str() == Some("localhost") {
         access
             .check(Ipv4Addr::LOCALHOST.into())
-            .map_err(|_| Error::AddressDenied)?;
+            .map_err(|_| TransportError::AddressDenied)?;
     }
     if bearer.is_empty() || !bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(Error::Configuration);
+        return Err(TransportError::Configuration);
     }
-    let mut auth =
-        HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| Error::Configuration)?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {bearer}"))
+        .map_err(|_| TransportError::Configuration)?;
     auth.set_sensitive(true);
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
@@ -139,7 +144,7 @@ pub fn connect_with_access(
             ],
         );
     }
-    let client = builder.build().map_err(|_| Error::Configuration)?;
+    let client = builder.build().map_err(|_| TransportError::Configuration)?;
     Client::new(
         Http(Arc::new(HttpInner {
             origin,
@@ -154,12 +159,12 @@ pub fn connect_with_access(
     )
 }
 
-fn endpoint(source: &str, allow_private: bool) -> Result<Url, Error> {
-    let origin = Url::parse(source).map_err(|_| Error::Configuration)?;
+fn endpoint(source: &str, allow_private: bool) -> Result<Url, TransportError> {
+    let origin = Url::parse(source).map_err(|_| TransportError::Configuration)?;
     let authority = source
         .split_once("://")
         .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
-        .ok_or(Error::Configuration)?;
+        .ok_or(TransportError::Configuration)?;
     if authority.contains('@')
         || !origin.username().is_empty()
         || origin.password().is_some()
@@ -168,17 +173,17 @@ fn endpoint(source: &str, allow_private: bool) -> Result<Url, Error> {
         || origin.path() != "/"
         || origin.host_str().is_none()
     {
-        return Err(Error::Configuration);
+        return Err(TransportError::Configuration);
     }
     match origin.scheme() {
         "https" => (),
         "http" => {
-            let host = origin.host_str().ok_or(Error::Configuration)?;
+            let host = origin.host_str().ok_or(TransportError::Configuration)?;
             if host != "localhost" {
                 let addr = host
                     .trim_matches(['[', ']'])
                     .parse::<IpAddr>()
-                    .map_err(|_| Error::Configuration)?;
+                    .map_err(|_| TransportError::Configuration)?;
                 if !(addr.is_loopback()
                     || allow_private
                         && match addr {
@@ -186,11 +191,11 @@ fn endpoint(source: &str, allow_private: bool) -> Result<Url, Error> {
                             IpAddr::V6(v6) => v6.is_unique_local(),
                         })
                 {
-                    return Err(Error::Configuration);
+                    return Err(TransportError::Configuration);
                 }
             }
         }
-        _ => return Err(Error::Configuration),
+        _ => return Err(TransportError::Configuration),
     }
     Ok(origin)
 }
@@ -219,9 +224,9 @@ impl HttpInner {
         method: Method,
         selectors: &Selectors,
         direction: Direction,
-    ) -> Result<RequestBuilder, Error> {
-        fn sensitive(s: &str) -> Result<HeaderValue, Error> {
-            let mut value = HeaderValue::from_str(s).map_err(|_| Error::Configuration)?;
+    ) -> Result<RequestBuilder, TransportError> {
+        fn sensitive(s: &str) -> Result<HeaderValue, TransportError> {
+            let mut value = HeaderValue::from_str(s).map_err(|_| TransportError::Configuration)?;
             value.set_sensitive(true);
             Ok(value)
         }
@@ -257,13 +262,17 @@ impl HttpInner {
         self.detach.notify_waiters();
     }
 
-    fn reserve(&self, options: &TransferOptions, limit: usize) -> Result<Arc<AtomicBool>, Error> {
+    fn reserve(
+        &self,
+        options: &TransferOptions,
+        limit: usize,
+    ) -> Result<Arc<AtomicBool>, TransportError> {
         let mut transfers = self.transfers.lock().expect("HTTP EIP transfers");
         if !options.session_active.load(Ordering::Acquire) {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         if transfers.len() >= limit || transfers.contains_key(&options.selectors) {
-            return Err(Error::Busy);
+            return Err(TransportError::Busy);
         }
         let token = Arc::new(AtomicBool::new(true));
         transfers.insert(options.selectors.clone(), token.clone());
@@ -316,14 +325,14 @@ impl HttpInner {
         selectors: &Selectors,
         token: &Arc<AtomicBool>,
         direction: Direction,
-    ) -> Result<(), Error> {
+    ) -> Result<(), TransportError> {
         let _permit = self
             .delete
             .acquire()
             .await
-            .map_err(|_| Error::CleanupUnconfirmed)?;
+            .map_err(|_| TransportError::CleanupUnconfirmed)?;
         if !self.active(selectors, token) {
-            return Err(Error::CleanupUnconfirmed);
+            return Err(TransportError::CleanupUnconfirmed);
         }
         let request = self
             .transfer(Method::DELETE, selectors, direction)?
@@ -332,8 +341,9 @@ impl HttpInner {
         let response = request
             .send()
             .await
-            .map_err(|_| Error::CleanupUnconfirmed)?;
-        check(&response, StatusCode::NO_CONTENT, None).map_err(|_| Error::CleanupUnconfirmed)?;
+            .map_err(|_| TransportError::CleanupUnconfirmed)?;
+        check(&response, StatusCode::NO_CONTENT, None)
+            .map_err(|_| TransportError::CleanupUnconfirmed)?;
         self.finish(selectors, token);
         Ok(())
     }
@@ -345,11 +355,11 @@ fn check(
     response: &reqwest::Response,
     status: StatusCode,
     content: Option<&str>,
-) -> Result<(), Error> {
+) -> Result<(), TransportError> {
     if response.status() != status {
         return Err(match response.status().as_u16() {
-            400 | 401 | 404 | 405 | 409 | 413 | 415 | 429 => Error::Rejected,
-            _ => Error::Disconnected,
+            400 | 401 | 404 | 405 | 409 | 413 | 415 | 429 => TransportError::Rejected,
+            _ => TransportError::Disconnected,
         });
     }
     let headers = response.headers();
@@ -357,7 +367,7 @@ fn check(
         .iter()
         .any(|key| headers.contains_key(key))
     {
-        return Err(Error::Disconnected);
+        return Err(TransportError::Disconnected);
     }
     if let Some(content) = content {
         let mut types = headers.get_all(header::CONTENT_TYPE).iter();
@@ -371,14 +381,18 @@ fn check(
             })
             || types.next().is_some()
         {
-            return Err(Error::Disconnected);
+            return Err(TransportError::Disconnected);
         }
     }
     Ok(())
 }
 
 impl HttpInner {
-    async fn exchange(&self, request: Outbound, mut dispatch: Dispatch) -> Result<Response, Error> {
+    async fn exchange(
+        &self,
+        request: Outbound,
+        mut dispatch: Dispatch,
+    ) -> Result<Response, TransportError> {
         let deadline = if acquisition(request.method) {
             self.deadline.saturating_mul(2)
         } else {
@@ -394,7 +408,7 @@ impl HttpInner {
                 chunk = body.take().expect("first HTTP body handoff");
                 true
             })?;
-            Ok::<_, Error>(chunk)
+            Ok::<_, TransportError>(chunk)
         }));
         let mut response = self
             .request(Method::POST, CONTROL)
@@ -408,22 +422,27 @@ impl HttpInner {
         check(&response, StatusCode::OK, Some(JSON))?;
         let budget = request.response_limit;
         if response.content_length().is_some_and(|n| n > budget as u64) {
-            return Err(Error::InvalidResponse(ProtocolError::TooLarge));
+            return Err(TransportError::InvalidResponse(ProtocolError::TooLarge));
         }
         let mut body = BytesMut::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Disconnected)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| TransportError::Disconnected)?
+        {
             if chunk.len() > budget - body.len() {
-                return Err(Error::InvalidResponse(ProtocolError::TooLarge));
+                return Err(TransportError::InvalidResponse(ProtocolError::TooLarge));
             }
             body.extend_from_slice(&chunk);
         }
-        let routed = RoutedResponse::route(&body, budget).map_err(Error::InvalidResponse)?;
+        let routed =
+            RoutedResponse::route(&body, budget).map_err(TransportError::InvalidResponse)?;
         if routed.route != request.route {
-            return Err(Error::InvalidResponse(ProtocolError::Route));
+            return Err(TransportError::InvalidResponse(ProtocolError::Route));
         }
         routed
             .decode(request.method, budget)
-            .map_err(Error::InvalidResponse)
+            .map_err(TransportError::InvalidResponse)
     }
 }
 
@@ -432,20 +451,20 @@ impl Carrier for Http {
         &self,
         request: Outbound,
         dispatch: Dispatch,
-    ) -> BoxFuture<'static, Result<Response, Error>> {
+    ) -> BoxFuture<'static, Result<Response, TransportError>> {
         let http = self.0.clone();
         Box::pin(async move {
             if !dispatch.allowed() {
-                return Err(Error::NotAdmitted);
+                return Err(TransportError::NotAdmitted);
             }
             let session = request.route.session.clone();
             let active = dispatch.session.clone();
             let result = tokio::select! {
                 biased;
-                () = http.wait_session(active.as_ref()) => Err(Error::Disconnected),
+                () = http.wait_session(active.as_ref()) => Err(TransportError::Disconnected),
                 result = http.exchange(request, dispatch) => result,
             };
-            if matches!(result, Err(Error::InvalidResponse(_)))
+            if matches!(result, Err(TransportError::InvalidResponse(_)))
                 && let (Some(active), Some(session)) = (active.as_ref(), session)
             {
                 http.retire_session(&session, Some(active));
@@ -458,7 +477,7 @@ impl Carrier for Http {
         &self,
         options: TransferOptions,
         claimed: bool,
-    ) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
+    ) -> BoxFuture<'_, Result<Box<dyn Data>, TransportError>> {
         Box::pin(async move {
             let method = if options.live {
                 Method::GET
@@ -489,7 +508,7 @@ impl Carrier for Http {
                 let response =
                     tokio::time::timeout(self.0.deadline, request.body(Bytes::new()).send())
                         .await
-                        .map_err(|_| Error::Disconnected)?
+                        .map_err(|_| TransportError::Disconnected)?
                         .map_err(|error| send_error(&error))?;
                 check(&response, StatusCode::OK, Some(OCTETS))?;
                 data.body = Some(response);
@@ -519,7 +538,10 @@ impl Carrier for Http {
         })
     }
 
-    fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>> {
+    fn discard_unclaimed(
+        &self,
+        options: TransferOptions,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             let token = self.0.reserve(&options, TRANSFER_SLOTS + RESOURCE_SLOTS)?;
             self.0
@@ -548,7 +570,7 @@ struct HttpData {
     direction: Direction,
     body: Option<reqwest::Response>,
     sender: Option<mpsc::Sender<Bytes>>,
-    upload: Option<JoinHandle<Result<(), Error>>>,
+    upload: Option<JoinHandle<Result<(), TransportError>>>,
     state: TransferState,
     runtime: tokio::runtime::Handle,
 }
@@ -562,7 +584,7 @@ impl HttpData {
         self.sender = None;
     }
 
-    fn start_abandon(&mut self) -> JoinHandle<Result<(), Error>> {
+    fn start_abandon(&mut self) -> JoinHandle<Result<(), TransportError>> {
         self.stop_body();
         self.state = TransferState::Abandoning;
         let (inner, selectors, token, direction) = (
@@ -581,56 +603,56 @@ impl Data for HttpData {
         self.token.clone()
     }
 
-    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, Error>> {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, TransportError>> {
         Box::pin(async move {
-            let body = self.body.as_mut().ok_or(Error::Transfer)?;
+            let body = self.body.as_mut().ok_or(TransportError::Transfer)?;
             tokio::select! {
                 biased;
-                () = self.inner.wait_detach(&self.selectors, &self.token) => Err(Error::Disconnected),
+                () = self.inner.wait_detach(&self.selectors, &self.token) => Err(TransportError::Disconnected),
                 chunk = async {
                     if self.live { body.chunk().await } else {
-                        tokio::time::timeout(self.inner.deadline, body.chunk()).await.map_err(|_| Error::Disconnected)?
-                    }.map_err(|_| Error::Disconnected)
+                        tokio::time::timeout(self.inner.deadline, body.chunk()).await.map_err(|_| TransportError::Disconnected)?
+                    }.map_err(|_| TransportError::Disconnected)
                 } => chunk,
             }
         })
     }
-    fn consumed(&mut self) -> Result<(), Error> {
+    fn consumed(&mut self) -> Result<(), TransportError> {
         if self.active() {
             Ok(())
         } else {
-            Err(Error::Disconnected)
+            Err(TransportError::Disconnected)
         }
     }
 
-    fn send(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<(), Error>> {
+    fn send(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
-            let sender = self.sender.as_ref().ok_or(Error::Transfer)?;
+            let sender = self.sender.as_ref().ok_or(TransportError::Transfer)?;
             tokio::select! {
                 biased;
-                () = self.inner.wait_detach(&self.selectors, &self.token) => Err(Error::Disconnected),
-                send = tokio::time::timeout(self.inner.deadline, sender.send(chunk)) => send.map_err(|_| Error::Disconnected)?.map_err(|_| Error::Disconnected),
+                () = self.inner.wait_detach(&self.selectors, &self.token) => Err(TransportError::Disconnected),
+                send = tokio::time::timeout(self.inner.deadline, sender.send(chunk)) => send.map_err(|_| TransportError::Disconnected)?.map_err(|_| TransportError::Disconnected),
             }
         })
     }
 
-    fn seal(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+    fn seal(&mut self) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             self.sender = None;
-            let task = self.upload.as_mut().ok_or(Error::Transfer)?;
+            let task = self.upload.as_mut().ok_or(TransportError::Transfer)?;
             tokio::select! {
                 biased;
-                () = self.inner.wait_detach(&self.selectors, &self.token) => Err(Error::Disconnected),
-                seal = tokio::time::timeout(self.inner.deadline, task) => seal.map_err(|_| Error::Disconnected)?.map_err(|_| Error::Disconnected)?,
+                () = self.inner.wait_detach(&self.selectors, &self.token) => Err(TransportError::Disconnected),
+                seal = tokio::time::timeout(self.inner.deadline, task) => seal.map_err(|_| TransportError::Disconnected)?.map_err(|_| TransportError::Disconnected)?,
             }
         })
     }
 
-    fn abandon(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+    fn abandon(&mut self) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             self.start_abandon()
                 .await
-                .map_err(|_| Error::CleanupUnconfirmed)?
+                .map_err(|_| TransportError::CleanupUnconfirmed)?
         })
     }
 
@@ -759,7 +781,10 @@ mod tests {
                 let (result, ()) = timeout(limit, async { tokio::join!(pending, observe) })
                     .await
                     .unwrap();
-                assert!(matches!(result, Err(Error::NotAdmitted)), "{result:?}");
+                assert!(
+                    matches!(result, Err(TransportError::NotAdmitted)),
+                    "{result:?}"
+                );
             }
             assert!(!sent.load(Ordering::Acquire));
         }
@@ -841,7 +866,7 @@ mod tests {
                 true
             )
             .await,
-            Err(Error::Rejected)
+            Err(TransportError::Rejected)
         ));
         let mut cleanup = http.discard_unclaimed(options);
         tokio::select! {

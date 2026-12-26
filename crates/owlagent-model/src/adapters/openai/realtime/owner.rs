@@ -32,8 +32,9 @@ use super::{
 };
 use crate::{
     AdmissionGuard, BudgetDisposition, CancellationToken, EstablishError, GenerationAdmission,
-    GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits, Metadata,
-    ModelProfile, NativeEffectEvidence, NewGenerationReason, Support, ToolKind,
+    GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
+    ModelProfile, NativeEffectEvidence, NewGenerationReason, ProviderMetadataUpdate, Support,
+    ToolKind,
     adapters::{TransportLimits, endpoint::IoScope, ws::Socket},
     admission::admission_failure,
     interface::{
@@ -401,7 +402,7 @@ impl Active {
                     response.usage.take(),
                 )
             });
-        let metadata = sanitized_metadata(Metadata {
+        let metadata = sanitized_metadata(ProviderMetadataUpdate {
             served_id: model.or_else(|| frame.model.take()).map(Cow::into_owned),
             price_context: super::super::super::generate::price_context(
                 tier.as_deref().or(frame.service_tier.as_deref()),

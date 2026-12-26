@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::{processor::EntityKind, wire::Event};
 
-use super::{Batch, Error, HarnessAguiStreamObserver, Owner, Source};
+use super::{AguiObserver, Batch, Error, Owner, Source};
 
 pub(super) type PartKey = (Owner, ResponseId, String, u32, bool);
 
@@ -16,7 +16,7 @@ pub(super) struct Transcript {
     closed: bool,
 }
 
-impl HarnessAguiStreamObserver {
+impl AguiObserver {
     pub(super) fn live_output(
         &mut self,
         source: &Source<'_>,

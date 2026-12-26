@@ -1,10 +1,10 @@
 use std::{fmt, sync::Arc, time::Instant};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CallDisposition, CallKey, CallReply, EffectDisposition, ExecutionId, ModelCallId, OperationId,
     TargetOccurrence,
 };
-use owlagent_model::ModelFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -236,7 +236,7 @@ pub trait EffectGate: Send + Sync {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, owlagent_core::SafeFailure>>;
+    ) -> BoxFuture<'a, Result<GateDecision, owlagent_core::SafeFailure>>;
 
     /// Update only the original claim under its live fence. A rejected write must not supersede
     /// authoritative evidence from a successor.
@@ -244,14 +244,14 @@ pub trait EffectGate: Send + Sync {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), owlagent_core::SafeFailure>>;
+    ) -> BoxFuture<'a, Result<(), owlagent_core::SafeFailure>>;
 
     /// Authorize the recovery caller and resolve the original intent without re-signing it.
     fn reconcile<'a>(
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, owlagent_core::SafeFailure>>;
+    ) -> BoxFuture<'a, Result<EffectEvidence, owlagent_core::SafeFailure>>;
 }
 
 /// A non-serializable, single-use authorization issued by the Host for an exact operation.

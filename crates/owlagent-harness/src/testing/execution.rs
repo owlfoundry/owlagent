@@ -7,11 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CallReply, EffectDisposition, ErrorKind, ExecutionId, HistoryScope, ModelResponse, OperationId,
     SafeFailure, ThreadId,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use tokio::sync::{Notify, watch};
 
 use crate::{
@@ -22,11 +23,11 @@ use crate::{
         execution::{EffectSupervision, PreparedBatch, PreparedInvocation},
     },
     tools::{
-        Admission, AdmissionDecision, AdmissionKey, AdmissionStatus, CloseStatus, EffectEvidence,
-        EffectGate, EffectIntent, EffectPermit, EffectTarget, ExecutionControl, ExecutionLease,
-        ExecutionStatus, ExternalAdmission, ExternalResult, Foreground, GateDecision,
-        OrderingPolicy, OwnedInvocation, ReleaseReceipt, RetainedResult, ThreadOrdering,
-        ToolExecutionRuntime,
+        AdmissionDecision, AdmissionKey, AdmissionRequest, AdmissionStatus, CloseStatus,
+        EffectEvidence, EffectGate, EffectIntent, EffectPermit, EffectTarget, ExecutionControl,
+        ExecutionLease, ExecutionStatus, ExternalAdmission, ExternalResult, Foreground,
+        GateDecision, OrderingPolicy, OwnedInvocation, ReleaseReceipt, RetainedResult,
+        ThreadOrdering, ToolExecutionRuntime,
     },
 };
 
@@ -77,10 +78,10 @@ impl TestInvocation {
         dispatch: impl FnOnce(
             Arc<EffectFrontier>,
             CancellationToken,
-        ) -> ModelFuture<'static, EffectEvidence>
+        ) -> BoxFuture<'static, EffectEvidence>
         + Send
         + 'static,
-        cleanup: impl FnOnce() -> ModelFuture<'static, ()> + Send + 'static,
+        cleanup: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
     ) -> Self {
         Self(PreparedInvocation {
             supervision: EffectSupervision::Ordinary,
@@ -201,7 +202,7 @@ struct GateClaim {
 }
 
 struct RuntimeEntry {
-    admission: Admission,
+    admission: AdmissionRequest,
     execution: ExecutionId,
     cancellation: CancellationToken,
     cancelled: bool,
@@ -423,7 +424,7 @@ impl EffectGate for TestExecution {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         Box::pin(async move {
             let key = gate_key(intent);
             self.event(ExecutionEvent::Gate(intent.effect.operation.clone()));
@@ -494,7 +495,7 @@ impl EffectGate for TestExecution {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             self.event(ExecutionEvent::Record(intent.effect.operation.clone()));
             let mut gate = self.gates.lock().expect("test gate");
@@ -525,7 +526,7 @@ impl EffectGate for TestExecution {
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         Box::pin(async move {
             if caller.history != intent.run.history {
                 return Err(test_conflict());
@@ -557,7 +558,7 @@ impl ToolExecutionRuntime for TestExecution {
     fn admit_external<'a>(
         &'a self,
         request: &'a ExternalAdmission,
-    ) -> ModelFuture<'a, AdmissionStatus> {
+    ) -> BoxFuture<'a, AdmissionStatus> {
         Box::pin(async move {
             self.event(ExecutionEvent::AdmitExternal);
             let admission = &request.admission;
@@ -606,17 +607,17 @@ impl ToolExecutionRuntime for TestExecution {
     fn reconcile_external<'a>(
         &'a self,
         caller: &'a RunIdentity,
-        admission: &'a Admission,
-    ) -> ModelFuture<'a, Result<AdmissionStatus, SafeFailure>> {
+        admission: &'a AdmissionRequest,
+    ) -> BoxFuture<'a, Result<AdmissionStatus, SafeFailure>> {
         self.event(ExecutionEvent::ReconcileExternal);
         ToolExecutionRuntime::reconcile(self, caller, admission)
     }
 
     fn admit<'a>(
         &'a self,
-        admission: &'a Admission,
+        admission: &'a AdmissionRequest,
         invocation: OwnedInvocation,
-    ) -> ModelFuture<'a, AdmissionDecision> {
+    ) -> BoxFuture<'a, AdmissionDecision> {
         Box::pin(async move {
             self.event(ExecutionEvent::Admit);
             let (execution, fault, lease) = {
@@ -707,8 +708,8 @@ impl ToolExecutionRuntime for TestExecution {
     fn reconcile<'a>(
         &'a self,
         caller: &'a RunIdentity,
-        admission: &'a Admission,
-    ) -> ModelFuture<'a, Result<AdmissionStatus, SafeFailure>> {
+        admission: &'a AdmissionRequest,
+    ) -> BoxFuture<'a, Result<AdmissionStatus, SafeFailure>> {
         Box::pin(async move {
             self.event(ExecutionEvent::AdmitReconcile);
             let runtime = self.runtime.lock().expect("test runtime");
@@ -731,7 +732,7 @@ impl ToolExecutionRuntime for TestExecution {
     fn inspect<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>> {
         Box::pin(async move { self.control(control, |entry| entry.status) })
     }
 
@@ -739,7 +740,7 @@ impl ToolExecutionRuntime for TestExecution {
         &'a self,
         control: &'a ExecutionControl,
         deadline: Instant,
-    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>> {
         Box::pin(async move {
             let fault = self
                 .runtime
@@ -773,7 +774,7 @@ impl ToolExecutionRuntime for TestExecution {
     fn result<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<RetainedResult, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<RetainedResult, SafeFailure>> {
         Box::pin(async move {
             let fault = self
                 .runtime
@@ -805,7 +806,7 @@ impl ToolExecutionRuntime for TestExecution {
     fn cancel<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<ExecutionStatus, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<ExecutionStatus, SafeFailure>> {
         Box::pin(async move {
             self.control(control, |entry| {
                 self.signal(entry);
@@ -817,7 +818,7 @@ impl ToolExecutionRuntime for TestExecution {
     fn release_or_result<'a>(
         &'a self,
         control: &'a ExecutionControl,
-    ) -> ModelFuture<'a, Result<Foreground, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Foreground, SafeFailure>> {
         Box::pin(async move {
             self.event(ExecutionEvent::ReleaseAttempt);
             self.control(control, |entry| {
@@ -826,7 +827,7 @@ impl ToolExecutionRuntime for TestExecution {
         })
     }
 
-    fn close(&self, deadline: Instant) -> ModelFuture<'_, CloseStatus> {
+    fn close(&self, deadline: Instant) -> BoxFuture<'_, CloseStatus> {
         Box::pin(async move {
             let mut changed = self.changed.subscribe();
             loop {

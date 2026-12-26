@@ -7,13 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CallBatch, CallDisposition, CallKey, CallReply, CallSlotKind, EffectDisposition, ErrorKind,
     FrontierEvidence, Message, ModelRequest, ModelResponse, OperationId, OutputSettlement,
     RequestPart, SafeFailure, TerminalEffectOutcome, ToolReturnPart, UnansweredCall,
     validate_batch_for_request,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use tokio::sync::oneshot;
 
 #[cfg(any(test, feature = "testing"))]
@@ -28,8 +29,8 @@ use crate::{
     checkpoint::{BoundaryKind, EffectFrontier, Frontier, state_failure},
     failure,
     tools::{
-        Admission, AdmissionDecision, AdmissionKey, AdmissionStatus, EffectEvidence, EffectGate,
-        EffectIntent, EffectOwner, ExecutionControl, ExecutionEntry, ExecutionLease,
+        AdmissionDecision, AdmissionKey, AdmissionRequest, AdmissionStatus, EffectEvidence,
+        EffectGate, EffectIntent, EffectOwner, ExecutionControl, ExecutionEntry, ExecutionLease,
         ExecutionState, Foreground, GateDecision, OrderingPolicy, OwnedInvocation, RetainedResult,
         ThreadOrdering,
         ordering::{ExecutionOwner, ObservedOwner, Reservation, settled},
@@ -52,11 +53,11 @@ pub(crate) struct DispatchContext {
     pub browser: Option<crate::browser::BeginEffect>,
 }
 pub(crate) type Dispatch =
-    Box<dyn FnOnce(DispatchContext) -> ModelFuture<'static, EffectEvidence> + Send>;
+    Box<dyn FnOnce(DispatchContext) -> BoxFuture<'static, EffectEvidence> + Send>;
 pub(crate) type Materialize =
-    Box<dyn FnOnce() -> ModelFuture<'static, Result<Dispatch, SafeFailure>> + Send>;
-pub(super) type ForegroundWait = ModelFuture<'static, (u64, EffectEvidence)>;
-pub(crate) type Cleanup = Box<dyn FnOnce() -> ModelFuture<'static, bool> + Send>;
+    Box<dyn FnOnce() -> BoxFuture<'static, Result<Dispatch, SafeFailure>> + Send>;
+pub(super) type ForegroundWait = BoxFuture<'static, (u64, EffectEvidence)>;
+pub(crate) type Cleanup = Box<dyn FnOnce() -> BoxFuture<'static, bool> + Send>;
 pub(crate) type DispatchCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Which dispatch implementation owns joining its work after cancellation.
@@ -114,7 +115,7 @@ fn reserve_input_turn(queue: Arc<tokio::sync::Mutex<()>>) -> InputTurn {
     }
 }
 
-type InputTurn = ModelFuture<'static, tokio::sync::OwnedMutexGuard<()>>;
+type InputTurn = BoxFuture<'static, tokio::sync::OwnedMutexGuard<()>>;
 
 struct OperationTask {
     supervision: EffectSupervision,
@@ -188,13 +189,13 @@ impl RunDriver {
         response: &owlagent_core::ModelResponse,
         surface: &crate::tools::surface::PreparedSurface,
     ) {
-        use super::HarnessObservation;
+        use super::RunObservation;
         let calls = public_call_proposals(response, surface);
         if !calls.is_empty() {
             self.observed_calls
                 .extend(calls.iter().map(|call| call.key.clone()));
             self.emit(
-                HarnessObservation::CallsAccepted {
+                RunObservation::CallsAccepted {
                     response: response.id.clone(),
                     calls,
                 },
@@ -1099,7 +1100,7 @@ async fn observe_runtime(
     live: &LiveRun,
     ordering: &ThreadOrdering,
     entry: &mut ExecutionEntry,
-    original: Option<&Admission>,
+    original: Option<&AdmissionRequest>,
     open: bool,
 ) -> Option<(ObservedOwner, Option<EffectDisposition>)> {
     let ownerless =
@@ -1244,7 +1245,7 @@ async fn select_owner(
     live: &LiveRun,
     ordering: &ThreadOrdering,
     position: u64,
-    admission: &Admission,
+    admission: &AdmissionRequest,
     scope: OwnedInvocation,
     runtime: Option<&dyn crate::tools::ToolExecutionRuntime>,
 ) -> Owner {
@@ -1726,10 +1727,10 @@ fn unknown_effect() -> EffectEvidence {
 
 async fn wait_effect(
     lease: &ExecutionLease,
-    mut effect: ModelFuture<'static, EffectEvidence>,
+    mut effect: BoxFuture<'static, EffectEvidence>,
     intent: &EffectIntent,
     observe_during_cleanup: bool,
-    pending: &mut Option<ModelFuture<'static, EffectEvidence>>,
+    pending: &mut Option<BoxFuture<'static, EffectEvidence>>,
 ) -> EffectEvidence {
     if let Some(evidence) = owner_wait(lease, effect.as_mut()).await {
         evidence.checked(&intent.effect.owner)
@@ -1747,8 +1748,12 @@ async fn drain(cleanup: Cleanup) -> bool {
         .unwrap_or(false)
 }
 
-fn admission(run: &RunIdentity, policy: OrderingPolicy, effect: Arc<EffectFrontier>) -> Admission {
-    Admission {
+fn admission(
+    run: &RunIdentity,
+    policy: OrderingPolicy,
+    effect: Arc<EffectFrontier>,
+) -> AdmissionRequest {
+    AdmissionRequest {
         key: AdmissionKey {
             scope: run.history.clone(),
             owner: effect.owner.admission_owner(),
@@ -1918,7 +1923,7 @@ pub(super) fn prepare_external(
             })
         });
         Box::pin(std::future::ready(Ok(dispatch)))
-            as ModelFuture<'static, Result<Dispatch, SafeFailure>>
+            as BoxFuture<'static, Result<Dispatch, SafeFailure>>
     });
     let owner = target.candidate.owner.clone();
     let authority = live.authority.clone();

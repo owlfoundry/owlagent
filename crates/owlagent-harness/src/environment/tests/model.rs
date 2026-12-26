@@ -8,10 +8,10 @@ use owlagent_model::{
 };
 
 use crate::{
-    Agent, AgentBuilder, HarnessRunResult, RunInput,
+    Agent, AgentBuilder, RunInput, RunResult,
     capability::{Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
     checkpoint::{BoundaryKind, CheckpointCandidate, Frontier, RestoreRequest},
-    composition::{ModelCostPolicy, OutputContract},
+    composition::OutputContract,
     run::{AgentContext, HostConfiguration, RunDisposition, RunOverrides},
     testing::{BlobFault, CutFault, ExecutionEvent, GateFault, TestExecution, TestHost},
     tools::{
@@ -78,13 +78,13 @@ fn model(turns: impl IntoIterator<Item = Vec<Step>>) -> Arc<ScriptedModel> {
 fn builder() -> AgentBuilder<(), String> {
     AgentBuilder::new("environment-test")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .output(OutputContract::text())
 }
 
 fn agent(mode: PermissionMode) -> Agent<(), String> {
     builder()
-        .capability_arc(Arc::new(EnvironmentTools::default()))
+        .capability_arc(Arc::new(EnvironmentCapability::default()))
         .tool_permissions(ToolPermissions {
             default: mode,
             ..ToolPermissions::default()
@@ -107,13 +107,13 @@ fn overrides() -> RunOverrides {
     }
 }
 
-fn head(host: &TestHost, result: &HarnessRunResult<String>) -> Arc<CheckpointCandidate> {
+fn head(host: &TestHost, result: &RunResult<String>) -> Arc<CheckpointCandidate> {
     host.checkpoints()
         .head(&result.outcome.identity().history)
         .unwrap()
 }
 
-fn failed(result: &HarnessRunResult<String>) -> &str {
+fn failed(result: &RunResult<String>) -> &str {
     let RunDisposition::Failed(error) = result.outcome.disposition() else {
         panic!("expected failure, got {:?}", result.outcome.disposition())
     };
@@ -155,9 +155,9 @@ async fn shell_review_without_a_safe_projection_uses_the_failure_policy() {
             .checkpoint_bindings()
             .0
             .with_tool_reviewer(ToolReviewer::default())
-            .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+            .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
         let runner = builder()
-            .capability_arc(Arc::new(EnvironmentTools::default()))
+            .capability_arc(Arc::new(EnvironmentCapability::default()))
             .tool_permissions(ToolPermissions {
                 default: PermissionMode::Review,
                 ..ToolPermissions::default()
@@ -227,10 +227,10 @@ async fn review_assesses_host_shell_projection_and_redacted_structured_file_argu
         .checkpoint_bindings()
         .0
         .with_tool_reviewer(ToolReviewer::default())
-        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+        .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = builder()
         .capability_arc(Arc::new(
-            EnvironmentTools::default().with_shell_review_projection(|command| {
+            EnvironmentCapability::default().with_shell_review_projection(|command| {
                 (command == CREDENTIAL_COMMAND).then(|| json!({"operation":"print-fixture"}))
             }),
         ))
@@ -283,7 +283,7 @@ async fn shell_retires_after_dispatch_without_claiming_it_never_ran() {
     let (bindings, control) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+        .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (_result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
         pause.reached().await;
@@ -317,7 +317,7 @@ async fn review_cannot_redirect_to_new_incarnation() {
         .checkpoint_bindings()
         .0
         .with_tool_reviewer(ToolReviewer::default())
-        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+        .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let agent = agent(PermissionMode::Review);
     let (result, ()) = tokio::join!(Box::pin(agent.run(input()).host(bindings)), async {
         tokio::time::timeout(Duration::from_secs(5), review.arrived())
@@ -360,7 +360,7 @@ async fn revoked_during_gate_is_not_dispatched() {
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([mount], None).unwrap());
+        .bind_mounts(MountCatalog::new([mount], None).unwrap());
     let agent = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(Box::pin(agent.run(input()).host(bindings)), async {
         execution.wait_for_gate().await;
@@ -392,7 +392,7 @@ async fn invalid_file_pages_do_not_prepare_or_contact_the_provider() {
         let (bindings, _) = host
             .checkpoint_bindings()
             .0
-            .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+            .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
         let result = Box::pin(agent(PermissionMode::Allow).run(input()).host(bindings))
             .await
             .unwrap();
@@ -502,7 +502,7 @@ async fn deferred_requires_identical_durable_routes_and_explicit_continuity_befo
     }
 }
 
-fn assert_redacted(result: &HarnessRunResult<String>) {
+fn assert_redacted(result: &RunResult<String>) {
     let public = serde_json::to_string(result.deferred.as_ref().unwrap()).unwrap();
     assert!(
         !public.contains("same-host-token")
@@ -535,7 +535,7 @@ async fn approval_round_trip(variation: ResumeVariation) {
         .checkpoint_bindings()
         .0
         .replace_host_configuration(host_config())
-        .with_environment(original_catalog);
+        .bind_mounts(original_catalog);
     let agent = agent(PermissionMode::Ask);
     let result = agent
         .run(input())
@@ -583,7 +583,7 @@ async fn approval_round_trip(variation: ResumeVariation) {
         .unwrap()
         .0
         .replace_host_configuration(host_config())
-        .with_environment(catalog);
+        .bind_mounts(catalog);
     let result = agent
         .resume(request)
         .overrides(overrides())
@@ -632,7 +632,7 @@ impl EnvironmentSource for CwdOnOpen {
         &self,
         state: Option<PortableState>,
         cancel: CancellationToken,
-    ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
         self.0.ensure_ready(state, cancel)
     }
 }
@@ -662,7 +662,7 @@ async fn deferred_approval_recovers_hot_cwd_only_when_the_cold_target_matches() 
         host.checkpoints()
             .allow_deferred_environment_continuity(continuity);
         let runner = builder()
-            .capability_arc(Arc::new(EnvironmentTools::default()))
+            .capability_arc(Arc::new(EnvironmentCapability::default()))
             .tool_permissions(ToolPermissions {
                 default: PermissionMode::Allow,
                 rules: [("tool/environment/file_write".into(), PermissionMode::Ask)].into(),
@@ -673,7 +673,7 @@ async fn deferred_approval_recovers_hot_cwd_only_when_the_cold_target_matches() 
             .checkpoint_bindings()
             .0
             .replace_host_configuration(host_config())
-            .with_environment(catalog(&original));
+            .bind_mounts(catalog(&original));
         let initial = runner
             .run(input())
             .overrides(overrides())
@@ -697,7 +697,7 @@ async fn deferred_approval_recovers_hot_cwd_only_when_the_cold_target_matches() 
             .unwrap()
             .0
             .replace_host_configuration(host_config())
-            .with_environment(catalog(&next));
+            .bind_mounts(catalog(&next));
         let result = runner
             .resume(approved(&cut, None))
             .overrides(overrides())
@@ -739,7 +739,7 @@ impl Capability for EnterEnvironment {
     fn on_run_enter<'a>(
         &'a self,
         ctx: AgentContext<'a>,
-    ) -> ModelFuture<'a, std::result::Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, std::result::Result<(), SafeFailure>> {
         Box::pin(async move {
             if self.fail {
                 return Err(crate::failure(
@@ -773,7 +773,7 @@ async fn enter_failure_closes_successful_acquisitions_in_reverse() {
     let (bindings, _) = host
         .bindings()
         .0
-        .with_environment(MountCatalog::new([first.mount("a"), second.mount("b")], None).unwrap());
+        .bind_mounts(MountCatalog::new([first.mount("a"), second.mount("b")], None).unwrap());
     let agent = builder()
         .capability_arc(Arc::new(EnterEnvironment {
             id: CapabilityId::new("a-enter"),
@@ -809,7 +809,7 @@ async fn terminal_checkpoint_exports_before_close_and_restore_validates_blob() {
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([mount.clone()], None).unwrap());
+        .bind_mounts(MountCatalog::new([mount.clone()], None).unwrap());
     let agent = agent(PermissionMode::Allow);
     let result = agent.run(input()).host(bindings).await.unwrap();
     let cut = head(&host, &result);
@@ -824,7 +824,7 @@ async fn terminal_checkpoint_exports_before_close_and_restore_validates_blob() {
         .successor_bindings(&cut)
         .unwrap()
         .0
-        .with_environment(MountCatalog::new([mount], None).unwrap());
+        .bind_mounts(MountCatalog::new([mount], None).unwrap());
     host.checkpoints().blobs().fault_next(BlobFault::Corrupt);
     let result = agent
         .resume(RestoreRequest::new(cut))
@@ -875,13 +875,13 @@ impl CopyFixture {
         MountCatalog::new([src, dst], Some("source")).unwrap()
     }
 
-    async fn first(&self, runner: &Agent<(), String>) -> HarnessRunResult<String> {
+    async fn first(&self, runner: &Agent<(), String>) -> RunResult<String> {
         let (bindings, _) = self
             .host
             .checkpoint_bindings()
             .0
             .replace_host_configuration(host_config())
-            .with_environment(self.catalog());
+            .bind_mounts(self.catalog());
         runner
             .run(input())
             .overrides(overrides())
@@ -894,14 +894,14 @@ impl CopyFixture {
         &self,
         runner: &Agent<(), String>,
         cut: &Arc<CheckpointCandidate>,
-    ) -> HarnessRunResult<String> {
+    ) -> RunResult<String> {
         let (bindings, _) = self
             .host
             .successor_bindings(cut)
             .unwrap()
             .0
             .replace_host_configuration(host_config())
-            .with_environment(self.catalog());
+            .bind_mounts(self.catalog());
         runner
             .resume(approved(cut, None))
             .overrides(overrides())
@@ -1075,7 +1075,7 @@ async fn nested_borrow_uses_parent_execution_without_exporting_it() {
 fn retain_unfinished_barrier(execution: &TestExecution, identity: &crate::run::RunIdentity) {
     use crate::{
         checkpoint::EffectFrontier,
-        tools::{Admission, AdmissionKey, EffectOwner, EffectTarget, OrderingPolicy},
+        tools::{AdmissionKey, AdmissionRequest, EffectOwner, EffectTarget, OrderingPolicy},
     };
     use owlagent_core::{CallKey, OccurrenceId, OperationId, ResponseId, TargetOccurrence};
     let effect = EffectFrontier {
@@ -1104,7 +1104,7 @@ fn retain_unfinished_barrier(execution: &TestExecution, identity: &crate::run::R
     };
     execution
         .ordering(&identity.history.thread_id)
-        .reserve(&Admission {
+        .reserve(&AdmissionRequest {
             key: AdmissionKey {
                 scope: identity.history.clone(),
                 owner: effect.owner.clone(),
@@ -1362,7 +1362,7 @@ async fn retained_shell_at_gate(change: GateChange) {
     let (bindings, controller) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([mount], None).unwrap());
+        .bind_mounts(MountCatalog::new([mount], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
         execution.wait_for_gate().await;
@@ -1411,7 +1411,7 @@ const SUCCEEDED: EffectDisposition = EffectDisposition::Terminal {
     outcome: TerminalEffectOutcome::Succeeded,
 };
 
-fn retained_control(result: &HarnessRunResult<String>) -> ExecutionControl {
+fn retained_control(result: &RunResult<String>) -> ExecutionControl {
     let [ExecutionObligation::RetainedPending { execution, .. }] =
         result.execution_obligations.as_slice()
     else {
@@ -1478,7 +1478,7 @@ async fn retained_shell_round_trip(
     let (bindings, controller) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+        .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
         Box::pin(runner.run(input()).host(bindings)),
@@ -1546,7 +1546,7 @@ async fn before_effect_cancellation_keeps_no_dispatch_proof_despite_failed_reser
             required_boundaries: BTreeSet::from([BoundaryKind::BeforeEffect]),
             ..HostConfiguration::default()
         })
-        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+        .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let cancel = bindings.cancellation.clone();
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(Box::pin(runner.run(input()).host(bindings)), async {
@@ -1607,7 +1607,7 @@ async fn native_result_arriving_during_cancelled_cleanup_updates_the_original_ga
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+        .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
         Box::pin(runner.run(input()).host(bindings)),
@@ -1656,7 +1656,7 @@ async fn cancelled_retained_close_waits_for_cleanup_and_keeps_timeout_and_late_f
     let (bindings, controller) = host
         .checkpoint_bindings()
         .0
-        .with_environment(MountCatalog::new([provider.mount("work")], None).unwrap());
+        .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = agent(PermissionMode::Allow);
     let (result, ()) = tokio::join!(
         Box::pin(runner.run(input()).host(bindings)),
@@ -1704,10 +1704,12 @@ async fn cancelled_retained_close_waits_for_cleanup_and_keeps_timeout_and_late_f
 #[cfg(feature = "envd")]
 #[tokio::test]
 async fn stopped_envd_target_fails_readiness_without_replacing_it_or_admitting_an_effect() {
-    use crate::environment::envd::{Envd, EnvdAccess, EnvdConfig, session::SessionPolicy};
+    use crate::environment::envd::{
+        EnvdAccess, EnvdConfig, EnvdEnvironmentSource, client::session::SessionPolicy,
+    };
 
     let starts = Arc::new(AtomicUsize::new(0));
-    let provider = Envd::new(
+    let provider = EnvdEnvironmentSource::new(
         EnvdConfig {
             descriptor: Provider::new("stopped-device", &[Action::Stat]).descriptor,
             policy: SessionPolicy {
@@ -1720,7 +1722,7 @@ async fn stopped_envd_target_fails_readiness_without_replacing_it_or_admitting_a
         },
         Arc::new({
             let starts = starts.clone();
-            move |restored, _| -> ModelFuture<'static, Result<EnvdAccess>> {
+            move |restored, _| -> BoxFuture<'static, Result<EnvdAccess>> {
                 assert!(restored.is_none());
                 starts.fetch_add(1, SeqCst);
                 Box::pin(async { Err(EnvironmentError::Unavailable) })
@@ -1740,7 +1742,7 @@ async fn stopped_envd_target_fails_readiness_without_replacing_it_or_admitting_a
         .checkpoint_bindings()
         .0
         .replace_host_configuration(host_config())
-        .with_environment(catalog);
+        .bind_mounts(catalog);
     assert_eq!(starts.load(SeqCst), 0);
     let result = agent(PermissionMode::Allow)
         .run(input())

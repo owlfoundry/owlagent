@@ -393,9 +393,9 @@ turns or choose blocking external delivery before admission. Reject an inseparab
 [turn mapping](15-ag-ui-stream-protocol-and-display.md#turn-mapping-and-preflight) without
 reclassifying a call or discarding its original obligation.
 
-## UserInteraction
+## UserInteractionCapability
 
-`UserInteraction` supports structured questions with blocking and asynchronous delivery.
+`UserInteractionCapability` supports structured questions with blocking and asynchronous delivery.
 Both forms validate question text, choices, selection rules, and optional free-form answers.
 Whitespace normalization precedes nonblank and uniqueness checks for question text and option labels.
 An invalid question reaches the Model as a correction, never the Host as pending work.
@@ -410,9 +410,9 @@ An asynchronous question requires a bound execution runtime and a Host record be
 The Run can continue independent work. An unanswered preference remains unknown.
 A later answer cannot supply permission for a different tool or overwrite the receipt in history.
 
-## ClientTools
+## ClientToolsCapability
 
-`ClientTools` binds declarative client Toolsets under an explicitly enabled capability.
+`ClientToolsCapability` binds declarative client Toolsets under an explicitly enabled capability.
 The definition supplies defaults and an override policy. An absent attachment keeps those defaults.
 A permitted Run attachment replaces the complete list; an empty list clears it.
 An attachment without the capability or with overrides disabled fails binding.

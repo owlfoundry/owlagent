@@ -5,8 +5,9 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use owlagent_core::BoxFuture;
 use owlagent_core::{Content, OperationId, SafeFailure};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
@@ -37,14 +38,14 @@ const MAX_TOOL_RESULT: usize = 256 * 1024;
 
 pub(crate) type ShellReviewProjection = dyn Fn(&str) -> Option<Value> + Send + Sync;
 
-pub struct EnvironmentTools {
+pub struct EnvironmentCapability {
     id: CapabilityId,
     shell_review: Option<Arc<ShellReviewProjection>>,
     #[cfg(feature = "codeact")]
     codeact: std::collections::BTreeSet<Action>,
 }
 
-impl Default for EnvironmentTools {
+impl Default for EnvironmentCapability {
     fn default() -> Self {
         Self {
             id: CapabilityId::new("environment"),
@@ -55,7 +56,7 @@ impl Default for EnvironmentTools {
     }
 }
 
-impl EnvironmentTools {
+impl EnvironmentCapability {
     /// Allow these already-authorized actions in the frozen `CodeAct` directory.
     #[cfg(feature = "codeact")]
     #[must_use]
@@ -77,7 +78,7 @@ impl EnvironmentTools {
     }
 }
 
-impl Capability for EnvironmentTools {
+impl Capability for EnvironmentCapability {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
@@ -93,7 +94,7 @@ impl Capability for EnvironmentTools {
         &'a self,
         context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, std::result::Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, std::result::Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             let Some(environment) = context.environment() else {
                 return Ok(Vec::new());
@@ -135,7 +136,7 @@ impl Capability for EnvironmentTools {
         &'a self,
         context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, std::result::Result<ContextContribution, SafeFailure>> {
+    ) -> BoxFuture<'a, std::result::Result<ContextContribution, SafeFailure>> {
         Box::pin(async move {
             let Some(environment) = context.environment() else {
                 return Ok(ContextContribution::default());
@@ -1571,7 +1572,7 @@ impl EnvironmentInvocation {
         operation_id: OperationId,
         desktop: Option<super::desktop::InputPermit>,
         authority: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> ModelFuture<'static, ToolResult> {
+    ) -> BoxFuture<'static, ToolResult> {
         let mut state = self.0.lock().expect("environment invocation");
         let pinned = if runtime {
             state

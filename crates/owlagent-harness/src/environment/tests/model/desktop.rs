@@ -48,7 +48,7 @@ fn last_reply(history: &owlagent_core::CanonicalHistory) -> &ToolReturnPart {
 #[tokio::test]
 async fn desktop_alias_null_selects_the_default_mount() {
     let agent = builder()
-        .capability_arc(Arc::new(ComputerTools::default()))
+        .capability_arc(Arc::new(ComputerCapability::default()))
         .build()
         .unwrap();
     for (name, operands) in [
@@ -67,7 +67,7 @@ async fn desktop_alias_null_selects_the_default_mount() {
             TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
         let result = agent
             .run(input())
-            .host(host.bindings().0.with_environment(catalog).0)
+            .host(host.bindings().0.with_mounts(catalog))
             .await
             .unwrap();
         assert_eq!(
@@ -87,7 +87,7 @@ async fn desktop_alias_null_selects_the_default_mount() {
 #[tokio::test]
 async fn invalid_desktop_aliases_do_not_fall_back_to_the_default() {
     let agent = builder()
-        .capability_arc(Arc::new(ComputerTools::default()))
+        .capability_arc(Arc::new(ComputerCapability::default()))
         .build()
         .unwrap();
     for name in ["computer_observe", "computer_accessibility_describe"] {
@@ -103,7 +103,7 @@ async fn invalid_desktop_aliases_do_not_fall_back_to_the_default() {
                 .with_execution(Arc::new(TestExecution::default()), false);
             agent
                 .run(input())
-                .host(host.bindings().0.with_environment(catalog).0)
+                .host(host.bindings().0.with_mounts(catalog))
                 .await
                 .unwrap();
             let requests = model.received();
@@ -126,7 +126,7 @@ mod nested_media {
     use owlagent_core::{BytesValue, MediaSource};
 
     use crate::capability::{
-        browser::BrowserUseCapability,
+        browser::BrowserCapability,
         codeact::{
             CodeActCapability, CodeActFault, CodeActLimits, CodeActRequest, CodeActRunner,
             CodeActRuntime, CodeActSession,
@@ -154,7 +154,7 @@ mod nested_media {
         fn evaluate(
             &self,
             request: CodeActRequest,
-        ) -> ModelFuture<'static, std::result::Result<Value, CodeActFault>> {
+        ) -> BoxFuture<'static, std::result::Result<Value, CodeActFault>> {
             Box::pin(async move {
                 for _ in 0..2 {
                     for (name, operands) in [
@@ -169,7 +169,7 @@ mod nested_media {
             })
         }
 
-        fn close(&self) -> ModelFuture<'static, ()> {
+        fn close(&self) -> BoxFuture<'static, ()> {
             Box::pin(async {})
         }
     }
@@ -177,16 +177,16 @@ mod nested_media {
     async fn run(
         name: &str,
         images: Option<ImageFilter>,
-    ) -> (Arc<ScriptedModel>, HarnessRunResult<String>) {
+    ) -> (Arc<ScriptedModel>, RunResult<String>) {
         let (catalog, _, _) = desktop_catalog();
         let (browser, tasks) = crate::browser::screenshot_fixture(&desktop_jpeg());
         let model = image_model([tool(name, &json!({"code":"capture"})), text("done")]);
         let host =
             TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
         let agent = builder()
-            .capability_arc(Arc::new(ComputerTools::default()))
+            .capability_arc(Arc::new(ComputerCapability::default()))
             .capability_arc(Arc::new(
-                BrowserUseCapability::new([crate::browser::BrowserTool::Screenshot])
+                BrowserCapability::new([crate::browser::BrowserTool::Screenshot])
                     .with_codeact_tools([crate::browser::BrowserTool::Screenshot]),
             ))
             .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
@@ -205,7 +205,7 @@ mod nested_media {
         let bindings = host
             .bindings()
             .0
-            .with_environment(catalog)
+            .bind_mounts(catalog)
             .0
             .with_browsers(browser)
             .with_codeact_runtime(Arc::new(Screenshots))

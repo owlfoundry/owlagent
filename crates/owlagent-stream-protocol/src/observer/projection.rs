@@ -1,7 +1,7 @@
 use owlagent_core::{CallArguments, CallDisposition};
 use owlagent_harness::run::{
-    BrowserHumanControlPhase, HarnessObservation, ModelPartKey, PublicCall, PublicCallRoute,
-    PublicPartKind, PublicReply, PublicResultPart, RunDisposition,
+    BrowserHumanControlPhase, ModelPartKey, PublicCall, PublicCallRoute, PublicPartKind,
+    PublicReply, PublicResultPart, RunDisposition, RunObservation,
 };
 use serde_json::{Value, json};
 
@@ -15,11 +15,10 @@ use crate::{
 };
 
 use super::{
-    Batch, Call, CallAssociation, Error, HarnessAguiStreamObserver, Presentation, Scope,
-    ScopedCall, Source,
+    AguiObserver, Batch, Call, CallAssociation, Error, Presentation, Scope, ScopedCall, Source,
 };
 
-impl HarnessAguiStreamObserver {
+impl AguiObserver {
     #[allow(
         clippy::too_many_lines,
         reason = "Keep the domain observation dispatch table together."
@@ -27,11 +26,11 @@ impl HarnessAguiStreamObserver {
     pub(super) fn convert(
         &mut self,
         source: &Source<'_>,
-        item: &HarnessObservation,
+        item: &RunObservation,
         batch: &mut Batch,
     ) -> Result<(), Error> {
         match item {
-            HarnessObservation::RunStarted if source.owner.is_none() && !self.started => {
+            RunObservation::RunStarted if source.owner.is_none() && !self.started => {
                 self.started = true;
                 batch.events.push(Event::RunStarted {
                     header: source.base.clone(),
@@ -42,7 +41,7 @@ impl HarnessAguiStreamObserver {
                     input: None,
                 });
             }
-            HarnessObservation::Child {
+            RunObservation::Child {
                 parent_run,
                 header,
                 observation,
@@ -57,8 +56,8 @@ impl HarnessAguiStreamObserver {
                 let id = header.run_id.as_str().to_owned();
                 let child = Source::new(header, Some(id.clone()))?;
                 let (name, prestart) = match observation.as_ref() {
-                    HarnessObservation::ChildStarted { name } => (Some(name), None),
-                    HarnessObservation::ChildPrestartFailed {
+                    RunObservation::ChildStarted { name } => (Some(name), None),
+                    RunObservation::ChildPrestartFailed {
                         name, disposition, ..
                     } => (Some(name), Some(disposition.as_ref())),
                     _ => (None, None),
@@ -104,13 +103,13 @@ impl HarnessAguiStreamObserver {
                     self.convert(&child, observation, batch)?;
                 }
             }
-            HarnessObservation::ChildFinished { disposition, .. } => {
+            RunObservation::ChildFinished { disposition, .. } => {
                 self.close_child(source, disposition, batch)?;
             }
-            HarnessObservation::RunStarted | HarnessObservation::ChildStarted { .. } => {
+            RunObservation::RunStarted | RunObservation::ChildStarted { .. } => {
                 return Err(Error::Source("unexpected start"));
             }
-            HarnessObservation::StepStarted { ordinal } => {
+            RunObservation::StepStarted { ordinal } => {
                 let key = (source.owner.clone(), *ordinal);
                 if self.steps.get(&key).is_some() {
                     return Err(Error::Source("step already active"));
@@ -122,14 +121,14 @@ impl HarnessAguiStreamObserver {
                     step_name: ordinal.to_string(),
                 });
             }
-            HarnessObservation::StepFinished { ordinal } => {
+            RunObservation::StepFinished { ordinal } => {
                 self.close_text(source, None, batch)?;
                 self.close_step(source, *ordinal, batch)?;
             }
-            HarnessObservation::ModelPartStarted { key, kind } => {
+            RunObservation::ModelPartStarted { key, kind } => {
                 self.open_part(source, key, *kind, batch)?;
             }
-            HarnessObservation::ModelTextDelta {
+            RunObservation::ModelTextDelta {
                 attempt,
                 response,
                 part,
@@ -150,10 +149,10 @@ impl HarnessAguiStreamObserver {
                 }
                 self.part_delta(source, &key, text, batch)?;
             }
-            HarnessObservation::ModelPartDelta { key, delta } => {
+            RunObservation::ModelPartDelta { key, delta } => {
                 self.part_delta(source, key, delta, batch)?;
             }
-            HarnessObservation::ToolArgumentsProgress { key, bytes } => {
+            RunObservation::ToolArgumentsProgress { key, bytes } => {
                 if !self
                     .parts
                     .get(&(source.owner.clone(), key.clone()))
@@ -163,7 +162,7 @@ impl HarnessAguiStreamObserver {
                 }
                 batch.events.push(source.harness("owlagent.harness.tool_arguments", json!({"phase":"delta", "attempt":key.attempt,"response":key.response,"part":key.part,"bytes":bytes})));
             }
-            HarnessObservation::ModelPartFinished { key } => {
+            RunObservation::ModelPartFinished { key } => {
                 if !self
                     .parts
                     .get(&(source.owner.clone(), key.clone()))
@@ -172,14 +171,14 @@ impl HarnessAguiStreamObserver {
                     self.close_part(source, key, batch)?;
                 }
             }
-            HarnessObservation::ModelAttemptFinished { attempt, response } => {
+            RunObservation::ModelAttemptFinished { attempt, response } => {
                 self.close_parts(source, batch, |key, part| {
                     &key.attempt == attempt
                         && &key.response == response
                         && part.kind != PublicPartKind::Text
                 })?;
             }
-            HarnessObservation::CallsAccepted { response, calls } => {
+            RunObservation::CallsAccepted { response, calls } => {
                 let mut before = None;
                 for call in calls {
                     if &call.key.response_id != response
@@ -191,26 +190,26 @@ impl HarnessAguiStreamObserver {
                     self.accept_call(source, call, batch)?;
                 }
             }
-            HarnessObservation::DeferredCallsResumed {
+            RunObservation::DeferredCallsResumed {
                 origin_run,
                 response,
                 calls,
             } => {
                 self.resume_calls(source, origin_run, response, calls, batch)?;
             }
-            HarnessObservation::CallReplied(reply) => self.reply(source, reply, batch)?,
-            HarnessObservation::UsageReport(report) => self.usage(source, report, batch)?,
-            HarnessObservation::MemoryContext {
+            RunObservation::CallReplied(reply) => self.reply(source, reply, batch)?,
+            RunObservation::UsageReport(report) => self.usage(source, report, batch)?,
+            RunObservation::MemoryContext {
                 response,
                 mounts,
                 truncated,
             }
-            | HarnessObservation::MemoryRecall {
+            | RunObservation::MemoryRecall {
                 response,
                 mounts,
                 truncated,
             } => {
-                let kind = if matches!(item, HarnessObservation::MemoryContext { .. }) {
+                let kind = if matches!(item, RunObservation::MemoryContext { .. }) {
                     "memory_context"
                 } else {
                     "memory_recall"
@@ -229,7 +228,7 @@ impl HarnessAguiStreamObserver {
                 }
                 batch.events.push(event);
             }
-            HarnessObservation::BrowserHumanControl {
+            RunObservation::BrowserHumanControl {
                 browser_key,
                 call,
                 phase,
@@ -251,13 +250,13 @@ impl HarnessAguiStreamObserver {
                     ));
                 }
             }
-            HarnessObservation::ModelRequest { attempt, .. } => {
+            RunObservation::ModelRequest { attempt, .. } => {
                 self.close_text(source, None, batch)?;
                 batch.events.push(
                     source.harness("owlagent.harness.model_request", json!({"attempt":attempt})),
                 );
             }
-            HarnessObservation::ModelResponse { response, accepted } => {
+            RunObservation::ModelResponse { response, accepted } => {
                 self.close_text(source, Some(response), batch)?;
                 batch.events.push(source.harness(
                     "owlagent.harness.model_response",
@@ -265,7 +264,7 @@ impl HarnessAguiStreamObserver {
                 ));
             }
             #[cfg(feature = "realtime")]
-            HarnessObservation::LiveOutput(output) => self.live_output(source, output, batch)?,
+            RunObservation::LiveOutput(output) => self.live_output(source, output, batch)?,
             // Steering receipts and recovery internals are not automatically converted to CUSTOM.
             _ => (),
         }

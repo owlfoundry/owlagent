@@ -8,8 +8,8 @@ continues.
 | Boundary                                            | Responsibility                                                                       |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | [Run stream](14-usage-pricing-and-observability.md) | Ordered observations, child provenance and classified outcome                        |
-| `HarnessAguiObserver`                               | Conversion for a single Thread and Run                                               |
-| `HarnessAguiStreamObserver`                         | Root stream, inline invocations, attribution and grammar                             |
+| `AguiObserver::single_run`                          | Conversion for a single Thread and Run                                               |
+| `AguiObserver::run_tree`                            | Root stream, inline invocations, attribution and grammar                             |
 | Host `AguiEventProcessor`                           | Replay-stable visibility, redaction and truncation                                   |
 | `DisplayFold`                                       | Item identity, updates, attribution, fragments and display continuation              |
 | Host                                                | Audience, content retention, journal, cursors, replay, paging, transport and fan-out |

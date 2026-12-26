@@ -19,7 +19,7 @@ use owlagent_harness::{
         Frontier, HarnessState, PassiveChild, PendingInput, PortableState, Publication,
         PublicationSelection, RestoreRequest,
     },
-    composition::{ModelCostPolicy, OutputContract},
+    composition::OutputContract,
     run::RunDisposition,
     testing::{BlobFault, TestHost},
 };
@@ -267,7 +267,7 @@ async fn fork_reauthorizes_nested_state_and_round_trips_passive_children_after_p
     });
     let result = AgentBuilder::new("fork")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap()
         .resume(request)
@@ -785,7 +785,7 @@ async fn fork_rejects_a_held_provider_generation_before_copying_blobs() {
     let host = TestHost::new(model);
     let result = AgentBuilder::new("fork-open-generation")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap()
         .run(RunInput {

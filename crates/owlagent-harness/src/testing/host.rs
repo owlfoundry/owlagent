@@ -6,13 +6,14 @@ use std::{
     },
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     ErrorKind, FrontierEvidence, HistoryScope, LineageId, ModelCallId, ModelUsageRecord,
     PrivateNetworkAccess, RunId, SafeFailure, ThreadId, UsageId, UsageScope, UsageSnapshot,
 };
 use owlagent_model::{
     AdmittedGeneration, BudgetDisposition, CancellationToken, GenerationAdmission,
-    GenerationAdmissionRequest, Model, ModelFuture, PendingGeneration, RequestBudget,
+    GenerationAdmissionRequest, Model, PendingGeneration, RequestBudget,
 };
 use tokio::sync::Notify;
 
@@ -24,7 +25,7 @@ use crate::{
     },
     failure,
     run::{EgressPolicy, ModelBinding, RunBindings, RunIdentity},
-    usage::{UsageAck, UsageDeltaReporter, UsageReporter, usage_resume_required},
+    usage::{UsageAck, UsageDeltaReporter, UsageSnapshotReporter, usage_resume_required},
 };
 
 /// Reporter selection for an isolated test Host's bindings.
@@ -144,12 +145,12 @@ impl TestHost {
             Arc::new(|_, _| true),
             token.clone(),
         )
-        .with_model_call_check(Arc::new(self.clone()));
+        .with_generation_admission(Arc::new(self.clone()));
         if matches!(self.reporting, TestReporting::Delta | TestReporting::Both) {
             bindings = bindings.with_usage_delta_reporter(self.state.clone());
         }
         if matches!(self.reporting, TestReporting::Full | TestReporting::Both) {
-            bindings = bindings.with_usage_reporter(self.state.clone());
+            bindings = bindings.with_usage_snapshot_reporter(self.state.clone());
         }
         if let Some((execution, retained)) = &self.execution {
             bindings = execution.attach(bindings, *retained);
@@ -307,7 +308,7 @@ impl GenerationAdmission for TestHost {
     fn admit(
         &self,
         request: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         Box::pin(async move {
             let binding = request.binding.clone();
             self.state
@@ -346,18 +347,18 @@ impl GenerationAdmission for TestHost {
 }
 
 impl BoundarySink for TestHost {
-    fn publish(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+    fn publish(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
         self.checkpoints.publish(cut)
     }
 
-    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> ModelFuture<'_, Publication> {
+    fn reconcile(&self, cut: Arc<CheckpointCandidate>) -> BoxFuture<'_, Publication> {
         self.checkpoints.reconcile(cut)
     }
 
     fn claim_withdrawal(
         &self,
         withdrawal: &crate::checkpoint::WithdrawalCandidate,
-    ) -> ModelFuture<'_, Publication> {
+    ) -> BoxFuture<'_, Publication> {
         self.checkpoints.claim_withdrawal(withdrawal)
     }
 
@@ -379,14 +380,14 @@ impl BoundarySink for TestHost {
     fn verify_deferred<'a>(
         &'a self,
         entry: crate::tools::DeferredVerification<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.checkpoints.verify_deferred(entry)
     }
 
     fn deferred_replay<'a>(
         &'a self,
         entry: crate::tools::DeferredVerification<'a>,
-    ) -> ModelFuture<'a, crate::tools::ReplayEligibility> {
+    ) -> BoxFuture<'a, crate::tools::ReplayEligibility> {
         self.checkpoints.deferred_replay(entry)
     }
 
@@ -398,7 +399,7 @@ impl BoundarySink for TestHost {
         &self,
         cut: Arc<CheckpointCandidate>,
         claim: DeferredClaim,
-    ) -> ModelFuture<'_, Publication> {
+    ) -> BoxFuture<'_, Publication> {
         Box::pin(self.checkpoints.claim(cut, claim, &self.state.evidence))
     }
 }
@@ -409,7 +410,7 @@ impl RestoreAuthority for TestHost {
         identity: &'a RunIdentity,
         selection: &'a PublicationSelection,
         request: &'a RestoreRequest,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             self.checkpoints
                 .verify(identity, selection, &request.cut, &request.pending)?;
@@ -452,7 +453,7 @@ impl RestoreAuthority for TestHost {
     fn rebind<'a>(
         &'a self,
         request: ContinuationBinding<'a>,
-    ) -> ModelFuture<'a, Result<ReattachedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<ReattachedGeneration, SafeFailure>> {
         Box::pin(async move {
             let suspension = request.suspension;
             let call = suspension.call_id();
@@ -496,10 +497,7 @@ struct Hold {
     call: ModelCallId,
 }
 impl RequestBudget for Hold {
-    fn finish(
-        &mut self,
-        disposition: BudgetDisposition,
-    ) -> ModelFuture<'_, Result<(), SafeFailure>> {
+    fn finish(&mut self, disposition: BudgetDisposition) -> BoxFuture<'_, Result<(), SafeFailure>> {
         Box::pin(async move {
             if self.host.fail_finish.swap(false, Ordering::SeqCst) {
                 return Err(host_failure("test_budget_finish_failed"));
@@ -521,7 +519,7 @@ impl UsageDeltaReporter for HostState {
         after_sequence: u64,
         scope: UsageScope,
         changed: Vec<ModelUsageRecord>,
-    ) -> ModelFuture<'_, Result<UsageAck, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<UsageAck, SafeFailure>> {
         Box::pin(async move {
             self.persist(
                 UsageAck {
@@ -536,17 +534,17 @@ impl UsageDeltaReporter for HostState {
         })
     }
 
-    fn reconcile(&self, offer: UsageAck) -> ModelFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
+    fn reconcile(&self, offer: UsageAck) -> BoxFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
         Box::pin(async move { self.reconciled(offer) })
     }
 }
 
-impl UsageReporter for HostState {
+impl UsageSnapshotReporter for HostState {
     fn report(
         &self,
         writer: RunId,
         snapshot: UsageSnapshot,
-    ) -> ModelFuture<'_, Result<UsageAck, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<UsageAck, SafeFailure>> {
         Box::pin(async move {
             self.persist(
                 UsageAck {
@@ -561,7 +559,7 @@ impl UsageReporter for HostState {
         })
     }
 
-    fn reconcile(&self, offer: UsageAck) -> ModelFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
+    fn reconcile(&self, offer: UsageAck) -> BoxFuture<'_, Result<Option<UsageAck>, SafeFailure>> {
         Box::pin(async move { self.reconciled(offer) })
     }
 }

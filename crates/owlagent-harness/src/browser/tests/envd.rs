@@ -13,7 +13,7 @@ use owlagent_envd_client::{
     inventory::{Capabilities, METHODS},
     session::{Device, DeviceIdentity},
     transport::{Config, ws},
-    tunnel::{Browser, BrowserMode},
+    tunnel::{BrowserMode, BrowserSlot},
 };
 use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ use tokio_tungstenite::{
 };
 
 use super::super::{
-    BrowserError, BrowserRuntime, BrowserSource, CdpSendPermit, Dispatch, EnvdSource,
+    BrowserError, BrowserRuntime, BrowserSource, CdpSendPermit, Dispatch, EnvdBrowserSource,
     cdp::{CdpClient, Command},
 };
 
@@ -69,7 +69,7 @@ fn upgrade(
     request
 }
 
-async fn fixture() -> (Browser, Socket) {
+async fn fixture() -> (BrowserSlot, Socket) {
     let (host, peer) = duplex(4096);
     let (client, peer) = tokio::join!(
         ws::accept(host, Config::default(), LIMIT, |auth| auth == AUTH),
@@ -122,7 +122,7 @@ async fn prepare(peer: &mut Socket, phase: &str) {
 }
 
 async fn open(
-    browser: &Browser,
+    browser: &BrowserSlot,
     peer: &mut Socket,
     method: &str,
     slot: &str,
@@ -177,7 +177,7 @@ fn permit() -> CdpSendPermit {
 #[tokio::test(start_paused = true)]
 async fn source_single_flight_keeps_approval_window_beyond_the_cdp_deadline() {
     let (browser, mut peer) = fixture().await;
-    let runtime = BrowserRuntime::new(Arc::new(EnvdSource::new(
+    let runtime = BrowserRuntime::new(Arc::new(EnvdBrowserSource::new(
         browser.clone(),
         Some(BrowserMode::Managed),
     )));
@@ -209,7 +209,7 @@ const COMPLETED_APPROVAL_POLLS: usize = 117;
 #[tokio::test(start_paused = true)]
 async fn approval_timeout_is_sticky_and_does_not_open_or_prepare_again() {
     let (browser, mut peer) = fixture().await;
-    let runtime = BrowserRuntime::new(Arc::new(EnvdSource::new(browser, None)));
+    let runtime = BrowserRuntime::new(Arc::new(EnvdBrowserSource::new(browser, None)));
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(150);
     let (result, ()) = tokio::join!(runtime.ready(deadline, &cancel), async {
@@ -236,7 +236,7 @@ async fn approval_timeout_is_sticky_and_does_not_open_or_prepare_again() {
 #[tokio::test]
 async fn revoke_inside_the_write_permit_proves_no_cdp_dispatch() {
     let (browser, mut peer) = fixture().await;
-    let source = EnvdSource::new(browser.clone(), None).resumable("retained-fixture".into());
+    let source = EnvdBrowserSource::new(browser.clone(), None).resumable("retained-fixture".into());
     let (transport, (mut socket, _)) = tokio::join!(source.ensure_ready(), async {
         prepare(&mut peer, "prepared").await;
         open(
@@ -272,7 +272,7 @@ async fn revoke_inside_the_write_permit_proves_no_cdp_dispatch() {
 )]
 async fn backpressure_checks_admission_at_write_and_partial_disconnect_is_not_replayed() {
     let (browser, mut peer) = fixture().await;
-    let source = EnvdSource::new(browser.clone(), None).resumable("retained-fixture".into());
+    let source = EnvdBrowserSource::new(browser.clone(), None).resumable("retained-fixture".into());
     let (transport, (mut socket, first_token)) = tokio::join!(source.ensure_ready(), async {
         prepare(&mut peer, "prepared").await;
         open(
@@ -340,7 +340,7 @@ async fn backpressure_checks_admission_at_write_and_partial_disconnect_is_not_re
         Dispatch::NotDispatched
     );
 
-    let resume = EnvdSource::resume(browser.clone(), "retained-fixture".into());
+    let resume = EnvdBrowserSource::resume(browser.clone(), "retained-fixture".into());
     let (successor, (mut socket, new_token)) = tokio::join!(resume.ensure_ready(), async {
         let describe = request(&mut peer, "browser.describe").await;
         answer(

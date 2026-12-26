@@ -97,7 +97,7 @@ The following tables describe the additions and forwarding edges. All optional f
 | `owlagent-model`           | Incremental Models, profiles and provider adapters                                     | `oauth` for credentials; `realtime` for `RealtimeSession` and transports |
 | `owlagent-storage`         | State, object and memory contracts and reference stores, zero HTTP                     | `mem0` for REST adapters                                                 |
 | `owlagent-envd-client`     | EIP v1 codecs, carriers and `a13n.cdp.v1` tunnel, independent of Chromium              | None required                                                            |
-| `owlagent-harness`         | SDK, execution, Environments, DirectLocal and Web/Connector interfaces                 | See Harness table                                                        |
+| `owlagent-harness`         | SDK, execution, Environments, LocalEnvironmentSource and Web/Connector interfaces      | See Harness table                                                        |
 | `owlagent-stream-protocol` | AG-UI projection and display folding                                                   | `acp` → `owlagent-harness/acp`; `realtime` → `owlagent-harness/realtime` |
 | `owlagent`                 | Core, model, storage and Harness reexports (`default = []`)                            | See facade table                                                         |
 

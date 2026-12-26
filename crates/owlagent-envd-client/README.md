@@ -8,7 +8,7 @@ Bind `transport::http` to one trusted origin, pass an already admitted stream to
 `transport::ws`, or supply trusted stdin/stdout pipes to `transport::stdio`. Use the
 Host's Tokio runtime and keep stdio stderr separate from the protocol. Disable
 `tungstenite` debug and trace logs in the Host's logging filter; dependency-level
-frame diagnostics are outside the client's redacted error interfaces.
+frame diagnostics are outside the client's redacted `transport::TransportError` and `session::SessionError` interfaces.
 
 Call `session::Device::initialize` with the Host-authorized Device ID and generation.
 It initializes the carrier once and makes its raw client clones unavailable for unmanaged
@@ -33,7 +33,7 @@ compares the reported bytes and digest after commit. A mismatched commit reply
 retains its receipt without claiming that publication did not occur.
 
 On a reverse WebSocket attachment, `Device::browser` manages the Device browser slot.
-Route the separate `a13n.cdp.v1` upgrade to `Browser::accept` on the original Device; the
+Route the separate `a13n.cdp.v1` upgrade to `BrowserSlot::accept` on the original Device; the
 single-use token and authenticated `opening` state must both match before the Host gets a
 CDP message stream. No browser runtime is linked by this crate.
 

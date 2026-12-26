@@ -7,8 +7,9 @@ use std::{
     time::Duration,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{BytesValue, OperationId};
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -151,7 +152,7 @@ impl EnvironmentSource for Provider {
         &self,
         _: Option<PortableState>,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
         Box::pin(async {
             self.record.starts.fetch_add(1, SeqCst);
             Ok(Box::new(self.clone()) as Box<dyn EnvironmentConnector>)
@@ -163,7 +164,7 @@ impl EnvironmentConnector for Provider {
     fn open(
         self: Box<Self>,
         cancel: CancellationToken,
-    ) -> ModelFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
+    ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
         Box::pin(async move {
             self.record.opens.fetch_add(1, SeqCst);
             if let Some(started) = &self.await_open_cancel {
@@ -201,7 +202,7 @@ impl EnvironmentExecution for Provider {
         target: Option<&'a str>,
         _: u16,
         _: CancellationToken,
-    ) -> ModelFuture<'a, Result<desktop::ObservedComputer>> {
+    ) -> BoxFuture<'a, Result<desktop::ObservedComputer>> {
         Box::pin(async move {
             let target_id = self.descriptor.target.target.clone();
             assert!(target.is_none_or(|target| target == target_id));
@@ -227,7 +228,7 @@ impl EnvironmentExecution for Provider {
         operation: &'a OperationId,
         permit: desktop::InputPermit,
         _: CancellationToken,
-    ) -> ModelFuture<'a, Result<desktop::ComputerActionResult>> {
+    ) -> BoxFuture<'a, Result<desktop::ComputerActionResult>> {
         Box::pin(async move {
             assert!(anchor.is_none());
             assert!(
@@ -248,7 +249,7 @@ impl EnvironmentExecution for Provider {
         &self,
         _: usize,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<desktop::ClipboardRead>> {
+    ) -> BoxFuture<'_, Result<desktop::ClipboardRead>> {
         Box::pin(async {
             Ok(desktop::ClipboardRead::Text {
                 text: self.descriptor.target.target.clone(),
@@ -259,7 +260,7 @@ impl EnvironmentExecution for Provider {
         &self,
         request: AccessibilityRequest,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<Value>> {
+    ) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move {
             assert!(request.arguments().get("alias").is_none());
             assert!(matches!(
@@ -277,7 +278,7 @@ impl EnvironmentExecution for Provider {
         request: FileRequest,
         cancel: CancellationToken,
         effect: EffectContext<'a>,
-    ) -> ModelFuture<'a, Result<FileResponse>> {
+    ) -> BoxFuture<'a, Result<FileResponse>> {
         if matches!(request.operation, FileOperation::Write { .. }) {
             self.record
                 .write_operations
@@ -299,7 +300,7 @@ impl EnvironmentExecution for Provider {
         &self,
         request: FileRequest,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<FileResponse>> {
+    ) -> BoxFuture<'_, Result<FileResponse>> {
         Box::pin(async move {
             match request.operation {
                 FileOperation::Stream { .. } | FileOperation::Read { .. } => {
@@ -335,7 +336,7 @@ impl EnvironmentExecution for Provider {
         &self,
         request: ShellRequest,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         Box::pin(async move {
             assert_eq!(request.foreground_wait.is_some(), self.shell_process);
             self.record.shells.fetch_add(1, SeqCst);
@@ -356,7 +357,7 @@ impl EnvironmentExecution for Provider {
         &self,
         request: ProcessControl,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<ProcessResult>> {
+    ) -> BoxFuture<'_, Result<ProcessResult>> {
         Box::pin(async move {
             assert_eq!(request.process, "provider-handle");
             match request.operation {
@@ -382,7 +383,7 @@ impl EnvironmentExecution for Provider {
         &self,
         request: PortRequest,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<PortObservation>> {
+    ) -> BoxFuture<'_, Result<PortObservation>> {
         Box::pin(async move {
             Ok(PortObservation {
                 port: request.port,
@@ -395,7 +396,7 @@ impl EnvironmentExecution for Provider {
         &self,
         request: PortRequest,
         _: CancellationToken,
-    ) -> ModelFuture<'_, Result<PortObservation>> {
+    ) -> BoxFuture<'_, Result<PortObservation>> {
         Box::pin(async move {
             Ok(PortObservation {
                 port: request.port,
@@ -404,7 +405,7 @@ impl EnvironmentExecution for Provider {
             })
         })
     }
-    fn close(&self) -> ModelFuture<'_, Result<()>> {
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async {
             self.record
                 .closes
@@ -957,7 +958,7 @@ async fn native_files_never_traverse_links() {
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("sensitive"), "needle").unwrap();
     let root = parent.path().to_str().unwrap();
-    let native = Arc::new(direct_local::DirectLocal::new(root, root, None).unwrap());
+    let native = Arc::new(direct_local::LocalEnvironmentSource::new(root, root, None).unwrap());
     let (owner, _) = live([mount(native, "work")], None);
     let link = parent.path().join("link");
     #[cfg(unix)]
@@ -1010,7 +1011,7 @@ async fn native_files_never_traverse_links() {
 
 fn local_mount(dir: &tempfile::TempDir, alias: &str) -> EnvironmentMount {
     let root = dir.path().to_str().unwrap();
-    let source = Arc::new(direct_local::DirectLocal::new(root, root, None).unwrap());
+    let source = Arc::new(direct_local::LocalEnvironmentSource::new(root, root, None).unwrap());
     mount(source, alias)
 }
 
@@ -1172,7 +1173,7 @@ async fn native_list_rejects_unrepresentable_names() {
     }
     created.unwrap();
     let root = invalid_parent.path().to_str().unwrap();
-    let native = Arc::new(direct_local::DirectLocal::new(root, root, None).unwrap());
+    let native = Arc::new(direct_local::LocalEnvironmentSource::new(root, root, None).unwrap());
     let (owner, _) = live([mount(native, "invalid")], None);
     assert_eq!(
         call(owner.view(), Action::List, json!({"path":"."})).await,
@@ -1189,7 +1190,8 @@ async fn direct_local_rejects_restrictive_egress_initially_and_on_dynamic_mount(
         executable: std::env::current_exe().unwrap(),
         argv: Vec::new(),
     };
-    let local = Arc::new(direct_local::DirectLocal::new(root, root, Some(shell)).unwrap());
+    let local =
+        Arc::new(direct_local::LocalEnvironmentSource::new(root, root, Some(shell)).unwrap());
     let mount = mount(local, "native");
     let (initial, _) = catalog([mount.clone()], None);
     let restrictive = BTreeSet::new();

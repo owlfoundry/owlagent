@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    HarnessRunResult, HarnessRunStream, LocalHost, RunBindings, RunInput, RunOverrides, RunStart,
+    EmbeddedHost, RunBindings, RunInput, RunOverrides, RunResult, RunStart, RunStream,
     StreamTruncated, stream::start_typed,
 };
 use crate::{AgentDefinition, checkpoint::RestoreRequest, composition::DependencyValue};
@@ -70,7 +70,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> RunBuilder<D, O> {
         self.bind(bindings, RunStart::Fresh)
     }
 
-    pub fn embedded<'a>(self, host: impl Into<LocalHost<'a>>) -> BoundInvocation<O> {
+    pub fn embedded<'a>(self, host: impl Into<EmbeddedHost<'a>>) -> BoundInvocation<O> {
         let bindings = host.into().bind(&self.definition);
         self.host(bindings)
     }
@@ -83,19 +83,66 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> RunBuilder<D, O, RestoreRequest
     }
 }
 
+/// A duplex invocation that requires explicit Host bindings.
+#[cfg(feature = "realtime")]
+#[must_use]
+pub struct LiveRunBuilder<D, O> {
+    run: RunBuilder<D, O>,
+    model: Arc<owlagent_model::realtime::OpenAiRealtime>,
+    desktop: Option<crate::realtime::LiveDesktopConfig>,
+}
+
+#[cfg(feature = "realtime")]
+impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
+    pub(crate) fn new(
+        definition: AgentDefinition,
+        input: RunInput,
+        model: Arc<owlagent_model::realtime::OpenAiRealtime>,
+    ) -> Self {
+        Self {
+            run: RunBuilder::new(definition, input),
+            model,
+            desktop: None,
+        }
+    }
+
+    pub fn deps(mut self, dependencies: D) -> Self {
+        self.run = self.run.deps(dependencies);
+        self
+    }
+
+    pub fn overrides(mut self, overrides: RunOverrides) -> Self {
+        self.run = self.run.overrides(overrides);
+        self
+    }
+
+    pub fn desktop(mut self, config: crate::realtime::LiveDesktopConfig) -> Self {
+        self.desktop = Some(config);
+        self
+    }
+
+    pub fn host(self, bindings: RunBindings<'_>) -> crate::realtime::LiveSession<O> {
+        let (start, handle) = super::realtime::LiveStart::new(self.model, self.desktop);
+        let invocation = self
+            .run
+            .bind(bindings, |input| RunStart::Realtime(input, start));
+        crate::realtime::LiveSession::new(invocation.stream(), handle)
+    }
+}
+
 /// A bound invocation can be awaited once or consumed as a stream.
 #[must_use]
-pub struct BoundInvocation<O>(HarnessRunStream<O>);
+pub struct BoundInvocation<O>(RunStream<O>);
 
 impl<O> BoundInvocation<O> {
     #[must_use]
-    pub fn stream(self) -> HarnessRunStream<O> {
+    pub fn stream(self) -> RunStream<O> {
         self.0
     }
 }
 
 impl<O> Future for BoundInvocation<O> {
-    type Output = Result<HarnessRunResult<O>, StreamTruncated>;
+    type Output = Result<RunResult<O>, StreamTruncated>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.0.poll_result(cx)

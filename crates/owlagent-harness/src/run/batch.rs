@@ -8,12 +8,13 @@ use std::{
 };
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     CallDisposition, CallKey, CallReply, Content, EffectDisposition, ErrorKind, FrontierEvidence,
     OutputCallPart, OutputSettlement, ResponsePart, RetryPromptSource, SafeFailure, ToolCallPart,
     ToolReturnPart, UnansweredCall,
 };
-use owlagent_model::{ModelFuture, NewGenerationReason};
+use owlagent_model::NewGenerationReason;
 use serde_json::Value;
 
 use super::{
@@ -43,7 +44,7 @@ struct Completion {
     #[cfg(feature = "codeact")]
     codeact: Option<super::codeact::FinalOutput>,
 }
-type Pending = FuturesUnordered<ModelFuture<'static, Completion>>;
+type Pending = FuturesUnordered<BoxFuture<'static, Completion>>;
 
 #[derive(Default)]
 pub(super) struct FunctionState {
@@ -76,7 +77,7 @@ struct CodeActBatch {
     )>,
     available: std::collections::VecDeque<super::codeact::CallbackRequest>,
     active: BTreeMap<u64, (usize, bool)>,
-    waits: FuturesUnordered<ModelFuture<'static, super::codeact::CallbackCompletion>>,
+    waits: FuturesUnordered<BoxFuture<'static, super::codeact::CallbackCompletion>>,
 }
 
 #[cfg(feature = "codeact")]

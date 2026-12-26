@@ -1,16 +1,16 @@
 use std::sync::{Arc, Mutex};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{ErrorKind, HistoryScope, LineageId, RunId, SafeFailure, ThreadId};
 use owlagent_harness::{
     AgentBuilder,
     capability::{Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, StateCodec},
-    composition::ModelCostPolicy,
     run::{
         AgentContext, BindContext, EgressPolicy, ModelBinding, RunBindings, RunDisposition,
         RunIdentity,
     },
 };
-use owlagent_model::{CancellationToken, ModelFuture, testing::TestModel};
+use owlagent_model::{CancellationToken, testing::TestModel};
 
 #[derive(Clone, Default)]
 pub struct Events(Arc<Mutex<Vec<String>>>);
@@ -27,8 +27,8 @@ impl Events {
 type BindHook =
     dyn for<'a> Fn(BindContext<'a>) -> Result<CapabilityBinding, SafeFailure> + Send + Sync;
 type EnterHook =
-    dyn for<'a> Fn(AgentContext<'a>) -> ModelFuture<'a, Result<(), SafeFailure>> + Send + Sync;
-type ExitHook = dyn for<'a> Fn(AgentContext<'a>, &'a RunDisposition) -> ModelFuture<'a, Result<(), SafeFailure>>
+    dyn for<'a> Fn(AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> + Send + Sync;
+type ExitHook = dyn for<'a> Fn(AgentContext<'a>, &'a RunDisposition) -> BoxFuture<'a, Result<(), SafeFailure>>
     + Send
     + Sync;
 
@@ -79,13 +79,10 @@ impl Capability for TestCapability {
             .map_or_else(|| Ok(CapabilityBinding::default()), |hook| hook(cx))
     }
 
-    fn on_run_enter<'a>(
-        &'a self,
-        cx: AgentContext<'a>,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    fn on_run_enter<'a>(&'a self, cx: AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.events.push(format!("enter:{}", cx.owner().as_str()));
         self.enter.as_ref().map_or_else(
-            || Box::pin(async { Ok(()) }) as ModelFuture<'a, _>,
+            || Box::pin(async { Ok(()) }) as BoxFuture<'a, _>,
             |hook| hook(cx),
         )
     }
@@ -94,10 +91,10 @@ impl Capability for TestCapability {
         &'a self,
         cx: AgentContext<'a>,
         disposition: &'a RunDisposition,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.events.push(format!("exit:{}", cx.owner().as_str()));
         self.exit.as_ref().map_or_else(
-            || Box::pin(async { Ok(()) }) as ModelFuture<'a, _>,
+            || Box::pin(async { Ok(()) }) as BoxFuture<'a, _>,
             |hook| hook(cx, disposition),
         )
     }
@@ -107,8 +104,8 @@ pub fn text_builder() -> AgentBuilder {
     AgentBuilder::new("text-agent")
         .instructions("Return an answer.")
         .default_dependencies(|| ())
-        .text_output()
-        .cost_policy(ModelCostPolicy::Disabled)
+        .output_text()
+        .unpriced()
 }
 
 pub fn identity(run_id: &str) -> RunIdentity {

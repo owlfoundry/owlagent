@@ -444,7 +444,7 @@ mod tests {
         Action, EnvironmentBinding, EnvironmentCall, EnvironmentConnector, EnvironmentDescriptor,
         EnvironmentExecution, EnvironmentMount, EnvironmentSource, MountCatalog, Selector,
     };
-    use owlagent_model::ModelFuture;
+    use owlagent_core::BoxFuture;
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
 
@@ -538,7 +538,7 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct UnreapedLocal(super::super::DirectLocal, Arc<Process>);
+    struct UnreapedLocal(super::super::LocalEnvironmentSource, Arc<Process>);
 
     impl EnvironmentSource for UnreapedLocal {
         fn descriptor(&self) -> EnvironmentDescriptor {
@@ -557,7 +557,7 @@ mod tests {
             &self,
             _: Option<PortableState>,
             _: CancellationToken,
-        ) -> ModelFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
+        ) -> BoxFuture<'_, Result<Box<dyn EnvironmentConnector>>> {
             Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn EnvironmentConnector>) })
         }
     }
@@ -566,7 +566,7 @@ mod tests {
         fn open(
             self: Box<Self>,
             _: CancellationToken,
-        ) -> ModelFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
+        ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
             Box::pin(async move {
                 let index = BTreeMap::from([("unreaped".into(), self.1.clone())]);
                 Ok(Box::new(UnreapedExecution {
@@ -593,7 +593,7 @@ mod tests {
             &self,
             request: ShellRequest,
             _: CancellationToken,
-        ) -> ModelFuture<'_, Result<ProcessResult>> {
+        ) -> BoxFuture<'_, Result<ProcessResult>> {
             Box::pin(self.processes.observe_started(
                 "unreaped".into(),
                 &self.child,
@@ -605,18 +605,19 @@ mod tests {
             &self,
             request: ProcessControl,
             cancel: CancellationToken,
-        ) -> ModelFuture<'_, Result<ProcessResult>> {
+        ) -> BoxFuture<'_, Result<ProcessResult>> {
             Box::pin(self.processes.control(request, cancel, &|| true))
         }
 
-        fn close(&self) -> ModelFuture<'_, Result<()>> {
+        fn close(&self) -> BoxFuture<'_, Result<()>> {
             Box::pin(self.processes.close())
         }
     }
 
     fn unreaped_mount(native: &str, child: Arc<Process>) -> EnvironmentMount {
         let source = Arc::new(UnreapedLocal(
-            super::super::DirectLocal::new(native, native, Some(native_shell())).unwrap(),
+            super::super::LocalEnvironmentSource::new(native, native, Some(native_shell()))
+                .unwrap(),
             child,
         ));
         let desc = source.descriptor();
@@ -683,8 +684,8 @@ mod tests {
     async fn unreaped_shell_start(retained: bool) {
         use crate::{
             AgentBuilder, RunInput,
-            composition::{ModelCostPolicy, OutputContract},
-            environment::EnvironmentTools,
+            composition::OutputContract,
+            environment::EnvironmentCapability,
             testing::{ExecutionEvent, TestExecution, TestHost},
             tools::{ExecutionControl, ExecutionObligation, ExecutionStatus, ToolExecutionRuntime},
         };
@@ -703,12 +704,12 @@ mod tests {
         let (bindings, controller) = host
             .checkpoint_bindings()
             .0
-            .with_environment(MountCatalog::new([mount], None).unwrap());
+            .bind_mounts(MountCatalog::new([mount], None).unwrap());
         let runner = AgentBuilder::new("unreaped-shell")
             .default_dependencies(|| ())
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .output(OutputContract::text())
-            .capability_arc(Arc::new(EnvironmentTools::default()))
+            .capability_arc(Arc::new(EnvironmentCapability::default()))
             .build()
             .unwrap();
         let input = RunInput {

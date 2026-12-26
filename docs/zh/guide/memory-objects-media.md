@@ -13,9 +13,9 @@ description: 绑定有版本的记忆、导入智能体对象，并将媒体投�
 
 ```rust
 let bindings = bindings
-    .bind(&memory, memory_mounts)
-    .bind_object_store(&objects, export);
-let (bindings, controller) = bindings.with_environment(catalog);
+    .with_capability_input(&memory, memory_mounts)
+    .with_object_store_export(export);
+let (bindings, controller) = bindings.bind_mounts(catalog);
 ```
 
 调用 `asset_ref` 时传入：

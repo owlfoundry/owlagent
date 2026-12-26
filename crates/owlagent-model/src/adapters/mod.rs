@@ -76,7 +76,7 @@ mod tests {
     use super::{
         CallbackAuth, EndpointPolicy, StaticApiKey, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions},
-        google::{GenerateContentOptions, GoogleDeployment, GoogleGemini},
+        google::{GenerateContentOptions, GoogleDeployment, GoogleGenerateContent},
         openai::{
             ChatCompletionsOptions, OpenAiChatCompletions, OpenAiResponses, ResponsesOptions,
         },
@@ -100,7 +100,7 @@ mod tests {
                     auth.clone(),
                 )
                 .unwrap()
-                .binding(),
+                .into_binding(),
                 "openai.example.test:8443",
             ),
             (
@@ -113,11 +113,11 @@ mod tests {
                     auth.clone(),
                 )
                 .unwrap()
-                .binding(),
+                .into_binding(),
                 "api.anthropic.com",
             ),
             (
-                GoogleGemini::bind(
+                GoogleGenerateContent::bind(
                     profile,
                     GoogleDeployment::GenerativeLanguage,
                     None,
@@ -127,7 +127,7 @@ mod tests {
                     auth,
                 )
                 .unwrap()
-                .binding(),
+                .into_binding(),
                 "generativelanguage.googleapis.com",
             ),
         ];
@@ -150,6 +150,49 @@ mod tests {
     }
 
     #[test]
+    fn chat_completions_from_env_uses_official_public_route() {
+        // Test the real environment-reading constructor in a child process, without
+        // mutating this process's environment or requiring a real credential.
+        const CHILD: &str = "OWLAGENT_TEST_OFFICIAL_CHAT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "adapters::tests::chat_completions_from_env_uses_official_public_route",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("OPENAI_API_KEY", "fixture")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let chat = OpenAiChatCompletions::from_env("fixture-model").unwrap();
+        assert_eq!(
+            chat.private_network_access(),
+            Some(PrivateNetworkAccess::Deny)
+        );
+        let route = &chat.profile().route;
+        assert_eq!(route.model_id, "fixture-model");
+        assert_eq!(route.dialect, "chat");
+        assert_eq!(
+            route.origin.endpoint_or_deployment,
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat.into_binding().egress(),
+            &EgressPolicy::AllowedHosts(["api.openai.com".into()].into())
+        );
+    }
+
+    #[test]
     fn proxies_and_undeclared_auth_do_not_claim_narrow_egress() {
         let url = "https://provider.example.test/v1/responses";
         let profile = super::env_profile("model", "openai", "responses", url);
@@ -168,7 +211,7 @@ mod tests {
             auth.clone(),
         )
         .unwrap()
-        .binding();
+        .into_binding();
         let chat = OpenAiChatCompletions::bind(
             profile.clone(),
             "https://provider.example.test/v1/chat/completions",
@@ -194,7 +237,7 @@ mod tests {
             callback,
         )
         .unwrap()
-        .binding();
+        .into_binding();
         for binding in [proxied, unknown] {
             assert_eq!(binding.egress(), &EgressPolicy::Unrestricted);
             let selector = binding.default_selector();

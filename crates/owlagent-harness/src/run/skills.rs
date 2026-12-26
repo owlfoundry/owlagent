@@ -4,8 +4,9 @@ use std::{
     time::Instant,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -79,14 +80,14 @@ pub trait SkillSource: Send + Sync {
         identity: &'a RunIdentity,
         limits: SkillLimits,
         deadline: Instant,
-    ) -> ModelFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>>;
     fn read<'a>(
         &'a self,
         identity: &'a RunIdentity,
         reference: &'a SkillRef,
         limits: SkillLimits,
         deadline: Instant,
-    ) -> ModelFuture<'a, Result<SkillContent, SafeFailure>>;
+    ) -> BoxFuture<'a, Result<SkillContent, SafeFailure>>;
 }
 
 /// Discovers immediate child directories containing `SKILL.md` on an authorized Run view.
@@ -321,7 +322,7 @@ impl SkillSource for BoundEnvironmentSkills<'_> {
         _: &'a RunIdentity,
         limits: SkillLimits,
         _: Instant,
-    ) -> ModelFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
         Box::pin(self.discover(limits))
     }
 
@@ -331,7 +332,7 @@ impl SkillSource for BoundEnvironmentSkills<'_> {
         reference: &'a SkillRef,
         limits: SkillLimits,
         _: Instant,
-    ) -> ModelFuture<'a, Result<SkillContent, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<SkillContent, SafeFailure>> {
         Box::pin(async move {
             self.read_exact(identity, reference, limits)
                 .await
@@ -517,7 +518,8 @@ mod tests {
         Action, EnvironmentAuthority, EnvironmentBinding, EnvironmentConnector,
         EnvironmentController, EnvironmentDescriptor, EnvironmentExecution, EnvironmentMount,
         EnvironmentOwner, EnvironmentSource, FileEntry, FileKind, FileOperation, FileRequest,
-        FileResponse, MountCatalog, PathStyle, TargetEvidence, direct_local::DirectLocal,
+        FileResponse, MountCatalog, PathStyle, TargetEvidence,
+        direct_local::LocalEnvironmentSource,
     };
 
     use super::*;
@@ -575,7 +577,7 @@ mod tests {
         let body = "private instructions";
         std::fs::write(&path, body).unwrap();
         let root = directory.path().to_str().unwrap();
-        let native = Arc::new(DirectLocal::new(root, root, None).unwrap());
+        let native = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
         let descriptor_root = native.descriptor().root;
         let reads = Arc::new(AtomicUsize::new(0));
         let config_mount = || {
@@ -661,7 +663,7 @@ mod tests {
         const BODY: &str = "same content";
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_str().unwrap();
-        let native = Arc::new(DirectLocal::new(root, root, None).unwrap());
+        let native = Arc::new(LocalEnvironmentSource::new(root, root, None).unwrap());
         let descriptor_root = native.descriptor().root;
         let mount = || mount(native.clone(), Arc::new(|_| true));
         let (owner, control) = active(mount());
@@ -756,7 +758,7 @@ mod tests {
             &self,
             _: Option<PortableState>,
             _: CancellationToken,
-        ) -> ModelFuture<'_, crate::environment::Result<Box<dyn EnvironmentConnector>>> {
+        ) -> BoxFuture<'_, crate::environment::Result<Box<dyn EnvironmentConnector>>> {
             Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn EnvironmentConnector>) })
         }
     }
@@ -765,8 +767,7 @@ mod tests {
         fn open(
             self: Box<Self>,
             _: CancellationToken,
-        ) -> ModelFuture<'static, crate::environment::Result<Box<dyn EnvironmentExecution>>>
-        {
+        ) -> BoxFuture<'static, crate::environment::Result<Box<dyn EnvironmentExecution>>> {
             Box::pin(async { Ok(self as Box<dyn EnvironmentExecution>) })
         }
     }
@@ -780,7 +781,7 @@ mod tests {
             &self,
             request: FileRequest,
             _: CancellationToken,
-        ) -> ModelFuture<'_, crate::environment::Result<FileResponse>> {
+        ) -> BoxFuture<'_, crate::environment::Result<FileResponse>> {
             Box::pin(async move {
                 match request.operation {
                     FileOperation::Stat => {

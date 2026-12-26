@@ -5,16 +5,17 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{ExecutionId, RunId};
 use owlagent_harness::{
-    HarnessRunEvent,
+    RunEvent,
     checkpoint::{CheckpointCandidate, CheckpointCompatibility, PassiveChild, RestoreRequest},
     composition::BuildError,
-    run::{EgressPolicy, HarnessObservation, ModelBinding, RunBindings, RunIdentity, RunMode},
+    run::{EgressPolicy, ModelBinding, RunBindings, RunIdentity, RunMode, RunObservation},
     steering::{HandoffAction, HandoffMode, SteeringAdmission, SteeringReceipt},
     subagents::{
-        self, Admission, ChildEdge, InlineApproval, InlineHost, InlineInvocation, ParentCall,
-        SubagentOperator,
+        self, AdmissionOutcome, ChildEdge, InlineApproval, InlineHost, InlineInvocation,
+        ParentCall, SubagentOperator,
     },
     tools::{
         DeferWhen, EffectEvidence, EffectGate, EffectIntent, ExecutionObligation, GateDecision,
@@ -23,7 +24,7 @@ use owlagent_harness::{
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
-    ModelFuture, testing::StepBarrier,
+    testing::StepBarrier,
 };
 use tokio::sync::Notify;
 
@@ -43,18 +44,15 @@ fn edge(name: &str, child: &Agent<(), String>) -> ChildEdge {
 
 #[test]
 fn rejects_duplicate_edges_and_logical_cycles_at_build() {
-    let leaf = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .build()
-        .unwrap();
+    let leaf = AgentBuilder::new("leaf").unpriced().build().unwrap();
     let nested = AgentBuilder::new("nested")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .subagent_edge(edge("under", &leaf))
         .build()
         .unwrap();
     assert!(matches!(
         AgentBuilder::new("leaf")
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .subagent_edge(edge("back", &nested))
             .build(),
         Err(BuildError::ChildCycle)
@@ -81,7 +79,7 @@ fn rejects_duplicate_edges_and_logical_cycles_at_build() {
 
 type FixtureResources = dyn Fn(&InlineInvocation) -> subagents::InlineResources + Send + Sync;
 type FixtureClaim =
-    dyn Fn(&InlineInvocation) -> ModelFuture<'static, Result<(), SafeFailure>> + Send + Sync;
+    dyn Fn(&InlineInvocation) -> BoxFuture<'static, Result<(), SafeFailure>> + Send + Sync;
 
 struct InlineFixture {
     model: Arc<ScriptedModel>,
@@ -112,7 +110,7 @@ impl InlineHost for InlineFixture {
         Ok(format!("explicit:{}", edge.name))
     }
 
-    fn claim(&self, invocation: &InlineInvocation) -> ModelFuture<'_, Result<(), SafeFailure>> {
+    fn claim(&self, invocation: &InlineInvocation) -> BoxFuture<'_, Result<(), SafeFailure>> {
         if let Some(claim) = &self.claim {
             claim(invocation)
         } else {
@@ -153,7 +151,7 @@ impl InlineHost for InlineFixture {
             ..owlagent_harness::run::HostConfiguration::default()
         });
         if let Some(check) = &self.generation {
-            bindings = bindings.with_model_call_check(check.clone());
+            bindings = bindings.with_generation_admission(check.clone());
         }
         if let Some(reviewer) = &self.reviewer {
             bindings = bindings.with_tool_reviewer(reviewer.clone());
@@ -195,7 +193,7 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
     let (_provider, spans, config) = super::trace_fixture();
     let child = AgentBuilder::new("leaf")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(counting_tool(tool, &count, true));
     #[cfg(feature = "otel")]
     let child = child.otel(config());
@@ -233,13 +231,13 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
     let mut done = BTreeSet::new();
     let root = loop {
         match stream.next().await.expect("terminal") {
-            HarnessRunEvent::Observation {
+            RunEvent::Observation {
                 header,
                 observation,
             } => {
                 assert!(header.sequence > last);
                 last = header.sequence;
-                if let HarnessObservation::Child {
+                if let RunObservation::Child {
                     parent_run,
                     header: child,
                     observation,
@@ -247,15 +245,15 @@ async fn real_inline_children_claim_distinct_identities_and_forward_events_befor
                 {
                     assert_eq!(parent_run, header.run_id);
                     assert_ne!(header.thread_id, child.thread_id);
-                    if matches!(*observation, HarnessObservation::ChildStarted { .. }) {
+                    if matches!(*observation, RunObservation::ChildStarted { .. }) {
                         assert!(child_ids.insert(child.thread_id.clone()));
                     }
-                    if matches!(*observation, HarnessObservation::ChildFinished { .. }) {
+                    if matches!(*observation, RunObservation::ChildFinished { .. }) {
                         assert!(done.insert(child.thread_id));
                     }
                 }
             }
-            HarnessRunEvent::Result(event) => break event.result,
+            RunEvent::Result(event) => break event.result,
         }
     };
     assert_eq!(
@@ -343,7 +341,7 @@ struct OperatorFixture {
 }
 
 impl SubagentOperator for OperatorFixture {
-    fn delegate(&self, request: subagents::Delegate) -> ModelFuture<'_, Admission> {
+    fn delegate(&self, request: subagents::Delegate) -> BoxFuture<'_, AdmissionOutcome> {
         let key = request
             .plan
             .parent
@@ -352,14 +350,14 @@ impl SubagentOperator for OperatorFixture {
         let mut admissions = self.admissions.lock().unwrap();
         let disposition = if let Some((plan, _, receipt)) = admissions.get(&key) {
             if *plan == request.plan {
-                Admission::Accepted(receipt.clone())
+                AdmissionOutcome::Accepted(receipt.clone())
             } else {
-                Admission::Conflict
+                AdmissionOutcome::Conflict
             }
         } else {
             admissions.insert(key, (request.plan.clone(), None, self.initial.clone()));
             assert!(self.queue.lock().unwrap().replace(request).is_none());
-            Admission::Unknown
+            AdmissionOutcome::Unknown
         };
         Box::pin(async move { disposition })
     }
@@ -368,13 +366,15 @@ impl SubagentOperator for OperatorFixture {
         &self,
         _caller: ParentCall,
         query: subagents::Query,
-    ) -> ModelFuture<'_, Result<subagents::Info, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<subagents::Info, SafeFailure>> {
         Box::pin(async move {
             let subagents::Query::Admission(key) = query else {
                 panic!("lookup the original key")
             };
             let receipt = self.admissions.lock().unwrap()[&key].2.clone();
-            Ok(subagents::Info::Admission(Admission::Accepted(receipt)))
+            Ok(subagents::Info::Admission(AdmissionOutcome::Accepted(
+                receipt,
+            )))
         })
     }
 
@@ -383,7 +383,7 @@ impl SubagentOperator for OperatorFixture {
         _caller: ParentCall,
         execution: ExecutionId,
         _budget: Duration,
-    ) -> ModelFuture<'_, Result<subagents::ExecutionInfo, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<subagents::ExecutionInfo, SafeFailure>> {
         Box::pin(async move {
             assert_eq!(execution.as_str(), "job");
             self.waiting.notify_one();
@@ -395,18 +395,18 @@ impl SubagentOperator for OperatorFixture {
         &self,
         _: ParentCall,
         _: subagents::Steering,
-    ) -> ModelFuture<'_, Result<SteeringReceipt, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<SteeringReceipt, SafeFailure>> {
         panic!("observation yield isn't child steering")
     }
     fn cancel(
         &self,
         _: ParentCall,
         _: ExecutionId,
-    ) -> ModelFuture<'_, Result<subagents::CancelAck, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<subagents::CancelAck, SafeFailure>> {
         self.cancelled.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(subagents::CancelAck::Requested) })
     }
-    fn resume(&self, request: subagents::Resume) -> ModelFuture<'_, Admission> {
+    fn resume(&self, request: subagents::Resume) -> BoxFuture<'_, AdmissionOutcome> {
         Box::pin(async move {
             let key = request
                 .plan
@@ -417,9 +417,9 @@ impl SubagentOperator for OperatorFixture {
                 return if *plan == request.plan
                     && predecessor.as_ref() == Some(&request.predecessor)
                 {
-                    Admission::Accepted(receipt.clone())
+                    AdmissionOutcome::Accepted(receipt.clone())
                 } else {
-                    Admission::Conflict
+                    AdmissionOutcome::Conflict
                 };
             }
             let head = self.head.lock().unwrap();
@@ -428,7 +428,7 @@ impl SubagentOperator for OperatorFixture {
                     && request.predecessor.execution == self.initial.execution
                     && request.plan.definition.id == request.definition.id()
             }) else {
-                return Admission::Rejected(failure("invalid_predecessor"));
+                return AdmissionOutcome::Rejected(failure("invalid_predecessor"));
             };
             let scope = &cut.state().history.scope;
             if self
@@ -437,7 +437,7 @@ impl SubagentOperator for OperatorFixture {
                 .head(scope)
                 .is_none_or(|head| head.cut_id() != cut.cut_id())
             {
-                return Admission::Rejected(failure("stale_writer"));
+                return AdmissionOutcome::Rejected(failure("stale_writer"));
             }
             let receipt = subagents::Receipt {
                 execution: ExecutionId::new("linked-job"),
@@ -449,7 +449,7 @@ impl SubagentOperator for OperatorFixture {
                 key,
                 (request.plan, Some(request.predecessor), receipt.clone()),
             );
-            Admission::Accepted(receipt)
+            AdmissionOutcome::Accepted(receipt)
         })
     }
 }
@@ -462,7 +462,7 @@ async fn operator_recovers_lost_admission_and_top_level_wait_yields_only_observa
     approval.permission = PermissionMode::Ask;
     approval.version = "approval-v1".into();
     let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .output(output_contract())
         .tool(counting_tool(approval, &calls, true))
         .build()
@@ -624,18 +624,18 @@ async fn exercise_independent_child(
             },
         )
     };
-    let Admission::Accepted(linked) = operator.resume(resume()).await else {
+    let AdmissionOutcome::Accepted(linked) = operator.resume(resume()).await else {
         panic!("linked resume")
     };
     assert_eq!(
         operator.resume(resume()).await,
-        Admission::Accepted(linked.clone())
+        AdmissionOutcome::Accepted(linked.clone())
     );
     let mut conflict = resume();
     conflict.plan.context = subagents::AppliedContext::Task {
         task: "different".into(),
     };
-    assert_eq!(operator.resume(conflict).await, Admission::Conflict);
+    assert_eq!(operator.resume(conflict).await, AdmissionOutcome::Conflict);
     assert_ne!(linked.execution, operator.initial.execution);
     assert_eq!(
         linked.resumed_from.as_ref(),
@@ -653,7 +653,7 @@ impl owlagent_harness::checkpoint::RestoreAuthority for NestedAuthority {
         _identity: &'a owlagent_harness::run::RunIdentity,
         _selection: &'a owlagent_harness::checkpoint::PublicationSelection,
         request: &'a owlagent_harness::checkpoint::RestoreRequest,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             assert_eq!(self.0.cut_id(), request.cut.cut_id());
             assert!(request.input.is_some());
@@ -672,7 +672,7 @@ impl EffectGate for RecordingGate {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         if intent.effect.method == "escaped_action" {
             assert!(
                 self.escaped
@@ -693,7 +693,7 @@ impl EffectGate for RecordingGate {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.core.record(intent, evidence)
     }
 
@@ -701,7 +701,7 @@ impl EffectGate for RecordingGate {
         &'a self,
         caller: &'a RunIdentity,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         self.core.reconcile(caller, intent)
     }
 }
@@ -739,7 +739,7 @@ fn inline_reference(parts: Vec<RequestPart>) -> String {
 async fn interrupted_inline_race_reconciles_the_original_effect_before_reusing_the_cut() {
     let calls = Arc::new(AtomicUsize::new(0));
     let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(counting_tool(
             ToolDeclaration::new("escaped_action", json!({"type":"object"})),
             &calls,
@@ -880,7 +880,7 @@ async fn interrupted_inline_race_reconciles_the_original_effect_before_reusing_t
 
 #[tokio::test]
 async fn inline_environment_cannot_follow_a_replaced_mount() {
-    use owlagent_harness::environment::{Action, EnvironmentTools, MountCatalog};
+    use owlagent_harness::environment::{Action, EnvironmentCapability, MountCatalog};
     let initial = tempfile::tempdir().unwrap();
     let replacement = tempfile::tempdir().unwrap();
     std::fs::write(replacement.path().join("canary"), b"parent only").unwrap();
@@ -893,13 +893,13 @@ async fn inline_environment_cannot_follow_a_replaced_mount() {
         text("child done"),
     ]);
     let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .capability_arc(Arc::new(EnvironmentTools::default()))
+        .unpriced()
+        .capability_arc(Arc::new(EnvironmentCapability::default()))
         .build()
         .unwrap();
     let parent = builder()
         .subagent_edge(edge("one", &child))
-        .capability_arc(Arc::new(EnvironmentTools::default()))
+        .capability_arc(Arc::new(EnvironmentCapability::default()))
         .build()
         .unwrap();
     let (mut root_barrier, root_waiter) = owlagent_model::testing::StepBarrier::pair();
@@ -920,7 +920,7 @@ async fn inline_environment_cannot_follow_a_replaced_mount() {
     let (bindings, controller) = host
         .bindings()
         .0
-        .with_environment(MountCatalog::new([], None).unwrap());
+        .bind_mounts(MountCatalog::new([], None).unwrap());
     let known_mount = Arc::new(Mutex::new(None));
     let grant = known_mount.clone();
     let child_host = Arc::new(InlineFixture {
@@ -992,17 +992,17 @@ async fn inline_browser_requires_explicit_delegation() {
     use owlagent_harness::{
         browser::{
             BrowserBinding, BrowserCatalog, BrowserRuntime, BrowserScope, BrowserTool, TabAccess,
-            WebSocketSource,
+            WebSocketBrowserSource,
         },
-        capability::browser::BrowserUseCapability,
+        capability::browser::BrowserCapability,
     };
     let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .capability_arc(Arc::new(BrowserUseCapability::new([BrowserTool::Tabs])))
+        .unpriced()
+        .capability_arc(Arc::new(BrowserCapability::new([BrowserTool::Tabs])))
         .build()
         .unwrap();
     let parent = builder()
-        .capability_arc(Arc::new(BrowserUseCapability::new([BrowserTool::Tabs])))
+        .capability_arc(Arc::new(BrowserCapability::new([BrowserTool::Tabs])))
         .subagent_edge(edge("empty", &child))
         .subagent_edge(edge("granted", &child))
         .build()
@@ -1015,7 +1015,7 @@ async fn inline_browser_requires_explicit_delegation() {
     .with_execution(Arc::new(TestExecution::default()), false);
     // Preparation alone must not start a CDP connection.
     let scope = BrowserScope::new(
-        BrowserRuntime::new(Arc::new(WebSocketSource::new("ws://127.0.0.1:1"))),
+        BrowserRuntime::new(Arc::new(WebSocketBrowserSource::new("ws://127.0.0.1:1"))),
         TabAccess::Owned,
         vec!["owned-tab".into()],
     );
@@ -1074,12 +1074,9 @@ async fn inline_checkpoint_keeps_externalized_grandchild_through_recursive_fork(
         run::{CheckpointBlobs, HostConfiguration},
     };
     use owlagent_storage::state::StateBlobStore;
-    let leaf = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .build()
-        .unwrap();
+    let leaf = AgentBuilder::new("leaf").unpriced().build().unwrap();
     let branch = AgentBuilder::new("branch")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .subagent_edge(edge("leaf", &leaf))
         .build()
         .unwrap();
@@ -1192,7 +1189,7 @@ async fn external_during_inline_approval(permission: PermissionMode, effective_e
     let calls = dispatched.clone();
     let mut declaration = ToolDeclaration::new("child_action", json!({"type":"object"}));
     declaration.permission = permission;
-    let tool = Tool::standalone(
+    let tool = Tool::raw_standalone(
         declaration,
         move |mut args: Value| {
             if effective_external && args["normalize"] == true {
@@ -1215,7 +1212,7 @@ async fn external_during_inline_approval(permission: PermissionMode, effective_e
         }
     });
     let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(tool)
         .tool_review_policy(ReviewPolicy {
             at_threshold: ReviewAction::Ask,
@@ -1281,7 +1278,7 @@ async fn child_unknown_keeps_original_correlation_and_fences_the_parent_batch() 
 
     let dispatches = Arc::new(AtomicUsize::new(0));
     let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(counting_tool(
             ToolDeclaration::new("escaped_action", json!({"type":"object"})),
             &dispatches,
@@ -1320,16 +1317,16 @@ async fn child_unknown_keeps_original_correlation_and_fences_the_parent_batch() 
     let mut child_obligations = None;
     let result = loop {
         match stream.next().await.unwrap() {
-            HarnessRunEvent::Observation {
+            RunEvent::Observation {
                 observation:
-                    HarnessObservation::Child {
+                    RunObservation::Child {
                         header,
                         observation,
                         ..
                     },
                 ..
             } => {
-                if let HarnessObservation::ChildFinished {
+                if let RunObservation::ChildFinished {
                     execution_obligations,
                     ..
                 } = *observation
@@ -1337,8 +1334,8 @@ async fn child_unknown_keeps_original_correlation_and_fences_the_parent_batch() 
                     child_obligations = Some((header, execution_obligations));
                 }
             }
-            HarnessRunEvent::Observation { .. } => (),
-            HarnessRunEvent::Result(event) => break event.result,
+            RunEvent::Observation { .. } => (),
+            RunEvent::Result(event) => break event.result,
         }
     };
     let (header, obligations) = child_obligations.unwrap();
@@ -1372,7 +1369,7 @@ impl GenerationAdmission for DenyChildGeneration {
     fn admit(
         &self,
         _: GenerationAdmissionRequest,
-    ) -> ModelFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<AdmittedGeneration, SafeFailure>> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err(failure("child_generation_refused")) })
     }
@@ -1380,10 +1377,7 @@ impl GenerationAdmission for DenyChildGeneration {
 
 #[tokio::test]
 async fn child_generation_gate_still_denies_when_parent_has_no_generation_gate() {
-    let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .build()
-        .unwrap();
+    let child = AgentBuilder::new("leaf").unpriced().build().unwrap();
     let parent = builder()
         .subagent_edge(edge("one", &child))
         .build()
@@ -1427,10 +1421,7 @@ async fn child_generation_gate_still_denies_when_parent_has_no_generation_gate()
 async fn deferred_approval_resumes_delegate_exactly_once() {
     use super::deferred::{approving, fresh, head, overrides, request, successor};
 
-    let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .build()
-        .unwrap();
+    let child = AgentBuilder::new("leaf").unpriced().build().unwrap();
     let parent = builder()
         .subagent_edge(edge("one", &child))
         .tool_permissions(ToolPermissions {
@@ -1487,7 +1478,7 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
 
     let dispatched = Arc::new(AtomicUsize::new(0));
     let child = AgentBuilder::new("leaf")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .tool(counting_tool(
             ToolDeclaration::new("child_work", json!({"type":"object"})),
             &dispatched,
@@ -1540,12 +1531,12 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
                     in_review = true;
                 }
                 event = stream.next() => match event.unwrap() {
-                    HarnessRunEvent::Observation { observation: HarnessObservation::Child { observation, .. }, .. } => {
+                    RunEvent::Observation { observation: RunObservation::Child { observation, .. }, .. } => {
                         observations += 1;
-                        finished |= matches!(*observation, HarnessObservation::ChildFinished { disposition: RunDisposition::Completed, .. });
+                        finished |= matches!(*observation, RunObservation::ChildFinished { disposition: RunDisposition::Completed, .. });
                     }
-                    HarnessRunEvent::Observation { .. } => (),
-                    HarnessRunEvent::Result(event) => {
+                    RunEvent::Observation { .. } => (),
+                    RunEvent::Result(event) => {
                         assert!(released, "parent returned before child events unblocked review");
                         break event.result;
                     }
@@ -1572,7 +1563,7 @@ async fn real_async_submission_carries_only_a_detached_tool_link() {
         let (_provider, spans, config) = super::trace_fixture();
         let child = AgentBuilder::new("trace-child")
             .default_dependencies(|| ())
-            .cost_policy(ModelCostPolicy::Disabled)
+            .unpriced()
             .otel(config())
             .build()
             .unwrap();

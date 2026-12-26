@@ -1,5 +1,5 @@
 use owlagent::{
-    Agent, LocalHost, ModelBinding,
+    Agent, EmbeddedHost, ModelBinding,
     model::{EgressPolicy, testing::TestModel},
 };
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = TestModel::new()
         .custom_output("Hello from OwlAgent".into());
-    let host = LocalHost::new(ModelBinding::new(
+    let host = EmbeddedHost::new(ModelBinding::new(
         Arc::new(model), EgressPolicy::LocalOnly,
     ));
 

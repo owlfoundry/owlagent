@@ -8,11 +8,12 @@ use std::{
     time::Instant,
 };
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{Content, InputId, InputKey, InputSource, Message, RequestPart, SafeFailure};
 use owlagent_harness::{
     Agent, AgentBuilder, RunInput,
     checkpoint::RestoreRequest,
-    composition::{ModelCostPolicy, OutputContract},
+    composition::OutputContract,
     run::{
         ContextBudget, ContextContribution, ContextData, ContextRetention, InstructionBlock,
         InstructionPlacement, RequestContext, RunDisposition, RunIdentity, RunUse, SkillContent,
@@ -21,7 +22,7 @@ use owlagent_harness::{
     testing::TestHost,
 };
 use owlagent_model::{
-    FinishReason, InstructionStability, ModelFuture, PartDelta, PartKind, PromptCacheConfig,
+    FinishReason, InstructionStability, PartDelta, PartKind, PromptCacheConfig,
     PromptCacheRetention, ProviderEvent,
     testing::{ScriptedModel, Step},
 };
@@ -48,7 +49,7 @@ fn agent() -> Agent<(), String> {
     AgentBuilder::new("context")
         .instructions("authored")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap()
 }
@@ -394,7 +395,7 @@ impl SkillSource for Skills {
         _: &'a RunIdentity,
         _: SkillLimits,
         _: Instant,
-    ) -> ModelFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
         self.calls
             .lock()
             .unwrap()
@@ -412,7 +413,7 @@ impl SkillSource for Skills {
         selected: &'a SkillRef,
         _: SkillLimits,
         _: Instant,
-    ) -> ModelFuture<'a, Result<SkillContent, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<SkillContent, SafeFailure>> {
         assert_eq!(selected.source, self.source);
         self.calls
             .lock()
@@ -545,7 +546,7 @@ async fn prompted_schema_moves_dynamic_overlay_but_does_not_make_schema_replacea
             )
             .json_projection(JsonProjection::Prompted),
         )
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let context = RequestContext {
@@ -680,8 +681,8 @@ async fn projected_data_stays_after_the_entire_tool_reply_group() {
         TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
     let agent = AgentBuilder::new("context-tool-replies")
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
-        .tool(Tool::standalone(
+        .unpriced()
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("known", serde_json::json!({"type": "object"})),
             |value| {
                 if value.get("retry").is_some() {
@@ -939,7 +940,10 @@ async fn image_projection_evicts_in_nine_image_batches_without_changing_history(
             .collect();
         assert_eq!(details.len(), retained);
         assert_eq!(details.first(), Some(&"9"));
-        let cut = host.checkpoints().head(&result.history.scope).unwrap();
+        let cut = host
+            .checkpoints()
+            .head(&result.public_history.scope)
+            .unwrap();
         let Message::Request(request) = &cut.state().history.messages[0] else {
             panic!("canonical request")
         };
@@ -1117,7 +1121,7 @@ async fn media_capture_is_additive_and_does_not_change_restored_steering_identit
     let original_tool_image = tool_image.clone();
     let agent = AgentBuilder::new("capture")
         .capability_arc(Arc::new(capability.clone()))
-        .tool(Tool::standalone(
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("take_image", json!({"type":"object"})),
             Ok::<Value, SafeFailure>,
             None,
@@ -1125,7 +1129,7 @@ async fn media_capture_is_additive_and_does_not_change_restored_steering_identit
             move |()| Ok(vec![tool_image.clone()]),
         ))
         .output(OutputContract::text())
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .build()
         .unwrap();
     let original = fixture_image("image/jpeg", b"input bytes".as_slice());

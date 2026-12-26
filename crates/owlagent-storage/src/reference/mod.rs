@@ -22,7 +22,7 @@ use crate::StoreError;
 
 pub use blobs::{InMemoryStateBlobStore, LocalDirStateBlobStore};
 pub use catalog::{InMemoryObjectStore, LocalDirObjectStore};
-pub use files::{DirectoryFileStore, InMemoryFileStore};
+pub use files::{InMemoryFileStore, LocalDirFileStore};
 pub use records::InMemoryRecordStore;
 
 struct Payload {

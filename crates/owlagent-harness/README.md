@@ -17,16 +17,16 @@ and declared resources. Enable the `testing` feature for `testing::TestRunContex
 binding, entry, exit, and delivery without starting a model or dispatching a tool.
 
 Await `agent.run(input).host(bindings)` for the result or call `.stream()` on that bound
-invocation for events. Use `.embedded(local_host)` for a fresh, single-process Run.
+invocation for events. Use `.embedded(host)` for a fresh, single-process Run.
 The erased `AgentDefinition` exposes `stream_erased` and `run_erased` for Hosts that supply
 dependencies in `RunBindings`. Stream creation binds synchronously; the first
 poll starts execution on the current Tokio runtime. A drained stream emits one terminal item
-with the outcome, public history, local usage, and an accepted output on completion. Collection
+with the outcome, `public_history`, per-Run `usage`, unresolved `pending_usage`, and an accepted output on completion. Collection
 returns `StreamTruncated` only when it cannot receive that terminal. Dropping the owning
 stream requests cancellation. Retain `usage_recovery()` before polling to inspect accounting
 and cleanup after abandoning a stream.
 
-Bind a `UsageDeltaReporter` or `UsageReporter` for direct Host accounting; delta reporting takes
+Bind a `UsageDeltaReporter` or `UsageSnapshotReporter` for direct Host accounting; delta reporting takes
 precedence when both are present. The driver reports locally recorded usage before its display
 observation and retains unconfirmed evidence for reconciliation. A post-run session is offered
 only on terminal delivery. Use `testing::TestHost` for in-memory admissions, holds and usage
@@ -70,7 +70,7 @@ external usage.
 
 ## Steering and model recovery
 
-Clone `HarnessRunStream::steering()` before the first poll to retain a `SteeringHandle`.
+Clone `RunStream::steering()` before the first poll to retain a `SteeringHandle`.
 Submit a stable input key and submission ID with `Queued`, `BestEffortPreempt`, or
 `StrictPreempt`. The returned receipt fixes the acceptance position and handoff action;
 it does not confirm delivery to a model. Strict preemption requires a bound runtime and
@@ -140,16 +140,16 @@ Without a `ToolExecutionRuntime`, the Run owns the target scope and drains it on
 A bound runtime can accept transferable work, with an execution lease independent of the Run's
 checkpoint writer. Its `release_or_result` operation selects one foreground reply. A retained
 receipt satisfies the foreground wait; the Thread's explicit barriers still wait for the
-original completion. `HarnessRunResult::execution_obligations` distinguishes retained work,
+original completion. `RunResult::execution_obligations` distinguishes retained work,
 uncertain admission, and unowned effects. The Host can resolve or explicitly release a blocked
 dependency without granting replay permission.
 
 ## Environments
 
 Build a `MountCatalog` from Host-selected `EnvironmentMount` values, then pass it to
-`RunBindings::with_environment`. The call returns the bound Run configuration and a separate
+`RunBindings::bind_mounts`. The call returns the bound Run configuration and a separate
 `EnvironmentController` for live mount, replacement, unmount and default selection. Register
-`EnvironmentTools` to expose available operations and a request-local workspace outline. Other
+`EnvironmentCapability` to expose available operations and a request-local workspace outline. Other
 Capabilities receive a view only when they declare an Environment resource. An empty catalog
 supports model-only Runs.
 
@@ -162,7 +162,7 @@ borrowed views.
 
 An admitted use opens the selected provider through one shared readiness flight. Requests waiting
 on approval and requests denied in review leave it unopened. Shell review uses the failure policy
-unless the Host supplies a safe command projection through `EnvironmentTools`. Workspace outline
+unless the Host supplies a safe command projection through `EnvironmentCapability`. Workspace outline
 revisions reflect the visible targets and capabilities, not hidden catalog changes.
 
 The effect gate and `BeforeEffect`
@@ -173,11 +173,11 @@ The Run snapshots validated provider-owned portable data in `HarnessState.enviro
 closing executions. Providers export inline payloads with declared blob references; the existing
 checkpoint store can seal those payloads. A borrowed view does not export its parent's state.
 
-`DirectLocal` provides bounded Files and Shell using the Host process account. The Host supplies
+`LocalEnvironmentSource` provides bounded Files and Shell using the Host process account. The Host supplies
 an absolute native shell executable and its argument prefix. Restrictive egress settings reject
 mounts that expose unrestricted local Shell. File operations check path components for symbolic
 links and Windows reparse points; the Host must prevent concurrent untrusted changes to the
-native directory layout. Logical routing is not an OS sandbox. DirectLocal does not offer Ports,
+native directory layout. Logical routing is not an OS sandbox. `LocalEnvironmentSource` does not offer Ports,
 Computer, process discovery or a provider-enforced hard deadline.
 
 Without a runtime owner, an unfinished command returns a Run-local `process-*` reference.
@@ -189,14 +189,14 @@ dispatch. If the command inherits provider cleanup, the runtime waits for it wit
 budget. The effect gate retains the native result separately from cleanup failures, which the
 Host can drain through `EnvironmentController::take_cleanup_issues`.
 
-DirectLocal explicitly kills and reaps its direct child when stopped, and drains each stream
+`LocalEnvironmentSource` explicitly kills and reaps its direct child when stopped, and drains each stream
 under a bounded deadline. Direct
 child exit, stream EOF and process-tree cleanup are separate facts; descendant cleanup is
 unverified.
 
 ### Envd execution
 
-Enable `envd` and bind `environment::envd::Envd` as an `EnvironmentSource`. Construct it with
+Enable `envd` and bind `environment::envd::EnvdEnvironmentSource` as an `EnvironmentSource`. Construct it with
 `EnvdConfig` and a Host preparation callback that returns access to the configured EIP v1 Device.
 The source opens and recovers Sessions for authorized mounts. The Host owns Device provisioning,
 access, and recovery reference mapping.
@@ -233,16 +233,16 @@ as `UnknownEffect` and is not retried.
 
 ## Browsers
 
-Enable the independent `browser` feature and register `BrowserUseCapability` with the
+Enable the independent `browser` feature and register `BrowserCapability` with the
 Harness. Bind a Host-built `BrowserCatalog` through `RunBindings::with_browsers`. A
 `BrowserBinding` selects a `BrowserScope` on an explicit `Arc<BrowserRuntime>`. Reuse that
 `Arc` only when aliases should share a physical browser and its human-control gate. A
 single key is the implicit default; with multiple keys specify a default or select a key
 on each call. Tool preparation and context projection do not open a browser connection.
 
-`WebSocketSource` connects to a Host-authorized Chromium CDP endpoint. Implement
+`WebSocketBrowserSource` connects to a Host-authorized Chromium CDP endpoint. Implement
 `BrowserSource` and `CdpTransport` for a different ordered JSON carrier. With `envd` enabled
-as well, `browser::EnvdSource` bridges a Host-authorized EIP v1 CDP tunnel to the same runtime. The Host owns
+as well, `browser::EnvdBrowserSource` bridges a Host-authorized EIP v1 CDP tunnel to the same runtime. The Host owns
 endpoint trust, browser lifetime, and any native viewer. Call `BrowserRuntime::takeover`
 and await the closed automation gate before allowing human input. Revoke viewer input
 before calling `handback`. A tool can opt in to a bounded, interruptible handback wait if
@@ -279,7 +279,7 @@ folding. The Harness runs and publishes checkpoints independently of display.
 
 ## MCP, CodeAct, and Host providers
 
-Enable `mcp` for `ContextualMcp` and bind an `McpHost` to discover and invoke tools under the selected account. Enable `codeact` for `CodeActCapability` and supply a `CodeActRuntime` for restricted execution and admitted callbacks. The base `web` and `connector` modules expose Host provider interfaces. See the [integration guide](https://owlagent-docs.owlfoundry.org/guide/tools-and-connectors) for bindings and settlement.
+Enable `mcp` for `McpCapability` and bind an `McpHost` to discover and invoke tools under the selected account. Enable `codeact` for `CodeActCapability` and supply a `CodeActRuntime` for restricted execution and admitted callbacks. The base `web` and `connector` modules expose Host provider interfaces. See the [integration guide](https://owlagent-docs.owlfoundry.org/guide/tools-and-connectors) for bindings and settlement.
 
 ## Model tools and structured output
 
@@ -321,7 +321,7 @@ and restore authority. Inline children cannot suspend for deferred work. Runs wi
 prune declaratively deferred targets; a dynamic approval or external request settles safely
 without dispatch. `Tool::defer_when` classifies a local proposal before admission without I/O.
 
-After the Host confirms the `Waiting` cut, a suspended `HarnessRunResult` exposes a
+After the Host confirms the `Waiting` cut, a suspended `RunResult` exposes a
 `DeferredToolRequests` batch. Approval arguments use the tool's trusted redactor; external
 arguments are private unless the trusted `ExternalContract` supplies an explicit public
 projection. The Host can read the exact private proposal in the checkpoint. Output candidates
@@ -347,8 +347,8 @@ invokes the local target. An approval cannot authorize local dispatch if the too
 the approved arguments as an external request. When the group closes, an eligible output can complete the Run
 without a new model generation.
 
-Add `UserInteraction` for structured questions and `ClientTools` for data-only client tools.
-`UserInteraction::new()` registers `ask_user_question` and `ask_user_question_async`;
+Add `UserInteractionCapability` for structured questions and `ClientToolsCapability` for data-only client tools.
+`UserInteractionCapability::new()` registers `ask_user_question` and `ask_user_question_async`;
 use `.with_async(false)` to expose only the blocking tool without an execution runtime.
 Return choices or multiline free text as `ExternalResult::Answer`.
 `ClientToolsInput` replaces the full default list when overrides are enabled; an empty list

@@ -34,8 +34,9 @@ use owlagent_model::{
     },
     oauth::{
         AccessGrantSource, AtomicRecord, AtomicStore, BearerTokenExchange, CredentialScope,
-        CredentialSet, OAuthAuthSource, OAuthTarget, RefreshExchange, RefreshFailure, Replacement,
-        Reservation, Resolution, RotationOwner, SdkStore, StoreError, TokenEndpoint, Version,
+        CredentialSet, OAuthSource, OAuthTarget, RefreshExchange, RefreshFailure, Replacement,
+        Reservation, Resolution, RotationOwner, SingleOwnerStore, StoreError, TokenEndpoint,
+        Version,
     },
 };
 use serde_json::{Value, json};
@@ -127,10 +128,10 @@ fn policy() -> EndpointPolicy {
     }
 }
 
-fn auth(wire: &Wire, owner: Arc<RotationOwner>) -> Arc<OAuthAuthSource> {
+fn auth(wire: &Wire, owner: Arc<RotationOwner>) -> Arc<OAuthSource> {
     let origin = profile().route.origin;
     Arc::new(
-        OAuthAuthSource::bind(
+        OAuthSource::bind(
             owner,
             vec![
                 OAuthTarget::new(origin.clone(), &wire.http(API), Transport::Http, true).unwrap(),
@@ -270,7 +271,7 @@ impl Sdk {
     }
 }
 
-impl SdkStore for Sdk {
+impl SingleOwnerStore for Sdk {
     fn load<'a>(
         &'a self,
         _: &'a CredentialScope,
@@ -297,7 +298,7 @@ impl AccessGrantSource for Sdk {
         &'a self,
         scope: &'a CredentialScope,
     ) -> ModelFuture<'a, Result<CredentialSet, StoreError>> {
-        SdkStore::load(self, scope)
+        SingleOwnerStore::load(self, scope)
     }
 }
 
@@ -363,7 +364,7 @@ impl RefreshExchange for Exchanger {
 }
 
 fn sdk(store: Arc<Sdk>, exchanger: Arc<Exchanger>) -> Arc<RotationOwner> {
-    RotationOwner::sdk_managed(scope(), store, endpoint(), exchanger, LIMIT).unwrap()
+    RotationOwner::single_owner(scope(), store, endpoint(), exchanger, LIMIT).unwrap()
 }
 
 #[derive(Clone, Copy)]
@@ -614,7 +615,7 @@ fn http_oauth(wire: &Wire, token: &Wire, bound: &dyn Model, route: &str) -> Arc<
     )
     .unwrap();
     let endpoint = TokenEndpoint::new(scope.clone(), &token.http(TOKEN), true).unwrap();
-    let owner = RotationOwner::sdk_managed(
+    let owner = RotationOwner::single_owner(
         scope,
         Sdk::new(credentials),
         endpoint,
@@ -630,7 +631,7 @@ fn http_oauth(wire: &Wire, token: &Wire, bound: &dyn Model, route: &str) -> Arc<
     )
     .unwrap();
     let target = OAuthTarget::new(origin, &wire.http(route), Transport::Http, true).unwrap();
-    Arc::new(OAuthAuthSource::bind(owner, vec![target]).unwrap())
+    Arc::new(OAuthSource::bind(owner, vec![target]).unwrap())
 }
 
 fn refreshed_token() -> Action {
@@ -1819,7 +1820,7 @@ async fn token_reply_rejects_foreign_or_conflicting_identity_without_resolving_t
             let owner = if use_atomic {
                 RotationOwner::atomic(scope(), atomic_store.clone(), endpoint, exchange, LIMIT)
             } else {
-                RotationOwner::sdk_managed(scope(), sdk_store.clone(), endpoint, exchange, LIMIT)
+                RotationOwner::single_owner(scope(), sdk_store.clone(), endpoint, exchange, LIMIT)
             }
             .unwrap();
             let model = responses(&wire, auth(&wire, owner), false);

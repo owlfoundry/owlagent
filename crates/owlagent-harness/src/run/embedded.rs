@@ -6,10 +6,10 @@ use std::{
 };
 
 use owlagent_core::{
-    CostCatalog, EffectDisposition, HistoryScope, LineageId, OperationId, PrivateNetworkAccess,
-    RunId, SafeFailure, ThreadId,
+    BoxFuture, CostCatalog, EffectDisposition, HistoryScope, LineageId, OperationId,
+    PrivateNetworkAccess, RunId, SafeFailure, ThreadId,
 };
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     AgentDefinition,
-    environment::{self, MountCatalog, direct_local::DirectLocal},
+    environment::{self, MountCatalog, direct_local::LocalEnvironmentSource},
     tools::{
         EffectEvidence, EffectGate, EffectIntent, EffectOwner, EffectPermit, GateDecision,
         ThreadOrdering, surface,
@@ -29,14 +29,14 @@ use crate::{
 /// Its execution evidence lasts for this Run only. Use application-owned bindings for recovery,
 /// dynamic tools, provider proxies, or external authority.
 #[must_use]
-pub struct LocalHost<'a> {
+pub struct EmbeddedHost<'a> {
     model: ModelBinding<'a>,
     workspace: Option<MountCatalog>,
     pricing: Option<Arc<dyn CostCatalog>>,
     cancellation: CancellationToken,
 }
 
-impl<'a> LocalHost<'a> {
+impl<'a> EmbeddedHost<'a> {
     pub fn new(model: ModelBinding<'a>) -> Self {
         Self {
             model,
@@ -50,11 +50,11 @@ impl<'a> LocalHost<'a> {
     /// # Errors
     /// Rejects invalid paths and paths that do not identify a directory.
     pub fn with_workspace(mut self, path: impl AsRef<Path>) -> environment::Result<Self> {
-        self.workspace = Some(DirectLocal::workspace(path)?);
+        self.workspace = Some(LocalEnvironmentSource::workspace(path)?);
         Ok(self)
     }
 
-    pub fn with_pricing(mut self, catalog: Arc<dyn CostCatalog>) -> Self {
+    pub fn with_cost_catalog(mut self, catalog: Arc<dyn CostCatalog>) -> Self {
         self.pricing = Some(catalog);
         self
     }
@@ -113,14 +113,14 @@ impl<'a> LocalHost<'a> {
             claims: Arc::default(),
         };
         let mut bindings = RunBindings::new(identity, self.model, authority, self.cancellation)
-            .execution(Arc::new(ordering), Arc::new(gate))
+            .with_execution_guards(Arc::new(ordering), Arc::new(gate))
             .restrict_host_limits(&RunLimits {
                 private_network_access: Some(PrivateNetworkAccess::Deny),
                 ..RunLimits::default()
             });
         bindings.execution.static_local_only = true;
         if let Some(workspace) = self.workspace {
-            bindings = bindings.with_environment(workspace).0;
+            bindings = bindings.with_mounts(workspace);
         }
         if let Some(pricing) = self.pricing {
             bindings = bindings.with_cost_catalog(pricing);
@@ -129,7 +129,7 @@ impl<'a> LocalHost<'a> {
     }
 }
 
-impl<'a> From<ModelBinding<'a>> for LocalHost<'a> {
+impl<'a> From<ModelBinding<'a>> for EmbeddedHost<'a> {
     fn from(model: ModelBinding<'a>) -> Self {
         Self::new(model)
     }
@@ -151,7 +151,7 @@ impl EffectGate for LocalGate {
     fn before_effect<'a>(
         &'a self,
         intent: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<GateDecision, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
         Box::pin(async move {
             if !matches!(
                 intent.effect.owner,
@@ -199,7 +199,7 @@ impl EffectGate for LocalGate {
         &'a self,
         intent: &'a EffectIntent,
         evidence: EffectEvidence,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let mut claims = self.claims.lock().expect("local effect ledger");
             let claim = claims
@@ -224,7 +224,7 @@ impl EffectGate for LocalGate {
         &'a self,
         _: &'a RunIdentity,
         _: &'a EffectIntent,
-    ) -> ModelFuture<'a, Result<EffectEvidence, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
         Box::pin(std::future::ready(Ok(EffectEvidence::operation(
             EffectDisposition::UnknownEffect,
         ))))

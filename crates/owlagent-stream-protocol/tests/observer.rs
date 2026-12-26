@@ -9,21 +9,21 @@ use std::{
 };
 
 use futures_util::StreamExt;
+use owlagent_core::BoxFuture;
 use owlagent_core::{
     Content, ExecutionId, InputId, InputKey, InputSource, ModelAttemptId, RequestUsage, ResponseId,
     SafeFailure, SubmissionId, Usage, UsageUpdate, UsageUpdateMode,
 };
 use owlagent_harness::{
-    Agent, AgentBuilder, HarnessRunEvent, HarnessRunStream, RunInput,
+    Agent, AgentBuilder, RunEvent, RunInput, RunStream,
     checkpoint::{CheckpointCompatibility, RestoreRequest},
-    composition::ModelCostPolicy,
     run::{
-        EgressPolicy, EventHeader, HarnessObservation, ModelBinding, ModelPartKey, PublicPartKind,
-        RunBindings,
+        EgressPolicy, EventHeader, ModelBinding, ModelPartKey, PublicPartKind, RunBindings,
+        RunObservation,
     },
     steering::{HandoffAction, HandoffMode, SteeringAdmission, SteeringOptions, SteeringReceipt},
     subagents::{
-        Admission, CancelAck, ChildEdge, Delegate, ExecutionInfo, Info, InlineHost,
+        AdmissionOutcome, CancelAck, ChildEdge, Delegate, ExecutionInfo, Info, InlineHost,
         InlineInvocation, ParentCall, Query, Receipt, Resume, Steering, SubagentOperator,
     },
     testing::{TestExecution, TestHost, TestReporting},
@@ -31,12 +31,10 @@ use owlagent_harness::{
     usage::UsageDisplay,
 };
 use owlagent_model::{
-    CancellationToken, FinishReason, ModelFuture, PartKind, PartValue, ProviderEvent,
+    CancellationToken, FinishReason, PartKind, PartValue, ProviderEvent,
     testing::{ScriptedModel, Step, StepBarrier},
 };
-use owlagent_stream_protocol::{
-    AguiEventProcessor, HarnessAguiStreamObserver, processor::Entity, wire::Event,
-};
+use owlagent_stream_protocol::{AguiEventProcessor, AguiObserver, processor::Entity, wire::Event};
 use serde_json::{Value, json};
 
 fn step(event: ProviderEvent) -> Step {
@@ -103,7 +101,7 @@ impl InlineHost for Inline {
     fn principal(&self, _: &ParentCall, _: &ChildEdge) -> Result<String, SafeFailure> {
         Ok("child-principal".into())
     }
-    fn claim(&self, _: &InlineInvocation) -> ModelFuture<'_, Result<(), SafeFailure>> {
+    fn claim(&self, _: &InlineInvocation) -> BoxFuture<'_, Result<(), SafeFailure>> {
         Box::pin(async { Ok(()) })
     }
     fn bind(&self, invocation: &InlineInvocation) -> Result<RunBindings<'static>, SafeFailure> {
@@ -138,7 +136,7 @@ struct Detached {
 }
 
 impl SubagentOperator for Detached {
-    fn delegate(&self, request: Delegate) -> ModelFuture<'_, Admission> {
+    fn delegate(&self, request: Delegate) -> BoxFuture<'_, AdmissionOutcome> {
         assert_eq!(request.plan.name, "child");
         let run = self
             .child
@@ -150,7 +148,7 @@ impl SubagentOperator for Detached {
             assert_eq!(result.usage.tokens.input_tokens, Some(2000));
             assert!(!self.ran.swap(true, Ordering::SeqCst));
             let identity = result.outcome.identity();
-            Admission::Accepted(Receipt {
+            AdmissionOutcome::Accepted(Receipt {
                 execution: ExecutionId::new("detached"),
                 thread: identity.history.thread_id.clone(),
                 run: identity.run_id.clone(),
@@ -159,7 +157,7 @@ impl SubagentOperator for Detached {
         })
     }
 
-    fn info(&self, _: ParentCall, _: Query) -> ModelFuture<'_, Result<Info, SafeFailure>> {
+    fn info(&self, _: ParentCall, _: Query) -> BoxFuture<'_, Result<Info, SafeFailure>> {
         unreachable!()
     }
     fn wait(
@@ -167,37 +165,33 @@ impl SubagentOperator for Detached {
         _: ParentCall,
         _: ExecutionId,
         _: Duration,
-    ) -> ModelFuture<'_, Result<ExecutionInfo, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<ExecutionInfo, SafeFailure>> {
         unreachable!()
     }
     fn steer(
         &self,
         _: ParentCall,
         _: Steering,
-    ) -> ModelFuture<'_, Result<SteeringReceipt, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<SteeringReceipt, SafeFailure>> {
         unreachable!()
     }
     fn cancel(
         &self,
         _: ParentCall,
         _: ExecutionId,
-    ) -> ModelFuture<'_, Result<CancelAck, SafeFailure>> {
+    ) -> BoxFuture<'_, Result<CancelAck, SafeFailure>> {
         unreachable!()
     }
-    fn resume(&self, _: Resume) -> ModelFuture<'_, Admission> {
+    fn resume(&self, _: Resume) -> BoxFuture<'_, AdmissionOutcome> {
         unreachable!()
     }
 }
 
-async fn delegated_run() -> (
-    HarnessAguiStreamObserver,
-    HarnessRunStream<String>,
-    Arc<AtomicBool>,
-) {
+async fn delegated_run() -> (AguiObserver, RunStream<String>, Arc<AtomicBool>) {
     let child = AgentBuilder::new("child")
         .default_dependencies(|| ())
-        .cost_policy(ModelCostPolicy::Disabled)
-        .tool(Tool::standalone(
+        .unpriced()
+        .tool(Tool::raw_standalone(
             ToolDeclaration::new("echo", json!({"type":"object"})),
             Ok::<Value, SafeFailure>,
             None,
@@ -207,7 +201,7 @@ async fn delegated_run() -> (
         .build()
         .unwrap();
     let agent = AgentBuilder::new("parent")
-        .cost_policy(ModelCostPolicy::Disabled)
+        .unpriced()
         .subagent_edge(ChildEdge::new(
             "child",
             child.definition().clone(),
@@ -239,7 +233,7 @@ async fn delegated_run() -> (
     assert_eq!(predecessor.usage.tokens.input_tokens, Some(1000));
     let cut = predecessor.checkpoint.latest_candidate().unwrap();
     let bindings = host.successor_bindings(&cut).unwrap().0;
-    let observer = HarnessAguiStreamObserver::new(
+    let observer = AguiObserver::run_tree(
         bindings.identity().history.thread_id.clone(),
         bindings.identity().run_id.clone(),
     );
@@ -273,22 +267,19 @@ async fn delegated_run() -> (
     (observer, stream, detached_ran)
 }
 
-fn observe_partial_revision(
-    observer: &mut HarnessAguiStreamObserver,
-    item: &mut HarnessRunEvent<String>,
-) -> bool {
-    let HarnessRunEvent::Observation {
+fn observe_partial_revision(observer: &mut AguiObserver, item: &mut RunEvent<String>) -> bool {
+    let RunEvent::Observation {
         header,
         observation,
     } = item
     else {
-        if let HarnessRunEvent::Result(event) = item {
+        if let RunEvent::Result(event) = item {
             event.header.sequence *= 2;
         }
         return false;
     };
     header.sequence *= 2;
-    let HarnessObservation::UsageReport(report) = observation else {
+    let RunObservation::UsageReport(report) = observation else {
         return false;
     };
     let Some(entry) = report
@@ -307,12 +298,12 @@ fn observe_partial_revision(
         records: vec![earlier],
         gap: None,
     };
-    let prior: HarnessRunEvent<()> = HarnessRunEvent::Observation {
+    let prior: RunEvent<()> = RunEvent::Observation {
         header: EventHeader {
             sequence: header.sequence - 1,
             ..header.clone()
         },
-        observation: HarnessObservation::UsageReport(prior_report),
+        observation: RunObservation::UsageReport(prior_report),
     };
     for event in observer.observe(&prior).unwrap().durable {
         schema::assert_event(&event);
@@ -332,11 +323,11 @@ async fn real_inline_calls_keep_separate_ids_and_roll_up_only_current_run_usage(
             revised = true;
         }
         let batch = observer.observe(&item).unwrap_or_else(|err| match &item {
-            HarnessRunEvent::Observation {
+            RunEvent::Observation {
                 header,
                 observation,
             } => panic!("{err}: {header:?} {observation:?}"),
-            HarnessRunEvent::Result(e) => panic!("{err}: {:?}", e.result.outcome.disposition()),
+            RunEvent::Result(e) => panic!("{err}: {:?}", e.result.outcome.disposition()),
         });
         for event in &batch.durable {
             schema::assert_event(event);
@@ -411,12 +402,9 @@ async fn terminal_usage_includes_interrupted_and_replacement_attempts() {
     let host = TestHost::new(model.clone())
         .with_execution(Arc::new(TestExecution::default()), true)
         .with_reporting(TestReporting::Both);
-    let agent = AgentBuilder::new("preempted")
-        .cost_policy(ModelCostPolicy::Disabled)
-        .build()
-        .unwrap();
+    let agent = AgentBuilder::new("preempted").unpriced().build().unwrap();
     let bindings = host.bindings().0;
-    let mut observer = HarnessAguiStreamObserver::new(
+    let mut observer = AguiObserver::run_tree(
         bindings.identity().history.thread_id.clone(),
         bindings.identity().run_id.clone(),
     );
@@ -448,17 +436,17 @@ async fn terminal_usage_includes_interrupted_and_replacement_attempts() {
             }
             events.extend(batch.durable);
             match item {
-                HarnessRunEvent::Observation {
-                    observation: HarnessObservation::UsageReport(report),
+                RunEvent::Observation {
+                    observation: RunObservation::UsageReport(report),
                     ..
                 } => {
                     assert!(report.gap.is_none());
                     reports.extend(report.records.into_iter().map(|entry| entry.record));
                 }
-                HarnessRunEvent::Result(event) => {
+                RunEvent::Result(event) => {
                     assert_eq!(event.result.output.as_deref(), Some("replacement"));
                 }
-                HarnessRunEvent::Observation { .. } => {}
+                RunEvent::Observation { .. } => {}
             }
         }
         observer.finish().unwrap();
@@ -496,8 +484,8 @@ impl AguiEventProcessor for RejectFirst {
     }
 }
 
-fn observation(sequence: u64, observation: HarnessObservation) -> HarnessRunEvent<()> {
-    HarnessRunEvent::Observation {
+fn observation(sequence: u64, observation: RunObservation) -> RunEvent<()> {
+    RunEvent::Observation {
         header: EventHeader {
             thread_id: owlagent_core::ThreadId::new("thread"),
             run_id: owlagent_core::RunId::new("run"),
@@ -508,30 +496,30 @@ fn observation(sequence: u64, observation: HarnessObservation) -> HarnessRunEven
     }
 }
 
-fn started_observer() -> HarnessAguiStreamObserver {
-    let mut observer = HarnessAguiStreamObserver::new(
+fn started_observer() -> AguiObserver {
+    let mut observer = AguiObserver::run_tree(
         owlagent_core::ThreadId::new("thread"),
         owlagent_core::RunId::new("run"),
     );
     observer
-        .observe(&observation(1, HarnessObservation::RunStarted))
+        .observe(&observation(1, RunObservation::RunStarted))
         .unwrap();
     observer
 }
 
 #[test]
 fn failed_projection_does_not_advance_sequence_or_allocate_an_id() {
-    let mut observer = HarnessAguiStreamObserver::new(
+    let mut observer = AguiObserver::run_tree(
         owlagent_core::ThreadId::new("thread"),
         owlagent_core::RunId::new("run"),
     )
     .with_processor(RejectFirst(AtomicBool::new(true)));
     observer
-        .observe(&observation(1, HarnessObservation::RunStarted))
+        .observe(&observation(1, RunObservation::RunStarted))
         .unwrap();
     let open = observation(
         2,
-        HarnessObservation::ModelPartStarted {
+        RunObservation::ModelPartStarted {
             key: ModelPartKey {
                 attempt: ModelAttemptId::new("attempt"),
                 response: ResponseId::new("response"),
@@ -562,7 +550,7 @@ fn final_realtime_transcript_replaces_accumulated_delta() {
     let first = observer
         .observe(&observation(
             2,
-            HarnessObservation::LiveOutput(LiveOutput::Transcript {
+            RunObservation::LiveOutput(LiveOutput::Transcript {
                 part: part.clone(),
                 text: "draft".into(),
             }),
@@ -571,7 +559,7 @@ fn final_realtime_transcript_replaces_accumulated_delta() {
     let second = observer
         .observe(&observation(
             3,
-            HarnessObservation::LiveOutput(LiveOutput::TranscriptFinal {
+            RunObservation::LiveOutput(LiveOutput::TranscriptFinal {
                 part,
                 text: "corrected".into(),
             }),
@@ -658,7 +646,7 @@ fn oversized_browser_notice_does_not_become_durable_or_advance_watermark() {
     observer
         .observe(&observation(
             2,
-            HarnessObservation::CallsAccepted {
+            RunObservation::CallsAccepted {
                 response,
                 calls: vec![PublicCall {
                     key: call.clone(),
@@ -672,7 +660,7 @@ fn oversized_browser_notice_does_not_become_durable_or_advance_watermark() {
     let notice = |sequence, browser_key| {
         observation(
             sequence,
-            HarnessObservation::BrowserHumanControl {
+            RunObservation::BrowserHumanControl {
                 browser_key,
                 call: call.clone(),
                 phase: BrowserHumanControlPhase::Waiting,
@@ -702,24 +690,21 @@ fn real_orphan_part_end_still_fails_without_advancing_source() {
         observer
             .observe(&observation(
                 2,
-                HarnessObservation::ModelPartFinished { key: key.clone() }
+                RunObservation::ModelPartFinished { key: key.clone() }
             ))
             .is_err()
     );
     observer
         .observe(&observation(
             2,
-            HarnessObservation::ModelPartStarted {
+            RunObservation::ModelPartStarted {
                 key: key.clone(),
                 kind: PublicPartKind::Text,
             },
         ))
         .unwrap();
     observer
-        .observe(&observation(
-            3,
-            HarnessObservation::ModelPartFinished { key },
-        ))
+        .observe(&observation(3, RunObservation::ModelPartFinished { key }))
         .unwrap();
 }
 
@@ -737,7 +722,7 @@ fn non_prefix_realtime_final_is_atomically_rejected() {
     let first = observer
         .observe(&observation(
             2,
-            HarnessObservation::LiveOutput(LiveOutput::Text {
+            RunObservation::LiveOutput(LiveOutput::Text {
                 part: part.clone(),
                 text: "cat".into(),
             }),
@@ -746,7 +731,7 @@ fn non_prefix_realtime_final_is_atomically_rejected() {
     let final_text = |text: &str| {
         observation(
             3,
-            HarnessObservation::LiveOutput(LiveOutput::TextFinal {
+            RunObservation::LiveOutput(LiveOutput::TextFinal {
                 part: part.clone(),
                 text: text.into(),
             }),

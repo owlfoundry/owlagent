@@ -14,7 +14,7 @@ pub mod processor;
 mod transaction;
 pub mod wire;
 
-pub use observer::{AguiObservationError, HarnessAguiObserver, HarnessAguiStreamObserver};
+pub use observer::{AguiObservationError, AguiObserver};
 pub use processor::AguiEventProcessor;
 
 /// Namespace reserved for OwlAgent-specific AG-UI `CUSTOM` event names.

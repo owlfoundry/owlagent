@@ -18,9 +18,9 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    AttemptFacts, BindPlan, BoundRun, CleanupIssue, EnteredRun, EventHeader, HarnessObservation,
-    HarnessRunResult, HarnessRunResultEvent, ModelRequestFacts, ModelResponseFacts, RunDisposition,
-    RunIdentity, RunInput, RunOutcome, StepFacts,
+    AttemptFacts, BindPlan, BoundRun, CleanupIssue, EnteredRun, EventHeader, ModelRequestFacts,
+    ModelResponseFacts, RunDisposition, RunIdentity, RunInput, RunObservation, RunOutcome,
+    RunResult, RunResultEvent, StepFacts,
     bindings::{LiveRun, check_running, interrupted},
     boundary::BoundaryDelivery,
     deferred::DeferredRestore,
@@ -46,7 +46,7 @@ use crate::{
     usage::{Reporting, UsageRecoveryHandle, display_chunks, measure},
 };
 
-type Observed = (EventHeader, HarnessObservation);
+type Observed = (EventHeader, RunObservation);
 
 pub(super) struct RunDriver {
     pub(super) definition: AgentDefinition,
@@ -73,12 +73,9 @@ pub(super) struct RunDriver {
     terminal_public_history: Option<CanonicalHistory>,
     pub(super) delivery: Delivery,
     #[cfg(feature = "browser")]
-    pub(super) browser_observations: (
-        mpsc::Sender<HarnessObservation>,
-        mpsc::Receiver<HarnessObservation>,
-    ),
+    pub(super) browser_observations: (mpsc::Sender<RunObservation>, mpsc::Receiver<RunObservation>),
     finish: oneshot::Sender<Finished>,
-    restore_observations: Vec<HarnessObservation>,
+    restore_observations: Vec<RunObservation>,
     started: bool,
     pub(super) reporting: Reporting,
     pub(super) displayed: u64,
@@ -243,18 +240,18 @@ impl RunDriver {
                 .expect("confirmed deferred batch")
                 .public_requests()
         });
-        let event = HarnessRunResultEvent {
+        let event = RunResultEvent {
             header: self.delivery.next_header(OffsetDateTime::now_utc()),
-            result: HarnessRunResult {
+            result: RunResult {
                 outcome,
                 output,
                 public_view,
-                history: self
+                public_history: self
                     .terminal_public_history
                     .unwrap_or_else(|| public_history(&self.history)),
                 usage,
                 usage_snapshot,
-                pending,
+                pending_usage: pending,
                 execution_obligations: self
                     .ordering
                     .as_ref()
@@ -787,7 +784,7 @@ impl RunDriver {
             let observed_step = self.started;
             if observed_step {
                 self.emit(
-                    HarnessObservation::StepStarted {
+                    RunObservation::StepStarted {
                         ordinal: u64::from(self.step_ordinal),
                     },
                     true,
@@ -812,7 +809,7 @@ impl RunDriver {
                 .await;
             if observed_step {
                 self.emit(
-                    HarnessObservation::StepFinished {
+                    RunObservation::StepFinished {
                         ordinal: u64::from(self.step_ordinal),
                     },
                     true,
@@ -885,7 +882,7 @@ impl RunDriver {
             self.reporting.resume();
             if reason == NewGenerationReason::OutputRetry {
                 self.emit(
-                    HarnessObservation::Recovery {
+                    RunObservation::Recovery {
                         retry: self.retries,
                         limit,
                         reason,
@@ -1132,7 +1129,7 @@ impl RunDriver {
                 };
                 let delay = recovery::sample_delay(policy, retry);
                 self.emit(
-                    HarnessObservation::Recovery {
+                    RunObservation::Recovery {
                         retry: self.recovery_streak,
                         limit: policy.max_attempts,
                         reason: NewGenerationReason::Recovery,
@@ -1487,7 +1484,7 @@ impl RunDriver {
             self.emit_memory().await;
         }
         self.emit(
-            HarnessObservation::ModelResponse {
+            RunObservation::ModelResponse {
                 response: candidate.id.clone(),
                 accepted: self.primary_work.accepted,
             },
@@ -1708,8 +1705,7 @@ impl RunDriver {
             );
         }
         for chunk in display_chunks(&scope, changes) {
-            self.emit(HarnessObservation::UsageReport(chunk), true)
-                .await;
+            self.emit(RunObservation::UsageReport(chunk), true).await;
         }
     }
 
@@ -2092,7 +2088,7 @@ impl RunDriver {
 
     async fn emit_steering(&mut self) {
         for receipt in self.steering.drain_observations() {
-            self.emit_raw(HarnessObservation::SteeringAccepted(receipt), true)
+            self.emit_raw(RunObservation::SteeringAccepted(receipt), true)
                 .await;
         }
     }
@@ -2110,13 +2106,13 @@ impl RunDriver {
         }
     }
 
-    pub(super) async fn emit(&mut self, observation: HarnessObservation, required: bool) {
+    pub(super) async fn emit(&mut self, observation: RunObservation, required: bool) {
         self.emit_steering().await;
         self.emit_raw(observation, required).await;
     }
 
     pub(super) async fn emit_started(&mut self) {
-        self.emit_raw(HarnessObservation::RunStarted, true).await;
+        self.emit_raw(RunObservation::RunStarted, true).await;
         self.started = true;
         for observation in std::mem::take(&mut self.restore_observations) {
             self.emit_raw(observation, true).await;
@@ -2124,7 +2120,7 @@ impl RunDriver {
     }
 
     #[cfg(feature = "browser")]
-    pub(super) fn emit_browser_observation(&mut self, observation: HarnessObservation) {
+    pub(super) fn emit_browser_observation(&mut self, observation: RunObservation) {
         let mut state = self.delivery.state();
         if self.cancellation.is_cancelled() {
             return;
@@ -2151,13 +2147,13 @@ impl RunDriver {
     pub(super) fn enqueue_reply(&mut self, reply: &owlagent_core::CallReply) {
         if self.observed_calls.remove(reply.call()) {
             self.delivery.enqueue(
-                HarnessObservation::CallReplied(Box::new(reply.into())),
+                RunObservation::CallReplied(Box::new(reply.into())),
                 OffsetDateTime::now_utc(),
             );
         }
     }
 
-    async fn emit_raw(&mut self, observation: HarnessObservation, required: bool) {
+    async fn emit_raw(&mut self, observation: RunObservation, required: bool) {
         self.delivery.emit(observation, required).await;
     }
 }
@@ -2198,7 +2194,7 @@ impl Delivery {
         std::mem::take(&mut self.state().tail)
     }
 
-    fn enqueue(&self, observation: HarnessObservation, at: OffsetDateTime) {
+    fn enqueue(&self, observation: RunObservation, at: OffsetDateTime) {
         let mut state = self.state();
         let header = header(&self.identity, &mut state.sequence, at);
         state.tail.push_back((header, observation));
@@ -2231,7 +2227,7 @@ impl Delivery {
         }
     }
 
-    async fn emit(&self, observation: HarnessObservation, required: bool) {
+    async fn emit(&self, observation: RunObservation, required: bool) {
         let at = OffsetDateTime::now_utc();
         // A full observer queue must not prevent a committed handoff. Required
         // observations remain in the old attempt's final tail if delivery stops.
@@ -2279,12 +2275,12 @@ impl ChildPump {
         // an already received child event even if external delivery is blocked.
         for receipt in self.delivery.steering.drain_observations() {
             self.delivery.enqueue(
-                HarnessObservation::SteeringAccepted(receipt),
+                RunObservation::SteeringAccepted(receipt),
                 OffsetDateTime::now_utc(),
             );
         }
         self.delivery.enqueue(
-            HarnessObservation::Child {
+            RunObservation::Child {
                 parent_run: self.delivery.identity.run_id.clone(),
                 header: event.header,
                 observation: Box::new(event.observation),

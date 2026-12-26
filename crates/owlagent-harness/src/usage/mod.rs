@@ -6,7 +6,8 @@ mod reporting;
 
 pub use ledger::{PendingUsage, UsageRecoveryHandle};
 pub use reporting::{
-    DisplayUsageRecord, UsageAck, UsageDeltaReporter, UsageDisplay, UsageDisplayGap, UsageReporter,
+    DisplayUsageRecord, UsageAck, UsageDeltaReporter, UsageDisplay, UsageDisplayGap,
+    UsageSnapshotReporter,
 };
 
 pub(crate) use context::measure;

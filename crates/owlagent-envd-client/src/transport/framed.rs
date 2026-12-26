@@ -16,8 +16,8 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use super::{
-    Carrier, Config, Data, Dispatch, Error, RESOURCE_SLOTS, ReverseAttachment, TRANSFER_SLOTS,
-    TransferOptions, acquisition,
+    Carrier, Config, Data, Dispatch, RESOURCE_SLOTS, ReverseAttachment, TRANSFER_SLOTS,
+    TransferOptions, TransportError, acquisition,
 };
 use crate::{
     eipd::{Frame, FrameError, Kind, ResetStatus, Selectors, TransferError, TransferState, WINDOW},
@@ -35,7 +35,7 @@ pub(super) enum Wire {
 struct Pending {
     method: &'static MethodSpec,
     limit: usize,
-    response: oneshot::Sender<Result<Response, Error>>,
+    response: oneshot::Sender<Result<Response, TransportError>>,
     dispatched: bool,
     owner: Option<Arc<AtomicBool>>,
 }
@@ -48,7 +48,7 @@ struct Entry {
     outgoing: VecDeque<DataPacket>,
     published: u64,
     reset: Cleanup,
-    failure: Option<Error>,
+    failure: Option<TransportError>,
     dropped: bool,
 }
 
@@ -66,11 +66,13 @@ enum Cleanup {
 }
 
 impl Entry {
-    fn enqueue(&mut self, frame: &Frame) -> Result<(), Error> {
+    fn enqueue(&mut self, frame: &Frame) -> Result<(), TransportError> {
         if self.outgoing.len() >= WINDOW + 2 {
-            return Err(Error::Transfer);
+            return Err(TransportError::Transfer);
         }
-        let body = frame.encode(self.limit).map_err(|_| Error::Transfer)?;
+        let body = frame
+            .encode(self.limit)
+            .map_err(|_| TransportError::Transfer)?;
         let boundary =
             (frame.kind == Kind::Chunk).then(|| frame.offset + frame.payload.len() as u64);
         self.outgoing.push_back(DataPacket { body, boundary });
@@ -87,7 +89,7 @@ impl Entry {
         self.outgoing.clear();
         let frame = self.wire.reset(reason);
         if self.enqueue(&frame).is_err() {
-            self.failure = Some(Error::CleanupUnconfirmed);
+            self.failure = Some(TransportError::CleanupUnconfirmed);
         }
     }
 
@@ -97,7 +99,7 @@ impl Entry {
                 self.reset = cleanup_status(frame);
                 self.outgoing.clear();
                 if self.reset == Cleanup::Unconfirmed {
-                    self.failure = Some(Error::CleanupUnconfirmed);
+                    self.failure = Some(TransportError::CleanupUnconfirmed);
                 }
             }
             return;
@@ -106,7 +108,7 @@ impl Entry {
             || frame.kind == Kind::Credit && frame.offset > self.published
             || self.wire.receive(frame).is_err()
         {
-            self.failure = Some(Error::Transfer);
+            self.failure = Some(TransportError::Transfer);
             self.reset(ResetStatus::Protocol);
             return;
         }
@@ -118,7 +120,7 @@ impl Entry {
                 self.active.store(false, Ordering::Release);
                 self.incoming.clear();
                 self.outgoing.clear();
-                self.failure = Some(Error::Transfer);
+                self.failure = Some(TransportError::Transfer);
                 self.reset = cleanup_status(frame);
             }
             _ => (),
@@ -235,14 +237,14 @@ impl State {
         None
     }
 
-    fn retire_request(&mut self, route: &Route, error: Error) {
+    fn retire_request(&mut self, route: &Route, error: TransportError) {
         let _ = self.control.iter_mut().any(|lane| lane.remove(route));
         if let Some(entry) = self.pending.remove(route) {
             remember(&mut self.retired_requests, route.clone());
             let failure = if entry.dispatched {
                 error
             } else {
-                Error::NotAdmitted
+                TransportError::NotAdmitted
             };
             let _ = entry.response.send(Err(failure));
         }
@@ -266,7 +268,7 @@ impl State {
             .map(|(route, _)| route.clone())
             .collect::<Vec<_>>();
         for route in requests {
-            self.retire_request(&route, Error::Disconnected);
+            self.retire_request(&route, TransportError::Disconnected);
         }
         self.completed_requests.retain(|route| {
             if route.session.as_ref() != Some(session) {
@@ -345,13 +347,15 @@ impl Shared {
         self.changed.notify_waiters();
     }
 
-    fn receive(&self, packet: Wire, limits: Limits) -> Result<(), Error> {
+    fn receive(&self, packet: Wire, limits: Limits) -> Result<(), TransportError> {
         match packet {
             Wire::Control(body) => {
                 let routed = RoutedResponse::route(&body, limits.response)
-                    .map_err(Error::InvalidResponse)?;
+                    .map_err(TransportError::InvalidResponse)?;
                 self.receive_control(routed.route.clone(), |method, limit| {
-                    routed.decode(method, limit).map_err(Error::InvalidResponse)
+                    routed
+                        .decode(method, limit)
+                        .map_err(TransportError::InvalidResponse)
                 });
             }
             Wire::Binary(body) => {
@@ -360,21 +364,21 @@ impl Shared {
                 let selectors = match &decoded {
                     Ok(frame) => &frame.selectors,
                     Err(FrameError::Malformed(selectors)) => selectors,
-                    Err(FrameError::Unrouteable) => return Err(Error::Disconnected),
+                    Err(FrameError::Unrouteable) => return Err(TransportError::Disconnected),
                 };
                 if let Some(entry) = state.transfers.get_mut(selectors) {
                     if let Ok(frame) = &decoded {
                         entry.receive(frame);
                     } else {
-                        entry.failure = Some(Error::Transfer);
+                        entry.failure = Some(TransportError::Transfer);
                         entry.reset(ResetStatus::Protocol);
                     }
                     if entry.dropped && entry.reset == Cleanup::Confirmed {
                         state.remove(selectors);
                     }
                 } else if state.retired_transfer(selectors).is_none() {
-                    let session =
-                        SessionId::new(selectors.session()).map_err(|_| Error::Disconnected)?;
+                    let session = SessionId::new(selectors.session())
+                        .map_err(|_| TransportError::Disconnected)?;
                     if state.sessions.contains_key(&session) {
                         state.retire_session(&session);
                     }
@@ -392,14 +396,14 @@ impl Shared {
     fn receive_control(
         &self,
         route: Route,
-        decode: impl FnOnce(&'static MethodSpec, usize) -> Result<Response, Error>,
+        decode: impl FnOnce(&'static MethodSpec, usize) -> Result<Response, TransportError>,
     ) {
         let (method, limit) = {
             let mut state = self.state.lock().expect("EIP pump state");
             match state.pending.get(&route) {
                 Some(pending) if pending.dispatched => (pending.method, pending.limit),
                 Some(_) => {
-                    state.retire_request(&route, Error::NotAdmitted);
+                    state.retire_request(&route, TransportError::NotAdmitted);
                     if let Some(session) = &route.session {
                         state.retire_session(session);
                     }
@@ -443,18 +447,18 @@ impl Shared {
 }
 
 pub(super) trait ReadWire: Send + 'static {
-    fn read(&mut self) -> impl Future<Output = Result<Wire, Error>> + Send;
+    fn read(&mut self) -> impl Future<Output = Result<Wire, TransportError>> + Send;
 }
 
 pub(super) type FirstWrite<'a> =
-    dyn FnMut(&mut dyn FnMut() -> bool) -> Result<bool, Error> + Send + 'a;
+    dyn FnMut(&mut dyn FnMut() -> bool) -> Result<bool, TransportError> + Send + 'a;
 
 pub(super) trait WriteWire: Send + 'static {
     fn write(
         &mut self,
         packet: Wire,
         begin: &mut FirstWrite<'_>,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
 }
 
 pub(super) struct Framed {
@@ -468,19 +472,20 @@ impl Framed {
         mut reader: impl ReadWire,
         mut writer: impl WriteWire,
         config: Config,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, TransportError> {
         let limits = config.checked()?;
         let shared = Arc::new(Shared::default());
         let read_state = shared.clone();
         let write_state = shared.clone();
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::Configuration)?;
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| TransportError::Configuration)?;
         runtime.spawn(async move {
             let read = async {
                 loop {
                     read_state.receive(reader.read().await?, limits)?;
                 }
                 #[allow(unreachable_code)]
-                Ok::<(), Error>(())
+                Ok::<(), TransportError>(())
             };
             let write = async {
                 loop {
@@ -488,7 +493,7 @@ impl Framed {
                     let packet = {
                         let mut state = write_state.state.lock().expect("EIP pump state");
                         if state.failed {
-                            return Err::<(), _>(Error::Disconnected);
+                            return Err::<(), _>(TransportError::Disconnected);
                         }
                         state.next()
                     };
@@ -500,8 +505,10 @@ impl Framed {
                         })) => {
                             let mut begin = |send: &mut dyn FnMut() -> bool| {
                                 let mut state = write_state.state.lock().expect("EIP pump state");
-                                let pending =
-                                    state.pending.get_mut(&route).ok_or(Error::NotAdmitted)?;
+                                let pending = state
+                                    .pending
+                                    .get_mut(&route)
+                                    .ok_or(TransportError::NotAdmitted)?;
                                 let sent = dispatch.commit(send)?;
                                 pending.dispatched = sent;
                                 Ok(sent)
@@ -511,13 +518,13 @@ impl Framed {
                                 writer.write(Wire::Control(body), &mut begin),
                             )
                             .await
-                            .map_err(|_| Error::Disconnected)?;
-                            if matches!(result, Err(Error::NotAdmitted)) {
+                            .map_err(|_| TransportError::Disconnected)?;
+                            if matches!(result, Err(TransportError::NotAdmitted)) {
                                 write_state
                                     .state
                                     .lock()
                                     .expect("EIP pump state")
-                                    .retire_request(&route, Error::NotAdmitted);
+                                    .retire_request(&route, TransportError::NotAdmitted);
                             } else {
                                 result?;
                             }
@@ -528,7 +535,7 @@ impl Framed {
                                 writer.write(packet, &mut |send| Ok(send())),
                             )
                             .await
-                            .map_err(|_| Error::Disconnected)??;
+                            .map_err(|_| TransportError::Disconnected)??;
                         }
                         None => changed.await,
                     }
@@ -563,7 +570,7 @@ impl Carrier for Framed {
         &self,
         request: Outbound,
         dispatch: Dispatch,
-    ) -> BoxFuture<'static, Result<Response, Error>> {
+    ) -> BoxFuture<'static, Result<Response, TransportError>> {
         let shared = self.shared.clone();
         let deadline = if acquisition(request.method) {
             self.deadline.saturating_mul(2)
@@ -576,7 +583,7 @@ impl Carrier for Framed {
             {
                 let mut state = shared.state.lock().expect("EIP pump state");
                 if state.failed || !dispatch.allowed() {
-                    return Err(Error::NotAdmitted);
+                    return Err(TransportError::NotAdmitted);
                 }
                 let class = match request.method.admission {
                     Admission::Keepalive => 0,
@@ -602,14 +609,14 @@ impl Carrier for Framed {
             }
             shared.changed.notify_waiters();
             if let Ok(response) = tokio::time::timeout(deadline, &mut rx).await {
-                return response.map_err(|_| Error::Disconnected)?;
+                return response.map_err(|_| TransportError::Disconnected)?;
             }
             shared
                 .state
                 .lock()
                 .expect("EIP pump state")
-                .retire_request(&route, Error::Disconnected);
-            rx.await.map_err(|_| Error::Disconnected)?
+                .retire_request(&route, TransportError::Disconnected);
+            rx.await.map_err(|_| TransportError::Disconnected)?
         })
     }
 
@@ -626,10 +633,12 @@ impl Carrier for Framed {
         &self,
         options: TransferOptions,
         _claimed: bool,
-    ) -> BoxFuture<'_, Result<Box<dyn Data>, Error>> {
+    ) -> BoxFuture<'_, Result<Box<dyn Data>, TransportError>> {
         Box::pin(async move {
             let live = options.live;
-            let mut data = self.claim_transfer(options, false)?.ok_or(Error::Busy)?;
+            let mut data = self
+                .claim_transfer(options, false)?
+                .ok_or(TransportError::Busy)?;
             data.progress(|entry| Ok(entry.wire.attached().then_some(())), true)
                 .await?;
             data.live = live;
@@ -637,7 +646,10 @@ impl Carrier for Framed {
         })
     }
 
-    fn discard_unclaimed(&self, options: TransferOptions) -> BoxFuture<'_, Result<(), Error>> {
+    fn discard_unclaimed(
+        &self,
+        options: TransferOptions,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             if let Some(mut data) = self.claim_transfer(options, true)? {
                 data.abandon().await?;
@@ -681,29 +693,31 @@ impl Framed {
         &self,
         options: TransferOptions,
         discard: bool,
-    ) -> Result<Option<FramedData>, Error> {
+    ) -> Result<Option<FramedData>, TransportError> {
         let mut state = self.shared.state.lock().expect("EIP pump state");
         if state.failed || !options.session_active.load(Ordering::Acquire) {
-            return Err(Error::Attachment);
+            return Err(TransportError::Attachment);
         }
         if let Some(cleanup) = state.retired_transfer(&options.selectors) {
             return match (discard, cleanup) {
                 (true, Cleanup::Confirmed) => Ok(None),
-                (true, Cleanup::Pending | Cleanup::Unconfirmed) => Err(Error::CleanupUnconfirmed),
-                _ => Err(Error::Busy),
+                (true, Cleanup::Pending | Cleanup::Unconfirmed) => {
+                    Err(TransportError::CleanupUnconfirmed)
+                }
+                _ => Err(TransportError::Busy),
             };
         }
         let active = if let Some(entry) = state.transfers.get_mut(&options.selectors) {
             // A cancelled attach already queued RESET. Take over waiting for that same reply.
             if !discard || !entry.dropped {
-                return Err(Error::Busy);
+                return Err(TransportError::Busy);
             }
             entry.dropped = false;
             entry.active.clone()
         } else {
             let limit = TRANSFER_SLOTS + if discard { RESOURCE_SLOTS } else { 0 };
             if state.transfers.len() >= limit {
-                return Err(Error::Busy);
+                return Err(TransportError::Busy);
             }
             let active = Arc::new(AtomicBool::new(!discard));
             let mut entry = Entry {
@@ -720,7 +734,7 @@ impl Framed {
             if discard {
                 entry.reset(ResetStatus::Cancelled);
             } else {
-                let attach = entry.wire.attach().map_err(|_| Error::Transfer)?;
+                let attach = entry.wire.attach().map_err(|_| TransportError::Transfer)?;
                 entry.enqueue(&attach)?;
             }
             state.round_robin.push_back(options.selectors.clone());
@@ -753,8 +767,8 @@ struct FramedData {
 impl FramedData {
     async fn wait<T>(
         &mut self,
-        mut check: impl FnMut(&mut Entry) -> Result<Option<T>, Error>,
-    ) -> Result<T, Error> {
+        mut check: impl FnMut(&mut Entry) -> Result<Option<T>, TransportError>,
+    ) -> Result<T, TransportError> {
         loop {
             let changed = self.shared.changed.notified();
             let answer = {
@@ -763,12 +777,12 @@ impl FramedData {
                     .transfers
                     .get_mut(&self.selectors)
                     .filter(|entry| Arc::ptr_eq(&entry.active, &self.active))
-                    .ok_or(Error::Disconnected)?;
+                    .ok_or(TransportError::Disconnected)?;
                 if let Some(error) = &entry.failure {
                     return Err(error.clone());
                 }
                 if entry.reset != Cleanup::Open {
-                    return Err(Error::Transfer);
+                    return Err(TransportError::Transfer);
                 }
                 check(entry)?
             };
@@ -782,9 +796,9 @@ impl FramedData {
 
     async fn progress<T>(
         &mut self,
-        check: impl FnMut(&mut Entry) -> Result<Option<T>, Error>,
+        check: impl FnMut(&mut Entry) -> Result<Option<T>, TransportError>,
         bounded: bool,
-    ) -> Result<T, Error> {
+    ) -> Result<T, TransportError> {
         if !bounded {
             return self.wait(check).await;
         }
@@ -792,7 +806,7 @@ impl FramedData {
             return result;
         }
         self.reset();
-        Err(Error::Transfer)
+        Err(TransportError::Transfer)
     }
 
     fn reset(&self) {
@@ -813,10 +827,10 @@ impl Data for FramedData {
         self.active.clone()
     }
 
-    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, Error>> {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, TransportError>> {
         Box::pin(async move {
             if self.credit.is_some() {
-                return Err(Error::Transfer);
+                return Err(TransportError::Transfer);
             }
             let next = self
                 .progress(
@@ -837,24 +851,27 @@ impl Data for FramedData {
         })
     }
 
-    fn consumed(&mut self) -> Result<(), Error> {
-        let end = self.credit.take().ok_or(Error::Transfer)?;
+    fn consumed(&mut self) -> Result<(), TransportError> {
+        let end = self.credit.take().ok_or(TransportError::Transfer)?;
         let mut state = self.shared.state.lock().expect("EIP pump state");
         let entry = state
             .transfers
             .get_mut(&self.selectors)
             .filter(|entry| Arc::ptr_eq(&entry.active, &self.active))
-            .ok_or(Error::Disconnected)?;
+            .ok_or(TransportError::Disconnected)?;
         if let Some(error) = &entry.failure {
             return Err(error.clone());
         }
-        let frame = entry.wire.credit(end).map_err(|_| Error::Transfer)?;
+        let frame = entry
+            .wire
+            .credit(end)
+            .map_err(|_| TransportError::Transfer)?;
         entry.enqueue(&frame)?;
         self.shared.changed.notify_waiters();
         Ok(())
     }
 
-    fn send(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<(), Error>> {
+    fn send(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             self.progress(
                 |entry| match entry.wire.send_chunk(chunk.clone()) {
@@ -863,7 +880,7 @@ impl Data for FramedData {
                         Ok(Some(()))
                     }
                     Err(TransferError::NoCredit) => Ok(None),
-                    Err(_) => Err(Error::Transfer),
+                    Err(_) => Err(TransportError::Transfer),
                 },
                 true,
             )
@@ -871,7 +888,7 @@ impl Data for FramedData {
         })
     }
 
-    fn seal(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+    fn seal(&mut self) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             self.progress(
                 |entry| match entry.wire.send_end() {
@@ -880,7 +897,7 @@ impl Data for FramedData {
                         Ok(Some(()))
                     }
                     Err(TransferError::NoCredit) => Ok(None),
-                    Err(_) => Err(Error::Transfer),
+                    Err(_) => Err(TransportError::Transfer),
                 },
                 true,
             )
@@ -890,7 +907,7 @@ impl Data for FramedData {
         })
     }
 
-    fn abandon(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+    fn abandon(&mut self) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             self.reset();
             loop {
@@ -901,14 +918,14 @@ impl Data for FramedData {
                         .transfers
                         .get(&self.selectors)
                         .filter(|entry| Arc::ptr_eq(&entry.active, &self.active))
-                        .ok_or(Error::CleanupUnconfirmed)?;
+                        .ok_or(TransportError::CleanupUnconfirmed)?;
                     if entry.reset == Cleanup::Confirmed {
                         break;
                     }
                     if entry.reset == Cleanup::Unconfirmed
-                        || matches!(entry.failure, Some(Error::CleanupUnconfirmed))
+                        || matches!(entry.failure, Some(TransportError::CleanupUnconfirmed))
                     {
-                        return Err(Error::CleanupUnconfirmed);
+                        return Err(TransportError::CleanupUnconfirmed);
                     }
                 }
                 changed.await;
@@ -969,7 +986,7 @@ mod tests {
         session: &SessionId,
         id: i64,
         limit: usize,
-    ) -> oneshot::Receiver<Result<Response, Error>> {
+    ) -> oneshot::Receiver<Result<Response, TransportError>> {
         let (response, receiver) = oneshot::channel();
         let route = Route {
             id: RequestId::Integer(id),
@@ -1052,7 +1069,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(matches!(
             framed.claim_transfer(options("unclaimed"), false),
-            Err(Error::Busy)
+            Err(TransportError::Busy)
         ));
         let mut discard = framed
             .claim_transfer(options("unclaimed"), true)
@@ -1090,7 +1107,9 @@ mod tests {
                     .receive_control(routed.route.clone(), |method, limit| {
                         barrier.wait();
                         barrier.wait();
-                        routed.decode(method, limit).map_err(Error::InvalidResponse)
+                        routed
+                            .decode(method, limit)
+                            .map_err(TransportError::InvalidResponse)
                     });
             });
             barrier.wait();
@@ -1115,7 +1134,7 @@ mod tests {
         assert!(!previous.load(Ordering::Acquire));
         assert!(matches!(
             old_request.blocking_recv().unwrap(),
-            Err(Error::Disconnected)
+            Err(TransportError::Disconnected)
         ));
         assert!(current.load(Ordering::Acquire));
         assert!(transfer.active());
@@ -1137,7 +1156,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             current_bad.blocking_recv().unwrap(),
-            Err(Error::InvalidResponse(ProtocolError::Payload))
+            Err(TransportError::InvalidResponse(ProtocolError::Payload))
         ));
         assert!(!current.load(Ordering::Acquire));
         assert!(!transfer.active());

@@ -2,8 +2,9 @@
 
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
+use owlagent_core::BoxFuture;
 use owlagent_core::{BytesValue, Content, ErrorKind, MediaSource, SafeFailure};
-use owlagent_model::{InstructionStability, ModelFuture};
+use owlagent_model::InstructionStability;
 use serde_json::{Value, json};
 
 use super::{
@@ -36,23 +37,22 @@ impl fmt::Debug for BrowserApprovalRequest {
     }
 }
 
-pub type BrowserApproval =
-    dyn Fn(BrowserApprovalRequest) -> ModelFuture<'static, bool> + Send + Sync;
+pub type BrowserApproval = dyn Fn(BrowserApprovalRequest) -> BoxFuture<'static, bool> + Send + Sync;
 
-pub struct BrowserUseCapability {
+pub struct BrowserCapability {
     id: CapabilityId,
     enabled: BTreeSet<BrowserTool>,
     #[cfg(feature = "codeact")]
     codeact: BTreeSet<BrowserTool>,
 }
 
-impl Default for BrowserUseCapability {
+impl Default for BrowserCapability {
     fn default() -> Self {
         Self::new(BrowserTool::ALL)
     }
 }
 
-impl BrowserUseCapability {
+impl BrowserCapability {
     /// Allow a subset of the already enabled tools in the frozen `CodeAct` directory.
     #[cfg(feature = "codeact")]
     #[must_use]
@@ -82,7 +82,7 @@ struct Bound {
     run: Arc<BrowserRun>,
 }
 
-impl Capability for BrowserUseCapability {
+impl Capability for BrowserCapability {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
@@ -110,7 +110,7 @@ impl Capability for BrowserUseCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         Box::pin(async move {
             let bound = context
                 .scratch::<Bound>()
@@ -151,7 +151,7 @@ impl Capability for BrowserUseCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _facts: &'a StepFacts,
-    ) -> ModelFuture<'a, Result<ContextContribution, SafeFailure>> {
+    ) -> BoxFuture<'a, Result<ContextContribution, SafeFailure>> {
         Box::pin(async move {
             let bound = context
                 .scratch::<Bound>()
@@ -183,7 +183,7 @@ impl Capability for BrowserUseCapability {
         &'a self,
         mut context: AgentContext<'a>,
         _facts: &'a AttemptFacts,
-    ) -> ModelFuture<'a, Result<(), SafeFailure>> {
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         context
             .scratch::<Bound>()
             .expect("bound browser capability")
@@ -247,7 +247,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     browser::{BrowserWait, CallPolicy, PlanObjects, PreparedObjects, UploadObject, WaitPhase},
-    run::{BrowserHumanControlPhase, HarnessObservation},
+    run::{BrowserHumanControlPhase, RunObservation},
     steering::{WaitKind, WaitRegistration},
     tools::ObjectExport,
 };
@@ -407,12 +407,12 @@ async fn prepare_objects(
 
 pub(crate) struct BrowserWaitSlot {
     registration: Arc<Mutex<Option<WaitRegistration>>>,
-    sender: mpsc::Sender<HarnessObservation>,
+    sender: mpsc::Sender<RunObservation>,
     call: owlagent_core::CallKey,
 }
 
 impl BrowserWaitSlot {
-    pub fn new(sender: mpsc::Sender<HarnessObservation>, call: owlagent_core::CallKey) -> Self {
+    pub fn new(sender: mpsc::Sender<RunObservation>, call: owlagent_core::CallKey) -> Self {
         Self {
             registration: Arc::default(),
             sender,
@@ -462,7 +462,7 @@ impl BrowserWait for BrowserWaitSlot {
                 WaitPhase::Resumed => BrowserHumanControlPhase::Resumed,
                 WaitPhase::Yielded => BrowserHumanControlPhase::Yielded,
             };
-            permit.send(HarnessObservation::BrowserHumanControl {
+            permit.send(RunObservation::BrowserHumanControl {
                 browser_key: key.into(),
                 call: self.call.clone(),
                 phase,

@@ -3,8 +3,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use owlagent_core::{CallReply, CanonicalHistory, Content, InputKey, Message, RequestPart};
 
 use super::{
-    ContextData, ContextRetention, HarnessObservation, MemoryDelivery,
-    projection::ProjectionSelection,
+    ContextData, ContextRetention, MemoryDelivery, RunObservation, projection::ProjectionSelection,
 };
 use crate::{
     capability::{
@@ -21,7 +20,7 @@ pub(super) struct RunMemory {
     pub files: Option<Arc<BoundFiles>>,
     pub records: Option<Arc<BoundRecords>>,
     indices: [Vec<(usize, usize)>; 2],
-    observations: Vec<HarnessObservation>,
+    observations: Vec<RunObservation>,
 }
 
 impl RunMemory {
@@ -71,7 +70,7 @@ impl RunMemory {
         &'a mut self,
         history: &'a CanonicalHistory,
         data: &'a mut Vec<ContextData>,
-    ) -> owlagent_model::ModelFuture<'a, ()> {
+    ) -> owlagent_core::BoxFuture<'a, ()> {
         Box::pin(async move {
             self.indices = [Vec::new(), Vec::new()];
             let files = self.files.as_ref();
@@ -142,7 +141,7 @@ impl RunMemory {
             .map(|state| state.map_or_else(Vec::new, MemoryRuntime::accept));
         if !files.is_empty() {
             let (mounts, truncated) = report_limit(files);
-            self.observations.push(HarnessObservation::MemoryContext {
+            self.observations.push(RunObservation::MemoryContext {
                 response: response.clone(),
                 mounts,
                 truncated,
@@ -150,7 +149,7 @@ impl RunMemory {
         }
         if !records.is_empty() {
             let (mounts, truncated) = report_limit(records);
-            self.observations.push(HarnessObservation::MemoryRecall {
+            self.observations.push(RunObservation::MemoryRecall {
                 response: response.clone(),
                 mounts,
                 truncated,
@@ -159,7 +158,7 @@ impl RunMemory {
         self.indices = [Vec::new(), Vec::new()];
     }
 
-    pub fn observations(&mut self) -> Vec<HarnessObservation> {
+    pub fn observations(&mut self) -> Vec<RunObservation> {
         std::mem::take(&mut self.observations)
     }
 }

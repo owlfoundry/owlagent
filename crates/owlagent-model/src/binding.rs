@@ -47,7 +47,7 @@ impl<'a> ModelBinding<'a> {
     }
 
     #[must_use]
-    pub fn with_catalog(mut self, catalog: &'a ProviderCatalog) -> Self {
+    pub fn with_provider_catalog(mut self, catalog: &'a ProviderCatalog) -> Self {
         self.catalog = Some(catalog);
         self
     }

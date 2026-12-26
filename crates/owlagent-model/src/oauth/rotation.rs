@@ -19,7 +19,7 @@ use super::{
 pub struct StoreError;
 
 /// Process-local SDK mode. Hosts must share one owner; load/save is not a cross-process CAS.
-pub trait SdkStore: Send + Sync + 'static {
+pub trait SingleOwnerStore: Send + Sync + 'static {
     fn load<'a>(
         &'a self,
         scope: &'a CredentialScope,
@@ -109,7 +109,7 @@ struct Exchange {
 }
 
 enum Mode {
-    Sdk(Arc<dyn SdkStore>, Exchange),
+    Sdk(Arc<dyn SingleOwnerStore>, Exchange),
     Atomic(Arc<dyn AtomicStore>, Exchange),
     Access(Arc<dyn AccessGrantSource>),
 }
@@ -143,9 +143,9 @@ struct State {
 impl RotationOwner {
     /// # Errors
     /// Rejects an incomplete scope, zero/invalid deadline, or a foreign token endpoint.
-    pub fn sdk_managed(
+    pub fn single_owner(
         scope: CredentialScope,
-        store: Arc<dyn SdkStore>,
+        store: Arc<dyn SingleOwnerStore>,
         endpoint: TokenEndpoint,
         exchange: Arc<dyn RefreshExchange>,
         timeout: Duration,
@@ -384,7 +384,7 @@ impl RotationOwner {
 
     async fn sdk(
         &self,
-        store: &dyn SdkStore,
+        store: &dyn SingleOwnerStore,
         exchange: &Exchange,
         rejected: Option<u64>,
     ) -> GrantResult {

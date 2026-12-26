@@ -11,7 +11,7 @@ use owlagent_core::{
 };
 use owlagent_model::{
     AdmittedGeneration, BudgetDisposition, CancellationToken, ContinuationRebindProof,
-    DispatchError, DispatchEvidence, DispatchFailure, DispatchStream, FinishReason,
+    DispatchDisposition, DispatchError, DispatchEvidence, DispatchStream, FinishReason,
     GenerationAdmission, GenerationAdmissionRequest, GenerationPath, HeaderPolicy, Model,
     ModelFuture, ModelProfile, ModelStreamEvent, ModelStreamRequest, NewGenerationReason,
     OutputRequirement, PartDelta, PartKind, PartValue, ProjectionOptions, ProviderEvent,
@@ -134,7 +134,7 @@ async fn auth_replay_keeps_admission_while_repair_and_fallback_allocate_fresh_ca
         Turn::Reject(DispatchError {
             cause: None,
             failure: Box::new(failure("credentials_rejected")),
-            disposition: DispatchFailure::ReplayableNeverStarted,
+            disposition: DispatchDisposition::ReplayableNeverStarted,
         }),
         Turn::from(vec![finished()]),
         Turn::from(vec![finished()]),
@@ -196,7 +196,7 @@ async fn lost_ack_and_early_drop_preserve_original_obligation_and_unknown_counts
         Turn::Reject(DispatchError {
             cause: None,
             failure: Box::new(failure("timeout")),
-            disposition: DispatchFailure::Uncertain,
+            disposition: DispatchDisposition::Uncertain,
         }),
         Turn::from(vec![finished()]),
     ]);
@@ -839,7 +839,7 @@ async fn replay_rejects_changed_projection_without_another_check_or_dispatch() {
         let model = ScriptedModel::new([Turn::Reject(DispatchError {
             cause: None,
             failure: Box::new(failure("auth")),
-            disposition: DispatchFailure::ReplayableNeverStarted,
+            disposition: DispatchDisposition::ReplayableNeverStarted,
         })]);
         let admission = Admission::default();
         let error = model

@@ -17,7 +17,7 @@ use owlagent_core::{
     ToolReturnPart,
 };
 use owlagent_model::{
-    BudgetDisposition, CancellationToken, DispatchError, DispatchEvidence, DispatchFailure,
+    BudgetDisposition, CancellationToken, DispatchDisposition, DispatchError, DispatchEvidence,
     FinishReason, FreshPlan, GenerationBinding, GenerationProjector, HeaderPolicy,
     InstructionOverlay, MediaTarget, Model, ModelCapabilities, ModelFallback, ModelProfile,
     ModelRoute, ModelStreamEvent, NewGenerationReason, OutputRequirement, PartTarget,
@@ -1804,7 +1804,7 @@ async fn fallback_preserves_uncertain_post_and_keeps_auth_reuse_same_generation(
     let primary = ScriptedModel::new([Turn::Reject(DispatchError {
         cause: None,
         failure: Box::new(common::failure("credentials_rejected")),
-        disposition: DispatchFailure::ReplayableNeverStarted,
+        disposition: DispatchDisposition::ReplayableNeverStarted,
     })]);
     let fallback = ModelFallback::new(Arc::new(primary), [alternate_model], &project).unwrap();
     let admission = Admission::default();

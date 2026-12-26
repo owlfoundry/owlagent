@@ -8,7 +8,6 @@ use owlagent_core::{BytesValue, SafeFailure};
 use owlagent_harness::{
     AgentBuilder,
     capability::{CapabilityBinding, CapabilityId, CapabilityState, Namespace, StateCodec},
-    composition::ModelCostPolicy,
     run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunOverrides},
     testing::TestRunContext,
 };
@@ -37,7 +36,7 @@ async fn overlapping_runs_isolate_scratch_and_state_while_attempts_reuse_binding
     let barrier = Arc::new(Barrier::new(2));
     let events = Events::default();
     let mut owner = TestCapability::new("isolated", &events);
-    owner.requirements.dependencies = true;
+    owner.requirements.agent_deps = true;
     owner.codec = Some(Arc::new(InlineCodec));
     owner.bind = Some(Box::new(|cx| {
         assert_eq!(
@@ -71,8 +70,8 @@ async fn overlapping_runs_isolate_scratch_and_state_while_attempts_reuse_binding
     }));
     let agent = AgentBuilder::new("concurrent")
         .deps::<String>()
-        .cost_policy(ModelCostPolicy::Disabled)
-        .text_output()
+        .unpriced()
+        .output_text()
         .capability_arc(Arc::new(owner))
         .build()
         .unwrap();

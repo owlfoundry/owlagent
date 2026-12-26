@@ -3,6 +3,9 @@
 //! Hosts and adapters supply scoped identities and evidence. These values preserve that evidence
 //! for history, accounting and replay without dispatching work or granting authority.
 
+/// A sendable, type-erased future returned by asynchronous SDK boundaries.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 mod error;
 mod history;
 mod id;
@@ -35,8 +38,8 @@ pub use message::{
 pub use network::{AddressDenied, PrivateNetworkAccess};
 pub use pricing::{
     CostCatalog, CostCatalogSource, CurrencyCode, CurrencyCodeError, DecimalValueError,
-    DimensionTariff, ModelCostInput, ModelCostQuote, NonNegativeDecimal, PriceContext,
-    PriceContextError, PricingBand, PricingCatalog, PricingDecline, PricingMatcher,
+    DimensionTariff, HostTariffCatalog, ModelCostInput, ModelCostQuote, NonNegativeDecimal,
+    PriceContext, PriceContextError, PricingBand, PricingDecline, PricingMatcher,
     PricingProvenance, PricingRuleFamily, PricingTier, RoundingMode, RoundingPolicy,
     RoundingPrecisionError, RoundingStage, ServiceTier, evaluate_cost, evaluate_cost_rules,
 };

@@ -1,9 +1,11 @@
 //! Native desktop ports. Providers attest frame geometry and own native observation handles.
 
 use bytes::Bytes;
+#[cfg(feature = "realtime")]
+use owlagent_core::BoxFuture;
 use owlagent_core::{OperationId, TerminalEffectOutcome};
 #[cfg(feature = "realtime")]
-use owlagent_model::{CancellationToken, ModelFuture};
+use owlagent_model::CancellationToken;
 use serde::{Deserialize, Serialize};
 
 use super::{Action, EnvironmentError, Result};
@@ -60,8 +62,8 @@ pub struct DesktopFrame {
 
 #[cfg(feature = "realtime")]
 pub trait ScreenStream: Send {
-    fn next(&mut self, cancel: CancellationToken) -> ModelFuture<'_, Result<Option<DesktopFrame>>>;
-    fn close(&mut self) -> ModelFuture<'_, Result<()>>;
+    fn next(&mut self, cancel: CancellationToken) -> BoxFuture<'_, Result<Option<DesktopFrame>>>;
+    fn close(&mut self) -> BoxFuture<'_, Result<()>>;
 }
 
 type CommitFence = dyn FnMut(&mut dyn FnMut() -> Result<bool>) -> Result<bool> + Send;
