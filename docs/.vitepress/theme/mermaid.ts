@@ -12,15 +12,15 @@ export async function renderMermaid(id: string, graph: string, dark: boolean): P
   const color = (token: string) => styles.getPropertyValue(`--vp-c-${token}`).trim();
   const variables = {
     darkMode: dark,
-    background: color("bg"),
-    primaryColor: color("brand-soft"),
+    background: color("bg-alt"),
+    primaryColor: color("bg"),
     clusterBkg: color("bg-soft"),
-    clusterBorder: color("border"),
-    primaryBorderColor: color("brand-1"),
+    clusterBorder: color("brand-1"),
+    primaryBorderColor: color("border"),
     primaryTextColor: color("text-1"),
     textColor: color("text-1"),
     lineColor: color("text-2"),
-    edgeLabelBackground: color("bg"),
+    edgeLabelBackground: color("bg-alt"),
     fontFamily: styles.getPropertyValue("--vp-font-family-base").trim(),
     fontSize: "14px",
   };
@@ -28,7 +28,7 @@ export async function renderMermaid(id: string, graph: string, dark: boolean): P
   const config = {
     theme: "base",
     themeVariables: variables,
-    flowchart: { useMaxWidth: false, minNodeWidth: 0, padding: 9, nodeSpacing: 24, rankSpacing: 32 },
+    flowchart: { useMaxWidth: false, minNodeWidth: 0, wrappingWidth: 280, padding: 11, nodeSpacing: 24, rankSpacing: 32 },
   };
   const header = `---\nconfig: ${JSON.stringify(config)}\n---\n`;
   return (await mermaid.render(`${id}-${dark ? "dark" : "light"}`, header + graph)).svg;

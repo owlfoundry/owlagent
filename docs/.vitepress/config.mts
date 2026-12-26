@@ -1,4 +1,5 @@
 import { defineConfig, type HeadConfig } from "vitepress";
+import { datasheet } from "./theme/shiki";
 
 const origin = "https://owlagent-docs.owlfoundry.org";
 const github = "https://github.com/owlfoundry/owlagent";
@@ -79,7 +80,11 @@ export default defineConfig({
       });
     },
   },
-  head: [["link", { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }]],
+  head: [
+    ["link", { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }],
+    ["meta", { name: "theme-color", media: "(prefers-color-scheme: light)", content: "#FBFBF9" }],
+    ["meta", { name: "theme-color", media: "(prefers-color-scheme: dark)", content: "#15171A" }],
+  ],
   transformHead({ page, siteData, title, description }) {
     if (page === "404.md") return [];
 
@@ -111,7 +116,7 @@ export default defineConfig({
     },
   },
   markdown: {
-    theme: { light: "github-light-high-contrast", dark: "github-dark-high-contrast" },
+    theme: { light: datasheet("light"), dark: datasheet("dark") },
     config(markdown) {
       const fence = markdown.renderer.rules.fence;
       markdown.renderer.rules.fence = (tokens, index, options, env, renderer) => {
