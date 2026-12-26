@@ -13,7 +13,7 @@ pub struct TurnSnapshot {
     outcome: Value,
 }
 
-pub fn counts(usage: Usage) -> Value {
+pub fn counts(usage: &Usage) -> Value {
     json!({"input":usage.input_tokens,"output":usage.output_tokens,"cache_read":usage.cache_read_tokens,
         "cache_write":usage.cache_write_tokens,"reasoning":usage.reasoning_tokens,"input_other":usage.input_modalities.other_tokens})
 }
@@ -95,10 +95,10 @@ pub async fn drain(mut stream: ModelStream) -> (ModelStreamOutcome, TurnSnapshot
                 id
             ]),
             ModelStreamEvent::PartEnd { id, .. } => json!(["end", id]),
-            ModelStreamEvent::Usage(update) => json!({"usage":counts(update.usage.counts)}),
+            ModelStreamEvent::Usage(update) => json!({"usage":counts(&update.usage.counts)}),
             ModelStreamEvent::Metadata { update, usage, .. } => {
-                json!({"metadata":{"served":update.served_id,"tier":update.service_tier},
-                "usage":usage.map(|report| counts(report.usage.counts))})
+                json!({"metadata":{"served":update.served_id,"tier":update.service_tier()},
+                "usage":usage.map(|report| counts(&report.usage.counts))})
             }
             ModelStreamEvent::Finished { reason, .. } => json!({"finished":reason}),
             ModelStreamEvent::Interrupted(failure) => json!({"interrupted":failure.code}),
@@ -123,9 +123,9 @@ pub async fn drain(mut stream: ModelStream) -> (ModelStreamOutcome, TurnSnapshot
     let snapshot = TurnSnapshot {
         events,
         outcome: json!({"state":state, "parts":parts.iter().map(view_part).collect::<Vec<_>>(),
-            "usage":counts(outcome.evidence.usage.usage.counts),"dispatch":outcome.evidence.dispatch,
+            "usage":counts(&outcome.evidence.usage.usage.counts),"dispatch":outcome.evidence.dispatch,
             "selected":outcome.metadata.selected_id,"served":outcome.metadata.served_id,
-            "tier":outcome.metadata.service_tier,"primary":cause(outcome.cause)}),
+            "tier":outcome.metadata.service_tier(),"primary":cause(outcome.cause)}),
     };
     (outcome, snapshot)
 }

@@ -63,7 +63,7 @@ flowchart TD
 | Crate                      | Owns                                                                      | Receives from outside                     |
 | -------------------------- | ------------------------------------------------------------------------- | ----------------------------------------- |
 | `owlagent-core`            | Identifiers, message values, usage, valuation and common errors           | Opaque domain values                      |
-| `owlagent-prices`          | Optional pricing catalog compiler, bundled data, and snapshot refresh     | Pricing feeds and Host overrides          |
+| `owlagent-prices`          | Optional model estimates, exact Host overlays, and snapshot refresh       | Pricing feeds and Host overrides          |
 | `owlagent-model`           | Models, profiles, providers, request projection and provider transports   | Scoped credentials and requests           |
 | `owlagent-storage`         | State blob, object and memory interfaces; portable reference stores       | Host-selected backends and scope          |
 | `owlagent-envd-client`     | EIP client sessions and transport evidence                                | Endpoint, session authority and deadlines |
@@ -90,16 +90,16 @@ The default graph includes the execution core. Optional features add code; the H
 bindings and authorizes each use. The crate graph above shows direct library dependencies.
 The following tables describe the additions and forwarding edges. All optional features start off.
 
-| Crate                      | Base surface                                                                     | Optional features                                                        |
-| -------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `owlagent-core`            | Pure identities, schemas, messages, usage and pricing values                     | None                                                                     |
-| `owlagent-prices`          | Pricing catalog compiler and bundled data, with zero HTTP or executor dependency | `refresh` for explicit HTTP updates and read handles                     |
-| `owlagent-model`           | Incremental Models, profiles and provider adapters                               | `oauth` for credentials; `realtime` for `RealtimeSession` and transports |
-| `owlagent-storage`         | State, object and memory contracts and reference stores, zero HTTP               | `mem0` for REST adapters                                                 |
-| `owlagent-envd-client`     | EIP v1 codecs, carriers and `a13n.cdp.v1` tunnel, independent of Chromium        | None required                                                            |
-| `owlagent-harness`         | SDK, execution, Environments, DirectLocal and Web/Connector interfaces           | See Harness table                                                        |
-| `owlagent-stream-protocol` | AG-UI projection and display folding                                             | `acp` → `owlagent-harness/acp`; `realtime` → `owlagent-harness/realtime` |
-| `owlagent`                 | Core, model, storage and Harness reexports (`default = []`)                      | See facade table                                                         |
+| Crate                      | Base surface                                                                           | Optional features                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `owlagent-core`            | Pure identities, schemas, messages, usage and pricing values                           | None                                                                     |
+| `owlagent-prices`          | Bundled genai-prices estimates and exact overlays, with no HTTP or executor dependency | `refresh` for a Host-driven HTTP cache                                   |
+| `owlagent-model`           | Incremental Models, profiles and provider adapters                                     | `oauth` for credentials; `realtime` for `RealtimeSession` and transports |
+| `owlagent-storage`         | State, object and memory contracts and reference stores, zero HTTP                     | `mem0` for REST adapters                                                 |
+| `owlagent-envd-client`     | EIP v1 codecs, carriers and `a13n.cdp.v1` tunnel, independent of Chromium              | None required                                                            |
+| `owlagent-harness`         | SDK, execution, Environments, DirectLocal and Web/Connector interfaces                 | See Harness table                                                        |
+| `owlagent-stream-protocol` | AG-UI projection and display folding                                                   | `acp` → `owlagent-harness/acp`; `realtime` → `owlagent-harness/realtime` |
+| `owlagent`                 | Core, model, storage and Harness reexports (`default = []`)                            | See facade table                                                         |
 
 The Harness includes the Environment boundary and network-free Web and Connector interfaces in
 its base build. HTTP adapters come from an explicitly enabled integration or a Host binding.

@@ -12,8 +12,8 @@ use std::{
 use futures_core::Stream;
 use futures_util::StreamExt;
 use owlagent_core::{
-    ContributionKey, ErrorKind, FailureCorrelation, ModelAttemptId, ModelCallId, ProviderOrigin,
-    RequestUsage, ResponseId, ResponsePart, SafeFailure, ServiceTier, UsageAccumulator,
+    ContributionKey, ErrorKind, FailureCorrelation, ModelAttemptId, ModelCallId, PriceContext,
+    ProviderOrigin, RequestUsage, ResponseId, ResponsePart, SafeFailure, UsageAccumulator,
     UsageAccumulatorState, UsageUpdate,
 };
 pub use tokio_util::sync::CancellationToken;
@@ -104,7 +104,7 @@ pub struct StreamMetadata {
     pub requested_id: String,
     pub selected_id: String,
     pub served_id: Option<String>,
-    pub service_tier: Option<ServiceTier>,
+    pub price_context: PriceContext,
     pub origin: ProviderOrigin,
     pub transport: Transport,
     /// Adapter-sanitized provider identifier. Never a continuation token or raw response body.
@@ -112,6 +112,13 @@ pub struct StreamMetadata {
     pub attempt: ModelAttemptId,
     pub call_id: ModelCallId,
     pub contribution: ContributionKey,
+}
+
+impl StreamMetadata {
+    #[must_use]
+    pub fn service_tier(&self) -> Option<&str> {
+        self.price_context.service_tier()
+    }
 }
 
 /// An assembled generation, awaiting the `RunDriver`'s acceptance decision.
@@ -652,7 +659,7 @@ where
                 guard.observe_metadata(
                     metadata.served_id,
                     metadata.provider_response_id,
-                    metadata.service_tier,
+                    metadata.price_context,
                 );
                 guard.observe_native(observed.native_effects);
                 if let Some(update) = observed.usage
@@ -674,12 +681,12 @@ where
             .initial_metadata
             .provider_response_id
             .or(opened.provider_response_id),
-        service_tier: opened.initial_metadata.service_tier,
+        price_context: opened.initial_metadata.price_context,
     });
     guard.observe_metadata(
         initial_metadata.served_id,
         initial_metadata.provider_response_id,
-        initial_metadata.service_tier,
+        initial_metadata.price_context,
     );
     guard.observe_native(assembler.native_effects());
     guard.observe_native(opened.initial_native_effects);
@@ -702,7 +709,7 @@ where
         requested_id,
         selected_id: binding.route.model_id,
         served_id: guard.evidence().served_id.clone(),
-        service_tier: guard.evidence().service_tier.clone(),
+        price_context: guard.evidence().price_context.clone(),
         origin: binding.route.origin,
         transport: opened.transport,
         provider_response_id: guard.evidence().provider_response_id.clone(),
@@ -772,7 +779,6 @@ pub(crate) fn sanitized_metadata(mut metadata: Metadata) -> Metadata {
     }
     metadata.served_id = metadata.served_id.filter(|value| valid(value));
     metadata.provider_response_id = metadata.provider_response_id.filter(|value| valid(value));
-    metadata.service_tier = metadata.service_tier.filter(|value| valid(value.as_str()));
     metadata
 }
 
@@ -1075,7 +1081,7 @@ impl ModelStream {
                     native_effects: evidence.native_effects.clone(),
                     provider_response_id: evidence.provider_response_id.clone(),
                     served_id: evidence.served_id.clone(),
-                    service_tier: evidence.service_tier.clone(),
+                    price_context: evidence.price_context.clone(),
                 });
                 self.finish(
                     ModelStreamEvent::Suspended(()),
@@ -1136,7 +1142,7 @@ impl ModelStream {
         guard.observe_metadata(
             update.served_id.clone(),
             update.provider_response_id.clone(),
-            update.service_tier.clone(),
+            update.price_context.clone(),
         );
         self.metadata
             .served_id
@@ -1145,8 +1151,8 @@ impl ModelStream {
             .provider_response_id
             .clone_from(&guard.evidence().provider_response_id);
         self.metadata
-            .service_tier
-            .clone_from(&guard.evidence().service_tier);
+            .price_context
+            .clone_from(&guard.evidence().price_context);
         update
     }
 

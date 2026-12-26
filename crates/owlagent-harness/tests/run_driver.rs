@@ -1374,12 +1374,16 @@ async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modalit
             },
             ..Usage::default()
         },
-        service_tier: Some(ServiceTier::new("priority")),
+        price_context: owlagent_core::PriceContext::from_service_tier(ServiceTier::new("priority"))
+            .unwrap(),
     };
     assert!(
         matches!(agent.definition().evaluate_cost(&quote), ModelCostQuote::Applied { matched_rule_id, .. } if matched_rule_id == "priority")
     );
-    quote.service_tier = Some(ServiceTier::new("unknown"));
+    quote
+        .price_context
+        .insert("service_tier", "unknown")
+        .unwrap();
     assert!(matches!(
         agent.definition().evaluate_cost(&quote),
         ModelCostQuote::Declined {
@@ -1387,7 +1391,7 @@ async fn pinned_catalog_uses_explicit_served_tier_and_declines_uncovered_modalit
             ..
         }
     ));
-    quote.service_tier = None;
+    quote.price_context = owlagent_core::PriceContext::default();
     quote.usage.input_modalities.audio_tokens = Some(1);
     assert!(matches!(
         agent.definition().evaluate_cost(&quote),

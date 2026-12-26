@@ -1,18 +1,20 @@
 use owlagent_core::{
-    ModelCostInput, ModelCostQuote, NonNegativeDecimal, PricingDecline, Usage, evaluate_cost,
+    DimensionTariff, ModalityUsage, PricingMatcher, PricingRuleFamily, ProviderOrigin,
+    UsageCounter, UsageIntersections,
 };
-use time::format_description::well_known::Rfc3339;
+use serde_json::{Value, json};
+use time::macros::datetime;
 
 use crate::*;
 
 pub(crate) fn served(provider: &str, model: &str) -> ModelCostInput {
-    let request_start = OffsetDateTime::parse("2026-12-01T00:00:00Z", &Rfc3339).unwrap();
+    let request_start = datetime!(2026-11-15 0:00 UTC);
     ModelCostInput {
         selected_model_id: None,
-        provider: provider.to_owned(),
-        model: model.to_owned(),
+        provider: provider.into(),
+        model: model.into(),
         origin: ProviderOrigin {
-            adapter: "adapter".into(),
+            adapter: provider.into(),
             api_family: "api".into(),
             endpoint_or_deployment: "endpoint".into(),
             account: None,
@@ -24,411 +26,329 @@ pub(crate) fn served(provider: &str, model: &str) -> ModelCostInput {
         usage: Usage {
             input_tokens: Some(1_000_000),
             output_tokens: Some(0),
-            cache_read_tokens: Some(0),
-            cache_write_tokens: Some(0),
             ..Usage::default()
         },
-        service_tier: None,
+        price_context: PriceContext::default(),
     }
 }
 
-pub(crate) fn amount(catalog: &PricingCatalog, input: &ModelCostInput) -> NonNegativeDecimal {
-    match evaluate_cost(catalog, input) {
-        ModelCostQuote::Applied { amount, .. } => amount,
-        quote => panic!("expected applied quote, received {quote:?}"),
+pub(super) fn estimate(catalog: &dyn CostCatalog, input: &ModelCostInput) -> NonNegativeDecimal {
+    match catalog.evaluate(input) {
+        ModelCostQuote::Estimated {
+            amount,
+            currency: CurrencyCode::USD,
+            provenance: PricingProvenance::Catalog { revision },
+            ..
+        } => {
+            assert_eq!(revision, catalog.revision());
+            amount
+        }
+        quote => panic!(
+            "expected estimate for {}/{}: {quote:?}",
+            input.provider, input.model
+        ),
     }
 }
 
-pub(crate) fn feed(provider: &str, model: &str, prices: &str, variants: &str) -> String {
-    let variants = if variants.is_empty() {
-        String::new()
-    } else {
-        format!(r#", "price_variants": {variants}"#)
-    };
-    format!(
-        r#"[{{"id":"{provider}","models":[{{"id":"{model}","match":{{"equals":"{model}"}},"prices":{prices}{variants}}}]}}]"#
-    )
+pub(super) fn feed(rate: u32) -> Value {
+    json!([{
+        "id": "fixture", "name": "Fixture", "api_pattern": "^https://fixture[.]invalid/",
+        "models": [{"id": "model", "match": {"equals": "model"}, "prices": {"input_mtok": rate, "output_mtok": 1}}]
+    }])
 }
 
-fn v2(input: &str) -> Arc<PricingCatalog> {
-    compile(input.as_bytes(), DataFormat::V2, &CompileOptions::default())
-        .unwrap()
-        .catalog
+pub(super) fn v3_feed(rate: u32) -> String {
+    json!({
+        "units": {
+            "input_tokens": {"per": 1_000_000, "price_key": "input_mtok", "dimensions": {"family":"tokens", "direction":"input"}},
+            "output_tokens": {"per": 1_000_000, "price_key": "output_mtok", "dimensions": {"family":"tokens", "direction":"output"}}
+        },
+        "providers": feed(rate),
+    }).to_string()
 }
 
 #[test]
-fn bundled_is_a_shared_offline_core_catalog() {
+fn complete_v3_units_and_v2_feed_both_load() {
+    let request = served("fixture", "model");
+    let v2 = from_json(feed(2).to_string().as_bytes()).unwrap();
+    assert_eq!(estimate(v2.as_ref(), &request), "2".parse().unwrap());
+    let mut v3: Value = serde_json::from_str(&v3_feed(2)).unwrap();
+    // A granular rate introduced by the v3 registry is only effective when units reach upstream.
+    v3["units"]["input_audio_tokens"] = json!({"per": 1000, "price_key": "input_audio_ktok", "dimensions":{"family":"tokens","direction":"input","modality":"audio"}});
+    v3["providers"][0]["models"][0]["prices"]["input_audio_ktok"] = json!(3);
+    let v3 = from_json(v3.to_string().as_bytes()).unwrap();
+    let mut audio = request;
+    audio.usage.input_modalities.audio_tokens = Some(1000);
+    assert_eq!(estimate(v3.as_ref(), &audio), "4.998".parse().unwrap());
+    assert_ne!(v2.revision(), v3.revision());
+    assert!(matches!(from_json(b"[]"), Err(PriceError::EmptyCatalog)));
+    assert!(from_json(b"{").is_err());
+}
+
+#[test]
+fn openai_served_tiers_price_inclusive_cache_and_reasoning_once() {
     let catalog = bundled();
     assert!(Arc::ptr_eq(&catalog, &bundled()));
-    assert_eq!(
-        amount(&catalog, &served("openai", "gpt-5.3")),
-        "1.75".parse().unwrap()
-    );
-    assert!(
-        catalog
-            .rules()
-            .iter()
-            .any(|family| family.matcher.provider.as_deref() == Some("anthropic"))
-    );
-    assert!(
-        catalog
-            .rules()
-            .iter()
-            .any(|family| family.matcher.provider.as_deref() == Some("google"))
-    );
-    assert!(
-        catalog
-            .rules()
-            .iter()
-            .any(|family| family.matcher.provider.as_deref() == Some("deepseek"))
-    );
-}
-
-#[test]
-fn bands_union_breakpoints_and_switch_the_whole_rate_after_the_inclusive_ceiling() {
-    let catalog = v2(&feed(
-        "example",
-        "model",
-        r#"{
-      "input_mtok":{"base":1,"tiers":[{"start":272000,"price":2}]},
-      "output_mtok":{"base":3,"tiers":[{"start":270000,"price":4}]}
-    }"#,
-        "",
-    ));
-    let mut request = served("example", "model");
-    request.usage.output_tokens = Some(1_000_000);
-    assert_eq!(
-        catalog.rules()[0].tiers[0]
-            .bands
-            .iter()
-            .map(|band| band.max_input_tokens)
-            .collect::<Vec<_>>(),
-        [Some(270_000), Some(272_000), None]
-    );
-    request.usage.input_tokens = Some(272_000);
-    assert_eq!(amount(&catalog, &request), "4.272".parse().unwrap());
-    request.usage.input_tokens = Some(272_001);
-    assert_eq!(amount(&catalog, &request), "4.544002".parse().unwrap());
-}
-
-#[test]
-fn dated_v1_uses_request_utc_and_reverse_source_precedence() {
-    let input = feed(
-        "example",
-        "model",
-        r#"[
-      {"constraint":{"start_date":"2026-10-01"},"prices":{"input_mtok":1,"output_mtok":0}},
-      {"constraint":{"start_date":"2026-11-01"},"prices":{"input_mtok":2,"output_mtok":0}},
-      {"constraint":{"start_date":"2026-10-15"},"prices":{"input_mtok":3,"output_mtok":0}}
-    ]"#,
-        "",
-    );
-    let compiled = compile(input.as_bytes(), DataFormat::V1, &CompileOptions::default()).unwrap();
-    let mut request = served("example", "model");
-    for (start, expected) in [
-        ("2026-01-01T00:00:00Z", "1"),
-        ("2026-10-15T00:59:59+01:00", "1"),
-        ("2026-10-15T01:00:00+01:00", "3"),
-        ("2026-11-01T00:00:00Z", "3"),
-    ] {
-        request.request_start = OffsetDateTime::parse(start, &Rfc3339).unwrap();
-        assert_eq!(
-            amount(&compiled.catalog, &request),
-            expected.parse().unwrap()
-        );
-    }
-}
-
-#[test]
-fn variant_overrides_are_first_per_key_and_fast_must_match_priority() {
-    let variants = r#"[
-      {"when":{"service_tier":"priority"},"prices":{"input_mtok":2},"constraint":{"start_date":"2026-11-01"}},
-      {"when":{"service_tier":"priority"},"prices":{"input_mtok":3,"output_mtok":4}},
-      {"when":{"service_tier":"fast"},"prices":{"input_mtok":2.0},"constraint":{"start_date":"2026-11-01"}},
-      {"when":{"service_tier":"fast"},"prices":{"input_mtok":3,"output_mtok":4}},
-      {"when":{"processing":"batch"},"prices":{"input_mtok":0}}
-    ]"#;
-    let input = feed(
-        "openai",
-        "new",
-        r#"{"input_mtok":1,"output_mtok":10}"#,
-        variants,
-    );
-    let catalog = v2(&input);
-    let mut request = served("openai", "new");
-    request.usage.output_tokens = Some(1_000_000);
-    for label in ["priority", "fast", "standard"] {
-        request.service_tier = Some(owlagent_core::ServiceTier::new(label));
-        assert_eq!(
-            amount(&catalog, &request),
-            if label == "standard" { "11" } else { "6" }
-                .parse()
-                .unwrap()
-        );
-    }
-    request.service_tier = Some(owlagent_core::ServiceTier::new("unserved"));
-    assert!(matches!(
-        evaluate_cost(&catalog, &request),
-        ModelCostQuote::Declined {
-            reason: PricingDecline::UnknownTier,
-            ..
-        }
-    ));
-    assert!(matches!(
-        compile(input.as_bytes(), DataFormat::V1, &CompileOptions::default()),
-        Err(CompileError::Malformed(_))
-    ));
-    let different = input.replace("2.0", "2.1");
-    assert!(matches!(
-        compile(
-            different.as_bytes(),
-            DataFormat::V2,
-            &CompileOptions::default()
-        ),
-        Err(CompileError::ConflictingOpenAiTiers)
-    ));
-}
-
-#[test]
-fn openai_tier_equivalences_survive_explicit_served_bindings() {
-    let tiers = r#"[
-        {"when":{"service_tier":"priority"},"prices":{"input_mtok":2}},
-        {"when":{"service_tier":"fast"},"prices":{"input_mtok":2}}
-    ]"#;
-    let base = r#"{"input_mtok":1,"output_mtok":0}"#;
-    let opts = |source, served| CompileOptions {
-        bindings: vec![ServedBinding {
-            source: PriceKey::new(source, "m"),
-            served: PriceKey::new(served, "m"),
-            route: None,
-        }],
-        ..CompileOptions::default()
+    assert!(catalog.revision().contains("genai-prices-rust/0.4.1"));
+    assert!(catalog.revision().contains(":bundled:"));
+    let mut request = served("openai", "gpt-5");
+    request.usage = Usage {
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(100_000),
+        cache_read_tokens: Some(200_000),
+        reasoning_tokens: Some(40_000),
+        ..Usage::default()
     };
-    let input = feed("openai", "m", base, tiers);
-    let compiled = compile(input.as_bytes(), DataFormat::V2, &opts("openai", "mirror")).unwrap();
-    let mut request = served("mirror", "m");
-    request.service_tier = Some(owlagent_core::ServiceTier::new("fast"));
-    assert_eq!(amount(&compiled.catalog, &request), "2".parse().unwrap());
-
-    let differing = tiers.replace(
-        r#""fast"},"prices":{"input_mtok":2"#,
-        r#""fast"},"prices":{"input_mtok":10"#,
-    );
-    let input = feed("mirror", "m", base, &differing);
-    assert!(matches!(
-        compile(input.as_bytes(), DataFormat::V2, &opts("mirror", "openai")),
-        Err(CompileError::ConflictingOpenAiTiers)
-    ));
-}
-
-#[test]
-fn decimal_lexemes_are_exact_and_bad_amounts_fail_the_whole_source() {
-    let catalog = v2(&feed(
-        "example",
-        "model",
-        r#"{"input_mtok":1.234567890123456789e-2,"output_mtok":0e10}"#,
-        "",
-    ));
-    assert_eq!(
-        amount(&catalog, &served("example", "model")),
-        "0.01234567890123456789".parse().unwrap()
-    );
-    for number in [
-        "-0",
-        "-0.01",
-        "1e9000",
-        "1e-29",
-        "79228162514264337593543950336",
-        "\"1.2\"",
+    for (key, label, expected) in [
+        ("service_tier", "default", "2.025"),
+        ("service_tier", "priority", "4.05"),
+        ("service_tier", "fast", "4.05"),
+        ("service_tier", "flex", "1.0125"),
+        ("processing", "batch", "1.0125"),
     ] {
-        let input = feed(
-            "example",
-            "model",
-            &format!(r#"{{"input_mtok":{number},"output_mtok":0}}"#),
-            "",
-        );
+        request.price_context = PriceContext::default().with_entry(key, label).unwrap();
+        let quote = catalog.evaluate(&request);
         assert!(
-            compile(input.as_bytes(), DataFormat::V2, &CompileOptions::default()).is_err(),
-            "{number}"
+            matches!(&quote, ModelCostQuote::Estimated { matched_provider, matched_model, .. } if matched_provider == "openai" && matched_model == "gpt-5")
+        );
+        assert_eq!(
+            estimate(catalog.as_ref(), &request),
+            expected.parse().unwrap(),
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::from_value::<ModelCostQuote>(serde_json::to_value(quote.clone()).unwrap())
+                .unwrap(),
+            quote
         );
     }
 }
 
 #[test]
-fn aliases_are_finite_and_a_binding_preserves_the_host_spelling_and_route() {
-    let input = r#"[{"id":"direct","provider_match":{"equals":"direct-alias"},"models":[
-      {"id":"one","match":{"or":[{"equals":"one-a"},{"equals":"one-b"}]},"prices":{"input_mtok":1,"output_mtok":0}},
-      {"id":"two","match":{"or":[{"equals":"two-a"},{"regex":"^two-.*$"}]},"prices":{"input_mtok":2,"output_mtok":0}}
-    ]}]"#;
-    let mut request = served("Mirror", "Two-A");
-    let mut options = CompileOptions::default();
-    options.bindings.push(ServedBinding {
-        source: PriceKey::new("direct", "two"),
-        served: PriceKey::new("Mirror", "Two-A"),
-        route: Some(request.origin.clone()),
-    });
-    let result = compile(input.as_bytes(), DataFormat::V2, &options).unwrap();
-    assert_eq!(amount(&result.catalog, &request), "2".parse().unwrap());
-    assert_eq!(
-        amount(&result.catalog, &served("direct-alias", "one-b")),
-        "1".parse().unwrap()
-    );
-    request.origin.endpoint_or_deployment = "other".into();
-    for req in [
-        request,
-        served("direct", "two-a"),
-        served("Mirror", "two-a"),
-        served("unknown", "one"),
-    ] {
-        assert!(matches!(
-            evaluate_cost(&result.catalog, &req),
-            ModelCostQuote::Declined {
-                reason: PricingDecline::NoRuleFamily,
-                ..
-            }
-        ));
-    }
-    let ambiguous = input.replace("one-b", "two");
-    assert!(matches!(
-        compile(ambiguous.as_bytes(), DataFormat::V2, &options),
-        Err(CompileError::AmbiguousIdentity)
-    ));
-}
-
-#[test]
-fn unrepresentable_dimensions_and_daily_constraints_isolate_only_affected_cards() {
-    let input = br#"[{"id":"example","models":[
-      {"id":"web","match":{"equals":"web"},"prices":[
-       {"prices":{"input_mtok":1,"output_mtok":0}},
-       {"constraint":{"start_date":"2026-11-01"},"prices":{"input_mtok":2,"output_mtok":0,"web_searches_kcount":5}}]},
-      {"id":"ttl","match":{"equals":"ttl"},"prices":{"input_mtok":1,"output_mtok":0,"cache_write_mtok":2,"cache_write_1h_mtok":3}},
-      {"id":"routed","match":{"equals":"routed"},"prices":{"input_mtok":1,"output_mtok":0},"price_variants":[
-        {"when":{"route":"premium"},"constraint":{"start_date":"2026-11-01"},"prices":{"input_mtok":2}}]},
-      {"id":"daily","match":{"equals":"daily"},"prices":[
-        {"prices":{"input_mtok":1,"output_mtok":0}},
-        {"constraint":{"start_time":"00:30:00Z","end_time":"16:30:00Z"},"prices":{"input_mtok":2,"output_mtok":0}}]}
-    ]}]"#;
-    let strict = compile(input, DataFormat::V2, &CompileOptions::default()).unwrap();
-    for model in ["web", "daily", "routed"] {
-        assert!(matches!(
-            evaluate_cost(&strict.catalog, &served("example", model)),
-            ModelCostQuote::Declined {
-                reason: PricingDecline::NoRuleFamily,
-                ..
-            }
-        ));
-    }
-    assert!(strict.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.reason, DiagnosticReason::UnsupportedDimension(key) if key == "web_searches_kcount") && diagnostic.effective_from.month() == time::Month::November));
-    assert!(
-        strict
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.reason == DiagnosticReason::DailyConstraint)
-    );
-    let token_only = compile(
-        input,
-        DataFormat::V2,
-        &CompileOptions {
-            unsupported: UnsupportedPolicy::TokenOnly,
-            ..CompileOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        amount(&token_only.catalog, &served("example", "web")),
-        "2".parse().unwrap()
-    );
-    let mut routed = served("example", "routed");
-    assert!(matches!(
-        evaluate_cost(&token_only.catalog, &routed),
-        ModelCostQuote::Declined {
-            reason: PricingDecline::NoRuleFamily,
-            ..
-        }
-    ));
-    routed.request_start = OffsetDateTime::parse("2026-10-31T23:59:59Z", &Rfc3339).unwrap();
-    assert_eq!(amount(&token_only.catalog, &routed), "1".parse().unwrap());
-    let mut request = served("example", "ttl");
-    assert_eq!(amount(&strict.catalog, &request), "1".parse().unwrap());
-    request.usage.cache_write_tokens = Some(1);
-    assert!(matches!(
-        evaluate_cost(&strict.catalog, &request),
-        ModelCostQuote::Declined {
-            reason: PricingDecline::UnpricedUsage,
-            ..
-        }
-    ));
-    request.usage.cache_write_tokens = None;
-    assert!(matches!(
-        evaluate_cost(&strict.catalog, &request),
-        ModelCostQuote::Declined {
-            reason: PricingDecline::UnknownCount,
-            ..
-        }
-    ));
-}
-
-// Both predicates are finite; the potential catalog size is quadratic in the wire size.
-pub(crate) fn expanding_aliases(count: usize) -> String {
-    let names = |prefix| {
-        (0..count)
-            .map(|n| serde_json::json!({"equals": format!("{prefix}-{n}")}))
-            .collect::<Vec<_>>()
+fn anthropic_cache_write_ttls_and_fast_speed() {
+    let catalog = bundled();
+    let mut request = served("anthropic", "claude-sonnet-4-6");
+    request.usage = Usage {
+        input_tokens: Some(123),
+        output_tokens: Some(7),
+        cache_read_tokens: Some(100),
+        cache_write_tokens: Some(20),
+        cache_write_5m_tokens: Some(16),
+        cache_write_1h_tokens: Some(4),
+        ..Usage::default()
     };
-    serde_json::json!([{
-        "id": "provider", "provider_match": { "or": names("p") },
-        "models": [{ "id": "model", "match": { "or": names("m") },
-            "prices": { "input_mtok": 1, "output_mtok": 0 } }]
-    }])
-    .to_string()
-}
-
-#[test]
-fn one_budget_caps_alias_expansion_and_rule_materialization() {
-    use crate::budget::Budget;
-    let input = expanding_aliases(4);
-    let options = CompileOptions::default();
-    let mut budget = Budget::with_limit(100);
-    assert!(matches!(
-        compile::source(input.as_bytes(), DataFormat::V2, &options, &mut budget),
-        Err(CompileError::ExpansionLimit)
-    ));
-
-    let mut budget = Budget::with_limit(300);
-    let compiled =
-        compile::source(input.as_bytes(), DataFormat::V2, &options, &mut budget).unwrap();
-    assert!(matches!(
-        compiled.entries.rules(&mut budget, |_| true),
-        Err(CompileError::ExpansionLimit)
-    ));
-    assert_eq!(v2(&input).rules().len(), 25);
-
-    let long_key = feed("provider", &"m".repeat(513), r#"{"input_mtok":1}"#, "");
-    assert!(matches!(
-        compile(long_key.as_bytes(), DataFormat::V2, &options),
-        Err(CompileError::ExpansionLimit)
-    ));
-    assert!(matches!(
-        Budget::with_limit(300).charge(usize::MAX, 2),
-        Err(CompileError::ExpansionLimit)
-    ));
-}
-
-#[test]
-fn batch_variants_do_not_split_generation_windows() {
-    let prices = r#"{"input_mtok":1,"output_mtok":0,"cache_write_1h_mtok":2}"#;
-    let input = feed(
-        "provider",
-        "model",
-        prices,
-        r#"[
-        {"when":{"processing":"batch"},"constraint":{"start_date":"2026-02-01"},"prices":{"input_mtok":0}},
-        {"when":{"processing":"batch"},"constraint":{"start_date":"2026-03-01"},"prices":{"input_mtok":0}}
-    ]"#,
+    assert_eq!(
+        estimate(catalog.as_ref(), &request),
+        "0.000228".parse().unwrap()
     );
-    let report = compile(input.as_bytes(), DataFormat::V2, &CompileOptions::default()).unwrap();
-    let base = v2(&feed("provider", "model", prices, ""));
-    assert_eq!(report.catalog, base);
-    assert_eq!(report.diagnostics.len(), 1);
-    assert_eq!(report.diagnostics[0].effective_until, None);
+    request.model = "claude-opus-5-6".into();
+    assert_eq!(
+        estimate(catalog.as_ref(), &request),
+        "0.000284".parse().unwrap()
+    );
+    request.price_context = PriceContext::default().with_speed("fast").unwrap();
+    assert_eq!(
+        estimate(catalog.as_ref(), &request),
+        "0.000568".parse().unwrap()
+    );
+}
+
+#[test]
+fn gemini_breakpoint_audio_intersection_and_served_provider_mapping() {
+    let catalog = bundled();
+    let mut pro = served("google-gla", "gemini-2.5-pro");
+    pro.usage.output_tokens = Some(10_000);
+    pro.usage.input_tokens = Some(200_000);
+    assert_eq!(estimate(catalog.as_ref(), &pro), "0.35".parse().unwrap());
+    pro.usage.input_tokens = Some(220_000);
+    assert_eq!(estimate(catalog.as_ref(), &pro), "0.7".parse().unwrap());
+    pro.provider = "google-vertex".into();
+    pro.price_context
+        .insert("service_tier", "on_demand")
+        .unwrap();
+    assert_eq!(estimate(catalog.as_ref(), &pro), "0.7".parse().unwrap());
+    pro.price_context
+        .insert("service_tier", "priority")
+        .unwrap();
+    assert_decline(&catalog, &pro, PricingDecline::UnknownTier);
+
+    let mut flash = served("google-gla", "gemini-2.5-flash");
+    flash.usage = Usage {
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(100_000),
+        cache_read_tokens: Some(120_000),
+        input_modalities: ModalityUsage {
+            audio_tokens: Some(300_000),
+            other_tokens: None,
+        },
+        intersections: UsageIntersections {
+            cache_read_audio: Some(100_000),
+            ..UsageIntersections::default()
+        },
+        ..Usage::default()
+    };
+    assert_eq!(
+        estimate(catalog.as_ref(), &flash),
+        "0.6646".parse().unwrap()
+    );
+    flash.usage.intersections.cache_read_audio = None;
+    assert_decline(&catalog, &flash, PricingDecline::ConflictingUsage);
+}
+
+#[test]
+fn google_served_provider_preserves_developer_and_vertex_tier_boundaries() {
+    let catalog = bundled();
+    let mut input = served("google", "gemini-2.5-pro");
+    input.origin.api_family = "google-gla".into();
+    let mut vertex = input.clone();
+    vertex.origin.api_family = "google-vertex".into();
+    for label in ["priority", "flex", "provisioned_throughput"] {
+        input
+            .price_context
+            .insert(PriceContext::SERVICE_TIER, label)
+            .unwrap();
+        vertex.price_context = input.price_context.clone();
+        let _ = estimate(catalog.as_ref(), &input);
+        assert_decline(&catalog, &vertex, PricingDecline::UnknownTier);
+    }
+    input.price_context = PriceContext::default();
+    vertex.price_context = PriceContext::default()
+        .with_entry(PriceContext::SERVICE_TIER, "on_demand")
+        .unwrap();
+    assert_eq!(
+        estimate(catalog.as_ref(), &vertex),
+        estimate(catalog.as_ref(), &input)
+    );
+}
+
+#[test]
+fn all_bundled_gemini_models_evaluate_in_2026() {
+    let catalog = bundled();
+    let google = Calculator::bundled()
+        .providers()
+        .find(|provider| provider.id() == "google")
+        .unwrap();
+    let mut tested = 0;
+    for model in google
+        .models()
+        .filter(|model| model.id().starts_with("gemini"))
+    {
+        let mut input = served("google-gla", model.id());
+        input.request_start = datetime!(2026-12-26 0:00 UTC);
+        input.response_at = input.request_start;
+        input.usage.input_tokens = Some(100);
+        input.usage.output_tokens = Some(1);
+        let _ = estimate(catalog.as_ref(), &input);
+        tested += 1;
+    }
+    assert!(tested >= 20);
+}
+
+#[test]
+fn deepseek_daily_window_uses_request_instant() {
+    let catalog = bundled();
+    let mut request = served("deepseek", "deepseek-chat");
+    request.usage.output_tokens = Some(100_000);
+    request.usage.cache_read_tokens = Some(200_000);
+    request.response_at = datetime!(2026-11-15 20:00 UTC);
+    request.request_start = datetime!(2026-11-15 9:30 +08:00);
+    assert_eq!(
+        estimate(catalog.as_ref(), &request),
+        "0.34".parse().unwrap()
+    );
+    request.request_start = datetime!(2026-11-15 18:00 UTC);
+    assert_eq!(
+        estimate(catalog.as_ref(), &request),
+        "0.17".parse().unwrap()
+    );
+}
+
+fn assert_decline(catalog: &GenAiPricesCatalog, input: &ModelCostInput, expected: PricingDecline) {
+    assert!(
+        matches!(catalog.evaluate(input), ModelCostQuote::Declined { reason, .. } if reason == expected)
+    );
+}
+
+#[test]
+fn fail_closed_and_round_half_even() {
+    let catalog = bundled();
+    let mut request = served("openai", "gpt-5");
+    let known = request.usage;
+    request.usage.input_tokens = None;
+    assert_decline(&catalog, &request, PricingDecline::UnknownCount);
+    request.usage = known;
+    request.usage.output_tokens = None;
+    assert_decline(&catalog, &request, PricingDecline::UnknownCount);
+    request.usage = known;
+    request.usage.cache_write_tokens = Some(10);
+    request.usage.cache_write_5m_tokens = Some(8);
+    request.usage.cache_write_1h_tokens = Some(8);
+    assert_decline(&catalog, &request, PricingDecline::ConflictingUsage);
+    request.usage = known;
+    request.model = "a-deliberately-unknown-model".into();
+    assert_decline(&catalog, &request, PricingDecline::NoRuleFamily);
+    assert_eq!(quantize(5e-13).unwrap().to_string(), "0");
+    assert_eq!(quantize(1.5e-12).unwrap().to_string(), "0.000000000002");
+    for unrepresentable in [f64::NAN, f64::INFINITY, -1.0, f64::MAX] {
+        assert!(quantize(unrepresentable).is_none());
+    }
+}
+
+fn exact_override(key: &PriceKey) -> PricingRuleFamily {
+    serde_json::from_value(json!({
+        "matcher": PricingMatcher { provider: Some(key.provider.clone()), model: Some(key.model.clone()), route: None },
+        "effective_from": "2025-01-01T00:00:00Z",
+        "tiers": [{"service_tier": null, "bands": [{
+            "rule_id": "contract", "max_input_tokens": null, "unit_divisor": 1_000_000,
+            "tariffs": {"input": {"rate": "2.34567890123456"}, "output": "included", "cache_read": "included", "cache_write": "included",
+                "input_audio": "included", "input_other": "included", "reasoning": "included", "output_audio": "included", "output_other": "included"}
+        }]}]
+    })).unwrap()
+}
+
+#[test]
+fn overlay_rejects_cache_write_retention_tariffs_without_replacing_the_key() {
+    let key = PriceKey::new("openai", "gpt-5");
+    let mut overlay = PriceOverlay::default();
+    let rule = exact_override(&key);
+    overlay.set(key.clone(), vec![rule.clone()]).unwrap();
+    let prior_revision = overlay.revision();
+    for counter in [UsageCounter::CacheWrite5m, UsageCounter::CacheWrite1h] {
+        for tariff in [
+            DimensionTariff::Rate("3".parse().unwrap()),
+            DimensionTariff::Unpriced,
+        ] {
+            let mut invalid = rule.clone();
+            invalid.tiers[0].bands[0].tariffs.insert(counter, tariff);
+            assert!(matches!(
+                overlay.set(key.clone(), vec![invalid]),
+                Err(PriceError::InvalidOverlay(
+                    "cache-write retention tariffs are unsupported"
+                ))
+            ));
+            assert_eq!(overlay.revision(), prior_revision);
+        }
+    }
+}
+
+#[test]
+fn exact_overlay_replaces_whole_key_and_never_falls_through() {
+    let request = served("openai", "gpt-5");
+    let key = PriceKey::new(&request.provider, &request.model);
+    let catalog = bundled();
+    let mut overlay = PriceOverlay::default();
+    overlay
+        .set(key.clone(), vec![exact_override(&key)])
+        .unwrap();
+    let contract = catalog.with_overlay(overlay.clone());
+    assert!(
+        matches!(contract.evaluate(&request), ModelCostQuote::Applied { amount, matched_rule_id, provenance: PricingProvenance::Catalog { revision }, .. }
+        if matched_rule_id == "contract" && amount.to_string() == "2.34567890123456" && revision == contract.revision())
+    );
+    overlay.set(key.clone(), vec![]).unwrap();
+    let masked = catalog.with_overlay(overlay.clone());
+    assert_decline(&masked, &request, PricingDecline::NoRuleFamily);
+    assert_ne!(contract.revision(), masked.revision());
+    overlay.clear(&key);
+    assert_eq!(catalog.revision(), catalog.with_overlay(overlay).revision());
 }

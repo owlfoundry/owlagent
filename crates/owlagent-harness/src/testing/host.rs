@@ -733,6 +733,7 @@ mod tests {
             source: ModelUsageSource::Primary,
             tool: None,
             usage: RequestUsage::default(),
+            price_context: owlagent_core::PriceContext::default(),
             valuation: ModelCostQuote::Disabled,
             context: None,
         };

@@ -181,10 +181,7 @@ pub async fn vertex_media(case: &str) {
     let (result, snap) = run(&model, 1, &h, plan, &admission).await.unwrap();
     let candidate = candidate(&result);
     assert_eq!(candidate.usage.counts.output_tokens, Some(15));
-    assert_eq!(
-        candidate.metadata.service_tier.as_ref().unwrap().as_str(),
-        "priority"
-    );
+    assert_eq!(candidate.metadata.service_tier().unwrap(), "priority");
     settled(&admission, 1);
     assert_eq!(fixture.finish().await.unwrap(), 1);
     insta::assert_json_snapshot!("google_vertex_media", snap);

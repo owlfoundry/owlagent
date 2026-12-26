@@ -10,7 +10,7 @@ use owlagent_core::{
     Annotations, BytesValue, CallArguments, CallDisposition, CanonicalHistory, Content, InputId,
     InputKey, InputSource, MediaSource, Message, ModelRequest, ModelResponse, NativeToolCallPart,
     NativeToolResultPart, OutputSettlement, ProviderOrigin, RequestPart, ResponsePart,
-    ResponseStatus, ServiceTier, ToolReturnPart,
+    ResponseStatus, ToolReturnPart,
 };
 use owlagent_model::{
     BudgetDisposition, CacheTtl, CancellationToken, EstablishError, FinishReason, Model,
@@ -271,7 +271,7 @@ fn g_ok() -> Action {
 }
 
 fn fragmented_anthropic_json() -> Action {
-    let mut bytes = format!("\u{feff}: ignored\r\n\r\nevent: message_start\r\ndata: {{\"type\":\"message_start\",\r\ndata: \"message\":{}}}\r\n\r\n", anth_start(json!({"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":16,"ephemeral_1h_input_tokens":4},"output_tokens":1}))["message"]).into_bytes();
+    let mut bytes = format!("\u{feff}: ignored\r\n\r\nevent: message_start\r\ndata: {{\"type\":\"message_start\",\r\ndata: \"message\":{}}}\r\n\r\n", anth_start(json!({"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":16,"ephemeral_1h_input_tokens":4},"speed":"fast","output_tokens":1}))["message"]).into_bytes();
     bytes.extend_from_slice(b"data: {\"type\":\"ping\"}\n\n");
     let text =
         json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}});
@@ -352,6 +352,9 @@ async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() 
     assert_eq!(candidate.usage.counts.input_tokens, Some(123));
     assert_eq!(candidate.usage.counts.cache_read_tokens, Some(100));
     assert_eq!(candidate.usage.counts.cache_write_tokens, Some(20));
+    assert_eq!(candidate.usage.counts.cache_write_5m_tokens, Some(16));
+    assert_eq!(candidate.usage.counts.cache_write_1h_tokens, Some(4));
+    assert_eq!(candidate.metadata.price_context.get("speed"), Some("fast"));
     assert_eq!(candidate.usage.counts.output_tokens, Some(9));
     assert_eq!(candidate.usage.counts.reasoning_tokens, Some(4));
     let request = http(&wire, 0);
@@ -729,10 +732,7 @@ async fn google_dialects_paths_keys_media_schema_and_served_usage() {
         candidate.usage.counts.input_modalities.other_tokens,
         Some(7)
     );
-    assert_eq!(
-        candidate.metadata.service_tier.unwrap().as_str(),
-        "priority"
-    );
+    assert_eq!(candidate.metadata.service_tier().unwrap(), "priority");
     let request = http(&wire, 0);
     assert_eq!(
         request.line,
@@ -1286,11 +1286,7 @@ async fn vertex_service_tiers_and_google_filtered_or_malformed_streams() {
     let mut unknown = BTreeSet::new();
     for (_, expected) in cases {
         let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
-        let tier = candidate
-            .metadata
-            .service_tier
-            .as_ref()
-            .map(owlagent_core::ServiceTier::as_str);
+        let tier = candidate.metadata.service_tier();
         if expected == Some("unknown") {
             let label = tier.unwrap();
             assert!(label.starts_with("vertex_unknown_") && unknown.insert(label.to_owned()));
@@ -1416,10 +1412,7 @@ async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
         BudgetDisposition::Reconcile(_)
     ));
     assert_eq!(pending.evidence.usage.usage.counts.input_tokens, Some(10));
-    assert_eq!(
-        pending.evidence.service_tier,
-        Some(ServiceTier::new("priority"))
-    );
+    assert_eq!(pending.evidence.service_tier(), Some("priority"));
     assert_eq!(
         pending.evidence.native_effects[0].provider_call_id,
         "server-one"
@@ -1581,7 +1574,7 @@ async fn anthropic_served_tier_comes_from_either_usage_frame() {
         ),
         (
             json!({"input_tokens":3}),
-            json!({"output_tokens":2,"service_tier":"standard"}),
+            json!({"output_tokens":2,"service_tier":"standard","speed":"fast"}),
             "standard",
         ),
     ];
@@ -1596,9 +1589,13 @@ async fn anthropic_served_tier_comes_from_either_usage_frame() {
     let model = anthropic(&wire, MessagesOptions::default());
     for (_, _, expected) in cases {
         let outcome = run(&model, &dialog(), options()).await.unwrap();
-        let tier = Some(ServiceTier::new(expected));
-        assert_eq!(outcome.evidence.service_tier, tier);
-        assert_eq!(completed(outcome).metadata.service_tier, tier);
+        let tier = Some(expected);
+        assert_eq!(outcome.evidence.service_tier(), tier);
+        let speed = (expected == "standard").then_some("fast");
+        assert_eq!(outcome.evidence.price_context.get("speed"), speed);
+        let metadata = completed(outcome).metadata;
+        assert_eq!(metadata.service_tier(), tier);
+        assert_eq!(metadata.price_context.get("speed"), speed);
     }
 }
 
@@ -1983,8 +1980,12 @@ async fn usage_keeps_known_missing_subsets_unavailable_without_inventing_zero() 
     assert_eq!(candidate.finish_reason, FinishReason::OutputLimit);
     assert_eq!(candidate.usage.counts.input_tokens, None);
     assert_eq!(candidate.usage.counts.cache_write_tokens, None);
+    assert_eq!(candidate.usage.counts.cache_write_5m_tokens, Some(12));
+    assert_eq!(candidate.usage.counts.cache_write_1h_tokens, None);
     assert_eq!(candidate.usage.counts.output_tokens, Some(2));
-    assert_eq!(candidate.usage.issues, []);
+    assert!(
+        matches!(candidate.usage.issues.as_slice(), [issue] if issue.kind == owlagent_core::UsageIssueKind::MissingExcludedCount)
+    );
     let model = google(
         &wire,
         GoogleDeployment::GenerativeLanguage,
@@ -2320,14 +2321,7 @@ async fn gla_preserves_actual_service_tier_from_a_trailing_usage_frame() {
     );
     for (_, _, expected) in cases {
         let candidate = completed(run(&model, &dialog(), options()).await.unwrap());
-        assert_eq!(
-            candidate
-                .metadata
-                .service_tier
-                .as_ref()
-                .map(owlagent_core::ServiceTier::as_str),
-            expected
-        );
+        assert_eq!(candidate.metadata.service_tier(), expected);
         assert_eq!(candidate.usage.counts.output_tokens, Some(2));
     }
 }

@@ -134,6 +134,119 @@ impl ServiceTier {
     }
 }
 
+/// Bounded, content-free observations used to select provider pricing variants.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
+pub struct PriceContext(BTreeMap<String, String>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("invalid or oversized pricing context")]
+pub struct PriceContextError;
+
+impl TryFrom<BTreeMap<String, String>> for PriceContext {
+    type Error = PriceContextError;
+
+    fn try_from(entries: BTreeMap<String, String>) -> Result<Self, Self::Error> {
+        if entries.len() > Self::MAX_ENTRIES
+            || !entries.iter().all(|(key, value)| Self::valid(key, value))
+        {
+            return Err(PriceContextError);
+        }
+        Ok(Self(entries))
+    }
+}
+
+impl PriceContext {
+    pub const MAX_ENTRIES: usize = 8;
+    pub const SERVICE_TIER: &str = "service_tier";
+    pub const SPEED: &str = "speed";
+    pub const PROCESSING: &str = "processing";
+
+    fn valid(key: &str, value: &str) -> bool {
+        !key.is_empty()
+            && key.len() <= 32
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            && !value.trim().is_empty()
+            && value.len() <= 64
+            && !value.chars().any(char::is_control)
+    }
+
+    /// # Errors
+    /// Rejects an invalid label or an entry beyond the context limit.
+    pub fn insert(&mut self, key: &str, value: &str) -> Result<(), PriceContextError> {
+        if !Self::valid(key, value)
+            || (self.0.len() == Self::MAX_ENTRIES && !self.0.contains_key(key))
+        {
+            return Err(PriceContextError);
+        }
+        self.0.insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects an invalid or oversized entry.
+    pub fn with_entry(mut self, key: &str, value: &str) -> Result<Self, PriceContextError> {
+        self.insert(key, value)?;
+        Ok(self)
+    }
+
+    /// # Errors
+    /// Rejects an invalid served tier label.
+    pub fn from_service_tier(tier: ServiceTier) -> Result<Self, PriceContextError> {
+        Self::try_from(BTreeMap::from([(Self::SERVICE_TIER.to_owned(), tier.0)]))
+    }
+
+    /// # Errors
+    /// Rejects an invalid or oversized speed entry.
+    pub fn with_speed(self, value: &str) -> Result<Self, PriceContextError> {
+        self.with_entry(Self::SPEED, value)
+    }
+
+    /// # Errors
+    /// Rejects an invalid or oversized processing entry.
+    pub fn with_processing(self, value: &str) -> Result<Self, PriceContextError> {
+        self.with_entry(Self::PROCESSING, value)
+    }
+
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn service_tier(&self) -> Option<&str> {
+        self.get(Self::SERVICE_TIER)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
+    /// Incorporates newer observations while preserving previously observed fields they omit.
+    pub fn merge_observed(&mut self, mut latest: Self) {
+        latest.merge_host_defaults(self);
+        *self = latest;
+    }
+
+    /// The observed context wins on duplicate keys and takes priority at capacity.
+    pub fn merge_host_defaults(&mut self, defaults: &Self) {
+        for (key, value) in defaults.iter() {
+            if self.get(key).is_none() && self.0.len() < Self::MAX_ENTRIES {
+                self.0.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DimensionTariff {
@@ -243,6 +356,7 @@ pub struct PricingBand {
     pub rounding: Option<RoundingPolicy>,
     /// Absent base and subset tariffs are unpriced. An intersection tariff specifies the
     /// treatment of that exact cell once, independent of its two marginal tariffs.
+    /// Cache-write retention buckets are usage evidence, not supported exact tariff keys.
     pub tariffs: BTreeMap<UsageCounter, DimensionTariff>,
 }
 
@@ -252,7 +366,7 @@ fn deserialize_ceiling<'de, D: Deserializer<'de>>(
     Option::deserialize(deserializer)
 }
 
-/// Revision and rules captured together for the lifetime of an Agent's pricing policy.
+/// Immutable revision and exact Host rules.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingCatalog {
@@ -288,7 +402,36 @@ pub struct ModelCostInput {
     #[serde(with = "time::serde::rfc3339")]
     pub response_at: OffsetDateTime,
     pub usage: Usage,
-    pub service_tier: Option<ServiceTier>,
+    #[serde(default, skip_serializing_if = "PriceContext::is_empty")]
+    pub price_context: PriceContext,
+}
+
+impl ModelCostInput {
+    #[must_use]
+    pub fn service_tier(&self) -> Option<&str> {
+        self.price_context.service_tier()
+    }
+}
+
+/// One immutable, synchronously evaluable pricing snapshot.
+pub trait CostCatalog: Send + Sync + fmt::Debug {
+    fn revision(&self) -> &str;
+    fn evaluate(&self, input: &ModelCostInput) -> ModelCostQuote;
+}
+
+/// Supplies the current immutable catalog for Run admission without performing I/O.
+pub trait CostCatalogSource: Send + Sync + fmt::Debug {
+    fn current_catalog(&self) -> std::sync::Arc<dyn CostCatalog>;
+}
+
+impl CostCatalog for PricingCatalog {
+    fn revision(&self) -> &str {
+        self.revision()
+    }
+
+    fn evaluate(&self, input: &ModelCostInput) -> ModelCostQuote {
+        evaluate_cost(self, input)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -314,7 +457,7 @@ pub enum PricingDecline {
     UnrepresentableAmount,
 }
 
-/// Only an applied valuation carries money, including an explicitly applied zero.
+/// Exact Host valuations and imported estimates both carry money, with distinct provenance.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelCostQuote {
@@ -323,6 +466,14 @@ pub enum ModelCostQuote {
         currency: CurrencyCode,
         provenance: PricingProvenance,
         matched_rule_id: String,
+    },
+    Estimated {
+        amount: NonNegativeDecimal,
+        currency: CurrencyCode,
+        matched_provider: String,
+        matched_model: String,
+        provenance: PricingProvenance,
+        warnings: Vec<String>,
     },
     Declined {
         reason: PricingDecline,
@@ -341,10 +492,20 @@ pub enum ModelCostQuote {
 /// Selects one tariff and partitions normalized usage once, without changing accounting evidence.
 #[must_use]
 pub fn evaluate_cost(catalog: &PricingCatalog, input: &ModelCostInput) -> ModelCostQuote {
+    evaluate_cost_rules(catalog.rules(), catalog.revision(), input)
+}
+
+/// Evaluate borrowed exact Host rules under the revision of their containing catalog.
+#[must_use]
+pub fn evaluate_cost_rules(
+    rules: &[PricingRuleFamily],
+    revision: &str,
+    input: &ModelCostInput,
+) -> ModelCostQuote {
     let provenance = PricingProvenance::Catalog {
-        revision: catalog.revision.clone(),
+        revision: revision.to_owned(),
     };
-    let band = match select_band(catalog, input) {
+    let band = match select_band(rules, input) {
         Ok(band) => band,
         Err(reason) => {
             return ModelCostQuote::Declined {
@@ -370,11 +531,11 @@ pub fn evaluate_cost(catalog: &PricingCatalog, input: &ModelCostInput) -> ModelC
 }
 
 fn select_band<'a>(
-    catalog: &'a PricingCatalog,
+    rules: &'a [PricingRuleFamily],
     input: &ModelCostInput,
 ) -> Result<&'a PricingBand, PricingDecline> {
     use PricingDecline as Decline;
-    let mut rules = catalog.rules.iter().filter(|family| {
+    let mut rules = rules.iter().filter(|family| {
         let matcher = &family.matcher;
         family.effective_from <= input.request_start
             && family
@@ -398,7 +559,7 @@ fn select_band<'a>(
         return Err(Decline::AmbiguousRuleFamily);
     }
 
-    let served_tier = input.service_tier.as_ref().map(ServiceTier::as_str);
+    let served_tier = input.service_tier();
     let served_tier = match (input.provider.as_str(), served_tier) {
         ("openai", Some("fast")) => Some("priority"),
         _ => served_tier,
@@ -455,11 +616,14 @@ fn select_band<'a>(
 }
 
 fn price(band: &PricingBand, usage: &Usage) -> Result<NonNegativeDecimal, PricingDecline> {
+    if band.has_cache_write_retention_tariffs() {
+        return Err(PricingDecline::UnpricedUsage);
+    }
     let mut items = Vec::new();
+    usage
+        .validate_counts()
+        .map_err(|_| PricingDecline::ConflictingUsage)?;
     for direction in DIRECTIONS {
-        direction
-            .check(usage)
-            .map_err(|_| PricingDecline::ConflictingUsage)?;
         partition(band, usage, direction, &mut items)?;
     }
     if items.is_empty() {
@@ -469,6 +633,13 @@ fn price(band: &PricingBand, usage: &Usage) -> Result<NonNegativeDecimal, Pricin
 }
 
 impl PricingBand {
+    /// Whether this band specifies an unsupported per-retention cache-write tariff.
+    #[must_use]
+    pub fn has_cache_write_retention_tariffs(&self) -> bool {
+        self.tariffs.contains_key(&UsageCounter::CacheWrite5m)
+            || self.tariffs.contains_key(&UsageCounter::CacheWrite1h)
+    }
+
     fn tariff(&self, counter: UsageCounter) -> DimensionTariff {
         self.tariffs
             .get(&counter)

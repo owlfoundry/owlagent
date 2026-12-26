@@ -556,7 +556,7 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
         assert_eq!(record.usage.counts.input_tokens, Some(200));
         assert_eq!(record.usage.counts.cache_read_tokens, Some(0));
         assert!(
-            matches!(&record.valuation, ModelCostQuote::Applied { provenance: PricingProvenance::Catalog { revision }, .. } if revision == catalog.revision()),
+            matches!(&record.valuation, ModelCostQuote::Estimated { provenance: PricingProvenance::Catalog { revision }, .. } if revision == catalog.revision()),
             "{:?}",
             record.valuation
         );
@@ -579,4 +579,170 @@ async fn full_host_streams_assets_memory_and_inline_delegation_into_a_resumable_
     assert_eq!(model_calls(), (3, 1, 1));
     assert_eq!(gate_calls(), before);
     assert_eq!(store.list(0, None).await.unwrap().len(), 1);
+}
+
+#[cfg(feature = "prices-refresh")]
+#[tokio::test]
+async fn long_lived_agent_freezes_live_pricing_and_resumes_only_the_original_revision() {
+    use owlagent::{
+        core::{PriceContext, PricingDecline},
+        harness::checkpoint::RestoreRequest,
+        prices::{PriceCache, PriceKey, PriceOverlay},
+    };
+
+    let cache = PriceCache::github().open().await.unwrap();
+    let original = cache.current();
+    let agent = HarnessBuilder::<(), String>::new("price-admission")
+        .cost_policy(ModelCostPolicy::Live(Arc::new(cache.handle())))
+        .build()
+        .unwrap();
+    let make_host = || {
+        TestHost::new(Arc::new(
+            ScriptedModel::from_steps([metered(text_turn("done"))]).with_profile(pricing_profile()),
+        ))
+    };
+    let host = make_host();
+    let old = agent
+        .run((), input(), host.bindings().0, RunOverrides::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&old.usage_snapshot.records[0].valuation, ModelCostQuote::Estimated { provenance: PricingProvenance::Catalog { revision }, .. } if revision == &original.revision)
+    );
+
+    let observed = PriceContext::default()
+        .with_entry("service_tier", "fast")
+        .unwrap();
+    let model = Arc::new(pricing_suspension(&observed).with_profile(pricing_profile()));
+    let host = TestHost::new(model.clone());
+    let suspended = agent
+        .run(
+            (),
+            input(),
+            host.checkpoint_bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(suspended.outcome.disposition(), &RunDisposition::Suspended);
+    assert_eq!(suspended.usage_snapshot.records[0].price_context, observed);
+    let cut = suspended.checkpoint.latest_candidate().unwrap();
+
+    let mut overlay = PriceOverlay::default();
+    overlay
+        .set(PriceKey::new("openai", "gpt-5"), vec![])
+        .unwrap();
+    let new = cache.set_overlay(overlay);
+    let next = agent
+        .run(
+            (),
+            input(),
+            make_host().bindings().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&next.usage_snapshot.records[0].valuation, ModelCostQuote::Declined { reason: PricingDecline::NoRuleFamily, provenance: PricingProvenance::Catalog { revision }, .. } if revision == &new.revision)
+    );
+
+    let restore = || {
+        let mut restore = RestoreRequest::new(cut.clone());
+        restore.resume_usage = true;
+        restore
+    };
+    let denied = agent
+        .run_from(
+            (),
+            restore(),
+            host.successor_bindings(&cut).unwrap().0,
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied.outcome.disposition(), RunDisposition::Failed(failure) if failure.code == "usage_resume_required")
+    );
+    assert_eq!(model.received().len(), 1);
+    let restored = agent
+        .run_from(
+            (),
+            restore(),
+            host.successor_bindings(&cut)
+                .unwrap()
+                .0
+                .with_cost_catalog(original.catalog.clone()),
+            RunOverrides::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.outcome.disposition(), &RunDisposition::Completed);
+    let record = &restored.usage_snapshot.records[0];
+    assert_eq!(record.usage.counts.cache_write_5m_tokens, Some(4));
+    assert_eq!(record.usage.counts.cache_write_1h_tokens, Some(2));
+    assert_eq!(record.price_context, observed);
+    assert!(
+        matches!(&record.valuation, ModelCostQuote::Estimated { provenance: PricingProvenance::Catalog { revision }, .. } if revision == &original.revision)
+    );
+}
+
+#[cfg(feature = "prices-refresh")]
+fn pricing_profile() -> owlagent::model::ModelProfile {
+    let mut profile = fixture_profile();
+    profile.route.origin.adapter = "openai".into();
+    profile.route.origin.model = Some("gpt-5".into());
+    profile.route.model_id = "gpt-5".into();
+    profile
+}
+
+#[cfg(feature = "prices-refresh")]
+fn pricing_suspension(observed: &owlagent::core::PriceContext) -> ScriptedModel {
+    use owlagent::model::{Metadata, PartDelta, SuspensionRequirements};
+
+    let mut suspension = metered(vec![
+        Step::Emit(ProviderEvent::PartStart {
+            id: 0,
+            kind: PartKind::Text,
+        }),
+        Step::Emit(ProviderEvent::PartDelta {
+            id: 0,
+            delta: PartDelta::Text("still ".into()),
+        }),
+        Step::Emit(ProviderEvent::Suspended(SuspensionRequirements {
+            predecessor: "old-response".into(),
+            continuation: "private-token".into(),
+        })),
+    ]);
+    suspension.insert(
+        0,
+        Step::Emit(ProviderEvent::Metadata {
+            update: Metadata {
+                price_context: observed.clone(),
+                ..Metadata::default()
+            },
+            usage: None,
+            native_effects: Vec::new(),
+        }),
+    );
+    let mut continuation = metered(vec![
+        Step::Emit(ProviderEvent::PartDelta {
+            id: 0,
+            delta: PartDelta::Text("running".into()),
+        }),
+        Step::Emit(ProviderEvent::PartEnd { id: 0, value: None }),
+        Step::Emit(ProviderEvent::Finished {
+            reason: FinishReason::Stop,
+            safe_detail: None,
+        }),
+    ]);
+    if let Step::Emit(ProviderEvent::Usage(update)) = &mut continuation[2] {
+        update.position = 2;
+        update.usage.counts.input_tokens = Some(220);
+        update.usage.counts.cache_write_tokens = Some(6);
+        update.usage.counts.cache_write_5m_tokens = Some(4);
+        update.usage.counts.cache_write_1h_tokens = Some(2);
+    } else {
+        panic!("missing continuation usage");
+    }
+    ScriptedModel::from_steps([suspension, continuation])
 }

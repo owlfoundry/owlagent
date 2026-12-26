@@ -413,6 +413,10 @@ pub(super) struct Frame<'a> {
     pub model: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "string")]
     pub service_tier: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "string")]
+    pub speed: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "string")]
+    pub processing: Option<Cow<'a, str>>,
     pub usage: Option<TokenUsage>,
     #[serde(borrow)]
     pub error: Option<ServerError<'a>>,
@@ -448,6 +452,10 @@ pub(super) struct Response<'a> {
     pub model: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "string")]
     pub service_tier: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "string")]
+    pub speed: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "string")]
+    pub processing: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     pub output: Vec<Item<'a>>,
     #[serde(borrow)]

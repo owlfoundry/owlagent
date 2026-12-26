@@ -147,7 +147,10 @@ async fn late_served_id_and_tier_finalize_one_immutable_reported_record() {
             let frame = ProviderEvent::Metadata {
                 update: Metadata {
                     served_id: Some(late_id.clone()),
-                    service_tier: Some(ServiceTier::new(tier)),
+                    price_context: owlagent_core::PriceContext::from_service_tier(
+                        ServiceTier::new(tier),
+                    )
+                    .unwrap(),
                     ..Metadata::default()
                 },
                 usage: Some(Box::new(later)),
@@ -252,7 +255,8 @@ async fn cancelled_metadata_frame_and_uncertain_dispatch_preserve_observed_attri
     let gate = token.clone();
     let meta = Metadata {
         served_id: Some("m".repeat(1024)),
-        service_tier: Some(ServiceTier::new("priority")),
+        price_context: owlagent_core::PriceContext::from_service_tier(ServiceTier::new("priority"))
+            .unwrap(),
         ..Metadata::default()
     };
     let update = usage(1, Some(17), Some(6));
@@ -282,7 +286,7 @@ async fn cancelled_metadata_frame_and_uncertain_dispatch_preserve_observed_attri
         Some(&result.usage_snapshot.records[0].model),
         meta.served_id.as_ref()
     );
-    assert!(host.evidence().holds.values().any(|hold| matches!(hold, BudgetDisposition::Reconcile(evidence) if evidence.service_tier == meta.service_tier)));
+    assert!(host.evidence().holds.values().any(|hold| matches!(hold, BudgetDisposition::Reconcile(evidence) if evidence.price_context == meta.price_context)));
 
     let observed = DispatchObservation {
         metadata: meta.clone(),

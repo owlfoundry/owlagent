@@ -7,8 +7,8 @@ use std::{
 };
 
 use owlagent_core::{
-    ContributionKey, ErrorKind, ModelAttemptId, ModelCallId, ResponseId, RetryHint, RunId,
-    SafeFailure, ServiceTier, UsageAccumulator, UsageAccumulatorState, UsageId,
+    ContributionKey, ErrorKind, ModelAttemptId, ModelCallId, PriceContext, ResponseId, RetryHint,
+    RunId, SafeFailure, UsageAccumulator, UsageAccumulatorState, UsageId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -97,11 +97,17 @@ pub struct GenerationEvidence {
     pub usage: UsageAccumulatorState,
     pub provider_response_id: Option<String>,
     pub served_id: Option<String>,
-    pub service_tier: Option<ServiceTier>,
+    #[serde(default, skip_serializing_if = "PriceContext::is_empty")]
+    pub price_context: PriceContext,
     pub native_effects: Vec<NativeEffectEvidence>,
 }
 
 impl GenerationEvidence {
+    #[must_use]
+    pub fn service_tier(&self) -> Option<&str> {
+        self.price_context.service_tier()
+    }
+
     /// Possible dispatch is already an accounting obligation, regardless of measured tokens.
     #[must_use]
     pub const fn request_count(&self) -> u8 {
@@ -160,7 +166,7 @@ impl AdmittedGeneration {
                     usage: UsageAccumulatorState::default(),
                     provider_response_id: None,
                     served_id: None,
-                    service_tier: None,
+                    price_context: PriceContext::default(),
                     native_effects: Vec::new(),
                 },
                 budget,
@@ -275,7 +281,7 @@ impl ContinuationRebindProof {
         guard.observe_metadata(
             suspension.served_id.clone(),
             suspension.provider_response_id.clone(),
-            suspension.service_tier.clone(),
+            suspension.price_context.clone(),
         );
         let binding = &guard.evidence().binding;
         if !resume_usage
@@ -359,7 +365,7 @@ impl AdmissionGuard {
         &mut self,
         served_id: Option<String>,
         response_id: Option<String>,
-        service_tier: Option<ServiceTier>,
+        price_context: PriceContext,
     ) {
         let evidence = &mut self.obligation.evidence;
         if served_id.is_some() {
@@ -368,9 +374,7 @@ impl AdmissionGuard {
         if response_id.is_some() {
             evidence.provider_response_id = response_id;
         }
-        if service_tier.is_some() {
-            evidence.service_tier = service_tier;
-        }
+        evidence.price_context.merge_observed(price_context);
     }
 
     pub(crate) fn dispatch_possible(&mut self) {

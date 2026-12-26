@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use owlagent_core::{
-    CallKey, PartRange, RawUsageReport, ResponseId, SafeFailure, ServiceTier, SubsetInclusion,
-    Usage, UsageCounter,
+    CallKey, PartRange, RawUsageReport, ResponseId, SafeFailure, SubsetInclusion, Usage,
+    UsageCounter,
 };
 use serde_json::{Value, json};
 
@@ -14,8 +14,8 @@ use crate::{
 
 use super::super::{
     generate::{
-        Decoder, Events, JsonAnswer, Parts, count, identity, metadata, optional_text, terminal,
-        text,
+        Decoder, Events, JsonAnswer, Parts, count, identity, metadata, optional_text,
+        price_context, terminal, text,
     },
     output::OutputKinds,
 };
@@ -113,6 +113,14 @@ impl MessagesDecoder {
             count(usage, "cache_read_input_tokens")?.or(next.cache_read_tokens);
         next.cache_write_tokens =
             count(usage, "cache_creation_input_tokens")?.or(next.cache_write_tokens);
+        let cache = &usage["cache_creation"];
+        if !cache.is_null() && !cache.is_object() {
+            return Err(protocol("provider_invalid_usage"));
+        }
+        next.cache_write_5m_tokens =
+            count(cache, "ephemeral_5m_input_tokens")?.or(next.cache_write_5m_tokens);
+        next.cache_write_1h_tokens =
+            count(cache, "ephemeral_1h_input_tokens")?.or(next.cache_write_1h_tokens);
         next.reasoning_tokens =
             count(&usage["output_tokens_details"], "thinking_tokens")?.or(next.reasoning_tokens);
         self.missing_cache_write |= usage["cache_creation"].as_object().is_some_and(|details| {
@@ -125,9 +133,14 @@ impl MessagesDecoder {
             counts: next,
             ..RawUsageReport::default()
         };
-        // TTL subdivisions never add to the provider's aggregate cache creation count.
-        if self.missing_cache_write && next.cache_write_tokens.is_none() {
-            report.counts.input_tokens = None;
+        // A known split can supply the missing aggregate. A partial split indicates an
+        // excluded write count whose full size remains unknown.
+        if self.missing_cache_write
+            || (next.cache_write_5m_tokens.is_some() && next.cache_write_1h_tokens.is_some())
+        {
+            report
+                .inclusion
+                .insert(UsageCounter::CacheWrite, SubsetInclusion::Excluded);
         }
         for (counter, inclusion) in [
             (UsageCounter::CacheRead, SubsetInclusion::Excluded),
@@ -536,13 +549,19 @@ impl Decoder for MessagesDecoder {
                 }
             }
         }
+        let observed = |key| {
+            value["usage"][key]
+                .as_str()
+                .or_else(|| value["message"]["usage"][key].as_str())
+        };
         let update = Metadata {
             served_id: value["message"]["model"].as_str().map(str::to_owned),
             provider_response_id: value["message"]["id"].as_str().map(str::to_owned),
-            service_tier: value["usage"]["service_tier"]
-                .as_str()
-                .or_else(|| value["message"]["usage"]["service_tier"].as_str())
-                .map(ServiceTier::new),
+            price_context: price_context(
+                observed("service_tier"),
+                observed("speed"),
+                observed("processing"),
+            ),
         };
         metadata(
             events,

@@ -1020,7 +1020,15 @@ fn preserve_observation_fields(body: &mut serde_json::Map<String, Value>, chat: 
     } else {
         (&mut nested, &mut *body)
     };
-    for field in ["id", "usage", "model", "service_tier", "output"] {
+    for field in [
+        "id",
+        "usage",
+        "model",
+        "service_tier",
+        "speed",
+        "processing",
+        "output",
+    ] {
         if target.get(field).is_none_or(Value::is_null)
             && let Some(value) = source.remove(field)
         {

@@ -143,6 +143,10 @@ impl Model for ScriptedModel {
 
 /// One demand-driven action in an in-memory source.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "direct construction of typed test-script events"
+)]
 pub enum Step {
     Emit(crate::ProviderEvent),
     Fail(owlagent_core::SafeFailure),

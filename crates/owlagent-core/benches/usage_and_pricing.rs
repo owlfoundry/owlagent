@@ -142,7 +142,7 @@ fn measure_accounting() {
         request_start: OffsetDateTime::UNIX_EPOCH,
         response_at: OffsetDateTime::UNIX_EPOCH,
         usage: raw.normalize().counts,
-        service_tier: None,
+        price_context: owlagent_core::PriceContext::default(),
     };
     assert!(matches!(
         evaluate_cost(&catalog, &input),

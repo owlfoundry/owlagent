@@ -4,8 +4,8 @@ use std::fmt;
 
 use bytes::Bytes;
 use owlagent_core::{
-    Content, ContributionKey, MediaTiming, ModelAttemptId, ModelCallId, PartRange, ProviderOrigin,
-    RawUsageReport, RunId, SafeFailure, ServiceTier, UsageAccumulatorState, UsageUpdate,
+    Content, ContributionKey, MediaTiming, ModelAttemptId, ModelCallId, PartRange, PriceContext,
+    ProviderOrigin, RawUsageReport, RunId, SafeFailure, UsageAccumulatorState, UsageUpdate,
     UsageUpdateMode,
 };
 use serde::{Deserialize, Serialize};
@@ -192,8 +192,8 @@ pub struct ProviderSuspension {
     pub(crate) provider_response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) served_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) service_tier: Option<ServiceTier>,
+    #[serde(default, skip_serializing_if = "PriceContext::is_empty")]
+    pub(crate) price_context: PriceContext,
 }
 
 impl ProviderSuspension {
@@ -236,7 +236,15 @@ impl ProviderSuspension {
 pub struct Metadata {
     pub served_id: Option<String>,
     pub provider_response_id: Option<String>,
-    pub service_tier: Option<ServiceTier>,
+    #[serde(default, skip_serializing_if = "PriceContext::is_empty")]
+    pub price_context: PriceContext,
+}
+
+impl Metadata {
+    #[must_use]
+    pub fn service_tier(&self) -> Option<&str> {
+        self.price_context.service_tier()
+    }
 }
 
 /// Upstream supplies suspension requirements; the exposed stream reports only the suspension.

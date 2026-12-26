@@ -13,12 +13,12 @@ fn counts(input: u64, output: u64) -> Usage {
     }
 }
 
-fn update(position: u64, mode: UsageUpdateMode, counts: Usage) -> UsageUpdate {
+fn update(position: u64, mode: UsageUpdateMode, counts: &Usage) -> UsageUpdate {
     UsageUpdate {
         position,
         mode,
         usage: RequestUsage {
-            counts,
+            counts: *counts,
             issues: vec![],
         },
     }
@@ -137,15 +137,15 @@ fn normalization_detects_disjoint_overflow_inconsistent_reasoning_and_overlap() 
 fn positioned_updates_merge_once_and_continuation_reports_only_delta() {
     use UsageUpdateMode::{Cumulative, Incremental, Unknown};
     let mut accumulator = UsageAccumulator::default();
-    let first = update(1, Incremental, counts(50, 0));
+    let first = update(1, Incremental, &counts(50, 0));
     assert_eq!(accumulator.apply(first.clone()), Ok(true));
     assert_eq!(accumulator.apply(first), Ok(false));
     assert_eq!(
-        accumulator.apply(update(1, Incremental, counts(51, 0))),
+        accumulator.apply(update(1, Incremental, &counts(51, 0))),
         Err(UsageMergeError::ConflictingPosition)
     );
     assert_eq!(
-        accumulator.apply(update(2, Incremental, counts(30, 10))),
+        accumulator.apply(update(2, Incremental, &counts(30, 10))),
         Ok(true)
     );
     let baseline = accumulator.usage().counts;
@@ -156,11 +156,11 @@ fn positioned_updates_merge_once_and_continuation_reports_only_delta() {
         ..counts(110, 16)
     };
     assert_eq!(
-        accumulator.apply(update(4, Cumulative, final_total)),
+        accumulator.apply(update(4, Cumulative, &final_total)),
         Ok(true)
     );
     assert_eq!(
-        accumulator.apply(update(3, Incremental, counts(80, 8))),
+        accumulator.apply(update(3, Incremental, &counts(80, 8))),
         Ok(false)
     );
     assert_eq!(accumulator.position(), Some(4));
@@ -168,7 +168,7 @@ fn positioned_updates_merge_once_and_continuation_reports_only_delta() {
     assert_eq!(accumulator.usage().counts.since(&baseline), counts(30, 6));
     assert_eq!(baseline.since(&final_total), Usage::default());
     assert_eq!(
-        accumulator.apply(update(5, Unknown, counts(100, 20))),
+        accumulator.apply(update(5, Unknown, &counts(100, 20))),
         Ok(true)
     );
     assert_eq!(accumulator.usage().counts.total_tokens(), None);
@@ -180,7 +180,7 @@ fn positioned_updates_merge_once_and_continuation_reports_only_delta() {
             .any(|evidence| evidence.kind == UsageIssueKind::UnknownUpdateMode)
     );
     assert_eq!(
-        accumulator.apply(update(6, Cumulative, final_total)),
+        accumulator.apply(update(6, Cumulative, &final_total)),
         Ok(true)
     );
     assert_eq!(accumulator.usage().counts, final_total);
@@ -215,6 +215,7 @@ fn usage_revisions_and_capacity_preserve_previous_scope_sequence_on_failure() {
             counts: counts(80, 0),
             issues: vec![],
         },
+        price_context: owlagent_core::PriceContext::default(),
         valuation: ModelCostQuote::NotReached,
         context: None,
     };
@@ -314,7 +315,7 @@ fn origin(account: &str) -> ProviderOrigin {
     }
 }
 
-fn cost_input(usage: Usage) -> ModelCostInput {
+fn cost_input(usage: &Usage) -> ModelCostInput {
     ModelCostInput {
         selected_model_id: Some("selected".into()),
         provider: "openai".into(),
@@ -322,8 +323,8 @@ fn cost_input(usage: Usage) -> ModelCostInput {
         origin: origin("primary"),
         request_start: OffsetDateTime::UNIX_EPOCH,
         response_at: OffsetDateTime::UNIX_EPOCH + Duration::days(1),
-        usage,
-        service_tier: None,
+        usage: *usage,
+        price_context: owlagent_core::PriceContext::default(),
     }
 }
 
@@ -386,7 +387,7 @@ fn catalog_compares_utc_half_open_windows_and_requires_one_matching_family() {
     let mut rule = family(vec![tier(vec![tariff])]);
     rule.matcher.route = Some(origin("primary"));
     let base = PricingCatalog::new("revision-01".into(), vec![rule.clone()]);
-    let mut input = cost_input(counts(1, 0));
+    let mut input = cost_input(&counts(1, 0));
     assert_eq!(applied(evaluate_cost(&base, &input)).0, "1"); // Response timestamp is outside the window.
     input.request_start -= Duration::nanoseconds(1);
     assert_eq!(
@@ -422,6 +423,34 @@ fn catalog_compares_utc_half_open_windows_and_requires_one_matching_family() {
 }
 
 #[test]
+fn exact_catalog_declines_explicit_cache_write_retention_tariffs() {
+    let input = cost_input(&Usage {
+        cache_write_tokens: Some(10),
+        cache_write_5m_tokens: Some(4),
+        cache_write_1h_tokens: Some(6),
+        ..counts(20, 0)
+    });
+    let mut aggregate = band("1", "0");
+    aggregate
+        .tariffs
+        .insert(UsageCounter::CacheWrite, rate("2"));
+    assert_eq!(
+        applied(evaluate_cost(&catalog(aggregate.clone()), &input)).0,
+        "30"
+    );
+    for counter in [UsageCounter::CacheWrite5m, UsageCounter::CacheWrite1h] {
+        for tariff in [rate("3"), DimensionTariff::Unpriced] {
+            let mut retention = aggregate.clone();
+            retention.tariffs.insert(counter, tariff);
+            assert_eq!(
+                declined(evaluate_cost(&catalog(retention), &input)),
+                PricingDecline::UnpricedUsage
+            );
+        }
+    }
+}
+
+#[test]
 fn tier_selection_uses_exact_served_label_then_limited_fallback() {
     let mut priority = band("2", "0");
     priority.rule_id = "priority".into();
@@ -440,7 +469,7 @@ fn tier_selection_uses_exact_served_label_then_limited_fallback() {
         },
     ];
     let catalog = PricingCatalog::new("rev".into(), vec![family(tiers)]);
-    let mut input = cost_input(counts(20, 0));
+    let mut input = cost_input(&counts(20, 0));
     for (label, chosen) in [
         (None, "standard"),
         (Some("default"), "standard"),
@@ -448,7 +477,9 @@ fn tier_selection_uses_exact_served_label_then_limited_fallback() {
         (Some("standard"), "explicit-standard"),
         (Some("fast"), "priority"),
     ] {
-        input.service_tier = label.map(ServiceTier::new);
+        input.price_context = label.map_or_else(owlagent_core::PriceContext::default, |tier| {
+            owlagent_core::PriceContext::from_service_tier(ServiceTier::new(tier)).unwrap()
+        });
         assert_eq!(applied(evaluate_cost(&catalog, &input)).2, chosen);
     }
     input.usage.input_tokens = Some(21);
@@ -456,7 +487,10 @@ fn tier_selection_uses_exact_served_label_then_limited_fallback() {
         declined(evaluate_cost(&catalog, &input)),
         PricingDecline::NoBand
     );
-    input.service_tier = Some(ServiceTier::new("mystery"));
+    input
+        .price_context
+        .insert("service_tier", "mystery")
+        .unwrap();
     assert_eq!(
         declined(evaluate_cost(&catalog, &input)),
         PricingDecline::UnknownTier
@@ -474,7 +508,7 @@ fn inclusive_bands_choose_smallest_finite_ceiling_reject_ties_and_need_input() {
     let base = band("1", "0");
     let make = |bands| PricingCatalog::new("rev".into(), vec![family(vec![tier(bands)])]);
     let catalog = make(vec![unbounded, upper, base.clone()]);
-    let mut input = cost_input(counts(100, 0));
+    let mut input = cost_input(&counts(100, 0));
     assert_eq!(applied(evaluate_cost(&catalog, &input)).0, "100");
     input.usage.input_tokens = Some(u64::MAX);
     assert_eq!(applied(evaluate_cost(&catalog, &input)).2, "finite-max");
@@ -505,16 +539,16 @@ fn overlapping_tariffs_subtract_intersection_once_and_decline_conflicts() {
         ..counts(100, 0)
     };
     assert_eq!(
-        declined(evaluate_cost(&catalog(band.clone()), &cost_input(usage))),
+        declined(evaluate_cost(&catalog(band.clone()), &cost_input(&usage))),
         PricingDecline::MissingIntersection
     );
     usage.intersections.cache_read_audio = Some(5);
     assert_eq!(
-        declined(evaluate_cost(&catalog(band.clone()), &cost_input(usage))),
+        declined(evaluate_cost(&catalog(band.clone()), &cost_input(&usage))),
         PricingDecline::AmbiguousOverlap
     );
     band.tariffs.insert(CacheReadAudio, rate("4"));
-    let input = cost_input(usage);
+    let input = cost_input(&usage);
     assert_eq!(
         applied(evaluate_cost(&catalog(band.clone()), &input)).0,
         "140"
@@ -522,14 +556,14 @@ fn overlapping_tariffs_subtract_intersection_once_and_decline_conflicts() {
     assert_eq!(input.usage, usage);
     usage.intersections.cache_read_audio = Some(11);
     assert_eq!(
-        declined(evaluate_cost(&catalog(band.clone()), &cost_input(usage))),
+        declined(evaluate_cost(&catalog(band.clone()), &cost_input(&usage))),
         PricingDecline::ConflictingUsage
     );
     usage.intersections.cache_read_audio = Some(5);
     band.tariffs
         .insert(CacheReadAudio, DimensionTariff::Included);
     assert_eq!(
-        applied(evaluate_cost(&catalog(band), &cost_input(usage))).0,
+        applied(evaluate_cost(&catalog(band), &cost_input(&usage))).0,
         "125"
     ); // overlap billed once at input rate
 }
@@ -540,12 +574,12 @@ fn absent_tariff_and_zero_have_distinct_results() {
     band.tariffs.remove(&UsageCounter::CacheRead);
     let mut usage = counts(0, 0);
     assert_eq!(
-        declined(evaluate_cost(&catalog(band.clone()), &cost_input(usage))),
+        declined(evaluate_cost(&catalog(band.clone()), &cost_input(&usage))),
         PricingDecline::UnknownCount
     );
     usage.cache_read_tokens = Some(0);
     assert_eq!(
-        applied(evaluate_cost(&catalog(band.clone()), &cost_input(usage))).0,
+        applied(evaluate_cost(&catalog(band.clone()), &cost_input(&usage))).0,
         "0"
     );
     usage = Usage {
@@ -553,7 +587,7 @@ fn absent_tariff_and_zero_have_distinct_results() {
         ..counts(1, 0)
     };
     assert_eq!(
-        declined(evaluate_cost(&catalog(band), &cost_input(usage))),
+        declined(evaluate_cost(&catalog(band), &cost_input(&usage))),
         PricingDecline::UnpricedUsage
     );
 }
@@ -565,14 +599,14 @@ fn exact_valuation_handles_fractional_divisors_rounding_and_large_intermediates(
     assert_eq!(
         declined(evaluate_cost(
             &catalog(tariff.clone()),
-            &cost_input(counts(1, 0))
+            &cost_input(&counts(1, 0))
         )),
         PricingDecline::UnrepresentableAmount
     );
     assert_eq!(
         applied(evaluate_cost(
             &catalog(tariff.clone()),
-            &cost_input(counts(1, 2))
+            &cost_input(&counts(1, 2))
         ))
         .0,
         "1"
@@ -582,7 +616,7 @@ fn exact_valuation_handles_fractional_divisors_rounding_and_large_intermediates(
     assert_eq!(
         applied(evaluate_cost(
             &catalog(tariff.clone()),
-            &cost_input(counts(1, 2))
+            &cost_input(&counts(1, 2))
         ))
         .0,
         "1"
@@ -590,7 +624,7 @@ fn exact_valuation_handles_fractional_divisors_rounding_and_large_intermediates(
     assert_eq!(
         applied(evaluate_cost(
             &catalog(tariff.clone()),
-            &cost_input(counts(1, 1))
+            &cost_input(&counts(1, 1))
         ))
         .0,
         "1"
@@ -598,7 +632,7 @@ fn exact_valuation_handles_fractional_divisors_rounding_and_large_intermediates(
     tariff.rounding =
         Some(RoundingPolicy::new(RoundingStage::PerItem, 0, RoundingMode::HalfUp).unwrap());
     assert_eq!(
-        applied(evaluate_cost(&catalog(tariff), &cost_input(counts(1, 1)))).0,
+        applied(evaluate_cost(&catalog(tariff), &cost_input(&counts(1, 1)))).0,
         "0"
     );
 
@@ -609,7 +643,7 @@ fn exact_valuation_handles_fractional_divisors_rounding_and_large_intermediates(
     assert_eq!(
         applied(evaluate_cost(
             &catalog(huge.clone()),
-            &cost_input(counts(u64::MAX, 0))
+            &cost_input(&counts(u64::MAX, 0))
         ))
         .0,
         largest
@@ -618,7 +652,7 @@ fn exact_valuation_handles_fractional_divisors_rounding_and_large_intermediates(
     assert_eq!(
         declined(evaluate_cost(
             &catalog(huge),
-            &cost_input(counts(u64::MAX, 0))
+            &cost_input(&counts(u64::MAX, 0))
         )),
         PricingDecline::UnrepresentableAmount
     );
@@ -627,9 +661,9 @@ fn exact_valuation_handles_fractional_divisors_rounding_and_large_intermediates(
 #[test]
 fn exact_wire_amounts_and_currency_can_only_appear_in_applied_quotes() {
     let mut tariff = band("1", "0");
-    let usd = evaluate_cost(&catalog(tariff.clone()), &cost_input(counts(2, 0)));
+    let usd = evaluate_cost(&catalog(tariff.clone()), &cost_input(&counts(2, 0)));
     tariff.currency = "EUR".parse().unwrap();
-    let eur = evaluate_cost(&catalog(tariff.clone()), &cost_input(counts(2, 0)));
+    let eur = evaluate_cost(&catalog(tariff.clone()), &cost_input(&counts(2, 0)));
     assert_ne!(usd, eur);
     let wire = serde_json::to_value(&eur).unwrap();
     assert_eq!(wire["applied"]["amount"], "2");
@@ -657,7 +691,7 @@ fn exact_wire_amounts_and_currency_can_only_appear_in_applied_quotes() {
         )
         .is_err()
     );
-    let declined = evaluate_cost(&catalog(tariff), &cost_input(Usage::default()));
+    let declined = evaluate_cost(&catalog(tariff), &cost_input(&Usage::default()));
     let mut injected = serde_json::to_value(declined).unwrap();
     injected["declined"]["amount"] = json!("0");
     assert!(serde_json::from_value::<ModelCostQuote>(injected).is_err());
@@ -741,11 +775,11 @@ fn unbounded_bands_are_explicit_and_half_even_rounds_at_the_selected_scale() {
     band.unit_divisor = NonZeroU64::new(2).unwrap();
     let catalog = catalog(band);
     assert_eq!(
-        applied(evaluate_cost(&catalog, &cost_input(counts(5, 0)))).0,
+        applied(evaluate_cost(&catalog, &cost_input(&counts(5, 0)))).0,
         "2"
     );
     assert_eq!(
-        applied(evaluate_cost(&catalog, &cost_input(counts(7, 0)))).0,
+        applied(evaluate_cost(&catalog, &cost_input(&counts(7, 0)))).0,
         "4"
     );
 }
@@ -787,14 +821,14 @@ fn normalization_and_pricing_reject_impossible_joint_marginals() {
         }]
     );
     assert_eq!(
-        declined(evaluate_cost(&catalog, &cost_input(raw.counts))),
+        declined(evaluate_cost(&catalog, &cost_input(&raw.counts))),
         PricingDecline::ConflictingUsage
     );
     raw.counts.input_tokens = Some(14);
     assert_eq!(raw.normalize().counts.input_tokens, Some(14));
     assert_eq!(raw.normalize().issues, []);
     assert_eq!(
-        applied(evaluate_cost(&catalog, &cost_input(raw.counts))).0,
+        applied(evaluate_cost(&catalog, &cost_input(&raw.counts))).0,
         "14"
     );
     raw.counts.input_tokens = Some(10);
@@ -903,7 +937,7 @@ fn detached_accumulator_preserves_normalization_evidence_and_replays_only_the_cu
         Err(UsageMergeError::ConflictingPosition)
     );
     assert_eq!(
-        restored.apply(update(7, Incremental, counts(95, 20))),
+        restored.apply(update(7, Incremental, &counts(95, 20))),
         Ok(false)
     );
     let mut invalid = restored.export_state();
@@ -919,7 +953,7 @@ fn accumulator_rejects_an_inconsistent_cumulative_baseline_and_duplicate_issue_k
     use UsageUpdateMode::Cumulative;
     let mut accumulator = UsageAccumulator::default();
     assert_eq!(
-        accumulator.apply(update(1, Cumulative, counts(80, 0))),
+        accumulator.apply(update(1, Cumulative, &counts(80, 0))),
         Ok(true)
     );
     let mut inconsistent = accumulator.export_state();
@@ -933,7 +967,7 @@ fn accumulator_rejects_an_inconsistent_cumulative_baseline_and_duplicate_issue_k
         kind: UsageIssueKind::Overflow,
         evidence: None,
     };
-    let mut duplicate = update(2, Cumulative, Usage::default());
+    let mut duplicate = update(2, Cumulative, &Usage::default());
     duplicate.usage.issues = vec![issue.clone(), issue];
     assert_eq!(
         accumulator.apply(duplicate),
@@ -979,7 +1013,7 @@ fn excluded_audio_cannot_mask_inclusive_cache_counts_beyond_the_raw_total() {
     assert_eq!(
         declined(evaluate_cost(
             &catalog(band("1", "0")),
-            &cost_input(normalized.counts)
+            &cost_input(&normalized.counts)
         )),
         PricingDecline::UnknownCount
     );
@@ -993,7 +1027,7 @@ fn inclusive_cache_counts_can_fill_the_raw_total_before_adding_excluded_audio() 
     assert_eq!(
         applied(evaluate_cost(
             &catalog(band("1", "0")),
-            &cost_input(normalized.counts)
+            &cost_input(&normalized.counts)
         ))
         .0,
         "14"
@@ -1004,7 +1038,7 @@ fn inclusive_cache_counts_can_fill_the_raw_total_before_adding_excluded_audio() 
 fn restored_incremental_baseline_must_cover_its_last_increment() {
     let mut accumulator = UsageAccumulator::default();
     assert_eq!(
-        accumulator.apply(update(1, UsageUpdateMode::Incremental, counts(30, 0))),
+        accumulator.apply(update(1, UsageUpdateMode::Incremental, &counts(30, 0))),
         Ok(true)
     );
     let state = accumulator.export_state();
@@ -1027,7 +1061,7 @@ fn restored_incremental_baseline_must_cover_its_last_increment() {
 fn restored_unknown_update_cannot_have_known_baseline_counts() {
     let mut accumulator = UsageAccumulator::default();
     assert_eq!(
-        accumulator.apply(update(1, UsageUpdateMode::Unknown, counts(30, 0))),
+        accumulator.apply(update(1, UsageUpdateMode::Unknown, &counts(30, 0))),
         Ok(true)
     );
     let mut state = accumulator.export_state();
@@ -1077,7 +1111,7 @@ fn known_intersection_outside_the_selected_rectangle_contributes_to_the_union() 
     assert_eq!(
         declined(evaluate_cost(
             &catalog(band("1", "0")),
-            &cost_input(rejected.counts)
+            &cost_input(&rejected.counts)
         )),
         PricingDecline::UnknownCount
     );
@@ -1085,4 +1119,102 @@ fn known_intersection_outside_the_selected_rectangle_contributes_to_the_union() 
     let accepted = raw.normalize();
     assert_eq!(accepted.counts.input_tokens, Some(11));
     assert_eq!(accepted.issues, []);
+}
+
+#[test]
+fn retention_subsets_normalize_and_replay_as_independent_counters() {
+    let raw = RawUsageReport {
+        counts: Usage {
+            input_tokens: Some(3),
+            output_tokens: Some(7),
+            cache_read_tokens: Some(100),
+            cache_write_5m_tokens: Some(16),
+            cache_write_1h_tokens: Some(4),
+            ..Usage::default()
+        },
+        inclusion: [UsageCounter::CacheRead, UsageCounter::CacheWrite]
+            .into_iter()
+            .map(|counter| (counter, SubsetInclusion::Excluded))
+            .collect(),
+    };
+    let first = raw.normalize();
+    assert_eq!(first.counts.input_tokens, Some(123));
+    assert_eq!(first.counts.cache_write_tokens, Some(20));
+    assert_eq!(first.issues, []);
+
+    let mut conflict = raw.clone();
+    conflict.counts.cache_write_tokens = Some(19);
+    let invalid = conflict.normalize();
+    assert!(
+        matches!(invalid.issues.as_slice(), [issue] if issue.kind == UsageIssueKind::ConflictingCounts && issue.evidence.as_ref() == Some(&conflict))
+    );
+    conflict.counts.cache_write_1h_tokens = None;
+    conflict.counts.cache_write_tokens = Some(15);
+    assert!(
+        conflict
+            .normalize()
+            .issues
+            .iter()
+            .any(|issue| issue.kind == UsageIssueKind::ConflictingCounts)
+    );
+
+    let mut accumulator = UsageAccumulator::default();
+    accumulator
+        .apply(UsageUpdate {
+            position: 1,
+            mode: UsageUpdateMode::Cumulative,
+            usage: first.clone(),
+        })
+        .unwrap();
+    let state = serde_json::to_vec(&accumulator.export_state()).unwrap();
+    let mut restored =
+        UsageAccumulator::from_state(serde_json::from_slice(&state).unwrap()).unwrap();
+    restored
+        .apply(UsageUpdate {
+            position: 2,
+            mode: UsageUpdateMode::Incremental,
+            usage: first.clone(),
+        })
+        .unwrap();
+    let total = restored.usage().counts;
+    assert_eq!(total.cache_write_tokens, Some(40));
+    assert_eq!(total.cache_write_5m_tokens, Some(32));
+    assert_eq!(total.cache_write_1h_tokens, Some(8));
+    assert_eq!(total.since(&first.counts), first.counts);
+    assert!(
+        serde_json::to_value(Usage::default())
+            .unwrap()
+            .get("cache_write_5m_tokens")
+            .is_none()
+    );
+}
+
+#[test]
+fn price_context_is_bounded_and_provider_observations_win_over_defaults() {
+    use owlagent_core::PriceContext;
+    let mut observed = PriceContext::default().with_speed("fast").unwrap();
+    let defaults = PriceContext::default()
+        .with_speed("normal")
+        .unwrap()
+        .with_processing("batch")
+        .unwrap();
+    observed.merge_host_defaults(&defaults);
+    assert_eq!(observed.get("speed"), Some("fast"));
+    assert_eq!(observed.get("processing"), Some("batch"));
+    observed.merge_observed(PriceContext::default().with_speed("standard").unwrap());
+    assert_eq!(observed.get("speed"), Some("standard"));
+    assert_eq!(observed.get("processing"), Some("batch"));
+    assert_eq!(
+        serde_json::from_value::<PriceContext>(serde_json::to_value(&observed).unwrap()).unwrap(),
+        observed
+    );
+    assert!(observed.insert("speed", "a\nb").is_err());
+    assert!(observed.insert("speed", &"a".repeat(65)).is_err());
+    assert!(
+        serde_json::from_str::<PriceContext>(
+            r#"{"a":"x","b":"x","c":"x","d":"x","e":"x","f":"x","g":"x","h":"x","i":"x"}"#
+        )
+        .is_err()
+    );
+    assert!(serde_json::from_str::<PriceContext>(r#"{"SPEED":"fast"}"#).is_err());
 }

@@ -401,6 +401,17 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d301f5bf187b3c295fce6468d3875037a0bccc5f6b151c63cac2f85babf21912"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
@@ -543,6 +554,18 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "genai-prices"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e91b2a7d585b311e90c4767164e52368a99c0350b7cfa9aec74e83517f3a011c"
+dependencies = [
+ "fancy-regex 0.19.2",
+ "serde",
+ "serde_json",
+ "smallvec",
 ]
 
 [[package]]
@@ -996,7 +1019,7 @@ dependencies = [
  "bytecount",
  "data-encoding",
  "email_address",
- "fancy-regex",
+ "fancy-regex 0.21.0",
  "itoa",
  "jsonschema-graph",
  "jsonschema-regex",
@@ -1364,15 +1387,19 @@ name = "owlagent-prices"
 version = "0.0.0-dev"
 dependencies = [
  "arc-swap",
+ "genai-prices",
  "hex",
  "owlagent-core",
  "reqwest",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

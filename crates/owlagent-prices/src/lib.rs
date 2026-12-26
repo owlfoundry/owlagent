@@ -1,49 +1,36 @@
-//! Offline and Host-refreshed pricing catalogs for OwlAgent's exact cost evaluator.
+//! Offline model price estimates, exact Host overrides, and optional snapshot refresh.
 
-mod budget;
-mod catalog;
-mod compile;
+mod overlay;
 #[cfg(feature = "refresh")]
 mod refresh;
-mod wire;
 
-use std::sync::{Arc, OnceLock};
-
-use owlagent_core::{PricingCatalog, ProviderOrigin};
-use serde::Serialize;
-use time::OffsetDateTime;
-
-#[cfg(feature = "refresh")]
-pub use refresh::{
-    HttpPriceSource, PriceHandle, PriceOverlay, PriceUpdater, PricingSnapshot, RefreshError,
+use std::{
+    sync::{Arc, OnceLock},
+    time::SystemTime,
 };
 
-/// Live v2 artifact published by pydantic/genai-prices.
-pub const DEFAULT_SOURCE_URL: &str = "https://raw.githubusercontent.com/pydantic/genai-prices/refs/heads/main/prices/new_data/v2/data.json";
+use genai_prices::{Calculator, ErrorKind, PriceRequest, UsageKey as Key};
+use owlagent_core::{
+    CostCatalog, CurrencyCode, ModelCostInput, ModelCostQuote, NonNegativeDecimal, PriceContext,
+    PricingDecline, PricingProvenance, Usage,
+};
+use rust_decimal::{Decimal, RoundingStrategy};
+use sha2::{Digest, Sha256};
 
-const BUNDLED: &[u8] = include_bytes!("../data/prices.json");
+pub use overlay::PriceOverlay;
+#[cfg(feature = "refresh")]
+pub use refresh::{
+    DEFAULT_ERROR_BACKOFF, DEFAULT_REFRESH_TTL, HttpPriceSource, PriceCache, PriceCacheBuilder,
+    PriceHandle, PriceSourceKind, PricingSnapshot, RefreshError,
+};
 
-/// Select the upstream wire contract explicitly. V1 is the frozen compatibility feed.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DataFormat {
-    V1,
-    #[default]
-    V2,
-}
+/// Live data and unit registry published by pydantic/genai-prices.
+pub const DEFAULT_SOURCE_URL: &str = "https://raw.githubusercontent.com/pydantic/genai-prices/refs/heads/main/prices/new_data/v3/data.json";
 
-/// Treatment of rates that `owlagent-core` cannot represent.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum UnsupportedPolicy {
-    /// Isolate affected rate cards. Cache TTL rates isolate positive/unknown cache writes.
-    #[default]
-    Strict,
-    /// The Host guarantees no separately billed non-token usage. Unrepresentable token rates
-    /// still isolate the affected card or counter.
-    TokenOnly,
-}
+const ADAPTER_REVISION: &str = concat!("owlagent-prices/", env!("CARGO_PKG_VERSION"), "/1");
 
-/// A pair of exact provider/model identifiers, preserving their original spelling.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+/// The exact served identity for a Host override, before provider alias normalization.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PriceKey {
     pub provider: String,
     pub model: String,
@@ -67,102 +54,282 @@ fn valid_label(label: &str) -> bool {
     !label.trim().is_empty() && !label.chars().any(char::is_control)
 }
 
-/// Materialize one Host-selected served identity from a canonical upstream identity.
-/// This is an explicit equivalence assertion; no pattern matching or cross-provider search runs.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ServedBinding {
-    pub source: PriceKey,
-    pub served: PriceKey,
-    pub route: Option<ProviderOrigin>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CompileOptions {
-    pub unsupported: UnsupportedPolicy,
-    pub bindings: Vec<ServedBinding>,
-}
-
-/// Explains a scoped gap or deliberate exclusion in the imported source.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Diagnostic {
-    pub key: PriceKey,
-    pub effective_from: OffsetDateTime,
-    pub effective_until: Option<OffsetDateTime>,
-    pub service_tier: Option<String>,
-    pub reason: DiagnosticReason,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DiagnosticReason {
-    NoTokenRates,
-    DailyConstraint,
-    UnsupportedVariantContext,
-    UnsupportedDimension(String),
-    IgnoredNonTokenFee(String),
-    UnpricedCacheWrite,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum CompileError {
-    #[error("invalid pricing JSON at line {line}, column {column}")]
-    Json { line: usize, column: usize },
-    #[error("malformed pricing data: {0}")]
-    Malformed(&'static str),
-    #[error("ambiguous exact pricing identity")]
-    AmbiguousIdentity,
-    #[error("OpenAI fast and priority rates differ for the same window")]
-    ConflictingOpenAiTiers,
-    #[error("pricing source has no usable token rates")]
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum PriceError {
+    #[error("invalid genai-prices data")]
+    InvalidData(#[from] genai_prices::Error),
+    #[error("pricing data contains no models")]
     EmptyCatalog,
-    #[error("pricing source exceeds the compiled catalog budget")]
-    ExpansionLimit,
+    #[error("invalid pricing overlay: {0}")]
+    InvalidOverlay(&'static str),
 }
 
-impl From<serde_json::Error> for CompileError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json {
-            line: error.line(),
-            column: error.column(),
+/// An immutable genai-prices calculator and its whole-key Host overrides.
+#[derive(Debug)]
+pub struct GenAiPricesCatalog {
+    calculator: CalculatorSnapshot,
+    source_revision: Arc<str>,
+    overlay: Arc<VersionedOverlay>,
+    revision: String,
+}
+
+#[derive(Clone, Debug)]
+enum CalculatorSnapshot {
+    Bundled(&'static Calculator),
+    Loaded(Arc<Calculator>),
+}
+
+impl CalculatorSnapshot {
+    fn calculator(&self) -> &Calculator {
+        match self {
+            Self::Bundled(calculator) => calculator,
+            Self::Loaded(calculator) => calculator,
         }
     }
 }
 
 #[derive(Debug)]
-pub struct CompiledPrices {
-    pub catalog: Arc<PricingCatalog>,
-    pub diagnostics: Vec<Diagnostic>,
+struct VersionedOverlay {
+    rules: PriceOverlay,
+    revision: String,
 }
 
-/// Compile an upstream artifact with explicit format and policy selection.
+impl VersionedOverlay {
+    fn new(rules: PriceOverlay) -> Arc<Self> {
+        Arc::new(Self {
+            revision: rules.revision(),
+            rules,
+        })
+    }
+}
+
+impl GenAiPricesCatalog {
+    fn new(
+        calculator: CalculatorSnapshot,
+        source_revision: Arc<str>,
+        overlay: Arc<VersionedOverlay>,
+    ) -> Self {
+        let revision = format!(
+            "{}:{ADAPTER_REVISION}:{source_revision}:{}",
+            genai_prices::USER_AGENT,
+            overlay.revision
+        );
+        Self {
+            calculator,
+            source_revision,
+            overlay,
+            revision,
+        }
+    }
+
+    fn replace_overlay(&self, overlay: Arc<VersionedOverlay>) -> Arc<Self> {
+        Arc::new(Self::new(
+            self.calculator.clone(),
+            Arc::clone(&self.source_revision),
+            overlay,
+        ))
+    }
+
+    #[must_use]
+    pub fn with_overlay(&self, overlay: PriceOverlay) -> Arc<Self> {
+        self.replace_overlay(VersionedOverlay::new(overlay))
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    fn estimate(&self, input: &ModelCostInput) -> Result<ModelCostQuote, PricingDecline> {
+        use PricingDecline as Decline;
+        input
+            .usage
+            .validate_counts()
+            .map_err(|_| Decline::ConflictingUsage)?;
+        if input.usage.input_tokens.is_none() || input.usage.output_tokens.is_none() {
+            return Err(Decline::UnknownCount);
+        }
+        let served_provider = input.provider.as_str();
+        let vertex = matches!(
+            (served_provider, input.origin.api_family.as_str()),
+            ("google-vertex", _) | ("google", "google-vertex")
+        );
+        // Vertex traffic tiers are distinct from Gemini Developer API tariffs.
+        if vertex
+            && !matches!(
+                input.service_tier(),
+                None | Some("default" | "standard" | "on_demand")
+            )
+        {
+            return Err(Decline::UnknownTier);
+        }
+        let provider = match served_provider {
+            "google-gla" | "google-vertex" => "google",
+            provider => provider,
+        };
+        let usage = upstream_usage(&input.usage);
+        let mut request = PriceRequest::new(&input.model, &usage)
+            .with_provider_id(provider)
+            .with_timestamp(SystemTime::from(input.request_start));
+        for (key, value) in input.price_context.iter() {
+            let value = match (served_provider, key, value) {
+                ("openai", PriceContext::SERVICE_TIER, "fast") => "priority",
+                (_, PriceContext::SERVICE_TIER, _) if vertex => continue,
+                _ => value,
+            };
+            request = request.with_price_context(key, value);
+        }
+        let calc = self
+            .calculator
+            .calculator()
+            .calculate(&request)
+            .map_err(|error| match error.kind() {
+                ErrorKind::InvalidUsage => Decline::ConflictingUsage,
+                ErrorKind::InvalidData => Decline::UnpricedUsage,
+                _ => Decline::NoRuleFamily,
+            })?;
+        let amount = quantize(calc.total_price).ok_or(Decline::UnrepresentableAmount)?;
+        Ok(ModelCostQuote::Estimated {
+            amount,
+            currency: CurrencyCode::USD,
+            matched_provider: calc.provider_id,
+            matched_model: calc.model_id,
+            provenance: self.provenance(),
+            warnings: calc.warnings,
+        })
+    }
+
+    fn provenance(&self) -> PricingProvenance {
+        PricingProvenance::Catalog {
+            revision: self.revision.clone(),
+        }
+    }
+}
+
+impl CostCatalog for GenAiPricesCatalog {
+    fn revision(&self) -> &str {
+        self.revision()
+    }
+
+    fn evaluate(&self, input: &ModelCostInput) -> ModelCostQuote {
+        if let Some(rules) = self.overlay.rules.rules(&input.provider, &input.model) {
+            return owlagent_core::evaluate_cost_rules(rules, self.revision(), input);
+        }
+        self.estimate(input)
+            .unwrap_or_else(|reason| ModelCostQuote::Declined {
+                reason,
+                provenance: self.provenance(),
+                matched_rule_id: None,
+            })
+    }
+}
+
+fn quantize(value: f64) -> Option<NonNegativeDecimal> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let value = Decimal::try_from(value)
+        .ok()?
+        .round_dp_with_strategy(12, RoundingStrategy::MidpointNearestEven)
+        .normalize();
+    NonNegativeDecimal::new(value).ok()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "upstream calculator intentionally estimates in f64"
+)]
+fn upstream_usage(usage: &Usage) -> genai_prices::Usage {
+    let mut values = genai_prices::Usage::new();
+    for (key, count) in [
+        (Key::INPUT_TOKENS, usage.input_tokens),
+        (Key::OUTPUT_TOKENS, usage.output_tokens),
+        (Key::CACHE_READ_TOKENS, usage.cache_read_tokens),
+        (Key::CACHE_WRITE_TOKENS, usage.cache_write_tokens),
+        (Key::CACHE_WRITE_5M_TOKENS, usage.cache_write_5m_tokens),
+        (Key::CACHE_WRITE_1H_TOKENS, usage.cache_write_1h_tokens),
+        (Key::OUTPUT_REASONING_TOKENS, usage.reasoning_tokens),
+        (Key::INPUT_AUDIO_TOKENS, usage.input_modalities.audio_tokens),
+        (
+            Key::OUTPUT_AUDIO_TOKENS,
+            usage.output_modalities.audio_tokens,
+        ),
+        (
+            Key::CACHE_AUDIO_READ_TOKENS,
+            usage.intersections.cache_read_audio,
+        ),
+        (
+            Key::CACHE_AUDIO_WRITE_TOKENS,
+            usage.intersections.cache_write_audio,
+        ),
+        (
+            Key::OUTPUT_AUDIO_REASONING_TOKENS,
+            usage.intersections.reasoning_audio,
+        ),
+        // `other` aggregates heterogeneous modalities. Preserve the unknown dimension as an
+        // upstream warning rather than guessing image/video or double-counting the tokens.
+        (
+            Key::from_static("input_other_tokens"),
+            usage.input_modalities.other_tokens.filter(|n| *n != 0),
+        ),
+        (
+            Key::from_static("output_other_tokens"),
+            usage.output_modalities.other_tokens.filter(|n| *n != 0),
+        ),
+        (
+            Key::from_static("cache_read_other_tokens"),
+            usage.intersections.cache_read_other.filter(|n| *n != 0),
+        ),
+        (
+            Key::from_static("cache_write_other_tokens"),
+            usage.intersections.cache_write_other.filter(|n| *n != 0),
+        ),
+        (
+            Key::from_static("output_reasoning_other_tokens"),
+            usage.intersections.reasoning_other.filter(|n| *n != 0),
+        ),
+    ] {
+        if let Some(count) = count {
+            values.insert(key, count as f64);
+        }
+    }
+    values
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Return the shared offline estimate catalog for genai-prices' bundled release data.
+#[must_use]
+pub fn bundled() -> Arc<GenAiPricesCatalog> {
+    static BUNDLE: OnceLock<Arc<GenAiPricesCatalog>> = OnceLock::new();
+    Arc::clone(BUNDLE.get_or_init(|| {
+        Arc::new(GenAiPricesCatalog::new(
+            CalculatorSnapshot::Bundled(Calculator::bundled()),
+            "bundled".into(),
+            VersionedOverlay::new(PriceOverlay::default()),
+        ))
+    }))
+}
+
+/// Load a v2 provider array or a complete v3 `{units, providers}` artifact.
 ///
 /// # Errors
-/// Rejects malformed, ambiguous, oversized or unusable pricing sources.
-pub fn compile(
-    input: &[u8],
-    format: DataFormat,
-    options: &CompileOptions,
-) -> Result<CompiledPrices, CompileError> {
-    let mut budget = budget::Budget::default();
-    let compiled = compile::source(input, format, options, &mut budget)?;
-    let rules = compiled.entries.rules(&mut budget, |_| true)?;
-    Ok(CompiledPrices {
-        catalog: Arc::new(catalog::catalog(rules)),
-        diagnostics: compiled.diagnostics,
-    })
-}
-
-/// Return the strict offline catalog shared by callers in this process.
-///
-/// # Panics
-/// Panics only if the packaged pricing data fails compiler validation.
-#[must_use]
-pub fn bundled() -> Arc<PricingCatalog> {
-    static CATALOG: OnceLock<Arc<PricingCatalog>> = OnceLock::new();
-    Arc::clone(CATALOG.get_or_init(|| {
-        compile(BUNDLED, DataFormat::V2, &CompileOptions::default())
-            .expect("packaged pricing snapshot must compile")
-            .catalog
-    }))
+/// Rejects invalid upstream pricing data or a catalog without any models.
+pub fn from_json(bytes: &[u8]) -> Result<Arc<GenAiPricesCatalog>, PriceError> {
+    let calculator = Calculator::from_json(bytes)?;
+    if !calculator
+        .providers()
+        .any(|provider| provider.models().next().is_some())
+    {
+        return Err(PriceError::EmptyCatalog);
+    }
+    Ok(Arc::new(GenAiPricesCatalog::new(
+        CalculatorSnapshot::Loaded(Arc::new(calculator)),
+        digest(bytes).into(),
+        VersionedOverlay::new(PriceOverlay::default()),
+    )))
 }
 
 #[cfg(test)]

@@ -1415,7 +1415,7 @@ impl RunDriver {
             .configuration
             .limits()
             .budget
-            .exhausted(ledger.totals())
+            .exhausted(&ledger.totals())
         {
             return Err(usage_limit());
         }
@@ -1499,7 +1499,7 @@ fn metadata(evidence: &GenerationEvidence) -> StreamMetadata {
         requested_id: binding.route.model_id.clone(),
         selected_id: binding.route.model_id.clone(),
         served_id: evidence.served_id.clone(),
-        service_tier: evidence.service_tier.clone(),
+        price_context: evidence.price_context.clone(),
         origin: binding.route.origin.clone(),
         transport: Transport::WebSocket,
         provider_response_id: evidence.provider_response_id.clone(),

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use owlagent_core::{ModelCostInput, ModelCostQuote, PricingCatalog, evaluate_cost};
+use owlagent_core::{CostCatalog, CostCatalogSource, ModelCostInput, ModelCostQuote};
 
 use crate::capability::{Capability, CapabilityId};
 
@@ -12,7 +12,9 @@ pub type CostEvaluator = dyn Fn(&ModelCostInput) -> ModelCostQuote + Send + Sync
 /// Exactly one valuation policy per definition, including an explicit opt-out.
 #[derive(Clone)]
 pub enum ModelCostPolicy {
-    Catalog(Arc<PricingCatalog>),
+    Catalog(Arc<dyn CostCatalog>),
+    /// Read the latest snapshot once at root Run admission.
+    Live(Arc<dyn CostCatalogSource>),
     Custom(Arc<CostEvaluator>),
     VersionedCustom {
         revision: String,
@@ -25,6 +27,7 @@ impl std::fmt::Debug for ModelCostPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Catalog(catalog) => f.debug_tuple("Catalog").field(&catalog.revision()).finish(),
+            Self::Live(source) => f.debug_tuple("Live").field(source).finish(),
             Self::Custom(_) | Self::VersionedCustom { .. } => f.write_str("Custom"),
             Self::Disabled => f.write_str("Disabled"),
         }
@@ -32,6 +35,13 @@ impl std::fmt::Debug for ModelCostPolicy {
 }
 
 impl ModelCostPolicy {
+    pub(crate) fn freeze(&self) -> Self {
+        match self {
+            Self::Live(source) => Self::Catalog(source.current_catalog()),
+            policy => policy.clone(),
+        }
+    }
+
     pub(crate) fn checkpoint_basis(&self) -> Option<crate::usage::PricingBasis> {
         use crate::usage::PricingBasis;
         match self {
@@ -47,7 +57,8 @@ impl ModelCostPolicy {
     #[must_use]
     pub fn evaluate(&self, input: &ModelCostInput) -> ModelCostQuote {
         match self {
-            Self::Catalog(catalog) => evaluate_cost(catalog, input),
+            Self::Catalog(catalog) => catalog.evaluate(input),
+            Self::Live(source) => source.current_catalog().evaluate(input),
             Self::Custom(evaluate) | Self::VersionedCustom { evaluate, .. } => evaluate(input),
             Self::Disabled => ModelCostQuote::Disabled,
         }
@@ -85,7 +96,7 @@ pub struct CatalogModelCostCapability(ModelCostCapability);
 
 impl CatalogModelCostCapability {
     #[must_use]
-    pub fn new(catalog: Arc<PricingCatalog>) -> Self {
+    pub fn new(catalog: Arc<dyn CostCatalog>) -> Self {
         Self(ModelCostCapability::new(ModelCostPolicy::Catalog(catalog)))
     }
 }

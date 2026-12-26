@@ -165,7 +165,7 @@ impl Ledger {
                 self.settled_bytes += bytes;
                 add_usage(
                     &mut self.settled_totals,
-                    self.snapshot.records[index].usage.counts,
+                    &self.snapshot.records[index].usage.counts,
                 );
                 self.open_with_records -= 1;
             }
@@ -258,7 +258,7 @@ impl Ledger {
         let mut totals = self.settled_totals;
         for key in self.open.keys() {
             if let Some(record) = self.record_for(key) {
-                add_usage(&mut totals, record.usage.counts);
+                add_usage(&mut totals, &record.usage.counts);
             }
         }
         totals
@@ -276,16 +276,16 @@ impl Ledger {
             .filter_map(|(_, &index)| {
                 let record = &self.snapshot.records[index];
                 gap.is_none_or(|gap| record.key != gap.binding.contribution)
-                    .then_some((&record.key, record.usage.counts))
+                    .then_some((&record.key, &record.usage.counts))
             });
         let mut usage = BudgetUsage::default();
         let mut counted = false;
         for (key, counts) in
-            records.chain(gap.map(|gap| (&gap.binding.contribution, gap.usage.usage.counts)))
+            records.chain(gap.map(|gap| (&gap.binding.contribution, &gap.usage.usage.counts)))
         {
             let delta = run_counts(key, counts, resumed);
             usage.tokens = if counted {
-                sum(usage.tokens, delta)
+                sum(&usage.tokens, &delta)
             } else {
                 delta
             };
@@ -298,31 +298,33 @@ impl Ledger {
 
 pub(crate) fn run_counts(
     key: &ContributionKey,
-    counts: Usage,
+    counts: &Usage,
     resumed: Option<&(ContributionKey, Usage)>,
 ) -> Usage {
     match resumed {
         Some((original, baseline)) if original == key => counts.since(baseline),
-        _ => counts,
+        _ => *counts,
     }
 }
 
-fn add_usage(total: &mut BudgetUsage, counts: Usage) {
+fn add_usage(total: &mut BudgetUsage, counts: &Usage) {
     total.tokens = if total.requests == 0 {
-        counts
+        *counts
     } else {
-        sum(total.tokens, counts)
+        sum(&total.tokens, counts)
     };
     total.requests += 1;
 }
 
-fn sum(a: Usage, b: Usage) -> Usage {
+fn sum(a: &Usage, b: &Usage) -> Usage {
     macro_rules! add { ($($f:ident).+) => { a.$($f).+.zip(b.$($f).+).and_then(|(a,b)| a.checked_add(b)) }; }
     Usage {
         input_tokens: add!(input_tokens),
         output_tokens: add!(output_tokens),
         cache_read_tokens: add!(cache_read_tokens),
         cache_write_tokens: add!(cache_write_tokens),
+        cache_write_5m_tokens: add!(cache_write_5m_tokens),
+        cache_write_1h_tokens: add!(cache_write_1h_tokens),
         reasoning_tokens: add!(reasoning_tokens),
         input_modalities: ModalityUsage {
             audio_tokens: add!(input_modalities.audio_tokens),
@@ -365,6 +367,7 @@ pub(crate) fn fixture_record(key: ContributionKey) -> ModelUsageRecord {
         source: ModelUsageSource::Primary,
         tool: None,
         usage: RequestUsage::default(),
+        price_context: owlagent_core::PriceContext::default(),
         valuation: ModelCostQuote::NotReached,
         context: None,
     }
@@ -692,7 +695,7 @@ impl Ledger {
         ledger.restore_hold(&saved, suspension)?;
         for record in &saved.snapshot.records {
             if !ledger.open.contains_key(&record.key) {
-                add_usage(&mut ledger.settled_totals, record.usage.counts);
+                add_usage(&mut ledger.settled_totals, &record.usage.counts);
             }
         }
         ledger.snapshot = saved.snapshot;

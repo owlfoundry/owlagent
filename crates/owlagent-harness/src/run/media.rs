@@ -488,7 +488,7 @@ impl RunDriver {
             .configuration
             .limits()
             .budget
-            .exhausted(self.recovery.lock().totals())
+            .exhausted(&self.recovery.lock().totals())
         {
             return Err(usage_limit());
         }

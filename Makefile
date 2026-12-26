@@ -27,7 +27,6 @@ test-scripts: ## Run repository tooling and release script tests
 	$(PYTHON) scripts/test_validate_pr_title.py
 	$(PYTHON) scripts/test_ci_gate.py
 	$(PYTHON) scripts/release/test_release_tooling.py
-	$(PYTHON) scripts/prices/bundled.py --check
 
 rust-check: ## Check Rust formatting, Clippy, and isolated feature graphs
 	cargo fmt --all --check
