@@ -13,8 +13,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt};
 use owlagent_core::{
-    CallKey, ContributionKey, MAX_USAGE_RECORDS, ModelCallId, ResponseId, SafeFailure, ServiceTier,
-    UsageAccumulator, UsageUpdateMode,
+    CallKey, ContributionKey, MAX_USAGE_RECORDS, ModelCallId, PriceContext, ResponseId,
+    SafeFailure, UsageAccumulator, UsageUpdateMode,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -391,22 +391,27 @@ impl Active {
 
     fn observe(&mut self, frame: &mut Frame<'_>) -> Result<bool, SafeFailure> {
         let nested = frame.response.as_mut();
-        let (model, tier, usage) = nested.map_or((None, None, None), |response| {
-            (
-                response.model.take(),
-                response.service_tier.take(),
-                response.usage.take(),
-            )
-        });
+        let (model, tier, speed, processing, usage) =
+            nested.map_or((None, None, None, None, None), |response| {
+                (
+                    response.model.take(),
+                    response.service_tier.take(),
+                    response.speed.take(),
+                    response.processing.take(),
+                    response.usage.take(),
+                )
+            });
         let metadata = sanitized_metadata(Metadata {
             served_id: model.or_else(|| frame.model.take()).map(Cow::into_owned),
-            service_tier: tier
-                .or_else(|| frame.service_tier.take())
-                .map(|tier| ServiceTier::new(tier.into_owned())),
+            price_context: super::super::super::generate::price_context(
+                tier.as_deref().or(frame.service_tier.as_deref()),
+                speed.as_deref().or(frame.speed.as_deref()),
+                processing.as_deref().or(frame.processing.as_deref()),
+            ),
             provider_response_id: None,
         });
         self.guard
-            .observe_metadata(metadata.served_id, None, metadata.service_tier);
+            .observe_metadata(metadata.served_id, None, metadata.price_context);
         let usage = usage
             .or_else(|| frame.usage.take())
             .map(|usage| self.observe_usage(usage))
@@ -503,8 +508,11 @@ impl Active {
             let _ = self.observe(frame);
         } else if kind == EventKind::ResponseCreated {
             if self.expects_created(frame, prior) {
-                self.guard
-                    .observe_metadata(None, wire_id(frame).map(str::to_owned), None);
+                self.guard.observe_metadata(
+                    None,
+                    wire_id(frame).map(str::to_owned),
+                    PriceContext::default(),
+                );
                 let _ = self.observe(frame);
             }
         } else if (kind.is_response() || kind == EventKind::Error)
@@ -1376,7 +1384,9 @@ impl Owner {
             .expect("associated response.created")
             .to_owned();
         active.guard.dispatched();
-        active.guard.observe_metadata(None, Some(id.clone()), None);
+        active
+            .guard
+            .observe_metadata(None, Some(id.clone()), PriceContext::default());
         self.provider_responses.insert(id.clone());
         active.observe(frame)?;
         let started = RealtimeEvent::ResponseStarted {

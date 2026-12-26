@@ -360,6 +360,26 @@ pub(super) fn identity<'a>(value: &'a Value, field: &str) -> Result<&'a str, Saf
     Ok(value)
 }
 
+pub(super) fn price_context(
+    tier: Option<&str>,
+    speed: Option<&str>,
+    processing: Option<&str>,
+) -> owlagent_core::PriceContext {
+    use owlagent_core::PriceContext;
+    let mut context = PriceContext::default();
+    for (key, value) in [
+        (PriceContext::SERVICE_TIER, tier),
+        (PriceContext::SPEED, speed),
+        (PriceContext::PROCESSING, processing),
+    ] {
+        if let Some(value) = value {
+            // Discard malformed optional provider labels without discarding measured usage.
+            let _ = context.insert(key, value);
+        }
+    }
+    context
+}
+
 pub(super) fn count(value: &Value, field: &str) -> Result<Option<u64>, SafeFailure> {
     if value[field].is_null() {
         Ok(None)

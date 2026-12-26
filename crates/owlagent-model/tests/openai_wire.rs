@@ -159,8 +159,8 @@ async fn bounded_sse_parses_bom_crlf_utf8_multiline_and_terminal_metadata() {
         candidate.parts,
         [ResponsePart::Content(Content::Text("naïve 🦉".into()))]
     );
-    assert_eq!(candidate.metadata.service_tier.unwrap().as_str(), "fast");
-    assert_eq!(outcome.evidence.service_tier.unwrap().as_str(), "fast");
+    assert_eq!(candidate.metadata.service_tier().unwrap(), "fast");
+    assert_eq!(outcome.evidence.service_tier().unwrap(), "fast");
     assert_eq!(candidate.usage.counts.input_tokens, Some(12));
     assert_eq!(candidate.usage.counts.cache_read_tokens, Some(5));
     assert_eq!(candidate.usage.counts.output_tokens, Some(7));
@@ -251,10 +251,7 @@ async fn first_wire_frame_usage_is_recorded_before_stream_exposure_or_cancel() {
         .stream(request(model.profile(), 1), &admission, cancel.clone())
         .await
         .unwrap();
-    assert_eq!(
-        stream.metadata().service_tier.as_ref().unwrap().as_str(),
-        "fast"
-    );
+    assert_eq!(stream.metadata().service_tier().unwrap(), "fast");
     cancel.cancel();
     drop(stream);
     let log = admission.log();
@@ -509,10 +506,7 @@ async fn responses_http_and_websocket_share_call_reasoning_and_native_semantics(
         }
         let result = stream.outcome().unwrap();
         assert_eq!(result.metadata.transport, transport);
-        assert_eq!(
-            result.metadata.service_tier.as_ref().unwrap().as_str(),
-            "fast"
-        );
+        assert_eq!(result.metadata.service_tier().unwrap(), "fast");
         assert!(result.evidence.native_effects[0].result_observed);
         let StreamDisposition::Completed(candidate) = &result.disposition else {
             panic!("{result:?}")
@@ -896,10 +890,7 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
     let StreamDisposition::Completed(candidate) = result.disposition else {
         panic!("{result:?}")
     };
-    assert_eq!(
-        candidate.metadata.service_tier.unwrap().as_str(),
-        "priority"
-    );
+    assert_eq!(candidate.metadata.service_tier().unwrap(), "priority");
     assert_eq!(candidate.usage.counts.cache_read_tokens, Some(3));
     assert_eq!(candidate.finish_reason, FinishReason::ToolRequest);
     assert_eq!(

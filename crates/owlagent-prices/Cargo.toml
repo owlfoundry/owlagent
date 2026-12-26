@@ -5,17 +5,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Exact model pricing catalogs for OwlAgent"
+description = "Model pricing estimates and Host overlays for OwlAgent"
 readme = "README.md"
 keywords = ["agent", "llm", "pricing"]
 
 [features]
 default = []
-refresh = ["dep:reqwest", "dep:arc-swap", "dep:tokio"]
+refresh = ["dep:reqwest", "dep:arc-swap", "dep:tokio", "dep:tokio-util", "dep:tempfile", "dep:serde"]
 
 [dependencies]
 owlagent-core.workspace = true
-serde.workspace = true
+genai-prices.workspace = true
+rust_decimal.workspace = true
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 time.workspace = true
 sha2.workspace = true
@@ -24,9 +26,12 @@ thiserror.workspace = true
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net"], optional = true }
 arc-swap = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
-tokio.workspace = true
+time = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

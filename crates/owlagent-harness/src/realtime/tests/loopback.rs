@@ -1683,7 +1683,7 @@ mod codeact_response {
         let handle = session.handle();
         let (outcome, (), ()) = timeout(LIMIT, async {
             tokio::join!(
-                finish_round(session, &handle),
+                Box::pin(finish_round(session, &handle)),
                 async {
                     handle.ready().await.unwrap();
                     let response = handle.create_response().await.unwrap();
@@ -1915,7 +1915,7 @@ mod codeact_response {
         let handle = session.handle();
         let (outcome, (), ()) = timeout(LIMIT, async {
             tokio::join!(
-                finish_round(session, &handle),
+                Box::pin(finish_round(session, &handle)),
                 async {
                     handle.ready().await.unwrap();
                     let response = handle.create_response().await.unwrap();

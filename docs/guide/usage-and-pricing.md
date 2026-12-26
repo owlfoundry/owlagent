@@ -1,6 +1,6 @@
 ---
 title: Usage accounting and pinned model pricing
-description: Inspect usage evidence, apply a bundled tariff, and explicitly refresh or overlay a price catalog.
+description: Inspect usage evidence, estimate costs with a bundled catalog, and explicitly refresh or overlay a price catalog.
 ---
 
 # Usage and pricing
@@ -29,26 +29,23 @@ flowchart TD
     C[Pinned catalog] --> U
 ```
 
-`Some(0)` is a measured zero. `None` means the counter is unknown. A declined quote carries no amount. For a host tariff that must survive recovery, use `ModelCostPolicy::VersionedCustom` with a stable revision.
+`Some(0)` is a measured zero. `None` means the counter is unknown. Imported prices produce `Estimated` quotes. Exact Host tariffs produce `Applied` quotes. A declined quote carries no amount. For a host tariff that must survive recovery, use `ModelCostPolicy::VersionedCustom` with a stable revision.
 
 ## Refresh on your schedule
 
-Enable `prices-refresh` instead of `prices`. Keep one updater in the host so conditional requests can reuse its ETag. Run the refresh step only when scheduled:
+Enable `prices-refresh` instead of `prices`. Use one `PriceCache` for the raw GitHub v3 feed. Call `refresh_if_due` on your schedule; it skips HTTP while the catalog is fresh (one hour by default):
 
 ```rust
-use owlagent::{
-    core::PrivateNetworkAccess,
-    prices::{DEFAULT_SOURCE_URL, DataFormat, HttpPriceSource, PriceUpdater},
-};
+use std::sync::Arc;
+use owlagent::{harness::{HarnessBuilder, composition::ModelCostPolicy}, prices::PriceCache};
 
-let mut updater = PriceUpdater::new(Default::default())?;
-let source = HttpPriceSource::new_with_access(
-    DEFAULT_SOURCE_URL, DataFormat::V2, PrivateNetworkAccess::Deny,
-)?;
-let snapshot = updater.refresh(&source).await?;
-println!("{}", snapshot.revision);
+let cache = PriceCache::github().open().await?;
+let agent = HarnessBuilder::<(), String>::new("metered")
+    .cost_policy(ModelCostPolicy::Live(Arc::new(cache.handle())))
+    .build()?;
+cache.refresh_if_due().await?;
 ```
 
-A failed refresh leaves the previous snapshot available. Pin `snapshot.catalog.clone()` for new definitions and keep admitted runs on their original revision. For an approved private HTTPS mirror, set `PrivateNetworkAccess::AllowLocal` explicitly; metadata addresses remain off limits. Apply host overrides via `set_overlay`.
+Each root Run captures the current snapshot at admission, and its inline children use the same revision. If a provider suspends, keep its catalog and pass it to `RunBindings::with_cost_catalog` to resume after the cache advances. A failed refresh keeps the last usable snapshot. Use `HttpPriceSource::new_with_access` with `PrivateNetworkAccess::AllowLocal` for an approved private HTTPS mirror; metadata addresses remain blocked. Use `set_overlay` for exact Host overrides.
 
 Next: [trace generation latency](./observability).

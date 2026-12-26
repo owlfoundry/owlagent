@@ -606,7 +606,7 @@ impl RunDriver {
                 .configuration
                 .limits()
                 .budget
-                .exceeded(self.recovery.lock().totals())
+                .exceeded(&self.recovery.lock().totals())
             {
                 return Err(usage_limit());
             }
@@ -873,7 +873,7 @@ impl RunDriver {
                 .configuration
                 .limits()
                 .budget
-                .exhausted(self.recovery.lock().totals())
+                .exhausted(&self.recovery.lock().totals())
             {
                 return Err(usage_limit());
             }
@@ -1081,7 +1081,7 @@ impl RunDriver {
                 .configuration
                 .limits()
                 .budget
-                .exhausted(ledger.totals())
+                .exhausted(&ledger.totals())
             {
                 return Err(usage_limit());
             }
@@ -1205,7 +1205,7 @@ impl RunDriver {
                     .configuration
                     .limits()
                     .budget
-                    .exceeded(self.recovery.lock().totals())
+                    .exceeded(&self.recovery.lock().totals())
                 {
                     return Err(usage_limit().into());
                 }
@@ -1231,7 +1231,7 @@ impl RunDriver {
                 live.configuration
                     .limits()
                     .budget
-                    .exceeded(self.recovery.lock().totals())
+                    .exceeded(&self.recovery.lock().totals())
                     .then(usage_limit)
             })
             .or_else(|| {
@@ -1254,7 +1254,7 @@ impl RunDriver {
             .configuration
             .limits()
             .budget
-            .exceeded(self.recovery.lock().totals())
+            .exceeded(&self.recovery.lock().totals())
         {
             return Err(usage_limit().into());
         }
@@ -1265,7 +1265,7 @@ impl RunDriver {
             .configuration
             .limits()
             .budget
-            .exhausted(self.recovery.lock().totals());
+            .exhausted(&self.recovery.lock().totals());
         let candidate = output::candidate(requirement, parts).map_err(StepFailure::Output)?;
         tokio::select! {
             biased;
@@ -1300,7 +1300,7 @@ impl RunDriver {
                 .configuration
                 .limits()
                 .budget
-                .exhausted(self.recovery.lock().totals())
+                .exhausted(&self.recovery.lock().totals())
             {
                 return Err(usage_limit());
             }
@@ -1703,7 +1703,7 @@ impl RunDriver {
         for record in &mut changes {
             record.usage.counts = crate::usage::run_counts(
                 &record.key,
-                record.usage.counts,
+                &record.usage.counts,
                 self.continuation_usage.as_ref(),
             );
         }

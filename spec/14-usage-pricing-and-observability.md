@@ -150,7 +150,7 @@ correlation to resolve a lost callback or worker independently of process-local 
 
 A `ModelUsageRecord` retains accounting scope, `call_id`, record identity, response ordinal,
 revision, observed provider and model, selected model if known, Agent lineage, invocation source,
-optional tool correlation, normalized usage and valuation evidence. Sources distinguish primary
+optional tool correlation, normalized usage, observed `PriceContext` and valuation evidence. Sources distinguish primary
 work, review, media understanding, compaction, realtime and other detached work. A record can
 also carry a bounded `ContextBreakdown`.
 
@@ -161,6 +161,11 @@ Normalize provider evidence once at the adapter boundary before aggregation or p
 - Input includes every prompt token, including cache reads, cache writes and non-text input.
   Cache reads and writes are disjoint subsets of input. Output includes reasoning tokens.
   Add a separately reported subset only when the provider explicitly excludes it from its total.
+- `cache_write_5m_tokens` and `cache_write_1h_tokens` are disjoint subsets of cache writes.
+  Derive a missing aggregate only when both are available and their checked sum fits. When a
+  known subset or their sum exceeds the measured aggregate, record `ConflictingCounts`.
+  Retention buckets flow through cumulative and incremental reporting independently; they add
+  no tokens beyond the aggregate counted in input.
 - Audio and other modality counters can overlap cache or reasoning dimensions. Preserve those
   dimensions as breakdowns. Never add them again to an inclusive total. Derive total tokens as
   normalized input plus output only when both are known.
@@ -257,50 +262,69 @@ bindings. The Host owns the current writer fence and durable acknowledgement evi
 
 ## Pricing
 
-HTTP refresh uses a public-only direct address policy by default. A Host can opt an individual
-refresher into a local mirror; metadata addresses stay denied in both modes.
+Each Agent definition selects one `ModelCostPolicy`: a static immutable `CostCatalog`, a live
+`CostCatalogSource`, a custom evaluator, or explicit opt-out. Root Run admission reads a live
+source once and retains its catalog. `RunBindings::with_cost_catalog` overrides that choice
+for one root Run. Inline children inherit the root policy, including its frozen revision.
+A suspended provider generation verifies its original pricing basis before continuation;
+the Host can bind the retained revision even if the live source has advanced.
 
-Each built Agent selects one `ModelCostCapability`: a pinned immutable `PricingCatalog`, a
-custom policy such as a tariff keyed by `selected_model_id`, or explicit opt-out. An inline
-child uses the root's captured policy. Catalog refresh affects later builds. A resumed valuation
-preserves its generation's original pricing basis and revision.
+`ModelCostInput` carries selected and served identities, safe provider origin, request-start
+and response timestamps, normalized usage and `PriceContext`. The context is a content-free
+map of at most eight keys. Keys contain lowercase ASCII letters, digits or underscores
+(up to 32 bytes); labels contain up to 64 bytes and no control characters. Adapters carry
+observed values such as `service_tier`, `speed` and `processing` through response metadata,
+usage and suspension. Harness Runs pass that evidence through directly. When a Host constructs
+its own `ModelCostInput` for offline or batch valuation, `PriceContext::merge_host_defaults`
+adds missing context keys without overwriting provider observations.
 
-For a normal completed response, supply content-free `ModelCostInput`: selected model, served
-provider and model, safe provider origin, request-start and response timestamps, normalized
-usage without prior cost and the actual served `service_tier`.
+### Exact Host tariffs
 
-1. Select the catalog revision and uniquely applicable provider, model and route rules active at
-   request start. A rule's start is inclusive and end exclusive. Reject ambiguous matches rather
-   than relying on catalog ordering. A custom policy declares its own matching basis.
-2. Use served metadata, including a provider's `traffic_type` mapping where applicable. Normalize
-   OpenAI `fast` to `priority`. Prefer an exact tier. Only absent, `default`, `standard` or
-   `on_demand` can fall back to an untiered rule. An unknown nonstandard tier declines pricing.
-3. Apply the smallest eligible inclusive `max_input_tokens` ceiling within the selected tier,
-   using an explicitly unbounded rule where applicable. Decline when required input counts are
-   unavailable or beyond the published bands.
-4. Partition usage into priced units once. Subtract separately priced subsets from inclusive
-   base units. An overlapping bucket needs explicit intersection evidence or a tariff covering
-   the overlap. An unpriced bucket is harmless only if known unused or explicitly included.
-5. Compute in exact decimal units, applying the rule's explicit unit divisor and rounding only
-   at the specified stage and precision. Without a rounding rule preserve the exact result;
-   decline an unrepresentable quote. Keep different currencies separate.
+`PricingCatalog` matches exactly one provider/model/route family active at request start.
+A rule's start is inclusive and its end exclusive. Use an exact served tier, treating OpenAI
+`fast` as `priority`. Only absent, `default`, `standard` or `on_demand` can fall back to the
+untiered rule. Within a tier, use the smallest eligible inclusive input ceiling.
 
-`ModelCostQuote` records status, pricing provenance and matched rule where available. Only
-`applied` carries a finite nonnegative amount and ISO currency (default USD). `declined`,
-`failed`, `disabled` and `not_reached` have no amount. A failed or declined valuation leaves
-usage intact and does not fail the Run. Host settlement is a separate decision.
+Partition inclusive counts once. Separately priced modality and cache or reasoning axes
+require the intersection or an explicit tariff covering it. Compute exact decimal amounts
+with the rule's divisor and rounding policy. Keep currencies separate. Exact rules can
+price total cache writes. A `PricingCatalog` band with any explicit `CacheWrite5m` or
+`CacheWrite1h` tariff declines with `UnpricedUsage`; `PriceOverlay::set` rejects such bands.
+Use `genai-prices` estimates or a `VersionedCustom` policy for retention-specific rates.
+
+`ModelCostQuote::Applied` carries the exact Host amount, currency, provenance and rule ID.
+`Estimated` carries an estimate, its currency, provenance, matched upstream provider and
+model, and warnings. `declined`, `failed`, `disabled` and `not_reached` carry no amount.
+A declined or failed valuation leaves usage intact; settlement is a separate Host decision.
 
 ### Imported pricing catalogs
 
-`owlagent-prices` compiles the bundled genai-prices v2 snapshot or an explicitly selected v1/v2 feed into Core rules. Canonical and finite exact aliases retain their spelling. The Host can bind a finite served identity and route explicitly. Regex, provider fallback and unknown identifiers supply no match.
+`owlagent-prices` wraps `genai-prices` 0.4.1. Its bundled dataset is available offline with
+no refresh feature. `from_json` accepts the upstream v2 provider array or a v3 artifact with
+both `units` and `providers`. The calculator selects date, daily time and context variants
+using the request-start instant and observed pricing context. It partitions inclusive totals
+with cache retention, reasoning and audio evidence. Unknown aggregate input or output or
+contradictory usage declines pricing. Estimates use USD and round half-even to 12 decimal
+places. The importer identifies Vertex by the `google-vertex` provider alias or by the
+`google` provider with a `google-vertex` API family. Only absent or baseline Vertex tiers
+can use Gemini Developer API rates, without forwarding the Vertex tier as a Developer API
+label. An exact whole-key `PriceOverlay` takes precedence using the original provider and
+model; an empty override masks the key.
 
-For dated prices, split at UTC midnight on each `start_date`; the last active source entry wins and the first entry is the fallback. In each window, the first active variant for each rate dimension overlays the base for its exact `service_tier`. OpenAI `fast` and `priority` share one tier and must agree where both apply. A breakpoint applies its new whole rate only above its input threshold. Imported rates are exact USD per million tokens with no rounding. A subset without a separate tariff remains included in its parent.
+With `refresh`, `PriceCache::github()` selects the raw GitHub v3 feed, a one-hour freshness
+window and a one-minute failure backoff. The Host calls refresh or explicitly runs a
+cancellable timer. Readers obtain one immutable snapshot without I/O. Concurrent due checks
+share one HTTP request. A valid same-source HTTP 304 renews freshness without changing the
+revision; a valid HTTP 200 replaces the source as a unit. Fetch, validation and disk errors
+preserve the previous snapshot and validator. A revision identifies engine and adapter
+versions, source content and Host overrides; freshness and ETags are separate metadata.
 
-These catalogs cover ordinary, non-batch generation. Variants that depend on other unavailable context (for example routing or speed) isolate affected windows or tiers. Strict import isolates unsupported cards and daily time constraints and reports diagnostics. A TTL-specific rate leaves all cache writes unpriced; only a measured zero can pass that dimension. Hosts guaranteeing token-only usage may explicitly skip recognized, separately billed non-token fees. Structural errors, invalid amounts, ambiguous keys and a source with no usable rates reject the whole update. A checked compilation budget also rejects excessive expansion across aliases, windows, tiers, bands and diagnostics.
-
-A Host explicitly schedules refresh. Each accepted source rebuilds the catalog from the bundle, the current source and whole-key Host overrides. For the same model, a missing exact alias or independently priced tier can inherit the bundled identity or card. A bundled alias to the standard rate or a bundled standard-tier mask does not override the current base; a live standard alias follows the live base and a live mask blocks fallback. A Host override replaces all routes, windows and tiers for its served key. Requests keep the catalog already pinned to their Agent or generation.
-
-The updater publishes a coherent immutable snapshot with content revisions; reads need no lock or IO. An explicit HTTPS source uses bounded identity bodies (4 MiB), a 3-second connection and 15-second request deadline, with no proxy, redirects, retries or credentials. HTTP 304 requires a conditional request using the last accepted validator for the same source. Invalid and cancelled fetches preserve the snapshot and validator.
+An optional disk path stores validated source bytes and freshness metadata in one atomic
+replacement. Missing or invalid disk data falls back to the bundle on startup. Mirrors use
+HTTPS with public-only direct DNS by default. An explicitly allowed local mirror still
+cannot reach metadata addresses. The client sends an identity body request with a 4 MiB
+response cap, a three-second connect timeout and a 15-second total timeout, without proxy,
+redirects, credentials or automatic retries.
 
 ## Context measurements
 
@@ -408,8 +432,11 @@ or checkpoint publication.
    cancellation, pending interval and cleanup issue; recover against the Host frontier.
 7. **Continuation.** Reject a suspended generation without `resume_usage`. Resume an input count
    of 80 at 110. Display 30 new tokens while the ledger retains 110. A fork cannot take over.
-8. **Pricing.** Charge an inclusive ceiling exactly once. Decline unknown tiers, missing required
-   tariffs and ambiguous overlaps. Only a measured, priced zero can yield a zero quote.
+8. **Pricing.** Apply a Host ceiling exactly once. Decline a band and reject an overlay that
+   set separate cache-write retention tariffs. Estimate mixed retention and date, daily time
+   and context variants. Distinguish Developer API tiers from Vertex traffic for the same
+   provider identity. Revalidate after one hour without revising a retained body. Advance a
+   live source between Runs and require the original revision for a suspended generation.
 9. **Telemetry.** With an explicit off override and a failing exporter, keep Run outcomes intact.
    Verify redaction at every level, balanced active counts and async children with and without
    parent span context.

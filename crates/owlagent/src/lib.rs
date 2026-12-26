@@ -55,7 +55,7 @@ mod tests {
             >();
         }
         #[cfg(feature = "prices")]
-        same::<owlagent_prices::CompileOptions, super::prices::CompileOptions>();
+        same::<owlagent_prices::GenAiPricesCatalog, super::prices::GenAiPricesCatalog>();
         #[cfg(feature = "mem0")]
         same::<
             owlagent_storage::memory::mem0::Mem0RecordStore,
@@ -98,15 +98,17 @@ mod tests {
     #[cfg(feature = "prices")]
     #[test]
     fn prices_use_the_core_catalog() {
-        let _: std::sync::Arc<super::core::PricingCatalog> = super::prices::bundled();
+        let _: std::sync::Arc<dyn super::core::CostCatalog> = super::prices::bundled();
     }
 
     #[cfg(feature = "prices-refresh")]
-    #[test]
-    fn prices_refresh_exposes_a_host_owned_updater() {
-        let updater =
-            super::prices::PriceUpdater::new(super::prices::CompileOptions::default()).unwrap();
-        assert_ne!(updater.handle().snapshot().catalog.rules(), []);
+    #[tokio::test]
+    async fn prices_refresh_exposes_a_host_owned_cache() {
+        let cache = super::prices::PriceCache::github().open().await.unwrap();
+        assert_eq!(
+            cache.handle().current().source_kind,
+            super::prices::PriceSourceKind::Bundled
+        );
     }
 
     #[cfg(feature = "oauth")]

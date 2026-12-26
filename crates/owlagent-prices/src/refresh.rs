@@ -1,220 +1,229 @@
+mod disk;
 mod http;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use arc_swap::ArcSwap;
-use owlagent_core::{
-    DimensionTariff, NonNegativeDecimal, PricingCatalog, PricingRuleFamily, PricingTier,
-    ServiceTier,
+use owlagent_core::{CostCatalog, CostCatalogSource};
+use tokio::{
+    sync::{Mutex, watch},
+    task::spawn_blocking,
+    time::Instant,
 };
-use owlagent_core::{ProviderOrigin, UsageCounter};
-use time::UtcOffset;
+use tokio_util::sync::CancellationToken;
 
-use crate::{
-    BUNDLED, CompileError, CompileOptions, DataFormat, Diagnostic, PriceKey,
-    budget::Budget,
-    catalog::{self, Card, Entries, Entry, is_base_label},
-    compile::{self, Compiled, valid_date},
-    valid_label,
-};
-
+use crate::{GenAiPricesCatalog, PriceOverlay, VersionedOverlay, bundled, from_json};
 use http::{Fetch, Validator};
 pub use http::{HttpPriceSource, RefreshError};
 
-/// An immutable catalog and the content revisions of its contributing layers.
+pub const DEFAULT_REFRESH_TTL: Duration = Duration::from_secs(3600);
+pub const DEFAULT_ERROR_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PriceSourceKind {
+    Bundled,
+    Disk,
+    Remote,
+}
+
+/// One immutable calculator and its content-only revision.
 #[derive(Debug)]
 pub struct PricingSnapshot {
-    pub catalog: Arc<PricingCatalog>,
+    pub catalog: Arc<GenAiPricesCatalog>,
     pub revision: String,
-    pub source_revision: Option<String>,
-    pub overlay_revision: String,
+    pub source_kind: PriceSourceKind,
 }
 
-/// Cloneable, read-only access to the most recently published snapshot.
+impl PricingSnapshot {
+    fn new(catalog: Arc<GenAiPricesCatalog>, source_kind: PriceSourceKind) -> Arc<Self> {
+        Arc::new(Self {
+            revision: catalog.revision().to_owned(),
+            catalog,
+            source_kind,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct State {
+    snapshot: Arc<PricingSnapshot>,
+    validator: Option<Validator>,
+    disk_body: Option<Arc<[u8]>>,
+    // Monotonic in this process; last successful check is also persisted as wall time.
+    checked_at: Option<Instant>,
+    retry_after: Option<Instant>,
+    attempt: u64,
+    last_error: Option<RefreshError>,
+}
+
+/// Cloneable read-only access to the current snapshot, without I/O.
 #[derive(Clone)]
-pub struct PriceHandle(Arc<ArcSwap<PricingSnapshot>>);
+pub struct PriceHandle(Arc<ArcSwap<State>>);
+
+impl std::fmt::Debug for PriceHandle {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("PriceHandle")
+            .field("revision", &self.current().revision)
+            .finish()
+    }
+}
 
 impl PriceHandle {
-    /// Read one coherent snapshot without locks or IO.
     #[must_use]
-    pub fn snapshot(&self) -> Arc<PricingSnapshot> {
-        self.0.load_full()
+    pub fn current(&self) -> Arc<PricingSnapshot> {
+        Arc::clone(&self.0.load().snapshot)
+    }
+
+    #[must_use]
+    pub fn current_catalog(&self) -> Arc<dyn CostCatalog> {
+        self.current().catalog.clone()
     }
 }
 
-/// Host-authored replacement cards keyed by exact served provider/model.
-#[derive(Clone, Debug, Default)]
-pub struct PriceOverlay(BTreeMap<PriceKey, Vec<PricingRuleFamily>>);
-
-impl PriceOverlay {
-    /// Replace the whole key, across all routes, windows and tiers. An empty replacement masks
-    /// the key entirely; an omitted tier does not inherit lower-priority rates.
-    ///
-    /// # Errors
-    /// Rejects invalid matchers, time windows, and ambiguous tiers or bands.
-    pub fn set(
-        &mut self,
-        key: PriceKey,
-        mut rules: Vec<PricingRuleFamily>,
-    ) -> Result<(), CompileError> {
-        if !key.valid() {
-            return Err(CompileError::Malformed("invalid overlay key"));
-        }
-        for rule in &mut rules {
-            normalize_rule(&key, rule)?;
-        }
-        rules.sort_by(|a, b| {
-            a.effective_from.cmp(&b.effective_from).then_with(|| {
-                a.matcher
-                    .route
-                    .as_ref()
-                    .map(route_order)
-                    .cmp(&b.matcher.route.as_ref().map(route_order))
-            })
-        });
-        for (index, earlier) in rules.iter().enumerate() {
-            for later in rules[index + 1..].iter().take_while(|later| {
-                earlier
-                    .effective_until
-                    .is_none_or(|end| later.effective_from < end)
-            }) {
-                let (a, b) = (&earlier.matcher.route, &later.matcher.route);
-                if a.is_none() || b.is_none() || a == b {
-                    return Err(CompileError::Malformed(
-                        "overlapping overlay windows on the same route",
-                    ));
-                }
-            }
-        }
-        self.0.insert(key, rules);
-        Ok(())
-    }
-
-    /// Remove the override so the lower-priority layers can supply this key again.
-    pub fn clear(&mut self, key: &PriceKey) {
-        self.0.remove(key);
+impl CostCatalogSource for PriceHandle {
+    fn current_catalog(&self) -> Arc<dyn CostCatalog> {
+        self.current_catalog()
     }
 }
 
-fn route_order(route: &ProviderOrigin) -> [Option<&str>; 6] {
-    [
-        Some(&route.adapter),
-        Some(&route.api_family),
-        Some(&route.endpoint_or_deployment),
-        route.account.as_deref(),
-        route.model.as_deref(),
-        route.session.as_deref(),
-    ]
-}
-
-fn normalize_rule(key: &PriceKey, rule: &mut PricingRuleFamily) -> Result<(), CompileError> {
-    if rule.matcher.provider.as_ref() != Some(&key.provider)
-        || rule.matcher.model.as_ref() != Some(&key.model)
-        || rule
-            .matcher
-            .route
-            .as_ref()
-            .is_some_and(|route| !route.is_compatible_with(route))
-    {
-        return Err(CompileError::Malformed(
-            "overlay rule must match its exact key and a valid route",
-        ));
-    }
-    let utc = |instant: time::OffsetDateTime| {
-        instant
-            .checked_to_offset(UtcOffset::UTC)
-            .ok_or(CompileError::Malformed("invalid overlay interval"))
-    };
-    rule.effective_from = utc(rule.effective_from)?;
-    rule.effective_until = rule.effective_until.map(utc).transpose()?;
-    if !valid_date(rule.effective_from)
-        || rule
-            .effective_until
-            .is_some_and(|end| !valid_date(end) || end <= rule.effective_from)
-    {
-        return Err(CompileError::Malformed("invalid overlay interval"));
-    }
-    let mut seen: BTreeMap<_, PricingTier> = BTreeMap::new();
-    let mut spellings = BTreeSet::new();
-    for mut tier in std::mem::take(&mut rule.tiers) {
-        let served = tier.service_tier.as_ref().map(ServiceTier::as_str);
-        if served.is_some_and(|label| !valid_label(label)) {
-            return Err(CompileError::Malformed("invalid overlay tier"));
-        }
-        if !spellings.insert(served.map(str::to_owned)) {
-            return Err(CompileError::Malformed("ambiguous overlay tier"));
-        }
-        let canonical = match (key.provider.as_str(), served) {
-            ("openai", Some("fast")) => Some("priority"),
-            _ => served,
-        }
-        .map(str::to_owned);
-        tier.service_tier = canonical.as_ref().map(ServiceTier::new);
-        tier.bands
-            .sort_by_key(|band| (band.max_input_tokens.is_none(), band.max_input_tokens));
-        if tier
-            .bands
-            .windows(2)
-            .any(|pair| pair[0].max_input_tokens == pair[1].max_input_tokens)
-        {
-            return Err(CompileError::Malformed("ambiguous overlay band ceiling"));
-        }
-        for band in &mut tier.bands {
-            if !valid_label(&band.rule_id) {
-                return Err(CompileError::Malformed("invalid overlay rule ID"));
-            }
-            for tariff in band.tariffs.values_mut() {
-                if let DimensionTariff::Rate(amount) = tariff {
-                    *amount = NonNegativeDecimal::new(amount.as_decimal().normalize())
-                        .expect("normalizing preserves nonnegative rates");
-                }
-            }
-        }
-        match seen.entry(canonical) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(tier);
-            }
-            std::collections::btree_map::Entry::Occupied(slot) if slot.get() == &tier => (),
-            std::collections::btree_map::Entry::Occupied(_) => {
-                return Err(CompileError::ConflictingOpenAiTiers);
-            }
-        }
-    }
-    rule.tiers = seen.into_values().collect();
-    Ok(())
-}
-
-/// Single-writer pricing state. The Host decides when to refresh and when to use the new catalog.
-pub struct PriceUpdater {
-    options: CompileOptions,
-    bundled: Compiled,
-    live: Option<Compiled>,
-    overlay: PriceOverlay,
-    validator: Option<Validator>,
+/// Optional HTTP refresh for an initially offline-capable calculator. No tasks start implicitly.
+#[derive(Clone, Debug)]
+pub struct PriceCache {
+    owner: Arc<Owner>,
     handle: PriceHandle,
 }
 
-impl PriceUpdater {
-    /// Start from the offline snapshot, with no tasks or network requests.
+#[derive(Debug)]
+struct Owner {
+    source: Arc<HttpPriceSource>,
+    ttl: Duration,
+    error_backoff: Duration,
+    disk: Option<PathBuf>,
+    disk_load_error: Option<RefreshError>,
+    refresh: Arc<Mutex<()>>,
+    freshness: watch::Sender<()>,
+}
+
+/// Select the source, freshness policy, optional disk cache and exact Host overrides.
+#[derive(Debug)]
+pub struct PriceCacheBuilder {
+    source: Option<HttpPriceSource>,
+    ttl: Duration,
+    error_backoff: Duration,
+    disk: Option<PathBuf>,
+    overlay: PriceOverlay,
+}
+
+impl PriceCacheBuilder {
+    #[must_use]
+    pub fn source(mut self, source: HttpPriceSource) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    #[must_use]
+    pub fn ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    #[must_use]
+    pub fn error_backoff(mut self, duration: Duration) -> Self {
+        self.error_backoff = duration;
+        self
+    }
+
+    /// Persist metadata and the original validated body at this file path. The parent must exist.
+    #[must_use]
+    pub fn disk(mut self, path: PathBuf) -> Self {
+        self.disk = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn overlay(mut self, overlay: PriceOverlay) -> Self {
+        self.overlay = overlay;
+        self
+    }
+
+    /// Open without HTTP access. A missing or invalid disk cache falls back to the bundle.
     ///
     /// # Errors
-    /// Rejects invalid or ambiguous served bindings, or bindings that exceed the catalog budget.
-    pub fn new(options: CompileOptions) -> Result<Self, CompileError> {
-        let mut budget = Budget::default();
-        let bundled = compile::source(BUNDLED, DataFormat::V2, &options, &mut budget)?;
-        let overlay = PriceOverlay::default();
-        let snapshot = snapshot(&bundled.entries, None, &overlay, None, &mut budget)?;
-        Ok(Self {
-            options,
-            bundled,
-            live: None,
-            overlay,
+    /// Rejects invalid refresh timing or failure to initialize the default HTTP client.
+    pub async fn open(self) -> Result<PriceCache, RefreshError> {
+        let now = Instant::now();
+        if [self.ttl, self.error_backoff]
+            .into_iter()
+            .any(|limit| limit.is_zero() || now.checked_add(limit).is_none())
+        {
+            return Err(RefreshError::InvalidTiming);
+        }
+        let source = Arc::new(self.source.map_or_else(HttpPriceSource::upstream, Ok)?);
+        let overlay = VersionedOverlay::new(self.overlay);
+        let mut disk_load_error = None;
+        let mut state = None;
+        if let Some(path) = &self.disk {
+            let path = path.clone();
+            let source = Arc::clone(&source);
+            let overlay = Arc::clone(&overlay);
+            match spawn_blocking(move || disk::load(&path, &source, overlay)).await {
+                Ok(Ok(loaded)) => state = Some(loaded),
+                Ok(Err(error)) => disk_load_error = Some(error),
+                Err(_) => disk_load_error = Some(RefreshError::BlockingTask),
+            }
+        }
+        let state = state.unwrap_or_else(|| State {
+            snapshot: PricingSnapshot::new(
+                bundled().replace_overlay(overlay),
+                PriceSourceKind::Bundled,
+            ),
             validator: None,
-            handle: PriceHandle(Arc::new(ArcSwap::from_pointee(snapshot))),
+            disk_body: None,
+            checked_at: None,
+            retry_after: None,
+            attempt: 0,
+            last_error: None,
+        });
+        Ok(PriceCache {
+            owner: Arc::new(Owner {
+                source,
+                ttl: self.ttl,
+                error_backoff: self.error_backoff,
+                disk: self.disk,
+                disk_load_error,
+                refresh: Arc::new(Mutex::new(())),
+                freshness: watch::channel(()).0,
+            }),
+            handle: PriceHandle(Arc::new(ArcSwap::from_pointee(state))),
         })
+    }
+}
+
+impl PriceCache {
+    /// Use the public raw GitHub v3 feed, one-hour freshness, and one-minute failure backoff.
+    #[must_use]
+    pub fn github() -> PriceCacheBuilder {
+        PriceCacheBuilder {
+            source: None,
+            ttl: DEFAULT_REFRESH_TTL,
+            error_backoff: DEFAULT_ERROR_BACKOFF,
+            disk: None,
+            overlay: PriceOverlay::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Arc<PricingSnapshot> {
+        self.handle.current()
+    }
+
+    #[must_use]
+    pub fn current_catalog(&self) -> Arc<dyn CostCatalog> {
+        self.handle.current_catalog()
     }
 
     #[must_use]
@@ -222,230 +231,209 @@ impl PriceUpdater {
         self.handle.clone()
     }
 
+    /// Diagnostic for a disk cache that could not be used when opening this instance.
     #[must_use]
-    pub fn snapshot(&self) -> Arc<PricingSnapshot> {
-        self.handle.snapshot()
+    pub fn disk_load_error(&self) -> Option<&RefreshError> {
+        self.owner.disk_load_error.as_ref()
     }
 
-    /// Diagnostics for the last accepted source, or the bundled feed before the first update.
-    #[must_use]
-    pub fn source_diagnostics(&self) -> &[Diagnostic] {
-        &self.live.as_ref().unwrap_or(&self.bundled).diagnostics
-    }
-
-    /// Replace the Host overlay and publish the resulting snapshot without IO.
-    pub fn set_overlay(&mut self, overlay: PriceOverlay) -> Arc<PricingSnapshot> {
-        let current = self.snapshot();
-        let next = self.snapshot_with_overlay(&overlay, &current);
-        self.overlay = overlay;
-        self.publish(current, next)
-    }
-
-    /// Install supplied source bytes without HTTP. A successful manual install clears the HTTP
-    /// validator because the representation no longer corresponds to that response.
+    /// Attempt a refresh only after freshness and failure backoff expire.
     ///
     /// # Errors
-    /// Invalid input leaves both the previous snapshot and validator untouched.
-    pub fn apply_source(
-        &mut self,
-        bytes: &[u8],
-        format: DataFormat,
-    ) -> Result<Arc<PricingSnapshot>, CompileError> {
-        self.install(bytes, format, None)
+    /// A failed attempt leaves the last good snapshot and its validator intact.
+    pub async fn refresh_if_due(&self) -> Result<Arc<PricingSnapshot>, RefreshError> {
+        self.refresh(false).await
     }
 
-    /// Request an update using the last successful validator for this URL and format.
-    /// Dropping a pending future leaves the previous snapshot and validator in place.
+    /// Revalidate now, bypassing freshness and failure backoff. Concurrent refreshes coalesce.
     ///
     /// # Errors
-    /// Transport failures, unsupported responses and invalid input preserve the prior state.
-    pub async fn refresh(
-        &mut self,
-        source: &HttpPriceSource,
+    /// A failed attempt leaves the last good snapshot and its validator intact.
+    pub async fn force_refresh(&self) -> Result<Arc<PricingSnapshot>, RefreshError> {
+        self.refresh(true).await
+    }
+
+    /// Try a due refresh, always returning the last good catalog (initially the offline bundle).
+    pub async fn catalog_or_fallback(&self) -> Arc<dyn CostCatalog> {
+        let _ = self.refresh_if_due().await;
+        self.current_catalog()
+    }
+
+    /// Publish new Host overrides atomically, without network or disk access.
+    #[must_use]
+    pub fn set_overlay(&self, overlay: PriceOverlay) -> Arc<PricingSnapshot> {
+        let overlay = VersionedOverlay::new(overlay);
+        let state = &self.handle.0;
+        loop {
+            let current = state.load_full();
+            if current.snapshot.catalog.overlay.revision == overlay.revision {
+                return Arc::clone(&current.snapshot);
+            }
+            let snapshot = PricingSnapshot::new(
+                current
+                    .snapshot
+                    .catalog
+                    .replace_overlay(Arc::clone(&overlay)),
+                current.snapshot.source_kind,
+            );
+            let next = Arc::new(State {
+                snapshot: Arc::clone(&snapshot),
+                ..(*current).clone()
+            });
+            if Arc::ptr_eq(&state.compare_and_swap(&current, next), &current) {
+                return snapshot;
+            }
+        }
+    }
+
+    /// Run the optional scheduler on the Host's executor until cancelled.
+    pub async fn run_until(&self, cancel: CancellationToken) {
+        let mut freshness = self.owner.freshness.subscribe();
+        loop {
+            freshness.borrow_and_update();
+            let wake = {
+                let state = self.handle.0.load();
+                self.next_check(&state)
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                _ = freshness.changed() => continue,
+                () = async { if let Some(when) = wake { tokio::time::sleep_until(when).await; } } => (),
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                _ = self.refresh_if_due() => (),
+            }
+        }
+    }
+
+    fn next_check(&self, state: &State) -> Option<Instant> {
+        state
+            .checked_at
+            .and_then(|when| when.checked_add(self.owner.ttl))
+            .max(state.retry_after)
+    }
+
+    fn fresh(&self, state: &State) -> bool {
+        self.next_check(state)
+            .is_some_and(|when| Instant::now() < when)
+    }
+
+    async fn refresh(&self, force: bool) -> Result<Arc<PricingSnapshot>, RefreshError> {
+        let attempt = {
+            let state = self.handle.0.load();
+            if !force && self.fresh(&state) {
+                return Ok(Arc::clone(&state.snapshot));
+            }
+            state.attempt
+        };
+        let guard = Arc::clone(&self.owner.refresh).lock_owned().await;
+        let previous = self.handle.0.load_full();
+        if previous.attempt != attempt {
+            return previous
+                .last_error
+                .clone()
+                .map_or_else(|| Ok(Arc::clone(&previous.snapshot)), Err);
+        }
+        if !force && self.fresh(&previous) {
+            return Ok(Arc::clone(&previous.snapshot));
+        }
+        let fetched = match self.owner.source.fetch(previous.validator.as_ref()).await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                self.record_error(&error);
+                return Err(error);
+            }
+        };
+        let cache = self.clone();
+        // Finish a validated disk rename and the in-memory publication under the same writer
+        // lease, even if the awaiting caller is dropped while this blocking task runs.
+        spawn_blocking(move || {
+            let _guard = guard;
+            let result = cache.accept(fetched, &previous);
+            if let Err(error) = &result {
+                cache.record_error(error);
+            }
+            result
+        })
+        .await
+        .map_err(|_| RefreshError::BlockingTask)?
+    }
+
+    fn accept(
+        &self,
+        fetched: Fetch,
+        previous: &State,
     ) -> Result<Arc<PricingSnapshot>, RefreshError> {
-        match source.fetch(self.validator.as_ref()).await? {
-            Fetch::Unchanged => Ok(self.snapshot()),
+        let (loaded, body, validator) = match fetched {
+            Fetch::Unchanged => (None, previous.disk_body.clone(), previous.validator.clone()),
             Fetch::Body { bytes, validator } => {
-                Ok(self.install(&bytes, source.format(), validator)?)
+                let loaded = from_json(&bytes)?;
+                (
+                    Some(loaded),
+                    self.owner.disk.as_ref().map(|_| Arc::<[u8]>::from(bytes)),
+                    validator,
+                )
             }
+        };
+        let revision = loaded
+            .as_ref()
+            .map_or(&previous.snapshot.catalog.source_revision, |catalog| {
+                &catalog.source_revision
+            });
+        if let (Some(path), Some(body)) = (&self.owner.disk, &body) {
+            disk::save(
+                path,
+                &self.owner.source,
+                body,
+                revision,
+                validator.as_ref(),
+                SystemTime::now(),
+            )?;
         }
+        let now = Instant::now();
+        self.handle.0.rcu(|state| {
+            let snapshot = loaded.as_ref().map_or_else(
+                || Arc::clone(&state.snapshot),
+                |catalog| {
+                    PricingSnapshot::new(
+                        catalog.replace_overlay(Arc::clone(&state.snapshot.catalog.overlay)),
+                        PriceSourceKind::Remote,
+                    )
+                },
+            );
+            State {
+                snapshot,
+                validator: validator.clone(),
+                disk_body: body.clone(),
+                checked_at: Some(now),
+                retry_after: None,
+                attempt: state.attempt.wrapping_add(1),
+                last_error: None,
+            }
+        });
+        self.owner.freshness.send_replace(());
+        Ok(self.current())
     }
 
-    fn install(
-        &mut self,
-        bytes: &[u8],
-        format: DataFormat,
-        validator: Option<Validator>,
-    ) -> Result<Arc<PricingSnapshot>, CompileError> {
-        let mut budget = Budget::default();
-        let live = compile::source(bytes, format, &self.options, &mut budget)?;
-        let current = self.snapshot();
-        let next = snapshot(
-            &self.bundled.entries,
-            Some(&live.entries),
-            &self.overlay,
-            Some(&current),
-            &mut budget,
-        )?;
-        self.live = Some(live);
-        self.validator = validator;
-        Ok(self.publish(current, next))
-    }
-
-    fn snapshot_with_overlay(
-        &self,
-        overlay: &PriceOverlay,
-        current: &PricingSnapshot,
-    ) -> PricingSnapshot {
-        snapshot(
-            &self.bundled.entries,
-            self.live.as_ref().map(|source| &source.entries),
-            overlay,
-            Some(current),
-            &mut Budget::default(),
-        )
-        .expect("accepted imports fit the catalog budget with or without Host overrides")
-    }
-
-    fn publish(
-        &self,
-        current: Arc<PricingSnapshot>,
-        next: PricingSnapshot,
-    ) -> Arc<PricingSnapshot> {
-        if current.revision == next.revision
-            && current.source_revision == next.source_revision
-            && current.overlay_revision == next.overlay_revision
-        {
-            return current;
-        }
-        let snapshot = Arc::new(next);
-        self.handle.0.store(Arc::clone(&snapshot));
-        snapshot
+    fn record_error(&self, error: &RefreshError) {
+        let retry_after = Instant::now().checked_add(self.owner.error_backoff);
+        self.handle.0.rcu(|state| State {
+            retry_after,
+            last_error: Some(error.clone()),
+            attempt: state.attempt.wrapping_add(1),
+            ..(**state).clone()
+        });
+        self.owner.freshness.send_replace(());
     }
 }
 
-fn snapshot(
-    bundled: &Entries,
-    live: Option<&Entries>,
-    overlay: &PriceOverlay,
-    previous: Option<&PricingSnapshot>,
-    budget: &mut Budget,
-) -> Result<PricingSnapshot, CompileError> {
-    for (key, entry) in &bundled.0 {
-        entry.charge_identity(key, budget)?;
+impl CostCatalogSource for PriceCache {
+    fn current_catalog(&self) -> Arc<dyn CostCatalog> {
+        self.current_catalog()
     }
-    let mut merged = Entries(bundled.0.clone());
-    if let Some(live) = live {
-        for (key, entry) in &live.0 {
-            entry.charge_identity(key, budget)?;
-            let updated =
-                if let Some(prior) = bundled.0.get(key).filter(|prior| {
-                    prior.canonical == entry.canonical && prior.route == entry.route
-                }) {
-                    merge_entry(prior, entry, budget)?
-                } else {
-                    entry.clone()
-                };
-            merged.0.insert(key.clone(), updated);
-        }
-        for (key, prior) in &bundled.0 {
-            // Preserve a missing alias's identity, but use the current canonical rates and masks
-            // if that same upstream model still exists. Never graft rates across reassigned IDs.
-            if !live.0.contains_key(key)
-                && let Some(entry) = live.0.get(&prior.canonical)
-                && prior.canonical == entry.canonical
-                && prior.route == entry.route
-            {
-                budget.key(key)?;
-                merged
-                    .0
-                    .insert(key.clone(), merge_entry(prior, entry, budget)?);
-            }
-        }
-    }
-    let mut rules = merged.rules(budget, |key| !overlay.0.contains_key(key))?;
-    rules.extend(overlay.0.values().flatten().cloned());
-    let catalog = catalog::catalog(rules);
-    let revision = catalog.revision().to_owned();
-    let catalog = if let Some(current) = previous.filter(|current| current.revision == revision) {
-        Arc::clone(&current.catalog)
-    } else {
-        Arc::new(catalog)
-    };
-    Ok(PricingSnapshot {
-        catalog,
-        revision,
-        source_revision: live.map(Entries::revision),
-        overlay_revision: catalog::revision(&overlay.0.iter().collect::<Vec<_>>()),
-    })
-}
-
-fn merge_entry(bundled: &Entry, live: &Entry, budget: &mut Budget) -> Result<Entry, CompileError> {
-    budget.charge(bundled.windows.len(), 1)?;
-    budget.charge(live.windows.len(), 1)?;
-    let starts: BTreeSet<_> = bundled
-        .windows
-        .iter()
-        .chain(&*live.windows)
-        .map(|window| window.from)
-        .collect();
-    let mut windows = Vec::new();
-    let (mut prior, mut current) = (0, 0);
-    for from in starts {
-        while bundled
-            .windows
-            .get(prior + 1)
-            .is_some_and(|next| next.from <= from)
-        {
-            prior += 1;
-        }
-        while live
-            .windows
-            .get(current + 1)
-            .is_some_and(|next| next.from <= from)
-        {
-            current += 1;
-        }
-        live.windows[current].charge_clone(budget)?;
-        let mut window = live.windows[current].clone();
-        window.from = from;
-        if !window.blocked {
-            let masks_cache_write = window
-                .cards
-                .get(&None)
-                .and_then(Card::bands)
-                .and_then(|bands| bands.first())
-                .is_some_and(|band| {
-                    band.tariffs.get(&UsageCounter::CacheWrite) == Some(&DimensionTariff::Unpriced)
-                });
-            for (tier, card) in &bundled.windows[prior].cards {
-                if window.cards.contains_key(tier)
-                    || (tier.as_deref().is_some_and(is_base_label)
-                        && !matches!(card, Card::Rates(_)))
-                {
-                    continue;
-                }
-                // A bundled standard alias or mask says nothing about the new base. Keep
-                // independent rates, and let an explicit live alias/mask take precedence.
-                card.charge_clone(tier.as_deref(), budget)?;
-                let mut inherited = card.clone();
-                if masks_cache_write && let Card::Rates(bands) = &mut inherited {
-                    for band in bands {
-                        band.tariffs.remove(&UsageCounter::CacheWriteAudio);
-                        band.tariffs
-                            .insert(UsageCounter::CacheWrite, DimensionTariff::Unpriced);
-                    }
-                }
-                window.cards.insert(tier.clone(), inherited);
-            }
-        }
-        window.append(&mut windows);
-    }
-    Ok(Entry {
-        canonical: live.canonical.clone(),
-        route: live.route.clone(),
-        windows: windows.into(),
-    })
 }
 
 #[cfg(test)]

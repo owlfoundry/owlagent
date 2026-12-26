@@ -349,7 +349,7 @@ impl RunDriver {
                 .configuration
                 .limits()
                 .budget
-                .exhausted(self.recovery.lock().totals());
+                .exhausted(&self.recovery.lock().totals());
             let suppressed = state.stopped.is_some()
                 || (result.is_ok() && self.steering.close_or_continue(may_continue));
             let reply = match result {

@@ -414,7 +414,13 @@ impl Decoder for GoogleDecoder {
         let update = Metadata {
             served_id: value["modelVersion"].as_str().map(str::to_owned),
             provider_response_id: response_id.map(str::to_owned),
-            service_tier: tier,
+            price_context: super::super::generate::price_context(
+                tier.as_ref().map(ServiceTier::as_str),
+                raw["speed"].as_str().or_else(|| value["speed"].as_str()),
+                raw["processing"]
+                    .as_str()
+                    .or_else(|| value["processing"].as_str()),
+            ),
         };
         metadata(
             events,

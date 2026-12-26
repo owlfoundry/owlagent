@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use owlagent_core::{
-    ModalityUsage, RawUsageReport, SafeFailure, ServiceTier, SubsetInclusion, Usage, UsageCounter,
+    ModalityUsage, RawUsageReport, SafeFailure, SubsetInclusion, Usage, UsageCounter,
     UsageUpdateMode,
 };
 use serde_json::Value;
@@ -84,7 +84,11 @@ impl EventState {
         let update = Metadata {
             served_id: optional_str(value, "model")?.map(str::to_owned),
             provider_response_id: id.map(str::to_owned),
-            service_tier: optional_str(value, "service_tier")?.map(ServiceTier::new),
+            price_context: super::super::generate::price_context(
+                optional_str(value, "service_tier")?,
+                value["speed"].as_str(),
+                value["processing"].as_str(),
+            ),
         };
         let usage = if value["usage"].is_null() {
             None

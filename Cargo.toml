@@ -24,6 +24,7 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 bytes = "1"
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+genai-prices = "0.4.1"
 hex = "0.4"
 insta = { version = "1", default-features = false, features = ["json", "redactions"] }
 iso_currency = "0.7"

@@ -271,7 +271,7 @@ fn cost_and_output_slots_reject_absence_and_conflicts() {
     let input: ModelCostInput = serde_json::from_value(json!({
         "selected_model_id": "alias", "provider": "provider", "model": "model", "origin": TestModel::new().profile().route.origin,
         "request_start": "2000-01-01T00:00:00Z", "response_at": "2000-01-01T00:00:01Z",
-        "usage": {}, "service_tier": null
+        "usage": {}, "price_context": {}
     })).unwrap();
     let catalog = Arc::new(PricingCatalog::new("pinned".into(), vec![]));
     let agent = builder()

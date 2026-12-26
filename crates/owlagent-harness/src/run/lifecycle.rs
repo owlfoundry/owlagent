@@ -163,6 +163,10 @@ impl BindPlan {
     ) -> Result<Self, SafeFailure> {
         let core = &definition.0;
         bindings.identity.validate()?;
+        let cost_override = bindings
+            .cost_catalog
+            .take()
+            .map(crate::composition::ModelCostPolicy::Catalog);
         let configuration = RunConfiguration::resolve(
             &core.limits,
             &core.models,
@@ -170,7 +174,7 @@ impl BindPlan {
             bindings.parent,
             overrides,
             bindings.model.default_selector(),
-            &core.cost,
+            cost_override.as_ref().unwrap_or(&core.cost),
         )?;
         bindings
             .checkpoint

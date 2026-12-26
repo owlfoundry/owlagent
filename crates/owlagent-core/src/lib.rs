@@ -34,10 +34,11 @@ pub use message::{
 };
 pub use network::{AddressDenied, PrivateNetworkAccess};
 pub use pricing::{
-    CurrencyCode, CurrencyCodeError, DecimalValueError, DimensionTariff, ModelCostInput,
-    ModelCostQuote, NonNegativeDecimal, PricingBand, PricingCatalog, PricingDecline,
-    PricingMatcher, PricingProvenance, PricingRuleFamily, PricingTier, RoundingMode,
-    RoundingPolicy, RoundingPrecisionError, RoundingStage, ServiceTier, evaluate_cost,
+    CostCatalog, CostCatalogSource, CurrencyCode, CurrencyCodeError, DecimalValueError,
+    DimensionTariff, ModelCostInput, ModelCostQuote, NonNegativeDecimal, PriceContext,
+    PriceContextError, PricingBand, PricingCatalog, PricingDecline, PricingMatcher,
+    PricingProvenance, PricingRuleFamily, PricingTier, RoundingMode, RoundingPolicy,
+    RoundingPrecisionError, RoundingStage, ServiceTier, evaluate_cost, evaluate_cost_rules,
 };
 pub use usage::{
     ContextBreakdown, ContextCounts, ContextGroup, ContextMeasurementError,

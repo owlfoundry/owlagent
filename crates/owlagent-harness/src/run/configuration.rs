@@ -24,7 +24,7 @@ impl BudgetLimits {
         self.total_tokens = earlier(self.total_tokens, other.total_tokens);
     }
 
-    pub(crate) fn exhausted(&self, usage: BudgetUsage) -> bool {
+    pub(crate) fn exhausted(&self, usage: &BudgetUsage) -> bool {
         fn exhausted(limit: Option<u64>, used: Option<u64>) -> bool {
             limit.is_some_and(|limit| used.is_none_or(|used| used >= limit))
         }
@@ -39,7 +39,7 @@ impl BudgetLimits {
             || exhausted(self.total_tokens, total)
     }
 
-    pub(crate) fn exceeded(&self, usage: BudgetUsage) -> bool {
+    pub(crate) fn exceeded(&self, usage: &BudgetUsage) -> bool {
         fn exceeded(limit: Option<u64>, used: Option<u64>) -> bool {
             limit.is_some_and(|limit| used.is_none_or(|used| used > limit))
         }
@@ -309,7 +309,7 @@ impl RunConfiguration {
                 .cost
                 .clone()
         } else {
-            cost.clone()
+            cost.freeze()
         };
         Ok(Self {
             model,

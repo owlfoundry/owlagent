@@ -44,11 +44,11 @@ async fn response(session: &mut RealtimeSession) -> (Option<LiveCall>, Vec<Value
             RealtimeEvent::TextDelta { text, .. } => events.push(json!({"text_delta":text})),
             RealtimeEvent::TextDone { text, .. } => events.push(json!({"text":text})),
             RealtimeEvent::Usage { usage, .. } => {
-                events.push(json!({"usage":counts(usage.counts)}));
+                events.push(json!({"usage":counts(&usage.counts)}));
             }
             RealtimeEvent::ResponseDone(outcome) => {
                 assert_eq!(outcome.end, ResponseEnd::Completed);
-                events.push(json!({"completed":true,"dispatch":outcome.evidence.dispatch,"usage":counts(outcome.evidence.usage.usage.counts)}));
+                events.push(json!({"completed":true,"dispatch":outcome.evidence.dispatch,"usage":counts(&outcome.evidence.usage.usage.counts)}));
                 return (tool, events);
             }
             _ => panic!("unexpected live event"),

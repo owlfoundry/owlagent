@@ -1,6 +1,6 @@
 ---
 title: 用量核算与模型价格版本固定
-description: 查看真实用量、应用内置费率，并显式刷新或覆盖价格目录。
+description: 查看真实用量、用内置费率估算费用，并显式刷新或覆盖价格目录。
 ---
 
 # 用量与计价
@@ -29,26 +29,23 @@ flowchart TD
     C[固定价格目录] --> U
 ```
 
-`Some(0)` 表示测量值为零，`None` 表示未知。无法计价时没有金额。自定义费率需要跨检查点恢复时，使用 `ModelCostPolicy::VersionedCustom` 并指定稳定版本。
+`Some(0)` 表示测量值为零，`None` 表示未知。导入费率返回 `Estimated` 估价，宿主精确费率返回 `Applied`。无法计价时没有金额。自定义费率需要跨检查点恢复时，使用 `ModelCostPolicy::VersionedCustom` 并指定稳定版本。
 
 ## 由宿主定时刷新
 
-改用 `prices-refresh`，它已包含 `prices`。宿主保留同一个更新器，后续条件请求即可复用 ETag。只在计划时间调用刷新步骤：
+改用 `prices-refresh`，它已包含 `prices`。用同一个 `PriceCache` 缓存 GitHub raw v3 数据，按宿主计划调用 `refresh_if_due`。默认一小时内直接复用缓存，不发 HTTP 请求：
 
 ```rust
-use owlagent::{
-    core::PrivateNetworkAccess,
-    prices::{DEFAULT_SOURCE_URL, DataFormat, HttpPriceSource, PriceUpdater},
-};
+use std::sync::Arc;
+use owlagent::{harness::{HarnessBuilder, composition::ModelCostPolicy}, prices::PriceCache};
 
-let mut updater = PriceUpdater::new(Default::default())?;
-let source = HttpPriceSource::new_with_access(
-    DEFAULT_SOURCE_URL, DataFormat::V2, PrivateNetworkAccess::Deny,
-)?;
-let snapshot = updater.refresh(&source).await?;
-println!("{}", snapshot.revision);
+let cache = PriceCache::github().open().await?;
+let agent = HarnessBuilder::<(), String>::new("metered")
+    .cost_policy(ModelCostPolicy::Live(Arc::new(cache.handle())))
+    .build()?;
+cache.refresh_if_due().await?;
 ```
 
-刷新失败后旧快照仍可使用。新定义可采用 `snapshot.catalog.clone()`，已接纳的运行继续用原版本。访问获准的内网 HTTPS 镜像时需显式设置 `PrivateNetworkAccess::AllowLocal`，云元数据地址仍不可访问。用 `set_overlay` 应用宿主覆盖规则。
+根 Run 接纳时固定当前快照，同步子 Run 继承同一版本。若供应商暂停生成，保留当时的价格目录；缓存更新后，用 `RunBindings::with_cost_catalog` 重新绑定原目录再恢复。刷新失败时继续使用最近的有效快照。访问获准的内网 HTTPS 镜像时，用 `HttpPriceSource::new_with_access` 显式设置 `PrivateNetworkAccess::AllowLocal`；云元数据地址仍不可访问。用 `set_overlay` 配置宿主的精确费率。
 
 下一步：[追踪生成延迟](./observability)。

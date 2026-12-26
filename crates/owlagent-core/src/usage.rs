@@ -5,7 +5,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ContributionKey, LineageId, ModelCallId, ModelCostQuote, TargetOccurrence, UsageId};
+use crate::{
+    ContributionKey, LineageId, ModelCallId, ModelCostQuote, PriceContext, TargetOccurrence,
+    UsageId,
+};
 
 /// Inclusive normalized totals and independent breakdowns. Unknown and measured zero differ.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -15,6 +18,10 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     #[serde(default)]
     pub input_modalities: ModalityUsage,
@@ -75,6 +82,7 @@ usage_counters!(
     CacheReadAudio => intersections.cache_read_audio, CacheReadOther => intersections.cache_read_other,
     CacheWriteAudio => intersections.cache_write_audio, CacheWriteOther => intersections.cache_write_other,
     ReasoningAudio => intersections.reasoning_audio, ReasoningOther => intersections.reasoning_other,
+    CacheWrite5m => cache_write_5m_tokens, CacheWrite1h => cache_write_1h_tokens,
 );
 
 use UsageCounter as Counter;
@@ -107,6 +115,43 @@ pub(crate) const DIRECTIONS: [Direction; 2] = [
 ];
 
 impl Usage {
+    /// Checks inclusive directional totals, disjoint subsets and known overlaps.
+    ///
+    /// # Errors
+    /// Rejects contradictory measures and overflow, regardless of which fields a tariff prices.
+    pub fn validate_counts(&self) -> Result<(), UsageIssueKind> {
+        self.check_cache_write()?;
+        for direction in DIRECTIONS {
+            direction.check(self)?;
+        }
+        Ok(())
+    }
+
+    fn check_cache_write(&self) -> Result<(), UsageIssueKind> {
+        let ttl_sum = u128::from(self.cache_write_5m_tokens.unwrap_or_default())
+            + u128::from(self.cache_write_1h_tokens.unwrap_or_default());
+        if self
+            .cache_write_tokens
+            .is_some_and(|total| ttl_sum > u128::from(total))
+        {
+            return Err(UsageIssueKind::ConflictingCounts);
+        }
+        let ttl_sum = u64::try_from(ttl_sum).map_err(|_| UsageIssueKind::Overflow)?;
+        // A partially reported retention split still provides a lower bound for writes.
+        if self.cache_write_tokens.is_none() && ttl_sum != 0 {
+            let cells = self
+                .intersections
+                .cache_write_audio
+                .unwrap_or_default()
+                .checked_add(self.intersections.cache_write_other.unwrap_or_default())
+                .ok_or(UsageIssueKind::Overflow)?;
+            let mut bounded = *self;
+            bounded.cache_write_tokens = Some(ttl_sum.max(cells));
+            DIRECTIONS[0].check(&bounded)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn total_tokens(&self) -> Option<u64> {
         self.input_tokens?.checked_add(self.output_tokens?)
@@ -221,7 +266,14 @@ impl RequestUsage {
         }
     }
 
+    fn validate_cache_write(&mut self) {
+        if let Err(kind) = self.counts.check_cache_write() {
+            self.invalidate(Counter::Input, kind);
+        }
+    }
+
     fn validate_counts(&mut self) {
+        self.validate_cache_write();
         for direction in DIRECTIONS {
             self.validate_direction(direction);
         }
@@ -231,17 +283,27 @@ impl RequestUsage {
 impl RawUsageReport {
     #[must_use]
     pub fn normalize(&self) -> RequestUsage {
+        // Retention buckets are children of cache writes, never separate additions to input.
+        let mut raw = self.clone();
+        if raw.counts.cache_write_tokens.is_none() {
+            raw.counts.cache_write_tokens = raw
+                .counts
+                .cache_write_5m_tokens
+                .zip(raw.counts.cache_write_1h_tokens)
+                .and_then(|(short, long)| short.checked_add(long));
+        }
         let mut result = RequestUsage {
-            counts: self.counts,
+            counts: raw.counts,
             issues: Vec::new(),
         };
         for direction in DIRECTIONS {
-            match self.normalize_direction(direction) {
+            match raw.normalize_direction(direction) {
                 Ok(count) => result.counts.set(direction.total, count),
                 Err(kind) => result.invalidate(direction.total, kind),
             }
             result.validate_direction(direction);
         }
+        result.validate_cache_write();
         for issue in &mut result.issues {
             issue.evidence = Some(self.clone());
         }
@@ -578,6 +640,8 @@ pub struct ModelUsageRecord {
     pub source: ModelUsageSource,
     pub tool: Option<TargetOccurrence>,
     pub usage: RequestUsage,
+    #[serde(default, skip_serializing_if = "PriceContext::is_empty")]
+    pub price_context: PriceContext,
     pub valuation: ModelCostQuote,
     pub context: Option<ContextBreakdown>,
 }

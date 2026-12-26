@@ -318,7 +318,7 @@ impl RunDriver {
     ) -> Result<GenerationEnd, SafeFailure> {
         let continued = matches!(path, GenerationPath::ProviderContinuation(_));
         let totals = self.recovery.lock().totals();
-        if !continued && run.configuration.limits().budget.exhausted(totals) {
+        if !continued && run.configuration.limits().budget.exhausted(&totals) {
             return Err(usage_limit());
         }
         if !continued {
@@ -597,7 +597,7 @@ impl RunDriver {
             usage: model.usage_state(),
             provider_response_id: opened.provider_response_id.clone(),
             served_id: opened.served_id.clone(),
-            service_tier: opened.service_tier.clone(),
+            price_context: opened.price_context.clone(),
             native_effects: Vec::new(),
         };
         recovery.lock().pending.provisional = Some(provisional.clone());
@@ -653,9 +653,9 @@ impl RunDriver {
                         }
                         provisional.served_id = conflicting_model.clone().or(Some(id));
                     }
-                    if let Some(tier) = update.service_tier {
-                        provisional.service_tier = Some(tier);
-                    }
+                    provisional
+                        .price_context
+                        .merge_observed(update.price_context);
                     if let Some(id) = update.provider_response_id {
                         provisional.provider_response_id = Some(id);
                     }
@@ -836,6 +836,7 @@ impl RunDriver {
         let mut ledger = self.recovery.lock();
         let result = ledger.record(ModelUsageRecord {
             usage: evidence.usage.usage.clone(),
+            price_context: evidence.price_context.clone(),
             valuation,
             ..record
         });
@@ -958,6 +959,7 @@ fn new_record(
             GenerationPurpose::Realtime => None,
         },
         usage: RequestUsage::default(),
+        price_context: owlagent_core::PriceContext::default(),
         valuation: ModelCostQuote::NotReached,
         context,
     }
@@ -970,7 +972,7 @@ pub(super) fn valuation(
     request_start: OffsetDateTime,
     usage: &RequestUsage,
 ) -> ModelCostQuote {
-    let quote = run.configuration.evaluate_cost(&ModelCostInput {
+    let mut quote = run.configuration.evaluate_cost(&ModelCostInput {
         selected_model_id: Some(metadata.selected_id.clone()),
         provider: metadata.origin.adapter.clone(),
         model: model.to_owned(),
@@ -978,8 +980,26 @@ pub(super) fn valuation(
         request_start,
         response_at: OffsetDateTime::now_utc(),
         usage: usage.counts,
-        service_tier: metadata.service_tier.clone(),
+        price_context: metadata.price_context.clone(),
     });
+    // Normalization can clear a contradictory direction total. Keep the conflict distinct
+    // from a provider that simply omitted the total.
+    if let ModelCostQuote::Declined {
+        reason,
+        provenance: PricingProvenance::Catalog { .. },
+        ..
+    } = &mut quote
+        && *reason == owlagent_core::PricingDecline::UnknownCount
+        && usage.issues.iter().any(|issue| {
+            matches!(
+                issue.kind,
+                owlagent_core::UsageIssueKind::ConflictingCounts
+                    | owlagent_core::UsageIssueKind::Overflow
+            )
+        })
+    {
+        *reason = owlagent_core::PricingDecline::ConflictingUsage;
+    }
     if compact_bytes(&quote, QUOTE_BYTES).is_some() {
         quote
     } else {
@@ -1089,9 +1109,9 @@ mod tests {
 
     fn full_usage_evidence() -> RequestUsage {
         use UsageCounter::{
-            CacheRead, CacheReadAudio, CacheReadOther, CacheWrite, CacheWriteAudio,
-            CacheWriteOther, Input, InputAudio, InputOther, Output, OutputAudio, OutputOther,
-            Reasoning, ReasoningAudio, ReasoningOther,
+            CacheRead, CacheReadAudio, CacheReadOther, CacheWrite, CacheWrite1h, CacheWrite5m,
+            CacheWriteAudio, CacheWriteOther, Input, InputAudio, InputOther, Output, OutputAudio,
+            OutputOther, Reasoning, ReasoningAudio, ReasoningOther,
         };
         use UsageIssueKind::{
             ConflictingCounts, MissingExcludedCount, MissingIntersection, Overflow,
@@ -1102,6 +1122,8 @@ mod tests {
             Output,
             CacheRead,
             CacheWrite,
+            CacheWrite5m,
+            CacheWrite1h,
             Reasoning,
             InputAudio,
             InputOther,
@@ -1128,6 +1150,8 @@ mod tests {
             output_tokens: max,
             cache_read_tokens: max,
             cache_write_tokens: max,
+            cache_write_5m_tokens: max,
+            cache_write_1h_tokens: max,
             reasoning_tokens: max,
             input_modalities: owlagent_core::ModalityUsage {
                 audio_tokens: max,
@@ -1220,6 +1244,14 @@ mod tests {
             source: ModelUsageSource::Primary,
             tool: None,
             usage: full_usage_evidence(),
+            price_context: (0..owlagent_core::PriceContext::MAX_ENTRIES).fold(
+                owlagent_core::PriceContext::default(),
+                |context, i| {
+                    context
+                        .with_entry(&format!("{i:032}"), &"\\".repeat(64))
+                        .unwrap()
+                },
+            ),
             valuation: quote,
             context: Some(full_context()),
         };

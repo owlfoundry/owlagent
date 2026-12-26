@@ -10,7 +10,9 @@ use std::{
     time::Instant,
 };
 
-use owlagent_core::{ErrorKind, HistoryScope, ModelCallId, RetryHint, RunId, SafeFailure};
+use owlagent_core::{
+    CostCatalog, ErrorKind, HistoryScope, ModelCallId, RetryHint, RunId, SafeFailure,
+};
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
     GenerationBinding, Model, ModelFuture, ModelProfile, ModelRoute, ModelSelector,
@@ -223,6 +225,7 @@ pub struct RunBindings<'a> {
     pub(crate) media_url_fetcher: Option<Arc<dyn MediaUrlFetcher>>,
     pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
     pub(crate) model_call_check: Option<Arc<dyn GenerationAdmission>>,
+    pub(crate) cost_catalog: Option<Arc<dyn CostCatalog>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
@@ -294,6 +297,7 @@ impl<'a> RunBindings<'a> {
             media_url_fetcher: None,
             native_image_saver: None,
             model_call_check: None,
+            cost_catalog: None,
             compaction: None,
             request_context: None,
             model_recovery: None,
@@ -542,6 +546,14 @@ impl<'a> RunBindings<'a> {
         self
     }
 
+    /// Pin an exact snapshot for this root Run, for example to resume a retained revision.
+    /// Inline children always use their root's frozen policy.
+    #[must_use]
+    pub fn with_cost_catalog(mut self, catalog: Arc<dyn CostCatalog>) -> Self {
+        self.cost_catalog = Some(catalog);
+        self
+    }
+
     #[must_use]
     pub fn with_model_call_check(mut self, check: Arc<dyn GenerationAdmission>) -> Self {
         self.model_call_check = Some(check);
@@ -784,7 +796,7 @@ impl GenerationAdmission for GenerationGate<'_> {
                 ));
             }
             let budget = &run.configuration.limits().budget;
-            if request.limits.usage_exhausted || budget.exhausted(self.usage) {
+            if request.limits.usage_exhausted || budget.exhausted(&self.usage) {
                 let mut error = failure(
                     ErrorKind::OutputOrLimit,
                     "usage_limit_exceeded",

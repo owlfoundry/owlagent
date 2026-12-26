@@ -8,7 +8,7 @@ use reqwest::{
     header::{self, HeaderMap, HeaderValue},
 };
 
-use crate::{CompileError, DEFAULT_SOURCE_URL, DataFormat};
+use crate::{DEFAULT_SOURCE_URL, PriceError};
 
 struct MirrorResolver(PrivateNetworkAccess);
 
@@ -29,13 +29,13 @@ impl Resolve for MirrorResolver {
 pub(super) const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// Host-selected pricing mirror and its dedicated, unauthenticated client.
+#[derive(Debug)]
 pub struct HttpPriceSource {
     url: Url,
-    format: DataFormat,
     client: Client,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum RefreshError {
     #[error("pricing mirror must be an absolute HTTPS URL without userinfo, query or fragment")]
     InvalidUrl,
@@ -56,12 +56,26 @@ pub enum RefreshError {
     #[error("pricing response exceeds 4 MiB")]
     TooLarge,
     #[error(transparent)]
-    Compile(#[from] CompileError),
+    Price(#[from] PriceError),
+    #[error("pricing cache disk operation failed")]
+    Disk(#[source] Arc<io::Error>),
+    #[error("pricing cache file is invalid or belongs to a different source")]
+    InvalidDiskCache,
+    #[error("pricing cache blocking task did not finish")]
+    BlockingTask,
+    #[error("pricing cache TTL and error backoff must be positive and representable")]
+    InvalidTiming,
 }
 
+impl RefreshError {
+    pub(super) fn disk(error: io::Error) -> Self {
+        Self::Disk(Arc::new(error))
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Validator {
     url: Url,
-    format: DataFormat,
     etag: HeaderValue,
 }
 
@@ -74,12 +88,12 @@ pub(super) enum Fetch {
 }
 
 impl HttpPriceSource {
-    /// Construct a source for the published genai-prices v2 feed.
+    /// Construct a source for the published genai-prices v3 feed.
     ///
     /// # Errors
     /// Returns an error if the HTTP client cannot be initialized.
     pub fn upstream() -> Result<Self, RefreshError> {
-        Self::new(DEFAULT_SOURCE_URL, DataFormat::V2)
+        Self::new(DEFAULT_SOURCE_URL)
     }
 
     /// Construct an HTTPS mirror source. Queries are intentionally unsupported, including
@@ -87,19 +101,15 @@ impl HttpPriceSource {
     ///
     /// # Errors
     /// Rejects an invalid mirror URL or an unavailable HTTP client.
-    pub fn new(url: &str, format: DataFormat) -> Result<Self, RefreshError> {
-        Self::new_with_access(url, format, PrivateNetworkAccess::Deny)
+    pub fn new(url: &str) -> Result<Self, RefreshError> {
+        Self::new_with_access(url, PrivateNetworkAccess::Deny)
     }
 
     /// Bind an HTTPS mirror and explicit direct network ceiling.
     ///
     /// # Errors
     /// Rejects an invalid or denied URL or an unavailable HTTP client.
-    pub fn new_with_access(
-        url: &str,
-        format: DataFormat,
-        access: PrivateNetworkAccess,
-    ) -> Result<Self, RefreshError> {
+    pub fn new_with_access(url: &str, access: PrivateNetworkAccess) -> Result<Self, RefreshError> {
         let authority = url
             .strip_prefix("https://")
             .ok_or(RefreshError::InvalidUrl)?
@@ -118,12 +128,11 @@ impl HttpPriceSource {
         {
             return Err(RefreshError::InvalidUrl);
         }
-        Self::build(url, format, true, access)
+        Self::build(url, true, access)
     }
 
     fn build(
         url: Url,
-        format: DataFormat,
         https_only: bool,
         access: PrivateNetworkAccess,
     ) -> Result<Self, RefreshError> {
@@ -135,6 +144,7 @@ impl HttpPriceSource {
         }
         let client = Client::builder()
             .https_only(https_only)
+            .user_agent(crate::ADAPTER_REVISION)
             .no_proxy()
             .dns_resolver(Arc::new(MirrorResolver(access)))
             .redirect(reqwest::redirect::Policy::none())
@@ -147,28 +157,31 @@ impl HttpPriceSource {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| RefreshError::Client)?;
-        Ok(Self {
-            url,
-            format,
-            client,
-        })
+        Ok(Self { url, client })
     }
 
     #[cfg(test)]
-    pub(super) fn loopback(addr: std::net::SocketAddr, format: DataFormat) -> Self {
+    pub(super) fn loopback(addr: std::net::SocketAddr) -> Self {
         assert!(addr.ip().is_loopback());
         Self::build(
             Url::parse(&format!("http://{addr}/prices")).unwrap(),
-            format,
             false,
             PrivateNetworkAccess::AllowLocal,
         )
         .unwrap()
     }
 
-    #[must_use]
-    pub fn format(&self) -> DataFormat {
-        self.format
+    pub(super) fn identity(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub(super) fn restore_validator(&self, etag: &[u8]) -> Result<Validator, RefreshError> {
+        let etag = HeaderValue::from_bytes(etag).map_err(|_| RefreshError::InvalidEtag)?;
+        validate_etag(&etag)?;
+        Ok(Validator {
+            url: self.url.clone(),
+            etag,
+        })
     }
 
     pub(super) async fn fetch(&self, previous: Option<&Validator>) -> Result<Fetch, RefreshError> {
@@ -176,8 +189,7 @@ impl HttpPriceSource {
             .client
             .get(self.url.clone())
             .header(header::ACCEPT_ENCODING, "identity");
-        let previous = previous
-            .filter(|validator| validator.url == self.url && validator.format == self.format);
+        let previous = previous.filter(|validator| validator.url == self.url);
         if let Some(validator) = previous {
             request = request.header(header::IF_NONE_MATCH, &validator.etag);
         }
@@ -221,7 +233,6 @@ impl HttpPriceSource {
         }
         let validator = read_etag(response.headers())?.map(|etag| Validator {
             url: self.url.clone(),
-            format: self.format,
             etag,
         });
         let mut bytes = Vec::new();
@@ -243,17 +254,13 @@ impl HttpPriceSource {
 fn private_mirror_needs_explicit_instance_access_and_metadata_stays_denied() {
     let url = "https://127.0.0.1/prices.json";
     assert!(matches!(
-        HttpPriceSource::new(url, DataFormat::V2),
+        HttpPriceSource::new(url),
         Err(RefreshError::AddressDenied(_))
     ));
-    assert!(
-        HttpPriceSource::new_with_access(url, DataFormat::V2, PrivateNetworkAccess::AllowLocal)
-            .is_ok()
-    );
+    assert!(HttpPriceSource::new_with_access(url, PrivateNetworkAccess::AllowLocal).is_ok());
     assert!(matches!(
         HttpPriceSource::new_with_access(
             "https://169.254.169.254/data",
-            DataFormat::V2,
             PrivateNetworkAccess::AllowLocal
         ),
         Err(RefreshError::AddressDenied(_))
@@ -270,9 +277,22 @@ fn read_etag(headers: &HeaderMap) -> Result<Option<HeaderValue>, RefreshError> {
     let Some(etag) = values.next() else {
         return Ok(None);
     };
+    if values.next().is_some() {
+        return Err(RefreshError::InvalidEtag);
+    }
+    validate_etag(etag)?;
+    Ok(Some(etag.clone()))
+}
+
+impl Validator {
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.etag.as_bytes()
+    }
+}
+
+fn validate_etag(etag: &HeaderValue) -> Result<(), RefreshError> {
     let opaque = opaque_tag(etag);
-    if values.next().is_some()
-        || opaque.len() < 2
+    if opaque.len() < 2
         || opaque[0] != b'"'
         || opaque[opaque.len() - 1] != b'"'
         || opaque[1..opaque.len() - 1]
@@ -281,5 +301,5 @@ fn read_etag(headers: &HeaderMap) -> Result<Option<HeaderValue>, RefreshError> {
     {
         return Err(RefreshError::InvalidEtag);
     }
-    Ok(Some(etag.clone()))
+    Ok(())
 }
