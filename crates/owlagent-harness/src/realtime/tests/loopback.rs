@@ -14,6 +14,7 @@ use owlagent_core::{
 use owlagent_model::{
     CancellationToken, ModelCapabilities, ModelProfile, ModelRoute, NewGenerationReason, Support,
     adapters::{EndpointPolicy, StaticApiKey, TransportLimits, openai::realtime::OpenAiRealtime},
+    realtime::{RealtimeConfig, RealtimeModel, RealtimeSession},
     testing::{ScriptedModel, Step},
 };
 use serde_json::{Value, json};
@@ -112,7 +113,32 @@ fn live_script(
     (host, cancellation, session, script)
 }
 
-fn realtime_model(listener: &TcpListener) -> (Arc<OpenAiRealtime>, ModelProfile) {
+// These fixtures accept one socket. Peer loss must settle this session, not retry a
+// listener that is no longer accepting connections. Adapter tests own reconnect behavior.
+struct SingleConnection(OpenAiRealtime);
+
+impl RealtimeModel for SingleConnection {
+    fn profile(&self) -> &ModelProfile {
+        self.0.profile()
+    }
+    fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
+        self.0.private_network_access()
+    }
+    fn permits_egress(&self, hosts: &[&str]) -> bool {
+        RealtimeModel::permits_egress(&self.0, hosts)
+    }
+    fn connect(
+        &self,
+        mut config: RealtimeConfig,
+        admission: Arc<dyn owlagent_model::GenerationAdmission>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<RealtimeSession, SafeFailure>> {
+        config.reconnect.max_per_drop = 0;
+        RealtimeModel::connect(&self.0, config, admission, cancel)
+    }
+}
+
+fn realtime_model(listener: &TcpListener) -> (Arc<dyn RealtimeModel>, ModelProfile) {
     let profile = ModelProfile {
         route: ModelRoute {
             model_id: "live-fixture".into(),
@@ -152,7 +178,7 @@ fn realtime_model(listener: &TcpListener) -> (Arc<OpenAiRealtime>, ModelProfile)
         Arc::new(StaticApiKey::new("fixture-key").unwrap()),
     )
     .unwrap();
-    (Arc::new(model), profile)
+    (Arc::new(SingleConnection(model)), profile)
 }
 
 #[tokio::test]
@@ -232,6 +258,8 @@ async fn setup(listener: &TcpListener) -> (Peer, String) {
 
 async fn handshake(listener: &TcpListener) -> (Peer, Value) {
     let (socket, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    // Deliver consecutive scripted frames without waiting for a delayed TCP ACK.
+    socket.set_nodelay(true).unwrap();
     let mut peer = timeout(LIMIT, accept_async(socket)).await.unwrap().unwrap();
     let config = receive(&mut peer, "session.update").await;
     emit(&mut peer, json!({"type":"session.created","session":{"audio":{"input":{"turn_detection":{"type":"server_vad"}}}}})).await;
@@ -621,8 +649,7 @@ async fn peer_eof_fences_a_waiting_input_before_its_permit() {
     live.propose("waiting", &click()).await;
     finish_named(&mut live.peer, "waiting").await;
     reached(&live.native.before_step).await;
-    // Send FIN explicitly and retain the read half. Dropping a socket with unread
-    // frames can reset the connection instead of delivering an orderly EOF on Windows.
+    // Send an orderly EOF while retaining the read half.
     tokio::io::AsyncWriteExt::shutdown(live.peer.get_mut())
         .await
         .unwrap();

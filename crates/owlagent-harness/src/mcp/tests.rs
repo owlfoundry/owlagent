@@ -132,6 +132,58 @@ async fn http_rejections_and_invalid_replies_are_not_optional_disconnects() {
 }
 
 #[tokio::test]
+async fn optional_http_source_rejects_interrupted_json_and_sse_frames() {
+    use crate::{AgentBuilder, testing::TestHost};
+    for (media, partial) in [
+        ("application/json", r#"{"jsonrpc":"2.0","#),
+        ("text/event-stream", "data: {"),
+        ("text/event-stream", "data: {\n"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(TaskHost {
+            endpoint: endpoint(&listener),
+            offers: Mutex::new(vec![]),
+            cancel: CancellationToken::new(),
+            block_replace: false,
+        });
+        let capability = McpCapability::new("fixture", "local")
+            .unwrap()
+            .on_error(McpOnError::Skip);
+        let host =
+            TestHost::new(Arc::new(owlagent_model::testing::TestModel::new())).with_local_network();
+        let bindings = host
+            .bindings()
+            .0
+            .with_erased_capability_input(capability.id().clone(), McpRunInput(server));
+        let agent = AgentBuilder::new("optional-http")
+            .unpriced()
+            .capability(capability)
+            .build()
+            .unwrap();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nContent-Length: 256\r\nConnection: close\r\n\r\n{partial}"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let run = async { agent.run("test").host(bindings).await.unwrap() };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, serve) })
+                .await
+                .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "mcp_binding_denied"),
+            "{media}: {:?}",
+            result.outcome.disposition()
+        );
+        assert_eq!(host.evidence().admissions.len(), 0);
+    }
+}
+
+#[tokio::test]
 async fn redirects_are_authorized_per_origin_and_never_replay_mutations() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

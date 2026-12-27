@@ -316,7 +316,13 @@ fn frames(mut response: Response, limits: &McpLimits) -> Result<Frames, Fault> {
         let expect_error = !response.status().is_success();
         Ok(Box::pin(once(async move {
             let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| Fault::Disconnected)? {
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
+                if body.is_empty() {
+                    Fault::Disconnected
+                } else {
+                    Fault::Invalid
+                }
+            })? {
                 if chunk.len() > max_frame.min(max_total) - body.len() {
                     return Err(Fault::Invalid);
                 }
@@ -369,17 +375,13 @@ impl Sse {
     async fn next(&mut self) -> Result<Option<Value>, Fault> {
         loop {
             if self.offset == self.chunk.len() {
-                let Some(chunk) = self
-                    .response
-                    .chunk()
-                    .await
-                    .map_err(|_| Fault::Disconnected)?
-                else {
-                    return if self.line.is_empty() && self.data.is_empty() {
-                        Ok(None)
-                    } else {
-                        Err(Fault::Invalid)
-                    };
+                let chunk = match self.response.chunk().await {
+                    Ok(Some(chunk)) => chunk,
+                    _ if !self.line.is_empty() || !self.data.is_empty() => {
+                        return Err(Fault::Invalid);
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(_) => return Err(Fault::Disconnected),
                 };
                 if chunk.len() > self.max_total - self.received {
                     return Err(Fault::Invalid);

@@ -135,6 +135,10 @@ impl PreparedSurface {
                 }
                 surface.gated.insert(target.name.clone(), index);
             } else if let Some(group) = &d.presentation.group {
+                #[cfg(feature = "codeact")]
+                if candidate.tool.codeact_runner().is_some() {
+                    return Err(binding("grouped_codeact_runner"));
+                }
                 surface
                     .grouped
                     .insert((group.name.clone(), target.local.clone()), index);
