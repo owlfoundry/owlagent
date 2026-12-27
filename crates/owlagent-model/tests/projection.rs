@@ -12,7 +12,7 @@ use owlagent_core::{
 };
 use owlagent_model::{
     HeaderPolicy, ModelProfile, ModelProfileOverride, ModelSelector, ProjectionOptions,
-    ProviderCatalog, ReplayRequirements, Support, ToolKind, ToolSchemaSpec, prepare,
+    ProviderCatalog, ReplayRequirements, Support, ToolDefinition, prepare,
     testing::fixture_profile,
 };
 use serde_json::json;
@@ -106,6 +106,46 @@ fn catalog_scope_dialect_and_authority_resolve_exactly() {
 }
 
 #[test]
+fn strict_and_deferred_functions_require_explicit_capability_and_activation() {
+    use owlagent_model::{Deferral, Strictness, ToolChoice};
+
+    let mut profile = fixture_profile();
+    profile.capabilities.function_tools = Support::Yes;
+    profile.capabilities.strict_tools = Support::Unknown;
+    profile.capabilities.defer_standalone = Support::Yes;
+    profile.capabilities.tool_choice = Support::Yes;
+    let mut plan = options();
+    plan.tools.push(ToolDefinition::Function {
+        name: "lookup".into(),
+        description: Some("Find a record.".into()),
+        input_schema: json!({"type":"object"}),
+        strict: Strictness::Required,
+        defer_loading: true,
+    });
+    let history = history();
+    assert_eq!(
+        prepare(&history, &profile, plan.clone()).unwrap_err().code,
+        "unsupported_strict_tools"
+    );
+    profile.capabilities.strict_tools = Support::Yes;
+    assert_eq!(
+        prepare(&history, &profile, plan.clone()).unwrap_err().code,
+        "inactive_deferred_tool"
+    );
+    plan.settings.deferral = Some(Deferral::Standalone);
+    plan.settings.tool_choice = Some(ToolChoice::Named("lookup".into()));
+    assert_eq!(
+        prepare(&history, &profile, plan.clone()).unwrap_err().code,
+        "inactive_deferred_tool"
+    );
+    plan.settings.tool_choice = None;
+    assert_eq!(
+        prepare(&history, &profile, plan.clone()).unwrap().tools(),
+        plan.tools
+    );
+}
+
+#[test]
 fn authoritative_support_and_host_narrowing_are_distinct() {
     let route = fixture_profile().route;
     let profile = ModelProfile::new(
@@ -139,10 +179,12 @@ fn authoritative_support_and_host_narrowing_are_distinct() {
         Some(BTreeSet::from(["image/png".into()]))
     );
     assert_eq!(narrow.capabilities.output_limit, Some(250));
-    let tool = ToolSchemaSpec {
+    let tool = ToolDefinition::Function {
         name: "search".into(),
-        schema: json!({}),
-        kind: ToolKind::Proxy,
+        input_schema: json!({}),
+        description: None,
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
     };
     assert_eq!(
         prepare(

@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use owlagent_core::{
     CallKey, PartRange, RawUsageReport, ResponseId, SafeFailure, SubsetInclusion, Usage,
-    UsageCounter,
+    UsageAccumulator, UsageAccumulatorState, UsageCounter, UsageUpdate, UsageUpdateMode,
 };
 use serde_json::{Value, json};
 
 use crate::{
     DispatchRequest, FinishReason, NativeEffectEvidence, PartDelta, PartId, PartKind, PartValue,
-    ProviderEvent, ProviderMetadataUpdate, ReplayBytes, stream::protocol,
+    ProviderEvent, ProviderMetadataUpdate, ReplayBytes, SuspensionRequirements, stream::protocol,
 };
 
 use super::super::{
@@ -38,6 +38,13 @@ pub(super) struct MessagesDecoder {
     usage: Usage,
     usage_position: u64,
     missing_cache_write: bool,
+    baseline: UsageAccumulatorState,
+    message_id: String,
+    container: Option<String>,
+    replay_blocks: Vec<Value>,
+    block_json: String,
+    replay_safe: bool,
+    checkpoint_limit: usize,
 }
 
 #[derive(Default)]
@@ -45,8 +52,49 @@ enum Phase {
     #[default]
     Start,
     Content,
-    Delta(FinishReason),
+    Delta(Stop),
     Done,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Stop {
+    Finish(FinishReason),
+    Pause,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PausedTurn {
+    pub(super) blocks: Vec<Value>,
+    pub(super) container: Option<String>,
+    answer: Option<JsonAnswer>,
+}
+
+impl PausedTurn {
+    pub(super) fn load(
+        requirements: &SuspensionRequirements,
+        limit: usize,
+    ) -> Result<Self, SafeFailure> {
+        let invalid = || protocol("anthropic_invalid_pause_state");
+        if requirements.continuation.len() > limit || requirements.predecessor.is_empty() {
+            return Err(invalid());
+        }
+        let state: Self =
+            serde_json::from_str(&requirements.continuation).map_err(|_| invalid())?;
+        if state.blocks.is_empty()
+            || state.blocks.iter().any(|block| !block.is_object())
+            || state
+                .container
+                .as_deref()
+                .is_some_and(|id| !valid_container(id))
+        {
+            return Err(invalid());
+        }
+        Ok(state)
+    }
+}
+
+fn valid_container(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 512 && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 struct PrivateBlock {
@@ -81,8 +129,10 @@ impl MessagesDecoder {
     pub(super) fn new(
         dispatch: &DispatchRequest,
         public_encrypted: Option<PublicEncryptedBlock>,
-    ) -> Self {
-        Self {
+        paused: Option<PausedTurn>,
+        checkpoint_limit: usize,
+    ) -> Result<Self, SafeFailure> {
+        let mut decoder = Self {
             phase: Phase::Start,
             next_block: 0,
             active: None,
@@ -99,7 +149,84 @@ impl MessagesDecoder {
             usage: Usage::default(),
             usage_position: 0,
             missing_cache_write: false,
+            baseline: UsageAccumulatorState::default(),
+            message_id: String::new(),
+            container: None,
+            replay_blocks: Vec::new(),
+            block_json: String::new(),
+            replay_safe: true,
+            checkpoint_limit,
+        };
+        if let (Some(paused), Some(suspension)) = (paused, &dispatch.continuation) {
+            let invalid = || protocol("anthropic_invalid_pause_state");
+            let assembler = suspension.assembler();
+            decoder.parts = Parts::at(assembler.next_part_id().ok_or_else(invalid)?);
+            decoder.call_ordinal = assembler.next_call_ordinal().ok_or_else(invalid)?;
+            decoder.native_parts = assembler.native_call_parts();
+            decoder.observed_native = suspension
+                .native_effects
+                .iter()
+                .cloned()
+                .map(|effect| (effect.provider_call_id.clone(), effect))
+                .collect();
+            decoder.baseline = suspension.usage().clone();
+            decoder.usage_position = decoder.baseline.last_position.unwrap_or_default();
+            decoder.replay_blocks = paused.blocks;
+            decoder.container = paused.container;
+            decoder.answer = paused.answer;
         }
+        Ok(decoder)
+    }
+
+    fn pause(&mut self, events: &mut Events) -> Result<(), SafeFailure> {
+        if self.replay_blocks.is_empty() || !self.replay_safe {
+            return Err(protocol("anthropic_invalid_pause_state"));
+        }
+        let continuation = serde_json::to_string(&PausedTurn {
+            blocks: std::mem::take(&mut self.replay_blocks),
+            container: self.container.take(),
+            answer: self.answer.take(),
+        })
+        .map_err(|_| protocol("anthropic_invalid_pause_state"))?;
+        if continuation.len() > self.checkpoint_limit {
+            return Err(protocol("anthropic_pause_size_limit"));
+        }
+        events.push_back(ProviderEvent::Suspended(SuspensionRequirements {
+            predecessor: self.message_id.clone(),
+            continuation,
+        }));
+        Ok(())
+    }
+
+    fn replay_delta(&mut self, value: &Value) -> Result<(), SafeFailure> {
+        let block = self
+            .replay_blocks
+            .last_mut()
+            .ok_or_else(|| protocol("anthropic_block_out_of_order"))?;
+        let key = match identity(value, "type")? {
+            "input_json_delta" => {
+                self.block_json.push_str(text(value, "partial_json")?);
+                return Ok(());
+            }
+            "text_delta" => "text",
+            "thinking_delta" => "thinking",
+            "signature_delta" => "signature",
+            "citations_delta" => {
+                if block["citations"].is_null() {
+                    block["citations"] = json!([]);
+                }
+                block["citations"]
+                    .as_array_mut()
+                    .ok_or_else(|| protocol("anthropic_invalid_citation"))?
+                    .push(value["citation"].clone());
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let mut accumulated = block[key].as_str().unwrap_or_default().to_owned();
+        accumulated.push_str(text(value, key)?);
+        block[key] = json!(accumulated);
+        Ok(())
     }
 
     fn usage(&mut self, usage: &Value) -> Result<RawUsageReport, SafeFailure> {
@@ -306,6 +433,8 @@ impl MessagesDecoder {
             }
             _ => return Err(protocol("anthropic_unsupported_content_block")),
         };
+        self.replay_safe &= !matches!(block, Block::Tool { .. });
+        self.replay_blocks.push(value.clone());
         self.active = Some(block);
         Ok(())
     }
@@ -380,7 +509,7 @@ impl MessagesDecoder {
             }
             _ => return Err(protocol("anthropic_mismatched_content_delta")),
         }
-        Ok(())
+        self.replay_delta(value)
     }
 
     fn stop(&mut self, index: usize, events: &mut Events) -> Result<(), SafeFailure> {
@@ -392,6 +521,15 @@ impl MessagesDecoder {
             .take()
             .ok_or_else(|| protocol("anthropic_block_out_of_order"))?;
         self.next_block += 1;
+        if !self.block_json.is_empty() {
+            let raw = std::mem::take(&mut self.block_json);
+            if let Ok(Value::Object(input)) = serde_json::from_str(&raw) {
+                self.replay_blocks.last_mut().expect("started block")["input"] =
+                    Value::Object(input);
+            } else {
+                self.replay_safe = false;
+            }
+        }
         match part {
             Block::Text(id) => end(events, id, None),
             Block::Tool {
@@ -563,13 +701,28 @@ impl Decoder for MessagesDecoder {
                 observed("processing"),
             ),
         };
-        metadata(
-            events,
-            update,
-            usage.map(|report| report.normalize()),
-            &mut self.usage_position,
-            native,
-        );
+        let usage = usage
+            .map(|report| -> Result<_, SafeFailure> {
+                let usage = report.normalize();
+                if self.baseline.last_position.is_none() {
+                    return Ok(usage);
+                }
+                let mut accumulator = UsageAccumulator::from_state(self.baseline.clone())
+                    .map_err(|_| protocol("anthropic_invalid_pause_usage"))?;
+                accumulator
+                    .apply(UsageUpdate {
+                        position: self
+                            .usage_position
+                            .checked_add(1)
+                            .ok_or_else(|| protocol("provider_invalid_usage"))?,
+                        mode: UsageUpdateMode::Incremental,
+                        usage,
+                    })
+                    .map_err(|_| protocol("provider_invalid_usage"))?;
+                Ok(accumulator.usage().clone())
+            })
+            .transpose()?;
+        metadata(events, update, usage, &mut self.usage_position, native);
         invalid.map_or(Ok(()), Err)
     }
 
@@ -588,7 +741,19 @@ impl Decoder for MessagesDecoder {
             "error" => return Err(protocol("anthropic_stream_error")),
             "message_start" if matches!(self.phase, Phase::Start) => {
                 let message = &value["message"];
-                let _ = identity(message, "id")?;
+                identity(message, "id")?.clone_into(&mut self.message_id);
+                if !message["container"].is_null() {
+                    let id = identity(&message["container"], "id")?;
+                    if !valid_container(id)
+                        || self
+                            .container
+                            .as_deref()
+                            .is_some_and(|previous| previous != id)
+                    {
+                        return Err(protocol("anthropic_conflicting_container"));
+                    }
+                    self.container = Some(id.to_owned());
+                }
                 if optional_text(message, "role")?.is_some_and(|role| role != "assistant") {
                     return Err(protocol("anthropic_invalid_message_start"));
                 }
@@ -610,7 +775,7 @@ impl Decoder for MessagesDecoder {
                     .map(finish)
                     .transpose()?;
                 if self.active.is_some() {
-                    if reason == Some(FinishReason::OutputLimit)
+                    if reason == Some(Stop::Finish(FinishReason::OutputLimit))
                         && matches!(&self.active, Some(Block::Thinking { signature, .. }) if signature.is_empty())
                     {
                         self.stop(self.next_block, events)?;
@@ -620,7 +785,7 @@ impl Decoder for MessagesDecoder {
                 }
                 self.flush_private(events)?;
                 if let Some(reason) = reason {
-                    if self.unsigned_thinking && reason != FinishReason::OutputLimit {
+                    if self.unsigned_thinking && reason != Stop::Finish(FinishReason::OutputLimit) {
                         return Err(protocol("anthropic_thinking_missing_signature"));
                     }
                     if matches!(self.phase, Phase::Delta(previous) if previous != reason) {
@@ -633,11 +798,16 @@ impl Decoder for MessagesDecoder {
                 let Phase::Delta(reason) = self.phase else {
                     return Err(protocol("anthropic_missing_stop_reason"));
                 };
-                if let Some(answer) = &mut self.answer {
-                    answer.finish(reason, &mut self.parts, events)?;
-                }
                 self.phase = Phase::Done;
-                terminal(events, reason);
+                match reason {
+                    Stop::Pause => self.pause(events)?,
+                    Stop::Finish(reason) => {
+                        if let Some(answer) = &mut self.answer {
+                            answer.finish(reason, &mut self.parts, events)?;
+                        }
+                        terminal(events, reason);
+                    }
+                }
             }
             "message_start" | "message_delta" => {
                 return Err(protocol("anthropic_event_out_of_order"));
@@ -680,14 +850,14 @@ fn replay(bytes: &str, binding: Value) -> PartValue {
     ))
 }
 
-fn finish(reason: &str) -> Result<FinishReason, SafeFailure> {
-    Ok(match reason {
+fn finish(reason: &str) -> Result<Stop, SafeFailure> {
+    Ok(Stop::Finish(match reason {
         "end_turn" | "stop_sequence" => FinishReason::Stop,
         "tool_use" => FinishReason::ToolRequest,
         "max_tokens" => FinishReason::OutputLimit,
         "model_context_window_exceeded" | "context_limit" => FinishReason::ContextExhausted,
         "refusal" => FinishReason::Filtered,
-        "pause_turn" => return Err(protocol("anthropic_pause_without_continuation")),
+        "pause_turn" => return Ok(Stop::Pause),
         _ => return Err(protocol("anthropic_unknown_stop_reason")),
-    })
+    }))
 }

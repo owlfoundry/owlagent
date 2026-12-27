@@ -7,8 +7,8 @@ use crate::{
     CancellationToken, DispatchDisposition, DispatchError, DispatchStream, EstablishError,
     FinishReason, GenerationAdmission, Model, ModelFuture, ModelProfile, ModelProfileOverride,
     ModelStream, ModelStreamRequest, OutputRequirement, PartDelta, PartId, PartKind, PartValue,
-    PreparedModelRequest, ProviderEvent, SuspensionRequirements, ToolChoice, ToolKind,
-    ToolSchemaSpec, Transport, establish,
+    PreparedModelRequest, ProviderEvent, SuspensionRequirements, ToolChoice, ToolDefinition,
+    Transport, establish,
 };
 
 use super::{Step, fixture_dispatch_error, fixture_profile, generate_schema_value, steps};
@@ -170,7 +170,7 @@ impl TestModel {
     fn select_tools<'a>(
         &self,
         request: &'a PreparedModelRequest,
-    ) -> Result<Vec<&'a ToolSchemaSpec>, DispatchError> {
+    ) -> Result<Vec<&'a ToolDefinition>, DispatchError> {
         let forced_output = matches!(
             request.output(),
             OutputRequirement::OutputTool {
@@ -178,7 +178,7 @@ impl TestModel {
                 ..
             }
         );
-        let eligible = |tool: &&ToolSchemaSpec| !forced_output && eligible_function(request, tool);
+        let eligible = |tool: &&ToolDefinition| !forced_output && eligible_function(request, tool);
         let visible: Vec<_> = request.tools().iter().filter(eligible).collect();
         match &self.call_tools {
             CallTools::All => Ok(visible),
@@ -188,7 +188,7 @@ impl TestModel {
                 for name in names {
                     let tool = visible
                         .iter()
-                        .find(|tool| &tool.name == name)
+                        .find(|tool| tool.name() == name)
                         .copied()
                         .ok_or_else(|| fixture_dispatch_error("unknown_or_hidden_fixture_tool"))?;
                     if selected.contains(&tool) {
@@ -205,24 +205,31 @@ impl TestModel {
         &self,
         events: &mut Vec<Step>,
         id: PartId,
-        tool: &ToolSchemaSpec,
+        tool: &ToolDefinition,
         output: bool,
     ) -> Result<(), DispatchError> {
         let kind = if output {
             PartKind::OutputCall {
-                name: tool.name.clone(),
+                name: tool.name().to_owned(),
                 provider_call_id: None,
             }
         } else {
             PartKind::FunctionCall {
-                name: tool.name.clone(),
+                name: tool.name().to_owned(),
                 provider_call_id: None,
             }
         };
         let custom = output.then_some(self.output.as_ref()).flatten();
-        let generated = custom
-            .cloned()
-            .map_or_else(|| self.fixture(&tool.schema, id), Ok)?;
+        let generated = custom.cloned().map_or_else(
+            || {
+                self.fixture(
+                    tool.input_schema()
+                        .ok_or_else(|| fixture_dispatch_error("missing_function_schema"))?,
+                    id,
+                )
+            },
+            Ok,
+        )?;
         let raw = generated.to_string();
         Self::emit(events, ProviderEvent::PartStart { id, kind });
         self.chunks(events, id, &raw, PartDelta::Arguments);
@@ -286,7 +293,7 @@ impl TestModel {
                 forced_choice,
             } => {
                 let tool = if let Some(choice) = forced_choice {
-                    declarations.iter().find(|tool| &tool.name == choice)
+                    declarations.iter().find(|tool| tool.name() == choice)
                 } else {
                     declarations.first()
                 };
@@ -413,7 +420,7 @@ fn retry_target(request: &PreparedModelRequest) -> Option<&CallKey> {
 fn resolve_retry<'a>(
     request: &'a PreparedModelRequest,
     key: &CallKey,
-) -> Result<(&'a ToolSchemaSpec, bool), DispatchError> {
+) -> Result<(&'a ToolDefinition, bool), DispatchError> {
     let missing = || fixture_dispatch_error("unknown_or_hidden_fixture_retry_target");
     let target = request
         .history()
@@ -454,16 +461,21 @@ fn resolve_retry<'a>(
     };
     let tool = tools
         .iter()
-        .find(|tool| &tool.name == target.0 && (target.1 || eligible_function(request, tool)))
+        .find(|tool| tool.name() == target.0 && (target.1 || eligible_function(request, tool)))
         .ok_or_else(missing)?;
     Ok((tool, target.1))
 }
 
-fn eligible_function(request: &PreparedModelRequest, tool: &ToolSchemaSpec) -> bool {
-    !matches!(tool.kind, ToolKind::Native { .. })
-        && match &request.settings().tool_choice {
-            Some(ToolChoice::None) => false,
-            Some(ToolChoice::Named(name)) => name == &tool.name,
-            Some(ToolChoice::Auto | ToolChoice::Required) | None => true,
+fn eligible_function(request: &PreparedModelRequest, tool: &ToolDefinition) -> bool {
+    matches!(
+        tool,
+        ToolDefinition::Function {
+            defer_loading: false,
+            ..
         }
+    ) && match &request.settings().tool_choice {
+        Some(ToolChoice::None) => false,
+        Some(ToolChoice::Named(name)) => name == tool.name(),
+        Some(ToolChoice::Auto | ToolChoice::Required) | None => true,
+    }
 }

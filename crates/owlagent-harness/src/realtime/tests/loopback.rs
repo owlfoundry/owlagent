@@ -13,8 +13,7 @@ use owlagent_core::{
 };
 use owlagent_model::{
     CancellationToken, ModelCapabilities, ModelProfile, ModelRoute, NewGenerationReason, Support,
-    adapters::{EndpointPolicy, StaticApiKey, TransportLimits},
-    realtime::OpenAiRealtime,
+    adapters::{EndpointPolicy, StaticApiKey, TransportLimits, openai::realtime::OpenAiRealtime},
     testing::{ScriptedModel, Step},
 };
 use serde_json::{Value, json};

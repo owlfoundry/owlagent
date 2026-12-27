@@ -103,6 +103,34 @@ impl fmt::Debug for DetachedAssemblerState {
 }
 
 impl DetachedAssemblerState {
+    pub(crate) fn next_part_id(&self) -> Option<PartId> {
+        self.slots
+            .iter()
+            .map(|slot| slot.id)
+            .max()
+            .map_or(Some(0), |id| id.checked_add(1))
+    }
+
+    pub(crate) fn next_call_ordinal(&self) -> Option<u32> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.ordinal)
+            .max()
+            .map_or(Some(0), |ordinal| ordinal.checked_add(1))
+    }
+
+    pub(crate) fn native_call_parts(&self) -> BTreeMap<String, PartId> {
+        self.slots
+            .iter()
+            .filter_map(|slot| match &slot.kind {
+                PartKind::NativeCall {
+                    provider_call_id, ..
+                } => Some((provider_call_id.clone(), slot.id)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn response_id(&self) -> &ResponseId {
         &self.response_id
@@ -302,7 +330,10 @@ impl StreamAssembler {
             } if disclosure_designation.is_empty() => {
                 return Err(protocol("missing_disclosure_designation"));
             }
-            PartKind::ReasoningSummary { provenance, .. } if provenance.is_empty() => {
+            PartKind::ReasoningSummary { provenance, .. }
+            | PartKind::ReasoningRaw { provenance, .. }
+                if provenance.is_empty() =>
+            {
                 return Err(protocol("missing_reasoning_provenance"));
             }
             PartKind::FunctionCall { name, .. } | PartKind::OutputCall { name, .. }
@@ -440,10 +471,22 @@ impl StreamAssembler {
                 transcript: read_text(buffer, value)?,
                 timing: *timing,
             }),
-            PartKind::Structured { role } => ResponsePart::Content(Content::Structured {
-                role: role.clone(),
-                value: read_json(buffer, value)?,
-            }),
+            PartKind::Structured { role } => {
+                if let Some(PartValue::InvalidOutputJson(raw)) = value {
+                    if role != "output" || serde_json::from_str::<Value>(raw).is_ok() {
+                        return Err(protocol("invalid_structured_part"));
+                    }
+                    if let Buffer::Json(streamed) = buffer {
+                        agree(Some(streamed.as_str()), Some(raw.as_str()))?;
+                    }
+                    ResponsePart::Content(Content::Text(raw.clone()))
+                } else {
+                    ResponsePart::Content(Content::Structured {
+                        role: role.clone(),
+                        value: read_json(buffer, value)?,
+                    })
+                }
+            }
             PartKind::Media => {
                 let final_value = match value {
                     Some(PartValue::Content(content)) => {
@@ -516,6 +559,20 @@ impl StreamAssembler {
                 provenance: provenance.clone(),
                 annotations: reasoning_annotations(*item, *summary_index),
             },
+            PartKind::ReasoningRaw {
+                provenance,
+                item,
+                content_index,
+            } => {
+                let mut annotations = reasoning_annotations(Some(*item), None);
+                annotations.insert(super::REASONING_RAW_INDEX.into(), (*content_index).into());
+                ResponsePart::Reasoning {
+                    kind: ReasoningTextKind::Raw,
+                    text: read_text(buffer, value)?,
+                    provenance: provenance.clone(),
+                    annotations,
+                }
+            }
             PartKind::FunctionCall {
                 name,
                 provider_call_id,
@@ -606,6 +663,13 @@ impl StreamAssembler {
     /// Rejects the same incomplete groups as [`Self::complete_parts`].
     pub fn into_complete_parts(mut self) -> Result<Vec<ResponsePart>, SafeFailure> {
         self.take_complete_parts()
+    }
+
+    pub(crate) fn invalid_structured_output(&self) -> bool {
+        self.state.slots.iter().any(|slot| {
+            matches!(&slot.kind, PartKind::Structured { role } if role == "output")
+                && matches!(&slot.value, SlotValue::Closed(part) if matches!(part.as_ref(), ResponsePart::Content(Content::Text(_))))
+        })
     }
 
     pub(crate) fn take_complete_parts(&mut self) -> Result<Vec<ResponsePart>, SafeFailure> {
@@ -825,6 +889,7 @@ const fn text_kind(kind: &PartKind) -> bool {
             | PartKind::Speech { .. }
             | PartKind::PublicEncryptedReasoning { .. }
             | PartKind::ReasoningSummary { .. }
+            | PartKind::ReasoningRaw { .. }
     )
 }
 const fn json_kind(kind: &PartKind) -> bool {

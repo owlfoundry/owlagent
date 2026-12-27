@@ -7,7 +7,7 @@ use std::{
 
 use owlagent_core::BoxFuture;
 use owlagent_core::{Content, ErrorKind, SafeFailure};
-use owlagent_model::{CancellationToken, ToolKind, ToolSchemaSpec};
+use owlagent_model::{CancellationToken, Strictness, ToolDefinition};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -116,21 +116,17 @@ impl ToolDeclaration {
         self
     }
 
-    pub(crate) fn projection(&self, name: String) -> ToolSchemaSpec {
-        let mut schema = self.schema.clone();
-        if !matches!(self.source, ToolSource::Mcp(_))
-            && let (Some(description), Some(object)) = (&self.description, schema.as_object_mut())
-        {
-            object.insert("description".into(), Value::String(description.clone()));
-        }
-        ToolSchemaSpec {
+    pub(crate) fn projection(&self, name: String) -> ToolDefinition {
+        ToolDefinition::Function {
             name,
-            schema,
-            kind: if matches!(self.source, ToolSource::Mcp(_)) {
-                ToolKind::NonStrictFunction
+            description: self.description.clone(),
+            input_schema: self.schema.clone(),
+            strict: if matches!(self.source, ToolSource::Mcp(_)) {
+                Strictness::Off
             } else {
-                ToolKind::Function
+                Strictness::Auto
             },
+            defer_loading: false,
         }
     }
 }

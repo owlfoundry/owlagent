@@ -9,8 +9,8 @@ use owlagent_core::{
 };
 use owlagent_model::{
     CancellationToken, FinishReason, Model, ModelStreamEvent, OutputRequirement, PartDelta,
-    PartKind, ProjectionOptions, ProviderEvent, ResponseCandidate, StreamDisposition, ToolKind,
-    ToolSchemaSpec,
+    PartKind, ProjectionOptions, ProviderEvent, ResponseCandidate, StreamDisposition,
+    ToolDefinition,
     testing::{
         CallTools, FunctionModel, SchemaFixtureError, ScriptedModel, Step, StepBarrier, TestFault,
         TestModel, generate_schema_value,
@@ -20,11 +20,13 @@ use serde_json::{Value, json};
 
 use common::{Admission, failure, history, options, request, request_with};
 
-fn tool(name: &str, schema: Value) -> ToolSchemaSpec {
-    ToolSchemaSpec {
+fn tool(name: &str, schema: Value) -> ToolDefinition {
+    ToolDefinition::Function {
         name: name.into(),
-        schema,
-        kind: ToolKind::Function,
+        input_schema: schema,
+        description: None,
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
     }
 }
 
@@ -132,7 +134,7 @@ async fn test_model_calls_selected_tools_then_emits_the_configured_output() {
     assert_eq!(
         call.arguments,
         Some(CallArguments::Json(
-            generate_schema_value(&b.schema, 4).unwrap()
+            generate_schema_value(b.input_schema().unwrap(), 4).unwrap()
         ))
     );
     history.messages.push(Message::Response(ModelResponse {

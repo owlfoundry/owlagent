@@ -1,3 +1,4 @@
+use crate::common::recovery::{FallbackScenario, FreshPlan, GenerationProjector, RepairScenario};
 mod common;
 
 use std::{
@@ -18,12 +19,11 @@ use owlagent_core::{
 };
 use owlagent_model::{
     BudgetDisposition, CancellationToken, DispatchDisposition, DispatchError, DispatchEvidence,
-    FinishReason, FreshPlan, GenerationBinding, GenerationProjector, HeaderPolicy,
-    InstructionOverlay, MediaTarget, Model, ModelCapabilities, ModelFallback, ModelProfile,
-    ModelRoute, ModelStreamEvent, NewGenerationReason, OutputRequirement, PartTarget,
-    PrimaryFailureCause, PrimaryFailureKind as FailureKind, ProjectionOptions, Rejection,
-    ReplayRequirements, RequestSettings, SelfHealingModel, StreamDisposition, Support, ToolKind,
-    ToolSchemaSpec, TransientInstruction, Transport,
+    FallbackPolicy, FinishReason, GenerationBinding, HeaderPolicy, InstructionOverlay, MediaTarget,
+    Model, ModelCapabilities, ModelProfile, ModelRoute, ModelStreamEvent, NewGenerationReason,
+    OutputRequirement, PartTarget, PrimaryFailureCause, PrimaryFailureKind as FailureKind,
+    ProjectionOptions, RecoveryPolicy, RecoveryProposal, Rejection, ReplayRequirements,
+    RequestSettings, StreamDisposition, Support, ToolDefinition, TransientInstruction, Transport,
     adapters::{
         CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         openai::{
@@ -64,6 +64,7 @@ fn profile(name: &str) -> ModelProfile {
             predecessor: Support::Yes,
             conversation: Support::Yes,
             reasoning_replay: Support::Yes,
+            prompt_cache_key: Support::Yes,
             output_tool: Support::Yes,
             forced_output_choice: Support::Yes,
             native_tools: Support::Yes,
@@ -405,11 +406,13 @@ async fn endpoint_ceiling_and_redirect_never_disclose_to_other_ports() {
     assert_eq!(sent[0].headers["authorization"], ["Bearer scoped-test-key"]);
 }
 
-fn tool(name: &str) -> ToolSchemaSpec {
-    ToolSchemaSpec {
+fn tool(name: &str) -> ToolDefinition {
+    ToolDefinition::Function {
         name: name.into(),
-        kind: ToolKind::Function,
-        schema: json!({"type":"object"}),
+        input_schema: json!({"type":"object"}),
+        description: None,
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
     }
 }
 
@@ -464,7 +467,7 @@ async fn responses_http_and_websocket_share_call_reasoning_and_native_semantics(
         "requested",
         ResponsesOptions {
             websocket_url: Some(wire.ws("/gateway/responses")),
-            prompt_cache_key: true,
+            prompt_cache_key: owlagent_model::adapters::openai::PromptCacheKeyPolicy::Auto,
             affinity_header: Some("x-bound-affinity".into()),
             ..ResponsesOptions::default()
         },
@@ -858,6 +861,7 @@ async fn chat_retains_first_tool_appearance_and_tail_usage_until_done() {
         profile("requested"),
         &wire.http("/openai/deployments/work/chat/completions"),
         ChatCompletionsOptions {
+            prompt_cache_key: owlagent_model::adapters::openai::PromptCacheKeyPolicy::Auto,
             private_reasoning_field: Some("reasoning_content".into()),
             ..ChatCompletionsOptions::default()
         },
@@ -992,10 +996,39 @@ fn establish_unavailable() -> Action {
 }
 
 #[tokio::test]
+async fn fallback_proposes_an_authorized_route_without_dispatching_it() {
+    let primary = Wire::new([establish_unavailable()]).await;
+    let alternate = Wire::new([]).await;
+    let model = responses(&primary, "primary", ResponsesOptions::default());
+    let other = responses(&alternate, "alternate", ResponsesOptions::default());
+    let req = request(model.profile(), 1);
+    let projection = req.prepared.clone();
+    let admission = Admission::default();
+    let failure = model
+        .stream(req, &admission, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        FallbackPolicy.propose(&model, &projection, &failure, &[]),
+        None
+    );
+    let route = other.profile().route.clone();
+    assert_eq!(
+        FallbackPolicy.propose(&model, &projection, &failure, std::slice::from_ref(&route)),
+        Some(RecoveryProposal::Fallback {
+            route: Box::new(route)
+        })
+    );
+    assert_eq!(admission.calls(), 1);
+    assert_eq!(primary.accepts(), 1);
+    assert_eq!(alternate.accepts(), 0);
+}
+
+#[tokio::test]
 async fn fallback_reprojects_and_obtains_fresh_admission_after_unused_release() {
     let primary = Wire::new([establish_unavailable(), establish_unavailable()]).await;
     let alternate = Wire::new([simple()]).await;
-    let fallback = ModelFallback::new(
+    let fallback = FallbackScenario::new(
         Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
         [Arc::new(responses(
             &alternate,
@@ -1055,7 +1088,7 @@ async fn fallback_handles_pre_handshake_availability_but_not_an_exposed_stream()
     .await;
     let alternate = Wire::new([simple()]).await;
     let ws_model = responses(&primary, "primary", both(&primary));
-    let fallback = ModelFallback::new(
+    let fallback = FallbackScenario::new(
         Arc::new(ws_model),
         [Arc::new(responses(
             &alternate,
@@ -1190,7 +1223,7 @@ async fn assert_item_trim(max: usize, expected: &[&str]) {
         annotations: Annotations::new(),
     }));
     let opts = overlay_options();
-    let wrapped = SelfHealingModel::new(
+    let wrapped = RepairScenario::new(
         Arc::new(responses(&wire, "requested", ResponsesOptions::default())),
         &projector(history.clone(), opts.clone()),
     );
@@ -1238,7 +1271,7 @@ async fn assert_item_trim(max: usize, expected: &[&str]) {
 }
 
 #[tokio::test]
-async fn repair_rejects_wrong_error_records_and_cannot_repeat_across_wrappers() {
+async fn repair_rejects_wrong_error_records_and_cannot_repeat_in_one_driver_cycle() {
     let opts = overlay_options();
     for action in [
         Action::json_error(400, &item_limit("tools", Some(2))),
@@ -1257,7 +1290,7 @@ async fn repair_rejects_wrong_error_records_and_cannot_repeat_across_wrappers() 
         )]),
     ] {
         let wire = Wire::new([action, simple()]).await;
-        let model = SelfHealingModel::new(
+        let model = RepairScenario::new(
             Arc::new(responses(&wire, "requested", ResponsesOptions::default())),
             &projector(history(), opts.clone()),
         );
@@ -1284,11 +1317,11 @@ async fn repair_rejects_wrong_error_records_and_cannot_repeat_across_wrappers() 
         simple(),
     ])
     .await;
-    let inner = SelfHealingModel::new(
+    let inner = RepairScenario::new(
         Arc::new(responses(&wire, "requested", ResponsesOptions::default())),
         &projector(history(), opts.clone()),
     );
-    let outer = SelfHealingModel::new(Arc::new(inner), &projector(history(), opts.clone()));
+    let outer = inner;
     let admission = Admission::default();
     let error = outer
         .stream(
@@ -1352,8 +1385,7 @@ async fn inline_media_repair_changes_only_the_authorized_content_position() {
             },
             ..options()
         };
-        let model =
-            SelfHealingModel::new(Arc::new(bound), &projector(history.clone(), opts.clone()));
+        let model = RepairScenario::new(Arc::new(bound), &projector(history.clone(), opts.clone()));
         let admission = Admission::default();
         let result = model
             .stream(
@@ -1404,7 +1436,7 @@ async fn exact_leading_rejection_repairs_locator_but_created_frame_ends_repair()
     let base = responses(&wire, "requested", ResponsesOptions::default());
     let prepared = owlagent_model::prepare(&history(), base.profile(), opts.clone()).unwrap();
     let prefix = base.confirm_explicit_prefix(&prepared, 0).unwrap();
-    let wrapped = SelfHealingModel::new(
+    let wrapped = RepairScenario::new(
         Arc::new(responses(
             &wire,
             "requested",
@@ -1770,7 +1802,7 @@ async fn fallback_preserves_uncertain_post_and_keeps_auth_reuse_same_generation(
             body["usage"] = json!({"input_tokens":9});
         }
         let primary = Wire::new([Action::json_error(status, &body)]).await;
-        let fallback = ModelFallback::new(
+        let fallback = FallbackScenario::new(
             Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
             [alternate_model.clone()],
             &project,
@@ -1806,7 +1838,7 @@ async fn fallback_preserves_uncertain_post_and_keeps_auth_reuse_same_generation(
         failure: Box::new(common::failure("credentials_rejected")),
         disposition: DispatchDisposition::ReplayableNeverStarted,
     })]);
-    let fallback = ModelFallback::new(Arc::new(primary), [alternate_model], &project).unwrap();
+    let fallback = FallbackScenario::new(Arc::new(primary), [alternate_model], &project).unwrap();
     let admission = Admission::default();
     let err = fallback
         .stream(
@@ -1840,7 +1872,7 @@ async fn an_unassociated_error_on_a_reused_ws_lane_cannot_prove_rejection() {
     .await;
     let alternate = Wire::new([simple()]).await;
     let project = projector(history(), options());
-    let fallback = ModelFallback::new(
+    let fallback = FallbackScenario::new(
         Arc::new(responses(&wire, "primary", both(&wire))),
         [Arc::new(responses(
             &alternate,
@@ -1850,7 +1882,7 @@ async fn an_unassociated_error_on_a_reused_ws_lane_cannot_prove_rejection() {
         &project,
     )
     .unwrap();
-    let model = SelfHealingModel::new(Arc::new(fallback), &project);
+    let model = RepairScenario::with_fallback(fallback, &project);
     let admission = Admission::default();
     let first = model
         .stream(
@@ -2511,7 +2543,7 @@ async fn exact_item_trim_can_reuse_only_an_attested_empty_seed() {
             .push(request_message(vec![user_input("one", "keep user")]));
         let req = request_with(base.profile(), 1, &history, opts.clone());
         let prefix = base.confirm_explicit_prefix(&req.prepared, 0).unwrap();
-        let model = SelfHealingModel::new(
+        let model = RepairScenario::new(
             Arc::new(responses(
                 &wire,
                 "requested",
@@ -2878,7 +2910,7 @@ async fn mislabeled_sse_and_bom_json_never_allow_availability_fallback() {
     }))
     .await;
     let alternate = Wire::new([simple()]).await;
-    let fallback = ModelFallback::new(
+    let fallback = FallbackScenario::new(
         Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
         [Arc::new(responses(
             &alternate,
@@ -2934,7 +2966,7 @@ async fn denied_dns_never_retries_or_falls_back_to_http_or_another_model() {
         auth(),
     )
     .unwrap();
-    let fallback = ModelFallback::new(
+    let fallback = FallbackScenario::new(
         Arc::new(primary_model),
         [Arc::new(responses(
             &alternate,
@@ -2976,7 +3008,7 @@ async fn permanent_openai_error_types_never_trigger_availability_fallback() {
         Action::json_error(429, &json!({"error":{"type":"rate_limit_error","code":null}})),
     ]).await;
     let alternate = Wire::new([simple()]).await;
-    let fallback = ModelFallback::new(
+    let fallback = FallbackScenario::new(
         Arc::new(responses(&primary, "primary", ResponsesOptions::default())),
         [Arc::new(responses(
             &alternate,
@@ -3064,4 +3096,232 @@ async fn responses_failed_frame_exposes_only_safe_interruption_to_the_consumer()
         stream.collect().await.cause,
         Some(PrimaryFailureCause::new(FailureKind::Availability))
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise an interrupted wire stream, wrong endpoint and exact resume from one checkpoint"
+)]
+async fn background_retrieve_continues_the_open_part_without_a_second_admission() {
+    let first = [
+        created(),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","content_index":0,"delta":"hel"}),
+    ];
+    let mut terminal = completed();
+    let item = json!({"id":"m","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]});
+    terminal["response"]["output"] = json!([item]);
+    let sequence = |start, frames: Vec<Value>| {
+        frames
+            .into_iter()
+            .enumerate()
+            .map(move |(offset, mut value)| {
+                value["sequence_number"] = json!(start + offset);
+                sse(&value)
+            })
+    };
+    let wire = Wire::new([
+        Action::sse(sequence(0, first.to_vec()).chain([sse(&json!({"type":"keepalive","sequence_number":100})), Segment::Disconnect]).collect()),
+        Action::sse(std::iter::once(sse(&json!({"type":"keepalive","sequence_number":0}))).chain(sequence(3, vec![json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","content_index":0,"delta":"lo"}), terminal])).collect()),
+    ]).await;
+    let route = profile("requested");
+    let authorized = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = authorized.clone();
+    let model = OpenAiResponses::bind(
+        route,
+        &wire.http("/gateway/responses"),
+        ResponsesOptions {
+            background: true,
+            ..ResponsesOptions::default()
+        },
+        &policy(),
+        TransportLimits::default(),
+        Arc::new(CallbackAuth::new(move |target, _| {
+            seen.lock().unwrap().push(target.url().to_owned());
+            Box::pin(async move {
+                ScopedHeaders::for_target(
+                    target,
+                    [("authorization", "Bearer [REDACTED]")],
+                    "scope-account".into(),
+                    "bound".into(),
+                )
+            })
+        })),
+    )
+    .unwrap();
+    let admission = Admission::default();
+    let first = model
+        .stream(
+            request(model.profile(), 0),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Suspended(checkpoint) = first.disposition else {
+        panic!("{first:?}");
+    };
+    assert_eq!(checkpoint.requirements().predecessor, "resp_1");
+    let persisted = serde_json::to_vec(&checkpoint).unwrap();
+    let wrong_endpoint = Wire::new([]).await;
+    let wrong_model = responses(
+        &wrong_endpoint,
+        "requested",
+        ResponsesOptions {
+            background: true,
+            ..ResponsesOptions::default()
+        },
+    );
+    let wrong_admission = Admission::default();
+    let wrong_request = common::resume(
+        request(wrong_model.profile(), 0),
+        serde_json::from_slice(&persisted).unwrap(),
+        &wrong_admission,
+    );
+    let rejected = wrong_model
+        .stream(wrong_request, &wrong_admission, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.failure.code, "openai_invalid_resume_state");
+    assert_eq!(wrong_endpoint.accepts(), 0);
+    assert_eq!(wrong_admission.calls(), 0);
+    let next = common::resume(
+        request(model.profile(), 0),
+        serde_json::from_slice(&persisted).unwrap(),
+        &admission,
+    );
+    let result = model
+        .stream(next, &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(answer) = result.disposition else {
+        panic!("{result:?}");
+    };
+    assert_eq!(
+        answer.parts,
+        [ResponsePart::Content(Content::Text("hello".into()))]
+    );
+    assert_eq!(first.metadata.call_id, result.metadata.call_id);
+    assert_eq!(result.evidence.request_count(), 1);
+    assert_eq!(admission.calls(), 1);
+    let traffic = http_requests(&wire);
+    assert_eq!(traffic[0].json()["background"], true);
+    assert_eq!(traffic[0].json()["store"], true);
+    assert_eq!(
+        traffic[1].line,
+        "GET /gateway/responses/resp_1?stream=true&starting_after=2 HTTP/1.1"
+    );
+    assert_eq!(traffic[1].body, [] as [u8; 0]);
+    assert_eq!(
+        authorized.lock().unwrap()[1],
+        wire.http("/gateway/responses/resp_1?stream=true&starting_after=2")
+    );
+}
+
+#[tokio::test]
+async fn raw_reasoning_tracks_summary_independently_and_detects_terminal_conflicts() {
+    let item = json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"summary"}],"content":[{"type":"reasoning_text","text":"raw"}]});
+    let frames = |conflict| {
+        let mut terminal = completed();
+        terminal["response"]["output"] = json!([item]);
+        if conflict {
+            terminal["response"]["output"][0]["content"][0]["text"] = "changed".into();
+        }
+        Action::sse([
+            created(),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"r","summary":[],"content":[]}}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","content_index":0,"delta":"raw"}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"r","summary_index":0,"delta":"summary"}),
+            json!({"type":"response.reasoning_text.done","output_index":0,"item_id":"r","content_index":0,"text":"raw"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            terminal,
+        ].iter().map(sse).collect())
+    };
+    let wire = Wire::new([frames(false), frames(true)]).await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    let admission = Admission::default();
+    let success = model
+        .stream(
+            request(model.profile(), 0),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(answer) = success.disposition else {
+        panic!("{success:?}");
+    };
+    assert!(answer.parts.iter().any(|part| matches!(part, ResponsePart::Reasoning { kind: ReasoningTextKind::Raw, text, .. } if text == "raw")));
+    assert!(answer.parts.iter().any(|part| matches!(part, ResponsePart::Reasoning { kind: ReasoningTextKind::Summary, text, .. } if text == "summary")));
+    let failed = model
+        .stream(
+            request(model.profile(), 1),
+            &admission,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(failed.disposition, StreamDisposition::Interrupted { failure, .. } if failure.code == "openai_conflicting_item_snapshot")
+    );
+}
+
+#[tokio::test]
+async fn malformed_native_json_is_a_candidate_only_after_successful_completion() {
+    let item = json!({"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{"}]});
+    let mut end = completed();
+    end["response"]["output"] = json!([item]);
+    let frames = vec![
+        sse(&created()),
+        sse(&json!({"type":"response.output_item.done","output_index":0,"item":item})),
+    ];
+    let mut clean = frames
+        .iter()
+        .map(|frame| match frame {
+            Segment::Data(data) => Segment::Data(data.clone()),
+            _ => unreachable!(),
+        })
+        .collect::<Vec<_>>();
+    clean.push(sse(&end));
+    let wire = Wire::new([Action::sse(clean), Action::sse(frames)]).await;
+    let model = responses(&wire, "requested", ResponsesOptions::default());
+    let admission = Admission::default();
+    for index in 0..2 {
+        let opts = ProjectionOptions {
+            output: OutputRequirement::Native {
+                schema: Some(json!({"type":"object"})),
+            },
+            ..options()
+        };
+        let outcome = model
+            .stream(
+                request_with(model.profile(), index, &history(), opts),
+                &admission,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        match outcome.disposition {
+            StreamDisposition::Completed(answer) if index == 0 => {
+                assert!(answer.invalid_structured_output);
+                assert_eq!(
+                    answer.parts,
+                    [ResponsePart::Content(Content::Text("{".into()))]
+                );
+            }
+            StreamDisposition::Interrupted { .. } if index == 1 => (),
+            _ => panic!("{outcome:?}"),
+        }
+    }
 }

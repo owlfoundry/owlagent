@@ -1748,7 +1748,7 @@ async fn blocking_only_interaction_preserves_multiline_free_text_without_a_runti
             .0
             .tools()
             .iter()
-            .all(|tool| tool.name != "ask_user_question_async")
+            .all(|tool| tool.name() != "ask_user_question_async")
     );
     let cut = head(&host, &issued);
     let send = |value| {

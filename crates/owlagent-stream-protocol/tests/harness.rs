@@ -26,8 +26,8 @@ use owlagent_harness::{
     },
 };
 use owlagent_model::{
-    FinishReason, PartDelta, PartKind, PartValue, ProviderEvent, SuspensionRequirements, ToolKind,
-    ToolSchemaSpec,
+    FinishReason, PartDelta, PartKind, PartValue, ProviderEvent, Strictness,
+    SuspensionRequirements, ToolDefinition,
     testing::{ScriptedModel, Step},
 };
 use owlagent_stream_protocol::{
@@ -315,10 +315,12 @@ fn approval_agent(count: Arc<AtomicUsize>) -> Agent<(), String> {
     );
     let output = OutputContract::new(
         OutputSchema::Tools {
-            declarations: vec![ToolSchemaSpec {
+            declarations: vec![ToolDefinition::Function {
                 name: "answer".into(),
-                schema: json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}),
-                kind: ToolKind::Function,
+                input_schema: json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}),
+                description: None,
+                strict: Strictness::Auto,
+                defer_loading: false,
             }],
             forced_choice: None,
         },

@@ -24,8 +24,8 @@ use owlagent_harness::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    PermissionMode, RunDisposition, TestHost, ToolKind, Value, argument_turn, builder, input, json,
-    model, text,
+    PermissionMode, RunDisposition, Strictness, TestHost, Value, argument_turn, builder, input,
+    json, model, text,
 };
 
 const URI: &str = "file:///skills/fixture/SKILL.md";
@@ -319,11 +319,17 @@ async fn stdio_preserves_native_call_and_mrtr_and_loads_only_selected_intact_ski
             .0
             .tools()
             .iter()
-            .find(|tool| tool.name == "local_native_tool")
+            .find(|tool| tool.name() == "local_native_tool")
             .unwrap();
-        assert_eq!(tool.kind, ToolKind::NonStrictFunction);
+        assert!(matches!(
+            tool,
+            owlagent_model::ToolDefinition::Function {
+                strict: Strictness::Off,
+                ..
+            }
+        ));
         assert_eq!(
-            tool.schema,
+            *tool.input_schema().unwrap(),
             json!({"type":"object","properties":{},"additionalProperties":false})
         );
     }
@@ -464,7 +470,14 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
             .all(|reply| disposition(reply) == &CallDisposition::Returned)
     );
     assert!(model.received()[0].0.tools().iter().any(|tool| {
-        tool.name == "local_native_tool" && tool.kind == ToolKind::NonStrictFunction
+        tool.name() == "local_native_tool"
+            && matches!(
+                tool,
+                owlagent_model::ToolDefinition::Function {
+                    strict: Strictness::Off,
+                    ..
+                }
+            )
     }));
     let wire = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
     // The sole top-level MCP call and its elicitation continuation reach the server.

@@ -35,10 +35,10 @@ pub use profile::{
 pub use projection::{
     CacheTtl, Deferral, HeaderPolicy, InstructionOverlay, InstructionStability, OutputRequirement,
     PreparedModelRequest, ProjectionOptions, PromptCacheConfig, PromptCacheRetention,
-    ProviderFileAuthorizer, ReplayRequirements, RequestSettings, ToolAddition, ToolChoice,
-    ToolKind, ToolSchemaSpec, ToolSearch, TransientInstruction, prepare, validate_media_url,
+    ProviderFileAuthorizer, ReplayRequirements, RequestSettings, Strictness, ToolAddition,
+    ToolChoice, ToolDefinition, ToolSearch, TransientInstruction, prepare, validate_media_url,
 };
-pub use recovery::{FreshPlan, GenerationProjector, ModelFallback, SelfHealingModel};
+pub use recovery::{FallbackPolicy, RecoveryPolicy, RecoveryProposal, SelfHealingPolicy};
 pub use stream::{
     DetachedAssemblerState, FinishReason, ModelStreamEvent, NativeEffectEvidence, PartDelta,
     PartId, PartKind, PartValue, ProviderEvent, ProviderMetadataUpdate, ProviderSuspension,
@@ -54,9 +54,9 @@ fn failure(kind: ErrorKind, code: &str, message: &str) -> SafeFailure {
 /// Boundary for provider-specific HTTP and SSE adapters.
 pub mod adapters;
 #[cfg(feature = "realtime")]
-pub use adapters::openai::realtime;
+pub mod realtime;
 
-/// Boundary for `SelfHealingModel` and provider-specific recovery.
+/// Side-effect-free generation recovery policies.
 pub mod recovery;
 
 /// Boundary for optional provider OAuth integration.

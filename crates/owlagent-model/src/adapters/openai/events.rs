@@ -45,7 +45,7 @@ pub(super) fn list<'a>(value: &'a Value, field: &str) -> DecodeResult<&'a [Value
         .ok_or_else(invalid)
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct EventState {
     next_part: u32,
     pub(super) next_call: u32,
@@ -176,12 +176,13 @@ fn usage_report(value: &Value, chat: bool) -> DecodeResult<RawUsageReport> {
     Ok(RawUsageReport { counts, inclusion })
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum FragmentKind {
     Text,
     Json,
     Arguments,
     Summary,
+    Raw,
     Refusal,
 }
 
@@ -195,6 +196,7 @@ impl FragmentKind {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Fragment {
     id: PartId,
     kind: FragmentKind,
@@ -220,6 +222,14 @@ impl Fragment {
                 item: summary_source.map(|(item, _)| item),
                 summary_index: summary_source.map(|(_, summary)| summary),
             },
+            FragmentKind::Raw => {
+                let (item, content_index) = summary_source.ok_or_else(invalid)?;
+                PartKind::ReasoningRaw {
+                    provenance: "openai_responses".into(),
+                    item,
+                    content_index,
+                }
+            }
             FragmentKind::Arguments => return Err(invalid()),
         };
         Ok(Self::new(state.start(part, events)?, kind))
@@ -293,10 +303,8 @@ impl Fragment {
         if self.closed {
             return Ok(());
         }
-        let value = match (self.kind, final_value) {
-            (FragmentKind::Json, Some(value)) => Some(PartValue::Json(
-                serde_json::from_str(value).map_err(|_| invalid())?,
-            )),
+        let value = match (self.kind, final_value.or(self.value.as_deref())) {
+            (FragmentKind::Json, Some(value)) => Some(super::super::output::output_json(value)),
             (FragmentKind::Arguments, Some(value)) => Some(PartValue::Arguments(value.to_owned())),
             (_, Some(value)) => Some(PartValue::Text(value.to_owned())),
             (_, None) => None,

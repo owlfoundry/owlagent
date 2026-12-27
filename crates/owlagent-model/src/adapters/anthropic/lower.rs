@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 
 use owlagent_core::{
-    Content, MediaSource, Message, ModelResponse, ReasoningTextKind, ResponsePart, SafeFailure,
+    Content, MediaSource, Message, ModelResponse, ReasoningTextKind, RequestPart, ResponsePart,
+    SafeFailure,
 };
 use serde_json::{Value, json};
 
 use crate::{
     CacheTtl, InstructionStability, OutputRequirement, PreparedModelRequest, PromptCacheConfig,
-    Support, ToolChoice, ToolKind,
+    Support, ToolChoice, ToolDefinition,
     projection::{projection_digest, projection_failure},
     stream::REPLAY_BINDING,
 };
@@ -16,11 +17,16 @@ use super::super::history::{
     Call, Reply, authenticated_url, batch, bytes, output_limit, plain_part, portable_text, private,
     required, turn, unsupported,
 };
-use super::MessagesOptions;
+use super::{MessagesOptions, decode::PausedTurn};
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "assemble one provider request with all projection settings"
+)]
 pub(super) fn request(
     prepared: &PreparedModelRequest,
     options: &MessagesOptions,
+    partial: Option<&PausedTurn>,
 ) -> Result<Value, SafeFailure> {
     let settings = prepared.settings();
     let cache = settings.anthropic_cache.unwrap_or(options.prompt_cache);
@@ -33,7 +39,7 @@ pub(super) fn request(
         .ok_or_else(|| projection_failure("anthropic_max_tokens_required"))?;
     let mut body =
         json!({"model": prepared.profile().route.model_id, "max_tokens": output, "stream": true});
-    tools(prepared, options, &mut body)?;
+    tools(prepared, &mut body)?;
     if let Some(thinking) = &settings.thinking {
         body["thinking"] = match thinking.as_str() {
             "disabled" => json!({"type":"disabled"}),
@@ -57,29 +63,54 @@ pub(super) fn request(
     }
     let mut system = Vec::new();
     let mut static_tail = None;
+    let mut dynamic_system = false;
     for instruction in prepared.instructions() {
         if instruction.role.as_deref() != Some("system") {
             return Err(unsupported());
         }
         let start = system.len();
+        dynamic_system |= instruction.stability == InstructionStability::Dynamic;
         for content in &instruction.content {
             if !matches!(content, Content::Text(text) if text.is_empty()) {
                 system.push(system_block(content)?);
             }
         }
-        if instruction.stability == InstructionStability::Static && system.len() > start {
+        if !dynamic_system
+            && instruction.stability == InstructionStability::Static
+            && system.len() > start
+        {
             static_tail = Some(system.len() - 1);
         }
     }
     let mut turns = Vec::new();
     let mut pending = Vec::new();
+    let mut ephemeral = BTreeSet::new();
     for (index, message) in prepared.history().messages.iter().enumerate() {
         match message {
             Message::Request(request) => {
                 let (replies, parts) = batch(request, pending.len())?;
                 let mut user = settle(&pending, replies)?;
                 pending.clear();
+                let (turn_index, offset) = turns
+                    .last()
+                    .filter(|turn: &&Value| turn["role"] == "user")
+                    .map_or((turns.len(), 0), |turn| {
+                        (
+                            turns.len() - 1,
+                            turn["content"].as_array().map_or(0, Vec::len),
+                        )
+                    });
                 for part in parts {
+                    let annotations = match part {
+                        RequestPart::Instructions { annotations, .. }
+                        | RequestPart::UserInput { annotations, .. }
+                        | RequestPart::RetryPrompt { annotations, .. }
+                        | RequestPart::Continuation { annotations, .. } => annotations,
+                        RequestPart::ToolReturn(part) => &part.annotations,
+                    };
+                    let dynamic = annotations
+                        .get("owlagent.cache_ephemeral")
+                        .is_some_and(|value| value == true);
                     let (instruction, content) = plain_part(part)?;
                     if instruction {
                         system.extend(
@@ -89,6 +120,12 @@ pub(super) fn request(
                                 .collect::<Result<Vec<_>, _>>()?,
                         );
                     } else {
+                        if dynamic {
+                            ephemeral.extend(
+                                (user.len()..user.len() + content.len())
+                                    .map(|index| (turn_index, offset + index)),
+                            );
+                        }
                         user.extend(content.iter().map(block).collect::<Result<Vec<_>, _>>()?);
                     }
                 }
@@ -115,16 +152,21 @@ pub(super) fn request(
     }
     body["messages"] = Value::Array(turns);
     if cache != PromptCacheConfig::OFF && limit > 0 {
-        mark_cache(&mut body, cache, limit, static_tail);
+        mark_cache(&mut body, cache, limit, static_tail, &ephemeral);
+    }
+    if let Some(paused) = partial {
+        if let Some(container) = &paused.container {
+            body["container"] = container.as_str().into();
+        }
+        body["messages"]
+            .as_array_mut()
+            .expect("built messages")
+            .push(json!({"role":"assistant","content":paused.blocks}));
     }
     Ok(body)
 }
 
-fn tools(
-    prepared: &PreparedModelRequest,
-    options: &MessagesOptions,
-    body: &mut Value,
-) -> Result<(), SafeFailure> {
+fn tools(prepared: &PreparedModelRequest, body: &mut Value) -> Result<(), SafeFailure> {
     let (out, force) = match prepared.output() {
         OutputRequirement::OutputTool {
             declarations,
@@ -141,19 +183,35 @@ fn tools(
     };
     let mut tools = Vec::new();
     for tool in prepared.tools().iter().chain(out) {
-        let item = match &tool.kind {
-            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => {
-                if !tool.schema.is_object() {
+        let item = match tool {
+            ToolDefinition::Function {
+                name,
+                input_schema,
+                description,
+                strict,
+                defer_loading,
+            } => {
+                if !input_schema.is_object() {
                     return Err(unsupported());
                 }
-                let mut item = json!({"name":tool.name, "input_schema":tool.schema});
-                if options.strict_tools && tool.kind != ToolKind::NonStrictFunction {
+                let mut item = json!({"name":name, "input_schema":input_schema});
+                if let Some(description) = description {
+                    item["description"] = json!(description);
+                }
+                if strict.enabled(prepared.profile().capabilities.strict_tools) {
                     item["strict"] = json!(true);
+                }
+                if *defer_loading {
+                    item["defer_loading"] = json!(true);
                 }
                 item
             }
-            ToolKind::Native { kind } => {
-                let mut definition = tool.schema.as_object().cloned().ok_or_else(unsupported)?;
+            ToolDefinition::Native {
+                name,
+                kind,
+                options,
+            } => {
+                let mut definition = options.as_object().cloned().ok_or_else(unsupported)?;
                 if definition.contains_key("type")
                     || definition.contains_key("name")
                     || definition.contains_key("cache_control")
@@ -161,7 +219,7 @@ fn tools(
                     return Err(unsupported());
                 }
                 definition.insert("type".into(), json!(kind));
-                definition.insert("name".into(), json!(tool.name));
+                definition.insert("name".into(), json!(name));
                 Value::Object(definition)
             }
         };
@@ -253,6 +311,7 @@ fn mark_cache(
     cache: PromptCacheConfig,
     limit: usize,
     static_tail: Option<usize>,
+    ephemeral: &BTreeSet<(usize, usize)>,
 ) {
     let tool = cache.tools.and_then(|ttl| {
         let index = body["tools"]
@@ -267,7 +326,7 @@ fn mark_cache(
         .map(|(ttl, index)| (CacheSite::System(index), ttl));
     let messages = body["messages"].as_array().expect("built messages");
     let (latest, previous) = cache.messages.map_or((None, None), |ttl| {
-        let (latest, previous) = message_tails(messages);
+        let (latest, previous) = message_tails(messages, ephemeral);
         (
             latest.map(|site| (site, ttl)),
             previous.map(|site| (site, ttl)),
@@ -293,24 +352,35 @@ fn mark_cache(
     }
 }
 
-fn message_tails(messages: &[Value]) -> (Option<CacheSite>, Option<CacheSite>) {
+fn message_tails(
+    messages: &[Value],
+    ephemeral: &BTreeSet<(usize, usize)>,
+) -> (Option<CacheSite>, Option<CacheSite>) {
     fn blocks(message: &Value) -> &[Value] {
         message["content"].as_array().expect("built message blocks")
     }
-    fn tail(message: &Value) -> Option<usize> {
+    let tail = |index: usize, message: &Value| {
         blocks(message)
             .iter()
-            .rposition(|block| match block["type"].as_str() {
-                Some("text") => block["text"].as_str().is_some_and(|text| !text.is_empty()),
-                Some("image" | "document" | "tool_use" | "tool_result") => true,
-                _ => false,
+            .enumerate()
+            .rev()
+            .find_map(|(block_index, block)| {
+                if ephemeral.contains(&(index, block_index)) {
+                    return None;
+                }
+                let stable = match block["type"].as_str() {
+                    Some("text") => block["text"].as_str().is_some_and(|text| !text.is_empty()),
+                    Some("image" | "document" | "tool_use" | "tool_result") => true,
+                    _ => false,
+                };
+                stable.then_some(block_index)
             })
-    }
+    };
     let Some((latest, new_tail)) = messages
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(index, message)| tail(message).map(|block| (index, block)))
+        .find_map(|(index, message)| tail(index, message).map(|block| (index, block)))
     else {
         return (None, None);
     };
@@ -325,7 +395,7 @@ fn message_tails(messages: &[Value]) -> (Option<CacheSite>, Option<CacheSite>) {
         let old = prior[..assistant]
             .iter()
             .rposition(|message| message["role"] == "user")?;
-        let tail = tail(&prior[old])?;
+        let tail = tail(old, &prior[old])?;
         let gap = blocks(&prior[old]).len() - tail - 1
             + prior[old + 1..]
                 .iter()

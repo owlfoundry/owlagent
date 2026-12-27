@@ -23,18 +23,22 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    InputReceipt, LiveCall, NEXT_SESSION, OutputPart, PCM, Playback, QUEUE, RealtimeClose,
-    RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput, RealtimeSession,
-    RealtimeToolResult, ResponseEnd, ResponseOutcome, ResultDelivery, ResultSend, charge, closed,
-    decode, read, supports, suppress_flag,
+    OpenAiRealtime, PCM, charge, decode, read, supports, suppress_flag,
     wire::{self, ClientEvent, ClientItem, EventKind, Frame, InputContent, Item},
     write,
+};
+use crate::realtime::{
+    Command, ImageGuard, InputReceipt, Interrupt, LiveCall, MessageEvent, NEXT_SESSION, OutputPart,
+    Playback, QUEUE, RealtimeClose, RealtimeConfig, RealtimeEvent, RealtimeHandle,
+    RealtimeHistoryRole, RealtimeHistoryTurn, RealtimeInput, RealtimeSession, RealtimeToolResult,
+    ReconnectPolicy, ResponseEnd, ResponseOutcome, ResultDelivery, ResultSend, SupplementGuard,
+    closed,
 };
 use crate::{
     AdmissionGuard, BudgetDisposition, CancellationToken, EstablishError, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
     ModelProfile, NativeEffectEvidence, NewGenerationReason, ProviderMetadataUpdate, Support,
-    ToolKind,
+    ToolDefinition,
     adapters::{TransportLimits, endpoint::IoScope, ws::Socket},
     admission::admission_failure,
     interface::{
@@ -45,45 +49,6 @@ use crate::{
     projection::projection_failure,
     stream::protocol,
 };
-
-type ImageGuard = Box<dyn FnOnce(&InputReceipt, &mut dyn FnMut() -> bool) + Send>;
-type SupplementGuard = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
-
-pub(super) enum Command {
-    GuardedImage(
-        String,
-        Bytes,
-        ImageGuard,
-        oneshot::Sender<Result<Option<InputReceipt>, SafeFailure>>,
-    ),
-    Send(
-        RealtimeInput,
-        oneshot::Sender<Result<InputReceipt, SafeFailure>>,
-    ),
-    Create(
-        Box<GenerationBinding>,
-        GenerationLimits,
-        oneshot::Sender<Result<ModelCallId, EstablishError>>,
-    ),
-    Result(
-        LiveCall,
-        RealtimeToolResult,
-        Box<dyn Fn() -> bool + Send + Sync>,
-        SupplementGuard,
-        oneshot::Sender<ResultDelivery>,
-    ),
-}
-
-pub(super) struct Interrupt {
-    pub response: ResponseId,
-    pub playback: Option<Playback>,
-    pub reply: oneshot::Sender<Result<(), SafeFailure>>,
-}
-
-pub(super) struct MessageEvent {
-    pub event: RealtimeEvent,
-    pub suppress: Option<Arc<AtomicBool>>,
-}
 
 struct Active {
     guard: AdmissionGuard,
@@ -131,7 +96,7 @@ struct ResultAwaiting {
 impl ResultAwaiting {
     fn unknown(&mut self) {
         if let Some(reply) = self.reply.take() {
-            let _ = reply.send(ResultDelivery::Unknown(self.evidence.clone()));
+            let _ = reply.send(ResultDelivery::Unconfirmed(self.evidence.clone()));
         }
     }
 }
@@ -145,6 +110,18 @@ impl Drop for ResultAwaiting {
 struct Owner {
     socket: Socket,
     session: u64,
+    model: OpenAiRealtime,
+    update: String,
+    thread: owlagent_core::ThreadId,
+    reconnect: ReconnectPolicy,
+    reconnects: u32,
+    history: Vec<RealtimeHistoryTurn>,
+    pending_text: BTreeMap<String, RealtimeHistoryTurn>,
+    pending_output: Vec<RealtimeHistoryTurn>,
+    unresolved_results: Vec<ResultSend>,
+    unresolved_inputs: Vec<InputReceipt>,
+    unresolved_playback: Option<Playback>,
+    input_transcription: bool,
     profile: ModelProfile,
     limits: TransportLimits,
     admission: Arc<dyn GenerationAdmission>,
@@ -172,9 +149,10 @@ struct Owner {
 
 pub(super) fn start(
     socket: Socket,
-    profile: ModelProfile,
+    model: OpenAiRealtime,
+    update: String,
     limits: TransportLimits,
-    config: RealtimeConfig,
+    mut config: RealtimeConfig,
     admission: Arc<dyn GenerationAdmission>,
     dropped: CancellationToken,
 ) -> RealtimeSession {
@@ -186,7 +164,19 @@ pub(super) fn start(
     let mut owner = Owner {
         socket,
         session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
-        profile,
+        profile: model.profile().clone(),
+        model,
+        update,
+        thread: config.thread.clone(),
+        reconnect: config.reconnect,
+        reconnects: 0,
+        history: std::mem::take(&mut config.history),
+        pending_text: BTreeMap::new(),
+        pending_output: Vec::new(),
+        unresolved_results: Vec::new(),
+        unresolved_inputs: Vec::new(),
+        unresolved_playback: None,
+        input_transcription: config.input_transcription,
         limits,
         admission,
         dropped: dropped.clone(),
@@ -204,8 +194,10 @@ pub(super) fn start(
         functions: config
             .tools
             .into_iter()
-            .filter(|tool| matches!(tool.kind, ToolKind::Function | ToolKind::NonStrictFunction))
-            .map(|tool| tool.name)
+            .filter_map(|tool| match tool {
+                ToolDefinition::Function { name, .. } => Some(name),
+                ToolDefinition::Native { .. } => None,
+            })
             .collect(),
         result: None,
         audio: None,
@@ -687,14 +679,122 @@ impl Owner {
                         else => std::future::pending().await,
                     }
                 } => match work {
-                    Work::Audio => self.write_audio().await?,
-                    Work::Command(Some(command)) => self.command(command).await?,
+                    Work::Audio => {
+                        if let Err(failure) = self.write_audio().await { self.reconnect_after(failure).await?; }
+                    }
+                    Work::Command(Some(command)) => {
+                        if let Err(failure) = self.command(command).await { self.reconnect_after(failure).await?; }
+                    }
                     Work::Command(None) => return Err(cancelled()),
-                    Work::Frame(frame) => self.receive(&frame?)?,
+                    Work::Frame(Ok(frame)) => self.receive(&frame)?,
+                    Work::Frame(Err(failure)) => self.reconnect_after(failure).await?,
                 }
 
             }
         }
+    }
+
+    async fn reconnect_after(&mut self, failure: SafeFailure) -> Result<(), SafeFailure> {
+        if self.is_closing
+            || self.closing.is_cancelled()
+            || self.dropped.is_cancelled()
+            || !matches!(
+                failure.code.as_str(),
+                "realtime_socket_eof" | "realtime_read_failed" | "realtime_write_failed"
+            )
+            || self.reconnect.max_per_drop == 0
+            || self.reconnects >= self.reconnect.max_per_session
+        {
+            return Err(failure);
+        }
+        self.stop_audio();
+        if let Some(result) = self.result.take() {
+            self.unresolved_results.push(result.evidence.clone());
+            // ResultAwaiting returns Unconfirmed through its drop implementation.
+        }
+        self.unresolved_inputs.extend(self.inputs.drain(..));
+        self.pending_text.clear();
+        self.pending_output.clear();
+        let calls = std::mem::take(&mut self.calls)
+            .into_iter()
+            .filter(|(_, settled)| settled.is_none())
+            .map(|(call, _)| call)
+            .collect::<Vec<_>>();
+        if !calls.is_empty() {
+            self.enqueue(RealtimeEvent::ToolCallsCancelled { calls }, None);
+        }
+        if let Some(active) = self.active.take() {
+            active.suppressed.store(true, Ordering::Release);
+            let evidence = active.guard.evidence().clone();
+            let disposition = active.guard.unresolved_disposition();
+            let reconciled = matches!(disposition, BudgetDisposition::Reconcile(_));
+            if let Err(cleanup) = finish_budget(active.guard, disposition, self.limits).await {
+                self.cleanup_failure = Some(cleanup);
+                self.unresolved_generation = Some(Box::new(evidence));
+                return Err(failure);
+            }
+            if reconciled {
+                self.unresolved_generation = Some(Box::new(evidence.clone()));
+            }
+            if let Some(drain) = active.drain {
+                if drain.playback.is_some() {
+                    self.unresolved_playback = drain.playback;
+                }
+                if let Some(reply) = drain.reply {
+                    let _ = reply.send(Err(failure.clone()));
+                }
+            }
+            let outcome = Box::new(ResponseOutcome {
+                end: ResponseEnd::Interrupted,
+                evidence,
+            });
+            self.last_response = Some(outcome.clone());
+            self.enqueue(RealtimeEvent::ResponseDone(outcome), None);
+        }
+        let mut retry = 0;
+        while let Some(delay) = self.reconnect.next_delay(retry, &mut self.reconnects) {
+            retry += 1;
+            let reconnect = async {
+                tokio::time::sleep(delay).await;
+                self.model
+                    .open_socket(&self.thread, &self.update, &self.history, &self.dropped)
+                    .await
+            };
+            let result = tokio::select! {
+                () = self.closing.cancelled() => return Err(closed()),
+                () = self.dropped.cancelled() => return Err(cancelled()),
+                result = reconnect => result,
+            };
+            if let Ok(socket) = result {
+                self.socket = socket;
+                // Seeds recreate confirmed text; they do not restore remote session state.
+                self.enqueue(
+                    RealtimeEvent::Reconnected {
+                        state_restored: false,
+                    },
+                    None,
+                );
+                return Ok(());
+            }
+        }
+        Err(failure)
+    }
+
+    fn record_turn(&mut self, turn: RealtimeHistoryTurn) {
+        self.history.push(turn);
+        // Seed only a bounded confirmed text suffix; media and tools are never replayed.
+        let limit = self.limits.total_bytes / 2;
+        let keep = self
+            .history
+            .iter()
+            .rev()
+            .take(128)
+            .scan(0usize, |size, turn| {
+                *size = size.saturating_add(turn.text.len());
+                (*size <= limit).then_some(())
+            })
+            .count();
+        self.history.drain(..self.history.len() - keep);
     }
 
     fn interrupt(&mut self, interrupt: Interrupt) {
@@ -1062,6 +1162,15 @@ impl Owner {
                     },
                 }
                 .encode(limit);
+                if body.is_ok() && self.reconnect.max_per_drop != 0 {
+                    self.pending_text.insert(
+                        id.clone(),
+                        RealtimeHistoryTurn {
+                            role: RealtimeHistoryRole::User,
+                            text,
+                        },
+                    );
+                }
                 (InputReceipt::Item(id), body)
             }
             RealtimeInput::Image { mime, bytes } => {
@@ -1258,6 +1367,15 @@ impl Owner {
     }
 
     fn enqueue(&mut self, event: RealtimeEvent, suppress: Option<Arc<AtomicBool>>) {
+        if self.reconnect.max_per_drop != 0
+            && let RealtimeEvent::TextDone { text, .. } | RealtimeEvent::TranscriptDone { text, .. } =
+                &event
+        {
+            self.pending_output.push(RealtimeHistoryTurn {
+                role: RealtimeHistoryRole::Assistant,
+                text: text.clone(),
+            });
+        }
         if self.is_closing
             || suppress
                 .as_ref()
@@ -1268,6 +1386,10 @@ impl Owner {
         self.queued.push_back(MessageEvent { event, suppress });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep socket event ordering and response fences in one place"
+    )]
     fn receive(&mut self, text: &str) -> Result<(), SafeFailure> {
         let mut frame = decode(text)?;
         let kind = frame.kind;
@@ -1318,7 +1440,27 @@ impl Owner {
                 return Ok(());
             }
             EventKind::ItemTruncated => return self.truncated(&mut frame),
-            EventKind::InputTranscription => {
+            EventKind::InputTranscriptDelta | EventKind::InputTranscriptDone
+                if self.input_transcription =>
+            {
+                let item_id = frame.item_id.take().ok_or_else(invalid)?.into_owned();
+                let event = if kind == EventKind::InputTranscriptDelta {
+                    RealtimeEvent::InputTranscriptDelta {
+                        item_id,
+                        text: frame.delta.take().ok_or_else(invalid)?.into_owned(),
+                    }
+                } else {
+                    RealtimeEvent::InputTranscriptDone {
+                        item_id,
+                        text: frame.transcript.take().ok_or_else(invalid)?.into_owned(),
+                    }
+                };
+                self.enqueue(event, None);
+                return Ok(());
+            }
+            EventKind::InputTranscription
+            | EventKind::InputTranscriptDelta
+            | EventKind::InputTranscriptDone => {
                 return Err(protocol("realtime_unadmitted_transcription"));
             }
             kind if kind.is_response() || kind == EventKind::Error => (),
@@ -1518,6 +1660,11 @@ impl Owner {
             self.inputs.remove(index);
             // A drain accepts no new inputs. The bounded pending-input list supplies all
             // ACKs that may be queued here, even when the consumer is backpressured.
+            if let InputReceipt::Item(id) = &receipt
+                && let Some(turn) = self.pending_text.remove(id)
+            {
+                self.record_turn(turn);
+            }
             self.enqueue(RealtimeEvent::InputAcknowledged(receipt), None);
         }
     }
@@ -1567,6 +1714,12 @@ impl Owner {
         } else if !self.is_closing {
             self.enqueue(RealtimeEvent::ResponseDone(response.clone()), None);
         }
+        let turns = std::mem::take(&mut self.pending_output);
+        if end == ResponseEnd::Completed && outcome.is_ok() {
+            for turn in turns {
+                self.record_turn(turn);
+            }
+        }
         self.last_response = Some(response);
         outcome
     }
@@ -1574,14 +1727,12 @@ impl Owner {
     async fn finish(mut self, mut failure: Option<SafeFailure>) -> RealtimeClose {
         self.closing.cancel();
         self.stop_audio();
-        let unresolved_results = self
-            .result
-            .take()
-            .map(|result| result.evidence.clone())
-            .into_iter()
-            .collect();
+        if let Some(result) = self.result.take() {
+            self.unresolved_results.push(result.evidence.clone());
+        }
+        self.unresolved_inputs.extend(self.inputs.drain(..));
         let _ = timeout(self.limits.deadline, self.socket.close(None)).await;
-        let mut unresolved_playback = None;
+        let mut unresolved_playback = self.unresolved_playback.take();
         if let Some(active) = self.active.take() {
             active.suppressed.store(true, Ordering::Release);
             let cause = active.correlate(failure.take().unwrap_or_else(closed));
@@ -1606,7 +1757,9 @@ impl Owner {
                 self.unresolved_generation = Some(Box::new(evidence));
             }
             if let Some(drain) = active.drain {
-                unresolved_playback = drain.playback;
+                if drain.playback.is_some() {
+                    unresolved_playback = drain.playback;
+                }
                 if let Some(reply) = drain.reply {
                     let _ = reply.send(Err(cause.clone()));
                 }
@@ -1618,8 +1771,8 @@ impl Owner {
             cleanup_failure: self.cleanup_failure,
             response: self.last_response,
             unresolved_generation: self.unresolved_generation,
-            unresolved_results,
-            unresolved_inputs: self.inputs.into(),
+            unresolved_results: self.unresolved_results,
+            unresolved_inputs: self.unresolved_inputs,
             unresolved_playback,
         }
     }

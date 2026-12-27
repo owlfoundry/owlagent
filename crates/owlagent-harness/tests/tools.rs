@@ -15,8 +15,8 @@ use owlagent_harness::{
     tools::{PermissionMode, Tool, ToolDeclaration, ToolGroup},
 };
 use owlagent_model::{
-    FinishReason, NewGenerationReason, PartKind, PartValue, ProviderEvent, ToolKind,
-    ToolSchemaSpec,
+    FinishReason, NewGenerationReason, PartKind, PartValue, ProviderEvent, Strictness,
+    ToolDefinition,
     testing::{ScriptedModel, Step},
 };
 use serde_json::{Value, json};
@@ -126,10 +126,12 @@ fn output_turn(value: &str) -> Vec<Step> {
 
 fn output_schema() -> OutputSchema {
     OutputSchema::Tools {
-        declarations: vec![ToolSchemaSpec {
+        declarations: vec![ToolDefinition::Function {
             name: "answer".into(),
-            schema: json!({"type":"object", "description":"Return the business answer.", "properties":{"answer":{"type":"string"}}, "required":["answer"]}),
-            kind: ToolKind::Function,
+            input_schema: json!({"type":"object", "description":"Return the business answer.", "properties":{"answer":{"type":"string"}}, "required":["answer"]}),
+            description: None,
+            strict: Strictness::Auto,
+            defer_loading: false,
         }],
         forced_choice: None,
     }
@@ -462,7 +464,7 @@ async fn proxy_uses_a_closed_directory_and_shares_target_corrections_without_env
             request
                 .tools()
                 .iter()
-                .all(|tool| tool.kind == ToolKind::Proxy)
+                .all(|tool| matches!(tool, ToolDefinition::Function { .. }))
         );
     }
     assert!(
@@ -554,6 +556,6 @@ async fn owner_contribution_is_frozen_once_per_step_and_old_names_are_closed() {
     assert_eq!(*capability.steps.lock().unwrap(), [0, 1]);
     assert_eq!(capability.calls.load(Ordering::SeqCst), 1);
     let requests = model.received();
-    assert_eq!(requests[0].0.tools()[0].name, "turn_0");
-    assert_eq!(requests[1].0.tools()[0].name, "turn_1");
+    assert_eq!(requests[0].0.tools()[0].name(), "turn_0");
+    assert_eq!(requests[1].0.tools()[0].name(), "turn_1");
 }

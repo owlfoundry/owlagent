@@ -82,6 +82,7 @@ impl AuthorizedTarget {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct BoundEndpoint {
     pub(super) target: AuthorizedTarget,
     pub(super) limits: TransportLimits,

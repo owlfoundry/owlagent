@@ -20,7 +20,6 @@ use super::{AuthSource, EndpointPolicy, TransportLimits, generate::HttpModel, ht
 pub struct MessagesOptions {
     pub version: String,
     pub beta: Option<String>,
-    pub strict_tools: bool,
     pub prompt_cache: crate::PromptCacheConfig,
     /// The exact encrypted block and Host's audience designation. Other blocks stay private.
     pub public_encrypted_reasoning: Option<PublicEncryptedBlock>,
@@ -38,7 +37,6 @@ impl Default for MessagesOptions {
         Self {
             version: "2023-06-01".into(),
             beta: None,
-            strict_tools: false,
             prompt_cache: crate::PromptCacheConfig::OFF,
             public_encrypted_reasoning: None,
         }
@@ -169,12 +167,22 @@ impl Model for AnthropicMessages {
             &self.headers,
             &["x-api-key", "authorization"],
             |dispatch| {
-                let body =
-                    lower::request(&dispatch.prepared, &self.options).map_err(before_send)?;
+                let limit = self.model.total_bytes();
+                let paused = dispatch
+                    .continuation
+                    .as_ref()
+                    .map(|suspension| decode::PausedTurn::load(suspension.requirements(), limit))
+                    .transpose()
+                    .map_err(before_send)?;
+                let body = lower::request(&dispatch.prepared, &self.options, paused.as_ref())
+                    .map_err(before_send)?;
                 let decoder = decode::MessagesDecoder::new(
                     dispatch,
                     self.options.public_encrypted_reasoning.clone(),
-                );
+                    paused,
+                    limit,
+                )
+                .map_err(before_send)?;
                 Ok((body, decoder))
             },
         ))

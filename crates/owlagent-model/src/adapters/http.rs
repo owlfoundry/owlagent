@@ -29,6 +29,14 @@ use super::{
 #[cfg(feature = "oauth")]
 use super::unauthorized::Unauthorized;
 
+pub(super) enum SseOperation<'a> {
+    Create(&'a Value),
+    Retrieve {
+        response_id: &'a str,
+        starting_after: u64,
+    },
+}
+
 pub(super) struct SseConnection {
     pub endpoint: BoundEndpoint,
     pub auth: Arc<dyn AuthSource>,
@@ -58,20 +66,62 @@ impl SseConnection {
     pub(super) async fn send(
         &self,
         dispatch: &DispatchRequest,
-        body: &Value,
+        operation: SseOperation<'_>,
         owned: &HeaderMap,
         attempt: &mut ReplayAttempt,
         validate: impl FnOnce(&ScopedHeaders) -> Result<(), DispatchError>,
         before_create: Option<impl FnOnce() -> Result<(), SafeFailure>>,
     ) -> Result<SseResponse, DispatchError> {
+        let bad = || before_send(projection_failure("provider_request_invalid"));
+        let mut retrieval = None;
+        if let SseOperation::Retrieve {
+            response_id,
+            starting_after,
+        } = operation
+        {
+            let mut endpoint = self.endpoint.clone();
+            endpoint
+                .target
+                .url
+                .path_segments_mut()
+                .map_err(|()| bad())?
+                .pop_if_empty()
+                .push(response_id);
+            endpoint
+                .target
+                .url
+                .query_pairs_mut()
+                .append_pair("stream", "true")
+                .append_pair("starting_after", &starting_after.to_string());
+            retrieval = Some(endpoint);
+        }
+        let endpoint = retrieval.as_ref().unwrap_or(&self.endpoint);
         let auth = attempt
-            .authorize(&self.endpoint, dispatch, self.auth.as_ref())
+            .authorize(endpoint, dispatch, self.auth.as_ref())
             .await?;
+        if (matches!(operation, SseOperation::Retrieve { .. })
+            || matches!(operation, SseOperation::Create(body) if body["background"] == true))
+            && Some(auth.account()) != endpoint.target.origin.account.as_deref()
+        {
+            return Err(before_send(projection_failure(
+                "provider_credentials_scope_mismatch",
+            )));
+        }
         validate(&auth)?;
         let headers = headers(&dispatch.prepared, &auth, owned)?;
-        let body = serde_json::to_vec(body)
-            .map_err(|_| before_send(projection_failure("provider_request_invalid")))?;
-        let request = sse_request(&self.client, &self.endpoint, headers, body)?;
+        let request = match operation {
+            SseOperation::Create(body) => {
+                let body = serde_json::to_vec(body).map_err(|_| bad())?;
+                sse_request(&self.client, endpoint, headers, body)?
+            }
+            SseOperation::Retrieve { .. } => self
+                .client
+                .get(endpoint.target.url.clone())
+                .headers(headers)
+                .header(ACCEPT, "text/event-stream")
+                .build()
+                .map_err(|_| bad())?,
+        };
         #[cfg(feature = "oauth")]
         let replayable_body = before_create.is_none();
         let response = execute_create(&self.client, dispatch, request, &attempt.io, || {

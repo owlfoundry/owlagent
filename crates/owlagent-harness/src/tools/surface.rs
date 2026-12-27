@@ -4,7 +4,7 @@ use std::{
 };
 
 use owlagent_core::SafeFailure;
-use owlagent_model::{ToolSchemaSpec, TransientInstruction};
+use owlagent_model::{ToolDefinition, TransientInstruction};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -45,7 +45,7 @@ pub(crate) struct PreparedSurface {
     directory: Directory,
     #[cfg(feature = "codeact")]
     codeact: Option<CodeActDirectory>,
-    tools: Vec<ToolSchemaSpec>,
+    tools: Vec<ToolDefinition>,
     instructions: Vec<TransientInstruction>,
     outputs: BTreeMap<String, Value>,
 }
@@ -63,12 +63,12 @@ impl PreparedSurface {
         overrides: &BTreeMap<String, ToolOverride>,
         permissions: &ToolPermissions,
         dependencies: TypeId,
-        outputs: &[ToolSchemaSpec],
+        outputs: &[ToolDefinition],
         execution: SurfaceExecution,
     ) -> Result<Self, SafeFailure> {
         let outputs: BTreeMap<_, _> = outputs
             .iter()
-            .map(|tool| (tool.name.clone(), tool.schema.clone()))
+            .filter_map(|tool| Some((tool.name().to_owned(), tool.input_schema()?.clone())))
             .collect();
         let targets = collect(
             candidates,
@@ -242,7 +242,7 @@ impl PreparedSurface {
         })
     }
 
-    pub(crate) fn tools(&self) -> &[ToolSchemaSpec] {
+    pub(crate) fn tools(&self) -> &[ToolDefinition] {
         &self.tools
     }
     pub(crate) fn instructions(&self) -> &[TransientInstruction] {
@@ -603,7 +603,6 @@ fn encode(segment: &str) -> String {
 mod tests {
     use super::*;
 
-    use owlagent_model::ToolKind;
     use serde_json::{Value, json};
 
     use crate::tools::{Tool, ToolDeclaration, ToolGroup};
@@ -710,9 +709,9 @@ mod tests {
         for schema in surface
             .tools()
             .iter()
-            .filter(|spec| spec.kind == ToolKind::Proxy)
+            .filter(|spec| surface.direct(spec.name()).is_none())
         {
-            let encoded = schema.schema.to_string();
+            let encoded = schema.input_schema().unwrap().to_string();
             assert!(!encoded.contains("sys_io"));
             assert!(!encoded.contains("read_one"));
         }

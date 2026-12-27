@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use owlagent_core::{CallArguments, ErrorKind, SafeFailure};
-use owlagent_model::{ToolKind, ToolSchemaSpec};
+use owlagent_model::{Strictness, ToolDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,7 +42,7 @@ impl Control {
         }
     }
 
-    pub(crate) fn projection(self) -> ToolSchemaSpec {
+    pub(crate) fn projection(self) -> ToolDefinition {
         let mut props = serde_json::Map::new();
         let mut add = |key: &str, schema| {
             props.insert(key.into(), schema);
@@ -96,10 +96,12 @@ impl Control {
                 &["group", "name", "arguments"],
             ),
         };
-        ToolSchemaSpec {
+        ToolDefinition::Function {
             name: self.name().into(),
-            kind: ToolKind::Proxy,
-            schema: json!({ "type":"object", "description":description, "properties": props, "required": required, "additionalProperties": false }),
+            description: Some(description.into()),
+            strict: Strictness::Auto,
+            defer_loading: false,
+            input_schema: json!({ "type":"object", "properties": props, "required": required, "additionalProperties": false }),
         }
     }
 }

@@ -1,6 +1,8 @@
 #![cfg(feature = "realtime")]
 
 mod common;
+#[path = "realtime/google.rs"]
+mod google;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -9,14 +11,15 @@ use bytes::Bytes;
 use common::{Admission, BudgetLog};
 use futures_util::{SinkExt, StreamExt};
 use owlagent_core::{ModelCallId, ProviderOrigin, ResponseId, ThreadId};
+use owlagent_model::adapters::openai::realtime::OpenAiRealtime;
 use owlagent_model::{
     BudgetDisposition, CancellationToken, DispatchEvidence, GenerationLimits, ModelCapabilities,
-    ModelProfile, ModelRoute, NewGenerationReason, Support, ToolKind, ToolSchemaSpec,
+    ModelProfile, ModelRoute, NewGenerationReason, Support, ToolDefinition,
     adapters::{AuthSource, EndpointPolicy, StaticApiKey, TransportLimits, openai::ModelAffinity},
     realtime::{
-        InputReceipt, LiveCall, OpenAiRealtime, OutputMode, Playback, RealtimeBinding,
-        RealtimeConfig, RealtimeEvent, RealtimeInput, RealtimeResultImage, RealtimeSession,
-        RealtimeToolResult, ResponseEnd, ResponseOutcome, ResultDelivery,
+        InputReceipt, LiveCall, OutputMode, Playback, RealtimeBinding, RealtimeConfig,
+        RealtimeEvent, RealtimeInput, RealtimeResultImage, RealtimeSession, RealtimeToolResult,
+        ResponseEnd, ResponseOutcome, ResultDelivery,
     },
 };
 use serde_json::{Value, json};
@@ -87,10 +90,12 @@ fn config() -> RealtimeConfig {
 }
 fn tools_config() -> RealtimeConfig {
     let mut config = config();
-    config.tools.push(ToolSchemaSpec {
+    config.tools.push(ToolDefinition::Function {
         name: "tool".into(),
-        schema: json!({"type":"object"}),
-        kind: ToolKind::Function,
+        input_schema: json!({"type":"object"}),
+        description: None,
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
     });
     config
 }
@@ -499,12 +504,10 @@ async fn interrupt_drains_full_queue_retains_late_usage_and_native_effects() {
     let admission = Arc::new(Admission::default());
     let mut config = config();
     config.output = OutputMode::Audio;
-    config.tools.push(ToolSchemaSpec {
+    config.tools.push(ToolDefinition::Native {
         name: "search".into(),
-        kind: ToolKind::Native {
-            kind: "web_search".into(),
-        },
-        schema: Value::Null,
+        options: Value::Null,
+        kind: "web_search".into(),
     });
     let mut session = connect(&model, config, admission.clone(), CancellationToken::new()).await;
     let handle = session.handle();
@@ -806,7 +809,7 @@ async fn assert_audio(ws: &mut Peer, expected: &[u8]) {
     let mut collected = Vec::new();
     while collected.len() < expected.len() {
         let raw = next_text(ws).await.unwrap();
-        assert!(raw.len() <= 320);
+        assert!(raw.len() <= 450);
         let audio: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(audio["type"], "input_audio_buffer.append");
         let chunk = STANDARD.decode(audio["audio"].as_str().unwrap()).unwrap();
@@ -835,7 +838,7 @@ async fn media_framing_bounds_and_transcript_is_not_playback_or_text() {
     let model = model(
         &listener,
         TransportLimits {
-            event_bytes: 320,
+            event_bytes: 450,
             ..limits()
         },
     );
@@ -985,9 +988,11 @@ async fn result_requires_both_ack_identifiers_and_reconnect_never_replays() {
             ready(&mut new).await;
             assert!(next_text(&mut new).await.is_none());
         });
+        let mut config = tools_config();
+        config.reconnect.max_per_drop = 0;
         let mut session = connect(
             &model,
-            tools_config(),
+            config,
             Arc::new(Admission::default()),
             CancellationToken::new(),
         )
@@ -1006,7 +1011,7 @@ async fn result_requires_both_ack_identifiers_and_reconnect_never_replays() {
             ResultDelivery::Confirmed(evidence) if ack == "matched" => {
                 assert_eq!(evidence.call, call);
             }
-            ResultDelivery::Unknown(evidence) if ack != "matched" => {
+            ResultDelivery::Unconfirmed(evidence) if ack != "matched" => {
                 assert_eq!(evidence.call, call);
                 assert_eq!(handle.closed().await.unresolved_results, [evidence]);
             }
@@ -1030,6 +1035,78 @@ async fn result_requires_both_ack_identifiers_and_reconnect_never_replays() {
         reconnected.close().await;
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn automatic_reconnect_seeds_history_but_does_not_repeat_an_unconfirmed_result() {
+    use owlagent_model::realtime::{RealtimeHistoryRole, RealtimeHistoryTurn};
+
+    let listener = listen().await;
+    let model = model(&listener, limits());
+    let server = tokio::spawn(async move {
+        let mut old = accept(&listener).await;
+        ready(&mut old).await;
+        let seed = recv(&mut old, "conversation.item.create").await;
+        assert_eq!(seed["item"]["content"][0]["text"], "known history");
+        emit(
+            &mut old,
+            json!({"type":"conversation.item.added","item":seed["item"]}),
+        )
+        .await;
+        created(&mut old, "provider").await;
+        emit(&mut old, json!({"type":"response.output_item.done","response_id":"provider","item":{"id":"function","type":"function_call","status":"completed","call_id":"call","name":"tool","arguments":"{\"x\":42}"}})).await;
+        done(&mut old, "provider", "completed").await;
+        let output = recv(&mut old, "conversation.item.create").await;
+        assert_eq!(output["item"]["type"], "function_call_output");
+        drop(old);
+
+        let mut new = accept(&listener).await;
+        ready(&mut new).await;
+        assert_eq!(recv(&mut new, "conversation.item.create").await, seed);
+        emit(
+            &mut new,
+            json!({"type":"conversation.item.added","item":seed["item"]}),
+        )
+        .await;
+        assert!(next_text(&mut new).await.is_none());
+    });
+    let mut config = tools_config();
+    config.history.push(RealtimeHistoryTurn {
+        role: RealtimeHistoryRole::User,
+        text: "known history".into(),
+    });
+    let admission = Arc::new(Admission::default());
+    let mut session = connect(&model, config, admission.clone(), CancellationToken::new()).await;
+    let handle = session.handle();
+    handle
+        .create_response(binding(1), GenerationLimits::default())
+        .await
+        .unwrap();
+    let call = call_event(&mut session).await;
+    assert_eq!(outcome(&mut session).await.end, ResponseEnd::Completed);
+    let ResultDelivery::Unconfirmed(evidence) =
+        handle.send_result(call.clone(), "uncertain".into()).await
+    else {
+        panic!("the server disconnected without acknowledging the tool result");
+    };
+    assert_eq!(evidence.call, call);
+    assert!(matches!(
+        event(&mut session).await,
+        RealtimeEvent::ToolCallsCancelled { calls } if calls == [call.clone()]
+    ));
+    assert!(matches!(
+        event(&mut session).await,
+        RealtimeEvent::Reconnected {
+            state_restored: false
+        }
+    ));
+    assert!(matches!(
+        handle.send_result(call, "not repeated".into()).await,
+        ResultDelivery::NotSent(_)
+    ));
+    assert_eq!(admission.calls(), 1);
+    assert_eq!(session.close().await.unresolved_results, [evidence]);
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -1094,7 +1171,7 @@ async fn tool_result_authority_is_checked_at_each_write() {
             );
         } else {
             assert!(
-                matches!(result, ResultDelivery::Unknown(evidence) if evidence.supplement_item_id.is_none())
+                matches!(result, ResultDelivery::Unconfirmed(evidence) if evidence.supplement_item_id.is_none())
             );
         }
         assert_eq!(checks.load(SeqCst), allowed_writes + 1);
@@ -1308,7 +1385,7 @@ async fn unresolved_result_is_unknown_after_interrupt_or_ack_deadline() {
         if interrupt {
             handle.interrupt(response, None).await.unwrap();
         }
-        let ResultDelivery::Unknown(evidence) = send.await.unwrap() else {
+        let ResultDelivery::Unconfirmed(evidence) = send.await.unwrap() else {
             panic!("provider acceptance was not established")
         };
         let close = handle.closed().await;

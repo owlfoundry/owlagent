@@ -100,7 +100,7 @@ macro_rules! capabilities {
 }
 
 capabilities! {
-    flags: media_bytes, media_url, provider_file, cache_breakpoints, function_tools,
+    flags: media_bytes, media_url, provider_file, cache_breakpoints, function_tools, strict_tools, prompt_cache_key,
         parallel_tools, tool_choice, native_tools, defer_standalone, defer_with_tool_search,
         search_native, search_client, add_by_reference, add_with_definitions,
         native_json_object, native_json_schema, output_tool, forced_output_choice,

@@ -16,7 +16,7 @@ use owlagent_model::{
     CacheTtl, CancellationToken, EstablishError, FinishReason, InstructionOverlay,
     InstructionStability, Model, ModelCapabilities, ModelProfile, ModelRoute, OutputRequirement,
     ProjectionOptions, PromptCacheConfig, PromptCacheRetention, ResponseCandidate,
-    StreamDisposition, Support, ToolKind, ToolSchemaSpec, TransientInstruction, Transport,
+    StreamDisposition, Support, ToolDefinition, TransientInstruction, Transport,
     adapters::{
         CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions},
@@ -92,6 +92,11 @@ fn profile(adapter: &str, family: &str, model_id: &str) -> ModelProfile {
             conversation: Support::Yes,
             cache_breakpoints: Support::Yes,
             function_tools: Support::Yes,
+            prompt_cache_key: if adapter == "openai" {
+                Support::Yes
+            } else {
+                Support::No
+            },
             native_tools: Support::Yes,
             output_tool: Support::Yes,
             native_tool_kinds: Some(BTreeSet::from(["custom".into()])),
@@ -255,11 +260,13 @@ fn baseline(value: &str) -> TransientInstruction {
     TransientInstruction::text(value).with_stability(InstructionStability::AppendOnChange)
 }
 
-fn tool(name: &str) -> ToolSchemaSpec {
-    ToolSchemaSpec {
+fn tool(name: &str) -> ToolDefinition {
+    ToolDefinition::Function {
         name: name.into(),
-        schema: json!({"type":"object","properties":{}}),
-        kind: ToolKind::Function,
+        input_schema: json!({"type":"object","properties":{}}),
+        description: None,
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
     }
 }
 
@@ -438,8 +445,8 @@ fn assert_golden_body(provider: &str, body: &Value, history_len: usize, dynamic:
             assert_eq!(
                 body["tools"],
                 json!([
-                    {"type":"function","function":{"name":"first","parameters":tool_schema}},
-                    {"type":"function","function":{"name":"second","parameters":tool_schema}}
+                    {"type":"function","function":{"name":"first","parameters":tool_schema,"strict":false}},
+                    {"type":"function","function":{"name":"second","parameters":tool_schema,"strict":false}}
                 ])
             );
         }
@@ -747,7 +754,7 @@ async fn openai_cache_key_and_retention_are_independent_and_precede_affinity() {
                 &wire,
                 profile,
                 ResponsesOptions {
-                    prompt_cache_key: true,
+                    prompt_cache_key: owlagent_model::adapters::openai::PromptCacheKeyPolicy::Auto,
                     ..ResponsesOptions::default()
                 },
             ))
@@ -769,7 +776,7 @@ async fn openai_cache_key_and_retention_are_independent_and_precede_affinity() {
             let body = bodies(&wire).pop().unwrap();
             assert_eq!(
                 body["prompt_cache_key"].as_str(),
-                key.or((!chat_route).then_some(affinity.as_str()))
+                key.or(Some(affinity.as_str()))
             );
             assert_eq!(
                 body["prompt_cache_retention"].as_str(),
@@ -800,16 +807,16 @@ async fn anthropic_slots_lookback_and_ttls_follow_wire_block_order() {
         let model = anthropic(&wire, profile, PromptCacheConfig::OFF);
         let h = anthropic_tool_dialog(gap);
         let mut opts = plan("D1");
-        opts.tools = vec![ToolSchemaSpec {
+        opts.tools = vec![ToolDefinition::Native {
             name: "deferred".into(),
-            schema: json!({"defer_loading":true,"input_schema":{"type":"object"}}),
-            kind: ToolKind::Native {
-                kind: "custom".into(),
-            },
+            options: json!({"defer_loading":true,"input_schema":{"type":"object"}}),
+            kind: "custom".into(),
         }];
         if loadable {
             let mut regular = tool("lookup");
-            regular.schema["defer_loading"] = true.into(); // A schema property does not defer the wire tool.
+            if let ToolDefinition::Function { input_schema, .. } = &mut regular {
+                input_schema["defer_loading"] = true.into(); // A schema property does not defer the wire tool.
+            }
             opts.tools.insert(0, regular);
         }
         opts.output = OutputRequirement::Text;
@@ -957,11 +964,11 @@ async fn exercise_item_trim(profile: ModelProfile, opts: ProjectionOptions) -> V
     let base = Arc::new(responses(&wire, profile, ResponsesOptions::default()));
     let mut history = dialog();
     history.messages.truncate(1);
-    let projector: Arc<dyn owlagent_model::GenerationProjector> = Arc::new({
+    let projector: Arc<dyn common::recovery::GenerationProjector> = Arc::new({
         let history = history.clone();
         let opts = opts.clone();
         move |binding: &owlagent_model::GenerationBinding, profile: &ModelProfile, _| {
-            Ok(owlagent_model::FreshPlan {
+            Ok(common::recovery::FreshPlan {
                 prepared: prepare(&history, profile, opts.clone())?,
                 binding: binding.clone(),
                 limits: owlagent_model::GenerationLimits::default(),
@@ -969,7 +976,7 @@ async fn exercise_item_trim(profile: ModelProfile, opts: ProjectionOptions) -> V
             })
         }
     });
-    let model = owlagent_model::SelfHealingModel::new(base, &projector);
+    let model = common::recovery::RepairScenario::new(base, &projector);
     send(&model, 1, &history, opts).await.unwrap();
     bodies(&wire)
 }

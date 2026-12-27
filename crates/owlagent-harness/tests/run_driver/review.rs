@@ -10,7 +10,6 @@ use owlagent_model::{
     BudgetDisposition, CancellationToken, DispatchObservation, DispatchRequest, DispatchStream,
     EstablishError, GenerationAdmission, Model, ModelProfile, ModelStream, ModelStreamRequest,
     NativeEffectEvidence, PartDelta, ProviderEvent, ProviderMetadataUpdate, ReplayBytes, establish,
-    recovery::{GenerationProjector, ModelFallback, SelfHealingModel},
     testing::fixture_profile,
 };
 use time::OffsetDateTime;
@@ -536,28 +535,6 @@ async fn publishes_atomic_and_chunked_text_once_without_nonpublic_parts() {
         } else {
             assert_eq!(deltas, [(1, "one two")]);
         }
-    }
-}
-
-#[tokio::test]
-async fn model_recovery_wrappers_are_rejected_before_dispatch_or_started() {
-    let model: Arc<dyn Model> =
-        Arc::new(FunctionModel::new(|_, _| -> stream::Empty<ProviderEvent> {
-            panic!("wrapper must not dispatch")
-        }));
-    let projector: Arc<dyn GenerationProjector> =
-        Arc::new(|_: &_, _: &_, _| panic!("wrapper must not project"));
-    let fallback = ModelFallback::new(model.clone(), [], &projector).unwrap();
-    let healing = SelfHealingModel::new(model, &projector);
-    for wrapper in [Arc::new(fallback) as Arc<dyn Model>, Arc::new(healing)] {
-        let host = TestHost::new(wrapper);
-        let (events, result) =
-            drain(text_agent().run(input()).host(host.bindings().0).stream()).await;
-        assert_eq!(failed(&result).code, "model_recovery_unsupported");
-        assert_eq!(events.len(), 0);
-        assert_eq!(host.evidence().admissions.len(), 0);
-        assert_eq!(result.pending_usage.holds.len(), 0);
-        assert_eq!(result.pending_usage.unfenced.len(), 0);
     }
 }
 
