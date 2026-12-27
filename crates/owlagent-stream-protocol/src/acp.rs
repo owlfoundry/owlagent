@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use owlagent_harness::subagents::acp::{Observation, ObservedSession, StopReason};
+use owlagent_harness::subagents::acp::{Observation, ObservedSession, StopReason, bridge};
 use serde_json::{Value, json};
 
 use crate::{
@@ -15,6 +15,14 @@ use crate::{
 enum Kind {
     Message,
     Thought,
+}
+
+type PeerCall = (String, String);
+type ToolAnchor = (PeerCall, Option<WrapperIdentity>);
+
+enum WrapperIdentity {
+    AwaitingInput,
+    Target(String),
 }
 
 struct Open {
@@ -32,6 +40,8 @@ pub struct AcpRunStream {
     request: u64,
     sequence: u64,
     open: BTreeMap<String, Open>,
+    host_server: Option<String>,
+    wrappers: BTreeMap<PeerCall, WrapperIdentity>,
     finished: bool,
 }
 
@@ -43,6 +53,7 @@ impl AcpRunStream {
         session: String,
         incarnation: String,
         request: u64,
+        host_server: Option<String>,
     ) -> (Self, Event) {
         let event = Event::RunStarted {
             header: BaseEvent::default(),
@@ -61,6 +72,8 @@ impl AcpRunStream {
                 request,
                 sequence: 0,
                 open: BTreeMap::new(),
+                host_server,
+                wrappers: BTreeMap::new(),
                 finished: false,
             },
             event,
@@ -167,7 +180,7 @@ impl AcpRunStream {
                     "usage_update" => ("owlagent.acp.usage", &["size", "used", "cost"]),
                     _ => (
                         "owlagent.acp.tool",
-                        &["toolCallId", "title", "kind", "status"],
+                        &["toolCallId", "name", "title", "kind", "status"],
                     ),
                 };
                 let mut value = json!({"update":update});
@@ -176,6 +189,9 @@ impl AcpRunStream {
                         value[*key] = field.clone();
                     }
                 }
+                let anchor = (name == "owlagent.acp.tool")
+                    .then(|| self.project_host_tool(item, &mut value))
+                    .flatten();
                 frames = fragment::fragment(
                     Event::Custom {
                         header: base,
@@ -186,6 +202,13 @@ impl AcpRunStream {
                     sequence,
                     0,
                 )?;
+                if let Some((key, tool)) = anchor {
+                    if let Some(tool) = tool {
+                        self.wrappers.insert(key, tool);
+                    } else {
+                        self.wrappers.remove(&key);
+                    }
+                }
             }
             _ => return Ok(Vec::new()),
         }
@@ -242,8 +265,49 @@ impl AcpRunStream {
                 }
             }
         });
+        self.wrappers.clear();
         self.finished = true;
         Ok(frames)
+    }
+
+    // Stage the row anchor alongside the fragmentable frame; a failed frame changes no anchor.
+    fn project_host_tool(&self, item: &Observation, value: &mut Value) -> Option<ToolAnchor> {
+        let server = self.host_server.as_deref()?;
+        let update = &item.update;
+        let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+        let key = (item.session_id.clone(), id.to_owned());
+        let prior = if update["sessionUpdate"] == "tool_call_update" {
+            self.wrappers.get(&key)
+        } else {
+            None
+        };
+        let peer_name = update["name"]
+            .as_str()
+            .or(prior.map(|_| bridge::MCP_ENVELOPE_NAME));
+        if peer_name != Some(bridge::MCP_ENVELOPE_NAME) {
+            return Some((key, None));
+        }
+        let raw = &update["rawInput"];
+        if let Some((target, arguments)) =
+            bridge::unwrap_host_tool(server, bridge::MCP_ENVELOPE_NAME, raw)
+        {
+            value["name"] = target.into();
+            value["hostTool"] = true.into();
+            if let Some(arguments) = arguments {
+                value["rawInput"] = arguments.clone();
+            }
+            return Some((key, Some(WrapperIdentity::Target(target.to_owned()))));
+        }
+        if !raw.is_null() {
+            return Some((key, None));
+        }
+        if let Some(WrapperIdentity::Target(target)) = prior {
+            value["name"] = target.as_str().into();
+            value["hostTool"] = true.into();
+            None
+        } else {
+            Some((key, Some(WrapperIdentity::AwaitingInput)))
+        }
     }
 
     fn peer(&self, session: &str) -> String {

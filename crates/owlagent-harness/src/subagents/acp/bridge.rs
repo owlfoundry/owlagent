@@ -101,6 +101,30 @@ fn empty_arguments() -> Value {
     json!({})
 }
 
+pub const MCP_ENVELOPE_NAME: &str = "call_mcp_tool";
+
+/// Recognize a peer's wrapper for this Host's MCP server for observation correlation.
+/// The observation is not dispatch evidence and supplies no authority to call the tool.
+#[must_use]
+pub fn unwrap_host_tool<'a>(
+    host_server: &str,
+    peer_name: &str,
+    raw_input: &'a Value,
+) -> Option<(&'a str, Option<&'a Value>)> {
+    if peer_name != MCP_ENVELOPE_NAME || host_server.is_empty() {
+        return None;
+    }
+    let input = raw_input.as_object()?;
+    if input.get("ServerName")?.as_str()? != host_server {
+        return None;
+    }
+    let name = input
+        .get("ToolName")?
+        .as_str()
+        .filter(|name| !name.is_empty())?;
+    Some((name, input.get("Arguments")))
+}
+
 /// In-process authority for calls from a trusted bridge carrier. The prepared
 /// target identifies the exact route, including proxy controls for grouped tools.
 pub struct DispatchTool {

@@ -1460,3 +1460,321 @@ fn pending_order_is_checked_against_first_explicit_openings() {
         2
     );
 }
+
+#[test]
+fn paged_cut_reuses_sealed_items_and_restores_hundreds_of_correlated_calls() {
+    use owlagent_stream_protocol::display::{DISPLAY_PAGE_ITEMS, PagedDisplaySnapshot};
+    use std::sync::Arc;
+
+    let scope = identity();
+    let mut fold = DisplayFold::new(scope.clone());
+    send(&mut fold, 1, begin());
+    let mut position = 1;
+    let response = ResponseId::new("response");
+    let source = |ordinal| ScopedCall {
+        run: scope.run.clone(),
+        call: CallKey {
+            response_id: response.clone(),
+            ordinal,
+        },
+    };
+    for i in 0..330 {
+        let id = format!("tool-{i}");
+        let binding = CallAssociation {
+            thread: scope.thread.clone(),
+            source: source(i),
+            tool_call_id: id.clone(),
+        };
+        position += 1;
+        fold.apply(
+            FramePosition::Durable(position),
+            event(json!({"type":"TOOL_CALL_START","toolCallId":id,"toolCallName":"lookup"})),
+            &FrameCorrelation {
+                call: Some(binding),
+                ..FrameCorrelation::default()
+            },
+        )
+        .unwrap();
+        position += 1;
+        send(
+            &mut fold,
+            position,
+            event(json!({"type":"TOOL_CALL_END", "toolCallId":id})),
+        );
+        position += 1;
+        let content_refs = if matches!(i, 0 | 325) {
+            [(
+                "result".into(),
+                reference(&scope, &format!("ref-{i}"), false),
+            )]
+            .into()
+        } else {
+            BTreeMap::new()
+        };
+        fold.apply(FramePosition::Durable(position), event(json!({"type":"TOOL_CALL_RESULT","toolCallId":id,"messageId":format!("result-{i}"),"content":"value"})), &FrameCorrelation { content_refs, ..FrameCorrelation::default() }).unwrap();
+    }
+    let first = fold.export_paged_snapshot();
+    assert_eq!(first.sealed_pages.len(), 330 / DISPLAY_PAGE_ITEMS);
+    assert_eq!(first.sealed_pages[0].content_bindings.len(), 1);
+    assert_eq!(first.tail_bindings.len(), 1);
+    assert_eq!(first.continuation.content_refs, []);
+    position += 1;
+    send(
+        &mut fold,
+        position,
+        custom("test.append", json!({"value":"new"})),
+    );
+    let next = fold.export_paged_snapshot();
+    for (a, b) in first.sealed_pages.iter().zip(&next.sealed_pages) {
+        assert!(Arc::ptr_eq(a, b));
+    }
+    let encoded = serde_json::to_vec(&next).unwrap();
+    let decoded: PagedDisplaySnapshot = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, next);
+    assert_eq!(
+        serde_json::to_vec(&decoded.clone().into_snapshot()).unwrap(),
+        serde_json::to_vec(&fold.snapshot()).unwrap()
+    );
+    let mut restored = DisplayFold::from_paged_snapshot(
+        next.clone(),
+        expected(&scope, Some(position), &|_| ContentAvailability::Available),
+    )
+    .unwrap();
+    let reexported = restored.export_paged_snapshot();
+    assert!(Arc::ptr_eq(
+        &next.sealed_pages[0],
+        &reexported.sealed_pages[0]
+    ));
+    for i in 0..330 {
+        assert_eq!(restored.call(&source(i)), fold.call(&source(i)));
+    }
+    let mut serialized_restore = DisplayFold::from_paged_snapshot(
+        decoded,
+        expected(&scope, Some(position), &|_| ContentAvailability::Available),
+    )
+    .unwrap();
+    position += 1;
+    let suffix = custom("test.suffix", json!("continued"));
+    send(&mut fold, position, suffix.clone());
+    send(&mut restored, position, suffix.clone());
+    send(&mut serialized_restore, position, suffix);
+    assert_eq!(restored.snapshot(), fold.snapshot());
+    assert_eq!(serialized_restore.snapshot(), fold.snapshot());
+}
+
+#[test]
+fn late_events_replace_only_the_affected_sealed_page_suffix() {
+    use owlagent_stream_protocol::display::DISPLAY_PAGE_ITEMS;
+    use std::sync::Arc;
+
+    let scope = identity();
+    let mut fold = DisplayFold::new(scope);
+    let mut position = 1;
+    send(&mut fold, position, begin());
+    for _ in 0..DISPLAY_PAGE_ITEMS {
+        position += 1;
+        send(
+            &mut fold,
+            position,
+            custom("test.prefix", json!("untouched")),
+        );
+    }
+    for i in 0..2 * DISPLAY_PAGE_ITEMS {
+        let id = format!("reason-{i}");
+        for frame in [
+            json!({"type":"REASONING_MESSAGE_START","messageId":id,"role":"reasoning"}),
+            json!({"type":"REASONING_MESSAGE_END","messageId":id}),
+        ] {
+            position += 1;
+            send(&mut fold, position, event(frame));
+        }
+    }
+    let original = fold.export_paged_snapshot();
+    assert_eq!(original.sealed_pages.len(), 3);
+    position += 1;
+    send(
+        &mut fold,
+        position,
+        event(
+            json!({"type":"REASONING_ENCRYPTED_VALUE","subtype":"message","entityId":"reason-0","encryptedValue":"opaque"}),
+        ),
+    );
+    let encrypted = fold.export_paged_snapshot();
+    assert!(Arc::ptr_eq(
+        &original.sealed_pages[0],
+        &encrypted.sealed_pages[0]
+    ));
+    assert!(!Arc::ptr_eq(
+        &original.sealed_pages[1],
+        &encrypted.sealed_pages[1]
+    ));
+    assert!(!Arc::ptr_eq(
+        &original.sealed_pages[2],
+        &encrypted.sealed_pages[2]
+    ));
+    assert_eq!(
+        original.sealed_pages[2].digest_sha256,
+        encrypted.sealed_pages[2].digest_sha256
+    );
+    assert_ne!(
+        original.sealed_pages[1].digest_sha256,
+        encrypted.sealed_pages[1].digest_sha256
+    );
+    assert!(
+        !original.sealed_pages[1].items[0]
+            .data
+            .contains_key("encrypted_value")
+    );
+    assert_eq!(
+        encrypted.sealed_pages[1].items[0].data["encrypted_value"],
+        ItemValue::Inline("opaque".into())
+    );
+    assert_eq!(encrypted.clone().into_snapshot(), fold.snapshot());
+
+    position += 1;
+    send(
+        &mut fold,
+        position,
+        event(
+            json!({"type":"MESSAGES_SNAPSHOT","messages":[{"role":"reasoning","id":"reason-0","content":"replacement"}]}),
+        ),
+    );
+    let replaced = fold.export_paged_snapshot();
+    assert!(Arc::ptr_eq(
+        &original.sealed_pages[0],
+        &replaced.sealed_pages[0]
+    ));
+    assert!(!Arc::ptr_eq(
+        &encrypted.sealed_pages[1],
+        &replaced.sealed_pages[1]
+    ));
+    assert!(
+        !replaced.sealed_pages[1].items[0]
+            .data
+            .contains_key("encrypted_value")
+    );
+    assert_eq!(replaced.into_snapshot(), fold.snapshot());
+}
+
+#[test]
+fn args_end_is_not_a_reply_and_step_finish_releases_the_text_tail() {
+    use owlagent_stream_protocol::display::DISPLAY_PAGE_ITEMS;
+
+    let mut fold = DisplayFold::new(identity());
+    let mut position = 1;
+    send(&mut fold, position, begin());
+    for frame in [
+        json!({"type":"STEP_STARTED","stepName":"step"}),
+        json!({"type":"STEP_STARTED","stepName":"overlapping"}),
+        json!({"type":"TEXT_MESSAGE_START","messageId":"text"}),
+        json!({"type":"TEXT_MESSAGE_END","messageId":"text"}),
+        json!({"type":"TOOL_CALL_START","toolCallId":"pending","toolCallName":"lookup"}),
+        json!({"type":"TOOL_CALL_END","toolCallId":"pending"}),
+    ] {
+        position += 1;
+        send(&mut fold, position, event(frame));
+    }
+    for _ in 2..DISPLAY_PAGE_ITEMS {
+        position += 1;
+        send(&mut fold, position, custom("test.padding", json!(null)));
+    }
+    assert_eq!(fold.export_paged_snapshot().sealed_pages.len(), 0);
+    position += 1;
+    send(
+        &mut fold,
+        position,
+        event(json!({"type":"STEP_FINISHED","stepName":"step"})),
+    );
+    assert!(fold.tail(None, None).is_some());
+    position += 1;
+    send(
+        &mut fold,
+        position,
+        event(json!({"type":"STEP_FINISHED","stepName":"overlapping"})),
+    );
+    assert!(fold.tail(None, None).is_none());
+    assert_eq!(fold.export_paged_snapshot().sealed_pages.len(), 0);
+    position += 1;
+    send(
+        &mut fold,
+        position,
+        event(
+            json!({"type":"TOOL_CALL_RESULT","toolCallId":"pending","messageId":"reply","content":"done"}),
+        ),
+    );
+    assert_eq!(fold.export_paged_snapshot().sealed_pages.len(), 1);
+}
+
+#[test]
+fn paged_restore_rejects_corruption_and_recomputes_optional_content() {
+    use std::{fmt::Write as _, sync::Arc};
+
+    use owlagent_stream_protocol::display::{DISPLAY_PAGE_ITEMS, PagedDisplaySnapshot};
+    use sha2::{Digest, Sha256};
+
+    let scope = identity();
+    let mut fold = DisplayFold::new(scope.clone());
+    send(&mut fold, 1, begin());
+    fold.apply(
+        FramePosition::Durable(2),
+        custom("test.referenced", json!("externalized")),
+        &FrameCorrelation {
+            content_refs: [("event".into(), reference(&scope, "optional", false))].into(),
+            ..FrameCorrelation::default()
+        },
+    )
+    .unwrap();
+    let watermark = DISPLAY_PAGE_ITEMS as u64 + 1;
+    for position in 3..=watermark {
+        send(
+            &mut fold,
+            position,
+            custom("test.padding", json!(51.248_178_375_505_404_f64)),
+        );
+    }
+    let cut = fold.export_paged_snapshot();
+    let cut: PagedDisplaySnapshot =
+        serde_json::from_slice(&serde_json::to_vec(&cut).unwrap()).unwrap();
+    let mut corrupt = cut.clone();
+    Arc::make_mut(&mut corrupt.sealed_pages[0]).items[0].position += 1;
+    let available = expected(&scope, Some(watermark), &|_| ContentAvailability::Available);
+    assert!(DisplayFold::from_paged_snapshot(corrupt, available).is_err());
+    let mut misplaced = cut.clone();
+    let page = Arc::make_mut(&mut misplaced.sealed_pages[0]);
+    misplaced.tail_bindings = std::mem::take(&mut page.content_bindings);
+    let bytes = serde_json::to_vec(&(
+        page.page_index,
+        page.first_ordinal,
+        page.last_ordinal,
+        &page.items,
+        &page.content_bindings,
+    ))
+    .unwrap();
+    page.digest_sha256.clear();
+    for byte in Sha256::digest(bytes) {
+        write!(&mut page.digest_sha256, "{byte:02x}").unwrap();
+    }
+    assert_eq!(
+        misplaced.clone().into_snapshot(),
+        cut.clone().into_snapshot()
+    );
+    assert!(DisplayFold::from_paged_snapshot(misplaced, available).is_err());
+    let mut restored = DisplayFold::from_paged_snapshot(
+        cut.clone(),
+        expected(&scope, Some(watermark), &|_| {
+            ContentAvailability::Unavailable
+        }),
+    )
+    .unwrap();
+    let unavailable = restored.export_paged_snapshot();
+    assert_ne!(
+        cut.sealed_pages[0].digest_sha256,
+        unavailable.sealed_pages[0].digest_sha256
+    );
+    assert!(
+        unavailable.sealed_pages[0].content_bindings[0]
+            .reference
+            .unavailable
+    );
+    assert_eq!(unavailable.into_snapshot(), restored.snapshot());
+}

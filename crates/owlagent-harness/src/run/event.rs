@@ -102,14 +102,31 @@ pub struct PublicCall {
     pub route: PublicCallRoute,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmittedMediaKind {
+    Image,
+    Audio,
+    Video,
+    Document,
+    ProviderFile,
+}
+
 /// Displayable reply material. Never carries inline media bytes or storage locators.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PublicResultPart {
     Text(String),
     Structured(serde_json::Value),
-    Object(ObjectRef),
-    ImageOmitted,
-    MediaOmitted,
+    Object {
+        reference: ObjectRef,
+        media_type: Option<String>,
+        display_name: Option<String>,
+    },
+    MediaOmitted {
+        kind: OmittedMediaKind,
+        media_type: Option<String>,
+        display_name: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,11 +157,47 @@ impl From<&owlagent_core::CallReply> for PublicReply {
                     Content::Structured { value, .. } => {
                         PublicResultPart::Structured(value.clone())
                     }
-                    Content::Object { reference, .. } => {
-                        PublicResultPart::Object(reference.clone())
+                    Content::Object {
+                        reference,
+                        media_type,
+                        display_name,
+                    } => PublicResultPart::Object {
+                        reference: reference.clone(),
+                        media_type: media_type.clone(),
+                        display_name: display_name.clone(),
+                    },
+                    Content::Image { media_type, .. }
+                    | Content::Audio { media_type, .. }
+                    | Content::Video { media_type, .. } => {
+                        let kind = match part {
+                            Content::Image { .. } => OmittedMediaKind::Image,
+                            Content::Audio { .. } => OmittedMediaKind::Audio,
+                            _ => OmittedMediaKind::Video,
+                        };
+                        PublicResultPart::MediaOmitted {
+                            kind,
+                            media_type: Some(media_type.clone()),
+                            display_name: None,
+                        }
                     }
-                    Content::Image { .. } => PublicResultPart::ImageOmitted,
-                    _ => PublicResultPart::MediaOmitted,
+                    Content::Document {
+                        media_type,
+                        display_name,
+                        ..
+                    } => PublicResultPart::MediaOmitted {
+                        kind: OmittedMediaKind::Document,
+                        media_type: Some(media_type.clone()),
+                        display_name: display_name.clone(),
+                    },
+                    Content::ProviderFile {
+                        media_type,
+                        display_name,
+                        ..
+                    } => PublicResultPart::MediaOmitted {
+                        kind: OmittedMediaKind::ProviderFile,
+                        media_type: media_type.clone(),
+                        display_name: display_name.clone(),
+                    },
                 })
                 .collect(),
         }

@@ -10,10 +10,11 @@ use crate::{
     consumer::{Grammar, RunPhase},
     correlation::ScopedCall,
     fragment::{self, AssemblyCut, CustomEventAssembler},
+    transaction::Journal,
     wire::{Event, Timestamp},
 };
 
-pub const CONTINUATION_VERSION: u32 = 1;
+pub const CONTINUATION_VERSION: u32 = 2;
 
 /// An opaque Host retention reference. It is scoped to one authorized display projection
 /// and never grants access to private state or Agent objects.
@@ -86,7 +87,7 @@ pub struct DisplayContinuation {
     evidence: Option<String>,
     grammar: Grammar,
     fragments: AssemblyCut,
-    calls: Vec<(ScopedCall, ItemId)>,
+    calls: Journal<ScopedCall, ItemId>,
     tails: Vec<(RequestScope, ItemId)>,
 }
 
@@ -98,7 +99,7 @@ pub struct ContentBinding {
     pub reference: ContentRef,
 }
 
-fn references(items: &[Item]) -> Vec<ContentBinding> {
+pub(super) fn references(items: &[Item]) -> Vec<ContentBinding> {
     items
         .iter()
         .flat_map(|item| {
@@ -121,32 +122,30 @@ impl DisplayFold {
     #[must_use]
     pub fn snapshot(&self) -> DisplaySnapshot {
         let items = self.items().to_vec();
-        let mut calls: Vec<_> = self
-            .calls
-            .iter()
-            .map(|(key, id)| (key.clone(), id.clone()))
-            .collect();
-        calls.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        DisplaySnapshot {
+            continuation: self.continuation(references(&items)),
+            items,
+        }
+    }
+
+    pub(super) fn continuation(&self, content_refs: Vec<ContentBinding>) -> DisplayContinuation {
         let mut grammar = self.grammar.clone();
         grammar.detach_display();
-        DisplaySnapshot {
-            continuation: DisplayContinuation {
-                version: CONTINUATION_VERSION,
-                identity: self.identity.clone(),
-                watermark: self.watermark,
-                next_ordinal: items.len() as u64 + 1,
-                content_refs: references(&items),
-                evidence: self.evidence.clone(),
-                grammar,
-                fragments: self.fragments.cut(),
-                calls,
-                tails: self
-                    .tails
-                    .iter()
-                    .map(|(scope, id)| (scope.clone(), id.clone()))
-                    .collect(),
-            },
-            items,
+        DisplayContinuation {
+            version: CONTINUATION_VERSION,
+            identity: self.identity.clone(),
+            watermark: self.watermark,
+            next_ordinal: self.items().len() as u64 + 1,
+            content_refs,
+            evidence: self.evidence.clone(),
+            grammar,
+            fragments: self.fragments.cut(),
+            calls: self.calls.clone(),
+            tails: self
+                .tails
+                .iter()
+                .map(|(scope, id)| (scope.clone(), id.clone()))
+                .collect(),
         }
     }
 
@@ -170,7 +169,7 @@ impl DisplayFold {
         Ok(())
     }
 
-    fn restore(
+    pub(super) fn restore(
         snapshot: DisplaySnapshot,
         expected: ResumeExpected<'_>,
     ) -> Result<Self, DisplayError> {
@@ -262,7 +261,7 @@ impl DisplayFold {
 
     fn restore_indexes(
         &mut self,
-        calls: Vec<(ScopedCall, ItemId)>,
+        calls: Journal<ScopedCall, ItemId>,
         tails: Vec<(RequestScope, ItemId)>,
     ) -> Result<(), DisplayError> {
         let mut messages = BTreeSet::new();
@@ -290,17 +289,20 @@ impl DisplayFold {
                 ));
             }
         }
-        for (source, id) in calls {
+        for (source, id) in calls.iter() {
             if id.kind != ItemKind::ToolCall
-                || self.items.get(&id).is_none()
+                || self.items.get(id).is_none()
                 || source.run.as_str().is_empty()
                 || source.call.response_id.as_str().is_empty()
-                || self.calls.insert(source.clone(), id.clone()).is_some()
-                || self.inverse_calls.insert(id, source).is_some()
+                || self
+                    .inverse_calls
+                    .insert(id.clone(), source.clone())
+                    .is_some()
             {
                 return Err(DisplayError::Cut("invalid call association"));
             }
         }
+        self.calls = calls;
         for (scope, id) in tails {
             if !self.grammar.owner_is_open(scope.0.as_deref())
                 || id.kind != ItemKind::TextMessage

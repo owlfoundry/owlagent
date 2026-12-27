@@ -598,6 +598,7 @@ fn acp_hidden_echo_is_omitted_and_stop_reason_is_preserved() {
         "session".into(),
         "incarnation".into(),
         4,
+        None,
     );
     assert!(matches!(start, Event::RunStarted { .. }));
     schema::assert_event(&start);
@@ -746,4 +747,189 @@ fn non_prefix_realtime_final_is_atomically_rejected() {
     assert!(
         matches!(&second.durable[..], [Event::TextMessageContent { delta, .. }, Event::TextMessageEnd { message_id: end, .. }] if end == "3:run:message:1" && delta == "ch")
     );
+}
+
+#[test]
+fn tool_results_keep_mixed_media_in_order_and_only_supplement_images() {
+    use owlagent_core::{
+        CallDisposition, CallKey, CallReply, MediaSource, ObjectRef, ToolReturnPart,
+    };
+    use owlagent_harness::run::{PublicCall, PublicCallRoute, PublicReply};
+
+    let mut observer = started_observer();
+    let response = ResponseId::new("media-response");
+    let call = CallKey {
+        response_id: response.clone(),
+        ordinal: 0,
+    };
+    observer
+        .observe(&observation(
+            2,
+            RunObservation::CallsAccepted {
+                response,
+                calls: vec![PublicCall {
+                    key: call.clone(),
+                    name: "mixed_media".into(),
+                    route: PublicCallRoute::Harness,
+                    arguments: None,
+                }],
+            },
+        ))
+        .unwrap();
+    let object = |id: &str, mime: &str, name: &str| Content::Object {
+        reference: ObjectRef {
+            catalog_id: "private-catalog".into(),
+            object_id: id.into(),
+        },
+        media_type: Some(mime.into()),
+        display_name: Some(name.into()),
+    };
+    let canonical = CallReply::Return(ToolReturnPart {
+        call,
+        disposition: CallDisposition::Returned,
+        content: vec![
+            Content::Text("before".into()),
+            object("obj_pdf", "application/pdf", "report.pdf"),
+            object("obj_image", "image/png", "chart.png"),
+            Content::Audio {
+                media_type: "audio/wav".into(),
+                source: MediaSource::Url("https://private.test/recording".into()),
+                format: None,
+                channels: None,
+            },
+            Content::Image {
+                media_type: "image/jpeg".into(),
+                source: MediaSource::Url("https://private.test/photo".into()),
+                detail: None,
+            },
+            Content::Text("after".into()),
+        ],
+        annotations: std::collections::BTreeMap::new(),
+    });
+    let projected = observer
+        .observe(&observation(
+            3,
+            RunObservation::CallReplied(Box::new(PublicReply::from(&canonical))),
+        ))
+        .unwrap();
+    let [
+        result @ Event::ToolCallResult { tool_call_id, .. },
+        supplement @ Event::Custom { name, value, .. },
+    ] = projected.durable.as_slice()
+    else {
+        panic!(
+            "expected result and image supplement: {:?}",
+            projected.durable
+        );
+    };
+    schema::assert_event(result);
+    schema::assert_event(supplement);
+    let wire = serde_json::to_value(result).unwrap();
+    let parts = wire["content"].as_array().unwrap();
+    let pdf = json!({"object_ref":"owlagent-object://obj_pdf", "kind":"document", "media_type":"application/pdf", "display_name":"report.pdf"});
+    let image = json!({"object_ref":"owlagent-object://obj_image", "kind":"image", "media_type":"image/png", "display_name":"chart.png"});
+    assert_eq!(parts.len(), 6);
+    assert_eq!(parts[0]["text"], "before");
+    assert_eq!(parts[1]["metadata"]["owlagent.object_ref"], pdf);
+    assert_eq!(parts[2]["metadata"]["owlagent.object_ref"], image);
+    assert_eq!(
+        parts[3]["metadata"]["owlagent.media_omitted"],
+        json!({"kind":"audio", "media_type":"audio/wav", "display_name":null})
+    );
+    assert_eq!(
+        parts[4]["metadata"]["owlagent.media_omitted"]["kind"],
+        "image"
+    );
+    assert_eq!(parts[5]["text"], "after");
+    assert_eq!(name, "owlagent.tool_images");
+    assert_eq!(
+        value,
+        &json!({"tool_call_id":tool_call_id, "images":[image], "unavailable":1})
+    );
+    assert!(!wire.to_string().contains("private"));
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn acp_host_envelopes_keep_one_row_through_status_only_updates() {
+    use owlagent_harness::subagents::acp::{Observation, ObservedSession};
+    use owlagent_stream_protocol::acp::AcpRunStream;
+
+    let (mut acp, _) = AcpRunStream::start(
+        "thread".into(),
+        "run".into(),
+        "root".into(),
+        "inc".into(),
+        4,
+        Some("owl-host".into()),
+    );
+    let mut project = |session_id: &str, update: Value| {
+        let frames = acp
+            .observe(&Observation {
+                incarnation: "inc".into(),
+                prompt_request: 4,
+                session_id: session_id.into(),
+                session: if session_id == "root" {
+                    ObservedSession::Root
+                } else {
+                    ObservedSession::Child {
+                        parent: "root".into(),
+                    }
+                },
+                update,
+            })
+            .unwrap();
+        let [frame @ Event::Custom { name, value, .. }] = frames.as_slice() else {
+            panic!("missing ACP tool update")
+        };
+        assert_eq!(name, "owlagent.acp.tool");
+        schema::assert_event(frame);
+        value.clone()
+    };
+    let envelope = |id: &str, server: &str| json!({"sessionUpdate":"tool_call", "toolCallId":id, "name":"call_mcp_tool", "rawInput":{"ServerName":server,"ToolName":"read_file","Arguments":{"path":"note.txt"}}});
+    let opener = project("root", envelope("one", "owl-host"));
+    assert_eq!(opener["name"], "read_file");
+    assert_eq!(opener["hostTool"], true);
+    assert_eq!(opener["rawInput"], json!({"path":"note.txt"}));
+    let update =
+        json!({"sessionUpdate":"tool_call_update", "toolCallId":"one", "status":"in_progress"});
+    assert_eq!(project("child", update.clone()).get("name"), None);
+    assert_eq!(project("root", update)["name"], "read_file");
+    let complete = project(
+        "root",
+        json!({"sessionUpdate":"tool_call_update", "toolCallId":"one", "status":"completed", "name":"call_mcp_tool"}),
+    );
+    assert_eq!(complete["toolCallId"], opener["toolCallId"]);
+    assert_eq!(complete["name"], opener["name"]);
+    assert_eq!(complete.get("rawInput"), None);
+
+    let third_party = project("root", envelope("two", "third-party"));
+    assert_eq!(third_party["name"], "call_mcp_tool");
+    assert_eq!(third_party.get("rawInput"), None);
+    assert_eq!(
+        project(
+            "root",
+            json!({"sessionUpdate":"tool_call_update", "toolCallId":"two", "status":"completed"})
+        )
+        .get("hostTool"),
+        None
+    );
+    let direct = project(
+        "root",
+        json!({"sessionUpdate":"tool_call", "toolCallId":"direct", "name":"mcp__third__read_file", "rawInput":{"ServerName":"owl-host", "ToolName":"read_file"}}),
+    );
+    assert_eq!(direct["name"], "mcp__third__read_file");
+    assert_eq!(direct.get("hostTool"), None);
+
+    let late = project(
+        "root",
+        json!({"sessionUpdate":"tool_call", "toolCallId":"late", "name":"call_mcp_tool"}),
+    );
+    assert_eq!(late.get("hostTool"), None);
+    let late = project(
+        "root",
+        json!({"sessionUpdate":"tool_call_update", "toolCallId":"late", "rawInput":{"ServerName":"owl-host", "ToolName":"read_file", "Arguments":{"path":"late.txt"}}}),
+    );
+    assert_eq!(late["name"], "read_file");
+    assert_eq!(late["rawInput"], json!({"path":"late.txt"}));
 }

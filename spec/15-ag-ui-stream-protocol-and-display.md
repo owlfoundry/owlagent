@@ -354,6 +354,7 @@ as their owner on the outer event.
 | `owlagent.system_failure`       | Trusted tool-result metadata; `true` marks a system failure        |
 | `owlagent.result_omitted`       | Terminal metadata; `true` marks an unrepresentable typed result    |
 | `owlagent.object_ref`           | Authorized media metadata containing a structured reference        |
+| `owlagent.media_omitted`        | Content part metadata describing a non-projected media payload     |
 | `owlagent.acp`                  | Standard event metadata for ACP session or tool provenance         |
 | `owlagent.supports_object_refs` | Trusted tool declaration for reference transport                   |
 | `owlagent.cold_start`           | Internal result metadata; `preserve` exempts cold-start shortening |
@@ -382,14 +383,20 @@ checkpoint entry, fragment assembly, continuation data or model message.
 ### Media, input and citations
 
 Tool results use a string or an ordered list of standard content parts. Encode structured data
-as text. Use authorized URL or file sources for images, audio, video and documents. Keep inline
-bytes, base64 and `BlobRef` out of the projection. Where a source is unavailable, put a
-payload-omitted descriptor in permitted metadata or a dedicated extension and retain a valid
-result, even if its content becomes an empty string.
+as text. In a multipart result, keep text, objects and omitted media in their original order.
+A media descriptor uses a text part with empty text and structured metadata. Its MIME type and
+display name are nullable. Inline bytes, base64, storage locators and `BlobRef` stay private.
 
-`owlagent.object_ref` holds an object with `object_ref` set to the canonical
-`owlagent-object://obj_*` URI. The Host checks catalog and audience rights before resolving it.
-`owlagent.tool_images` associates `{tool_call_id, images, unavailable}` with that exact item.
+- `owlagent.object_ref` carries `{object_ref, kind, media_type, display_name}`. The reference is
+  the canonical `owlagent-object://obj_*` URI. MIME types in the `image/`, `audio/` and `video/`
+  families select those kinds; PDF and `text/` select `document`; other and unknown MIME types
+  select `object`. The Host checks catalog and audience rights before resolving the URI.
+- `owlagent.media_omitted` carries `{kind, media_type, display_name}`. The authored media kind is
+  `image`, `audio`, `video`, `document` or `provider_file`.
+- `owlagent.tool_images` associates `{tool_call_id, images, unavailable}` with the original call.
+  `images` contains only object descriptors with an `image/` MIME type. `unavailable` counts
+  only omitted image parts. Other media stays in the result without affecting the image track.
+
 The Host can supply separately authorized display references. A display `ContentRef` cannot
 substitute for an Agent object grant.
 
@@ -410,7 +417,9 @@ JSON. Each citation has 1–4 sources, titles up to 256 characters and at most t
 An anchor identifies `content` or `marker` with zero-based half-open Unicode code-point offsets.
 Validate `0 <= start < end <= visible_length` against the filtered message. Remap after edits
 only with an exact correspondence; otherwise omit the invalid attachment. Keep the request's
-text tail revisable until settlement so late citations survive a cut or same-entity append.
+latest text in its revisable tail until the owner's final open step finishes for that request,
+or until the owner or Run settles. A later citation still targets the same attributed item by ID,
+including after the item enters a sealed page.
 
 ### Pending interactions
 
@@ -454,7 +463,7 @@ flowchart LR
     O --> J[Visible durable frames]
     J --> F[DisplayFold]
     F --> I[Items and patches]
-    F --> S[DisplaySnapshot]
+    F --> S[PagedDisplaySnapshot]
     S --> R[Restored fold]
     J -->|Suffix after watermark| R
 ```
@@ -496,6 +505,25 @@ is a pure cut: it emits no synthetic end, terminal or patch. The format must pre
 4. The revisable request tail, pending attribution, memory and citation associations, incomplete
    visible fragment assemblies and their bounds, and scoped content references.
 
+`export_paged_snapshot` shares immutable `SealedDisplayPage` values for the contiguous
+sealed prefix and copies the `active_tail` at the same watermark. A sealed item is outside the
+active index and revisable request tails, and is no longer `in_progress`. A tool call also
+needs complete arguments and an accepted terminal reply. Completing the arguments alone does
+not advance the frontier past a call.
+
+Each complete page holds 64 items, a zero-based `page_index`, its first and last creation
+ordinals, and its own `content_bindings`. `digest_sha256` is the lowercase SHA-256 hex digest of
+the compact JSON tuple `(page_index, first_ordinal, last_ordinal, items, content_bindings)`.
+The tail has a separate `tail_bindings` manifest; the paged continuation leaves the flat
+`content_refs` manifest empty. `into_snapshot` flattens those manifests and items in order.
+
+Routine exports reuse sealed pages by reference and share unchanged continuation index blocks.
+They compute display bindings for newly sealed pages and the active tail only. When a valid
+frame revises an already sealed item, invalidate the page containing its ordinal and every
+following page, then rebuild from that point. Earlier pages retain their identity. This
+covers later encrypted values, message snapshots, reopens and other valid retroactive changes.
+Sealing is a cut optimization and does not restrict the visible stream grammar.
+
 A source item can yield zero, one or many durable frames. The Host watermark identifies the
 last included frame **after** processing and fragmentation, including its offset within a
 multi-frame conversion or an equivalent unique journal position. Neither a source sequence
@@ -506,12 +534,16 @@ alone nor a transient delivery advances a cut through a partially consumed conve
 Validate the entire snapshot and continuation together before publication. Check supported
 version or explicit migration, exact Thread, Run and producer, current audience and policy,
 watermark, unique IDs, ordinal continuity, ownership and references, valid open and closed sets,
-argument correlations, tail dependencies and assembly budgets. Reject an incompatible cut or
-migration atomically. A policy change requires a newly authorized projection.
+argument correlations, tail dependencies and assembly budgets. `from_paged_snapshot` also
+checks the page order and ranges, digests, per-page and tail manifests, and the sealed item
+invariant. Digests identify page payloads; the Host's journal and current policy establish an
+acceptable cut. Reject incompatible cuts atomically. A policy change requires a newly authorized
+projection.
 
-An expired `ContentRef` marks optional display content unavailable. If its value is required to
-apply the suffix, obtain a fresh compatible snapshot. Neither case grants access to a different
-object or a private state blob.
+An expired `ContentRef` marks optional display content unavailable. If this changes a sealed
+item, rebuild pages from its page onward. If its value is required to apply the suffix, obtain
+a fresh compatible snapshot. Neither case grants access to a different object or a private state
+blob.
 
 For a reconnect to a live producer, keep its converter resident. Restore the fold and consume
 the filtered journal strictly after the watermark. To skip a same-position redelivery after
@@ -531,6 +563,16 @@ AG-UI Runs. Use the AG-UI version on `RUN_STARTED` independently of ACP's numeri
 Preserve native session and tool provenance in `owlagent.acp` metadata or the registered ACP
 custom events. Suppress historical load traffic and peer echoes containing hidden Host context.
 Project authored input separately. A peer stop retains its reported reason and actual outcome.
+
+On an ACP tool observation named `call_mcp_tool`, unwrap only a JSON object `rawInput` whose
+`ServerName` exactly matches the configured Host MCP server and whose `ToolName` is a nonempty
+string. Set the projected tool name to `ToolName`, project its `Arguments` as `rawInput` when
+present, and mark the row as `hostTool`. Keep the native tool call ID and session provenance.
+Within the prompt and peer session, an announced wrapper can receive its envelope on a later
+update. Use the cached target name for status-only updates and completion frames with the same
+tool call ID. An envelope for another server or a direct call
+to a third-party tool keeps its native identity and does not project wrapped arguments. This
+correlation supplies no tool execution authority.
 
 `owlagent-stream-protocol/realtime` maps speech updates into `owlagent.realtime.transcript`
 with `{message_id, role, text, final}`. Each update replaces the corrected text snapshot for
@@ -565,6 +607,12 @@ that message. Raw audio travels separately on the Host's media channel.
 11. **Cut equivalence.** Cut after every visible frame, including within one conversion, across
     open calls, fragmented events, late citations and transient observations. Restore equal
     items with no transient state. A changed audience or corrupt continuation commits nothing.
+12. **Paged cuts.** Reuse the sealed prefix across hundreds of items, compare the flattened
+    cut with the full snapshot, restore and replay, and invalidate from the first touched page
+    after a late encrypted value or message snapshot. Reject mismatched page and tail manifests.
+13. **Media and ACP.** Keep mixed text, PDF, image and omitted audio ordered without
+    polluting the image supplement. Keep an unwrapped Host MCP target on status-only frames
+    for the same peer session and call ID; leave third-party targets wrapped or native.
 
 [agui]: https://docs.ag-ui.com/spec/1.0
 [schema]: https://docs.ag-ui.com/spec/1.0/schema.json

@@ -19,8 +19,9 @@ realtime = ["owlagent-harness/realtime"]
 json-patch = { version = "6", default-features = false }
 owlagent-core.workspace = true
 owlagent-harness.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 
