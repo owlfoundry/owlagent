@@ -30,8 +30,8 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    AttemptFacts, ContextData, EnteredRun, ModelRequestFacts, ModelResponseFacts, RunDisposition,
-    RunEvent, RunObservation, RunResult, RunStream, StepFacts, StreamTruncated,
+    AttemptFacts, EnteredRun, ModelRequestFacts, ModelResponseFacts, RunDisposition, RunEvent,
+    RunObservation, RunResult, RunStream, StepFacts, StreamTruncated,
     bindings::{
         AdmissionState, GateExpectation, GenerationGate, LiveRun, check_running, interrupted,
     },
@@ -50,7 +50,7 @@ use crate::{
     steering::Phase,
     tools::{
         PermissionMode, Tool, ToolDeclaration, ToolSource,
-        registration::{RegisteredTool, ValidatedInvocation},
+        registration::ValidatedInvocation,
         surface::{Candidate, NATIVE_OWNER, PreparedSurface, Target, identity},
     },
     usage::{GenerationAccounting, RECORD_RESERVATION, UsageRecoveryHandle},
@@ -744,7 +744,7 @@ impl RunDriver {
         if snapshot
             .data
             .iter()
-            .any(|data| !matches!(data, ContextData::WorkspaceOutline { .. }))
+            .any(|data| data.kind != owlagent_core::ContextGroup::EnvironmentContext)
         {
             return Err(live_error("realtime_context_data_unsupported"));
         }
@@ -1594,7 +1594,11 @@ fn overlay_candidate() -> Candidate {
         declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
     }
     Candidate {
-        tool: RegisteredTool::live_overlay(declaration),
+        tool: crate::tools::Tool::<()>::adapted(
+            declaration,
+            crate::tools::adapter::Transport::LiveOverlay,
+        )
+        .erased,
         owner: desktop_owner(),
         allows_dependencies: false,
         allows_objects: false,

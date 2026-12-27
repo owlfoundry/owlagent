@@ -15,7 +15,7 @@ use crate::environment::{
 };
 
 use super::{
-    ContextData, ContextRetention, RunAuthority, RunIdentity, RunUse,
+    ContextBlock, ContextRetention, RunAuthority, RunIdentity, RunUse,
     bindings::{LiveRun, interrupted},
 };
 
@@ -378,7 +378,7 @@ pub(super) async fn collect(
     run: &LiveRun,
     binding: &super::RequestContext,
     selected: &[SkillSelection],
-) -> Result<Vec<ContextData>, SafeFailure> {
+) -> Result<Vec<ContextBlock>, SafeFailure> {
     if !selected.iter().all(|selection| selection.reference.valid()) {
         return Err(super::projection::invalid("invalid_skill_reference"));
     }
@@ -429,11 +429,12 @@ pub(super) async fn collect(
             }
             limits.entries -= 1;
             limits.catalog_characters -= count;
-            data.push(ContextData::Skill {
+            data.push(ContextBlock::new(
                 version,
+                owlagent_core::ContextGroup::Skills,
                 text,
-                retention: ContextRetention::Optional { priority: 0 },
-            });
+                ContextRetention::Optional { priority: 0 },
+            ));
         }
     }
     for selection in selected {
@@ -467,11 +468,12 @@ pub(super) async fn collect(
             }
             _ => format!("Selected skill unavailable; reread exact reference {version}."),
         };
-        data.push(ContextData::Skill {
+        data.push(ContextBlock::new(
             version,
+            owlagent_core::ContextGroup::Skills,
             text,
-            retention: selection.retention,
-        });
+            selection.retention,
+        ));
     }
     Ok(data)
 }

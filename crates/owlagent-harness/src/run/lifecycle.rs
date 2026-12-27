@@ -131,6 +131,8 @@ impl RunOutcome {
 struct BoundOwner {
     index: usize,
     resources: OwnerResources,
+    hooks: Arc<dyn crate::capability::BoundCapability>,
+    services: Arc<crate::capability::Services>,
     scratch: Box<dyn Any + Send>,
 }
 
@@ -167,6 +169,7 @@ impl BindPlan {
             .cost_catalog
             .take()
             .map(crate::composition::ModelCostPolicy::Catalog);
+        let override_settings = overrides.settings.clone();
         let configuration = RunConfiguration::resolve(
             &core.limits,
             &core.models,
@@ -243,6 +246,35 @@ impl BindPlan {
             &*bindings.authority,
             &core.models.profile_limits,
         )?;
+        let mut fallbacks = std::collections::VecDeque::new();
+        for fallback in bindings.fallbacks {
+            let selector = fallback.default_selector();
+            if !core.models.allowed_overrides.contains(&selector) {
+                return Err(binding_failure(
+                    "model_override_denied",
+                    "A fallback must be allowed by the Agent.",
+                ));
+            }
+            let next = super::bindings::resolve_model(
+                fallback,
+                &bindings.identity,
+                &configuration,
+                selector,
+                &*bindings.authority,
+                &core.models.profile_limits,
+            )?;
+            if next.profile.route == model.profile.route
+                || fallbacks.iter().any(|other: &super::bindings::BoundModel| {
+                    other.profile.route == next.profile.route
+                })
+            {
+                return Err(binding_failure(
+                    "duplicate_fallback_route",
+                    "Fallback routes must be distinct.",
+                ));
+            }
+            fallbacks.push_back(next);
+        }
         let file_media_understanding = bindings
             .file_media_understanding
             .into_iter()
@@ -360,9 +392,42 @@ impl BindPlan {
                 "Model compaction requires model admission and a usage delta reporter.",
             ));
         }
+        let mut settings = owlagent_model::RequestSettings::default();
+        core.settings.clone().apply(&mut settings);
+        let mut native_tools = core.native_tools.clone();
+        for (index, _) in &selected {
+            let owner = &core.capabilities[*index];
+            owner.hooks.model_settings().apply(&mut settings);
+            native_tools.extend(owner.hooks.native_tools());
+        }
+        override_settings.apply(&mut settings);
+        if let Some(limit) = configuration.limits().budget.output_tokens {
+            settings.max_output_tokens = Some(
+                settings
+                    .max_output_tokens
+                    .map_or(limit, |requested| requested.min(limit)),
+            );
+        }
+        if native_tools.iter().any(|tool| {
+            !matches!(tool, owlagent_model::ToolDefinition::Native { kind, .. }
+                if bindings.native_allowed.contains(kind))
+        }) {
+            return Err(binding_failure(
+                "native_tool_denied",
+                "A provider-native tool requires Host authorization.",
+            ));
+        }
         let live = LiveRun {
-            #[cfg(feature = "codeact")]
-            codeact: None,
+            settings,
+            native_tools,
+            fallbacks,
+            chain: Arc::new(crate::capability::chain::Chain {
+                sink: bindings.capability_sink,
+                layers: Vec::new(),
+                identity: bindings.identity.clone(),
+                cancel: bindings.cancellation.clone(),
+                deadline: configuration.limits().deadline,
+            }),
             identity: bindings.identity,
             cancellation: bindings.cancellation,
             #[cfg(feature = "realtime")]
@@ -390,6 +455,7 @@ impl BindPlan {
             subagent_operator: bindings.subagent_operator,
             execution: bindings.execution,
             reviewer: bindings.reviewer,
+            code_reviewer: bindings.code_reviewer,
             #[cfg(feature = "codeact")]
             codeact_approval: bindings.codeact_approval,
             object_exports: bindings.object_exports,
@@ -447,7 +513,7 @@ impl BindPlan {
         for (index, resources) in selected {
             check_running(&live.cancellation, deadline)?;
             let owner = &core.capabilities[index];
-            let bound = owner.hooks.bind(BindContext {
+            let bound = owner.hooks.clone().bind(BindContext {
                 owner,
                 live: &live,
                 resources: &resources,
@@ -459,21 +525,30 @@ impl BindPlan {
             owners.push(BoundOwner {
                 index,
                 resources,
+                hooks: bound.hooks,
+                services: Arc::new(bound.services),
                 scratch: bound.scratch,
             });
         }
         check_running(&live.cancellation, deadline)?;
-        #[cfg(feature = "codeact")]
-        let live = {
-            let mut live = live;
-            live.codeact = owners.iter().find_map(|owner| {
-                owner
-                    .scratch
-                    .downcast_ref::<std::sync::Arc<crate::capability::codeact::Bound>>()
-                    .cloned()
-            });
-            live
-        };
+        let mut live = live;
+        Arc::get_mut(&mut live.chain)
+            .expect("unpublished chain")
+            .layers = owners
+            .iter()
+            .map(|bound| {
+                let owner = &core.capabilities[bound.index];
+                crate::capability::chain::Layer {
+                    id: owner.id.clone(),
+                    hooks: bound.hooks.clone(),
+                    services: bound.services.clone(),
+                    requires: owner.dependencies.clone(),
+                    resources: bound.resources.clone(),
+                    codec: owner.codec.clone(),
+                    outbox: std::sync::Mutex::default(),
+                }
+            })
+            .collect();
         Ok(BoundRun {
             definition,
             live,
@@ -530,7 +605,7 @@ impl BoundRun {
             };
             tokio::select! {
                 biased;
-                result = owner.hooks.on_run_enter(context) => match result {
+                result = bound.hooks.on_run_enter(context) => match result {
                     Ok(()) => {
                         entered += 1;
                         let context = AgentContext {
@@ -538,7 +613,7 @@ impl BoundRun {
                             state: &mut self.state, scratch: bound.scratch.as_mut(),
                             cancellation: token, deadline,
                         };
-                        if let Some(source) = owner.hooks.skill_source(context) {
+                        if let Some(source) = bound.hooks.skill_source(context) {
                             let request = std::sync::Arc::make_mut(self.live.request_context.get_or_insert_with(Default::default));
                             if request.skill_sources.iter().any(|other| other.source() == source.source()) {
                                 break RunDisposition::Failed(binding_failure("duplicate_skill_source", "Skill source identities must be unique within a Run."));
@@ -589,7 +664,7 @@ impl BoundRun {
                 deadline: Some(deadline.into_std()),
             };
             let result =
-                tokio::time::timeout_at(deadline, owner.hooks.on_run_exit(context, &disposition))
+                tokio::time::timeout_at(deadline, bound.hooks.on_run_exit(context, &disposition))
                     .await;
             let error = match result {
                 Ok(Ok(())) => continue,
@@ -641,31 +716,23 @@ impl BoundRun {
     }
 }
 
-impl BoundRun {
-    pub(super) fn memory(&self) -> super::memory::RunMemory {
-        use crate::capability::{file_memory::BoundFiles, record_memory::BoundRecords};
-        let mut memory = super::memory::RunMemory::default();
-        for owner in &self.owners {
-            if let Some(files) = owner.scratch.downcast_ref::<std::sync::Arc<BoundFiles>>() {
-                memory.files = Some(files.clone());
-            }
-            if let Some(records) = owner.scratch.downcast_ref::<std::sync::Arc<BoundRecords>>() {
-                memory.records = Some(records.clone());
-            }
-        }
-        memory
-    }
-}
-
 impl EnteredRun {
-    pub(super) fn memory(&self) -> super::memory::RunMemory {
-        self.0.memory()
+    pub(super) fn switch_route(
+        &mut self,
+        route: &owlagent_model::ModelRoute,
+    ) -> Result<(), SafeFailure> {
+        let live = &mut self.0.live;
+        let next = live
+            .fallbacks
+            .pop_front()
+            .filter(|next| next.profile.route == *route && live.authorizes_model(next))
+            .ok_or_else(|| {
+                binding_failure("model_fallback_denied", "Fallback is no longer authorized.")
+            })?;
+        live.configuration.model = next.selector.clone();
+        live.model = next;
+        Ok(())
     }
-
-    pub(super) fn state_mut(&mut self) -> &mut CapabilityState {
-        &mut self.0.state
-    }
-
     pub(crate) fn live(&self) -> &LiveRun {
         &self.0.live
     }
@@ -700,6 +767,12 @@ impl EnteredRun {
         outcome
     }
 
+    pub(super) fn flush_state(&mut self) -> Result<(), SafeFailure> {
+        let chain = &self.0.live.chain;
+        self.0.state = chain.snapshot(&self.0.state)?;
+        chain.drain();
+        Ok(())
+    }
     pub(super) async fn context_contribution(
         &mut self,
         step: &super::StepFacts,
@@ -723,7 +796,7 @@ impl EnteredRun {
             let values = tokio::select! {
                 biased;
                 error = interrupted(&live.cancellation, deadline) => return Err(error),
-                result = owner.hooks.prepare_context(context, step) => result?,
+                result = bound.hooks.prepare_context(context, step) => result?,
             };
             contribution.instructions.extend(
                 values
@@ -731,7 +804,30 @@ impl EnteredRun {
                     .into_iter()
                     .map(|block| (InstructionAuthority::Capability(owner.id.clone()), block)),
             );
-            contribution.data.extend(values.data);
+            contribution.data.extend(
+                values
+                    .data
+                    .into_iter()
+                    .map(|block| block.owned_by(&owner.id)),
+            );
+        }
+        for layer in &live.chain.layers {
+            let values = live
+                .chain
+                .guard(layer.hooks.context(live.chain.view(layer, None)))
+                .await?;
+            contribution.instructions.extend(
+                values
+                    .instructions
+                    .into_iter()
+                    .map(|b| (InstructionAuthority::Capability(layer.id.clone()), b)),
+            );
+            contribution.data.extend(
+                values
+                    .data
+                    .into_iter()
+                    .map(|block| block.owned_by(&layer.id)),
+            );
         }
         Ok(contribution)
     }
@@ -747,7 +843,7 @@ impl EnteredRun {
         let mut candidates: Vec<_> = core
             .tools
             .iter()
-            .filter(|tool| !live.execution.static_local_only || tool.is_embedded_local())
+            .filter(|tool| live.execution.local_only.is_none() || tool.is_embedded_local())
             .cloned()
             .map(|tool| Candidate {
                 tool,
@@ -757,11 +853,17 @@ impl EnteredRun {
                 grant_declared: true,
             })
             .collect();
-        if live.execution.static_local_only {
-            return Ok(candidates);
-        }
-        for bound in &mut self.0.owners {
+
+        for (bound, layer) in self.0.owners.iter_mut().zip(&live.chain.layers) {
             let owner = &core.capabilities[bound.index];
+            if live
+                .execution
+                .local_only
+                .as_ref()
+                .is_some_and(|scope| !scope.allowed.iter().any(|(id, _)| id == &owner.id))
+            {
+                continue;
+            }
             let context = AgentContext {
                 owner,
                 live,
@@ -771,11 +873,41 @@ impl EnteredRun {
                 cancellation: &live.cancellation,
                 deadline,
             };
-            let toolsets = tokio::select! {
+            let mut toolsets = tokio::select! {
                 biased;
                 error = interrupted(&live.cancellation, deadline) => return Err(error),
-                result = owner.hooks.prepare_tools(context, step) => result?,
+                result = bound.hooks.prepare_tools(context, step) => result?,
             };
+            let mut ids = BTreeSet::new();
+            for source in bound.hooks.toolsets() {
+                if source.id().is_empty() || !ids.insert(source.id()) {
+                    return Err(binding_failure(
+                        "duplicate_toolset",
+                        "A toolset needs a unique source ID.",
+                    ));
+                }
+                toolsets.push(
+                    live.chain
+                        .guard(source.prepare(live.chain.view(layer, None)))
+                        .await?,
+                );
+            }
+            if let Some(scope) = &live.execution.local_only {
+                for set in &mut toolsets {
+                    set.0.retain(|tool| {
+                        let d = &tool.declaration;
+                        tool.is_embedded_local()
+                            && matches!(
+                                d.source,
+                                crate::tools::ToolSource::Native
+                                    | crate::tools::ToolSource::Named(_)
+                            )
+                            && !d.transferable
+                            && !d.defer
+                            && scope.allowed.contains(&(owner.id.clone(), d.name.clone()))
+                    });
+                }
+            }
             candidates.extend(toolsets.into_iter().flat_map(|set| set.0).map(|tool| {
                 Candidate {
                     grant_declared: tool
@@ -789,6 +921,37 @@ impl EnteredRun {
                     allows_objects: owner.requirements.object_store.declared(),
                 }
             }));
+        }
+        self.apply_layers(candidates).await
+    }
+    async fn apply_layers(
+        &mut self,
+        mut candidates: Vec<crate::tools::surface::Candidate>,
+    ) -> Result<Vec<crate::tools::surface::Candidate>, SafeFailure> {
+        let live = &self.0.live;
+        crate::tools::surface::apply_overrides(
+            &mut candidates,
+            &self.0.definition.0.tool_overrides,
+        );
+        let mut inventory = crate::tools::Inventory::new(candidates);
+        for layer in &live.chain.layers {
+            for transform in layer.hooks.tool_layers() {
+                live.chain
+                    .guard(transform.apply(live.chain.view(layer, None), &mut inventory))
+                    .await?;
+            }
+        }
+        let candidates = inventory.finish();
+        if let Some(scope) = &live.execution.local_only {
+            let mut targets = scope.targets.lock().expect("local registrations");
+            targets.clear();
+            for item in &candidates {
+                let d = &item.tool.declaration;
+                targets.insert(
+                    crate::tools::surface::identity(&d.source, &d.name, d.managed_id.as_deref())?,
+                    (item.owner.clone(), d.name.clone()),
+                );
+            }
         }
         Ok(candidates)
     }
@@ -823,10 +986,10 @@ impl EnteredRun {
                 deadline,
             };
             let hook = match entry {
-                Entry::Step(facts) => owner.hooks.on_step_enter(context, facts),
-                Entry::Attempt(facts) => owner.hooks.on_attempt_enter(context, facts),
-                Entry::Request(facts) => owner.hooks.on_model_request(context, facts),
-                Entry::Response(facts) => owner.hooks.on_model_response(context, facts),
+                Entry::Step(facts) => bound.hooks.on_step_enter(context, facts),
+                Entry::Attempt(facts) => bound.hooks.on_attempt_enter(context, facts),
+                Entry::Request(facts) => bound.hooks.on_model_request(context, facts),
+                Entry::Response(facts) => bound.hooks.on_model_response(context, facts),
             };
             tokio::select! {
                 biased;
@@ -870,8 +1033,8 @@ impl EnteredRun {
                 deadline: Some(deadline.into_std()),
             };
             let hook = match exit {
-                Exit::Step(facts) => owner.hooks.on_step_exit(context, facts),
-                Exit::Attempt(facts) => owner.hooks.on_attempt_exit(context, facts),
+                Exit::Step(facts) => bound.hooks.on_step_exit(context, facts),
+                Exit::Attempt(facts) => bound.hooks.on_attempt_exit(context, facts),
             };
             let failure = match tokio::time::timeout_at(deadline, hook).await {
                 Ok(Ok(())) => continue,
@@ -942,12 +1105,6 @@ fn preflight_owners(
         if skip_owner(capability, &resources)? {
             continue;
         }
-        if !capability.dependencies.iter().all(|id| active.contains(id)) {
-            return Err(binding_failure(
-                "capability_dependency_unbound",
-                "An active capability requires a skipped predecessor.",
-            ));
-        }
         if !capability.requirements.egress.enforces(allowed_hosts) {
             return Err(binding_failure(
                 "capability_egress_unenforceable",
@@ -956,6 +1113,15 @@ fn preflight_owners(
         }
         active.insert(capability.id.clone());
         selected.push((index, resources));
+    }
+    for (index, _) in &selected {
+        let capability = &capabilities[*index];
+        if !capability.dependencies.iter().all(|id| active.contains(id)) {
+            return Err(binding_failure(
+                "capability_dependency_unbound",
+                "An active capability requires a skipped collaborator.",
+            ));
+        }
     }
     if resources
         .get(&crate::tools::ClientToolsCapability::owner())

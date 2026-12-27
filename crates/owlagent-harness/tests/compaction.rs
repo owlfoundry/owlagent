@@ -2096,3 +2096,108 @@ async fn live_runner_adding_prefix_catalog_dependency_blocks_compaction_apply() 
             .is_empty()
     );
 }
+
+use owlagent_harness::{
+    capability::{
+        AttemptProjection, Binding, BoundCapability, Call, Capability, CapabilityId, HistoryPatch,
+        HookFuture, RequestView, RunView, TextEdit,
+    },
+    run::{BindContext, ModelRequirements},
+};
+struct Redact(CapabilityId, Arc<AtomicUsize>);
+impl Capability for Redact {
+    fn id(&self) -> &CapabilityId {
+        &self.0
+    }
+    fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+        Ok(Binding::default().with_hooks(self))
+    }
+}
+impl BoundCapability for Redact {
+    fn process_history<'a>(&'a self, view: RunView<'a>) -> HookFuture<'a, Option<HistoryPatch>> {
+        assert_eq!(view.history().unwrap().messages.len(), 1);
+        Box::pin(ready(Ok(Some(HistoryPatch {
+            edits: vec![TextEdit {
+                message: 0,
+                part: 0,
+                expected: "private-value".into(),
+                replacement: "redacted-value".into(),
+            }],
+        }))))
+    }
+    fn wrap_model<'a>(&'a self, mut call: Call<'a, RequestView>) -> HookFuture<'a> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        call.input.push("request-only");
+        call.proceed()
+    }
+    fn project<'a>(
+        &'a self,
+        _: RunView<'a>,
+        mut projection: AttemptProjection,
+    ) -> HookFuture<'a, AttemptProjection> {
+        projection
+            .instructions
+            .push(format!("route:{}", projection.route.model_id));
+        Box::pin(ready(Ok(projection)))
+    }
+}
+#[tokio::test]
+async fn fallback_rebuilds_only_the_wire_projection_and_charges_the_serving_generation() {
+    let primary = Arc::new(DirectModel {
+        profile: fixture_profile(),
+        sends: AtomicUsize::new(0),
+        repairs: AtomicUsize::new(0),
+        exact: false,
+        reject_again: true,
+        rejection: Rejection::Availability,
+        openai: None,
+    });
+    let mut backup = fixture_profile();
+    backup.route.model_id = "backup".into();
+    backup.route.origin.model = Some("backup".into());
+    let serving = Arc::new(
+        ScriptedModel::from_steps([events("ok").into_iter().map(Step::Emit).collect()])
+            .with_profile(backup),
+    );
+    let fallback = ModelBinding::new(serving.clone(), EgressPolicy::LocalOnly);
+    let host = TestHost::new(primary.clone());
+    let steps = Arc::new(AtomicUsize::new(0));
+    let agent = AgentBuilder::new("fallback")
+        .model_requirements(ModelRequirements {
+            allowed_overrides: BTreeSet::from([fallback.default_selector()]),
+            ..Default::default()
+        })
+        .capability(Redact(CapabilityId::new("redactor"), steps.clone()))
+        .unpriced()
+        .build()
+        .unwrap();
+    let result = agent
+        .run(RunInput {
+            content: vec![Content::Text("private-value".into())],
+            ..input("stable-key")
+        })
+        .host(host.checkpoint_bindings().0.with_fallback_model(fallback))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(primary.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(primary.repairs.load(Ordering::SeqCst), 0);
+    assert_eq!(steps.load(Ordering::SeqCst), 1);
+    let sent = serving.received();
+    assert_eq!(sent.len(), 1);
+    let wire = format!("{:?}", sent[0].0.instructions());
+    assert!(wire.contains("request-only") && wire.contains("route:backup"));
+    assert!(!wire.contains("route:test-model"));
+    let cut = result.checkpoint.latest_candidate().unwrap();
+    let history = serde_json::to_string(&cut.state().history).unwrap();
+    assert!(history.contains("redacted-value"));
+    assert!(!history.contains("private-value") && !history.contains("request-only"));
+    let evidence = host.evidence();
+    let [first, second] = &evidence.admissions[..] else {
+        panic!("expected two admissions")
+    };
+    assert_eq!(first.binding.attempt, second.binding.attempt);
+    assert_ne!(first.binding.contribution, second.binding.contribution);
+    assert_eq!(second.reason, NewGenerationReason::Fallback);
+    assert_eq!(result.usage.requests, 1);
+}

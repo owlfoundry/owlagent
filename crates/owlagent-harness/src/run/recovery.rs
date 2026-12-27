@@ -78,6 +78,7 @@ impl Default for ModelRecoveryPolicy {
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)] // Independent facts, not mutually exclusive phases.
 pub(super) struct PrimaryWork {
+    pub(super) proposal: Option<owlagent_model::RecoveryProposal>,
     pub(super) entered: bool,
     pub(super) accepted: bool,
     pub(super) failed: bool,

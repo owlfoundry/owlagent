@@ -7,7 +7,7 @@ use std::{
 use owlagent_core::{BytesValue, SafeFailure};
 use owlagent_harness::{
     AgentBuilder,
-    capability::{CapabilityBinding, CapabilityId, CapabilityState, Namespace, StateCodec},
+    capability::{Binding, CapabilityId, CapabilityState, Namespace, StateCodec},
     run::{EgressPolicy, ModelBinding, RunBindings, RunDisposition, RunOverrides},
     testing::TestRunContext,
 };
@@ -43,7 +43,7 @@ async fn overlapping_runs_isolate_scratch_and_state_while_attempts_reuse_binding
             cx.state().unwrap().payload,
             BytesValue::Inline("prior".into())
         );
-        Ok(CapabilityBinding::new(cx.deps::<String>().unwrap().clone()))
+        Ok(Binding::scratch(cx.deps::<String>().unwrap().clone()))
     }));
     owner.enter = Some(Box::new(move |mut cx| {
         let barrier = barrier.clone();

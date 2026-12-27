@@ -19,7 +19,7 @@ use owlagent_harness::{
     },
     tools::{
         DeferWhen, EffectEvidence, EffectGate, EffectIntent, ExecutionObligation, GateDecision,
-        OrderingPolicy, ReviewAction, ReviewPolicy, ToolPermissions, ToolReviewer,
+        ModelToolReviewer, OrderingPolicy, ReviewAction, ReviewPolicy, ToolPermissions,
     },
 };
 use owlagent_model::{
@@ -87,7 +87,7 @@ struct InlineFixture {
     resources: Arc<FixtureResources>,
     nested: Option<Arc<dyn InlineHost>>,
     generation: Option<Arc<dyn GenerationAdmission>>,
-    reviewer: Option<ToolReviewer>,
+    reviewer: Option<ModelToolReviewer>,
     claim: Option<Arc<FixtureClaim>>,
 }
 
@@ -154,7 +154,7 @@ impl InlineHost for InlineFixture {
             bindings = bindings.with_generation_admission(check.clone());
         }
         if let Some(reviewer) = &self.reviewer {
-            bindings = bindings.with_tool_reviewer(reviewer.clone());
+            bindings = bindings.with_model_reviewer(reviewer.clone());
         }
         if let Some(nested) = &self.nested {
             bindings = bindings.with_inline_host(nested.clone());
@@ -1240,7 +1240,7 @@ async fn external_during_inline_approval(permission: PermissionMode, effective_e
     let child_model = model(turns);
     let approvals = Arc::new(AtomicUsize::new(0));
     let child_host = Arc::new(InlineFixture {
-        reviewer: Some(ToolReviewer::default()),
+        reviewer: Some(ModelToolReviewer::default()),
         approvals: approvals.clone(),
         ..InlineFixture::new(child_model.clone())
     });
@@ -1515,7 +1515,7 @@ async fn child_events_drain_while_a_sibling_waits_for_review_to_ask() {
         .overrides(overrides())
         .host(
             fresh(&host)
-                .with_tool_reviewer(ToolReviewer::default())
+                .with_model_reviewer(ModelToolReviewer::default())
                 .with_inline_host(child_host),
         )
         .stream();

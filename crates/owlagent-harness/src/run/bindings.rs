@@ -32,8 +32,8 @@ use crate::checkpoint::{
 };
 use crate::environment::{Environment, EnvironmentController, EnvironmentOwner, MountCatalog};
 use crate::tools::{
-    AdmissionKey, EffectGate, EffectTarget, ObjectExport, ThreadOrdering, ToolExecutionRuntime,
-    ToolReviewer,
+    AdmissionKey, EffectGate, EffectTarget, ModelToolReviewer, ObjectExport, ThreadOrdering,
+    ToolExecutionRuntime,
 };
 use crate::usage::{Reporters, UsageDeltaReporter, UsageSnapshotReporter};
 use crate::{
@@ -127,7 +127,7 @@ pub(crate) struct BoundModel {
     pub(crate) profile: ModelProfile,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OwnerResources {
     pub(crate) input: Option<DependencyValue>,
     pub(crate) state_store: Option<Arc<dyn StateBlobStore>>,
@@ -137,7 +137,7 @@ pub(crate) struct OwnerResources {
 
 #[derive(Clone, Default)]
 pub(crate) struct ExecutionBindings {
-    pub(crate) static_local_only: bool,
+    pub(crate) local_only: Option<super::embedded::LocalTools>,
     pub(crate) gate: Option<Arc<dyn EffectGate>>,
     pub(crate) ordering: Option<Arc<ThreadOrdering>>,
     pub(crate) runtime: Option<Arc<dyn ToolExecutionRuntime>>,
@@ -152,6 +152,9 @@ pub struct RunBindings<'a> {
     pub(crate) cancellation: CancellationToken,
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) model: ModelBinding<'a>,
+    pub(crate) fallbacks: Vec<ModelBinding<'a>>,
+    pub(crate) capability_sink: Option<Arc<crate::capability::CapabilitySink>>,
+    pub(crate) native_allowed: std::collections::BTreeSet<String>,
     pub(crate) media_projection: Option<Arc<MediaProjection>>,
     pub(crate) provider_file_authorizer: Option<Arc<ProviderFileAuthorizer>>,
     pub(crate) file_media_understanding: BTreeMap<MediaKind, FileMediaReader<'a>>,
@@ -176,7 +179,8 @@ pub struct RunBindings<'a> {
     pub(crate) borrowed_environment: Option<Environment>,
     #[cfg(any(test, feature = "testing"))]
     pub(crate) prepared_fixture: Option<PreparedBatch>,
-    pub(crate) reviewer: Option<ToolReviewer>,
+    pub(crate) reviewer: Option<ModelToolReviewer>,
+    pub(crate) code_reviewer: Option<Arc<dyn crate::tools::ToolReviewer>>,
     #[cfg(feature = "codeact")]
     pub(crate) codeact_approval: Option<Arc<crate::capability::codeact::CodeActApproval>>,
     pub(crate) object_exports: BTreeMap<CapabilityId, Arc<ObjectExport>>,
@@ -237,6 +241,9 @@ impl<'a> RunBindings<'a> {
             compaction: None,
             request_context: None,
             model_recovery: None,
+            fallbacks: Vec::new(),
+            native_allowed: std::collections::BTreeSet::default(),
+            capability_sink: None,
             reporters: Reporters::default(),
             checkpoint: BoundaryBindings::default(),
             inline_approver: None,
@@ -246,6 +253,7 @@ impl<'a> RunBindings<'a> {
             #[cfg(any(test, feature = "testing"))]
             prepared_fixture: None,
             reviewer: None,
+            code_reviewer: None,
             #[cfg(feature = "codeact")]
             codeact_approval: None,
             object_exports: BTreeMap::new(),
@@ -310,7 +318,14 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
-    pub fn with_tool_reviewer(mut self, reviewer: ToolReviewer) -> Self {
+    pub fn with_tool_reviewer(mut self, reviewer: Arc<dyn crate::tools::ToolReviewer>) -> Self {
+        self.reviewer = None;
+        self.code_reviewer = Some(reviewer);
+        self
+    }
+    #[must_use]
+    pub fn with_model_reviewer(mut self, reviewer: ModelToolReviewer) -> Self {
+        self.code_reviewer = None;
         self.reviewer = Some(reviewer);
         self
     }
@@ -524,6 +539,23 @@ impl<'a> RunBindings<'a> {
     }
 
     #[must_use]
+    pub fn with_fallback_model(mut self, model: ModelBinding<'a>) -> Self {
+        self.fallbacks.push(model);
+        self
+    }
+    /// Receive owner-attributed events and proposals at driver boundaries. The Host decides
+    /// whether to act on proposals through its ordinary control plane.
+    #[must_use]
+    pub fn with_capability_sink(mut self, sink: Arc<crate::capability::CapabilitySink>) -> Self {
+        self.capability_sink = Some(sink);
+        self
+    }
+    #[must_use]
+    pub fn allow_native_tool(mut self, kind: impl Into<String>) -> Self {
+        self.native_allowed.insert(kind.into());
+        self
+    }
+    #[must_use]
     pub fn with_model_recovery(
         mut self,
         policy: impl Into<Option<super::ModelRecoveryPolicy>>,
@@ -655,8 +687,10 @@ pub(crate) struct BoundReader {
 
 #[derive(Clone)]
 pub(crate) struct LiveRun {
-    #[cfg(feature = "codeact")]
-    pub(crate) codeact: Option<Arc<crate::capability::codeact::Bound>>,
+    pub(crate) fallbacks: std::collections::VecDeque<BoundModel>,
+    pub(crate) settings: owlagent_model::RequestSettings,
+    pub(crate) native_tools: Vec<owlagent_model::ToolDefinition>,
+    pub(crate) chain: Arc<crate::capability::chain::Chain>,
     pub(super) skill_mounts: Arc<super::skills::SkillMounts>,
     pub(crate) identity: RunIdentity,
     pub(crate) cancellation: CancellationToken,
@@ -683,7 +717,8 @@ pub(crate) struct LiveRun {
     pub(crate) inline_host: Option<Arc<dyn crate::subagents::InlineHost>>,
     pub(crate) subagent_operator: Option<crate::subagents::Operator>,
     pub(crate) execution: ExecutionBindings,
-    pub(crate) reviewer: Option<ToolReviewer>,
+    pub(crate) reviewer: Option<ModelToolReviewer>,
+    pub(crate) code_reviewer: Option<Arc<dyn crate::tools::ToolReviewer>>,
     #[cfg(feature = "codeact")]
     pub(crate) codeact_approval: Option<Arc<crate::capability::codeact::CodeActApproval>>,
     pub(crate) object_capture: Option<Arc<crate::capability::objects::BoundObjects>>,

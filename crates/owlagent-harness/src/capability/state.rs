@@ -100,11 +100,6 @@ impl CapabilityState {
         self.0.remove(&CapabilityId::new(owner));
     }
 
-    /// Replace an already encoded namespace produced by a built-in state owner.
-    pub(crate) fn replace_builtin(&mut self, namespace: Namespace) {
-        self.0.insert(namespace.id.clone(), namespace);
-    }
-
     /// Validate the whole detached snapshot after every active owner has staged its state.
     pub(crate) fn stage<'a>(
         &self,
@@ -220,6 +215,7 @@ pub trait StateCodec: Send + Sync {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct FrozenCodec {
     version: u32,
     hooks: Arc<dyn StateCodec>,

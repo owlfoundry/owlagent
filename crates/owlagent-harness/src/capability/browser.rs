@@ -7,9 +7,7 @@ use owlagent_core::{BytesValue, Content, ErrorKind, MediaSource, SafeFailure};
 use owlagent_model::InstructionStability;
 use serde_json::{Value, json};
 
-use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-};
+use super::{Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement};
 use crate::{
     browser::{BrowserCatalog, BrowserError, BrowserOutput, BrowserRun, BrowserTool},
     failure,
@@ -95,7 +93,7 @@ impl Capability for BrowserCapability {
         }
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let catalog = context
             .browser_catalog()
             .ok_or_else(|| browser_failure(BrowserError::refused("browser_catalog_missing")))?;
@@ -103,9 +101,10 @@ impl Capability for BrowserCapability {
             catalog.clone(),
             context.identity().history.thread_id.as_str().to_owned(),
         ));
-        Ok(CapabilityBinding::new(Bound { catalog, run }))
+        Ok(Binding::scratch(Bound { catalog, run }).with_hooks(self))
     }
-
+}
+impl crate::capability::BoundCapability for BrowserCapability {
     fn prepare_tools<'a>(
         &'a self,
         mut context: AgentContext<'a>,
@@ -135,12 +134,15 @@ impl Capability for BrowserCapability {
                     if self.codeact.contains(&kind) {
                         declaration.codeact = super::codeact::CodeActToolPolicy::Inline;
                     }
-                    toolset.browser(
-                        declaration,
-                        BrowserRegistration {
-                            kind,
-                            run: bound.run.clone(),
-                        },
+                    toolset.tool(
+                        crate::tools::Tool::adapted(
+                            declaration,
+                            crate::tools::adapter::Transport::Browser(BrowserRegistration {
+                                kind,
+                                run: bound.run.clone(),
+                            }),
+                        )
+                        .redact_review_args(review_arguments),
                     )
                 });
             Ok(vec![toolset])

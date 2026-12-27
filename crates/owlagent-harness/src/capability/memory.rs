@@ -1,10 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use owlagent_core::{
-    BytesValue, Content, EffectDisposition, ErrorKind, HistoryScope, InputKey, SafeFailure,
+    BoxFuture, BytesValue, Content, EffectDisposition, ErrorKind, HistoryScope, InputKey,
+    SafeFailure,
 };
 use owlagent_storage::{
     StoreError,
@@ -21,8 +22,93 @@ use super::{CapabilityId, Namespace, StateCodec};
 use crate::{
     failure,
     run::{BindContext, EgressPolicy},
-    tools::{OrderingPolicy, ToolDeclaration},
+    tools::{
+        OrderingPolicy, Tool, ToolAdapter, ToolDeclaration, ValidatedInvocation,
+        registration::{ToolResult, result_failure, validation_failure},
+    },
 };
+
+pub(crate) struct MemoryResult {
+    pub(crate) content: Vec<Content>,
+    pub(crate) error: Option<SafeFailure>,
+    pub(crate) evidence: Option<MemoryEvidence>,
+}
+
+type MemoryHandler =
+    dyn Fn(Value) -> BoxFuture<'static, Result<MemoryResult, SafeFailure>> + Send + Sync;
+
+struct MemoryAdapter {
+    schema: Value,
+    cap: usize,
+    invoke: Arc<MemoryHandler>,
+}
+
+pub(super) fn tool(
+    declaration: ToolDeclaration,
+    invoke: impl Fn(Value) -> BoxFuture<'static, Result<MemoryResult, SafeFailure>>
+    + Send
+    + Sync
+    + 'static,
+) -> Tool<()> {
+    let adapter = MemoryAdapter {
+        schema: declaration.schema.clone(),
+        cap: declaration.max_result_bytes,
+        invoke: Arc::new(invoke),
+    };
+    Tool::adapted(declaration, adapter)
+}
+
+impl ToolAdapter for MemoryAdapter {
+    fn validate(&self, effective: Value) -> Result<ValidatedInvocation, SafeFailure> {
+        let schema = &self.schema;
+        let args = effective.as_object().ok_or_else(validation_failure)?;
+        let required = schema["required"]
+            .as_array()
+            .expect("memory argument schema");
+        if required
+            .iter()
+            .any(|key| !args.contains_key(key.as_str().expect("field name")))
+            || args.iter().any(
+                |(key, value)| match schema["properties"][key]["type"].as_str() {
+                    Some("string") => !value.is_string(),
+                    Some("integer") => value.as_u64().is_none(),
+                    Some("boolean") => !value.is_boolean(),
+                    _ => true,
+                },
+            )
+        {
+            return Err(validation_failure());
+        }
+        let args = effective.clone();
+        let invoke = self.invoke.clone();
+        let cap = self.cap;
+        Ok(ValidatedInvocation::handler(effective, move |_| {
+            Box::pin(async move {
+                match invoke(args).await {
+                    Ok(mut result) => {
+                        if crate::json_size::compact_content_bytes(&result.content, cap).is_none() {
+                            result.error = Some(result_failure());
+                            result.content.clear();
+                            if result
+                                .evidence
+                                .as_ref()
+                                .is_some_and(|evidence| !evidence.own_write)
+                            {
+                                result.evidence = None;
+                            }
+                        }
+                        ToolResult::Memory(result)
+                    }
+                    Err(error) => ToolResult::Memory(MemoryResult {
+                        content: Vec::new(),
+                        error: Some(error),
+                        evidence: None,
+                    }),
+                }
+            })
+        }))
+    }
+}
 
 pub(crate) const FILE_OWNER: &str = "owlagent.file_memory";
 pub(crate) const RECORD_OWNER: &str = "owlagent.record_memory";

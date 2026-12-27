@@ -12,8 +12,8 @@ use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
 
 use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, Namespace,
-    ResourceRequirement, StateCodec,
+    Binding, Capability, CapabilityId, CapabilityRequirements, Namespace, ResourceRequirement,
+    StateCodec,
 };
 use crate::{
     failure,
@@ -239,7 +239,7 @@ impl Capability for CodeActCapability {
         Some(Arc::new(Codec(self.limits)))
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let runtime = context
             .input::<Arc<dyn CodeActRuntime>>()
             .filter(|runtime| {
@@ -247,7 +247,7 @@ impl Capability for CodeActCapability {
             })
             .ok_or_else(|| CodeActFault::Unsupported.safe())?
             .clone();
-        Ok(CapabilityBinding::new(Arc::new(Bound {
+        Ok(Binding::shared(Arc::new(Bound {
             runtime,
             limits: self.limits,
             inline: Mutex::new(Inline::Idle(None)),
@@ -255,14 +255,29 @@ impl Capability for CodeActCapability {
                 open: true,
                 values: context.state().map(decode).transpose()?.unwrap_or_default(),
             }),
-        })))
+        }))
+        .with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for CodeActCapability {
+    fn checkpoint(
+        &self,
+        view: crate::capability::RunView<'_>,
+    ) -> Result<Option<crate::capability::Namespace>, SafeFailure> {
+        Ok(view
+            .peer::<Arc<Bound>>(view.owner())
+            .map(|bound| bound.snapshot()))
     }
 
     fn on_run_enter<'a>(
         &'a self,
-        context: AgentContext<'a>,
+        mut context: AgentContext<'a>,
     ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        let outcome = context.claim_codeact_writer();
+        let writer: Arc<dyn crate::capability::WriterFence> = context
+            .scratch::<Arc<Bound>>()
+            .expect("bound CodeAct writer")
+            .clone();
+        let outcome = context.claim_writer(&writer);
         Box::pin(std::future::ready(outcome))
     }
 
@@ -295,15 +310,13 @@ impl Capability for CodeActCapability {
             }.into());
             declaration.transferable = self.release_after.is_some();
             declaration.release_after = self.release_after;
-            tools
-                .0
-                .push(crate::tools::registration::RegisteredTool::codeact(
-                    declaration,
-                    Registration {
-                        runner,
-                        bound: bound.clone(),
-                    },
-                ));
+            tools = tools.tool(crate::tools::Tool::adapted(
+                declaration,
+                crate::tools::adapter::Transport::CodeAct(Registration {
+                    runner,
+                    bound: bound.clone(),
+                }),
+            ));
         }
         Box::pin(std::future::ready(Ok(vec![tools])))
     }
@@ -349,13 +362,14 @@ pub(crate) struct Writer {
     pub values: BTreeMap<String, Value>,
 }
 
-impl Bound {
-    pub fn fence_writer(&self) {
+impl crate::capability::WriterFence for Bound {
+    fn fence_writer(&self) {
         self.state.lock().expect("CodeAct state").open = false;
     }
-
+}
+impl Bound {
     pub fn fence(&self) -> Option<Arc<dyn CodeActSession>> {
-        self.fence_writer();
+        crate::capability::WriterFence::fence_writer(self);
         match std::mem::replace(
             &mut *self.inline.lock().expect("CodeAct session"),
             Inline::Closed,

@@ -154,11 +154,13 @@ pub struct ThreadOrdering {
     authority: Arc<RunAuthority>,
     ledger: Mutex<Ledger>,
     changed: watch::Sender<()>,
-    #[cfg(feature = "codeact")]
-    codeact_writers:
-        Mutex<HashMap<HistoryScope, std::sync::Weak<crate::capability::codeact::Bound>>>,
+    writers: Mutex<WriterRegistry>,
 }
 
+type WriterRegistry = HashMap<
+    (HistoryScope, crate::capability::CapabilityId),
+    std::sync::Weak<dyn crate::capability::WriterFence>,
+>;
 impl ThreadOrdering {
     #[must_use]
     pub fn new(thread: ThreadId, authority: Arc<RunAuthority>) -> Self {
@@ -167,24 +169,22 @@ impl ThreadOrdering {
             authority,
             ledger: Mutex::default(),
             changed: watch::channel(()).0,
-            #[cfg(feature = "codeact")]
-            codeact_writers: Mutex::default(),
+            writers: Mutex::default(),
         }
     }
 
-    #[cfg(feature = "codeact")]
-    pub(crate) fn claim_codeact_writer(
+    pub(crate) fn claim_writer(
         &self,
         scope: &HistoryScope,
-        bound: &Arc<crate::capability::codeact::Bound>,
+        owner: &crate::capability::CapabilityId,
+        writer: &Arc<dyn crate::capability::WriterFence>,
     ) {
-        let mut writers = self.codeact_writers.lock().expect("CodeAct writer fence");
-        writers.retain(|_, writer| writer.strong_count() != 0);
-        if let Some(previous) = writers
-            .insert(scope.clone(), Arc::downgrade(bound))
-            .and_then(|writer| writer.upgrade())
-        {
-            previous.fence_writer();
+        let mut writers = self.writers.lock().expect("writer registry");
+        writers.retain(|_, old| old.strong_count() != 0);
+        let previous = writers.insert((scope.clone(), owner.clone()), Arc::downgrade(writer));
+        drop(writers);
+        if let Some(old) = previous.and_then(|old| old.upgrade()) {
+            old.fence_writer();
         }
     }
 

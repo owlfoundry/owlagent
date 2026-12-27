@@ -71,7 +71,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> RunBuilder<D, O> {
     }
 
     pub fn embedded<'a>(self, host: impl Into<EmbeddedHost<'a>>) -> BoundInvocation<O> {
-        let bindings = host.into().bind(&self.definition);
+        let bindings = host.into().bind();
         self.host(bindings)
     }
 }

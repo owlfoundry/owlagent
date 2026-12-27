@@ -6,7 +6,7 @@ use owlagent_core::ModelUsageSource;
 use owlagent_harness::{
     RunEvent,
     run::{BudgetLimits, HostConfiguration, RunLimits, RunObservation},
-    tools::ToolReviewer,
+    tools::ModelToolReviewer,
 };
 use owlagent_model::{
     AdmittedGeneration, GenerationAdmission, GenerationAdmissionRequest, testing::StepBarrier,
@@ -74,7 +74,7 @@ async fn coverage_rechecks_validated_default_without_decoding_twice_or_leaking_r
             .host(
                 host.bindings()
                     .0
-                    .with_tool_reviewer(ToolReviewer::default()),
+                    .with_model_reviewer(ModelToolReviewer::default()),
             )
             .stream();
         let result = loop {
@@ -151,7 +151,7 @@ async fn host_review_admission_failure_is_terminal_and_bypasses_policy_fallback(
     let bindings = host
         .bindings()
         .0
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .with_generation_admission(Arc::new(BlockReview(host)));
     let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(
@@ -174,9 +174,9 @@ async fn review_timeout_uses_failure_policy_without_emitting_its_interrupted_pre
     let host = TestHost::new(model).with_execution(Arc::new(TestExecution::default()), false);
     let result = agent
         .run(input())
-        .host(host.bindings().0.with_tool_reviewer(ToolReviewer {
+        .host(host.bindings().0.with_model_reviewer(ModelToolReviewer {
             timeout: Duration::from_secs(1),
-            ..ToolReviewer::default()
+            ..ModelToolReviewer::default()
         }))
         .await
         .unwrap();
@@ -228,7 +228,7 @@ async fn review_utilizes_the_primary_generation_budget() {
         .host(
             host.bindings()
                 .0
-                .with_tool_reviewer(ToolReviewer::default())
+                .with_model_reviewer(ModelToolReviewer::default())
                 .replace_host_configuration(config),
         )
         .await
@@ -278,7 +278,7 @@ async fn required_review_ack_failure_stops_before_validation_and_dispatch() {
     let bindings = host
         .bindings()
         .0
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .with_usage_delta_reporter(Arc::new(RejectReviewAck))
         .replace_host_configuration(HostConfiguration {
             require_usage_reporting: true,
@@ -326,9 +326,9 @@ async fn unfenced_review_timeout_is_fatal_and_preserves_pending_admission() {
         .bindings()
         .0
         .with_generation_admission(Arc::new(PendingReview(host)))
-        .with_tool_reviewer(ToolReviewer {
+        .with_model_reviewer(ModelToolReviewer {
             timeout: Duration::from_secs(1),
-            ..ToolReviewer::default()
+            ..ModelToolReviewer::default()
         });
     let result = agent.run(input()).host(bindings).await.unwrap();
     assert!(

@@ -15,15 +15,15 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
 
 use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    StateCodec,
+    Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement, StateCodec,
     memory::{
-        self, FrozenBlock, MemoryAccess, MemoryCodec, MemoryRuntime, MemoryStatus, store_error,
+        self, FrozenBlock, MemoryAccess, MemoryCodec, MemoryResult, MemoryRuntime, MemoryStatus,
+        store_error,
     },
 };
 use crate::{
     run::{AgentContext, BindContext, StepFacts},
-    tools::{Toolset, registration::MemoryResult},
+    tools::Toolset,
 };
 
 const RECALL_BYTES: usize = 8192;
@@ -78,7 +78,7 @@ impl Capability for RecordMemoryCapability {
         Some(Arc::new(MemoryCodec))
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let mounts = &context
             .input::<RecordMemoryMounts>()
             .ok_or_else(memory::binding_invalid)?
@@ -93,10 +93,21 @@ impl Capability for RecordMemoryCapability {
                 )
             }),
         )?;
-        Ok(CapabilityBinding::new(Arc::new(BoundRecords {
+        Ok(Binding::shared(Arc::new(BoundRecords {
             mounts: mounts.clone(),
             state,
-        })))
+        }))
+        .with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for RecordMemoryCapability {
+    fn checkpoint(
+        &self,
+        view: crate::capability::RunView<'_>,
+    ) -> Result<Option<crate::capability::Namespace>, SafeFailure> {
+        Ok(view
+            .peer::<Arc<BoundRecords>>(view.owner())
+            .map(|bound| bound.state.namespace()))
     }
 
     fn prepare_tools<'a>(
@@ -198,10 +209,10 @@ impl BoundRecords {
             let mut declaration = memory::declaration(name, description, fields, op.read(), false);
             // A list can hold 100 records; keep pagination usable for long entries.
             declaration.max_result_bytes = 5 * 1024 * 1024;
-            tools.memory(declaration, move |args| {
+            tools.tool(memory::tool(declaration, move |args| {
                 let bound = bound.clone();
                 Box::pin(async move { bound.call(op, args).await })
-            })
+            }))
         })
     }
 

@@ -167,6 +167,8 @@ pub(crate) struct AgentCore {
     pub(crate) dependency_type: TypeId,
     pub(crate) default_dependencies: Option<Box<DefaultDependencies>>,
     pub(crate) models: ModelRequirements,
+    pub(crate) settings: crate::run::ModelSettingsPatch,
+    pub(crate) native_tools: Vec<owlagent_model::ToolDefinition>,
     pub(crate) output: ErasedOutputContract,
     pub(crate) limits: RunLimits,
     pub(crate) capabilities: Vec<FrozenCapability>,
@@ -220,7 +222,11 @@ impl AgentDefinition {
         &self,
         candidate: Option<OutputCandidate>,
     ) -> Result<AcceptedOutput, SafeFailure> {
-        self.0.output.accept(candidate).await
+        self.0
+            .output
+            .accept(candidate)
+            .await
+            .map_err(super::OutputIssue::into_failure)
     }
 
     /// Validate a replacement before discarding the accepted candidate. Extracting an
@@ -322,6 +328,8 @@ pub struct AgentBuilder<D = (), O = String> {
     instructions: String,
     default_dependencies: Option<Box<DefaultDependencies>>,
     models: ModelRequirements,
+    settings: crate::run::ModelSettingsPatch,
+    native_tools: Vec<owlagent_model::ToolDefinition>,
     outputs: Vec<ErasedOutputContract>,
     max_output_retries: u32,
     limits: RunLimits,
@@ -344,6 +352,8 @@ impl AgentBuilder<(), String> {
             instructions: String::new(),
             default_dependencies: None,
             models: ModelRequirements::default(),
+            settings: crate::run::ModelSettingsPatch::default(),
+            native_tools: Vec::new(),
             outputs: Vec::new(),
             max_output_retries: 0,
             limits: RunLimits::default(),
@@ -376,6 +386,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
             instructions: self.instructions,
             default_dependencies: self.default_dependencies,
             models: self.models,
+            settings: self.settings,
+            native_tools: self.native_tools,
             outputs: self.outputs,
             max_output_retries: self.max_output_retries,
             limits: self.limits,
@@ -439,6 +451,24 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
         self
     }
 
+    pub fn model_settings(mut self, settings: crate::run::ModelSettingsPatch) -> Self {
+        self.settings = settings;
+        self
+    }
+    pub fn native_tool(
+        mut self,
+        name: impl Into<String>,
+        kind: impl Into<String>,
+        options: serde_json::Value,
+    ) -> Self {
+        self.native_tools
+            .push(owlagent_model::ToolDefinition::Native {
+                name: name.into(),
+                kind: kind.into(),
+                options,
+            });
+        self
+    }
     pub fn model_requirements(mut self, requirements: ModelRequirements) -> Self {
         self.models = requirements;
         self
@@ -689,7 +719,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
             }
             capabilities.push(FrozenCapability {
                 id,
-                dependencies: hooks.dependencies().to_vec(),
+                dependencies: hooks.requires().to_vec(),
+                ordering: hooks.ordering(),
                 requirements: hooks.requirements(),
                 codec: hooks.state_codec().map(FrozenCodec::new),
                 hooks,
@@ -701,6 +732,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
                 id: hooks.id().clone(),
                 requirements: hooks.requirements(),
                 dependencies: Vec::new(),
+                ordering: crate::capability::Ordering::default(),
                 codec: None,
                 hooks,
             });
@@ -726,6 +758,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
             dependency_type: TypeId::of::<D>(),
             default_dependencies: self.default_dependencies,
             models: self.models,
+            settings: self.settings,
+            native_tools: self.native_tools,
             limits: self.limits,
             output,
             capabilities,

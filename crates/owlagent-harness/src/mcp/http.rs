@@ -76,6 +76,7 @@ impl ProxyRouting {
 }
 
 pub(super) struct Http {
+    session: std::sync::OnceLock<HeaderValue>,
     binding: HttpBinding,
     endpoint: Url,
     allowed_hosts: Option<BTreeSet<String>>,
@@ -154,13 +155,33 @@ impl Http {
             direct,
             proxy_clients,
             proxy_matcher: proxy_matcher.build(),
+            session: std::sync::OnceLock::default(),
             access,
         })
     }
 
+    fn record_session(&self, response: &Response) -> Result<(), Fault> {
+        if let Some(session) = response.headers().get("mcp-session-id") {
+            if session.is_empty()
+                || session.len() > 1024
+                || !session.as_bytes().iter().all(u8::is_ascii_graphic)
+            {
+                return Err(Fault::Invalid);
+            }
+            self.session
+                .set(session.clone())
+                .map_err(|_| Fault::Invalid)?;
+        }
+        Ok(())
+    }
+
     pub async fn open(&self, request: Request, limits: &McpLimits) -> Result<Frames, Fault> {
         let payload = bytes(&request.value, limits.max_frame_bytes)?;
-        let wire_headers = request_headers(request.headers, &request.value)?;
+        let legacy = request.headers.contains_key("mcp-protocol-version");
+        let mut wire_headers = request_headers(request.headers, &request.value)?;
+        if legacy && let Some(session) = self.session.get() {
+            wire_headers.insert("mcp-session-id", session.clone());
+        }
         let mut url = self.endpoint.clone();
         let mut previous = None;
         let proxies = &self.binding.proxies;
@@ -214,7 +235,7 @@ impl Http {
                 })?;
             if response.status().is_redirection() {
                 // A 3xx is not evidence that a mutation or task operation is safe to replay.
-                if !request.allow_redirects || hop == limits.max_redirects {
+                if legacy || !request.allow_redirects || hop == limits.max_redirects {
                     return Err(Fault::Disconnected);
                 }
                 let location = response
@@ -231,6 +252,15 @@ impl Http {
                 previous = Some(url);
                 url = next;
                 continue;
+            }
+            if legacy && request.value["method"] == "initialize" {
+                self.record_session(&response)?;
+            }
+            if legacy && request.value["method"] == "notifications/initialized" {
+                if response.status().as_u16() != 202 {
+                    return Err(Fault::Invalid);
+                }
+                return Ok(Box::pin(futures_util::stream::empty()));
             }
             return frames(response, limits);
         }
@@ -254,10 +284,9 @@ fn request_headers(mut wire_headers: HeaderMap, value: &Value) -> Result<HeaderM
         "mcp-method",
         HeaderValue::from_str(method).map_err(|_| Fault::Refused)?,
     );
-    wire_headers.insert(
-        "mcp-protocol-version",
-        HeaderValue::from_static(PROTOCOL_VERSION),
-    );
+    wire_headers
+        .entry("mcp-protocol-version")
+        .or_insert(HeaderValue::from_static(PROTOCOL_VERSION));
     wire_headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("application/json, text/event-stream"),

@@ -108,6 +108,7 @@ impl Control {
 
 #[derive(Clone, Serialize)]
 pub(crate) struct DirectoryEntry {
+    pub(crate) description: Option<String>,
     pub(crate) identity: String,
     pub(crate) owner: String,
     pub(crate) group: String,
@@ -249,6 +250,7 @@ impl Directory {
         for entry in &mut entries {
             groups.get_mut(&entry.group).expect("prepared group").count += 1;
             redact_definition(&mut entry.definition);
+            entry.description = entry.description.as_deref().map(redact_bearer);
             entry.guidance = entry.guidance.as_deref().map(redact_bearer);
         }
         let fingerprint = digest(&(&entries, &groups, INSTRUCTION));
@@ -893,8 +895,9 @@ fn redact_bearer(text: &str) -> String {
 fn keywords(entry: &DirectoryEntry, words: &[String]) -> bool {
     let local = entry.local.to_ascii_lowercase();
     let canonical = entry.canonical.to_ascii_lowercase();
-    let description = entry.definition["description"]
-        .as_str()
+    let description = entry
+        .description
+        .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
     words
@@ -903,7 +906,7 @@ fn keywords(entry: &DirectoryEntry, words: &[String]) -> bool {
 }
 
 fn render(entry: &DirectoryEntry, representation: Representation) -> Value {
-    let mut item = json!({"group":entry.group,"name":entry.local,"canonical_name":entry.canonical,"description":entry.definition["description"]});
+    let mut item = json!({"group":entry.group,"name":entry.local,"canonical_name":entry.canonical,"description":entry.description});
     if representation == Representation::Definition {
         item["schema"] = entry.definition.clone();
         item["guidance"] = json!(entry.guidance.as_slice());
@@ -1010,6 +1013,7 @@ mod tests {
             local: name.into(),
             canonical: format!("{group}__{name}"),
             version: "active".into(),
+            description: Some(description.into()),
             definition: json!({"type": "object", "description": description}),
             guidance: None,
         }

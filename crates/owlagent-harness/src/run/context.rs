@@ -110,7 +110,8 @@ pub struct AgentContext<'a> {
 }
 
 impl AgentContext<'_> {
-    pub(crate) fn subagent_support(&self) -> (bool, bool) {
+    #[must_use]
+    pub fn subagent_support(&self) -> (bool, bool) {
         (
             self.live.inline_host.is_some(),
             self.live.subagent_operator.is_some(),
@@ -189,17 +190,22 @@ impl AgentContext<'_> {
         self.state.get(self.owner())
     }
 
-    #[cfg(feature = "codeact")]
-    pub(crate) fn claim_codeact_writer(&self) -> Result<(), SafeFailure> {
-        use crate::capability::codeact::fault;
-        let ordering = self
-            .live
-            .execution
-            .ordering
-            .as_ref()
-            .ok_or_else(|| fault("codeact_ordering_required"))?;
-        let bound = self.live.codeact.as_ref().expect("bound CodeAct writer");
-        ordering.claim_codeact_writer(&self.live.identity.history, bound);
+    /// Fence the previous writer for the same history and owner. Keep a strong reference
+    /// to the writer for the lifetime of the binding.
+    /// # Errors
+    /// Requires a Host ordering authority for this Thread.
+    pub fn claim_writer(
+        &self,
+        writer: &std::sync::Arc<dyn crate::capability::WriterFence>,
+    ) -> Result<(), SafeFailure> {
+        let ordering = self.live.execution.ordering.as_ref().ok_or_else(|| {
+            failure(
+                ErrorKind::InputOrBinding,
+                "writer_ordering_required",
+                "The owner requires Thread ordering.",
+            )
+        })?;
+        ordering.claim_writer(&self.live.identity.history, self.owner(), writer);
         Ok(())
     }
 

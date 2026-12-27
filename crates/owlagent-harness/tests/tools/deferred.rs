@@ -24,9 +24,9 @@ use owlagent_harness::{
         ApprovalDecision, ClientTool, ClientToolsCapability, ClientToolsInput, CloseStatus,
         DeferWhen, DeferredFeedback, DeferredToolResume, EffectEvidence, EffectGate, EffectIntent,
         EffectOwner, ExecutionControl, ExecutionStatus, ExternalContract, ExternalDelivery,
-        ExternalResult, OrderingPolicy, ReplayEligibility, RetainedResult, ReviewAction,
-        ReviewPolicy, ReviewRule, ThreadOrdering, ToolExecutionRuntime, ToolOverride,
-        ToolPermissions, ToolPresentation, ToolReviewer, Toolset, UserInteractionCapability,
+        ExternalResult, ModelToolReviewer, OrderingPolicy, ReplayEligibility, RetainedResult,
+        ReviewAction, ReviewPolicy, ReviewRule, ThreadOrdering, ToolExecutionRuntime, ToolOverride,
+        ToolPermissions, ToolPresentation, Toolset, UserInteractionCapability,
     },
 };
 use time::Duration;
@@ -568,7 +568,7 @@ async fn review_rule_drift_does_not_reuse_an_open_approval() {
     let issued = agent(ReviewAction::Ask)
         .run(input())
         .overrides(overrides())
-        .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
+        .host(fresh(&host).with_model_reviewer(ModelToolReviewer::default()))
         .await
         .unwrap();
     assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
@@ -576,7 +576,7 @@ async fn review_rule_drift_does_not_reuse_an_open_approval() {
     let result = agent(ReviewAction::Deny)
         .resume(request(&cut, |_| approving()))
         .overrides(overrides())
-        .host(successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()))
+        .host(successor(&host, &cut).with_model_reviewer(ModelToolReviewer::default()))
         .await
         .unwrap();
     assert_eq!(failed(&result), "deferred_target_changed");
@@ -1473,6 +1473,14 @@ impl Capability for Probe {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: owlagent_harness::run::BindContext<'_>,
+    ) -> Result<owlagent_harness::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+    }
+}
+impl owlagent_harness::capability::BoundCapability for Probe {
     fn on_run_enter<'a>(&'a self, _: AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.counts[0].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
@@ -1588,7 +1596,7 @@ async fn approval_never_turns_a_dynamic_external_route_into_a_local_dispatch() {
         let issued = agent
             .run(input())
             .overrides(overrides())
-            .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
+            .host(fresh(&host).with_model_reviewer(ModelToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
@@ -1596,7 +1604,7 @@ async fn approval_never_turns_a_dynamic_external_route_into_a_local_dispatch() {
         let result = agent
             .resume(request(&cut, |_| approving()))
             .overrides(overrides())
-            .host(successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()))
+            .host(successor(&host, &cut).with_model_reviewer(ModelToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(
@@ -1638,7 +1646,7 @@ async fn overrides_cannot_move_the_operation_to_another_resource_or_bypass_its_r
         let issued = agent
             .run(input())
             .overrides(overrides())
-            .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
+            .host(fresh(&host).with_model_reviewer(ModelToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
@@ -1651,7 +1659,7 @@ async fn overrides_cannot_move_the_operation_to_another_resource_or_bypass_its_r
                 })
             }))
             .overrides(overrides())
-            .host(successor(&host, &cut).with_tool_reviewer(ToolReviewer::default()))
+            .host(successor(&host, &cut).with_model_reviewer(ModelToolReviewer::default()))
             .await
             .unwrap();
         assert_eq!(failed(&result), expected);
@@ -2364,7 +2372,7 @@ async fn review_ask_does_not_authorize_an_unreviewed_typed_default() {
     let result = agent
         .run(input())
         .overrides(overrides())
-        .host(fresh(&host).with_tool_reviewer(ToolReviewer::default()))
+        .host(fresh(&host).with_model_reviewer(ModelToolReviewer::default()))
         .await
         .unwrap();
     let received = model.received();
@@ -2686,4 +2694,109 @@ async fn typed_defaults_reclassify_allow_tools_into_ask_or_external_without_loca
             ));
         }
     }
+}
+
+fn gate_budget(max: u64) -> RunOverrides {
+    let mut settings = overrides();
+    settings.limits.budget.tool_calls = Some(max);
+    settings
+}
+#[tokio::test]
+async fn definition_gate_charges_both_slots_before_dispatch_and_pins_approval_scope() {
+    use owlagent_harness::tools::DefinitionAuthority;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let build = |authority, name: &str| {
+        let mut d = ToolDeclaration::new("write", json!({"type":"object"}));
+        d.description = Some("definition data only".into());
+        d.version = "gate-v1".into();
+        d.permission = PermissionMode::Ask;
+        d.authority = authority;
+        d.presentation.rename = Some(name.into());
+        builder()
+            .tool(counting_tool(d, &calls, true))
+            .build()
+            .unwrap()
+    };
+    let agent = build(DefinitionAuthority::User, "visible");
+    let turn = || {
+        argument_turn(
+            "definition_gate",
+            &json!({"tool_name":"visible","args_json":"{}"}),
+        )
+    };
+    let host =
+        TestHost::new(model([turn()])).with_execution(Arc::new(TestExecution::default()), false);
+    let denied = agent
+        .run(input())
+        .overrides(gate_budget(1))
+        .host(fresh(&host))
+        .await
+        .unwrap();
+    assert_eq!(failed(&denied), "tool_call_limit");
+    assert_eq!(
+        denied
+            .checkpoint
+            .latest_candidate()
+            .unwrap()
+            .state()
+            .tool_calls,
+        0
+    );
+    let provider = model([turn(), text("done")]);
+    let host =
+        TestHost::new(provider.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let issued = agent
+        .run(input())
+        .overrides(gate_budget(2))
+        .host(fresh(&host))
+        .await
+        .unwrap();
+    assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
+    let cut = head(&host, &issued);
+    assert_eq!(cut.state().tool_calls, 2);
+    let offered = provider.received();
+    let projected = &offered[0].0;
+    assert_eq!(projected.tools().len(), 1);
+    assert_eq!(projected.tools()[0].name(), "definition_gate");
+    assert!(
+        serde_json::to_string(projected.history())
+            .unwrap()
+            .contains("definition data only")
+    );
+    let changed = request(&cut, |_| {
+        DeferredFeedback::Approval(ApprovalDecision::Approve {
+            decision_ref: "fixture-consent".into(),
+            authorized_override: Some(json!({"new":"value"})),
+        })
+    });
+    assert_eq!(
+        failed(&restore(&agent, &host, changed).await),
+        "definition_gate_override_denied"
+    );
+    for replacement in [
+        build(DefinitionAuthority::None, "visible"),
+        build(DefinitionAuthority::Operator, "visible"),
+        build(DefinitionAuthority::User, "renamed"),
+    ] {
+        let stale = restore(&replacement, &host, request(&cut, |_| approving())).await;
+        assert_eq!(failed(&stale), "deferred_target_changed");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let completed = agent
+        .resume(request(&cut, |_| approving()))
+        .overrides(gate_budget(2))
+        .host(successor(&host, &cut))
+        .await
+        .unwrap();
+    assert_eq!(completed.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        completed
+            .checkpoint
+            .latest_candidate()
+            .unwrap()
+            .state()
+            .tool_calls,
+        2
+    );
 }

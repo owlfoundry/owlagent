@@ -1077,7 +1077,7 @@ async fn accessibility_review_redacts_exact_operands_and_readback_requires_curre
                 .into(),
             })
         },
-        |bindings, _| bindings.with_tool_reviewer(crate::tools::ToolReviewer::default()),
+        |bindings, _| bindings.with_model_reviewer(crate::tools::ModelToolReviewer::default()),
         (0..4).map(low_risk).collect(),
     )
     .await;
@@ -1307,6 +1307,14 @@ impl Capability for RoundHooks {
         &self.id
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for RoundHooks {
     fn prepare_tools<'a>(
         &'a self,
         _: AgentContext<'a>,

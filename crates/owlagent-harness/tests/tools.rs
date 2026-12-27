@@ -501,6 +501,56 @@ async fn output_only_text_is_one_general_retry_and_cannot_extend_the_output_budg
     ));
 }
 
+#[tokio::test]
+async fn capability_activates_strict_deferred_loading_on_a_supporting_route() {
+    use owlagent_harness::{
+        capability::{Capability, CapabilityId},
+        run::ModelSettingsPatch,
+    };
+    use owlagent_model::{Deferral, Support, testing::fixture_profile};
+
+    struct LazyTools(CapabilityId);
+    impl Capability for LazyTools {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+        fn model_settings(&self) -> ModelSettingsPatch {
+            ModelSettingsPatch {
+                deferral: Some(Deferral::Standalone),
+                ..Default::default()
+            }
+        }
+    }
+    let mut profile = fixture_profile();
+    profile.capabilities.strict_tools = Support::Yes;
+    profile.capabilities.defer_standalone = Support::Yes;
+    let model = Arc::new(ScriptedModel::from_steps([text("done")]).with_profile(profile));
+    let host =
+        TestHost::new(model.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let mut declaration = ToolDeclaration::new("lookup", json!({"type":"object"}));
+    declaration.strict = Strictness::Required;
+    declaration.defer_loading = true;
+    let agent = builder()
+        .capability(LazyTools(CapabilityId::new("lazy")))
+        .tool(counting_tool(declaration, &Arc::default(), true))
+        .build()
+        .unwrap();
+    assert_eq!(run(&agent, &host).await.into_output().unwrap(), "done");
+    let received = model.received();
+    assert_eq!(
+        received[0].0.settings().deferral,
+        Some(Deferral::Standalone)
+    );
+    assert!(matches!(
+        received[0].0.tools(),
+        [ToolDefinition::Function {
+            strict: Strictness::Required,
+            defer_loading: true,
+            ..
+        }]
+    ));
+}
+
 struct RotatingTools {
     id: owlagent_harness::capability::CapabilityId,
     calls: Arc<AtomicUsize>,
@@ -512,6 +562,14 @@ impl owlagent_harness::capability::Capability for RotatingTools {
         &self.id
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: owlagent_harness::run::BindContext<'_>,
+    ) -> Result<owlagent_harness::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+    }
+}
+impl owlagent_harness::capability::BoundCapability for RotatingTools {
     fn prepare_tools<'a>(
         &'a self,
         context: owlagent_harness::run::AgentContext<'a>,
@@ -558,4 +616,79 @@ async fn owner_contribution_is_frozen_once_per_step_and_old_names_are_closed() {
     let requests = model.received();
     assert_eq!(requests[0].0.tools()[0].name(), "turn_0");
     assert_eq!(requests[1].0.tools()[0].name(), "turn_1");
+}
+
+#[tokio::test]
+async fn dropping_next_after_handoff_does_not_cancel_the_driver_or_lose_unwind() {
+    use owlagent_harness::{
+        capability::{
+            Binding, BoundCapability, Call, Capability, CapabilityId, HookFuture, RunDraft,
+        },
+        run::{AgentContext, BindContext},
+    };
+    struct Observer {
+        id: CapabilityId,
+        dispatch: bool,
+        exited: Arc<AtomicUsize>,
+    }
+    impl Capability for Observer {
+        fn id(&self) -> &CapabilityId {
+            &self.id
+        }
+        fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+            Ok(Binding::default().with_hooks(self))
+        }
+    }
+    impl BoundCapability for Observer {
+        fn wrap_run<'a>(&'a self, call: Call<'a, RunDraft>) -> HookFuture<'a> {
+            Box::pin(async move {
+                let mut next = call.proceed();
+                if self.dispatch {
+                    assert!(futures_util::poll!(&mut next).is_pending());
+                }
+                drop(next);
+                Err(failure("observer_stopped"))
+            })
+        }
+        fn on_run_exit<'a>(
+            &'a self,
+            _: AgentContext<'a>,
+            _: &'a RunDisposition,
+        ) -> HookFuture<'a, ()> {
+            self.exited.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+    for dispatch in [false, true] {
+        let exited = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = builder()
+            .capability(Observer {
+                id: CapabilityId::new("observer"),
+                dispatch,
+                exited: exited.clone(),
+            })
+            .tool(counting_tool(
+                ToolDeclaration::new("invoke", json!({"type":"object"})),
+                &calls,
+                true,
+            ))
+            .build()
+            .unwrap();
+        let provider = model([argument_turn("invoke", &json!({})), text("done")]);
+        let host = TestHost::new(provider.clone())
+            .with_execution(Arc::new(TestExecution::default()), false);
+        let result = run(&agent, &host).await;
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+        if dispatch {
+            assert_eq!(result.output.as_deref(), Some("done"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(reply_group(&result, 0).len(), 1);
+        } else {
+            assert!(
+                matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "observer_stopped")
+            );
+            assert!(provider.received().is_empty());
+        }
+    }
 }

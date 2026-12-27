@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     capability::{Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
     run::{AgentContext, StepFacts},
-    tools::{ToolDeclaration, ToolSource, Toolset, registration::RegisteredTool},
+    tools::{Tool, ToolDeclaration, ToolSource, Toolset},
 };
 
 use super::{
@@ -68,6 +68,14 @@ impl Capability for ComputerCapability {
         }
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> std::result::Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for ComputerCapability {
     fn prepare_tools<'a>(
         &'a self,
         context: AgentContext<'a>,
@@ -88,7 +96,7 @@ impl Capability for ComputerCapability {
             Ok(if tools.is_empty() {
                 Vec::new()
             } else {
-                vec![Toolset::from_registered(tools)]
+                vec![tools.into_iter().collect()]
             })
         })
     }
@@ -894,7 +902,7 @@ fn bad(field: &str) -> SafeFailure {
     )
 }
 
-fn register(action: Action, coordinates: CoordinateSpace) -> RegisteredTool {
+fn register(action: Action, coordinates: CoordinateSpace) -> Tool<()> {
     let (description, schema) = contract(action);
     let mut declaration = ToolDeclaration::new(action.name(), schema);
     declaration.source = ToolSource::Named("computer".into());
@@ -906,7 +914,14 @@ fn register(action: Action, coordinates: CoordinateSpace) -> RegisteredTool {
     {
         declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
     }
-    RegisteredTool::computer(declaration, action, coordinates)
+    crate::tools::Tool::<()>::adapted(
+        declaration,
+        crate::tools::adapter::Transport::Environment {
+            action,
+            shell_review: None,
+            coordinates: Some(coordinates),
+        },
+    )
 }
 
 fn contract(action: Action) -> (&'static str, Value) {

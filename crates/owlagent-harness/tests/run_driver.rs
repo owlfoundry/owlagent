@@ -19,7 +19,7 @@ use owlagent_core::{
 use owlagent_harness::{
     Agent, AgentBuilder, RunEvent, RunInput, RunResult, RunStream,
     capability::{
-        Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, PostRunContext,
+        Binding, Capability, CapabilityId, CapabilityRequirements, PostRunContext,
         PostRunParticipant,
     },
     checkpoint::{BoundaryKind, Frontier},
@@ -361,10 +361,14 @@ impl Capability for Lifecycle {
         requirements.cleanup_required = self.required;
         requirements
     }
-    fn bind(&self, _: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
         self.note("bind")?;
-        Ok(CapabilityBinding::default().with_post_run(Post(self.post.clone())))
+        Ok(Binding::default()
+            .with_post_run(Post(self.post.clone()))
+            .with_hooks(self))
     }
+}
+impl owlagent_harness::capability::BoundCapability for Lifecycle {
     fn on_run_enter<'a>(&'a self, _: AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(std::future::ready(self.note("run_enter")))
     }
@@ -1003,9 +1007,9 @@ async fn lost_ack_is_reconciled_before_a_later_delta_without_repeating_model_wor
     assert_eq!(evidence.admissions.len(), 2);
 }
 
-#[tokio::test]
-async fn stop_with_native_activity_retains_provider_evidence_but_never_accepts() {
+fn native_search() -> Vec<Step> {
     let native = [
+        Step::Emit(ProviderEvent::Usage(usage(1, Some(5), Some(2)))),
         Step::Emit(ProviderEvent::PartStart {
             id: 2,
             kind: PartKind::NativeCall {
@@ -1030,10 +1034,73 @@ async fn stop_with_native_activity_retains_provider_evidence_but_never_accepts()
         }),
         finish(FinishReason::Stop),
     ];
-    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([text("good answer")
-        .into_iter()
-        .chain(native)
-        .collect()])));
+    text("good answer").into_iter().chain(native).collect()
+}
+
+#[tokio::test]
+async fn offered_native_search_accepts_matching_evidence_and_respects_host_limits() {
+    use owlagent_harness::run::{ContextBudget, ModelSettingsPatch, RequestContext};
+    let mut profile = owlagent_model::testing::fixture_profile();
+    profile.capabilities.native_tools = owlagent_model::Support::Yes;
+    profile.capabilities.native_tool_kinds = Some(BTreeSet::from(["search".into()]));
+    let model = Arc::new(ScriptedModel::from_steps([native_search()]).with_profile(profile));
+    let host = TestHost::new(model.clone());
+    let agent = AgentBuilder::new("native-search")
+        .native_tool("web", "search", json!({}))
+        .model_settings(ModelSettingsPatch {
+            parallel_tools: Some(true),
+            max_output_tokens: Some(200),
+            ..Default::default()
+        })
+        .unpriced()
+        .build()
+        .unwrap();
+    let result = agent
+        .run(input())
+        .overrides(RunOverrides {
+            settings: ModelSettingsPatch {
+                parallel_tools: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .host(
+            host.bindings()
+                .0
+                .allow_native_tool("search")
+                .with_request_context(RequestContext {
+                    budget: Some(ContextBudget::Tokens {
+                        reserve_output: 150,
+                        estimate: Arc::new(|_| Ok(1)),
+                        limit: Some(500),
+                    }),
+                    ..Default::default()
+                })
+                .restrict_host_limits(&RunLimits {
+                    budget: BudgetLimits {
+                        output_tokens: Some(100),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(result.pending_usage.native_effects, []);
+    assert_eq!(result.into_output().unwrap(), "good answer");
+    let received = model.received();
+    let sent = &received[0].0;
+    assert_eq!(sent.settings().parallel_tools, Some(false));
+    assert_eq!(sent.settings().max_output_tokens, Some(100));
+    assert!(
+        matches!(sent.tools(), [owlagent_model::ToolDefinition::Native { kind, .. }] if kind == "search")
+    );
+}
+
+#[tokio::test]
+async fn unoffered_native_activity_retains_provider_evidence_without_accepting() {
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([native_search()])));
     let result = text_agent()
         .run(input())
         .host(host.bindings().0)
@@ -1628,6 +1695,14 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
         fn id(&self) -> &CapabilityId {
             &self.id
         }
+        fn bind(
+            self: std::sync::Arc<Self>,
+            _: owlagent_harness::run::BindContext<'_>,
+        ) -> Result<owlagent_harness::capability::Binding, owlagent_core::SafeFailure> {
+            Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+        }
+    }
+    impl owlagent_harness::capability::BoundCapability for CancelOnStepExit {
         fn on_attempt_exit<'a>(
             &'a self,
             _: AgentContext<'a>,

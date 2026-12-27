@@ -3,11 +3,11 @@ use std::{collections::BTreeSet, sync::Arc};
 use owlagent_core::{CallReply, CanonicalHistory, Content, InputKey, Message, RequestPart};
 
 use super::{
-    ContextData, ContextRetention, MemoryDelivery, RunObservation, projection::ProjectionSelection,
+    ContextBlock, ContextRetention, MemoryDelivery, RunObservation, projection::ProjectionSelection,
 };
 use crate::{
     capability::{
-        CapabilityState,
+        CapabilityId,
         file_memory::BoundFiles,
         memory::{EVIDENCE, FrozenBlock, MemoryRuntime, digest},
         record_memory::BoundRecords,
@@ -24,6 +24,14 @@ pub(super) struct RunMemory {
 }
 
 impl RunMemory {
+    pub(super) fn bind(chain: &crate::capability::chain::Chain) -> Self {
+        use crate::capability::memory::{FILE_OWNER, RECORD_OWNER};
+        Self {
+            files: chain.service(&CapabilityId::new(FILE_OWNER)).cloned(),
+            records: chain.service(&CapabilityId::new(RECORD_OWNER)).cloned(),
+            ..Self::default()
+        }
+    }
     fn states(&self) -> [Option<&MemoryRuntime>; 2] {
         [
             self.files.as_ref().map(|bound| &bound.state),
@@ -34,12 +42,6 @@ impl RunMemory {
     pub fn seed(&self, key: &InputKey) {
         for state in self.states().into_iter().flatten() {
             state.input(key);
-        }
-    }
-
-    pub fn persist(&self, state: &mut CapabilityState) {
-        for memory in self.states().into_iter().flatten() {
-            state.replace_builtin(memory.namespace());
         }
     }
 
@@ -69,7 +71,7 @@ impl RunMemory {
     pub fn project<'a>(
         &'a mut self,
         history: &'a CanonicalHistory,
-        data: &'a mut Vec<ContextData>,
+        data: &'a mut Vec<ContextBlock>,
     ) -> owlagent_core::BoxFuture<'a, ()> {
         Box::pin(async move {
             self.indices = [Vec::new(), Vec::new()];
@@ -114,7 +116,7 @@ impl RunMemory {
     }
 
     // Built-in data is appended after all Host and capability contributions.
-    pub fn discard_projection(&mut self, data: &mut Vec<ContextData>) {
+    pub fn discard_projection(&mut self, data: &mut Vec<ContextBlock>) {
         if let Some(&(_, start)) = self.indices.iter().flatten().next() {
             data.truncate(start);
         }
@@ -180,18 +182,20 @@ fn input<'a>(history: &'a CanonicalHistory, key: &InputKey) -> Option<&'a [Conte
 fn add_blocks(
     source: &str,
     blocks: Option<Vec<FrozenBlock>>,
-    data: &mut Vec<ContextData>,
+    data: &mut Vec<ContextBlock>,
     indices: &mut Vec<(usize, usize)>,
 ) {
     for (index, block) in blocks.into_iter().flatten().enumerate() {
         if let Some(text) = block.text {
             indices.push((index, data.len()));
-            data.push(ContextData::Memory {
-                source: source.into(),
-                revision: digest(&text),
-                text,
-                retention: ContextRetention::Optional { priority: 0 },
-            });
+            data.push(ContextBlock::sourced(
+                owlagent_core::ContextGroup::Memory,
+                "Memory",
+                source,
+                &digest(&text),
+                &text,
+                ContextRetention::Optional { priority: 0 },
+            ));
         }
     }
 }

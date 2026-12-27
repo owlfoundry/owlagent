@@ -14,14 +14,13 @@ use crate::{
     failure,
     run::{AgentContext, BindContext, StepFacts, bindings::ObjectCatalog},
     tools::{
-        Tool, ToolDeclaration, Toolset,
+        Tool, ToolDeclaration, Toolset, ValidatedInvocation,
+        adapter::Transport,
         registration::{ToolResult, validation_failure},
     },
 };
 
-use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-};
+use super::{Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement};
 
 pub(crate) const ID: &str = "owlagent.objects";
 
@@ -67,16 +66,17 @@ impl Capability for ObjectStoreCapability {
         self.capture_media.then_some(self.max_object_bytes)
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let catalog = context
             .object_catalog()
             .ok_or_else(|| object_error("capability_object_store_missing"))?;
-        Ok(CapabilityBinding::new(Arc::new(BoundObjects::new(
-            catalog,
-            self.max_object_bytes,
-        )?)))
+        Ok(
+            Binding::scratch(Arc::new(BoundObjects::new(catalog, self.max_object_bytes)?))
+                .with_hooks(self),
+        )
     }
-
+}
+impl crate::capability::BoundCapability for ObjectStoreCapability {
     fn prepare_tools<'a>(
         &'a self,
         mut context: AgentContext<'a>,
@@ -142,6 +142,7 @@ pub(crate) struct ImportArgs {
 pub(crate) struct ObjectImport {
     pub(crate) bound: Arc<BoundObjects>,
     promote: bool,
+    files: bool,
     cap: usize,
 }
 
@@ -182,10 +183,6 @@ impl BoundObjects {
         Ok(Self { catalog, limit })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep the asset tool declarations together"
-    )]
     fn tools(self: &Arc<Self>, files: bool) -> Toolset {
         let reference = json!({"ref":{"type":"string", "pattern":"^owlagent-object://obj_"}});
         let mut tools = Toolset::default()
@@ -245,43 +242,16 @@ impl BoundObjects {
             "Promote one temporary object reference or import and promote an Environment file."
                 .into(),
         );
-        let cap = store.max_result_bytes;
-        let mut registered = Tool::<()>::raw_standalone(
-            store,
-            move |value| {
-                let has_alias = value.get("alias").is_some();
-                let args: StoreArgs = decode(value)?;
-                if args.r#ref.is_some() == args.path.is_some()
-                    || (!files && args.path.is_some())
-                    || (has_alias && args.path.is_none())
-                {
-                    return Err(validation_failure());
-                }
-                Ok::<_, SafeFailure>(args)
-            },
-            None,
-            {
-                let bound = self.clone();
-                move |args: StoreArgs, _| {
-                    let bound = bound.clone();
-                    Box::pin(async move {
-                        let reference =
-                            bound.resolve(&args.r#ref.ok_or_else(validation_failure)?)?;
-                        let info = bound.promote(&reference).await.map_err(store_error)?;
-                        BoundObjects::existing(&reference, &info)
-                    })
-                }
-            },
-            content,
-        );
-        if files {
-            registered.erased.object_import = Some(ObjectImport {
+        let register = |declaration: ToolDeclaration, promote| {
+            let import = ObjectImport {
                 bound: self.clone(),
-                promote: true,
-                cap,
-            });
-        }
-        tools = tools.tool(registered);
+                promote,
+                files,
+                cap: declaration.max_result_bytes,
+            };
+            Tool::adapted(declaration, Transport::ObjectImport(import))
+        };
+        tools = tools.tool(register(store, true));
         if files {
             let mut d = declaration(
                 "asset_ref",
@@ -289,20 +259,7 @@ impl BoundObjects {
                 &["path"],
             );
             d.version = "2".into();
-            let cap = d.max_result_bytes;
-            let mut registered = Tool::<()>::raw_standalone(
-                d,
-                decode::<ImportArgs>,
-                None,
-                |_, _| Box::pin(async { Err(validation_failure()) }),
-                content,
-            );
-            registered.erased.object_import = Some(ObjectImport {
-                bound: self.clone(),
-                promote: false,
-                cap,
-            });
-            tools = tools.tool(registered);
+            tools = tools.tool(register(d, false));
         }
         tools
     }
@@ -389,6 +346,35 @@ impl BoundObjects {
 }
 
 impl ObjectImport {
+    pub(crate) fn validate(&self, value: Value) -> Result<ValidatedInvocation, SafeFailure> {
+        if !self.promote {
+            let args: ImportArgs = decode(value)?;
+            return Ok(ValidatedInvocation::operands(
+                serde_json::to_value(args).map_err(|_| validation_failure())?,
+            ));
+        }
+        let has_alias = value.get("alias").is_some();
+        let args: StoreArgs = decode(value)?;
+        if args.r#ref.is_some() == args.path.is_some()
+            || (!self.files && args.path.is_some())
+            || (has_alias && args.path.is_none())
+        {
+            return Err(validation_failure());
+        }
+        let effective = serde_json::to_value(&args).map_err(|_| validation_failure())?;
+        let Some(uri) = args.r#ref else {
+            return Ok(ValidatedInvocation::operands(effective));
+        };
+        let bound = self.bound.clone();
+        Ok(ValidatedInvocation::local(effective, move |_| {
+            Box::pin(async move {
+                let reference = bound.resolve(&uri)?;
+                let info = bound.promote(&reference).await.map_err(store_error)?;
+                content(BoundObjects::existing(&reference, &info)?)
+            })
+        }))
+    }
+
     pub(crate) fn arguments(&self, value: &Value) -> Result<Option<ImportArgs>, SafeFailure> {
         if !self.promote {
             let args: ImportArgs = decode(value.clone())?;

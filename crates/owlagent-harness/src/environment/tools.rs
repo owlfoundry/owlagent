@@ -14,10 +14,10 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 use crate::{
     capability::{Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
-    run::{AgentContext, ContextContribution, ContextData, ContextRetention, StepFacts},
+    run::{AgentContext, ContextBlock, ContextContribution, ContextRetention, StepFacts},
     tools::{
-        EffectTarget, OrderingPolicy, ToolDeclaration, ToolSource, Toolset,
-        registration::{RegisteredTool, ToolResult},
+        EffectTarget, OrderingPolicy, Tool, ToolDeclaration, ToolSource, Toolset,
+        registration::ToolResult,
     },
 };
 
@@ -90,6 +90,14 @@ impl Capability for EnvironmentCapability {
         }
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> std::result::Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for EnvironmentCapability {
     fn prepare_tools<'a>(
         &'a self,
         context: AgentContext<'a>,
@@ -110,24 +118,12 @@ impl Capability for EnvironmentCapability {
                     Action::CopyDestination => has(Action::CopySource) && has(*action),
                     _ => has(*action),
                 })
-                .map(|action| {
-                    let tool = register(action, self.shell_review.clone());
-                    #[cfg(feature = "codeact")]
-                    let tool = if self.codeact.contains(&action) {
-                        let mut tool = tool;
-                        tool.declaration.codeact =
-                            crate::capability::codeact::CodeActToolPolicy::Inline;
-                        tool
-                    } else {
-                        tool
-                    };
-                    tool
-                })
+                .map(|action| self.register(action))
                 .collect::<Vec<_>>();
             Ok(if tools.is_empty() {
                 Vec::new()
             } else {
-                vec![Toolset::from_registered(tools)]
+                vec![tools.into_iter().collect()]
             })
         })
     }
@@ -145,12 +141,14 @@ impl Capability for EnvironmentCapability {
             let data = if outline.mounts.is_empty() {
                 Vec::new()
             } else {
-                vec![ContextData::WorkspaceOutline {
-                    source: "environment".into(),
-                    text: serde_json::to_string(&outline).expect("serializable outline"),
-                    revision: outline.revision,
-                    retention: ContextRetention::Optional { priority: 0 },
-                }]
+                vec![ContextBlock::sourced(
+                    owlagent_core::ContextGroup::EnvironmentContext,
+                    "Workspace outline",
+                    "environment",
+                    &outline.revision,
+                    &serde_json::to_string(&outline).expect("serializable outline"),
+                    ContextRetention::Optional { priority: 0 },
+                )]
             };
             Ok(ContextContribution {
                 data,
@@ -160,56 +158,71 @@ impl Capability for EnvironmentCapability {
     }
 }
 
-fn register(action: Action, shell_review: Option<Arc<ShellReviewProjection>>) -> RegisteredTool {
-    let (name, description, fields, required) = schema(action);
-    let properties = fields
-        .iter()
-        .map(|(key, kind)| ((*key).into(), json!({"type":kind})))
-        .chain(
-            selector_fields(action)
-                .iter()
-                .map(|key| ((*key).into(), json!({"type":["string", "null"]}))),
-        )
-        .collect::<serde_json::Map<_, _>>();
-    let mut declaration = ToolDeclaration::new(
-        name,
-        json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
-    );
-    declaration.source = ToolSource::Named("environment".into());
-    declaration.version = "2".into();
-    declaration.description = Some(description.into());
-    declaration.max_result_bytes = MAX_TOOL_RESULT;
-    declaration.transferable = action == Action::Shell;
-    declaration.release_after = (action == Action::Shell).then_some(FOREGROUND_WAIT);
-    declaration.ordering = match action {
-        Action::Inspect
-        | Action::Wait
-        | Action::Input
-        | Action::Eof
-        | Action::Kill
-        | Action::Release
-        | Action::Interrupt
-        | Action::Terminate => OrderingPolicy::Control,
-        _ => OrderingPolicy::Independent,
-    };
-    RegisteredTool::environment(declaration, action, shell_review, |value| {
-        let mut projection = json!({});
-        for key in [
-            "alias",
-            "cwd",
-            "path",
-            "src",
-            "dst",
-            "src_alias",
-            "dst_alias",
-            "process_id",
-        ] {
-            if let Some(value) = value.get(key) {
-                projection[key] = value.clone();
-            }
+impl EnvironmentCapability {
+    fn register(&self, action: Action) -> Tool<()> {
+        let shell_review = self.shell_review.clone();
+        let (name, description, fields, required) = schema(action);
+        let properties = fields
+            .iter()
+            .map(|(key, kind)| ((*key).into(), json!({"type":kind})))
+            .chain(
+                selector_fields(action)
+                    .iter()
+                    .map(|key| ((*key).into(), json!({"type":["string", "null"]}))),
+            )
+            .collect::<serde_json::Map<_, _>>();
+        let mut declaration = ToolDeclaration::new(
+            name,
+            json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
+        );
+        declaration.source = ToolSource::Named("environment".into());
+        declaration.version = "2".into();
+        declaration.description = Some(description.into());
+        declaration.max_result_bytes = MAX_TOOL_RESULT;
+        #[cfg(feature = "codeact")]
+        if self.codeact.contains(&action) {
+            declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
         }
-        projection
-    })
+        declaration.transferable = action == Action::Shell;
+        declaration.release_after = (action == Action::Shell).then_some(FOREGROUND_WAIT);
+        declaration.ordering = match action {
+            Action::Inspect
+            | Action::Wait
+            | Action::Input
+            | Action::Eof
+            | Action::Kill
+            | Action::Release
+            | Action::Interrupt
+            | Action::Terminate => OrderingPolicy::Control,
+            _ => OrderingPolicy::Independent,
+        };
+        crate::tools::Tool::<()>::adapted(
+            declaration,
+            crate::tools::adapter::Transport::Environment {
+                action,
+                shell_review,
+                coordinates: None,
+            },
+        )
+        .redact_review_args(|value| {
+            let mut projection = json!({});
+            for key in [
+                "alias",
+                "cwd",
+                "path",
+                "src",
+                "dst",
+                "src_alias",
+                "dst_alias",
+                "process_id",
+            ] {
+                if let Some(value) = value.get(key) {
+                    projection[key] = value.clone();
+                }
+            }
+            projection
+        })
+    }
 }
 
 fn selector_fields(action: Action) -> &'static [&'static str] {

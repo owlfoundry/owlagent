@@ -64,6 +64,14 @@ Driver recovery retains the selected route unless the Host authorizes a new rout
 
 ## ModelProfile and request projection
 
+Apply `ModelSettingsPatch` from the Agent, active capabilities in composition order and then
+`RunOverrides`. Host limits and profile support bound the result. This includes reasoning,
+thinking, parallel tool use, tool choice and maximum output tokens. Function declarations carry
+strictness and deferred loading. A deferred function needs an active `deferral` setting supported
+by the serving profile. A native tool also requires a Host grant for its kind. The driver
+matches native calls to offered kinds, serving origin, call keys, provider IDs and observed results
+before resolving effect evidence.
+
 Start with provider defaults and apply the explicit model profile. Endpoint restrictions and Host
 constraints can only narrow the result: intersect supported sets, take the smallest applicable
 limit and reject conflicts with required behavior before disclosure. Unknown support stays unknown
@@ -488,8 +496,10 @@ An interrupted stream or malformed protocol frame is not a candidate. Prompted o
 incremental text for the same logical answer.
 
 Run synchronous or asynchronous typed validators inside the loop before terminal selection.
-A correctable failure supplies a safe retry prompt within the correction limit. It never enters
-transport recovery.
+`OutputIssue::Correct` supplies a structured category and a safe retry prompt within the correction
+limit. Only an explicit `Correction::model_safe` hint discloses business guidance. Decoder messages,
+validator diagnostics and rejected values stay out of the prompt. `OutputIssue::Fatal` stops the
+Run. A completed `invalid_structured_output` follows the correction path, never transport recovery.
 
 `DeferredToolRequests` is a control outcome, excluded from business outputs and nested output alternatives.
 A parsed partial value, successful tool return, or provider stop marker alone cannot complete a Run.

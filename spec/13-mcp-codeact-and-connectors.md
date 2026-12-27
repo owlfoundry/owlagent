@@ -62,8 +62,17 @@ Transport loss, cancellation or timeout after possible dispatch leaves `UnknownE
 stronger evidence exists. Close ends local waits; the original execution owner reconciles
 remote work.
 
-Negotiate MCP 2026-07-28 using `server/discover` and per-request profile metadata. Use the
-Host-bound server and account identity and verify advertised operations before tool discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
+`McpProtocol::Current` negotiates MCP 2026-07-28 using `server/discover` and per-request profile
+metadata. A Host can instead select `LegacyInitialize` with 2025-11-25, 2025-06-18 or 2025-03-26.
+Verify the exact version and capabilities before `notifications/initialized`. Keep any HTTP session
+identifier on the original binding. Protocol errors never trigger negotiation on a different profile.
+
+`McpOnError::Fail` propagates connection and discovery errors. `Skip` makes a source optional:
+on an availability failure close it and discard the entire catalog. Authority refusal, invalid
+negotiation, malformed catalogs, cancellation, required recovery and failed cleanup still fail.
+
+Use the Host-bound server and account identity and verify advertised operations before tool
+discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
 source, account and schema identity for the step. Refresh changed catalogs at a new preparation
 boundary. A revoked or replaced target fails the current dispatch.
 
@@ -79,9 +88,11 @@ Budget 64 characters for the full model name `<prefix>_<native>`. `ToolPrefix` h
 lowercase ASCII characters and starts with a letter. Use a stable digest alias for a long or
 invalid native name. Reject invalid prefixes and projected collisions before model work. Preserve
 upstream JSON Schema semantics with a non-strict provider declaration and local validation.
-Keep the server's top-level tool description in the Harness catalog. Provider declarations
-project the original `inputSchema` and currently omit the separate MCP description; they never
-merge it into the schema.
+Keep the server's top-level description separate from `inputSchema` in direct and grouped
+projections. A missing `_meta.ui.visibility` includes the model. An explicit value must be an
+array of `model` and `app` entries that includes `model`; hidden entries still count against
+catalog limits. The Host supplies the source's [definition authority](05-tools-permissions-and-deferred.md#definition-authority).
+Server metadata cannot raise it.
 
 Resolve the alias to the original unprefixed name and stable source. Apply
 [tool identity and permissions](05-tools-permissions-and-deferred.md) to the canonical
@@ -173,6 +184,11 @@ Rebuild supported protocol block fields and preserve `structuredContent` as untr
 data, including its business keys. Keep `isError`; an all-hidden success remains a success with
 empty content. Omit protocol `_meta`, non-content annotations and unknown extensions from model
 requests, retained results, public streams and telemetry.
+
+For assistant-visible images and audio, validate the MIME category and decode base64 into native
+inline byte content. The untrusted data envelope preserves each block's index into the ordered
+media list. [Object capture](12-memory-objects-and-media.md) can publish a reference to those
+bytes for authorized downstream tool fields. The model receives media subject to its serving profile.
 
 Enforce size and disclosure limits against the original result. Task settlement verifies the
 unaltered result fingerprint before projection. JSON-RPC faults reveal their safe code, not the

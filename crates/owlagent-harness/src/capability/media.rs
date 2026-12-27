@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
-use super::{Capability, CapabilityBinding, CapabilityId};
+use super::{Binding, Capability, CapabilityId};
 use crate::{
     failure,
     run::{AgentContext, BindContext, RunIdentity, StepFacts},
@@ -202,14 +202,16 @@ impl Capability for MediaUrlCapability {
         &self.id
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
-        Ok(CapabilityBinding::new(
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
+        Ok(Binding::scratch(
             context
                 .media_url_fetcher()
                 .ok_or_else(|| media_error("media_url_fetcher_missing"))?,
-        ))
+        )
+        .with_hooks(self))
     }
-
+}
+impl crate::capability::BoundCapability for MediaUrlCapability {
     fn prepare_tools<'a>(
         &'a self,
         mut context: AgentContext<'a>,

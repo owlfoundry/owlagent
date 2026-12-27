@@ -17,23 +17,31 @@ use super::{
     configuration::binding_failure,
 };
 use crate::{
-    AgentDefinition,
+    capability::CapabilityId,
     environment::{self, MountCatalog, direct_local::LocalEnvironmentSource},
     tools::{
         EffectEvidence, EffectGate, EffectIntent, EffectOwner, EffectPermit, GateDecision,
-        ThreadOrdering, surface,
+        ThreadOrdering,
     },
 };
 
-/// A fresh, single-process Host for a bound model and the Agent's statically registered local tools.
+type LocalTargets = Arc<Mutex<HashMap<String, (CapabilityId, String)>>>;
+
+#[derive(Clone)]
+pub(crate) struct LocalTools {
+    pub(super) allowed: HashSet<(crate::capability::CapabilityId, String)>,
+    pub(super) targets: LocalTargets,
+}
+/// A single-process Host for static local tools and explicitly authorized dynamic handlers.
 /// Its execution evidence lasts for this Run only. Use application-owned bindings for recovery,
-/// dynamic tools, provider proxies, or external authority.
+/// provider proxies, or external authority.
 #[must_use]
 pub struct EmbeddedHost<'a> {
     model: ModelBinding<'a>,
     workspace: Option<MountCatalog>,
     pricing: Option<Arc<dyn CostCatalog>>,
     cancellation: CancellationToken,
+    local: HashSet<(crate::capability::CapabilityId, String)>,
 }
 
 impl<'a> EmbeddedHost<'a> {
@@ -41,6 +49,7 @@ impl<'a> EmbeddedHost<'a> {
         Self {
             model,
             workspace: None,
+            local: HashSet::new(),
             pricing: None,
             cancellation: CancellationToken::new(),
         }
@@ -54,6 +63,15 @@ impl<'a> EmbeddedHost<'a> {
         Ok(self)
     }
 
+    /// Allow a local registration by owner and original name, before any presentation layer.
+    pub fn allow_local(
+        mut self,
+        owner: crate::capability::CapabilityId,
+        name: impl Into<String>,
+    ) -> Self {
+        self.local.insert((owner, name.into()));
+        self
+    }
     pub fn with_cost_catalog(mut self, catalog: Arc<dyn CostCatalog>) -> Self {
         self.pricing = Some(catalog);
         self
@@ -64,7 +82,7 @@ impl<'a> EmbeddedHost<'a> {
         self
     }
 
-    pub(super) fn bind(self, definition: &AgentDefinition) -> RunBindings<'a> {
+    pub(super) fn bind(self) -> RunBindings<'a> {
         let id = Uuid::new_v4().to_string();
         let identity = RunIdentity {
             history: HistoryScope {
@@ -74,18 +92,8 @@ impl<'a> EmbeddedHost<'a> {
             run_id: RunId::new(&id),
             principal: "embedded".into(),
         };
-        let local_tools: HashSet<_> = definition
-            .0
-            .tools
-            .iter()
-            .filter(|tool| tool.is_embedded_local())
-            .filter_map(|tool| {
-                let d = &tool.declaration;
-                surface::identity(&d.source, &d.name, d.managed_id.as_deref())
-                    .ok()
-                    .map(|surface| (surface, d.name.clone()))
-            })
-            .collect();
+        let local_tools = LocalTargets::default();
+        let dispatch = local_tools.clone();
         let scope = identity.clone();
         let authority: Arc<RunAuthority> = Arc::new(move |caller, use_| {
             caller == &scope
@@ -100,15 +108,18 @@ impl<'a> EmbeddedHost<'a> {
                             && target.device.is_none()
                             && target.generation.is_none()
                             && target.session.is_none()
-                            && local_tools
-                                .iter()
-                                .any(|(surface, name)| surface == &target.surface && name == method)
+                            && dispatch
+                                .lock()
+                                .expect("local registrations")
+                                .get(&target.surface)
+                                .is_some_and(|(_, name)| name == method)
                     }
                     _ => false,
                 }
         });
         let ordering = ThreadOrdering::new(identity.history.thread_id.clone(), authority.clone());
         let gate = LocalGate {
+            targets: local_tools.clone(),
             authority: authority.clone(),
             claims: Arc::default(),
         };
@@ -118,7 +129,10 @@ impl<'a> EmbeddedHost<'a> {
                 private_network_access: Some(PrivateNetworkAccess::Deny),
                 ..RunLimits::default()
             });
-        bindings.execution.static_local_only = true;
+        bindings.execution.local_only = Some(LocalTools {
+            allowed: self.local,
+            targets: local_tools,
+        });
         if let Some(workspace) = self.workspace {
             bindings = bindings.with_mounts(workspace);
         }
@@ -143,6 +157,7 @@ struct Claim {
 type Claims = Mutex<HashMap<OperationId, Claim>>;
 
 struct LocalGate {
+    targets: LocalTargets,
     authority: Arc<RunAuthority>,
     claims: Arc<Claims>,
 }
@@ -159,7 +174,15 @@ impl EffectGate for LocalGate {
                     execution: None,
                     ..
                 }
-            ) || intent.effect.decision["owner"].as_str() != Some(surface::NATIVE_OWNER)
+            ) || !self
+                .targets
+                .lock()
+                .expect("local registrations")
+                .get(&intent.effect.target.surface)
+                .is_some_and(|(owner, method)| {
+                    intent.effect.decision["owner"].as_str() == Some(owner.as_str())
+                        && method == &intent.effect.method
+                })
                 || !(self.authority)(&intent.run, intent.effect.as_run_use())
             {
                 return Ok(GateDecision::Refused);

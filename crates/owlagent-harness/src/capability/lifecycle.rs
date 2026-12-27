@@ -4,6 +4,10 @@ use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use serde::{Deserialize, Serialize};
 
+use super::chain::{
+    ApprovedCall, ArgumentsDraft, AttemptProjection, Call, HistoryPatch, HookFuture, OutputDraft,
+    RequestView, RunDraft, RunFact, RunView, StepDraft,
+};
 use super::{PostRunParticipant, StateCodec, state::FrozenCodec};
 use crate::{
     composition::ModelCostPolicy,
@@ -90,20 +94,38 @@ pub trait TypedCapabilityInput: Capability {
 }
 
 /// Fresh owner-local scratch and an optional, independent post-Run participant.
-pub struct CapabilityBinding {
+pub struct Binding {
+    pub hooks: Arc<dyn BoundCapability>,
+    pub services: Services,
     pub(crate) scratch: Box<dyn Any + Send>,
-    pub(crate) post_run: Option<Box<dyn PostRunParticipant>>,
+    pub post_run: Option<Box<dyn PostRunParticipant>>,
 }
 
-impl Default for CapabilityBinding {
+impl Default for Binding {
     fn default() -> Self {
-        Self::new(())
+        Self::scratch(())
     }
 }
 
-impl CapabilityBinding {
-    pub fn new(scratch: impl Any + Send) -> Self {
+impl Binding {
+    pub fn new(hooks: impl BoundCapability + 'static) -> Self {
+        Self::default().with_hooks(Arc::new(hooks))
+    }
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<dyn BoundCapability>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+    pub fn shared<T: Any + Send + Sync + Clone>(service: T) -> Self {
+        let mut binding = Self::scratch(service.clone());
+        binding.services.provide(service);
+        binding
+    }
+
+    pub fn scratch(scratch: impl Any + Send) -> Self {
         Self {
+            hooks: Arc::new(()),
+            services: Services::default(),
             scratch: Box::new(scratch),
             post_run: None,
         }
@@ -123,7 +145,10 @@ impl CapabilityBinding {
 pub trait Capability: Send + Sync {
     fn id(&self) -> &CapabilityId;
 
-    fn dependencies(&self) -> &[CapabilityId] {
+    fn ordering(&self) -> Ordering {
+        Ordering::default()
+    }
+    fn requires(&self) -> &[CapabilityId] {
         &[]
     }
 
@@ -140,6 +165,12 @@ pub trait Capability: Send + Sync {
         None
     }
 
+    fn model_settings(&self) -> crate::run::ModelSettingsPatch {
+        crate::run::ModelSettingsPatch::default()
+    }
+    fn native_tools(&self) -> Vec<owlagent_model::ToolDefinition> {
+        Vec::new()
+    }
     fn model_cost_policy(&self) -> Option<ModelCostPolicy> {
         None
     }
@@ -149,10 +180,84 @@ pub trait Capability: Send + Sync {
     ///
     /// # Errors
     /// Return a safe failure when the bound inputs cannot construct this capability.
-    fn bind(&self, _context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
-        Ok(CapabilityBinding::default())
+    fn bind(self: Arc<Self>, _context: BindContext<'_>) -> Result<Binding, SafeFailure> {
+        Ok(Binding::default())
     }
-
+}
+#[derive(Default)]
+pub struct Services(std::collections::HashMap<std::any::TypeId, Box<dyn Any + Send + Sync>>);
+impl Services {
+    pub fn provide<T: Any + Send + Sync>(&mut self, service: T) {
+        self.0
+            .insert(std::any::TypeId::of::<T>(), Box::new(service));
+    }
+    #[must_use]
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.get(&std::any::TypeId::of::<T>())?.downcast_ref()
+    }
+}
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Position {
+    Outer,
+    #[default]
+    Normal,
+    Inner,
+}
+#[derive(Default, Debug, Clone)]
+pub struct Ordering {
+    pub position: Position,
+    pub wraps: Vec<CapabilityId>,
+    pub wrapped_by: Vec<CapabilityId>,
+}
+impl BoundCapability for () {}
+pub trait BoundCapability: Send + Sync + 'static {
+    fn toolsets(&self) -> &[Arc<dyn crate::tools::BoundToolset>] {
+        &[]
+    }
+    fn tool_layers(&self) -> &[Arc<dyn crate::tools::ToolsetLayer>] {
+        &[]
+    }
+    fn wrap_run<'a>(&'a self, c: Call<'a, RunDraft>) -> HookFuture<'a> {
+        c.proceed()
+    }
+    fn wrap_step<'a>(&'a self, c: Call<'a, StepDraft>) -> HookFuture<'a> {
+        c.proceed()
+    }
+    fn wrap_model<'a>(&'a self, c: Call<'a, RequestView>) -> HookFuture<'a> {
+        c.proceed()
+    }
+    fn wrap_validate<'a>(&'a self, c: Call<'a, ArgumentsDraft>) -> HookFuture<'a> {
+        c.proceed()
+    }
+    fn wrap_execute<'a>(&'a self, c: Call<'a, ApprovedCall>) -> HookFuture<'a> {
+        c.proceed()
+    }
+    fn wrap_output<'a>(&'a self, c: Call<'a, OutputDraft>) -> HookFuture<'a> {
+        c.proceed()
+    }
+    fn process_history<'a>(&'a self, _v: RunView<'a>) -> HookFuture<'a, Option<HistoryPatch>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+    fn project<'a>(
+        &'a self,
+        _v: RunView<'a>,
+        projection: AttemptProjection,
+    ) -> HookFuture<'a, AttemptProjection> {
+        Box::pin(std::future::ready(Ok(projection)))
+    }
+    fn context<'a>(&'a self, _v: RunView<'a>) -> HookFuture<'a, crate::run::ContextContribution> {
+        Box::pin(std::future::ready(Ok(
+            crate::run::ContextContribution::default(),
+        )))
+    }
+    fn observe<'a>(&'a self, _v: RunView<'a>, _fact: &'a RunFact) -> HookFuture<'a, ()> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    /// # Errors
+    /// Fails the publication when an owner cannot produce a consistent snapshot.
+    fn checkpoint(&self, _v: RunView<'_>) -> Result<Option<super::Namespace>, SafeFailure> {
+        Ok(None)
+    }
     /// Observe the Run cancellation token and deadline. Own partial acquisition until success,
     /// including cleanup on failure or if a pending entry is dropped.
     fn on_run_enter<'a>(
@@ -250,6 +355,7 @@ pub trait Capability: Send + Sync {
 pub(crate) struct FrozenCapability {
     pub(crate) id: CapabilityId,
     pub(crate) dependencies: Vec<CapabilityId>,
+    pub(crate) ordering: Ordering,
     pub(crate) requirements: CapabilityRequirements,
     pub(crate) codec: Option<FrozenCodec>,
     pub(crate) hooks: Arc<dyn Capability>,

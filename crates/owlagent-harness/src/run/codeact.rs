@@ -684,6 +684,11 @@ impl RunDriver {
             request.finish(Err(fault("codeact_tool_unavailable")));
             return None;
         }
+        if let Err(error) = self.reserve_tool_calls(live, 1) {
+            request.finish(Err(error.clone()));
+            batch.stop(error);
+            return None;
+        }
         let tool = &target.candidate.tool;
         request.screenshot_role = if tool.is_browser() {
             Some("browser")
@@ -713,15 +718,20 @@ impl RunDriver {
             Some(batch),
             &mut corrections,
             PumpPhase::Finish,
-            self.prepare_call(
-                &nested_live,
-                target,
-                &call,
-                arguments,
-                occurrence,
-                true,
-                #[cfg(feature = "otel")]
-                tool.as_ref(),
+            Box::pin(
+                live.chain
+                    .validate(&call.key, &target.identity, arguments, false, |args| {
+                        self.prepare_call(
+                            &nested_live,
+                            target,
+                            &call,
+                            args,
+                            occurrence,
+                            true,
+                            #[cfg(feature = "otel")]
+                            tool.as_ref(),
+                        )
+                    }),
             ),
         )
         .await;
@@ -742,7 +752,8 @@ impl RunDriver {
                     *execution = scope.lease.execution().cloned();
                 }
                 let original = invocation.authorize;
-                invocation.authorize = Box::new(move || scope.current() && original());
+                let guard = scope.clone();
+                invocation.authorize = Box::new(move || guard.current() && original());
                 if forwarded {
                     invocation.ordering = OrderingPolicy::BatchSequential;
                 }
@@ -751,8 +762,15 @@ impl RunDriver {
                     request.finish(Err(fault("codeact_json_limit")));
                     return None;
                 }
-                match Box::pin(self.admit_prepared(&nested_live, state, *invocation, Some(batch)))
-                    .await
+                match Box::pin(live.chain.around(
+                    crate::capability::ApprovedCall {
+                        call: call.key.clone(),
+                        target: target.identity.clone(),
+                    },
+                    |h, c| h.wrap_execute(c),
+                    |_| self.admit_prepared(&nested_live, state, *invocation, Some(batch)),
+                ))
+                .await
                 {
                     Ok(wait) => Some(Box::pin(async move {
                         let (_, evidence) = wait.await;

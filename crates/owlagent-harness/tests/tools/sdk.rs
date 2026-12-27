@@ -355,12 +355,13 @@ impl Capability for ScopedTool {
     }
 
     fn bind(
-        &self,
+        self: std::sync::Arc<Self>,
         _: owlagent_harness::run::BindContext<'_>,
-    ) -> Result<owlagent_harness::capability::CapabilityBinding, SafeFailure> {
-        Ok(owlagent_harness::capability::CapabilityBinding::new(false))
+    ) -> Result<owlagent_harness::capability::Binding, SafeFailure> {
+        Ok(owlagent_harness::capability::Binding::scratch(false).with_hooks(self))
     }
-
+}
+impl owlagent_harness::capability::BoundCapability for ScopedTool {
     fn on_run_enter<'a>(
         &'a self,
         mut context: AgentContext<'a>,
@@ -472,6 +473,14 @@ impl Capability for ResumeTool {
         &self.owner
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: owlagent_harness::run::BindContext<'_>,
+    ) -> Result<owlagent_harness::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+    }
+}
+impl owlagent_harness::capability::BoundCapability for ResumeTool {
     fn prepare_tools<'a>(
         &'a self,
         _: AgentContext<'a>,

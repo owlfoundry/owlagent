@@ -290,7 +290,7 @@ impl RunDriver {
     ) -> String {
         let review = (target.permission == PermissionMode::Review).then(|| json!({
             "rule": self.definition.0.review_policy.effective_rule(&target.identity, target.candidate.tool.declaration.review.as_ref()),
-            "reviewer": live.reviewer.as_ref().map(|reviewer| json!({
+            "code_reviewer":live.code_reviewer.as_ref().map(|r|r.revision()),"reviewer": live.reviewer.as_ref().map(|reviewer| json!({
                 "instructions": reviewer.instructions, "task": reviewer.task, "timeout": reviewer.timeout,
             })),
         }));
@@ -518,6 +518,18 @@ impl RunDriver {
                     .find(|entry| entry.request_id == target.request.request_id)
                     .expect("all entries present")
                     .clone();
+                if matches!(
+                    target.request.route,
+                    crate::tools::DeferredRoute::Gate { .. }
+                ) && matches!(
+                    &entry.feedback,
+                    DeferredFeedback::Approval(ApprovalDecision::Approve {
+                        authorized_override: Some(_),
+                        ..
+                    })
+                ) {
+                    return Err(deferred_failure("definition_gate_override_denied"));
+                }
                 if now >= target.request.expires_at && entry.feedback != DeferredFeedback::Cancelled
                 {
                     return Err(deferred_failure("deferred_feedback_expired"));
@@ -930,6 +942,7 @@ impl RunDriver {
             let boundary = matches!(
                 route.target.route(),
                 crate::tools::DeferredRoute::Member { .. }
+                    | crate::tools::DeferredRoute::Gate { .. }
             ) || matches!(
                 declaration.ordering,
                 crate::tools::OrderingPolicy::BatchSequential
@@ -1019,7 +1032,7 @@ impl RunDriver {
             }
             #[cfg(feature = "otel")]
             if let Some(tool) = tool {
-                let arguments = (route.target.candidate.tool.validator().is_some()
+                let arguments = (route.target.candidate.tool.is_handler()
                     && validated.references.is_empty()
                     && route.target.candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER)
                     .then_some(&validated.effective);

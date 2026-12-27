@@ -33,6 +33,7 @@ pub(super) enum Channel {
 
 pub(super) struct Client {
     channel: Channel,
+    pub legacy: Option<String>,
     counter: AtomicU64,
     pub limits: McpLimits,
 }
@@ -41,6 +42,7 @@ impl Client {
     pub fn new(channel: Channel, limits: McpLimits) -> Self {
         Self {
             channel,
+            legacy: None,
             counter: AtomicU64::new(1),
             limits,
         }
@@ -59,11 +61,13 @@ impl Client {
 
     pub fn message(&self, method: &str, mut params: Value, caps: Value) -> Request {
         let id = self.counter.fetch_add(1, Ordering::Relaxed);
-        params["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientInfo": {"name":"OwlAgent", "version":env!("CARGO_PKG_VERSION")}
-        });
-        params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = caps;
+        if self.legacy.is_none() {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientInfo": {"name":"OwlAgent", "version":env!("CARGO_PKG_VERSION")}
+            });
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = caps;
+        }
         Request {
             id,
             value: json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
@@ -115,7 +119,13 @@ impl Client {
         }
     }
 
-    pub async fn open(&self, request: Request) -> Result<Frames, Fault> {
+    pub async fn open(&self, mut request: Request) -> Result<Frames, Fault> {
+        if let Some(version) = &self.legacy {
+            request.headers.insert(
+                "mcp-protocol-version",
+                version.parse().map_err(|_| Fault::Invalid)?,
+            );
+        }
         match &self.channel {
             Channel::Http(http) => http.open(request, &self.limits).await,
             Channel::Stdio(stdio) => stdio.open(&request, &self.limits),

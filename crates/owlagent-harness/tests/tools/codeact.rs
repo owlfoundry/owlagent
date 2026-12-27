@@ -1132,7 +1132,7 @@ async fn inline_approval_never_replaces_an_external_obligation() {
 
 #[tokio::test]
 async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
-    use owlagent_harness::tools::ToolReviewer;
+    use owlagent_harness::tools::ModelToolReviewer;
 
     for review in [false, true] {
         let validations = Arc::new(AtomicUsize::new(0));
@@ -1176,7 +1176,7 @@ async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
             .with_codeact_runtime(Arc::new(Runtime::default()));
         if review {
             bindings = bindings
-                .with_tool_reviewer(ToolReviewer::default())
+                .with_model_reviewer(ModelToolReviewer::default())
                 .with_generation_admission(Arc::new(super::review::BlockReview(host)));
         }
         let result = agent.run(input()).host(bindings).await.unwrap();
@@ -1381,7 +1381,7 @@ impl EnvironmentSource for ProgramReadiness {
 
 #[tokio::test(start_paused = true)]
 async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
-    use owlagent_harness::tools::{ToolPermissions, ToolReviewer};
+    use owlagent_harness::tools::{ModelToolReviewer, ToolPermissions};
     use owlagent_model::testing::StepBarrier;
 
     for mode in [
@@ -1442,7 +1442,7 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
             .0
             .bind_mounts(MountCatalog::new([mount], Some("work")).unwrap());
         let bindings = bindings
-            .with_tool_reviewer(ToolReviewer::default())
+            .with_model_reviewer(ModelToolReviewer::default())
             .with_codeact_runtime(runtime.clone())
             .with_codeact_approval(Arc::new({
                 let preparing = preparing.clone();
@@ -1702,7 +1702,7 @@ async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_c
 
 #[tokio::test(start_paused = true)]
 async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
-    use owlagent_harness::tools::{ToolPermissions, ToolReviewer};
+    use owlagent_harness::tools::{ModelToolReviewer, ToolPermissions};
 
     let runtime = Arc::new(Runtime::default());
     let release = runtime.release.clone();
@@ -1744,7 +1744,7 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
     let bindings = host
         .bindings()
         .0
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .with_codeact_runtime(runtime.clone());
     // Only the third call releases the first feed. The competing restart must settle
     // before that release, without entering a second reviewer or opening a session.

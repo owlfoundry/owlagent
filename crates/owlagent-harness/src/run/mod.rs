@@ -43,7 +43,7 @@ pub use event::{
     RunResultView,
 };
 pub use projection::{
-    CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,
+    CaptureRequestContext, ContextBlock, ContextBudget, ContextContribution, ContextRetention,
     EstimateRequestTokens, InstructionBlock, InstructionPlacement, RequestContext,
 };
 pub use recovery::{
@@ -60,7 +60,7 @@ pub use stream::{RunStream, StreamTruncated};
 pub use bindings::{ModelBinding, RunAuthority, RunBindings, RunIdentity, RunUse};
 pub use configuration::{
     BudgetLimits, BudgetUsage, CheckpointBlobs, EgressPolicy, HostConfiguration, ModelRequirements,
-    RunConfiguration, RunLimits, RunMode, RunOverrides,
+    ModelSettingsPatch, RunConfiguration, RunLimits, RunMode, RunOverrides,
 };
 pub use context::{AgentContext, BindContext};
 pub use lifecycle::{CleanupIssue, RunDisposition, RunOutcome};

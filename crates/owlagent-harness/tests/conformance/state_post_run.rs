@@ -4,8 +4,8 @@ use owlagent_core::BoxFuture;
 use owlagent_core::{BlobIntegrity, BlobRef, BytesValue, CutId, SafeFailure};
 use owlagent_harness::{
     capability::{
-        CapabilityBinding, CapabilityId, CapabilityState, Namespace, PostRunContext,
-        PostRunParticipant, ResourceRequirement, SettledFacts, StateCodec,
+        Binding, CapabilityId, CapabilityState, Namespace, PostRunContext, PostRunParticipant,
+        ResourceRequirement, SettledFacts, StateCodec,
     },
     checkpoint::{
         BoundarySink, CheckpointCandidate, Publication, PublicationReceipt, RestoreRequest,
@@ -275,7 +275,7 @@ async fn missing_and_empty_state_follow_different_paths_and_writes_validate_befo
     absent.codec = Some(Arc::new(Codec::new(&events)));
     absent.bind = Some(Box::new(|cx| {
         assert_eq!(cx.state(), Some(&namespace("absent", 2, "initial")));
-        Ok(CapabilityBinding::default())
+        Ok(Binding::default())
     }));
     let mut empty = TestCapability::new("empty", &events);
     empty.codec = Some(Arc::new(Codec::new(&events)));
@@ -400,7 +400,7 @@ fn post_run_owner(id: &'static str, action: PostAction, events: &Events) -> Test
     let mut owner = TestCapability::new(id, events);
     let events = events.clone();
     owner.bind = Some(Box::new(move |_| {
-        Ok(CapabilityBinding::new(()).with_post_run(RecordedPostRun {
+        Ok(Binding::scratch(()).with_post_run(RecordedPostRun {
             id,
             action,
             events: events.clone(),
@@ -460,7 +460,7 @@ async fn cooperative_entry_cancellation_unwinds_without_a_post_run_session() {
     )
     .unwrap();
     let (entered, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(staged.enter(), async {
+        tokio::join!(Box::pin(staged.enter()), async {
             waiting.notified().await;
             token.cancel();
         })
@@ -614,7 +614,7 @@ fn successful_migration_is_validated_before_a_binding_sees_it() {
     owner.codec = Some(Arc::new(Codec::new(&events)));
     owner.bind = Some(Box::new(|cx| {
         assert_eq!(cx.state(), Some(&namespace("migrated", 2, "migrated")));
-        Ok(CapabilityBinding::default())
+        Ok(Binding::default())
     }));
     let agent = text_builder()
         .capability_arc(Arc::new(owner))

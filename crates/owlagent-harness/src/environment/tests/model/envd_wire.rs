@@ -930,7 +930,7 @@ async fn run(
         .checkpoint_bindings()
         .0
         .replace_host_configuration(host_config())
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .bind_mounts(MountCatalog::new([fixture.mount(actions, true)], None).unwrap())
         .0;
     let run = agent(mode)

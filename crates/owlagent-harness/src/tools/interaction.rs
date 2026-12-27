@@ -47,6 +47,14 @@ impl Capability for UserInteractionCapability {
         &self.id
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for UserInteractionCapability {
     fn prepare_tools<'a>(
         &'a self,
         _context: AgentContext<'a>,

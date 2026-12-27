@@ -13,7 +13,7 @@ use owlagent_core::{
     ContributionKey, ModelAttemptId, ModelCallId, ResponseId, SafeFailure, UsageId, UsageRecordId,
 };
 use owlagent_harness::{
-    capability::{CapabilityBinding, CapabilityState, ResourceRequirement},
+    capability::{Binding, CapabilityState, ResourceRequirement},
     run::{
         BudgetLimits, BudgetUsage, EgressPolicy, HostConfiguration, ModelBinding,
         ModelRequirements, RunBindings, RunDisposition, RunLimits, RunMode, RunOverrides, RunUse,
@@ -132,6 +132,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
         config.limits(),
         &RunLimits {
             budget: BudgetLimits {
+                tool_calls: None,
                 requests: Some(6),
                 input_tokens: Some(20),
                 output_tokens: Some(13),
@@ -163,6 +164,7 @@ fn effective_limits_inherit_intersect_and_enforce_explicit_denial() {
     assert_eq!(
         limits.budget,
         BudgetLimits {
+            tool_calls: None,
             requests: Some(6),
             input_tokens: Some(4),
             output_tokens: Some(13),
@@ -427,7 +429,7 @@ async fn scoped_resources_check_current_authority_even_with_an_earlier_binding()
         assert!(cx.has_state_store());
         assert!(!cx.has_object_store());
         assert!(cx.deps::<()>().is_none());
-        Ok(CapabilityBinding::default())
+        Ok(Binding::default())
     }));
     caller.enter = Some(Box::new({
         let current = current.clone();

@@ -15,13 +15,14 @@ use owlagent_storage::{
 use serde_json::{Value, json};
 
 use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    StateCodec,
-    memory::{self, Guards, MemoryAccess, MemoryCodec, MemoryRuntime, safe, store_error},
+    Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement, StateCodec,
+    memory::{
+        self, Guards, MemoryAccess, MemoryCodec, MemoryResult, MemoryRuntime, safe, store_error,
+    },
 };
 use crate::{
     run::{AgentContext, BindContext, StepFacts},
-    tools::{Toolset, registration::MemoryResult},
+    tools::Toolset,
 };
 
 const VIEW_BYTES: usize = 16 * 1024;
@@ -75,7 +76,7 @@ impl Capability for FileMemoryCapability {
         Some(Arc::new(MemoryCodec))
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let mounts = &context
             .input::<FileMemoryMounts>()
             .ok_or_else(memory::binding_invalid)?
@@ -97,11 +98,22 @@ impl Capability for FileMemoryCapability {
                 )
             }),
         )?;
-        Ok(CapabilityBinding::new(Arc::new(BoundFiles {
+        Ok(Binding::shared(Arc::new(BoundFiles {
             mounts: mounts.clone(),
             state,
             conversation: context.identity().history.thread_id.as_str().to_owned(),
-        })))
+        }))
+        .with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for FileMemoryCapability {
+    fn checkpoint(
+        &self,
+        view: crate::capability::RunView<'_>,
+    ) -> Result<Option<crate::capability::Namespace>, SafeFailure> {
+        Ok(view
+            .peer::<Arc<BoundFiles>>(view.owner())
+            .map(|bound| bound.state.namespace()))
     }
 
     fn prepare_tools<'a>(
@@ -222,13 +234,13 @@ impl BoundFiles {
         .fold(Toolset::default(), |tools, op| {
             let (name, description, fields) = op.spec();
             let bound = self.clone();
-            tools.memory(
+            tools.tool(memory::tool(
                 memory::declaration(name, description, fields, op.read(), true),
                 move |args| {
                     let bound = bound.clone();
                     Box::pin(async move { bound.call(op, args).await })
                 },
-            )
+            ))
         })
     }
 

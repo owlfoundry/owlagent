@@ -6,7 +6,9 @@ pub mod browser;
 pub mod codeact;
 #[cfg(feature = "codeact")]
 pub use codeact::{CodeActCapability, CodeActRuntime};
+pub(crate) mod chain;
 pub mod file_memory;
+pub use chain::*;
 mod lifecycle;
 pub(crate) mod memory;
 pub mod record_memory;
@@ -20,8 +22,8 @@ mod state;
 #[cfg(feature = "browser")]
 pub use lifecycle::BrowserRequirement;
 pub use lifecycle::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    TypedCapabilityInput,
+    Binding, BoundCapability, Capability, CapabilityId, CapabilityRequirements, Ordering, Position,
+    ResourceRequirement, Services, TypedCapabilityInput,
 };
 pub use post_run::{
     PostRunContext, PostRunIssue, PostRunOutcome, PostRunParticipant, PostRunSession, SettledFacts,

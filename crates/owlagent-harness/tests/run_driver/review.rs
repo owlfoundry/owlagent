@@ -395,6 +395,14 @@ async fn cooperative_attempt_entry_cancellation_cannot_deliver_post_run_work() {
         fn id(&self) -> &CapabilityId {
             &self.id
         }
+        fn bind(
+            self: std::sync::Arc<Self>,
+            _: owlagent_harness::run::BindContext<'_>,
+        ) -> Result<owlagent_harness::capability::Binding, owlagent_core::SafeFailure> {
+            Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+        }
+    }
+    impl owlagent_harness::capability::BoundCapability for Cooperative {
         fn on_attempt_enter<'a>(
             &'a self,
             cx: AgentContext<'a>,

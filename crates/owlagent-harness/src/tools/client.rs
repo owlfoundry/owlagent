@@ -9,9 +9,7 @@ use super::{
     ExternalContract, ExternalDelivery, ToolDeclaration, ToolSource, Toolset, registration::binding,
 };
 use crate::{
-    capability::{
-        Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    },
+    capability::{Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
     run::{AgentContext, BindContext, StepFacts},
 };
 
@@ -80,7 +78,7 @@ impl Capability for ClientToolsCapability {
         }
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let tools = if context.has_input() {
             if !self.allow_override {
                 return Err(binding("client_tools_override_denied"));
@@ -113,20 +111,19 @@ impl Capability for ClientToolsCapability {
             declaration.version.clone_from(&contract.version);
             registrations = registrations.external(declaration, contract, tool.delivery);
         }
-        Ok(CapabilityBinding::new(registrations.0))
+        Ok(Binding::scratch(registrations).with_hooks(self))
     }
-
+}
+impl crate::capability::BoundCapability for ClientToolsCapability {
     fn prepare_tools<'a>(
         &'a self,
         mut context: AgentContext<'a>,
         _facts: &'a StepFacts,
     ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
         let registrations = context
-            .scratch::<Vec<super::registration::RegisteredTool>>()
+            .scratch::<Toolset>()
             .expect("ClientToolsCapability owns its binding scratch")
             .clone();
-        Box::pin(std::future::ready(Ok(vec![Toolset::from_registered(
-            registrations,
-        )])))
+        Box::pin(std::future::ready(Ok(vec![registrations])))
     }
 }

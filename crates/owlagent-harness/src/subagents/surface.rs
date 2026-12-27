@@ -43,6 +43,14 @@ impl Capability for DelegationCapability {
         &self.0
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for DelegationCapability {
     fn prepare_tools<'a>(
         &'a self,
         context: AgentContext<'a>,

@@ -3,14 +3,19 @@
 #[cfg(feature = "codeact")]
 pub use crate::capability::codeact::CodeActToolPolicy;
 
+pub(crate) mod adapter;
+pub use adapter::{ToolAdapter, ToolTransport};
+pub use registration::ValidatedInvocation;
 mod client;
 pub(crate) mod deferred;
 pub(crate) mod effect;
 mod interaction;
+mod layer;
 pub(crate) mod objects;
 pub(crate) mod ordering;
 pub(crate) mod permissions;
 pub(crate) mod registration;
+pub use layer::{BoundToolset, Inventory, TargetHandle, ToolsetLayer};
 pub(crate) mod review;
 pub(crate) mod runtime;
 pub(crate) mod search;
@@ -42,11 +47,12 @@ pub use ordering::{
 };
 pub use permissions::{PermissionMode, ToolPermissions};
 pub use registration::{
-    ObjectFields, Tool, ToolDeclaration, ToolGroup, ToolOverride, ToolPresentation, ToolSource,
-    Toolset,
+    DefinitionAuthority, ObjectFields, Tool, ToolDeclaration, ToolGroup, ToolOverride,
+    ToolPresentation, ToolSource, Toolset,
 };
-pub(crate) use review::{Assessment, ReviewRequest};
-pub use review::{ReviewAction, ReviewPolicy, ReviewRule, Risk, ToolReviewer};
+pub(crate) use review::Assessment;
+pub use review::{ModelToolReviewer, ReviewAction, ReviewPolicy, ReviewRule, Risk};
+pub use review::{ReviewRequest, ToolReviewer};
 pub use runtime::{
     AdmissionDecision, AdmissionRequest, AdmissionStatus, CloseStatus, ExecutionControl,
     ExecutionLease, ExecutionStatus, ExternalAdmission, Foreground, OwnedInvocation,

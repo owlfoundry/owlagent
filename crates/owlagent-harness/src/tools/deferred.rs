@@ -74,8 +74,17 @@ pub enum DeferWhen {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeferredRoute {
-    Direct { name: String },
-    Member { group: String, name: String },
+    Gate {
+        visible_name: String,
+        authority: super::DefinitionAuthority,
+    },
+    Direct {
+        name: String,
+    },
+    Member {
+        group: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
