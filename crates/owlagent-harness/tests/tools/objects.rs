@@ -514,7 +514,7 @@ async fn threshold_denial_precedes_validation_and_object_lookup_on_both_routes()
             .bindings()
             .0
             .with_tool_object_export(export)
-            .with_tool_reviewer(owlagent_harness::tools::ToolReviewer::default());
+            .with_model_reviewer(owlagent_harness::tools::ModelToolReviewer::default());
         let result = agent.run(input()).host(bindings).await.unwrap();
         assert!(
             matches!(disposition(&reply_group(&result, 0)[0]), CallDisposition::Denied { reason } if reason == "tool_review_denied")

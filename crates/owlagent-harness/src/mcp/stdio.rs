@@ -33,7 +33,7 @@ mod native {
 
     use super::{Fault, Frames, McpLimits, Request, StdioBinding};
 
-    type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>;
+    type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, Fault>>>>>;
 
     pub(in crate::mcp) struct Stdio {
         send: mpsc::Sender<Vec<u8>>,
@@ -41,6 +41,38 @@ mod native {
         notifications: broadcast::Sender<Value>,
         close: Arc<Mutex<Option<oneshot::Sender<()>>>>,
         closed: watch::Receiver<Option<bool>>,
+    }
+
+    async fn read_output(
+        mut stdout: BufReader<tokio::process::ChildStdout>,
+        max_frame: usize,
+        readers: Pending,
+        events: broadcast::Sender<Value>,
+    ) {
+        loop {
+            let frame = match crate::rpc_stdio::read_frame(&mut stdout, max_frame).await {
+                Ok(frame)
+                    if frame["id"].is_u64()
+                        || (frame.get("id").is_none() && frame["method"].is_string()) =>
+                {
+                    frame
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::InvalidData => break,
+                _ => {
+                    for sender in readers.lock().expect("MCP routes").values() {
+                        let _ = sender.try_send(Err(Fault::Invalid));
+                    }
+                    break;
+                }
+            };
+            if let Some(id) = frame["id"].as_u64() {
+                if let Some(sender) = readers.lock().expect("MCP routes").get(&id) {
+                    let _ = sender.try_send(Ok(frame));
+                }
+            } else {
+                let _ = events.send(frame);
+            }
+        }
     }
 
     impl Stdio {
@@ -68,7 +100,7 @@ mod native {
             let mut child = command.spawn().map_err(|_| Fault::Refused)?;
             let pid = child.id().expect("spawned child");
             let mut stdin = child.stdin.take().expect("piped stdin");
-            let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+            let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
             let mut stderr = child.stderr.take().expect("piped stderr");
             let (send, mut outgoing) = mpsc::channel::<Vec<u8>>(32);
             let (notifications, _) = broadcast::channel::<Value>(32);
@@ -86,21 +118,7 @@ mod native {
                 }
                 stdin.shutdown().await
             });
-            let mut output = tokio::spawn(async move {
-                loop {
-                    let Ok(frame) = crate::rpc_stdio::read_frame(&mut stdout, max_frame).await
-                    else {
-                        break;
-                    };
-                    if let Some(id) = frame["id"].as_u64() {
-                        if let Some(sender) = readers.lock().expect("MCP routes").get(&id) {
-                            let _ = sender.try_send(frame);
-                        }
-                    } else if frame["method"].is_string() {
-                        let _ = events.send(frame);
-                    }
-                }
-            });
+            let mut output = tokio::spawn(read_output(stdout, max_frame, readers, events));
             let errors = tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             });
@@ -168,12 +186,12 @@ mod native {
                     let frame = if let Some(events) = &mut events {
                         tokio::select! {
                             reply = receiver.recv() => reply?,
-                            event = events.recv() => event.ok()?,
+                            event = events.recv() => Ok(event.ok()?),
                         }
                     } else {
                         receiver.recv().await?
                     };
-                    Some((Ok(frame), (receiver, events, route)))
+                    Some((frame, (receiver, events, route)))
                 },
             )))
         }

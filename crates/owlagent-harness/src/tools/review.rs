@@ -98,15 +98,25 @@ impl ReviewPolicy {
     }
 }
 
+/// A reviewer classifies already-redacted operands. Only the Host policy can grant approval.
+pub trait ToolReviewer: Send + Sync + 'static {
+    /// Stable decision-policy identity, included in the deferred contract.
+    fn revision(&self) -> &str;
+    fn review<'a>(
+        &'a self,
+        request: &'a ReviewRequest,
+    ) -> owlagent_core::BoxFuture<'a, Result<Risk, owlagent_core::SafeFailure>>;
+}
+
 /// Review uses an isolated request on the Host's already authorized model route.
 #[derive(Clone, Debug)]
-pub struct ToolReviewer {
+pub struct ModelToolReviewer {
     pub instructions: String,
     pub task: Option<String>,
     pub timeout: Duration,
 }
 
-impl Default for ToolReviewer {
+impl Default for ModelToolReviewer {
     fn default() -> Self {
         Self {
             instructions: String::new(),
@@ -118,16 +128,16 @@ impl Default for ToolReviewer {
 
 /// Deliberately separate from primary history. Arguments are supplied by a trusted redactor.
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct ReviewRequest {
-    pub(crate) target: String,
-    pub(crate) occurrence: TargetOccurrence,
-    pub(crate) arguments: Value,
-    pub(crate) schema: Value,
-    pub(crate) task: Option<String>,
-    pub(crate) previous_risk: Option<Risk>,
+pub struct ReviewRequest {
+    pub target: String,
+    pub occurrence: TargetOccurrence,
+    pub arguments: Value,
+    pub schema: Value,
+    pub task: Option<String>,
+    pub previous_risk: Option<Risk>,
 }
 
-impl ToolReviewer {
+impl ModelToolReviewer {
     pub(crate) fn prepare(
         &self,
         scope: &HistoryScope,

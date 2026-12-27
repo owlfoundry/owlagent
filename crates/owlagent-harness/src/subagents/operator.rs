@@ -64,6 +64,7 @@ pub struct DefinitionIdentity {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlanLimits {
+    pub tool_calls: Option<u64>,
     pub requests: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -79,12 +80,14 @@ impl PlanLimits {
     pub(crate) fn from_limits(limits: crate::run::RunLimits) -> Self {
         let BudgetLimits {
             requests,
+            tool_calls,
             input_tokens,
             output_tokens,
             total_tokens,
         } = limits.budget;
         Self {
             requests,
+            tool_calls,
             input_tokens,
             output_tokens,
             total_tokens,

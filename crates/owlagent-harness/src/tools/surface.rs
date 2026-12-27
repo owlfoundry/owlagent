@@ -16,6 +16,7 @@ use super::{
     search::{Control, Directory, DirectoryEntry, INSTRUCTION},
 };
 
+pub(crate) const DEFINITION_GATE: &str = "definition_gate";
 pub(crate) const NATIVE_OWNER: &str = "owlagent.agent";
 
 #[derive(Clone)]
@@ -40,6 +41,7 @@ pub(crate) struct Target {
 pub(crate) struct PreparedSurface {
     targets: Vec<Target>,
     direct: BTreeMap<String, usize>,
+    gated: BTreeMap<String, usize>,
     grouped: BTreeMap<(String, String), usize>,
     controls: BTreeMap<&'static str, Control>,
     directory: Directory,
@@ -60,7 +62,6 @@ pub(crate) struct SurfaceExecution {
 impl PreparedSurface {
     pub(crate) fn freeze(
         candidates: Vec<Candidate>,
-        overrides: &BTreeMap<String, ToolOverride>,
         permissions: &ToolPermissions,
         dependencies: TypeId,
         outputs: &[ToolDefinition],
@@ -72,7 +73,6 @@ impl PreparedSurface {
             .collect();
         let targets = collect(
             candidates,
-            overrides,
             permissions,
             dependencies,
             outputs.keys().cloned().collect(),
@@ -82,6 +82,7 @@ impl PreparedSurface {
         let mut surface = Self {
             targets: Vec::new(),
             direct: BTreeMap::new(),
+            gated: BTreeMap::new(),
             grouped: BTreeMap::new(),
             controls: BTreeMap::new(),
             directory: Directory::default(),
@@ -120,7 +121,24 @@ impl PreparedSurface {
                 return Err(binding("tool_execution_binding_required"));
             }
             let index = surface.targets.len();
-            if let Some(group) = &d.presentation.group {
+            if d.authority != super::DefinitionAuthority::Operator {
+                #[cfg(feature = "codeact")]
+                if candidate.tool.codeact_runner().is_some() {
+                    return Err(binding("invalid_definition_gate_target"));
+                }
+                if d.presentation.group.is_some()
+                    || d.defer_loading
+                    || !candidate.tool.is_local()
+                    || target.name == DEFINITION_GATE
+                {
+                    return Err(binding("invalid_definition_gate_target"));
+                }
+                surface.gated.insert(target.name.clone(), index);
+            } else if let Some(group) = &d.presentation.group {
+                #[cfg(feature = "codeact")]
+                if candidate.tool.codeact_runner().is_some() {
+                    return Err(binding("grouped_codeact_runner"));
+                }
                 surface
                     .grouped
                     .insert((group.name.clone(), target.local.clone()), index);
@@ -133,6 +151,7 @@ impl PreparedSurface {
                     canonical: target.name.clone(),
                     version: d.version.clone(),
                     definition: d.schema.clone(),
+                    description: d.description.clone(),
                     guidance: d.presentation.instructions.clone(),
                 });
             } else {
@@ -146,27 +165,79 @@ impl PreparedSurface {
             }
             surface.targets.push(target);
         }
+        surface.freeze_controls(entries, surviving_groups)?;
+        Ok(surface)
+    }
+
+    fn freeze_controls(
+        &mut self,
+        entries: Vec<DirectoryEntry>,
+        surviving_groups: BTreeMap<String, String>,
+    ) -> Result<(), SafeFailure> {
+        if !self.gated.is_empty() {
+            if self.direct.contains_key(DEFINITION_GATE)
+                || self.outputs.contains_key(DEFINITION_GATE)
+            {
+                return Err(binding("definition_gate_conflict"));
+            }
+            self.tools.push(ToolDefinition::Function {
+                name: DEFINITION_GATE.into(),
+                description: Some("Call a listed data-defined tool by name with its JSON object arguments.".into()),
+                input_schema: json!({
+                    "type":"object", "properties":{"tool_name":{"type":"string"},"args_json":{"type":"string"}},
+                    "required":["tool_name","args_json"], "additionalProperties":false
+                }),
+                strict: owlagent_model::Strictness::Auto,
+                defer_loading: false,
+            });
+        }
         #[cfg(feature = "codeact")]
-        surface.freeze_codeact(&entries, &surviving_groups)?;
-        surface.directory = Directory::new(entries, surviving_groups);
-        if !surface.directory.is_empty() {
+        self.freeze_codeact(&entries, &surviving_groups)?;
+        self.directory = Directory::new(entries, surviving_groups);
+        if !self.directory.is_empty() {
             if Control::ALL.iter().any(|control| {
-                surface.direct.contains_key(control.name())
-                    || surface.outputs.contains_key(control.name())
+                self.direct.contains_key(control.name())
+                    || self.outputs.contains_key(control.name())
             }) {
                 return Err(binding("tool_control_conflict"));
             }
             for control in Control::ALL {
-                surface.controls.insert(control.name(), control);
-                surface.tools.push(control.projection());
+                self.controls.insert(control.name(), control);
+                self.tools.push(control.projection());
             }
-            surface
-                .instructions
+            self.instructions
                 .push(TransientInstruction::text(INSTRUCTION));
         }
-        Ok(surface)
+        Ok(())
     }
 
+    pub(crate) fn is_gate(&self, name: &str) -> bool {
+        !self.gated.is_empty() && name == DEFINITION_GATE
+    }
+    pub(crate) fn gated(&self, name: &str) -> Option<&Target> {
+        self.gated.get(name).map(|index| &self.targets[*index])
+    }
+    pub(crate) fn definition_data(&self) -> impl Iterator<Item = crate::run::ContextBlock> + '_ {
+        self.gated.iter().map(|(name, index)| {
+            let target = &self.targets[*index];
+            let d = &target.candidate.tool.declaration;
+            let data = json!({
+                "source": target.candidate.owner.as_str(),
+                "authority": d.authority,
+                "tool_name": name,
+                "description": d.description,
+                "input_schema": d.schema,
+                "return_schema": d.return_schema,
+                "guidance": d.presentation.instructions,
+            });
+            crate::run::ContextBlock::new(
+                format!("definition:{name}"),
+                owlagent_core::ContextGroup::Tools,
+                data.to_string(),
+                crate::run::ContextRetention::Required,
+            )
+        })
+    }
     pub(crate) fn direct(&self, name: &str) -> Option<&Target> {
         self.direct.get(name).map(|index| &self.targets[*index])
     }
@@ -195,7 +266,13 @@ impl PreparedSurface {
             .iter()
             .map(|(pair, index)| (pair, self.targets[*index].contract()))
             .collect();
-        let routes = serde_json::to_vec(&(direct, grouped)).expect("tool routes are serializable");
+        let gated: Vec<_> = self
+            .gated
+            .iter()
+            .map(|(name, index)| (name, self.targets[*index].contract()))
+            .collect();
+        let routes =
+            serde_json::to_vec(&(direct, grouped, gated)).expect("tool routes are serializable");
         hex::encode(Sha256::digest(routes))
     }
 
@@ -311,7 +388,8 @@ impl CodeActDirectory {
         for target in targets {
             let tool = &target.candidate.tool;
             // This runner never reserves a Thread barrier; callback ordering is runner-local.
-            if !tool.codeact_eligible()
+            if tool.declaration.authority != super::DefinitionAuthority::Operator
+                || !tool.codeact_eligible()
                 || target.permission == PermissionMode::Deny
                 || tool.declaration.ordering == OrderingPolicy::Barrier
             {
@@ -351,6 +429,13 @@ impl CodeActDirectory {
 
 impl Target {
     pub(crate) fn route(&self) -> DeferredRoute {
+        let authority = self.candidate.tool.declaration.authority;
+        if authority != super::DefinitionAuthority::Operator {
+            return DeferredRoute::Gate {
+                visible_name: self.name.clone(),
+                authority,
+            };
+        }
         self.candidate
             .tool
             .declaration
@@ -374,8 +459,11 @@ impl Target {
         let d = &tool.declaration;
         let contract = json!({
             "owner": candidate.owner.as_str(), "identity": self.identity,
-            "source": d.source, "name": d.name, "version": d.version, "schema": d.schema,
-            "presentation": d.presentation, "permission": self.permission, "grant": d.grant,
+            "source": d.source, "authority": d.authority, "metadata": d.metadata,
+            "return_schema": d.return_schema, "strict": d.strict, "defer_loading": d.defer_loading,
+            "description": d.description, "name": d.name, "version": d.version, "schema": d.schema,
+            "presentation": d.presentation, "permission": self.permission,
+            "approval_required": d.approval_required, "grant": d.grant,
             "local_handler": tool.is_local(), "uses_dependencies": tool.dependencies.is_some(),
             "external": tool.external_contract().map(|(contract, delivery)| json!({
                 "version": contract.version, "delivery": delivery, "result": contract.return_schema,
@@ -398,9 +486,30 @@ impl Target {
     }
 }
 
+pub(crate) fn apply_overrides(
+    candidates: &mut [Candidate],
+    overrides: &BTreeMap<String, ToolOverride>,
+) {
+    for candidate in candidates {
+        let declaration = &mut candidate.tool.declaration;
+        let identity = identity(
+            &declaration.source,
+            &declaration.name,
+            declaration.managed_id.as_deref(),
+        );
+        if let Some(rule) = identity.as_ref().ok().and_then(|id| overrides.get(id)) {
+            if let Some(defer) = rule.defer {
+                declaration.defer = defer;
+            }
+            if let Some(presentation) = &rule.presentation {
+                declaration.presentation = presentation.clone();
+            }
+        }
+    }
+}
+
 fn collect(
     candidates: Vec<Candidate>,
-    overrides: &BTreeMap<String, ToolOverride>,
     permissions: &ToolPermissions,
     dependencies: TypeId,
     mut names: BTreeSet<String>,
@@ -418,19 +527,14 @@ fn collect(
             &declaration.name,
             declaration.managed_id.as_deref(),
         );
-        if let Some(rule) = identity.as_ref().ok().and_then(|id| overrides.get(id)) {
-            if let Some(defer) = rule.defer {
-                declaration.defer = defer;
-            }
-            if let Some(presentation) = &rule.presentation {
-                declaration.presentation = presentation.clone();
-            }
-        }
         if declaration.defer && !deferred_supported {
             continue;
         }
         let identity = identity?;
-        let permission = permissions.resolve(&identity, declaration.permission);
+        let mut permission = permissions.resolve(&identity, declaration.permission);
+        if declaration.approval_required && permission == PermissionMode::Allow {
+            permission = PermissionMode::Ask;
+        }
         if !ids.insert(identity.clone()) {
             return Err(binding("duplicate_tool_identity"));
         }
@@ -633,7 +737,6 @@ mod tests {
     fn freeze(candidates: Vec<Candidate>) -> Result<PreparedSurface, SafeFailure> {
         PreparedSurface::freeze(
             candidates,
-            &BTreeMap::new(),
             &ToolPermissions::default(),
             TypeId::of::<()>(),
             &[],

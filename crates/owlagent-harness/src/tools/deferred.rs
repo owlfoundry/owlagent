@@ -74,8 +74,17 @@ pub enum DeferWhen {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeferredRoute {
-    Direct { name: String },
-    Member { group: String, name: String },
+    Gate {
+        visible_name: String,
+        authority: super::DefinitionAuthority,
+    },
+    Direct {
+        name: String,
+    },
+    Member {
+        group: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -212,11 +221,20 @@ pub struct DeferredToolResume {
     pub entries: Vec<DeferredToolEntry>,
 }
 
+/// The model's original wire input and the frozen input after validation wrappers.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeferredInput {
+    pub model: Option<owlagent_core::CallArguments>,
+    pub proposal: Value,
+}
+
 /// Private checkpoint companion to the core slot evidence. The Host sees this evidence when
 /// authorizing or claiming a batch; it is not the public interrupt projection.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeferredTarget {
+    pub(crate) input: DeferredInput,
     pub request: DeferredRequest,
     pub(crate) public: DeferredRequestKind,
     pub owner: String,
@@ -231,6 +249,7 @@ pub struct DeferredTarget {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptedFeedback {
+    pub(crate) validated_override: Option<Value>,
     pub feedback: DeferredToolEntry,
     pub operation: Option<OperationId>,
 }

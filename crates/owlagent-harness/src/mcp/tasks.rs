@@ -973,7 +973,7 @@ impl ToolCompletion {
         {
             return failed(call, "mcp_result_unavailable", effect);
         }
-        let Ok(result) = model_result(self.value) else {
+        let Ok((result, mut media)) = model_result(self.value) else {
             return failed(call, "mcp_result_unavailable", effect);
         };
         let source = format!("mcp/{}", binding.source);
@@ -986,20 +986,59 @@ impl ToolCompletion {
                 "The MCP tool completed with isError.",
             )
         });
-        evidence(call, effect, error, vec![Content::Text(projected)])
+        media.insert(0, Content::Text(projected));
+        evidence(call, effect, error, media)
     }
 }
 
-fn model_result(mut raw: Value) -> Result<Value, ()> {
+fn model_result(mut raw: Value) -> Result<(Value, Vec<Content>), ()> {
+    use base64::Engine;
+    use owlagent_core::{BytesValue, MediaSource};
+    let mut media = Vec::new();
     let blocks = std::mem::take(raw["content"].as_array_mut().ok_or(())?);
     let mut content = Vec::with_capacity(blocks.len());
     for mut block in blocks {
         if !assistant_audience(&block) {
             continue;
         }
+        if let Some(kind @ ("image" | "audio")) = block["type"].as_str() {
+            let mime = block["mimeType"].as_str().ok_or(())?;
+            let (category, subtype) = mime.split_once('/').ok_or(())?;
+            if category != kind
+                || subtype.is_empty()
+                || mime.len() > 128
+                || !subtype
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'+' | b'-' | b'.'))
+            {
+                return Err(());
+            }
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(block["data"].as_str().ok_or(())?)
+                .map_err(|_| ())?;
+            if data.is_empty() {
+                return Err(());
+            }
+            let source = MediaSource::Bytes(BytesValue::Inline(data.into()));
+            content.push(json!({"type":kind,"mimeType":mime,"mediaIndex":media.len()}));
+            media.push(if kind == "image" {
+                Content::Image {
+                    media_type: mime.into(),
+                    source,
+                    detail: None,
+                }
+            } else {
+                Content::Audio {
+                    media_type: mime.into(),
+                    source,
+                    format: None,
+                    channels: None,
+                }
+            });
+            continue;
+        }
         let fields: &[&str] = match block["type"].as_str() {
             Some("text") => &["text"],
-            Some("image" | "audio") => &["data", "mimeType"],
             Some("resource_link") => &["uri", "name", "title", "description", "mimeType"],
             Some("resource") => &[],
             _ => return Err(()),
@@ -1027,7 +1066,7 @@ fn model_result(mut raw: Value) -> Result<Value, ()> {
     {
         result["structuredContent"] = structured;
     }
-    Ok(result)
+    Ok((result, media))
 }
 
 fn take_strings(value: &mut Value, keys: &[&str]) -> Map<String, Value> {
@@ -1185,6 +1224,15 @@ impl super::catalog::Registration {
                     return failed(call, "mcp_effect_unknown", EffectDisposition::UnknownEffect);
                 }
             };
+            if server.client.legacy.is_some() {
+                if result.get("resultType").is_some() {
+                    return failed(call, "mcp_result_invalid", EffectDisposition::UnknownEffect);
+                }
+                let Some(result) = ToolCompletion::read(result) else {
+                    return failed(call, "mcp_result_invalid", EffectDisposition::UnknownEffect);
+                };
+                return result.project(call, &server.identity, self.max_result, permits);
+            }
             match result["resultType"].as_str() {
                 Some("complete") => {
                     let Some(result) = ToolCompletion::read(result) else {

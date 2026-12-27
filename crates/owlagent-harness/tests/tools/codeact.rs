@@ -7,7 +7,7 @@ use std::{
 use owlagent_core::BoxFuture;
 use owlagent_harness::{
     capability::{
-        CapabilityId,
+        Binding, BoundCapability, Capability, CapabilityId, HookFuture, RunView,
         codeact::{
             CodeActCallbacks, CodeActCapability, CodeActFault, CodeActLimits, CodeActRequest,
             CodeActRunner, CodeActRuntime, CodeActSession, CodeActToolPolicy,
@@ -17,7 +17,8 @@ use owlagent_harness::{
         EnvironmentBinding, EnvironmentMount, EnvironmentSource, MountCatalog,
         direct_local::LocalEnvironmentSource,
     },
-    tools::{DeferWhen, EffectOwner, OrderingPolicy},
+    run::BindContext,
+    tools::{DeferWhen, EffectOwner, Inventory, OrderingPolicy, ToolsetLayer},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -254,6 +255,188 @@ fn approved_object_tool(calls: Arc<AtomicUsize>) -> Tool<()> {
         },
         |()| Ok(Vec::new()),
     )
+}
+
+struct Layer(CapabilityId, [Arc<dyn ToolsetLayer>; 1]);
+impl Capability for Layer {
+    fn id(&self) -> &CapabilityId {
+        &self.0
+    }
+    fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+        Ok(Binding::default().with_hooks(self))
+    }
+}
+impl BoundCapability for Layer {
+    fn tool_layers(&self) -> &[Arc<dyn ToolsetLayer>] {
+        &self.1
+    }
+}
+
+#[tokio::test]
+async fn layer_cannot_group_a_codeact_runner() {
+    struct GroupRunner(&'static str);
+    impl ToolsetLayer for GroupRunner {
+        fn apply<'a>(&'a self, _: RunView<'a>, inventory: &'a mut Inventory) -> HookFuture<'a, ()> {
+            Box::pin(async move {
+                let handle = inventory
+                    .iter()
+                    .find(|(_, _, tool)| tool.name == self.0)
+                    .unwrap()
+                    .0;
+                inventory.set_group(
+                    handle,
+                    Some(ToolGroup {
+                        name: "proxy_".into(),
+                        description: "Proxy".into(),
+                    }),
+                )
+            })
+        }
+    }
+    for runner in ["run_code", "run_program"] {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::default());
+        let provider = model([text("unexpected")]);
+        let host = TestHost::new(provider.clone())
+            .with_execution(Arc::new(TestExecution::default()), false);
+        let agent = builder()
+            .output_text()
+            .capability(CodeActCapability::new([
+                CodeActRunner::Inline,
+                CodeActRunner::Program,
+            ]))
+            .capability(Layer(
+                CapabilityId::new("group"),
+                [Arc::new(GroupRunner(runner))],
+            ))
+            .build()
+            .unwrap();
+        let (bindings, _environment) = host
+            .bindings()
+            .0
+            .with_codeact_runtime(runtime.clone())
+            .bind_mounts(MountCatalog::new([local_mount(&root)], Some("work")).unwrap());
+        let result = agent.run(input()).host(bindings).await.unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "grouped_codeact_runner"),
+            "{runner}: {:?}",
+            result.outcome.disposition()
+        );
+        assert_eq!(provider.received().len(), 0);
+        assert_eq!(runtime.opened.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn runner_low_risk_review_cannot_clear_layer_approval() {
+    use owlagent_harness::tools::{ReviewRequest, Risk, ToolPermissions, ToolReviewer};
+    struct RequireApproval;
+    impl ToolsetLayer for RequireApproval {
+        fn apply<'a>(&'a self, _: RunView<'a>, inventory: &'a mut Inventory) -> HookFuture<'a, ()> {
+            Box::pin(async move {
+                let handle = inventory
+                    .iter()
+                    .find(|(_, _, d)| d.name == "run_code")
+                    .unwrap()
+                    .0;
+                inventory.require_approval(handle)
+            })
+        }
+    }
+    struct Low(Arc<AtomicUsize>);
+    impl ToolReviewer for Low {
+        fn revision(&self) -> &'static str {
+            "low"
+        }
+        fn review<'a>(&'a self, _: &'a ReviewRequest) -> HookFuture<'a, Risk> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Risk::Low) })
+        }
+    }
+    for grant in [None, Some(false), Some(true)] {
+        let runtime = Arc::new(Runtime::default());
+        let reviewed = Arc::new(AtomicUsize::new(0));
+        let approvals = Arc::new(AtomicUsize::new(0));
+        let provider = model([argument_turn("run_code", &inline(&json!([]))), text("done")]);
+        let host =
+            TestHost::new(provider).with_execution(Arc::new(TestExecution::default()), false);
+        let agent = builder()
+            .output_text()
+            .tool_permissions(ToolPermissions {
+                default: PermissionMode::Review,
+                ..Default::default()
+            })
+            .capability(CodeActCapability::new([CodeActRunner::Inline]))
+            .capability(Layer(
+                CapabilityId::new("approval"),
+                [Arc::new(RequireApproval)],
+            ))
+            .build()
+            .unwrap();
+        let mut bindings = host
+            .bindings()
+            .0
+            .with_codeact_runtime(runtime.clone())
+            .with_tool_reviewer(Arc::new(Low(reviewed.clone())));
+        if let Some(approve) = grant {
+            let count = approvals.clone();
+            bindings = bindings.with_codeact_approval(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { approve })
+            }));
+        }
+        let result = agent.run(input()).host(bindings).await.unwrap();
+        assert_eq!(result.output.as_deref(), Some("done"));
+        assert_eq!(reviewed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            approvals.load(Ordering::SeqCst),
+            usize::from(grant.is_some())
+        );
+        assert_eq!(
+            runtime.opened.load(Ordering::SeqCst),
+            usize::from(grant == Some(true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn directory_callbacks_require_parent_tool_budget() {
+    for name in ["list_tools", "describe_tool", "discover_tools"] {
+        let mut member = eligible("member");
+        member.presentation.group = Some(ToolGroup {
+            name: "ops".into(),
+            description: "Operations".into(),
+        });
+        let instructions = inline(&json!([{"op":"call", "name":name,"denied":true}]));
+        let host = TestHost::new(model([
+            argument_turn("run_code", &instructions),
+            text("done"),
+        ]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+        let agent = builder()
+            .output_text()
+            .capability(CodeActCapability::new([CodeActRunner::Inline]))
+            .tool(counting_tool(member, &Arc::default(), true))
+            .build()
+            .unwrap();
+        let mut overrides = RunOverrides::default();
+        overrides.limits.budget.tool_calls = Some(1);
+        let result = agent
+            .run(input())
+            .overrides(overrides)
+            .host(
+                host.bindings()
+                    .0
+                    .with_codeact_runtime(Arc::new(Runtime::default())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(e) if e.code == "tool_call_limit"),
+            "{name}: {:?}",
+            result.outcome.disposition()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1132,7 +1315,7 @@ async fn inline_approval_never_replaces_an_external_obligation() {
 
 #[tokio::test]
 async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
-    use owlagent_harness::tools::ToolReviewer;
+    use owlagent_harness::tools::ModelToolReviewer;
 
     for review in [false, true] {
         let validations = Arc::new(AtomicUsize::new(0));
@@ -1176,7 +1359,7 @@ async fn caught_nested_driver_and_required_failures_still_stop_the_run() {
             .with_codeact_runtime(Arc::new(Runtime::default()));
         if review {
             bindings = bindings
-                .with_tool_reviewer(ToolReviewer::default())
+                .with_model_reviewer(ModelToolReviewer::default())
                 .with_generation_admission(Arc::new(super::review::BlockReview(host)));
         }
         let result = agent.run(input()).host(bindings).await.unwrap();
@@ -1381,7 +1564,7 @@ impl EnvironmentSource for ProgramReadiness {
 
 #[tokio::test(start_paused = true)]
 async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
-    use owlagent_harness::tools::{ToolPermissions, ToolReviewer};
+    use owlagent_harness::tools::{ModelToolReviewer, ToolPermissions};
     use owlagent_model::testing::StepBarrier;
 
     for mode in [
@@ -1442,7 +1625,7 @@ async fn outer_review_approval_and_readiness_never_starve_an_earlier_runner() {
             .0
             .bind_mounts(MountCatalog::new([mount], Some("work")).unwrap());
         let bindings = bindings
-            .with_tool_reviewer(ToolReviewer::default())
+            .with_model_reviewer(ModelToolReviewer::default())
             .with_codeact_runtime(runtime.clone())
             .with_codeact_approval(Arc::new({
                 let preparing = preparing.clone();
@@ -1702,7 +1885,7 @@ async fn a_deferred_batch_preserves_submitted_output_at_an_intermediate_effect_c
 
 #[tokio::test(start_paused = true)]
 async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
-    use owlagent_harness::tools::{ToolPermissions, ToolReviewer};
+    use owlagent_harness::tools::{ModelToolReviewer, ToolPermissions};
 
     let runtime = Arc::new(Runtime::default());
     let release = runtime.release.clone();
@@ -1744,7 +1927,7 @@ async fn reviewed_inline_restart_is_busy_before_waiting_for_the_active_feed() {
     let bindings = host
         .bindings()
         .0
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .with_codeact_runtime(runtime.clone());
     // Only the third call releases the first feed. The competing restart must settle
     // before that release, without entering a second reviewer or opening a session.

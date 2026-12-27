@@ -12,12 +12,12 @@ use owlagent_model::CancellationToken;
 use serde_json::{Value, json};
 
 use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, Namespace,
-    ResourceRequirement, StateCodec,
+    Binding, Capability, CapabilityId, CapabilityRequirements, Namespace, ResourceRequirement,
+    StateCodec,
 };
 use crate::{
     failure,
-    run::{AgentContext, BindContext, RunDisposition, StepFacts},
+    run::{AgentContext, BindContext, RunDisposition},
     tools::{ToolDeclaration, Toolset},
 };
 
@@ -239,7 +239,7 @@ impl Capability for CodeActCapability {
         Some(Arc::new(Codec(self.limits)))
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let runtime = context
             .input::<Arc<dyn CodeActRuntime>>()
             .filter(|runtime| {
@@ -247,7 +247,7 @@ impl Capability for CodeActCapability {
             })
             .ok_or_else(|| CodeActFault::Unsupported.safe())?
             .clone();
-        Ok(CapabilityBinding::new(Arc::new(Bound {
+        Ok(Binding::shared(Arc::new(Bound {
             runtime,
             limits: self.limits,
             inline: Mutex::new(Inline::Idle(None)),
@@ -255,57 +255,37 @@ impl Capability for CodeActCapability {
                 open: true,
                 values: context.state().map(decode).transpose()?.unwrap_or_default(),
             }),
-        })))
+        }))
+        .with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for CodeActCapability {
+    fn checkpoint(
+        &self,
+        view: crate::capability::RunView<'_>,
+    ) -> Result<Option<crate::capability::Namespace>, SafeFailure> {
+        Ok(view
+            .peer::<Arc<Bound>>(view.owner())
+            .map(|bound| bound.snapshot()))
     }
 
     fn on_run_enter<'a>(
         &'a self,
-        context: AgentContext<'a>,
+        mut context: AgentContext<'a>,
     ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        let outcome = context.claim_codeact_writer();
+        let writer: Arc<dyn crate::capability::WriterFence> = context
+            .scratch::<Arc<Bound>>()
+            .expect("bound CodeAct writer")
+            .clone();
+        let outcome = context.claim_writer(&writer);
         Box::pin(std::future::ready(outcome))
     }
 
-    fn prepare_tools<'a>(
-        &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
-        let bound = context
-            .scratch::<Arc<Bound>>()
-            .expect("bound CodeAct")
-            .clone();
-        let mut tools = Toolset::default();
-        for &runner in &self.runners {
-            let schema = match runner {
-                CodeActRunner::Inline => {
-                    json!({"type":"object","properties":{"code":{"type":"string"},"restart":{"type":"boolean"},"allow_final_output":{"type":"boolean"}},"required":["code"],"additionalProperties":false})
-                }
-                CodeActRunner::Program => {
-                    json!({"type":"object","properties":{"path":{"type":"string"},"alias":{"type":["string","null"]},"inputs":{},"allow_final_output":{"type":"boolean"}},"required":["path"],"additionalProperties":false})
-                }
-            };
-            let mut declaration = ToolDeclaration::new(runner.name(), schema);
-            if runner == CodeActRunner::Program {
-                declaration.version = "2".into();
-            }
-            declaration.description = Some(match runner {
-                CodeActRunner::Inline => "Evaluate restricted source in this Run's inline session.",
-                CodeActRunner::Program => "Read authorized UTF-8 program source and evaluate it in a fresh restricted session.",
-            }.into());
-            declaration.transferable = self.release_after.is_some();
-            declaration.release_after = self.release_after;
-            tools
-                .0
-                .push(crate::tools::registration::RegisteredTool::codeact(
-                    declaration,
-                    Registration {
-                        runner,
-                        bound: bound.clone(),
-                    },
-                ));
-        }
-        Box::pin(std::future::ready(Ok(vec![tools])))
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
     }
 
     fn on_run_exit<'a>(
@@ -330,6 +310,49 @@ impl Capability for CodeActCapability {
         })
     }
 }
+impl crate::tools::BoundToolset for CodeActCapability {
+    fn id(&self) -> &'static str {
+        "CodeActCapability"
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
+        let bound = context
+            .service::<Arc<Bound>>()
+            .expect("bound CodeAct")
+            .clone();
+        let mut tools = Toolset::default();
+        for &runner in &self.runners {
+            let schema = match runner {
+                CodeActRunner::Inline => {
+                    json!({"type":"object","properties":{"code":{"type":"string"},"restart":{"type":"boolean"},"allow_final_output":{"type":"boolean"}},"required":["code"],"additionalProperties":false})
+                }
+                CodeActRunner::Program => {
+                    json!({"type":"object","properties":{"path":{"type":"string"},"alias":{"type":["string","null"]},"inputs":{},"allow_final_output":{"type":"boolean"}},"required":["path"],"additionalProperties":false})
+                }
+            };
+            let mut declaration = ToolDeclaration::new(runner.name(), schema);
+            if runner == CodeActRunner::Program {
+                declaration.version = "2".into();
+            }
+            declaration.description = Some(match runner {
+                CodeActRunner::Inline => "Evaluate restricted source in this Run's inline session.",
+                CodeActRunner::Program => "Read authorized UTF-8 program source and evaluate it in a fresh restricted session.",
+            }.into());
+            declaration.transferable = self.release_after.is_some();
+            declaration.release_after = self.release_after;
+            tools = tools.tool(crate::tools::Tool::adapted(
+                declaration,
+                crate::tools::adapter::Transport::CodeAct(Registration {
+                    runner,
+                    bound: bound.clone(),
+                }),
+            ));
+        }
+        Box::pin(std::future::ready(Ok(tools)))
+    }
+}
 
 pub(crate) enum Inline {
     Idle(Option<Arc<dyn CodeActSession>>),
@@ -349,13 +372,14 @@ pub(crate) struct Writer {
     pub values: BTreeMap<String, Value>,
 }
 
-impl Bound {
-    pub fn fence_writer(&self) {
+impl crate::capability::WriterFence for Bound {
+    fn fence_writer(&self) {
         self.state.lock().expect("CodeAct state").open = false;
     }
-
+}
+impl Bound {
     pub fn fence(&self) -> Option<Arc<dyn CodeActSession>> {
-        self.fence_writer();
+        crate::capability::WriterFence::fence_writer(self);
         match std::mem::replace(
             &mut *self.inline.lock().expect("CodeAct session"),
             Inline::Closed,

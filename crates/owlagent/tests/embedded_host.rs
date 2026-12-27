@@ -244,6 +244,85 @@ async fn embedded_typed_tools_get_distinct_effect_identity_for_concurrent_equal_
 }
 
 #[tokio::test]
+async fn dynamic_local_adapter_requires_both_owner_and_original_tool_name() {
+    use owlagent::{
+        BindContext, Binding, BoundCapability, BoundToolset, Capability, CapabilityId, RunView,
+        SafeFailure, ToolAdapter, ValidatedInvocation, harness::capability::HookFuture,
+    };
+
+    struct Echo;
+    impl ToolAdapter for Echo {
+        fn validate(&self, args: Value) -> Result<ValidatedInvocation, SafeFailure> {
+            assert_eq!(args, json!({}));
+            Ok(ValidatedInvocation::local(args, |_| {
+                Box::pin(async { Ok(vec![Content::Text("echoed".into())]) })
+            }))
+        }
+    }
+    impl BoundToolset for Echo {
+        fn id(&self) -> &'static str {
+            "echo-tools"
+        }
+        fn prepare<'a>(&'a self, view: RunView<'a>) -> HookFuture<'a, Toolset> {
+            assert_eq!(view.owner().as_str(), "owner");
+            Box::pin(async {
+                Ok(Toolset::new().tool(Tool::adapted(
+                    ToolDeclaration::new("echo", json!({"type":"object"})),
+                    Echo,
+                )))
+            })
+        }
+    }
+    struct Catalog(CapabilityId, [Arc<dyn BoundToolset>; 1]);
+    impl Capability for Catalog {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+        fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+            Ok(Binding::default().with_hooks(self))
+        }
+    }
+    impl BoundCapability for Catalog {
+        fn toolsets(self: Arc<Self>) -> Vec<Arc<dyn BoundToolset>> {
+            self.1.to_vec()
+        }
+    }
+
+    let agent = Agent::builder("local-source")
+        .capability(Catalog(CapabilityId::new("owner"), [Arc::new(Echo)]))
+        .output_json::<Answer>()
+        .build()
+        .unwrap();
+    for (owner, name, allowed) in [
+        ("other", "echo", false),
+        ("owner", "other", false),
+        ("owner", "echo", true),
+    ] {
+        let mut script = Script::new(json!({"count": 1, "private": "ok"}));
+        script.calls = vec![("echo", "{}")];
+        if allowed {
+            script.expected_tools = vec!["echo"];
+            script.expected_results = vec![Some(Content::Text("echoed".into()))];
+        }
+        let host = EmbeddedHost::new(script.binding()).allow_local(CapabilityId::new(owner), name);
+        let result = agent
+            .run("echo")
+            .embedded(host)
+            .await
+            .unwrap()
+            .into_output();
+        if allowed {
+            assert_eq!(result.unwrap().count, 1);
+        } else {
+            assert_eq!(
+                result.unwrap_err().failure().unwrap().code,
+                "unsupported_tool_surface"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn embedded_host_hides_external_tools_and_does_not_admit_forged_calls() {
     let agent = Agent::builder("restricted")
         .tool_no_args("ping", "Ping", || async { "pong" })

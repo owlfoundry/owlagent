@@ -23,11 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    capability::{
-        Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    },
+    capability::{Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
     failure,
-    run::{AgentContext, BindContext, RunDisposition, RunIdentity, SkillSource, StepFacts},
+    run::{AgentContext, BindContext, RunDisposition, RunIdentity, SkillSource},
     schema::{SchemaCompiler, fingerprint},
     tools::{PermissionMode, Toolset},
 };
@@ -74,6 +72,20 @@ impl Default for McpLimits {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub enum McpOnError {
+    #[default]
+    Fail,
+    Skip,
+}
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize)]
+pub enum McpProtocol {
+    #[default]
+    Current,
+    LegacyInitialize {
+        version: String,
+    },
+}
 pub enum McpTransport {
     Stdio(StdioBinding),
     Http(Box<HttpBinding>),
@@ -90,6 +102,13 @@ pub struct McpBinding {
 /// Host authority for the bound account, currently admitted tools and destinations. Credentials
 /// are resolved only through `resolve`, and never enter portable state.
 pub trait McpHost: Send + Sync {
+    fn authority(&self, _binding: &McpIdentity) -> crate::tools::DefinitionAuthority {
+        crate::tools::DefinitionAuthority::Operator
+    }
+    fn protocol(&self, _source: &str) -> McpProtocol {
+        McpProtocol::Current
+    }
+
     fn resolve<'a>(
         &'a self,
         run: &'a RunIdentity,
@@ -143,6 +162,7 @@ pub struct McpIdentity {
 pub struct McpRunInput(pub Arc<dyn McpHost>);
 
 pub struct McpCapability {
+    on_error: McpOnError,
     id: CapabilityId,
     source: String,
     prefix: catalog::ToolPrefix,
@@ -165,6 +185,7 @@ impl McpCapability {
             id: CapabilityId::new(format!("owlagent.mcp/{source}")),
             source,
             prefix: catalog::ToolPrefix::new(prefix)?,
+            on_error: McpOnError::Fail,
             limits: McpLimits::default(),
             respect_mcp_annotations: false,
             release_after: None,
@@ -173,6 +194,11 @@ impl McpCapability {
         })
     }
 
+    #[must_use]
+    pub fn on_error(mut self, policy: McpOnError) -> Self {
+        self.on_error = policy;
+        self
+    }
     #[must_use]
     pub fn with_limits(mut self, limits: McpLimits) -> Self {
         self.limits = limits;
@@ -202,8 +228,8 @@ impl McpCapability {
 
 #[derive(Default)]
 struct Scratch {
-    server: Option<Arc<Server>>,
-    validators: catalog::Validators,
+    server: std::sync::Mutex<Option<Arc<Server>>>,
+    validators: tokio::sync::Mutex<catalog::Validators>,
 }
 
 impl crate::capability::TypedCapabilityInput for McpCapability {
@@ -229,17 +255,18 @@ impl Capability for McpCapability {
         }
     }
 
-    fn bind(&self, _: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
-        Ok(CapabilityBinding::new(Scratch::default()))
+    fn bind(self: std::sync::Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+        Ok(Binding::shared(Arc::new(Scratch::default())).with_hooks(self))
     }
-
+}
+impl crate::capability::BoundCapability for McpCapability {
     fn on_run_enter<'a>(
         &'a self,
         mut context: AgentContext<'a>,
     ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let host = context.input::<McpRunInput>().ok_or_else(denied)?.0.clone();
-            let server = Server::connect(
+            let connected = Server::connect(
                 host,
                 context.identity().clone(),
                 &self.source,
@@ -250,8 +277,24 @@ impl Capability for McpCapability {
                 context.cancellation(),
                 None,
             )
-            .await?;
-            context.scratch::<Scratch>().expect("MCP scratch").server = Some(Arc::new(server));
+            .await;
+            let server = match connected {
+                Ok(server) => server,
+                Err(error)
+                    if self.on_error == McpOnError::Skip
+                        && error.code == "mcp_unavailable"
+                        && !context.cancellation().is_cancelled() =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            *context
+                .scratch::<Arc<Scratch>>()
+                .expect("MCP scratch")
+                .server
+                .lock()
+                .expect("server") = Some(Arc::new(server));
             Ok(())
         })
     }
@@ -263,9 +306,11 @@ impl Capability for McpCapability {
     ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let server = context
-                .scratch::<Scratch>()
+                .scratch::<Arc<Scratch>>()
                 .expect("MCP scratch")
                 .server
+                .lock()
+                .expect("server")
                 .take();
             if let Some(server) = server
                 && !server.client.close().await
@@ -280,17 +325,41 @@ impl Capability for McpCapability {
         })
     }
 
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+
+    fn skill_source(&self, mut context: AgentContext<'_>) -> Option<Arc<dyn SkillSource>> {
+        let server = context
+            .scratch::<Arc<Scratch>>()?
+            .server
+            .lock()
+            .expect("server")
+            .clone()?;
+        server
+            .skills
+            .then(|| Arc::new(skills::McpSkills::new(server.clone())) as Arc<dyn SkillSource>)
+    }
+}
+impl crate::tools::BoundToolset for McpCapability {
+    fn id(&self) -> &'static str {
+        "McpCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
             let cancel = context.cancellation().clone();
             let deadline = context.deadline();
-            let releases = context.mcp_supervision().is_some();
-            let scratch = context.scratch::<Scratch>().expect("MCP scratch");
-            let server = scratch.server.as_ref().ok_or_else(denied)?;
+            let releases = context.mcp_release();
+            let scratch = context.service::<Arc<Scratch>>().expect("MCP scratch");
+            let Some(server) = scratch.server.lock().expect("server").clone() else {
+                return Ok(Toolset::default());
+            };
             let release = self
                 .release_after
                 .filter(|_| releases && server.client.http() && server.tasks);
@@ -301,19 +370,30 @@ impl Capability for McpCapability {
                 grants: &self.grants,
                 objects: self.objects,
             };
-            Ok(vec![
-                toolset
-                    .discover(server, &mut scratch.validators, deadline, &cancel)
-                    .await?,
-            ])
+            match toolset
+                .discover(
+                    &server,
+                    &mut *scratch.validators.lock().await,
+                    deadline,
+                    &cancel,
+                )
+                .await
+            {
+                Ok(set) => Ok(set),
+                Err(error)
+                    if self.on_error == McpOnError::Skip
+                        && error.code == "mcp_unavailable"
+                        && !cancel.is_cancelled() =>
+                {
+                    if !server.client.close().await {
+                        return Err(cleanup_failed());
+                    }
+                    *scratch.server.lock().expect("server") = None;
+                    Ok(Toolset::default())
+                }
+                Err(error) => Err(error),
+            }
         })
-    }
-
-    fn skill_source(&self, mut context: AgentContext<'_>) -> Option<Arc<dyn SkillSource>> {
-        let server = context.scratch::<Scratch>()?.server.as_ref()?;
-        server
-            .skills
-            .then(|| Arc::new(skills::McpSkills::new(server.clone())) as Arc<dyn SkillSource>)
     }
 }
 
@@ -362,15 +442,8 @@ impl Server {
         {
             return Err(denied());
         }
-        let destination = match &binding.transport {
-            McpTransport::Stdio(pipe) => json!(["stdio", pipe.executable]),
-            McpTransport::Http(http) => json!(["http", http.endpoint]),
-        };
-        let identity = McpIdentity {
-            source: source.into(),
-            account: binding.account,
-            binding: fingerprint(&json!([binding.revision, destination])),
-        };
+        let protocol = host.protocol(source);
+        let identity = Self::identity(source, &binding, &protocol)?;
         if !host.allows(&run, &identity, McpUse::Connect)
             || recovery.as_ref().is_some_and(|scope| {
                 !matches!(binding.transport, McpTransport::Http(_))
@@ -398,7 +471,10 @@ impl Server {
                 .map(wire::Channel::Http),
         }
         .map_err(|_| denied())?;
-        let client = wire::Client::new(channel, limits);
+        let mut client = wire::Client::new(channel, limits);
+        if let McpProtocol::LegacyInitialize { version } = &protocol {
+            client.legacy = Some(version.clone());
+        }
         let mut server = Self {
             host,
             run,
@@ -409,6 +485,9 @@ impl Server {
             tasks: false,
             skills: false,
         };
+        if let McpProtocol::LegacyInitialize { version } = protocol {
+            return Self::initialize(server, &version, deadline, cancel).await;
+        }
         let mut discover = server
             .client
             .message("server/discover", json!({}), server.caps(false));
@@ -430,12 +509,85 @@ impl Server {
                 Ok(server)
             }
             result => {
-                let _ = server.client.close().await;
-                if matches!(result, Err(wire::Fault::AddressDenied { .. })) {
-                    Err(address_denied())
-                } else {
-                    Err(unavailable())
+                if !server.client.close().await {
+                    return Err(cleanup_failed());
                 }
+                Err(result.err().map_or_else(denied, discovery_failure))
+            }
+        }
+    }
+
+    fn identity(
+        source: &str,
+        binding: &McpBinding,
+        protocol: &McpProtocol,
+    ) -> Result<McpIdentity, SafeFailure> {
+        let destination = match &binding.transport {
+            McpTransport::Stdio(pipe) => json!(["stdio", pipe.executable]),
+            McpTransport::Http(http) => json!(["http", http.endpoint]),
+        };
+        let identity = McpIdentity {
+            source: source.into(),
+            account: binding.account.clone(),
+            binding: match protocol {
+                McpProtocol::Current => fingerprint(&json!([binding.revision, destination])),
+                McpProtocol::LegacyInitialize { version }
+                    if matches!(version.as_str(), "2025-11-25" | "2025-06-18" | "2025-03-26") =>
+                {
+                    fingerprint(&json!([binding.revision, destination, version]))
+                }
+                McpProtocol::LegacyInitialize { .. } => return Err(denied()),
+            },
+        };
+        Ok(identity)
+    }
+
+    async fn initialize(
+        mut server: Self,
+        version: &str,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SafeFailure> {
+        let request = server.client.message(
+            "initialize",
+            json!({
+                "protocolVersion": version,
+                "clientInfo": { "name": "OwlAgent", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": {}
+            }),
+            json!({}),
+        );
+        let init = async {
+            let result = server.client.rpc(request, deadline, cancel).await?;
+            if result["protocolVersion"] != version || !result["capabilities"].is_object() {
+                return Err(wire::Fault::Invalid);
+            }
+            let mut notify =
+                server
+                    .client
+                    .message("notifications/initialized", json!({}), json!({}));
+            notify
+                .value
+                .as_object_mut()
+                .expect("RPC message")
+                .remove("id");
+            drop(server.client.open(notify).await?);
+            Ok(result["capabilities"]["tools"].is_object())
+        };
+        match tokio::time::timeout_at(deadline.into(), init).await {
+            Ok(Ok(tools)) => {
+                server.tools = tools;
+                Ok(server)
+            }
+            result => {
+                if !server.client.close().await {
+                    return Err(cleanup_failed());
+                }
+                Err(match result {
+                    Ok(Err(wire::Fault::AddressDenied { .. })) => address_denied(),
+                    Ok(Err(wire::Fault::Disconnected)) | Err(_) => unavailable(),
+                    _ => denied(),
+                })
             }
         }
     }
@@ -521,6 +673,21 @@ fn denied() -> SafeFailure {
         "The local MCP use is outside the active binding.",
     )
 }
+fn cleanup_failed() -> SafeFailure {
+    failure(
+        ErrorKind::CapabilityOrLifecycle,
+        "mcp_stdio_cleanup_incomplete",
+        "The MCP process group did not confirm cleanup.",
+    )
+}
+fn discovery_failure(fault: wire::Fault) -> SafeFailure {
+    match fault {
+        wire::Fault::AddressDenied { .. } => address_denied(),
+        wire::Fault::Disconnected => unavailable(),
+        _ => denied(),
+    }
+}
+
 fn unavailable() -> SafeFailure {
     failure(
         ErrorKind::ModelOrTransport,

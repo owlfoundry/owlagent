@@ -18,6 +18,8 @@ pub use owlagent_core as core;
 #[cfg(feature = "envd-client")]
 pub use owlagent_envd_client as envd_client;
 pub use owlagent_harness as harness;
+#[cfg(feature = "mcp")]
+pub use owlagent_harness::mcp::{McpOnError, McpProtocol};
 pub use owlagent_model as model;
 #[cfg(feature = "prices")]
 pub use owlagent_prices as prices;
@@ -33,15 +35,29 @@ pub use owlagent_core::{
 pub use owlagent_harness::run::LiveRunBuilder;
 pub use owlagent_harness::{
     Agent, AgentBuilder, AgentDefinition, RunEvent, RunInput, RunResult, RunStream,
-    composition::BuildError,
-    run::{
-        CheckpointBinding, EmbeddedHost, IntoOutputError, OmittedMediaKind, PublicResultPart,
-        RunBindings, RunBuilder, RunResultView,
+    capability::{
+        ApprovedCall, ArgumentsDraft, AttemptProjection, Binding, BoundCapability, Call,
+        Capability, CapabilityId, CapabilityMessage, CapabilitySink, Completion, DriverAction,
+        HistoryPatch, HookFuture, HookPhase, Hooks, MessageProjection, Next, Ordering, OutputCall,
+        OutputDraft, OutputHookFuture, Position, PrefixFold, RequestView, RunDraft, RunFact,
+        RunView, Services, StepDraft, StepSummary, SurfaceView, TextEdit, WriterFence,
     },
-    tools::{IntoToolOutput, Json, Tool, ToolCallContext, Toolset},
+    composition::{BuildError, Correction, OutputCandidate, OutputContract, OutputIssue},
+    run::{
+        BindContext, CheckpointBinding, ContextBlock, ContextContribution, ContextRetention,
+        EmbeddedHost, InstructionBlock, InstructionPlacement, IntoOutputError, ModelSettingsPatch,
+        OmittedMediaKind, PublicResultPart, RunBindings, RunBuilder, RunOverrides, RunResultView,
+        StepFacts,
+    },
+    tools::{
+        BoundToolset, DefinitionAuthority, IntoToolOutput, Inventory, Json, TargetHandle, Tool,
+        ToolAdapter, ToolCallContext, ToolGroup, ToolReviewer, Toolset, ToolsetLayer,
+        ValidatedInvocation,
+    },
 };
 pub use owlagent_model::{
-    CancellationToken, Model, ModelBinding,
+    CancellationToken, FallbackPolicy, InstructionStability, Model, ModelBinding, ModelProfile,
+    RecoveryPolicy, SelfHealingPolicy, ToolDefinition,
     adapters::{
         anthropic::AnthropicMessages,
         google::GoogleGenerateContent,

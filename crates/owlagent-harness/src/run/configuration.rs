@@ -10,6 +10,7 @@ use crate::{checkpoint::BoundaryKind, composition::ModelCostPolicy, failure};
 /// Limits are independent ceilings. `None` inherits; a zero budget denies the corresponding use.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BudgetLimits {
+    pub tool_calls: Option<u64>,
     pub requests: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -19,6 +20,7 @@ pub struct BudgetLimits {
 impl BudgetLimits {
     fn intersect(&mut self, other: &Self) {
         self.requests = earlier(self.requests, other.requests);
+        self.tool_calls = earlier(self.tool_calls, other.tool_calls);
         self.input_tokens = earlier(self.input_tokens, other.input_tokens);
         self.output_tokens = earlier(self.output_tokens, other.output_tokens);
         self.total_tokens = earlier(self.total_tokens, other.total_tokens);
@@ -146,9 +148,43 @@ pub struct HostConfiguration {
     pub checkpoint_blobs: CheckpointBlobs,
 }
 
+/// Settings that may be supplied by an Agent or an active capability. Transport,
+/// replay, credentials, model identity and provider-file access remain Host-owned.
+#[derive(Clone, Default, Debug, Eq, PartialEq)]
+pub struct ModelSettingsPatch {
+    pub reasoning: Option<String>,
+    pub thinking: Option<String>,
+    pub parallel_tools: Option<bool>,
+    pub tool_choice: Option<owlagent_model::ToolChoice>,
+    pub deferral: Option<owlagent_model::Deferral>,
+    pub max_output_tokens: Option<u64>,
+}
+impl ModelSettingsPatch {
+    pub(crate) fn apply(self, to: &mut owlagent_model::RequestSettings) {
+        if let Some(v) = self.reasoning {
+            to.reasoning = Some(v);
+        }
+        if let Some(v) = self.thinking {
+            to.thinking = Some(v);
+        }
+        if let Some(v) = self.parallel_tools {
+            to.parallel_tools = Some(v);
+        }
+        if let Some(v) = self.tool_choice {
+            to.tool_choice = Some(v);
+        }
+        if let Some(v) = self.deferral {
+            to.deferral = Some(v);
+        }
+        if let Some(v) = self.max_output_tokens {
+            to.max_output_tokens = Some(v);
+        }
+    }
+}
 /// Sparse input. Use `Some(empty_set)` for a deny-all set.
 #[derive(Clone, Debug, Default)]
 pub struct RunOverrides {
+    pub settings: ModelSettingsPatch,
     pub model: Option<ModelSelector>,
     pub limits: RunLimits,
     pub deferred_tools: Option<bool>,
@@ -157,7 +193,7 @@ pub struct RunOverrides {
 /// Read-only effective configuration captured at admission. It is a ceiling, not live authority.
 #[derive(Clone, Debug)]
 pub struct RunConfiguration {
-    model: ModelSelector,
+    pub(super) model: ModelSelector,
     limits: RunLimits,
     mode: RunMode,
     deferred_tools: bool,

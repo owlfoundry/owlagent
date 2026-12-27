@@ -12,6 +12,9 @@ pub use cost::{
     ModelCostPolicy, NoModelCostCapability,
 };
 pub use definition::{Agent, AgentBuilder, AgentDefinition, BuildError};
-pub use output::{AcceptedOutput, JsonProjection, OutputCandidate, OutputContract, OutputSchema};
+pub use output::{
+    AcceptedOutput, Correction, JsonProjection, OutputCandidate, OutputContract, OutputIssue,
+    OutputSchema,
+};
 
 pub(crate) use definition::DependencyValue;

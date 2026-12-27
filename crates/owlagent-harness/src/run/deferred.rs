@@ -29,7 +29,7 @@ use crate::{
         DeferredBatch, DeferredBinding, DeferredFeedback, DeferredRequest, DeferredRequestKind,
         DeferredTarget, DeferredToolEntry, DeferredVerification, ExternalContract, ExternalRequest,
         ExternalResult, PermissionMode, ReplayEligibility,
-        deferred::{CodeActOutput, deferred_failure},
+        deferred::{CodeActOutput, DeferredInput, deferred_failure},
         objects::ObjectPlan,
         permissions::covered,
         registration::ValidatedInvocation,
@@ -101,7 +101,7 @@ impl RunDriver {
         live: &LiveRun,
         target: &Target,
         occurrence: TargetOccurrence,
-        requested: Value,
+        input: DeferredInput,
         validated: Option<ValidatedInvocation>,
         reason: ApprovalReason,
         environment: Option<ReviewedOperation>,
@@ -109,6 +109,7 @@ impl RunDriver {
         if !live.configuration.deferred_tools() {
             return Ok(denied(&occurrence.call, "approval_unsupported"));
         }
+        let requested = input.proposal.clone();
         let operation = new_operation();
         let mut objects = json!({});
         let validated = if let Some(validated) = validated {
@@ -176,6 +177,7 @@ impl RunDriver {
             live,
             target,
             occurrence,
+            input,
             DeferredRequestKind::Approval(proposal),
             DeferredRequestKind::Approval(public),
             Some(operation),
@@ -189,7 +191,8 @@ impl RunDriver {
         live: &LiveRun,
         target: &Target,
         occurrence: TargetOccurrence,
-        requested: Value,
+        input: DeferredInput,
+        effective: Option<Value>,
         contract: &ExternalContract,
     ) -> Result<PreparedCall, SafeFailure> {
         if !live.configuration.deferred_tools() {
@@ -201,6 +204,7 @@ impl RunDriver {
         if !contract.valid() {
             return Err(deferred_failure("external_tool_contract_invalid"));
         }
+        let requested = effective.unwrap_or_else(|| input.proposal.clone());
         let Ok(arguments) = external_arguments(contract, target, requested) else {
             return Ok(PreparedCall::Correct);
         };
@@ -216,6 +220,7 @@ impl RunDriver {
             live,
             target,
             occurrence,
+            input,
             DeferredRequestKind::ExternalResult(request),
             DeferredRequestKind::ExternalResult(public),
             None,
@@ -233,6 +238,7 @@ impl RunDriver {
         live: &LiveRun,
         target: &Target,
         occurrence: TargetOccurrence,
+        input: DeferredInput,
         mut kind: DeferredRequestKind,
         public: DeferredRequestKind,
         operation: Option<owlagent_core::OperationId>,
@@ -264,6 +270,7 @@ impl RunDriver {
             proposal.target.generation = Some(incarnation.clone());
         }
         Ok(PreparedCall::Deferred(Box::new(DeferredTarget {
+            input,
             request: DeferredRequest {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 occurrence,
@@ -290,7 +297,7 @@ impl RunDriver {
     ) -> String {
         let review = (target.permission == PermissionMode::Review).then(|| json!({
             "rule": self.definition.0.review_policy.effective_rule(&target.identity, target.candidate.tool.declaration.review.as_ref()),
-            "reviewer": live.reviewer.as_ref().map(|reviewer| json!({
+            "code_reviewer":live.code_reviewer.as_ref().map(|r|r.revision()),"reviewer": live.reviewer.as_ref().map(|reviewer| json!({
                 "instructions": reviewer.instructions, "task": reviewer.task, "timeout": reviewer.timeout,
             })),
         }));
@@ -518,6 +525,18 @@ impl RunDriver {
                     .find(|entry| entry.request_id == target.request.request_id)
                     .expect("all entries present")
                     .clone();
+                if matches!(
+                    target.request.route,
+                    crate::tools::DeferredRoute::Gate { .. }
+                ) && matches!(
+                    &entry.feedback,
+                    DeferredFeedback::Approval(ApprovalDecision::Approve {
+                        authorized_override: Some(_),
+                        ..
+                    })
+                ) {
+                    return Err(deferred_failure("definition_gate_override_denied"));
+                }
                 if now >= target.request.expires_at && entry.feedback != DeferredFeedback::Cancelled
                 {
                     return Err(deferred_failure("deferred_feedback_expired"));
@@ -528,6 +547,7 @@ impl RunDriver {
                     None
                 };
                 let mut accepted = AcceptedFeedback {
+                    validated_override: None,
                     feedback: entry,
                     operation,
                 };
@@ -565,7 +585,44 @@ impl RunDriver {
                     SettlementAction::Reply(denied_reply(&route.call.key, "approval_not_current"))
                 } else {
                     let proposed = approval_operands(target, &accepted.feedback);
-                    let validated = validate_local(live, route.target, proposed.clone())?;
+                    let (proposed, validated) = if matches!(
+                        accepted.feedback.feedback,
+                        DeferredFeedback::Approval(ApprovalDecision::Approve {
+                            authorized_override: Some(_),
+                            ..
+                        })
+                    ) {
+                        if let Some(frozen) = &accepted.validated_override {
+                            (
+                                frozen.clone(),
+                                validate_local(live, route.target, frozen.clone())?,
+                            )
+                        } else {
+                            let pair = live
+                                .chain
+                                .validate(
+                                    &route.call.key,
+                                    &route.target.identity,
+                                    Some(proposed),
+                                    false,
+                                    |value| async move {
+                                        let args =
+                                            value.filter(Value::is_object).ok_or_else(|| {
+                                                deferred_failure("deferred_approval_scope_changed")
+                                            })?;
+                                        let validated =
+                                            validate_local(live, route.target, args.clone())?;
+                                        Ok((args, validated))
+                                    },
+                                )
+                                .await?;
+                            accepted.validated_override = Some(pair.0.clone());
+                            pair
+                        }
+                    } else {
+                        let validated = validate_local(live, route.target, proposed.clone())?;
+                        (proposed, validated)
+                    };
                     check_approval_operands(live, target, route.target, &accepted, &validated)?;
                     if is_external_approval(route.target, &proposed, &validated.effective) {
                         // A local approval does not convert an external operation into a local one.
@@ -701,7 +758,13 @@ impl RunDriver {
             })
             .ok_or_else(invalid)?;
         let (target, requested, forwarded) = resolved_tool(surface, call).ok_or_else(invalid)?;
-        let requested = requested.ok_or_else(invalid)?;
+        if call.arguments != saved.input.model
+            || (surface.is_gate(&call.tool_name)
+                && requested.as_ref() != Some(&saved.input.proposal))
+        {
+            return Err(invalid());
+        }
+        let requested = saved.input.proposal.clone();
         let external = match &saved.request.kind {
             DeferredRequestKind::Approval(proposal)
                 if requested == proposal.requested && target.candidate.tool.is_local() =>
@@ -930,6 +993,7 @@ impl RunDriver {
             let boundary = matches!(
                 route.target.route(),
                 crate::tools::DeferredRoute::Member { .. }
+                    | crate::tools::DeferredRoute::Gate { .. }
             ) || matches!(
                 declaration.ordering,
                 crate::tools::OrderingPolicy::BatchSequential
@@ -1019,7 +1083,7 @@ impl RunDriver {
             }
             #[cfg(feature = "otel")]
             if let Some(tool) = tool {
-                let arguments = (route.target.candidate.tool.validator().is_some()
+                let arguments = (route.target.candidate.tool.is_handler()
                     && validated.references.is_empty()
                     && route.target.candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER)
                     .then_some(&validated.effective);

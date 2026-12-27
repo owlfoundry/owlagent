@@ -1,6 +1,5 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,10 +8,8 @@ use super::{
     ExternalContract, ExternalDelivery, ToolDeclaration, ToolSource, Toolset, registration::binding,
 };
 use crate::{
-    capability::{
-        Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    },
-    run::{AgentContext, BindContext, StepFacts},
+    capability::{Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
+    run::BindContext,
 };
 
 pub(crate) const CLIENT_TOOLS_OWNER: &str = "owlagent.client_tools";
@@ -80,7 +77,7 @@ impl Capability for ClientToolsCapability {
         }
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let tools = if context.has_input() {
             if !self.allow_override {
                 return Err(binding("client_tools_override_denied"));
@@ -113,20 +110,29 @@ impl Capability for ClientToolsCapability {
             declaration.version.clone_from(&contract.version);
             registrations = registrations.external(declaration, contract, tool.delivery);
         }
-        Ok(CapabilityBinding::new(registrations.0))
+        Ok(Binding::shared(registrations).with_hooks(self))
     }
-
-    fn prepare_tools<'a>(
+}
+impl crate::capability::BoundCapability for ClientToolsCapability {
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for ClientToolsCapability {
+    fn id(&self) -> &'static str {
+        "ClientToolsCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         let registrations = context
-            .scratch::<Vec<super::registration::RegisteredTool>>()
+            .service::<Toolset>()
             .expect("ClientToolsCapability owns its binding scratch")
             .clone();
-        Box::pin(std::future::ready(Ok(vec![Toolset::from_registered(
-            registrations,
-        )])))
+        Box::pin(std::future::ready(Ok(registrations)))
     }
 }

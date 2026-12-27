@@ -18,7 +18,8 @@ use crate::{
 };
 
 use super::{
-    McpToolPolicy, McpUse, Server, complete_cache, denied, http::Mirrored, limited, unavailable,
+    McpToolPolicy, McpUse, Server, complete_cache, denied, discovery_failure, http::Mirrored,
+    limited,
 };
 
 pub(super) struct ToolPrefix(String);
@@ -147,21 +148,31 @@ impl BoundedPrefixToolset<'_> {
                     cancel,
                 )
                 .await
-                .map_err(|_| unavailable())?;
-            if !complete_cache(&page) {
-                return Err(unavailable());
+                .map_err(discovery_failure)?;
+            if server.client.legacy.is_none() && !complete_cache(&page) {
+                return Err(denied());
             }
-            let entries = page["tools"].as_array().ok_or_else(unavailable)?;
+            let entries = page["tools"].as_array().ok_or_else(denied)?;
             if entries.len() > server.client.limits.max_entries - names.len() {
-                return Err(unavailable());
+                return Err(denied());
             }
             for entry in entries {
                 let name = entry["name"]
                     .as_str()
                     .filter(|name| super::bounded_id(name))
-                    .ok_or_else(unavailable)?;
+                    .ok_or_else(denied)?;
                 if !names.insert(name.to_owned()) {
                     return Err(denied());
+                }
+                if let Some(visibility) = entry.pointer("/_meta/ui/visibility")
+                    && !visibility.as_array().is_some_and(|values| {
+                        values
+                            .iter()
+                            .all(|v| matches!(v.as_str(), Some("model" | "app")))
+                            && values.iter().any(|v| v == "model")
+                    })
+                {
+                    continue;
                 }
                 let schema = &entry["inputSchema"];
                 if schema["type"] != "object"
@@ -214,6 +225,7 @@ impl BoundedPrefixToolset<'_> {
                 let (permission, risk) =
                     hints(&entry["annotations"], self.respect, policy.permission);
                 let mut declaration = ToolDeclaration::new(name, schema.clone());
+                declaration.authority = server.host.authority(&server.identity);
                 declaration.source = ToolSource::Mcp(server.identity.source.clone());
                 declaration.presentation.prefix.clone_from(&self.prefix.0);
                 declaration.presentation.rename = Some(alias);
@@ -250,7 +262,10 @@ impl BoundedPrefixToolset<'_> {
                     risk,
                     max_result: declaration.max_result_bytes,
                 });
-                tools = tools.mcp(declaration, registration);
+                tools = tools.tool(crate::tools::Tool::adapted(
+                    declaration,
+                    crate::tools::adapter::Transport::Mcp(registration),
+                ));
             }
             if !server.allows(McpUse::Discover) {
                 return Err(denied());
@@ -261,14 +276,14 @@ impl BoundedPrefixToolset<'_> {
                     .filter(|cursor| {
                         super::bounded_id(cursor) && cursors.insert((*cursor).to_owned())
                     })
-                    .ok_or_else(unavailable)?;
+                    .ok_or_else(denied)?;
                 next = Some(cursor.to_owned());
             } else {
                 *validators = current;
                 return Ok(tools);
             }
         }
-        Err(unavailable())
+        Err(denied())
     }
 }
 

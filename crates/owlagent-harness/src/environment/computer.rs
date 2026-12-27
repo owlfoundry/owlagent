@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use owlagent_core::BoxFuture;
 use owlagent_core::{
     BytesValue, Content, EffectDisposition, ErrorKind, MediaSource, OperationId, SafeFailure,
 };
@@ -19,8 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     capability::{Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
-    run::{AgentContext, StepFacts},
-    tools::{ToolDeclaration, ToolSource, Toolset, registration::RegisteredTool},
+    tools::{Tool, ToolDeclaration, ToolSource, Toolset},
 };
 
 use super::{
@@ -68,14 +66,32 @@ impl Capability for ComputerCapability {
         }
     }
 
-    fn prepare_tools<'a>(
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> std::result::Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for ComputerCapability {
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for ComputerCapability {
+    fn id(&self) -> &'static str {
+        "ComputerCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, std::result::Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
             let Some(environment) = context.environment() else {
-                return Ok(Vec::new());
+                return Ok(Toolset::default());
             };
             let actions = environment.visible_actions();
             let tools = Action::COMPUTER
@@ -85,11 +101,7 @@ impl Capability for ComputerCapability {
                 .map(|action| register(action, self.coordinates))
                 .chain(super::accessibility::registered(&actions, self.coordinates))
                 .collect::<Vec<_>>();
-            Ok(if tools.is_empty() {
-                Vec::new()
-            } else {
-                vec![Toolset::from_registered(tools)]
-            })
+            Ok(tools.into_iter().collect())
         })
     }
 }
@@ -894,7 +906,7 @@ fn bad(field: &str) -> SafeFailure {
     )
 }
 
-fn register(action: Action, coordinates: CoordinateSpace) -> RegisteredTool {
+fn register(action: Action, coordinates: CoordinateSpace) -> Tool<()> {
     let (description, schema) = contract(action);
     let mut declaration = ToolDeclaration::new(action.name(), schema);
     declaration.source = ToolSource::Named("computer".into());
@@ -906,7 +918,14 @@ fn register(action: Action, coordinates: CoordinateSpace) -> RegisteredTool {
     {
         declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
     }
-    RegisteredTool::computer(declaration, action, coordinates)
+    crate::tools::Tool::<()>::adapted(
+        declaration,
+        crate::tools::adapter::Transport::Environment {
+            action,
+            shell_review: None,
+            coordinates: Some(coordinates),
+        },
+    )
 }
 
 fn contract(action: Action) -> (&'static str, Value) {

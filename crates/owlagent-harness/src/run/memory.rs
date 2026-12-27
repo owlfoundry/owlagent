@@ -1,15 +1,13 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use owlagent_core::{CallReply, CanonicalHistory, Content, InputKey, Message, RequestPart};
+use owlagent_core::{CallReply, InputKey};
 
-use super::{
-    ContextData, ContextRetention, MemoryDelivery, RunObservation, projection::ProjectionSelection,
-};
+use super::{ContextBlock, MemoryDelivery, RunObservation, projection::ProjectionSelection};
 use crate::{
     capability::{
-        CapabilityState,
+        CapabilityId,
         file_memory::BoundFiles,
-        memory::{EVIDENCE, FrozenBlock, MemoryRuntime, digest},
+        memory::{EVIDENCE, MemoryRuntime},
         record_memory::BoundRecords,
     },
     checkpoint::ContextState,
@@ -24,6 +22,14 @@ pub(super) struct RunMemory {
 }
 
 impl RunMemory {
+    pub(super) fn bind(chain: &crate::capability::chain::Chain) -> Self {
+        use crate::capability::memory::{FILE_OWNER, RECORD_OWNER};
+        Self {
+            files: chain.service(&CapabilityId::new(FILE_OWNER)).cloned(),
+            records: chain.service(&CapabilityId::new(RECORD_OWNER)).cloned(),
+            ..Self::default()
+        }
+    }
     fn states(&self) -> [Option<&MemoryRuntime>; 2] {
         [
             self.files.as_ref().map(|bound| &bound.state),
@@ -34,12 +40,6 @@ impl RunMemory {
     pub fn seed(&self, key: &InputKey) {
         for state in self.states().into_iter().flatten() {
             state.input(key);
-        }
-    }
-
-    pub fn persist(&self, state: &mut CapabilityState) {
-        for memory in self.states().into_iter().flatten() {
-            state.replace_builtin(memory.namespace());
         }
     }
 
@@ -66,58 +66,17 @@ impl RunMemory {
         }
     }
 
-    pub fn project<'a>(
-        &'a mut self,
-        history: &'a CanonicalHistory,
-        data: &'a mut Vec<ContextData>,
-    ) -> owlagent_core::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            self.indices = [Vec::new(), Vec::new()];
-            let files = self.files.as_ref();
-            let records = self.records.as_ref();
-            let (file_blocks, record_blocks) = tokio::join!(
-                async {
-                    let bound = files?;
-                    let key = bound.state.prepare(|key| input(history, key).is_some())?;
-                    input(history, &key)?;
-                    if let Some(blocks) = bound.state.blocks() {
-                        return Some(blocks);
-                    }
-                    let blocks = bound.context().await;
-                    bound.state.freeze(blocks.clone());
-                    Some(blocks)
-                },
-                async {
-                    let bound = records?;
-                    let key = bound.state.prepare(|key| input(history, key).is_some())?;
-                    let input = input(history, &key)?;
-                    if let Some(blocks) = bound.state.blocks() {
-                        return Some(blocks);
-                    }
-                    let text: String = input
-                        .iter()
-                        .filter_map(|item| match item {
-                            Content::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .flat_map(|text| text.chars().chain(['\n']))
-                        .take(2000)
-                        .collect();
-                    let blocks = bound.recall(&text).await;
-                    bound.state.freeze(blocks.clone());
-                    Some(blocks)
-                }
-            );
-            add_blocks("file", file_blocks, data, &mut self.indices[0]);
-            add_blocks("record", record_blocks, data, &mut self.indices[1]);
-        })
+    pub fn index(&mut self, data: &[ContextBlock]) {
+        self.indices = Default::default();
+        for (position, block) in data.iter().enumerate() {
+            if let Some((source, index)) = block.memory {
+                self.indices[source as usize].push((index, position));
+            }
+        }
     }
 
-    // Built-in data is appended after all Host and capability contributions.
-    pub fn discard_projection(&mut self, data: &mut Vec<ContextData>) {
-        if let Some(&(_, start)) = self.indices.iter().flatten().next() {
-            data.truncate(start);
-        }
+    pub fn discard_projection(&mut self, data: &mut Vec<ContextBlock>) {
+        data.retain(|block| block.memory.is_none());
         self.indices = Default::default();
     }
 
@@ -160,39 +119,6 @@ impl RunMemory {
 
     pub fn observations(&mut self) -> Vec<RunObservation> {
         std::mem::take(&mut self.observations)
-    }
-}
-
-fn input<'a>(history: &'a CanonicalHistory, key: &InputKey) -> Option<&'a [Content]> {
-    // New ordinary input must be at the request frontier, not in a committed prefix.
-    if let Some(Message::Request(request)) = history.messages.last() {
-        request.parts.iter().find_map(|part| match part {
-            RequestPart::UserInput { input, content, .. } if input == key => {
-                Some(content.as_slice())
-            }
-            _ => None,
-        })
-    } else {
-        None
-    }
-}
-
-fn add_blocks(
-    source: &str,
-    blocks: Option<Vec<FrozenBlock>>,
-    data: &mut Vec<ContextData>,
-    indices: &mut Vec<(usize, usize)>,
-) {
-    for (index, block) in blocks.into_iter().flatten().enumerate() {
-        if let Some(text) = block.text {
-            indices.push((index, data.len()));
-            data.push(ContextData::Memory {
-                source: source.into(),
-                revision: digest(&text),
-                text,
-                retention: ContextRetention::Optional { priority: 0 },
-            });
-        }
     }
 }
 

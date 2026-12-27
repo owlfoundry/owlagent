@@ -80,6 +80,17 @@ impl SchemaCompiler for Host {
 }
 
 impl McpHost for Host {
+    fn protocol(&self, _: &str) -> owlagent_harness::mcp::McpProtocol {
+        use owlagent_harness::mcp::McpProtocol;
+        if self.mode.starts_with("legacy") {
+            McpProtocol::LegacyInitialize {
+                version: "2025-11-25".into(),
+            }
+        } else {
+            McpProtocol::Current
+        }
+    }
+
     fn resolve<'a>(
         &'a self,
         _: &'a RunIdentity,
@@ -488,4 +499,360 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn legacy_initialization_is_explicit_and_optional_sources_only_skip_disconnects() {
+    use owlagent_harness::mcp::McpOnError;
+    for mode in ["legacy", "invalid", "bad_json", "oversize", "offline"] {
+        let directory = tempfile::tempdir().unwrap();
+        let server = subprocess_host(fixture_python(), directory.path(), false, mode);
+        let capability = McpCapability::new("fixture", "local")
+            .unwrap()
+            .on_error(McpOnError::Skip);
+        let owner = capability.id().clone();
+        let agent = builder().capability(capability).build().unwrap();
+        let provider = if mode == "legacy" {
+            model([argument_turn("local_native_tool", &json!({})), text("done")])
+        } else {
+            model([text("done")])
+        };
+        let host = TestHost::new(provider.clone())
+            .with_execution(Arc::new(super::TestExecution::default()), false);
+        let result = agent
+            .run(input())
+            .host(
+                host.bindings()
+                    .0
+                    .with_erased_capability_input(owner, McpRunInput(server)),
+            )
+            .await
+            .unwrap();
+        let wire = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
+        let methods = wire
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        if matches!(mode, "invalid" | "bad_json" | "oversize") {
+            assert!(matches!(
+                result.outcome.disposition(),
+                RunDisposition::Failed(_)
+            ));
+            assert!(provider.received().is_empty());
+            assert_eq!(methods, ["server/discover"]);
+        } else {
+            assert_eq!(
+                result.outcome.disposition(),
+                &RunDisposition::Completed,
+                "{mode}"
+            );
+            if mode == "legacy" {
+                assert_eq!(
+                    &methods[..4],
+                    &[
+                        "initialize",
+                        "notifications/initialized",
+                        "tools/list",
+                        "tools/call"
+                    ]
+                );
+                assert_eq!(provider.received()[0].0.tools().len(), 1);
+            } else {
+                assert_eq!(methods, ["server/discover"]);
+                assert_eq!(provider.received()[0].0.tools().len(), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_profile_rejects_modern_elicitation_without_continuing() {
+    use super::{CallDisposition, disposition, reply_group};
+    let directory = tempfile::tempdir().unwrap();
+    let server = subprocess_host(
+        fixture_python(),
+        directory.path(),
+        false,
+        "legacy_elicitation",
+    );
+    let capability = McpCapability::new("fixture", "local").unwrap();
+    let owner = capability.id().clone();
+    let agent = builder().capability(capability).build().unwrap();
+    let provider = model([argument_turn("local_native_tool", &json!({})), text("done")]);
+    let host =
+        TestHost::new(provider).with_execution(Arc::new(super::TestExecution::default()), false);
+    let result = agent
+        .run(input())
+        .host(
+            host.bindings()
+                .0
+                .with_erased_capability_input(owner, McpRunInput(server.clone())),
+        )
+        .await
+        .unwrap();
+    assert!(server.offered.lock().unwrap().is_empty());
+    let wire = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
+    assert_eq!(wire.matches("tools/call").count(), 1);
+    assert!(!wire.contains("requestState"));
+    assert!(
+        matches!(disposition(&reply_group(&result, 0)[0]), CallDisposition::Failed(error) if error.code == "mcp_result_invalid")
+    );
+}
+
+#[tokio::test]
+async fn screenshot_capture_is_visible_to_the_model_and_exports_original_bytes_to_a_tool() {
+    use base64::Engine;
+    use owlagent_core::{BytesValue, Content, MediaSource, Message, RequestPart};
+    use owlagent_harness::{
+        capability::ObjectStoreCapability,
+        tools::{ObjectExport, Tool, ToolDeclaration},
+    };
+    use owlagent_model::{
+        Support,
+        testing::{FunctionModel, fixture_profile},
+    };
+    use owlagent_storage::{
+        object::{ObjectLimits, ObjectStoreConfig},
+        reference::InMemoryObjectStore,
+    };
+    use std::{collections::BTreeSet, time::SystemTime};
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Image {
+        image: String,
+    }
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let directory = tempfile::tempdir().unwrap();
+    let server = subprocess_host(fixture_python(), directory.path(), false, "screenshot");
+    let capability = McpCapability::new("fixture", "local").unwrap();
+    let owner = capability.id().clone();
+    let store = InMemoryObjectStore::new(ObjectStoreConfig {
+        scope: "screens".into(),
+        catalog_id: "screenshots".into(),
+        authorize: Arc::new(|_, _, _| true),
+        clock: Arc::new(SystemTime::now),
+        limits: ObjectLimits::default(),
+    })
+    .unwrap();
+    let export = ObjectExport::direct(Arc::new(store));
+    let mut objects = ObjectStoreCapability::default();
+    objects.capture_media = true;
+    let mut declaration = ToolDeclaration::new("inspect", json!({"type":"object"}));
+    declaration.supports_object_refs = true;
+    let invoked = Arc::new(AtomicBool::new(false));
+    let dispatched = invoked.clone();
+    let tool = Tool::raw_standalone(
+        declaration,
+        |value| serde_json::from_value(value).map_err(|_| super::failure("invalid_image")),
+        Some(|args: &mut Image, visit| visit(&mut args.image)),
+        move |args, _| {
+            assert_eq!(args.image, PNG);
+            dispatched.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        },
+        |()| Ok(vec![Content::Text("inspected".into())]),
+    );
+    let agent = builder()
+        .capability(objects)
+        .capability(capability)
+        .tool(tool)
+        .build()
+        .unwrap();
+    let mut profile = fixture_profile();
+    profile.capabilities.media_bytes = Support::Yes;
+    profile.capabilities.image_mime = Some(BTreeSet::from(["image/png".into()]));
+    let model = FunctionModel::from_steps(|request, info| match info.turn {
+        0 => argument_turn("local_native_tool", &json!({})),
+        1 => {
+            let Some(Message::Request(last)) = request.history().messages.last() else {
+                panic!("missing reply")
+            };
+            let RequestPart::ToolReturn(reply) = &last.parts[0] else {
+                panic!("expected screenshot")
+            };
+            let [
+                Content::Text(data),
+                Content::Image {
+                    source: MediaSource::Bytes(BytesValue::Inline(bytes)),
+                    ..
+                },
+                Content::Structured { value, .. },
+            ] = reply.content.as_slice()
+            else {
+                panic!("unexpected screenshot: {reply:?}")
+            };
+            assert!(!data.contains("private!") && !data.contains(PNG));
+            assert_eq!(base64::engine::general_purpose::STANDARD.encode(bytes), PNG);
+            argument_turn("inspect", &json!({"image":value["ref"]}))
+        }
+        _ => text("done"),
+    })
+    .with_profile(profile);
+    let host = TestHost::new(Arc::new(model))
+        .with_execution(Arc::new(super::TestExecution::default()), false);
+    let bindings = host
+        .bindings()
+        .0
+        .with_object_store_export(export.clone())
+        .with_tool_object_export(export)
+        .with_erased_capability_input(owner, McpRunInput(server));
+    let result = agent.run(input()).host(bindings).await.unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert!(invoked.load(Ordering::SeqCst));
+}
+
+struct DirectoryLayer {
+    id: owlagent_harness::capability::CapabilityId,
+    sources: Vec<Arc<dyn owlagent_harness::tools::BoundToolset>>,
+    layers: Vec<Arc<dyn owlagent_harness::tools::ToolsetLayer>>,
+}
+impl Capability for DirectoryLayer {
+    fn id(&self) -> &owlagent_harness::capability::CapabilityId {
+        &self.id
+    }
+    fn bind(
+        self: Arc<Self>,
+        _: owlagent_harness::run::BindContext<'_>,
+    ) -> Result<owlagent_harness::capability::Binding, SafeFailure> {
+        Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+    }
+}
+impl owlagent_harness::capability::BoundCapability for DirectoryLayer {
+    fn toolsets(self: Arc<Self>) -> Vec<Arc<dyn owlagent_harness::tools::BoundToolset>> {
+        self.sources.clone()
+    }
+    fn tool_layers(&self) -> &[Arc<dyn owlagent_harness::tools::ToolsetLayer>] {
+        &self.layers
+    }
+}
+struct Dynamic(Arc<std::sync::atomic::AtomicUsize>);
+impl owlagent_harness::tools::BoundToolset for Dynamic {
+    fn id(&self) -> &'static str {
+        "dynamic-source"
+    }
+    fn prepare<'a>(
+        &'a self,
+        _: owlagent_harness::capability::RunView<'a>,
+    ) -> owlagent_harness::capability::HookFuture<'a, owlagent_harness::tools::Toolset> {
+        let mut declaration = super::ToolDeclaration::new("dynamic", json!({"type":"object"}));
+        declaration.version = "v1".into();
+        let tool = super::counting_tool(declaration, &self.0, true);
+        Box::pin(std::future::ready(Ok(
+            owlagent_harness::tools::Toolset::new().tool(tool),
+        )))
+    }
+}
+struct Prefix(&'static str);
+impl owlagent_harness::tools::ToolsetLayer for Prefix {
+    fn apply<'a>(
+        &'a self,
+        _: owlagent_harness::capability::RunView<'a>,
+        inventory: &'a mut owlagent_harness::tools::Inventory,
+    ) -> owlagent_harness::capability::HookFuture<'a, ()> {
+        Box::pin(async move {
+            inventory.retain(|_, declaration| declaration.name != "filtered");
+            let handles = inventory
+                .iter()
+                .map(|(handle, _, _)| handle)
+                .collect::<Vec<_>>();
+            for handle in handles {
+                inventory.prefix(handle, self.0)?;
+                inventory.require_approval(handle)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn one_inventory_layers_static_dynamic_and_mcp_targets_and_resumes_original_handlers() {
+    use super::deferred::{approving, fresh, head, overrides, request, successor};
+    use owlagent_harness::capability::CapabilityId;
+    use std::sync::atomic::AtomicUsize;
+    let directory = tempfile::tempdir().unwrap();
+    let server = subprocess_host(fixture_python(), directory.path(), false, "layer");
+    let capability = Arc::new(McpCapability::new("fixture", "local").unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let build = |prefix| {
+        let mut d = super::ToolDeclaration::new("static", json!({"type":"object"}));
+        d.version = "v1".into();
+        builder()
+            .tool(super::counting_tool(d, &calls, true))
+            .tool(super::counting_tool(
+                super::ToolDeclaration::new("filtered", json!({"type":"object"})),
+                &calls,
+                true,
+            ))
+            .capability(DirectoryLayer {
+                id: CapabilityId::new("directory"),
+                sources: vec![Arc::new(Dynamic(calls.clone()))],
+                layers: vec![Arc::new(Prefix(prefix))],
+            })
+            .capability_arc(capability.clone())
+            .build()
+            .unwrap()
+    };
+    let agent = build("scoped_");
+    let names = [
+        "scoped_static",
+        "scoped_dynamic",
+        "scoped_local_native_tool",
+    ];
+    let mut batch = Vec::new();
+    for (id, name) in (0..).zip(names) {
+        batch.extend([super::call(id, name, false), super::close(id, &json!({}))]);
+    }
+    batch.push(super::finish(super::FinishReason::ToolRequest));
+    let provider = model([batch, text("done")]);
+    let host = TestHost::new(provider.clone())
+        .with_execution(Arc::new(super::TestExecution::default()), false);
+    let bind = |bindings: owlagent_harness::run::RunBindings<'static>| {
+        bindings.with_erased_capability_input(capability.id().clone(), McpRunInput(server.clone()))
+    };
+    let issued = agent
+        .run(input())
+        .overrides(overrides())
+        .host(bind(fresh(&host)))
+        .await
+        .unwrap();
+    assert_eq!(issued.outcome.disposition(), &RunDisposition::Suspended);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let sent = provider.received();
+    let tools = sent[0].0.tools();
+    assert_eq!(
+        tools
+            .iter()
+            .map(owlagent_model::ToolDefinition::name)
+            .collect::<Vec<_>>(),
+        names
+    );
+    assert!(
+        matches!(&tools[2], owlagent_model::ToolDefinition::Function { description: Some(text), .. } if text == "Fixture screenshot")
+    );
+    let cut = head(&host, &issued);
+    assert_eq!(cut.state().deferred.as_ref().unwrap().targets.len(), 3);
+    let stale = build("changed_")
+        .resume(request(&cut, |_| approving()))
+        .overrides(overrides())
+        .host(bind(successor(&host, &cut)))
+        .await
+        .unwrap();
+    assert!(
+        matches!(stale.outcome.disposition(), RunDisposition::Failed(error) if error.code == "deferred_target_changed")
+    );
+    let result = agent
+        .resume(request(&cut, |_| approving()))
+        .overrides(overrides())
+        .host(bind(successor(&host, &cut)))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let wire = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
+    assert_eq!(wire.matches("tools/call").count(), 1);
+    assert!(wire.contains("native_tool") && !wire.contains("scoped_local_native_tool"));
 }

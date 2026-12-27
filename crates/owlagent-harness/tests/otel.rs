@@ -24,7 +24,7 @@ use owlagent_core::{
 };
 use owlagent_harness::{
     AgentBuilder, RunInput,
-    capability::{Capability, CapabilityBinding, CapabilityId},
+    capability::{Binding, Capability, CapabilityId},
     checkpoint::BoundaryKind,
     composition::BuildError,
     otel::{CapturePolicy, MetricsLevel, OtelConfig, TraceContent, TraceLevel},
@@ -109,14 +109,14 @@ impl Capability for FailureHook {
         &self.id
     }
 
-    fn bind(&self, _: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
         if self.bind {
-            Err(fault())
-        } else {
-            Ok(CapabilityBinding::default())
+            return Err(fault());
         }
+        Ok(Binding::default().with_hooks(self))
     }
-
+}
+impl owlagent_harness::capability::BoundCapability for FailureHook {
     fn on_run_exit<'a>(
         &'a self,
         _: AgentContext<'a>,

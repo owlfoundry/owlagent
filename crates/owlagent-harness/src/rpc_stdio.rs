@@ -13,7 +13,12 @@ pub(crate) async fn read_frame(
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
-            return Err(ErrorKind::UnexpectedEof.into());
+            return Err(if line.is_empty() {
+                ErrorKind::UnexpectedEof
+            } else {
+                ErrorKind::InvalidData
+            }
+            .into());
         }
         let end = chunk.iter().position(|byte| *byte == b'\n');
         let count = end.unwrap_or(chunk.len());
@@ -23,7 +28,8 @@ pub(crate) async fn read_frame(
         line.extend_from_slice(&chunk[..count]);
         reader.consume(count + usize::from(end.is_some()));
         if end.is_some() {
-            return serde_json::from_slice(&line).map_err(Into::into);
+            return serde_json::from_slice(&line)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e));
         }
     }
 }

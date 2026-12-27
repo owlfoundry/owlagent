@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::tools::{ToolDeclaration, ToolSource, registration::RegisteredTool};
+use crate::tools::{Tool, ToolDeclaration, ToolSource};
 
 use super::{
     Action, EnvironmentError, MountId, Result,
@@ -116,7 +116,7 @@ impl Facet {
 pub(super) fn registered(
     visible: &BTreeSet<Action>,
     coordinates: CoordinateSpace,
-) -> impl Iterator<Item = RegisteredTool> + '_ {
+) -> impl Iterator<Item = Tool<()>> + '_ {
     let reads = Action::ACCESSIBILITY
         .iter()
         .copied()
@@ -148,8 +148,13 @@ pub(super) fn registered(
         declaration.retry_limit = 0;
         declaration.max_result_bytes = MAX_RESULT;
         #[cfg(feature = "codeact")]
-        { declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline; }
-        Some(RegisteredTool::accessibility(declaration, facet, coordinates))
+        {
+            declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
+        }
+        Some(Tool::adapted(
+            declaration,
+            crate::tools::adapter::Transport::Accessibility { facet, coordinates },
+        ))
     })
 }
 
@@ -737,7 +742,7 @@ mod tests {
         visible.insert(Action::ComputerWriteClipboard);
         let tools: Vec<_> = registered(&visible, CoordinateSpace::Pixels).collect();
         assert_eq!(tools.len(), 1);
-        let tool = &tools[0].declaration;
+        let tool = &tools[0].erased.declaration;
         assert_eq!(tool.name, "computer_atspi");
         let schema = &tool.schema;
         assert_eq!(

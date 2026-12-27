@@ -44,8 +44,8 @@ use owlagent_harness::{
     tools::{
         ApprovalDecision, ClientTool, ClientToolsCapability, DeferredFeedback, DeferredToolResume,
         ExecutionControl, ExecutionOwner, ExecutionState, ExecutionStatus, ExternalContract,
-        ExternalDelivery, ExternalResult, ObjectExport, OrderingPolicy, PermissionMode, Tool,
-        ToolDeclaration, ToolExecutionRuntime, ToolGroup, ToolPermissions, ToolReviewer,
+        ExternalDelivery, ExternalResult, ModelToolReviewer, ObjectExport, OrderingPolicy,
+        PermissionMode, Tool, ToolDeclaration, ToolExecutionRuntime, ToolGroup, ToolPermissions,
         UserInteractionCapability,
     },
     usage::PendingUsage,
@@ -630,7 +630,7 @@ fn configure_tools(bindings: RunBindings<'static>, export: ObjectExport) -> RunB
         })
         .with_request_context(context())
         .with_tool_object_export(export)
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
 }
 
 fn feedback(cut: &CheckpointCandidate) -> DeferredToolResume {

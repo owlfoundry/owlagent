@@ -130,6 +130,7 @@ pub struct HarnessState {
     pub context: Option<super::ContextState>,
     pub model_profile: ModelProfile,
     pub retries: u32,
+    pub tool_calls: u64,
     pub step_ordinal: Option<u32>,
     pub tool_corrections: BTreeMap<String, u32>,
     pub frontier: Frontier,
@@ -163,6 +164,7 @@ struct HarnessStateRef<'a> {
     context: &'a Option<super::ContextState>,
     model_profile: &'a ModelProfile,
     retries: &'a u32,
+    tool_calls: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     step_ordinal: &'a Option<u32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -203,6 +205,7 @@ impl Serialize for HarnessState {
             context: &self.context,
             model_profile: &self.model_profile,
             retries: &self.retries,
+            tool_calls: self.tool_calls,
             step_ordinal: &self.step_ordinal,
             tool_corrections: &self.tool_corrections,
             frontier: &self.frontier,
@@ -240,6 +243,7 @@ struct HarnessStateFields {
     context: Option<super::ContextState>,
     model_profile: ModelProfile,
     retries: u32,
+    tool_calls: u64,
     #[serde(default)]
     step_ordinal: Option<u32>,
     #[serde(default)]
@@ -292,6 +296,7 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             context: fields.context,
             model_profile: fields.model_profile,
             retries: fields.retries,
+            tool_calls: fields.tool_calls,
             step_ordinal: fields.step_ordinal,
             tool_corrections: fields.tool_corrections,
             frontier: fields.frontier,
@@ -339,6 +344,7 @@ impl HarnessState {
             context: None,
             model_profile,
             retries: 0,
+            tool_calls: 0,
             step_ordinal: None,
             tool_corrections: BTreeMap::new(),
             frontier,

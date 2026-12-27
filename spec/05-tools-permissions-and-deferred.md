@@ -45,7 +45,7 @@ A Toolset cannot depend on an incomplete view of siblings prepared earlier in th
 `ToolSurface` resolves all candidates before exposing a `PreparedSurface`:
 
 1. Collect current declarations from the bound sources, including capabilities activated for this step.
-2. Apply trusted declaration overrides and determine the effective `defer` property.
+2. Apply trusted declaration overrides, then run `ToolsetLayer` transforms over the combined inventory.
 3. Remove declaratively deferred candidates when the Run lacks deferred support.
 4. Validate the surviving ownership metadata, identities, and supersession relations.
 5. Resolve supersession from the complete surviving candidate set.
@@ -55,6 +55,33 @@ A Toolset cannot depend on an incomplete view of siblings prepared earlier in th
 
 Freeze the source and target mapping behind each advertised schema until that step ends.
 Current grants or a disconnect can still stop dispatch. Prepare a new surface for the next step.
+
+Static registrations, `BoundToolset` contributions and local MCP catalogs share one `Inventory`.
+Each `TargetHandle` addresses a retained registration in this preparation only. A layer can filter,
+prefix, rename, set metadata, group tools, select deferred loading, add a return schema, restrict
+visibility or require approval. Removing a target invalidates its handle for later layers. These
+operations preserve the original owner, canonical identity and handler. `ToolAdapter` validates
+owned arguments into an invocation that the driver dispatches behind the same effect gate as a
+typed function. The Host supplies transport leases. `EmbeddedHost::allow_local` authorizes a dynamic
+local handler by owner and original name before presentation changes; it grants no remote authority.
+
+### Definition authority
+
+`DefinitionAuthority` orders `None`, `User`, `Operator`. A source sets the ceiling; each layer can
+only lower it. This controls which definitions the model can see as callable schemas independently
+of permission to execute. Direct declarations and `ToolSearch` preserve a separate description.
+
+Only Operator definitions can use direct, grouped, Live or CodeAct routes. Lower-authority local
+functions appear as untrusted data next to one framework-defined `definition_gate`. Its closed
+arguments are `tool_name` and `args_json`. Decode exactly one JSON object with unique keys and
+resolve the visible name against the frozen gated directory. The target follows ordinary validation,
+review, approval and effect admission. Neither a wrapper nor approval feedback can replace its
+arguments. Resume compares the issuing name, authority and contract against the newly bound target
+before accepting feedback. A changed route needs a new proposal.
+
+The driver reserves one `tool_calls` unit per ordinary call, including nested tool callbacks. A gate
+and its target reserve two units atomically before dispatch. Checkpoints retain the count; resuming
+an approved occurrence spends no second reservation. Correction limits remain independent.
 
 ### Deferred support and supersession
 
@@ -219,7 +246,8 @@ original unprefixed native name in its canonical source identity. Apply the
 explicit Host policy. A concrete permission rule wins. Blocking external tools support admission
 or denial; incompatible local review or approval modes fail preparation.
 
-A `ToolReviewer` assesses risk. The policy decides the consequence.
+A Host can supply a code-first `ToolReviewer` or a model-backed `ModelToolReviewer`. The former
+returns a `Risk` and supplies a policy revision for deferred comparison. The policy decides the consequence.
 The request carries the actual identity, redacted arguments, schema, relevant task context,
 source correlation, and bounded prior evidence. It excludes credential values, private reasoning,
 raw unrelated history, live handles, and object bytes unavailable before authorization.
@@ -251,6 +279,12 @@ A default, coercion, alias resolution, or rewrite that changes the target, comma
 object selection, or other reviewed meaning cannot inherit approval for the earlier value.
 A semantic no-op can retain its evidence. A changed proposal receives a new decision or denial.
 The final coverage check uses the validated values without invoking a transforming validator twice.
+
+Freeze the original model arguments and the proposal produced by `wrap_validate` separately.
+Resume matches the original call and route, then rechecks the frozen proposal under current
+policy without repeating a stateful transformation. A new authorized override passes through
+`wrap_validate` before local validation; the claim preserves the transformed override. A definition
+gate rejects overrides and argument changes.
 
 An override requires current policy checks even when attached to a positive decision.
 When review depends on a value available only after conversion, the front gate reserves that decision

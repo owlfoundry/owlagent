@@ -590,6 +590,14 @@ impl owlagent_harness::capability::Capability for ResponseLatch {
         &self.id
     }
 
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: owlagent_harness::run::BindContext<'_>,
+    ) -> Result<owlagent_harness::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+    }
+}
+impl owlagent_harness::capability::BoundCapability for ResponseLatch {
     fn on_model_response<'a>(
         &'a self,
         _: owlagent_harness::run::AgentContext<'a>,

@@ -76,6 +76,7 @@ impl ProxyRouting {
 }
 
 pub(super) struct Http {
+    session: std::sync::OnceLock<HeaderValue>,
     binding: HttpBinding,
     endpoint: Url,
     allowed_hosts: Option<BTreeSet<String>>,
@@ -154,21 +155,42 @@ impl Http {
             direct,
             proxy_clients,
             proxy_matcher: proxy_matcher.build(),
+            session: std::sync::OnceLock::default(),
             access,
         })
     }
 
+    fn record_session(&self, response: &Response) -> Result<(), Fault> {
+        if let Some(session) = response.headers().get("mcp-session-id") {
+            if session.is_empty()
+                || session.len() > 1024
+                || !session.as_bytes().iter().all(u8::is_ascii_graphic)
+            {
+                return Err(Fault::Invalid);
+            }
+            self.session
+                .set(session.clone())
+                .map_err(|_| Fault::Invalid)?;
+        }
+        Ok(())
+    }
+
     pub async fn open(&self, request: Request, limits: &McpLimits) -> Result<Frames, Fault> {
         let payload = bytes(&request.value, limits.max_frame_bytes)?;
-        let wire_headers = request_headers(request.headers, &request.value)?;
+        let legacy = request.headers.contains_key("mcp-protocol-version");
+        let mut wire_headers = request_headers(request.headers, &request.value)?;
+        if legacy && let Some(session) = self.session.get() {
+            wire_headers.insert("mcp-session-id", session.clone());
+        }
         let mut url = self.endpoint.clone();
         let mut previous = None;
         let proxies = &self.binding.proxies;
         for hop in 0..=limits.max_redirects {
+            // Once a redirect has been received, preserve possible prior dispatch.
             let refusal = if hop == 0 {
                 Fault::Refused
             } else {
-                Fault::Disconnected
+                Fault::Invalid
             };
             let destination = url.as_str().parse().map_err(|_| refusal)?;
             let (proxy, client) = if self.proxy_matcher.intercept(&destination).is_some() {
@@ -212,29 +234,41 @@ impl Http {
                         Fault::Disconnected
                     }
                 })?;
+            if matches!(response.status().as_u16(), 401 | 403) {
+                return Err(Fault::Invalid);
+            }
             if response.status().is_redirection() {
                 // A 3xx is not evidence that a mutation or task operation is safe to replay.
-                if !request.allow_redirects || hop == limits.max_redirects {
-                    return Err(Fault::Disconnected);
+                if legacy || !request.allow_redirects || hop == limits.max_redirects {
+                    return Err(Fault::Invalid);
                 }
                 let location = response
                     .headers()
                     .get(header::LOCATION)
                     .and_then(|raw| raw.to_str().ok())
                     .filter(|s| s.len() <= 4096)
-                    .ok_or(Fault::Disconnected)?;
+                    .ok_or(Fault::Invalid)?;
                 let next = crate::egress::redirect(&url, location, self.allowed_hosts.as_ref())
-                    .map_err(|_| Fault::Disconnected)?;
+                    .map_err(|_| Fault::Invalid)?;
                 if next.fragment().is_some() {
-                    return Err(Fault::Disconnected);
+                    return Err(Fault::Invalid);
                 }
                 previous = Some(url);
                 url = next;
                 continue;
             }
+            if legacy && request.value["method"] == "initialize" {
+                self.record_session(&response)?;
+            }
+            if legacy && request.value["method"] == "notifications/initialized" {
+                if response.status().as_u16() != 202 {
+                    return Err(Fault::Invalid);
+                }
+                return Ok(Box::pin(futures_util::stream::empty()));
+            }
             return frames(response, limits);
         }
-        Err(Fault::Disconnected)
+        Err(Fault::Invalid)
     }
 }
 
@@ -254,10 +288,9 @@ fn request_headers(mut wire_headers: HeaderMap, value: &Value) -> Result<HeaderM
         "mcp-method",
         HeaderValue::from_str(method).map_err(|_| Fault::Refused)?,
     );
-    wire_headers.insert(
-        "mcp-protocol-version",
-        HeaderValue::from_static(PROTOCOL_VERSION),
-    );
+    wire_headers
+        .entry("mcp-protocol-version")
+        .or_insert(HeaderValue::from_static(PROTOCOL_VERSION));
     wire_headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("application/json, text/event-stream"),
@@ -283,7 +316,13 @@ fn frames(mut response: Response, limits: &McpLimits) -> Result<Frames, Fault> {
         let expect_error = !response.status().is_success();
         Ok(Box::pin(once(async move {
             let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| Fault::Disconnected)? {
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
+                if body.is_empty() {
+                    Fault::Disconnected
+                } else {
+                    Fault::Invalid
+                }
+            })? {
                 if chunk.len() > max_frame.min(max_total) - body.len() {
                     return Err(Fault::Invalid);
                 }
@@ -316,7 +355,7 @@ fn frames(mut response: Response, limits: &McpLimits) -> Result<Frames, Fault> {
             }
         })))
     } else {
-        Err(Fault::Disconnected)
+        Err(Fault::Invalid)
     }
 }
 
@@ -336,13 +375,13 @@ impl Sse {
     async fn next(&mut self) -> Result<Option<Value>, Fault> {
         loop {
             if self.offset == self.chunk.len() {
-                let Some(chunk) = self
-                    .response
-                    .chunk()
-                    .await
-                    .map_err(|_| Fault::Disconnected)?
-                else {
-                    return Ok(None);
+                let chunk = match self.response.chunk().await {
+                    Ok(Some(chunk)) => chunk,
+                    _ if !self.line.is_empty() || !self.data.is_empty() => {
+                        return Err(Fault::Invalid);
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(_) => return Err(Fault::Disconnected),
                 };
                 if chunk.len() > self.max_total - self.received {
                     return Err(Fault::Invalid);

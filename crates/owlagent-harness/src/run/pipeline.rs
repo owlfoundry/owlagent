@@ -109,6 +109,10 @@ impl RunDriver {
         let Some(requested @ Value::Object(_)) = requested else {
             return Ok(PreparedCall::Correct);
         };
+        let freeze = |proposal| crate::tools::deferred::DeferredInput {
+            model: outer.arguments.clone(),
+            proposal,
+        };
         let mut environment = match review_environment(live, target, &requested) {
             Ok(value) => value,
             Err(error) => return Ok(PreparedCall::Reply(failed_error(call, error))),
@@ -132,7 +136,7 @@ impl RunDriver {
                     live,
                     target,
                     occurrence,
-                    requested,
+                    freeze(requested),
                     None,
                     ApprovalReason::Permission,
                     environment,
@@ -144,18 +148,21 @@ impl RunDriver {
                 return Ok(denied(call, "approval_unsupported"));
             }
             return match delivery {
-                ExternalDelivery::Blocking => {
-                    self.prepare_external(live, target, occurrence, requested, contract)
-                }
+                ExternalDelivery::Blocking => self.prepare_external(
+                    live,
+                    target,
+                    occurrence,
+                    freeze(requested),
+                    None,
+                    contract,
+                ),
                 ExternalDelivery::Asynchronous => super::execution::prepare_external(
                     live, target, outer, occurrence, &requested, contract,
                 ),
             };
         }
         let mut risk = None;
-        let mut approval = ((browser || local_approval)
-            && target.permission == PermissionMode::Ask)
-            .then_some(ApprovalReason::Permission);
+        let mut approval = approval_floor(target, browser || local_approval);
         if target.permission == PermissionMode::Review {
             let decision = self
                 .review_arguments(
@@ -189,7 +196,14 @@ impl RunDriver {
                     return Ok(denied(call, inline_denial));
                 }
                 DeferWhen::External(contract) => {
-                    return self.prepare_external(live, target, occurrence, requested, &contract);
+                    return self.prepare_external(
+                        live,
+                        target,
+                        occurrence,
+                        freeze(requested),
+                        None,
+                        &contract,
+                    );
                 }
             }
         }
@@ -249,7 +263,8 @@ impl RunDriver {
                             live,
                             target,
                             occurrence,
-                            validated.effective,
+                            freeze(requested),
+                            Some(validated.effective),
                             &contract,
                         );
                     }
@@ -285,7 +300,7 @@ impl RunDriver {
                     live,
                     target,
                     occurrence,
-                    requested,
+                    freeze(requested),
                     Some(validated),
                     reason,
                     environment,
@@ -395,7 +410,7 @@ impl RunDriver {
         }
         #[cfg(feature = "otel")]
         if let Some(tool) = tool
-            && candidate.tool.validator().is_some()
+            && candidate.tool.is_handler()
             && validated.references.is_empty()
             && candidate.owner.as_str() != crate::subagents::DELEGATION_OWNER
         {
@@ -591,6 +606,12 @@ impl RunDriver {
         request: &ReviewRequest,
         #[cfg(feature = "otel")] tool: Option<&crate::otel::Operation>,
     ) -> Result<Option<Risk>, SafeFailure> {
+        if let Some(reviewer) = &live.code_reviewer {
+            return tokio::select! {biased;
+                error=super::bindings::interrupted(&live.cancellation,live.configuration.limits().deadline)=>Err(error),
+                result=tokio::time::timeout(Duration::from_secs(30),reviewer.review(request))=>Ok(result.ok().and_then(Result::ok))
+            };
+        }
         let Some(reviewer) = &live.reviewer else {
             return Ok(None);
         };
@@ -723,6 +744,12 @@ pub(super) fn occurrence(call: &CallKey, forwarded: bool) -> TargetOccurrence {
     }
 }
 
+pub(super) fn approval_floor(target: &Target, local: bool) -> Option<ApprovalReason> {
+    (target.candidate.tool.declaration.approval_required
+        || (local && target.permission == PermissionMode::Ask))
+        .then_some(ApprovalReason::Permission)
+}
+
 pub(super) fn target_scope(target: &Target) -> EffectTarget {
     #[cfg(feature = "mcp")]
     if let Some(registration) = target.candidate.tool.mcp() {
@@ -797,7 +824,7 @@ pub(super) fn review_environment(
             .map(Some)
             .map_err(|error| error.safe());
     }
-    if let Some(import) = &target.candidate.tool.object_import
+    if let Some(import) = target.candidate.tool.object_import()
         && let Some(args) = import.arguments(arguments)?
     {
         let environment = live
@@ -863,30 +890,6 @@ pub(super) fn validate_local(
     #[cfg(feature = "realtime")]
     if tool.is_live_overlay() {
         return super::realtime::validate_overlay(live, target, arguments);
-    }
-    #[cfg(feature = "mcp")]
-    if let Some(registration) = tool.mcp() {
-        return registration.validate(arguments);
-    }
-    #[cfg(feature = "browser")]
-    if let Some(browser) = tool.browser() {
-        browser
-            .kind
-            .validate(&arguments)
-            .map_err(crate::capability::browser::browser_failure)?;
-    }
-    let adapter = tool.environment_action().is_some()
-        || tool.accessibility_facet().is_some()
-        || tool.is_browser();
-    if adapter {
-        // Trusted adapters consume the effective arguments without a generic tool binder.
-        return Ok(ValidatedInvocation {
-            effective: arguments,
-            references: Vec::new(),
-            bind: None,
-            #[cfg(feature = "browser")]
-            browser: None,
-        });
     }
     let validate = tool
         .validator()
@@ -1432,7 +1435,7 @@ fn result(
 }
 
 fn memory_result(
-    result: crate::tools::registration::MemoryResult,
+    result: crate::capability::memory::MemoryResult,
     encoded: &EncodedObjects,
     annotations: &mut BTreeMap<String, Value>,
     succeeded: EffectDisposition,

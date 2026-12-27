@@ -30,8 +30,8 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    AttemptFacts, ContextData, EnteredRun, ModelRequestFacts, ModelResponseFacts, RunDisposition,
-    RunEvent, RunObservation, RunResult, RunStream, StepFacts, StreamTruncated,
+    AttemptFacts, EnteredRun, ModelRequestFacts, ModelResponseFacts, RunDisposition, RunEvent,
+    RunObservation, RunResult, RunStream, StepFacts, StreamTruncated,
     bindings::{
         AdmissionState, GateExpectation, GenerationGate, LiveRun, check_running, interrupted,
     },
@@ -50,7 +50,7 @@ use crate::{
     steering::Phase,
     tools::{
         PermissionMode, Tool, ToolDeclaration, ToolSource,
-        registration::{RegisteredTool, ValidatedInvocation},
+        registration::ValidatedInvocation,
         surface::{Candidate, NATIVE_OWNER, PreparedSurface, Target, identity},
     },
     usage::{GenerationAccounting, RECORD_RESERVATION, UsageRecoveryHandle},
@@ -507,7 +507,7 @@ struct LiveRounds {
 
 struct LiveHooks {
     step: StepFacts,
-    step_entered: Option<usize>,
+    step_entered: bool,
     attempt: Option<(AttemptFacts, usize)>,
     #[cfg(feature = "otel")]
     dispatch: Option<Arc<super::generation::DispatchSpan>>,
@@ -678,7 +678,7 @@ impl RunDriver {
     ) -> Result<Option<(RealtimeSession, LiveDeclaration)>, SafeFailure> {
         // Enter the first step before preparing its socket declaration. The actual manual
         // response prepares again within that step and must match the declared wire surface.
-        enter_live_step(entered, first).await?;
+        enter_live_step(self, entered, first).await?;
         let (_, declared) = self.prepare_live(entered, &first.step, start).await?;
         let mut config = RealtimeConfig::new(entered.live().identity.history.thread_id.clone());
         config.instructions.clone_from(&declared.instructions);
@@ -700,7 +700,7 @@ impl RunDriver {
                 reason: NewGenerationReason::Realtime,
                 disposition: None,
             },
-            step_entered: None,
+            step_entered: false,
             attempt: None,
             #[cfg(feature = "otel")]
             dispatch: None,
@@ -744,7 +744,7 @@ impl RunDriver {
         if snapshot
             .data
             .iter()
-            .any(|data| !matches!(data, ContextData::WorkspaceOutline { .. }))
+            .any(|data| data.kind != owlagent_core::ContextGroup::EnvironmentContext)
         {
             return Err(live_error("realtime_context_data_unsupported"));
         }
@@ -827,13 +827,21 @@ impl RunDriver {
         self.exit_live_attempt(entered, hooks, disposition.clone())
             .await;
         hooks.step.disposition = Some(disposition);
-        entered
-            .unwind(
-                Exit::Step(&hooks.step),
-                hooks.step_entered.take().unwrap_or_default(),
-                &mut self.issues,
-            )
-            .await;
+        if hooks.step_entered {
+            let chain = &entered.live().chain;
+            if let Err(error) = chain
+                .observe(&crate::capability::RunFact::StepFinished(
+                    hooks.step.clone(),
+                ))
+                .await
+            {
+                self.model_cleanup(error);
+            }
+            chain.drain_messages(&mut self.issues);
+            if let Err(issue) = entered.commit_state() {
+                self.issues.push(*issue);
+            }
+        }
     }
 
     async fn send_initial(
@@ -1021,7 +1029,7 @@ impl RunDriver {
         declared: &LiveDeclaration,
         hooks: &mut LiveHooks,
     ) -> Result<(Current, GenerationBinding, Arc<PreparedSurface>), SafeFailure> {
-        enter_live_step(entered, hooks).await?;
+        enter_live_step(self, entered, hooks).await?;
         let (surface, round) = self.prepare_live(entered, &hooks.step, start).await?;
         if round != *declared {
             return Err(live_error("realtime_declaration_changed"));
@@ -1440,13 +1448,18 @@ impl RunDriver {
 }
 
 async fn enter_live_step(
+    driver: &mut RunDriver,
     entered: &mut EnteredRun,
     hooks: &mut LiveHooks,
 ) -> Result<(), SafeFailure> {
-    if hooks.step_entered.is_none() {
+    if !hooks.step_entered {
+        driver.snapshot_step(entered.live());
         entered
-            .hooks(Entry::Step(&hooks.step), Some(hooks.step_entered.insert(0)))
+            .live()
+            .chain
+            .observe(&crate::capability::RunFact::StepStarted(hooks.step.clone()))
             .await?;
+        hooks.step_entered = true;
     }
     Ok(())
 }
@@ -1594,7 +1607,11 @@ fn overlay_candidate() -> Candidate {
         declaration.codeact = crate::capability::codeact::CodeActToolPolicy::Inline;
     }
     Candidate {
-        tool: RegisteredTool::live_overlay(declaration),
+        tool: crate::tools::Tool::<()>::adapted(
+            declaration,
+            crate::tools::adapter::Transport::LiveOverlay,
+        )
+        .erased,
         owner: desktop_owner(),
         allows_dependencies: false,
         allows_objects: false,

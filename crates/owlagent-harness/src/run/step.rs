@@ -38,13 +38,11 @@ pub struct ModelResponseFacts {
 }
 
 pub(super) enum Entry<'a> {
-    Step(&'a StepFacts),
     Attempt(&'a AttemptFacts),
     Request(&'a ModelRequestFacts),
     Response(&'a ModelResponseFacts),
 }
 
 pub(super) enum Exit<'a> {
-    Step(&'a StepFacts),
     Attempt(&'a AttemptFacts),
 }

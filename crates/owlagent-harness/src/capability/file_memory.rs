@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use owlagent_storage::{
     StoreError,
@@ -15,14 +14,12 @@ use owlagent_storage::{
 use serde_json::{Value, json};
 
 use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    StateCodec,
-    memory::{self, Guards, MemoryAccess, MemoryCodec, MemoryRuntime, safe, store_error},
+    Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement, StateCodec,
+    memory::{
+        self, Guards, MemoryAccess, MemoryCodec, MemoryResult, MemoryRuntime, safe, store_error,
+    },
 };
-use crate::{
-    run::{AgentContext, BindContext, StepFacts},
-    tools::{Toolset, registration::MemoryResult},
-};
+use crate::{run::BindContext, tools::Toolset};
 
 const VIEW_BYTES: usize = 16 * 1024;
 const WRITE_RETRIES: usize = 3;
@@ -75,7 +72,7 @@ impl Capability for FileMemoryCapability {
         Some(Arc::new(MemoryCodec))
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let mounts = &context
             .input::<FileMemoryMounts>()
             .ok_or_else(memory::binding_invalid)?
@@ -97,25 +94,58 @@ impl Capability for FileMemoryCapability {
                 )
             }),
         )?;
-        Ok(CapabilityBinding::new(Arc::new(BoundFiles {
+        Ok(Binding::shared(Arc::new(BoundFiles {
             mounts: mounts.clone(),
             state,
             conversation: context.identity().history.thread_id.as_str().to_owned(),
-        })))
+        }))
+        .with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for FileMemoryCapability {
+    fn context<'a>(
+        &'a self,
+        view: super::RunView<'a>,
+    ) -> super::HookFuture<'a, crate::run::ContextContribution> {
+        Box::pin(async move {
+            let bound = view.service::<Arc<BoundFiles>>().expect("bound memory");
+            Ok(bound
+                .state
+                .context(&view, super::memory::MemorySource::File, |_| async move {
+                    bound.context().await
+                })
+                .await)
+        })
+    }
+    fn checkpoint(
+        &self,
+        view: crate::capability::RunView<'_>,
+    ) -> Result<Option<crate::capability::Namespace>, SafeFailure> {
+        Ok(view
+            .peer::<Arc<BoundFiles>>(view.owner())
+            .map(|bound| bound.state.namespace()))
     }
 
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for FileMemoryCapability {
+    fn id(&self) -> &'static str {
+        "FileMemoryCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
-            Ok(vec![
-                context
-                    .scratch::<Arc<BoundFiles>>()
-                    .expect("bound file memory")
-                    .tools(),
-            ])
+            Ok(context
+                .service::<Arc<BoundFiles>>()
+                .expect("bound file memory")
+                .tools())
         })
     }
 }
@@ -222,13 +252,13 @@ impl BoundFiles {
         .fold(Toolset::default(), |tools, op| {
             let (name, description, fields) = op.spec();
             let bound = self.clone();
-            tools.memory(
+            tools.tool(memory::tool(
                 memory::declaration(name, description, fields, op.read(), true),
                 move |args| {
                     let bound = bound.clone();
                     Box::pin(async move { bound.call(op, args).await })
                 },
-            )
+            ))
         })
     }
 

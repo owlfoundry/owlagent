@@ -12,7 +12,7 @@ pub(super) fn stable_order(
             return Err(BuildError::DuplicateCapability(capability.id.clone()));
         }
     }
-    let mut successors = vec![Vec::new(); capabilities.len()];
+    let mut successors = vec![BTreeSet::new(); capabilities.len()];
     let mut incoming = vec![0; capabilities.len()];
     for (position, capability) in capabilities.iter().enumerate() {
         let mut predecessors = BTreeSet::new();
@@ -32,8 +32,16 @@ pub(super) fn stable_order(
                     dependency: dependency.clone(),
                 });
             }
-            successors[predecessor].push(position);
-            incoming[position] += 1;
+        }
+        let order = &capability.ordering;
+        for (other, target) in capabilities.iter().enumerate() {
+            if order.position < target.ordering.position
+                || order.wraps.contains(&target.id)
+                || target.ordering.wrapped_by.contains(&capability.id)
+            {
+                successors[position].insert(other);
+                incoming[other] += 1;
+            }
         }
     }
     let mut ready: BTreeSet<_> = (0..capabilities.len())

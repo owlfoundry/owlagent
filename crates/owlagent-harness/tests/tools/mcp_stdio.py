@@ -49,7 +49,20 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
         wire.write(line)
         request = json.loads(line)
         method = request["method"]
-        if method == "server/discover":
+        if method == "initialize":
+            assert MODE.startswith("legacy")
+            result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+        elif method == "notifications/initialized":
+            assert "id" not in request
+            continue
+        elif method == "server/discover" and MODE == "offline":
+            break
+        elif method == "server/discover" and MODE in ("bad_json", "oversize"):
+            print("{" if MODE == "bad_json" else "x" * 300000, flush=True)
+            break
+        elif method == "server/discover" and MODE == "invalid":
+            result = {"capabilities": {}}
+        elif method == "server/discover":
             result = {
                 **CACHE,
                 "supportedVersions": ["2026-07-28"],
@@ -60,7 +73,12 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
                 },
             }
         elif method == "tools/list":
-            result = {**CACHE, "tools": [{"name": "native_tool", "inputSchema": SCHEMA}]}
+            tools = [{"name": "native_tool", "description": "Fixture screenshot", "inputSchema": SCHEMA}]
+            if MODE in ("legacy", "layer", "screenshot"):
+                tools[0]["_meta"] = {"ui": {"visibility": ["app", "model"]}}
+                for key, visibility in [("hidden", ["app"]), ("invalid", ["model", 1]), ("empty", [])]:
+                    tools.append({"name": key, "inputSchema": SCHEMA, "_meta": {"ui": {"visibility": visibility}}})
+            result = {"tools": tools} if MODE.startswith("legacy") else {**CACHE, "tools": tools}
         elif method == "skills/list":
             result = {**CACHE, "skills": [ENTRY]}
         elif method == "skills/get":
@@ -68,6 +86,16 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
         elif method == "resources/read":
             text = SKILL if TAMPERED == "0" else SKILL[:-1] + "!"
             result = {**CACHE, "contents": [{"uri": URI, "text": text}]}
+        elif method == "tools/call" and MODE in ("screenshot", "legacy", "layer"):
+            assert request["params"]["name"] == "native_tool"
+            result = {"content": [{"type": "text", "text": "fixture done"}]}
+            if MODE != "legacy":
+                result.update(CACHE)
+            if MODE == "screenshot":
+                result["content"] += [
+                    {"type": "image", "mimeType": "image/png", "data": "private!", "annotations": {"audience": ["user"]}},
+                    {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+                ]
         elif method == "tools/call" and MODE == "rpc_error":
             error = {"code": -32000, "message": "hidden-rpc-message", "data": "hidden-rpc-data"}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": error}), flush=True)

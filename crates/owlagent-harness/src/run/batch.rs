@@ -22,11 +22,10 @@ use super::{
     bindings::{LiveRun, check_running, interrupted},
     driver::{ChildPump, RunDriver, StepEnd},
     execution::{returned, slot_reply},
-    output,
     pipeline::{PreparedCall, json_arguments},
 };
 use crate::{
-    composition::OutputCandidate,
+    composition::{OutputCandidate, OutputIssue},
     failure,
     tools::{
         EffectEvidence, EffectOwner, ExecutionOwner, OrderingPolicy,
@@ -179,6 +178,17 @@ impl RunDriver {
         };
         let mut deferred_wait = None;
         for call in functions {
+            if !live.chain.layers.is_empty() && state.stopped.is_none() {
+                state.stopped = live
+                    .chain
+                    .observe(&crate::capability::RunFact::ToolCall {
+                        call: call.key.clone(),
+                        name: call.tool_name.clone(),
+                        arguments_digest: fact_digest(&call.arguments),
+                    })
+                    .await
+                    .err();
+            }
             self.fold_ready(live, &mut state)?;
             if state.stopped.is_none() {
                 state.stopped =
@@ -190,7 +200,8 @@ impl RunDriver {
             }
             let control = surface.control(&call.tool_name);
             let route = surface.direct(&call.tool_name);
-            let boundary = control.is_some()
+            let boundary = surface.is_gate(&call.tool_name)
+                || control.is_some()
                 || route.is_some_and(|target| {
                     matches!(
                         target.candidate.tool.declaration.ordering,
@@ -278,6 +289,36 @@ impl RunDriver {
         self.capture_reply_group(live).await;
         self.complete_reply_group(live)?;
         self.deferred = None;
+        if !live.chain.layers.is_empty()
+            && state.stopped.is_none()
+            && let Some(owlagent_core::Message::Request(request)) = self.history.messages.last()
+        {
+            for part in &request.parts {
+                let (call, disposition, content) = match part {
+                    owlagent_core::RequestPart::ToolReturn(reply)
+                        if !matches!(
+                            reply.disposition,
+                            owlagent_core::CallDisposition::Output(_)
+                        ) =>
+                    {
+                        (&reply.call, Some(reply.disposition.clone()), &reply.content)
+                    }
+                    owlagent_core::RequestPart::RetryPrompt {
+                        call: Some(call),
+                        content,
+                        ..
+                    } if !outputs.iter().any(|output| output.key == *call) => (call, None, content),
+                    _ => continue,
+                };
+                live.chain
+                    .observe(&crate::capability::RunFact::ToolResult {
+                        call: call.clone(),
+                        disposition,
+                        content_digest: fact_digest(content),
+                    })
+                    .await?;
+            }
+        }
         if matches!(end, StepEnd::Continue(_)) && state.stopped.is_none() {
             self.steering.phase(crate::steering::Phase::BetweenSteps);
         } else if state.stopped.is_some() {
@@ -341,9 +382,12 @@ impl RunDriver {
                 biased;
                 error = interrupted(&live.cancellation, live.configuration.limits().deadline) => {
                     state.stopped = Some(error.clone());
-                    Err(error)
+                    Err(OutputIssue::Fatal(error))
                 },
-                result = self.definition.validate_output(candidate) => result,
+                result = live.chain.around(
+                    crate::capability::OutputDraft { candidate, invalid_structured_output: false },
+                    |draft| self.definition.0.output.accept(draft.candidate),
+                ) => result,
             };
             state.recheck_receipts(live);
             let may_continue = !live
@@ -359,19 +403,15 @@ impl RunDriver {
                     end = StepEnd::Completed(Some(accepted));
                     ack(&key, OutputSettlement::Selected)
                 }
-                Err(error)
-                    if output::correctable(&error)
-                        && self.retries < self.definition.0.max_output_retries =>
+                Err(OutputIssue::Correct(error))
+                    if self.retries < self.definition.0.max_output_retries =>
                 {
                     self.retries += 1;
                     end = StepEnd::Continue(NewGenerationReason::OutputRetry);
-                    retry(
-                        &key,
-                        RetryPromptSource::Validator,
-                        output::CORRECTION_PROMPT,
-                    )
+                    retry(&key, RetryPromptSource::Validator, &error.prompt())
                 }
-                Err(error) => {
+                Err(issue) => {
+                    let error = issue.into_failure();
                     state.stopped = Some(error.clone());
                     ack(&key, OutputSettlement::Failed(error))
                 }
@@ -437,6 +477,32 @@ impl RunDriver {
         }
     }
 
+    pub(super) fn reserve_tool_calls(
+        &mut self,
+        live: &LiveRun,
+        cost: u64,
+    ) -> Result<(), SafeFailure> {
+        let used = self
+            .tool_calls
+            .checked_add(cost)
+            .filter(|total| {
+                live.configuration
+                    .limits()
+                    .budget
+                    .tool_calls
+                    .is_none_or(|max| *total <= max)
+            })
+            .ok_or_else(|| {
+                failure(
+                    ErrorKind::OutputOrLimit,
+                    "tool_call_limit",
+                    "The tool call budget is exhausted.",
+                )
+            })?;
+        self.tool_calls = used;
+        Ok(())
+    }
+
     async fn admit_call(
         &mut self,
         run: &mut EnteredRun,
@@ -446,6 +512,8 @@ impl RunDriver {
         state: &mut FunctionState,
         dispatch_blocked: bool,
     ) -> Result<(), SafeFailure> {
+        let gated = surface.is_gate(&call.tool_name);
+        self.reserve_tool_calls(run.live(), if gated { 2 } else { 1 })?;
         if let Some(control) = control.filter(|control| *control != Control::Call) {
             return self.answer_directory_query(surface, call, control, state);
         }
@@ -463,21 +531,24 @@ impl RunDriver {
             }
             let selected = super::codeact::FinalOutput::default();
             let requests = state.codeact.channel();
-            let prepared = self
-                .prepare_codeact(
-                    run,
-                    state,
-                    surface.clone(),
-                    target,
-                    call,
-                    requested,
-                    forwarded,
-                    registration.clone(),
-                    requests,
-                    selected.clone(),
-                    #[cfg(feature = "otel")]
-                    tool.as_ref(),
-                )
+            let chain = run.live().chain.clone();
+            let prepared = chain
+                .validate(&call.key, &target.identity, requested, gated, |args| {
+                    self.prepare_codeact(
+                        run,
+                        state,
+                        surface.clone(),
+                        target,
+                        call,
+                        args,
+                        forwarded,
+                        registration.clone(),
+                        requests,
+                        selected.clone(),
+                        #[cfg(feature = "otel")]
+                        tool.as_ref(),
+                    )
+                })
                 .await?;
             return self
                 .apply_prepared_with_output(
@@ -502,15 +573,20 @@ impl RunDriver {
             Some(state),
             &mut corrections,
             PumpPhase::Finish,
-            self.prepare_call(
-                live,
-                target,
-                call,
-                requested,
-                super::pipeline::occurrence(&call.key, forwarded),
-                false,
-                #[cfg(feature = "otel")]
-                tool.as_ref(),
+            Box::pin(
+                live.chain
+                    .validate(&call.key, &target.identity, requested, gated, |args| {
+                        self.prepare_call(
+                            live,
+                            target,
+                            call,
+                            args,
+                            super::pipeline::occurrence(&call.key, forwarded),
+                            false,
+                            #[cfg(feature = "otel")]
+                            tool.as_ref(),
+                        )
+                    }),
             ),
         )
         .await;
@@ -602,29 +678,40 @@ impl RunDriver {
                 self.apply_reconciled(live, &reply_policy(target), reply, state)
             }
             PreparedCall::Invoke(invocation) => {
-                let wait = self
-                    .admit_prepared(live, run.state(), *invocation, Some(state))
-                    .await?;
-                let slot = self.unanswered_slot(&call.key)?.clone();
-                let policy = reply_policy(target);
-                #[cfg(feature = "codeact")]
-                if codeact.is_some() {
-                    state.codeact.runners += 1;
-                }
-                state.pending.push(Box::pin(async move {
-                    let (position, evidence) = wait.await;
-                    #[cfg(feature = "otel")]
-                    drop(tool);
-                    Completion {
-                        slot,
-                        policy,
-                        position,
-                        evidence,
-                        #[cfg(feature = "codeact")]
-                        codeact,
-                    }
-                }));
-                Ok(())
+                let capabilities = run.state();
+                live.chain
+                    .around(
+                        crate::capability::ApprovedCall {
+                            call: call.key.clone(),
+                            target: target.identity.clone(),
+                        },
+                        |_| async {
+                            let wait = self
+                                .admit_prepared(live, capabilities, *invocation, Some(state))
+                                .await?;
+                            let slot = self.unanswered_slot(&call.key)?.clone();
+                            let policy = reply_policy(target);
+                            #[cfg(feature = "codeact")]
+                            if codeact.is_some() {
+                                state.codeact.runners += 1;
+                            }
+                            state.pending.push(Box::pin(async move {
+                                let (position, evidence) = wait.await;
+                                #[cfg(feature = "otel")]
+                                drop(tool);
+                                Completion {
+                                    slot,
+                                    policy,
+                                    position,
+                                    evidence,
+                                    #[cfg(feature = "codeact")]
+                                    codeact,
+                                }
+                            }));
+                            Ok(())
+                        },
+                    )
+                    .await
             }
         }
     }
@@ -1236,6 +1323,23 @@ pub(super) fn resolve_tool<'a>(
     surface: &'a PreparedSurface,
     call: &ToolCallPart,
 ) -> Result<Option<ResolvedTool<'a>>, ()> {
+    if surface.is_gate(&call.tool_name) {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Gate {
+            tool_name: String,
+            args_json: String,
+        }
+        let proposal = decode::<Gate>(call.arguments.as_ref()).map_err(|_| ())?;
+        serde_json::from_str::<super::output::UniqueJson>(&proposal.args_json).map_err(|_| ())?;
+        let args: Value = serde_json::from_str(&proposal.args_json).map_err(|_| ())?;
+        if !args.is_object() {
+            return Err(());
+        }
+        return Ok(surface
+            .gated(&proposal.tool_name)
+            .map(|target| (target, Some(args), true)));
+    }
     if surface.control(&call.tool_name) == Some(Control::Call) {
         let forward = decode::<Forward>(call.arguments.as_ref()).map_err(|_| ())?;
         if forward.group.is_empty() || forward.name.is_empty() {
@@ -1249,4 +1353,11 @@ pub(super) fn resolve_tool<'a>(
             .direct(&call.tool_name)
             .map(|target| (target, json_arguments(call.arguments.as_ref()), false)))
     }
+}
+
+fn fact_digest(value: &impl serde::Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(value).expect("serializable call evidence"),
+    ))
 }

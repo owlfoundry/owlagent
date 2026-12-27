@@ -59,7 +59,73 @@ impl AcceptedOutput {
     }
 }
 
-type Accept = dyn Fn(OutputCandidate) -> BoxFuture<'static, Result<AcceptedOutput, SafeFailure>>
+/// Only the explicit hint and a closed category are visible to the model.
+#[derive(Debug)]
+pub struct Correction {
+    pub(crate) failure: Box<SafeFailure>,
+    category: &'static str,
+    hint: Option<String>,
+}
+impl Correction {
+    /// The caller authorizes the hint for disclosure to the serving model.
+    pub fn model_safe(hint: impl Into<String>) -> Self {
+        Self {
+            failure: Box::new(failure(
+                ErrorKind::OutputOrLimit,
+                "output_business_rule",
+                "The output did not satisfy a business rule.",
+            )),
+            category: "business_rule",
+            hint: Some(hint.into()),
+        }
+    }
+    pub(crate) fn prompt(&self) -> String {
+        serde_json::json!({"error": self.category, "hint": self.hint.as_deref().unwrap_or("Return one corrected answer matching the output contract.")}).to_string()
+    }
+}
+#[derive(Debug)]
+pub enum OutputIssue {
+    Correct(Correction),
+    Fatal(SafeFailure),
+}
+impl OutputIssue {
+    pub(crate) fn validation(error: SafeFailure) -> Self {
+        if error.kind != ErrorKind::OutputOrLimit
+            || error
+                .effect
+                .is_some_and(|effect| effect != owlagent_core::EffectDisposition::NotDispatched)
+            || !matches!(
+                error.retry_hint,
+                None | Some(owlagent_core::RetryHint::Retry)
+            )
+        {
+            return Self::Fatal(error);
+        }
+        let category = match error.code.as_str() {
+            "invalid_output_representation" => "invalid_representation",
+            "output_missing" => "missing_output",
+            _ => "schema_mismatch",
+        };
+        Self::Correct(Correction {
+            failure: Box::new(error),
+            category,
+            hint: None,
+        })
+    }
+    pub(crate) fn into_failure(self) -> SafeFailure {
+        match self {
+            Self::Correct(c) => *c.failure,
+            Self::Fatal(error) => error,
+        }
+    }
+}
+impl From<SafeFailure> for OutputIssue {
+    fn from(error: SafeFailure) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+type Accept = dyn Fn(OutputCandidate) -> BoxFuture<'static, Result<AcceptedOutput, OutputIssue>>
     + Send
     + Sync;
 
@@ -84,14 +150,16 @@ impl ErasedOutputContract {
     pub(crate) async fn accept(
         &self,
         candidate: Option<OutputCandidate>,
-    ) -> Result<AcceptedOutput, SafeFailure> {
-        let candidate = candidate.ok_or_else(|| {
-            failure(
-                ErrorKind::OutputOrLimit,
-                "output_missing",
-                "No output candidate was supplied.",
-            )
-        })?;
+    ) -> Result<AcceptedOutput, OutputIssue> {
+        let candidate = candidate
+            .ok_or_else(|| {
+                failure(
+                    ErrorKind::OutputOrLimit,
+                    "output_missing",
+                    "No output candidate was supplied.",
+                )
+            })
+            .map_err(OutputIssue::validation)?;
         let declared_tool = matches!((&self.schema, &candidate),
             (OutputSchema::Tools { declarations, .. }, OutputCandidate::Tool { name, arguments })
                 if arguments.is_object() && declarations.iter().any(|tool| tool.name() == name));
@@ -102,11 +170,11 @@ impl ErasedOutputContract {
                     | (OutputSchema::Json(_), OutputCandidate::Json(_))
             )
         {
-            return Err(failure(
+            return Err(OutputIssue::validation(failure(
                 ErrorKind::OutputOrLimit,
                 "output_representation_mismatch",
                 "The candidate does not match the output representation.",
-            ));
+            )));
         }
         (self.accept)(candidate).await
     }
@@ -163,6 +231,27 @@ impl<O: Any + Send + Sync> OutputContract<O> {
         schema: OutputSchema,
         decode: impl Fn(OutputCandidate) -> Result<O, SafeFailure> + Send + Sync + 'static,
         validate: impl for<'a> Fn(&'a O) -> BoxFuture<'a, Result<(), SafeFailure>>
+        + Send
+        + Sync
+        + 'static,
+        public_view: impl Fn(&O) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_issues(
+            schema,
+            move |candidate| decode(candidate).map_err(OutputIssue::validation),
+            move |value| {
+                let check = validate(value);
+                Box::pin(async move { check.await.map_err(OutputIssue::validation) })
+            },
+            public_view,
+        )
+    }
+
+    /// Register a decoder and validator that explicitly distinguish correction from failure.
+    pub fn with_issues(
+        schema: OutputSchema,
+        decode: impl Fn(OutputCandidate) -> Result<O, OutputIssue> + Send + Sync + 'static,
+        validate: impl for<'a> Fn(&'a O) -> BoxFuture<'a, Result<(), OutputIssue>>
         + Send
         + Sync
         + 'static,

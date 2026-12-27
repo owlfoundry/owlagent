@@ -305,19 +305,7 @@ impl CodeActCallbacks {
             scope.admit(&mut state, &(&name, &arguments))?;
             let directory = scope.surface.codeact();
             let control = scope.surface.control(&name);
-            if let Some(control) = control.filter(|control| *control != Control::Call) {
-                let budget = scope
-                    .bound
-                    .limits
-                    .result_bytes
-                    .min(scope.bound.limits.traffic_bytes - state.traffic - state.reserved);
-                let result = directory
-                    .directory
-                    .query(control, Some(&CallArguments::Json(arguments)), budget)
-                    .map_err(crate::tools::search::SearchError::failure);
-                return scope.result(&mut state, result);
-            }
-            let proxy = control == Some(Control::Call) && !directory.directory.is_empty();
+            let proxy = control.is_some() && !directory.directory.is_empty();
             if !(proxy || directory.direct.contains_key(&name)) {
                 return scope.result(&mut state, Err(fault("codeact_tool_unavailable")));
             }
@@ -669,6 +657,36 @@ impl RunDriver {
             request.finish(Err(closed()));
             return None;
         }
+        if let Err(error) = self.reserve_tool_calls(live, 1) {
+            request.finish(Err(error.clone()));
+            batch.stop(error);
+            return None;
+        }
+        if let Some(control) = scope
+            .surface
+            .control(&request.name)
+            .filter(|c| *c != Control::Call)
+        {
+            let budget = {
+                let admission = scope.state.lock().expect("CodeAct admission");
+                scope.bound.limits.result_bytes.min(
+                    scope.bound.limits.traffic_bytes - admission.traffic - admission.reserved
+                        + request.ticket.1,
+                )
+            };
+            let result = scope
+                .surface
+                .codeact()
+                .directory
+                .query(
+                    control,
+                    Some(&CallArguments::Json(request.arguments.clone())),
+                    budget,
+                )
+                .map_err(crate::tools::search::SearchError::failure);
+            request.finish(result);
+            return None;
+        }
         let call = ToolCallPart {
             key: scope.parent.call.clone(),
             provider_call_id: None,
@@ -713,15 +731,20 @@ impl RunDriver {
             Some(batch),
             &mut corrections,
             PumpPhase::Finish,
-            self.prepare_call(
-                &nested_live,
-                target,
-                &call,
-                arguments,
-                occurrence,
-                true,
-                #[cfg(feature = "otel")]
-                tool.as_ref(),
+            Box::pin(
+                live.chain
+                    .validate(&call.key, &target.identity, arguments, false, |args| {
+                        self.prepare_call(
+                            &nested_live,
+                            target,
+                            &call,
+                            args,
+                            occurrence,
+                            true,
+                            #[cfg(feature = "otel")]
+                            tool.as_ref(),
+                        )
+                    }),
             ),
         )
         .await;
@@ -742,7 +765,8 @@ impl RunDriver {
                     *execution = scope.lease.execution().cloned();
                 }
                 let original = invocation.authorize;
-                invocation.authorize = Box::new(move || scope.current() && original());
+                let guard = scope.clone();
+                invocation.authorize = Box::new(move || guard.current() && original());
                 if forwarded {
                     invocation.ordering = OrderingPolicy::BatchSequential;
                 }
@@ -751,8 +775,14 @@ impl RunDriver {
                     request.finish(Err(fault("codeact_json_limit")));
                     return None;
                 }
-                match Box::pin(self.admit_prepared(&nested_live, state, *invocation, Some(batch)))
-                    .await
+                match Box::pin(live.chain.around(
+                    crate::capability::ApprovedCall {
+                        call: call.key.clone(),
+                        target: target.identity.clone(),
+                    },
+                    |_| self.admit_prepared(&nested_live, state, *invocation, Some(batch)),
+                ))
+                .await
                 {
                     Ok(wait) => Some(Box::pin(async move {
                         let (_, evidence) = wait.await;
@@ -961,7 +991,6 @@ impl RunDriver {
             Err(error) => return Ok(PreparedCall::Reply(pipeline::failed_error(call, error))),
         };
         let approval = match target.permission {
-            PermissionMode::Ask => Some(ApprovalReason::Permission),
             PermissionMode::Review => {
                 // Review shares the driver's generation and accounting state. Fold active
                 // completions while it is borrowed, then resume admitting callbacks.
@@ -999,7 +1028,8 @@ impl RunDriver {
                 }
             }
             _ => None,
-        };
+        }
+        .or_else(|| pipeline::approval_floor(target, true));
         self.commit_completions(batch)?;
         let prepared = Box::pin(self.drive_batch(
             run.live(),

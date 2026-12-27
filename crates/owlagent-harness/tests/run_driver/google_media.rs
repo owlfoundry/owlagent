@@ -236,3 +236,93 @@ async fn google_media_references_leave_reply_media_and_followup_in_separate_wire
         json!({"role":"user","parts":[{"text":"ordinary follow-up"},{"text":"[image:img-1]"}]})
     );
 }
+
+fn structured_frame(google: bool, id: &str, answer: &str) -> String {
+    let frames = if google {
+        vec![
+            json!({"responseId":id,"candidates":[{"content":{"parts":[{"text":answer}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}),
+        ]
+    } else {
+        let item = json!({"type":"message","id":format!("item_{id}"),"role":"assistant","status":"completed","content":[{"type":"output_text","text":answer}]});
+        vec![
+            json!({"type":"response.created","response":{"id":id,"model":"test-model","status":"in_progress","output":[]}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":id,"status":"completed","output":[item],"usage":{"input_tokens":4,"output_tokens":2}}}),
+        ]
+    };
+    frames.into_iter().fold(String::new(), |mut data, frame| {
+        use std::fmt::Write;
+        write!(data, "data: {frame}\n\n").unwrap();
+        data
+    })
+}
+
+#[tokio::test]
+async fn completed_malformed_native_json_retries_once_on_generate_and_responses() {
+    use owlagent_model::adapters::{
+        StaticApiKey,
+        openai::{OpenAiResponses, ResponsesOptions},
+    };
+    for google in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (id, answer) in [("bad", "{"), ("good", r#"{"answer":42}"#)] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let request = http::request_body(&mut socket, None).await;
+                if id == "good" {
+                    assert!(request.to_string().contains("invalid_representation"));
+                }
+                let body = structured_frame(google, id, answer);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let model: Arc<dyn owlagent_model::Model> = if google {
+            Arc::new(google_model(&endpoint))
+        } else {
+            let mut profile = fixture_profile();
+            profile.capabilities.http = Support::Yes;
+            profile.route.origin.account = Some("fixture-account".into());
+            Arc::new(
+                OpenAiResponses::bind(
+                    profile,
+                    &format!("{endpoint}/responses"),
+                    ResponsesOptions::default(),
+                    &EndpointPolicy {
+                        allow_loopback_cleartext: true,
+                        private_network_access: PrivateNetworkAccess::AllowLocal,
+                        ..Default::default()
+                    },
+                    TransportLimits::default(),
+                    Arc::new(StaticApiKey::new("fixture-key").unwrap()),
+                )
+                .unwrap(),
+            )
+        };
+        let host = TestHost::new(model).with_local_network();
+        let agent = AgentBuilder::new("json-retry")
+            .output(OutputContract::new(
+                OutputSchema::Json(json!({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"],"additionalProperties":false})),
+                |candidate| match candidate { OutputCandidate::Json(value) => Ok(value), _ => panic!("expected JSON") },
+                |_| Ok(()), |_| None,
+            )).max_output_retries(1).unpriced().build().unwrap();
+        let result = agent.run(input()).host(host.bindings().0).await.unwrap();
+        assert_eq!(
+            result.outcome.disposition(),
+            &RunDisposition::Completed,
+            "google={google}"
+        );
+        assert_eq!(result.output, Some(json!({"answer":42})));
+        assert_eq!(result.usage.requests, 2);
+        server.await.unwrap();
+    }
+}

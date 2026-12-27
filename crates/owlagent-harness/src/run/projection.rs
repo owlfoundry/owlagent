@@ -71,118 +71,67 @@ pub struct InstructionBlock {
     pub retention: ContextRetention,
 }
 
-/// Retrieved or working material. All variants render as request-local data, regardless of origin.
+/// Data is inserted after correlated replies, before fresh input. Placement orders
+/// contributions without granting instruction authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ContextData {
-    WorkspaceOutline {
-        source: String,
-        revision: String,
-        text: String,
-        retention: ContextRetention,
-    },
-    FileContext {
-        source: String,
-        revision: String,
-        text: String,
-        retention: ContextRetention,
-    },
-    WorkingState {
-        version: String,
-        text: String,
-        retention: ContextRetention,
-    },
-    Handoff {
-        version: String,
-        text: String,
-        retention: ContextRetention,
-    },
-    Memory {
-        source: String,
-        revision: String,
-        text: String,
-        retention: ContextRetention,
-    },
-    Skill {
-        version: String,
-        text: String,
-        retention: ContextRetention,
-    },
+pub struct ContextBlock {
+    pub(crate) memory: Option<(crate::capability::memory::MemorySource, usize)>,
+    pub key: String,
+    pub kind: ContextGroup,
+    pub placement: i32,
+    pub retention: ContextRetention,
+    pub content: String,
 }
-
-impl ContextData {
-    fn render(&self) -> (ContextGroup, String, String, ContextRetention) {
-        match self {
-            Self::WorkspaceOutline {
-                source,
-                revision,
-                text,
-                retention,
-            }
-            | Self::FileContext {
-                source,
-                revision,
-                text,
-                retention,
-            }
-            | Self::Memory {
-                source,
-                revision,
-                text,
-                retention,
-            } => {
-                let (group, kind) = match self {
-                    Self::WorkspaceOutline { .. } => {
-                        (ContextGroup::EnvironmentContext, "Workspace outline")
-                    }
-                    Self::FileContext { .. } => (ContextGroup::EnvironmentContext, "File context"),
-                    _ => (ContextGroup::Memory, "Memory"),
-                };
-                let version = format!("{kind} {source:?} revision {revision:?}");
-                (
-                    group,
-                    version.clone(),
-                    format!("{version}:\n{text}"),
-                    *retention,
-                )
-            }
-            Self::WorkingState {
-                version,
-                text,
-                retention,
-            } => (
-                ContextGroup::RuntimeState,
-                format!("working:{version}"),
-                text.clone(),
-                *retention,
-            ),
-            Self::Handoff {
-                version,
-                text,
-                retention,
-            } => (
-                ContextGroup::RuntimeState,
-                format!("handoff:{version}"),
-                text.clone(),
-                *retention,
-            ),
-            Self::Skill {
-                version,
-                text,
-                retention,
-            } => (
-                ContextGroup::Skills,
-                version.clone(),
-                text.clone(),
-                *retention,
-            ),
+impl ContextBlock {
+    #[must_use]
+    pub fn new(
+        key: impl Into<String>,
+        kind: ContextGroup,
+        content: impl Into<String>,
+        retention: ContextRetention,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            memory: None,
+            kind,
+            placement: 0,
+            content: content.into(),
+            retention,
         }
+    }
+    #[must_use]
+    pub fn sourced(
+        kind: ContextGroup,
+        label: &str,
+        source: &str,
+        revision: &str,
+        text: &str,
+        retention: ContextRetention,
+    ) -> Self {
+        let version = format!("{label} {source:?} revision {revision:?}");
+        let content = format!("{version}:\n{text}");
+        Self::new(version, kind, content, retention)
+    }
+    pub(super) fn owned_by(mut self, owner: &crate::capability::CapabilityId) -> Self {
+        // Bind the projection sidecar to the owner, without modifying model-visible text.
+        self.key = serde_json::json!([owner.as_str(), self.key]).to_string();
+        self
+    }
+
+    fn render(&self) -> (ContextGroup, String, String, ContextRetention) {
+        (
+            self.kind,
+            self.key.clone(),
+            self.content.clone(),
+            self.retention,
+        )
     }
 }
 
 #[derive(Clone, Default)]
 pub struct ContextContribution {
     pub instructions: Vec<InstructionBlock>,
-    pub data: Vec<ContextData>,
+    pub data: Vec<ContextBlock>,
 }
 
 pub type CaptureRequestContext = dyn Fn(&RunIdentity, &super::StepFacts) -> Result<ContextContribution, SafeFailure>
@@ -258,10 +207,11 @@ pub(super) enum ProjectionMode<'a> {
     Resume(Option<&'a ProjectionSelection>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Snapshot {
+    pub(super) messages: crate::capability::MessageProjection,
     pub(super) instructions: Vec<(InstructionAuthority, InstructionBlock)>,
-    pub(super) data: Vec<ContextData>,
+    pub(super) data: Vec<ContextBlock>,
 }
 
 impl Snapshot {
@@ -300,7 +250,7 @@ impl Snapshot {
         mode: ProjectionMode<'_>,
     ) -> Result<RenderedProjection, SafeFailure> {
         let entries = self.ordered_instructions()?;
-        let rendered: Vec<_> = self.data.iter().map(ContextData::render).collect();
+        let rendered: Vec<_> = self.data.iter().map(ContextBlock::render).collect();
         let mut keep_instructions = vec![true; entries.len()];
         let mut keep_data = vec![true; rendered.len()];
         let source_digest = source_digest(&entries, &rendered)?;
@@ -341,7 +291,12 @@ impl Snapshot {
                 .clone_from(&binding.prompt_cache_key);
             options.settings.prompt_cache_retention = binding.prompt_cache_retention;
             if let Some(ContextBudget::Tokens { reserve_output, .. }) = &binding.budget {
-                options.settings.max_output_tokens = Some(*reserve_output);
+                options.settings.max_output_tokens = Some(
+                    options
+                        .settings
+                        .max_output_tokens
+                        .map_or(*reserve_output, |requested| requested.min(*reserve_output)),
+                );
             }
         }
         loop {

@@ -62,8 +62,20 @@ Transport loss, cancellation or timeout after possible dispatch leaves `UnknownE
 stronger evidence exists. Close ends local waits; the original execution owner reconciles
 remote work.
 
-Negotiate MCP 2026-07-28 using `server/discover` and per-request profile metadata. Use the
-Host-bound server and account identity and verify advertised operations before tool discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
+`McpProtocol::Current` negotiates MCP 2026-07-28 using `server/discover` and per-request profile
+metadata. A Host can instead select `LegacyInitialize` with 2025-11-25, 2025-06-18 or 2025-03-26.
+Verify the exact version and capabilities before `notifications/initialized`. Keep any HTTP session
+identifier on the original binding. Legacy results cannot start a modern `input_required`
+continuation. Protocol errors never trigger negotiation on a different profile.
+
+`McpOnError::Fail` propagates connection and discovery errors. `Skip` makes a source optional:
+on an availability failure close it and discard the entire catalog. Authority refusal, invalid
+negotiation, malformed catalogs, cancellation, required recovery and failed cleanup still fail.
+A clean peer EOF can signal unavailability. HTTP 401 or 403, a denied redirect, malformed JSON,
+a partial frame and an oversized frame remain failures regardless of content type.
+
+Use the Host-bound server and account identity and verify advertised operations before tool
+discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
 source, account and schema identity for the step. Refresh changed catalogs at a new preparation
 boundary. A revoked or replaced target fails the current dispatch.
 
@@ -79,9 +91,11 @@ Budget 64 characters for the full model name `<prefix>_<native>`. `ToolPrefix` h
 lowercase ASCII characters and starts with a letter. Use a stable digest alias for a long or
 invalid native name. Reject invalid prefixes and projected collisions before model work. Preserve
 upstream JSON Schema semantics with a non-strict provider declaration and local validation.
-Keep the server's top-level tool description in the Harness catalog. Provider declarations
-project the original `inputSchema` and currently omit the separate MCP description; they never
-merge it into the schema.
+Keep the server's top-level description separate from `inputSchema` in direct and grouped
+projections. A missing `_meta.ui.visibility` includes the model. An explicit value must be an
+array of `model` and `app` entries that includes `model`; hidden entries still count against
+catalog limits. The Host supplies the source's [definition authority](05-tools-permissions-and-deferred.md#definition-authority).
+Server metadata cannot raise it.
 
 Resolve the alias to the original unprefixed name and stable source. Apply
 [tool identity and permissions](05-tools-permissions-and-deferred.md) to the canonical
@@ -174,6 +188,11 @@ data, including its business keys. Keep `isError`; an all-hidden success remains
 empty content. Omit protocol `_meta`, non-content annotations and unknown extensions from model
 requests, retained results, public streams and telemetry.
 
+For assistant-visible images and audio, validate the MIME category and decode base64 into native
+inline byte content. The untrusted data envelope preserves each block's index into the ordered
+media list. [Object capture](12-memory-objects-and-media.md) can publish a reference to those
+bytes for authorized downstream tool fields. The model receives media subject to its serving profile.
+
 Enforce size and disclosure limits against the original result. Task settlement verifies the
 unaltered result fingerprint before projection. JSON-RPC faults reveal their safe code, not the
 remote error payload.
@@ -224,6 +243,8 @@ suspension or the lifetime of a display stream.
 `CodeActCapability` exposes `run_code`, `run_program` or both. The Host supplies a restricted
 `CodeActRuntime`. The sandbox has no ambient filesystem, network, subprocess, environment or
 credential access. It reaches Host services only through its admitted callback catalog.
+A layer's approval requirement applies to both runners even after a low-risk review. Missing or
+denied approval stops the runner before execution.
 
 ### Source and session identity
 
@@ -289,7 +310,8 @@ This enumerates the captured directory, not a way to load new tools. Resolve `(g
 arguments)` against that directory and check the real member's eligibility. Keep grouped
 members behind the proxy and enforce conservative sequential ordering for proxy dispatch.
 [Directory inspection](05-tools-permissions-and-deferred.md#discovery-and-forwarding) uses the
-same redacted definition view as the model batch. Callback pages fit both the configured result
+same redacted definition view as the model batch. Each description, list or discovery callback
+reserves a parent Run tool call before querying. Callback pages fit both the configured result
 limit and the invocation's remaining traffic allowance after argument and reservation charges.
 
 Before each attempt reserve callback count, bytes and concurrency and check the parent tool-call

@@ -4,7 +4,7 @@ use owlagent_core::BoxFuture;
 use owlagent_core::{ErrorKind, HistoryScope, LineageId, RunId, SafeFailure, ThreadId};
 use owlagent_harness::{
     AgentBuilder,
-    capability::{Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, StateCodec},
+    capability::{Binding, Capability, CapabilityId, CapabilityRequirements, StateCodec},
     run::{
         AgentContext, BindContext, EgressPolicy, ModelBinding, RunBindings, RunDisposition,
         RunIdentity,
@@ -24,8 +24,7 @@ impl Events {
     }
 }
 
-type BindHook =
-    dyn for<'a> Fn(BindContext<'a>) -> Result<CapabilityBinding, SafeFailure> + Send + Sync;
+type BindHook = dyn for<'a> Fn(BindContext<'a>) -> Result<Binding, SafeFailure> + Send + Sync;
 type EnterHook =
     dyn for<'a> Fn(AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> + Send + Sync;
 type ExitHook = dyn for<'a> Fn(AgentContext<'a>, &'a RunDisposition) -> BoxFuture<'a, Result<(), SafeFailure>>
@@ -62,7 +61,7 @@ impl Capability for TestCapability {
     fn id(&self) -> &CapabilityId {
         &self.id
     }
-    fn dependencies(&self) -> &[CapabilityId] {
+    fn requires(&self) -> &[CapabilityId] {
         &self.dependencies
     }
     fn requirements(&self) -> CapabilityRequirements {
@@ -72,13 +71,22 @@ impl Capability for TestCapability {
         self.codec.clone()
     }
 
-    fn bind(&self, cx: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, cx: BindContext<'_>) -> Result<Binding, SafeFailure> {
         self.events.push(format!("bind:{}", cx.owner().as_str()));
-        self.bind
+        let binding = self
+            .bind
             .as_ref()
-            .map_or_else(|| Ok(CapabilityBinding::default()), |hook| hook(cx))
+            .map_or_else(|| Ok(Binding::default()), |hook| hook(cx))?;
+        Ok(binding.with_hooks(self))
     }
-
+    fn ordering(&self) -> owlagent_harness::capability::Ordering {
+        owlagent_harness::capability::Ordering {
+            wrapped_by: self.dependencies.clone(),
+            ..Default::default()
+        }
+    }
+}
+impl owlagent_harness::capability::BoundCapability for TestCapability {
     fn on_run_enter<'a>(&'a self, cx: AgentContext<'a>) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.events.push(format!("enter:{}", cx.owner().as_str()));
         self.enter.as_ref().map_or_else(

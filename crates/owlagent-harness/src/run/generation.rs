@@ -447,6 +447,7 @@ impl RunDriver {
             .as_ref()
             .filter(|_| !continued)
             .map_or(admission, |traced| traced as &dyn GenerationAdmission);
+        let original = request.prepared.clone();
         let established = drain
             .drive(model.model.stream(request, admission, cancellation.clone()))
             .await;
@@ -488,6 +489,40 @@ impl RunDriver {
                     self.primary_work.evidence = error.evidence.as_deref().cloned();
                     self.primary_work.producer_settled =
                         error.cleanup_failure.is_none() && error.reuse.is_none();
+                }
+                if primary
+                    && drain.interruption.is_none()
+                    && error
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|e| e.binding == *binding)
+                    && !matches!(
+                        *expected.admission.lock().expect("generation gate state"),
+                        AdmissionState::Denied
+                    )
+                {
+                    use owlagent_model::{FallbackPolicy, RecoveryPolicy, SelfHealingPolicy};
+                    self.primary_work.proposal =
+                        if error.rejection == Some(owlagent_model::Rejection::Availability) {
+                            let routes = run
+                                .fallbacks
+                                .iter()
+                                .map(|m| m.profile.route.clone())
+                                .collect::<Vec<_>>();
+                            FallbackPolicy.propose(&*model.model, &original, &error, &routes)
+                        } else if matches!(
+                            reason,
+                            NewGenerationReason::Trim | NewGenerationReason::ExactRepair
+                        ) {
+                            None
+                        } else {
+                            SelfHealingPolicy.propose(
+                                &*model.model,
+                                &original,
+                                &error,
+                                std::slice::from_ref(&model.profile.route),
+                            )
+                        };
                 }
                 let had_evidence = error.evidence.is_some();
                 let evidence = error.evidence.as_deref();
@@ -704,7 +739,7 @@ impl RunDriver {
             recovery.lock().pending.suspension = None;
         }
         let suspended = matches!(outcome.disposition, StreamDisposition::Suspended(_));
-        let native_observed = !outcome.evidence.native_effects.is_empty();
+
         self.retain_evidence(
             &outcome.evidence,
             suspended || outcome.cleanup_failure.is_some(),
@@ -745,7 +780,8 @@ impl RunDriver {
                 if let Some(error) = drain.interruption {
                     return Err(error);
                 }
-                Ok(GenerationEnd::Complete(candidate, native_observed))
+                let unmatched = !native_matches(&candidate, &outcome.evidence, &original);
+                Ok(GenerationEnd::Complete(candidate, unmatched))
             }
             StreamDisposition::Interrupted {
                 failure, prefix, ..
@@ -1093,6 +1129,48 @@ impl<'a> Drain<'a> {
             .await
             .map_err(|_| self.interruption.clone().unwrap_or_else(drain_failure))
     }
+}
+
+fn native_matches(
+    candidate: &owlagent_model::ResponseCandidate,
+    evidence: &owlagent_model::GenerationEvidence,
+    request: &owlagent_model::PreparedModelRequest,
+) -> bool {
+    use owlagent_core::ResponsePart;
+    let origin = &request.profile().route.origin;
+    let mut effects = evidence.native_effects.iter();
+    let mut seen = std::collections::HashMap::new();
+    for part in &candidate.parts {
+        match part {
+            ResponsePart::NativeToolCall(call) => {
+                let offered = request.tools().iter().any(|tool| {
+                    matches!(tool,
+                    owlagent_model::ToolDefinition::Native { kind, .. } if *kind == call.kind)
+                });
+                let observed = effects.next().is_some_and(|effect| {
+                    effect.key == call.key
+                        && effect.kind == call.kind
+                        && effect.provider_call_id == call.provider_call_id
+                        && effect.result_observed
+                });
+                if call.origin != *origin
+                    || !offered
+                    || !observed
+                    || seen.insert(&call.key, &call.provider_call_id).is_some()
+                {
+                    return false;
+                }
+            }
+            ResponsePart::NativeToolResult(result)
+                if result.origin != *origin
+                    || seen.remove(&result.call_key) != Some(&result.provider_call_id) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    effects.next().is_none() && seen.is_empty()
 }
 
 #[cfg(test)]

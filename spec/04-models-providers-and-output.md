@@ -64,6 +64,14 @@ Driver recovery retains the selected route unless the Host authorizes a new rout
 
 ## ModelProfile and request projection
 
+Apply `ModelSettingsPatch` from the Agent, active capabilities in composition order and then
+`RunOverrides`. Host limits and profile support bound the result. This includes reasoning,
+thinking, parallel tool use, tool choice and maximum output tokens. Function declarations carry
+strictness and deferred loading. A deferred function needs an active `deferral` setting supported
+by the serving profile. A native tool also requires a Host grant for its kind. The driver
+matches native calls to offered kinds, serving origin, call keys, provider IDs and observed results
+before resolving effect evidence.
+
 Start with provider defaults and apply the explicit model profile. Endpoint restrictions and Host
 constraints can only narrow the result: intersect supported sets, take the smallest applicable
 limit and reject conflicts with required behavior before disclosure. Unknown support stays unknown
@@ -119,6 +127,13 @@ An adapter can remove schema annotations that carry no validation semantics.
 If the provider enforces only a subset of constraints, local validation still enforces the full contract.
 A representation that cannot express a required distinction fails before disclosure or dispatch.
 Unsupported tool choice cannot silently disable ordinary tools or broaden output acceptance.
+
+`RequestView` carries `InstructionBlock` values with their declared stability. Each attempt starts
+from that baseline. `AttemptProjection` exposes the selected `ModelProfile` and a request-only
+`ModelSettingsPatch`; output limits still intersect the Run ceiling and context reserve. Both
+projections can redact checked user text and omit a complete message prefix while preserving
+persistent instructions and call pairing. Fallback rebuilds from the baseline, not the failed
+route's projection. The canonical history stays unchanged.
 
 Request settings override permitted Model defaults. Explicit values remain distinct from absent values.
 Protected account, authorization, endpoint, and routing fields stay under their owning binding.
@@ -461,6 +476,9 @@ The Agent definition fixes one business output contract.
 A typed registration or a declarative schema supplies the value contract, decoder, and validation rules.
 The text convenience selects text explicitly. Reject conflicting or missing declarations at build.
 A per-Run override cannot replace the contract during recovery or continuation.
+`wrap_output` receives an `OutputDraft` with the candidate text, JSON or named output arguments.
+The terminal validator decodes the transformed candidate. `OutputIssue::Correct` uses the same
+correction budget as contract validation, including a rejection after the continuation returns.
 
 | Mode         | Provider-facing representation             | Local acceptance                                  |
 | ------------ | ------------------------------------------ | ------------------------------------------------- |
@@ -488,8 +506,10 @@ An interrupted stream or malformed protocol frame is not a candidate. Prompted o
 incremental text for the same logical answer.
 
 Run synchronous or asynchronous typed validators inside the loop before terminal selection.
-A correctable failure supplies a safe retry prompt within the correction limit. It never enters
-transport recovery.
+`OutputIssue::Correct` supplies a structured category and a safe retry prompt within the correction
+limit. Only an explicit `Correction::model_safe` hint discloses business guidance. Decoder messages,
+validator diagnostics and rejected values stay out of the prompt. `OutputIssue::Fatal` stops the
+Run. A completed `invalid_structured_output` follows the correction path, never transport recovery.
 
 `DeferredToolRequests` is a control outcome, excluded from business outputs and nested output alternatives.
 A parsed partial value, successful tool return, or provider stop marker alone cannot complete a Run.

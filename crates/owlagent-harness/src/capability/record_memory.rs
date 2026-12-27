@@ -3,7 +3,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
-use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use owlagent_storage::{
     StoreError,
@@ -15,16 +14,13 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
 
 use super::{
-    Capability, CapabilityBinding, CapabilityId, CapabilityRequirements, ResourceRequirement,
-    StateCodec,
+    Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement, StateCodec,
     memory::{
-        self, FrozenBlock, MemoryAccess, MemoryCodec, MemoryRuntime, MemoryStatus, store_error,
+        self, FrozenBlock, MemoryAccess, MemoryCodec, MemoryResult, MemoryRuntime, MemoryStatus,
+        store_error,
     },
 };
-use crate::{
-    run::{AgentContext, BindContext, StepFacts},
-    tools::{Toolset, registration::MemoryResult},
-};
+use crate::{run::BindContext, tools::Toolset};
 
 const RECALL_BYTES: usize = 8192;
 const RECALL_LIMIT: usize = 5;
@@ -78,7 +74,7 @@ impl Capability for RecordMemoryCapability {
         Some(Arc::new(MemoryCodec))
     }
 
-    fn bind(&self, context: BindContext<'_>) -> Result<CapabilityBinding, SafeFailure> {
+    fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
         let mounts = &context
             .input::<RecordMemoryMounts>()
             .ok_or_else(memory::binding_invalid)?
@@ -93,24 +89,70 @@ impl Capability for RecordMemoryCapability {
                 )
             }),
         )?;
-        Ok(CapabilityBinding::new(Arc::new(BoundRecords {
+        Ok(Binding::shared(Arc::new(BoundRecords {
             mounts: mounts.clone(),
             state,
-        })))
+        }))
+        .with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for RecordMemoryCapability {
+    fn context<'a>(
+        &'a self,
+        view: super::RunView<'a>,
+    ) -> super::HookFuture<'a, crate::run::ContextContribution> {
+        Box::pin(async move {
+            let bound = view.service::<Arc<BoundRecords>>().expect("bound memory");
+            Ok(bound
+                .state
+                .context(
+                    &view,
+                    super::memory::MemorySource::Record,
+                    |content| async move {
+                        let text: String = content
+                            .iter()
+                            .filter_map(|item| match item {
+                                owlagent_core::Content::Text(t) => Some(t.as_str()),
+                                _ => None,
+                            })
+                            .flat_map(|text| text.chars().chain(['\n']))
+                            .take(2000)
+                            .collect();
+                        bound.recall(&text).await
+                    },
+                )
+                .await)
+        })
+    }
+    fn checkpoint(
+        &self,
+        view: crate::capability::RunView<'_>,
+    ) -> Result<Option<crate::capability::Namespace>, SafeFailure> {
+        Ok(view
+            .peer::<Arc<BoundRecords>>(view.owner())
+            .map(|bound| bound.state.namespace()))
     }
 
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for RecordMemoryCapability {
+    fn id(&self) -> &'static str {
+        "RecordMemoryCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
-            Ok(vec![
-                context
-                    .scratch::<Arc<BoundRecords>>()
-                    .expect("bound record memory")
-                    .tools(),
-            ])
+            Ok(context
+                .service::<Arc<BoundRecords>>()
+                .expect("bound record memory")
+                .tools())
         })
     }
 }
@@ -198,10 +240,10 @@ impl BoundRecords {
             let mut declaration = memory::declaration(name, description, fields, op.read(), false);
             // A list can hold 100 records; keep pagination usable for long entries.
             declaration.max_result_bytes = 5 * 1024 * 1024;
-            tools.memory(declaration, move |args| {
+            tools.tool(memory::tool(declaration, move |args| {
                 let bound = bound.clone();
                 Box::pin(async move { bound.call(op, args).await })
-            })
+            }))
         })
     }
 

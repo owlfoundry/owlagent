@@ -42,6 +42,18 @@ pub enum ToolSource {
     Mcp(String),
 }
 
+/// Source of model-facing definitions; independent of permission to execute the target.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DefinitionAuthority {
+    None,
+    User,
+    #[default]
+    Operator,
+}
+
 /// Only trusted declarations and overrides may provide this metadata.
 #[derive(Clone, Debug)]
 #[expect(
@@ -52,6 +64,7 @@ pub enum ToolSource {
 pub struct ToolDeclaration {
     pub name: String,
     pub source: ToolSource,
+    pub authority: DefinitionAuthority,
     #[cfg(feature = "codeact")]
     pub codeact: crate::capability::codeact::CodeActToolPolicy,
     pub managed_id: Option<String>,
@@ -59,6 +72,11 @@ pub struct ToolDeclaration {
     pub version: String,
     pub schema: Value,
     pub description: Option<String>,
+    pub metadata: std::collections::BTreeMap<String, Value>,
+    pub return_schema: Option<Value>,
+    pub approval_required: bool,
+    pub strict: Strictness,
+    pub defer_loading: bool,
     pub presentation: ToolPresentation,
     pub permission: PermissionMode,
     pub review: Option<super::ReviewRule>,
@@ -80,6 +98,7 @@ impl ToolDeclaration {
         Self {
             name: name.into(),
             source: ToolSource::Native,
+            authority: DefinitionAuthority::Operator,
             #[cfg(feature = "codeact")]
             codeact: crate::capability::codeact::CodeActToolPolicy::Excluded,
             managed_id: None,
@@ -87,6 +106,11 @@ impl ToolDeclaration {
             version: String::new(),
             schema,
             description: None,
+            metadata: std::collections::BTreeMap::default(),
+            return_schema: None,
+            approval_required: false,
+            strict: Strictness::Auto,
+            defer_loading: false,
             presentation: ToolPresentation::default(),
             permission: PermissionMode::Inherit,
             review: None,
@@ -124,9 +148,9 @@ impl ToolDeclaration {
             strict: if matches!(self.source, ToolSource::Mcp(_)) {
                 Strictness::Off
             } else {
-                Strictness::Auto
+                self.strict
             },
-            defer_loading: false,
+            defer_loading: self.defer_loading,
         }
     }
 }
@@ -159,6 +183,48 @@ pub struct Tool<D = ()> {
 }
 
 impl<D: Any + Send + Sync> Tool<D> {
+    /// Freeze the adapter and its transport together; layers only receive presentation handles.
+    pub fn adapted(declaration: ToolDeclaration, adapter: impl super::ToolAdapter) -> Self {
+        let transport = adapter.transport();
+        let cap = declaration.max_result_bytes;
+        let validate = move |arguments, _: Option<DependencyValue>| {
+            let mut plan = adapter.validate(arguments)?;
+            if let Some(bind) = plan.bind.take() {
+                plan.bind = Some(Box::new(move |encoded| {
+                    let invoke = bind(encoded)?;
+                    Ok(Box::new(move |context| {
+                        Box::pin(async move {
+                            match invoke(context).await {
+                                ToolResult::Succeeded(Ok(content))
+                                    if crate::json_size::compact_content_bytes(&content, cap)
+                                        .is_none() =>
+                                {
+                                    ToolResult::Succeeded(Err(result_failure()))
+                                }
+                                result => result,
+                            }
+                        })
+                    }))
+                }));
+            }
+            Ok(plan)
+        };
+        Self {
+            erased: RegisteredTool {
+                schema_error: None,
+                fields: declaration.supports_object_refs,
+                declaration,
+                dependencies: None,
+                validate: Some(Arc::new(validate)),
+                defer_when: None,
+                external: None,
+                transport,
+                redact: Arc::new(|_| Value::Null),
+            },
+            marker: PhantomData,
+        }
+    }
+
     pub fn raw<A, R>(
         declaration: ToolDeclaration,
         decode: impl Fn(Value) -> Result<A, SafeFailure> + Send + Sync + 'static,
@@ -276,11 +342,10 @@ impl<D: Any + Send + Sync> Tool<D> {
                 declaration,
                 dependencies,
                 fields: fields.is_some(),
-                object_import: None,
-                implementation: Implementation::Local {
-                    validate: Arc::new(validate),
-                    defer_when: None,
-                },
+                validate: Some(Arc::new(validate)),
+                defer_when: None,
+                external: None,
+                transport: None,
                 redact: Arc::new(|_| Value::Null),
             },
             marker: PhantomData,
@@ -456,8 +521,8 @@ impl<D: Any + Send + Sync> Tool<D> {
         mut self,
         classify: impl Fn(&Value) -> DeferWhen + Send + Sync + 'static,
     ) -> Self {
-        if let Implementation::Local { defer_when, .. } = &mut self.erased.implementation {
-            *defer_when = Some(Arc::new(classify));
+        if self.erased.is_local() {
+            self.erased.defer_when = Some(Arc::new(classify));
         }
         self
     }
@@ -474,9 +539,11 @@ impl<D: Any + Send + Sync> Tool<D> {
                 schema_error: None,
                 declaration,
                 fields: false,
-                object_import: None,
                 dependencies: None,
-                implementation: Implementation::External { contract, delivery },
+                validate: None,
+                defer_when: None,
+                external: Some((contract, delivery)),
+                transport: None,
                 redact: Arc::new(|_| Value::Null),
             },
             marker: PhantomData,
@@ -493,6 +560,21 @@ struct EmptyArgs {}
 #[must_use]
 pub struct Toolset<D = ()>(pub(crate) Vec<RegisteredTool>, PhantomData<fn(D) -> D>);
 
+impl<D> Clone for Toolset<D> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), PhantomData)
+    }
+}
+
+impl<D> FromIterator<Tool<D>> for Toolset<D> {
+    fn from_iter<T: IntoIterator<Item = Tool<D>>>(tools: T) -> Self {
+        Self(
+            tools.into_iter().map(|tool| tool.erased).collect(),
+            PhantomData,
+        )
+    }
+}
+
 impl<D> Default for Toolset<D> {
     fn default() -> Self {
         Self(Vec::new(), PhantomData)
@@ -502,10 +584,6 @@ impl<D> Default for Toolset<D> {
 impl<D: Any + Send + Sync> Toolset<D> {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn from_registered(tools: Vec<RegisteredTool>) -> Self {
-        Self(tools, PhantomData)
     }
 
     pub fn erase(self) -> Toolset {
@@ -525,126 +603,6 @@ impl<D: Any + Send + Sync> Toolset<D> {
         R: IntoToolOutput + 'static,
     {
         self.tool(Tool::from_fn(name, description, invoke))
-    }
-
-    #[cfg(feature = "mcp")]
-    pub(crate) fn mcp(
-        mut self,
-        declaration: ToolDeclaration,
-        registration: Arc<crate::mcp::Registration>,
-    ) -> Self {
-        self.0.push(RegisteredTool {
-            schema_error: None,
-            fields: declaration.supports_object_refs,
-            declaration,
-            dependencies: None,
-            object_import: None,
-            implementation: Implementation::Mcp(registration),
-            redact: Arc::new(|_| Value::Null),
-        });
-        self
-    }
-
-    #[cfg(feature = "browser")]
-    pub(crate) fn browser(
-        mut self,
-        declaration: ToolDeclaration,
-        browser: crate::capability::browser::BrowserRegistration,
-    ) -> Self {
-        self.0.push(RegisteredTool {
-            schema_error: None,
-            declaration,
-            dependencies: None,
-            fields: false,
-            object_import: None,
-            implementation: Implementation::Browser(browser),
-            redact: Arc::new(crate::capability::browser::review_arguments),
-        });
-        self
-    }
-
-    pub(crate) fn memory(
-        mut self,
-        declaration: ToolDeclaration,
-        invoke: impl Fn(Value) -> BoxFuture<'static, Result<MemoryResult, SafeFailure>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        let invoke = Arc::new(invoke);
-        let schema = declaration.schema.clone();
-        let cap = declaration.max_result_bytes;
-        let validate = move |effective: Value, _: Option<DependencyValue>| {
-            let args = effective.as_object().ok_or_else(validation_failure)?;
-            let required = schema["required"]
-                .as_array()
-                .expect("memory argument schema");
-            if required
-                .iter()
-                .any(|key| !args.contains_key(key.as_str().expect("field name")))
-                || args.iter().any(|(key, value)| {
-                    match schema["properties"][key]["type"].as_str() {
-                        Some("string") => !value.is_string(),
-                        Some("integer") => value.as_u64().is_none(),
-                        Some("boolean") => !value.is_boolean(),
-                        _ => true,
-                    }
-                })
-            {
-                return Err(validation_failure());
-            }
-            let args = effective.clone();
-            let invoke = invoke.clone();
-            let bind = Box::new(move |_: &super::objects::EncodedObjects| {
-                Ok(Box::new(move |_| {
-                    Box::pin(async move {
-                        match invoke(args).await {
-                            Ok(mut result) => {
-                                if crate::json_size::compact_content_bytes(&result.content, cap)
-                                    .is_none()
-                                {
-                                    result.error = Some(result_failure());
-                                    result.content.clear();
-                                    if result
-                                        .evidence
-                                        .as_ref()
-                                        .is_some_and(|evidence| !evidence.own_write)
-                                    {
-                                        result.evidence = None;
-                                    }
-                                }
-                                ToolResult::Memory(result)
-                            }
-                            Err(error) => ToolResult::Memory(MemoryResult {
-                                content: Vec::new(),
-                                error: Some(error),
-                                evidence: None,
-                            }),
-                        }
-                    }) as BoxFuture<'static, ToolResult>
-                }) as Box<Invoke>)
-            });
-            Ok(ValidatedInvocation {
-                effective,
-                references: Vec::new(),
-                bind: Some(bind),
-                #[cfg(feature = "browser")]
-                browser: None,
-            })
-        };
-        self.0.push(RegisteredTool {
-            schema_error: None,
-            declaration,
-            dependencies: None,
-            fields: false,
-            object_import: None,
-            implementation: Implementation::Local {
-                validate: Arc::new(validate),
-                defer_when: None,
-            },
-            redact: Arc::new(|_| Value::Null),
-        });
-        self
     }
 
     pub fn tool(mut self, tool: Tool<D>) -> Self {
@@ -698,284 +656,34 @@ pub(crate) struct RegisteredTool {
     pub(crate) declaration: ToolDeclaration,
     pub(crate) dependencies: Option<TypeId>,
     pub(crate) fields: bool,
-    pub(crate) object_import: Option<crate::capability::objects::ObjectImport>,
-    implementation: Implementation,
+    validate: Option<Arc<Validate>>,
+    defer_when: Option<Arc<Classify>>,
+    external: Option<(ExternalContract, ExternalDelivery)>,
+    pub(super) transport: Option<super::ToolTransport>,
     pub(crate) redact: Arc<Redact>,
 }
 
 type Classify = dyn Fn(&Value) -> DeferWhen + Send + Sync;
 
-#[derive(Clone)]
-enum Implementation {
-    #[cfg(feature = "mcp")]
-    Mcp(Arc<crate::mcp::Registration>),
-    #[cfg(feature = "codeact")]
-    CodeAct(crate::capability::codeact::Registration),
-    #[cfg(feature = "browser")]
-    Browser(crate::capability::browser::BrowserRegistration),
-    Local {
-        validate: Arc<Validate>,
-        defer_when: Option<Arc<Classify>>,
-    },
-    #[cfg(feature = "realtime")]
-    LiveOverlay,
-    External {
-        contract: ExternalContract,
-        delivery: ExternalDelivery,
-    },
-    Accessibility {
-        facet: crate::environment::accessibility::Facet,
-        coordinates: crate::environment::desktop::CoordinateSpace,
-    },
-    Environment {
-        action: crate::environment::Action,
-        shell_review: Option<Arc<crate::environment::ShellReviewProjection>>,
-        coordinates: Option<crate::environment::desktop::CoordinateSpace>,
-    },
-}
-
 impl RegisteredTool {
-    #[cfg(feature = "realtime")]
-    pub(crate) fn live_overlay(declaration: ToolDeclaration) -> Self {
-        Self {
-            schema_error: None,
-            declaration,
-            dependencies: None,
-            fields: false,
-            object_import: None,
-            implementation: Implementation::LiveOverlay,
-            redact: Arc::new(|_| Value::Null),
-        }
-    }
-
-    #[cfg_attr(
-        not(feature = "realtime"),
-        expect(clippy::unused_self, reason = "disabled live adapter")
-    )]
-    pub(crate) fn is_live_overlay(&self) -> bool {
-        #[cfg(feature = "realtime")]
-        return matches!(self.implementation, Implementation::LiveOverlay);
-        #[cfg(not(feature = "realtime"))]
-        false
-    }
-
-    #[cfg(feature = "mcp")]
-    pub(crate) fn mcp(&self) -> Option<&Arc<crate::mcp::Registration>> {
-        match &self.implementation {
-            Implementation::Mcp(tool) => Some(tool),
-            _ => None,
-        }
-    }
-
-    #[cfg(feature = "codeact")]
-    pub(crate) fn codeact(
-        declaration: ToolDeclaration,
-        registration: crate::capability::codeact::Registration,
-    ) -> Self {
-        Self {
-            schema_error: None,
-            declaration,
-            dependencies: None,
-            fields: false,
-            object_import: None,
-            implementation: Implementation::CodeAct(registration),
-            redact: Arc::new(|_| Value::Null),
-        }
-    }
-
-    #[cfg(feature = "codeact")]
-    pub(crate) fn codeact_runner(&self) -> Option<&crate::capability::codeact::Registration> {
-        match &self.implementation {
-            Implementation::CodeAct(registration) => Some(registration),
-            _ => None,
-        }
-    }
-
-    #[cfg_attr(
-        not(feature = "mcp"),
-        expect(clippy::unused_self, reason = "feature-disabled hint is constant")
-    )]
-    pub(crate) fn risk_hint(&self) -> Option<super::Risk> {
-        #[cfg(feature = "mcp")]
-        {
-            self.mcp().and_then(|tool| tool.risk)
-        }
-        #[cfg(not(feature = "mcp"))]
-        {
-            None
-        }
-    }
-
-    #[cfg(feature = "codeact")]
-    pub(crate) fn codeact_eligible(&self) -> bool {
-        use crate::capability::codeact::CodeActToolPolicy;
-        self.declaration.codeact == CodeActToolPolicy::Inline
-            && !self.declaration.defer
-            && self.dependencies.is_none()
-            && !matches!(self.declaration.ordering, OrderingPolicy::Control)
-            && (matches!(
-                self.implementation,
-                Implementation::Local { .. }
-                    | Implementation::Environment { .. }
-                    | Implementation::Accessibility { .. }
-            ) || self.is_browser()
-                || self.is_live_overlay())
-    }
-
-    pub(crate) fn environment(
-        declaration: ToolDeclaration,
-        action: crate::environment::Action,
-        shell_review: Option<Arc<crate::environment::ShellReviewProjection>>,
-        redact: impl Fn(&Value) -> Value + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            schema_error: None,
-            declaration,
-            dependencies: None,
-            fields: false,
-            object_import: None,
-            implementation: Implementation::Environment {
-                action,
-                shell_review,
-                coordinates: None,
-            },
-            redact: Arc::new(redact),
-        }
-    }
-
-    #[cfg_attr(
-        not(feature = "browser"),
-        expect(
-            clippy::unused_self,
-            reason = "feature-disabled tool classification is constant"
-        )
-    )]
-    pub(crate) fn is_browser(&self) -> bool {
-        #[cfg(feature = "browser")]
-        {
-            self.browser().is_some()
-        }
-        #[cfg(not(feature = "browser"))]
-        {
-            false
-        }
-    }
-
-    #[cfg(feature = "browser")]
-    pub(crate) fn browser(&self) -> Option<&crate::capability::browser::BrowserRegistration> {
-        match &self.implementation {
-            Implementation::Browser(browser) => Some(browser),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn accessibility(
-        declaration: ToolDeclaration,
-        facet: crate::environment::accessibility::Facet,
-        coordinates: crate::environment::desktop::CoordinateSpace,
-    ) -> Self {
-        Self {
-            schema_error: None,
-            declaration,
-            dependencies: None,
-            fields: false,
-            object_import: None,
-            implementation: Implementation::Accessibility { facet, coordinates },
-            redact: Arc::new(|_| Value::Null),
-        }
-    }
-
-    pub(crate) fn accessibility_facet(&self) -> Option<crate::environment::accessibility::Facet> {
-        match self.implementation {
-            Implementation::Accessibility { facet, .. } => Some(facet),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn environment_action(&self) -> Option<crate::environment::Action> {
-        match self.implementation {
-            Implementation::Environment { action, .. } => Some(action),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn computer(
-        declaration: ToolDeclaration,
-        action: crate::environment::Action,
-        coordinates: crate::environment::desktop::CoordinateSpace,
-    ) -> Self {
-        let mut tool = Self::environment(declaration, action, None, |_| Value::Null);
-        tool.implementation = Implementation::Environment {
-            action,
-            shell_review: None,
-            coordinates: Some(coordinates),
-        };
-        tool
-    }
-
-    pub(crate) fn computer_coordinates(
-        &self,
-    ) -> Option<crate::environment::desktop::CoordinateSpace> {
-        match self.implementation {
-            Implementation::Accessibility { coordinates, .. } => Some(coordinates),
-            Implementation::Environment { coordinates, .. } => coordinates,
-            _ => None,
-        }
-    }
-
-    pub(crate) fn shell_review(&self) -> Option<&crate::environment::ShellReviewProjection> {
-        match &self.implementation {
-            Implementation::Environment { shell_review, .. } => shell_review.as_deref(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn is_local(&self) -> bool {
-        #[cfg(feature = "mcp")]
-        if self.mcp().is_some() {
-            return true;
-        }
-        #[cfg(feature = "codeact")]
-        if self.codeact_runner().is_some() {
-            return true;
-        }
-        if self.is_browser() || self.is_live_overlay() {
-            return true;
-        }
-        matches!(
-            self.implementation,
-            Implementation::Local { .. }
-                | Implementation::Environment { .. }
-                | Implementation::Accessibility { .. }
-        )
+        self.external.is_none()
     }
-
     pub(crate) fn validator(&self) -> Option<&Validate> {
-        match &self.implementation {
-            Implementation::Local { validate, .. } => Some(validate.as_ref()),
-            _ => None,
-        }
+        self.validate.as_deref()
     }
-
     pub(crate) fn classify(&self, requested: &Value) -> DeferWhen {
-        match &self.implementation {
-            Implementation::Local {
-                defer_when: Some(classify),
-                ..
-            } => classify(requested),
-            _ => DeferWhen::Continue,
-        }
+        self.defer_when
+            .as_ref()
+            .map_or(DeferWhen::Continue, |classify| classify(requested))
     }
-
     pub(crate) fn external_contract(&self) -> Option<(&ExternalContract, ExternalDelivery)> {
-        match &self.implementation {
-            Implementation::External { contract, delivery } => Some((contract, *delivery)),
-            _ => None,
-        }
+        self.external
+            .as_ref()
+            .map(|(contract, delivery)| (contract, *delivery))
     }
-
     pub(crate) fn is_embedded_local(&self) -> bool {
-        matches!(self.implementation, Implementation::Local { .. })
+        self.is_handler()
             && !matches!(self.declaration.source, ToolSource::Mcp(_))
             && !self.declaration.transferable
             && self.declaration.grant.is_none()
@@ -1020,7 +728,8 @@ impl RegisteredTool {
 type Invoke = dyn FnOnce(ToolCallContext) -> BoxFuture<'static, ToolResult> + Send;
 type Bind = dyn FnOnce(&super::objects::EncodedObjects) -> Result<Box<Invoke>, SafeFailure> + Send;
 
-pub(crate) struct ValidatedInvocation {
+/// Normalized arguments and their one-shot, still unauthorized handler.
+pub struct ValidatedInvocation {
     pub(crate) effective: Value,
     pub(crate) references: Vec<String>,
     pub(crate) bind: Option<Box<Bind>>,
@@ -1028,14 +737,8 @@ pub(crate) struct ValidatedInvocation {
     pub(crate) browser: Option<crate::capability::browser::BrowserInvocation>,
 }
 
-pub(crate) struct MemoryResult {
-    pub(crate) content: Vec<Content>,
-    pub(crate) error: Option<SafeFailure>,
-    pub(crate) evidence: Option<crate::capability::memory::MemoryEvidence>,
-}
-
 pub(crate) enum ToolResult {
-    Memory(MemoryResult),
+    Memory(crate::capability::memory::MemoryResult),
     #[cfg(feature = "browser")]
     Browser(crate::browser::BrowserOutput, usize),
     Succeeded(Result<Vec<Content>, SafeFailure>),
@@ -1067,7 +770,7 @@ pub(crate) fn validation_failure() -> SafeFailure {
     )
 }
 
-fn result_failure() -> SafeFailure {
+pub(crate) fn result_failure() -> SafeFailure {
     failure(
         ErrorKind::ToolOrExecution,
         "tool_result_projection_failed",

@@ -719,6 +719,14 @@ async fn required_cleanup_failure_takes_precedence_over_primary_recovery() {
             &self.0
         }
 
+        fn bind(
+            self: std::sync::Arc<Self>,
+            _: owlagent_harness::run::BindContext<'_>,
+        ) -> Result<owlagent_harness::capability::Binding, owlagent_core::SafeFailure> {
+            Ok(owlagent_harness::capability::Binding::default().with_hooks(self))
+        }
+    }
+    impl owlagent_harness::capability::BoundCapability for FailingCleanup {
         fn on_attempt_exit<'a>(
             &'a self,
             _: AgentContext<'a>,

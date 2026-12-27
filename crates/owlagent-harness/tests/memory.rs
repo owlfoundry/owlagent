@@ -16,7 +16,7 @@ use owlagent_harness::{
     },
     checkpoint::{CheckpointCandidate, CompactionReplacement, RestoreRequest},
     run::{
-        CompactionBinding, ContextBudget, ContextContribution, ContextData, ContextRetention,
+        CompactionBinding, ContextBlock, ContextBudget, ContextContribution, ContextRetention,
         RequestContext, RunDisposition,
     },
     testing::{TestExecution, TestHost},
@@ -152,11 +152,12 @@ fn trim_memory() -> RequestContext {
     RequestContext {
         capture: Some(Arc::new(|_, _| {
             Ok(ContextContribution {
-                data: vec![ContextData::WorkingState {
-                    version: "required".into(),
-                    text: "host-data".into(),
-                    retention: ContextRetention::Required,
-                }],
+                data: vec![ContextBlock::new(
+                    "working:required",
+                    owlagent_core::ContextGroup::RuntimeState,
+                    "host-data",
+                    ContextRetention::Required,
+                )],
                 ..Default::default()
             })
         })),

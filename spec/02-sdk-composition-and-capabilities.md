@@ -62,7 +62,7 @@ A Host that changes behavior creates a new definition and selects it at a new ad
 `Capability::id`. Admission still checks that the input is authorized for this Run.
 `with_object_store_export` binds the store and export catalog for `ObjectStoreCapability`.
 A capability declares access to the Agent dependency value with `CapabilityRequirements::agent_deps`.
-`Capability::dependencies()` separately declares ordering dependencies on other capabilities.
+`Capability::requires()` declares required peers. `ordering()` independently constrains wrapping order.
 
 | Definition owns                                      | Run binding supplies                                 |
 | ---------------------------------------------------- | ---------------------------------------------------- |
@@ -108,10 +108,17 @@ An explicit instance identity distinguishes repeated configurations of the same 
 An ID identifies its owner across binding and continuation; changing a description leaves it intact.
 Reusing an ID for an unrelated meaning requires explicit state compatibility handling.
 
-The builder expands contributions in declaration order and verifies unique identities and all
-required dependencies. Resolve a stable topological order: among contributions whose predecessors
-are satisfied, choose the earliest declaration. Missing dependencies, duplicate expansion, cycles
-or contradictory order constraints fail construction.
+The builder checks each required identity for existence, uniqueness and self-reference. A required
+peer grants access to its exported services, even when that peer is an inner wrapper. It adds no
+ordering edge. `Position` orders `Outer`, `Normal` and `Inner` bands. `wraps` and `wrapped_by`
+add edges between present owners. A stable topological sort breaks ties by declaration order;
+contradictions and cycles fail construction.
+
+`Capability` supplies static identity, binding requirements, state codec, settings and cost policy.
+`bind` receives the staged `BindContext` and returns one `Binding` per Run. Its `BoundCapability`
+owns the hooks, `Services` holds typed exports and `post_run` supplies an independent participant.
+The definition may reuse immutable code or construct a new bound implementation. `Hooks` adapts
+individual wrapper functions. All bindings finish before entry or peer lookup.
 
 A capability can provide several Toolsets or share a declared collaborator with another capability.
 Wrapping a Toolset for discovery retains its owning capability and Run binding.
@@ -234,6 +241,38 @@ An exit receives the actual disposition, including cancellation and preemption.
 It cannot change a known dispatch into non-execution or reopen a settled scope.
 
 ### Transformations and observations
+
+The six wrappers nest in resolved order at Run, step, model request, argument validation,
+approved execution and output validation. `Call` carries the scoped `RunView`, a phase-specific
+input and a consuming `Next`. Polling the innermost continuation hands the proposal to the
+driver. Returning before handoff short-circuits the operation. Dropping the waiter after handoff
+stops observation; the driver still settles the operation and unwinds entered owners. A completion
+reports success or failure without transferring a permit, receipt or mutable driver reference.
+An explicit error after `proceed` rejects argument or output validation. For scopes that already
+handed off dispatch or settlement, retain the evidence and report the error as a cleanup issue.
+
+`RunView` shares a read-only history snapshot across wrappers, toolsets, layers, context,
+projection, observations and checkpoints. `StepSummary` records the step ordinal, latest input
+source, last reported input tokens and model context window. `peer` exposes the current owner and
+its declared dependencies. Resource access follows binding requirements. `RunFact` covers step
+boundaries, history replacement, the frozen surface, and correlated tool calls and replies with
+argument and content digests. A correction has no return disposition.
+
+`BoundToolset::prepare` supplies registrations. `BoundCapability::context` supplies instructions
+and ordered `ContextBlock` data, including file and record memory. Delivery evidence follows
+selection and response acceptance. `wrap_step` surrounds the ordinary step; observations report
+its boundaries. `emit` and `propose` deliver owner-attributed messages to the configured sink.
+The [driver](03-run-driver-steering-and-recovery.md) processes enabled actions independently.
+
+`stage` and `checkpoint` contribute owner namespaces to a detached snapshot. Validate ownership,
+version, codec and references at every step boundary and before Run exit, including recovery,
+failure and cancellation. Draining messages leaves staged state intact. A failed exit snapshot
+records a cleanup issue for its owner and preserves the last valid published cut.
+
+On a fresh decision, `process_history` sees edits staged by earlier owners. `HistoryPatch` checks
+the expected user text at each message, part and content index. One `PrefixFold` may replace a
+settled prefix through [atomic compaction](07-checkpoints-context-and-compaction.md). Validate the
+complete candidate before publishing it. Request and attempt projections remain ephemeral.
 
 Validate a transformed input before use. Every replacement candidate, including a short circuit,
 passes the output decoder, validators, correlation, state and pending-work checks before acceptance.

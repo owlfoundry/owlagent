@@ -1,4 +1,3 @@
-use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7,10 +6,7 @@ use super::{
     ExternalContract, ExternalDelivery, ExternalResult, ToolDeclaration, ToolSource, Toolset,
     registration::validation_failure,
 };
-use crate::{
-    capability::{Capability, CapabilityId},
-    run::{AgentContext, StepFacts},
-};
+use crate::capability::{Capability, CapabilityId};
 
 /// Exposes `ask_user_question` and, by default, `ask_user_question_async`.
 /// The Host submits a structured reply as [`ExternalResult::Answer`].
@@ -47,11 +43,29 @@ impl Capability for UserInteractionCapability {
         &self.id
     }
 
-    fn prepare_tools<'a>(
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for UserInteractionCapability {
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for UserInteractionCapability {
+    fn id(&self) -> &'static str {
+        "UserInteractionCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        _: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         let mut tools = Toolset::default().external(
             declaration(
                 "ask_user_question",
@@ -70,7 +84,7 @@ impl Capability for UserInteractionCapability {
                 ExternalDelivery::Asynchronous,
             );
         }
-        Box::pin(std::future::ready(Ok(vec![tools])))
+        Box::pin(std::future::ready(Ok(tools)))
     }
 }
 

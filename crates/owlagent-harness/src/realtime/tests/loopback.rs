@@ -14,6 +14,7 @@ use owlagent_core::{
 use owlagent_model::{
     CancellationToken, ModelCapabilities, ModelProfile, ModelRoute, NewGenerationReason, Support,
     adapters::{EndpointPolicy, StaticApiKey, TransportLimits, openai::realtime::OpenAiRealtime},
+    realtime::{RealtimeConfig, RealtimeModel, RealtimeSession},
     testing::{ScriptedModel, Step},
 };
 use serde_json::{Value, json};
@@ -40,7 +41,7 @@ use crate::{
     run::{
         AgentContext, AttemptFacts, ContextContribution, InstructionBlock, ModelRequestFacts,
         ModelResponseFacts, RunBindings, RunDisposition, RunEvent, RunIdentity, RunInput,
-        RunResult, RunUse, StepFacts,
+        RunResult, RunUse,
     },
     testing::{TestExecution, TestHost},
     tools::{
@@ -112,7 +113,32 @@ fn live_script(
     (host, cancellation, session, script)
 }
 
-fn realtime_model(listener: &TcpListener) -> (Arc<OpenAiRealtime>, ModelProfile) {
+// These fixtures accept one socket. Peer loss must settle this session, not retry a
+// listener that is no longer accepting connections. Adapter tests own reconnect behavior.
+struct SingleConnection(OpenAiRealtime);
+
+impl RealtimeModel for SingleConnection {
+    fn profile(&self) -> &ModelProfile {
+        self.0.profile()
+    }
+    fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
+        self.0.private_network_access()
+    }
+    fn permits_egress(&self, hosts: &[&str]) -> bool {
+        RealtimeModel::permits_egress(&self.0, hosts)
+    }
+    fn connect(
+        &self,
+        mut config: RealtimeConfig,
+        admission: Arc<dyn owlagent_model::GenerationAdmission>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<RealtimeSession, SafeFailure>> {
+        config.reconnect.max_per_drop = 0;
+        RealtimeModel::connect(&self.0, config, admission, cancel)
+    }
+}
+
+fn realtime_model(listener: &TcpListener) -> (Arc<dyn RealtimeModel>, ModelProfile) {
     let profile = ModelProfile {
         route: ModelRoute {
             model_id: "live-fixture".into(),
@@ -152,7 +178,7 @@ fn realtime_model(listener: &TcpListener) -> (Arc<OpenAiRealtime>, ModelProfile)
         Arc::new(StaticApiKey::new("fixture-key").unwrap()),
     )
     .unwrap();
-    (Arc::new(model), profile)
+    (Arc::new(SingleConnection(model)), profile)
 }
 
 #[tokio::test]
@@ -232,6 +258,8 @@ async fn setup(listener: &TcpListener) -> (Peer, String) {
 
 async fn handshake(listener: &TcpListener) -> (Peer, Value) {
     let (socket, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    // Deliver consecutive scripted frames without waiting for a delayed TCP ACK.
+    socket.set_nodelay(true).unwrap();
     let mut peer = timeout(LIMIT, accept_async(socket)).await.unwrap().unwrap();
     let config = receive(&mut peer, "session.update").await;
     emit(&mut peer, json!({"type":"session.created","session":{"audio":{"input":{"turn_detection":{"type":"server_vad"}}}}})).await;
@@ -621,7 +649,10 @@ async fn peer_eof_fences_a_waiting_input_before_its_permit() {
     live.propose("waiting", &click()).await;
     finish_named(&mut live.peer, "waiting").await;
     reached(&live.native.before_step).await;
-    drop(live.peer);
+    // Send an orderly EOF while retaining the read half.
+    tokio::io::AsyncWriteExt::shutdown(live.peer.get_mut())
+        .await
+        .unwrap();
     assert_eq!(
         timeout(LIMIT, overlays.changed())
             .await
@@ -1077,7 +1108,7 @@ async fn accessibility_review_redacts_exact_operands_and_readback_requires_curre
                 .into(),
             })
         },
-        |bindings, _| bindings.with_tool_reviewer(crate::tools::ToolReviewer::default()),
+        |bindings, _| bindings.with_model_reviewer(crate::tools::ModelToolReviewer::default()),
         (0..4).map(low_risk).collect(),
     )
     .await;
@@ -1307,26 +1338,25 @@ impl Capability for RoundHooks {
         &self.id
     }
 
-    fn prepare_tools<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        step: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
-        Box::pin(async {
-            assert_eq!(self.events.lock().unwrap().last(), Some(&"step enter"));
-            Ok(if step.ordinal == 0 {
-                vec![Toolset::default().tool(write_tool(self.invoked.clone()))]
-            } else {
-                Vec::new()
-            })
-        })
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for RoundHooks {
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
     }
 
-    fn prepare_context<'a>(
+    fn context<'a>(
         &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<ContextContribution, SafeFailure>> {
+        _: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, ContextContribution> {
         Box::pin(async {
             Ok(ContextContribution {
                 instructions: vec![InstructionBlock {
@@ -1345,19 +1375,16 @@ impl Capability for RoundHooks {
         })
     }
 
-    fn on_step_enter<'a>(
+    fn observe<'a>(
         &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.record("step enter")
-    }
-    fn on_step_exit<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.record("step exit")
+        _: crate::capability::RunView<'a>,
+        fact: &'a crate::capability::RunFact,
+    ) -> crate::capability::HookFuture<'a, ()> {
+        match fact {
+            crate::capability::RunFact::StepStarted(_) => self.record("step enter"),
+            crate::capability::RunFact::StepFinished(_) => self.record("step exit"),
+            _ => Box::pin(async { Ok(()) }),
+        }
     }
     fn on_attempt_enter<'a>(
         &'a self,
@@ -1396,6 +1423,24 @@ impl Capability for RoundHooks {
                 ));
             }
             Ok(())
+        })
+    }
+}
+impl crate::tools::BoundToolset for RoundHooks {
+    fn id(&self) -> &'static str {
+        "RoundHooks"
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
+        Box::pin(async move {
+            assert_eq!(self.events.lock().unwrap().last(), Some(&"step enter"));
+            Ok(if context.summary().step == 0 {
+                Toolset::default().tool(write_tool(self.invoked.clone()))
+            } else {
+                Toolset::default()
+            })
         })
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use owlagent_core::{Content, ErrorKind, ResponsePart, RetryHint, SafeFailure};
+use owlagent_core::{Content, ErrorKind, ResponsePart, SafeFailure};
 use owlagent_model::OutputRequirement;
 use serde::{
     Deserialize, Deserializer,
@@ -11,8 +11,6 @@ use crate::{
     composition::{AgentDefinition, JsonProjection, OutputCandidate, OutputSchema},
     failure,
 };
-
-pub(super) const CORRECTION_PROMPT: &str = "The previous answer did not satisfy the output contract. Return a corrected answer in the required format.";
 
 pub(super) fn requirements(
     definition: &AgentDefinition,
@@ -95,14 +93,6 @@ pub(super) fn candidate(
     }
 }
 
-pub(super) fn correctable(error: &SafeFailure) -> bool {
-    error.kind == ErrorKind::OutputOrLimit
-        && error
-            .effect
-            .is_none_or(|effect| effect == owlagent_core::EffectDisposition::NotDispatched)
-        && matches!(error.retry_hint, None | Some(RetryHint::Retry))
-}
-
 pub(super) fn malformed_native_json() -> SafeFailure {
     failure(
         ErrorKind::OutputOrLimit,
@@ -122,7 +112,7 @@ fn invalid_output() -> SafeFailure {
 // Value's default decoder silently retains the last occurrence of a repeated object field.
 // Check uniqueness separately from parsing the candidate so it uses the same numeric
 // representation as native JSON, including if the host enables additional serde_json features.
-struct UniqueJson;
+pub(super) struct UniqueJson;
 
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

@@ -231,15 +231,58 @@ impl RunDriver {
         if scope.summarized || scope.lossy_consumed {
             return Err(error("context_recovery_exhausted"));
         }
-        self.compact(run, timeout, Some(scope)).await?;
+        self.compact(run, Some(timeout), Some(scope)).await?;
         self.steering.phase(crate::steering::Phase::BetweenSteps);
         Ok(NewGenerationReason::Recovery)
+    }
+
+    pub(super) async fn fold_prefix(
+        &mut self,
+        run: &mut EnteredRun,
+        fold: crate::capability::PrefixFold,
+    ) -> Result<(), SafeFailure> {
+        if self.history_evidence.is_some()
+            || self.deferred.is_some()
+            || !self.settled_compaction_usage()
+        {
+            return Err(error("context_compaction_unsettled"));
+        }
+        let (state, incorporated) =
+            self.cut_state(run.live(), run.state(), Frontier::Interrupted)?;
+        let mut patch = capture_prefix(
+            &state,
+            &incorporated,
+            &state.history.messages,
+            Some(fold.message_count),
+        )
+        .ok_or_else(|| state_failure("invalid_history_patch"))?;
+        patch.replacement.summary = fold.summary;
+        self.install_fold(run, patch).await
+    }
+
+    async fn install_fold(
+        &mut self,
+        run: &mut EnteredRun,
+        mut patch: CompactionPatch,
+    ) -> Result<(), SafeFailure> {
+        patch
+            .replacement
+            .input_sources
+            .clone_from(&patch.dependencies.inputs);
+        patch
+            .replacement
+            .response_sources
+            .clone_from(&patch.dependencies.responses);
+        match self.apply_patch(run, &patch, None).await? {
+            PatchDisposition::Applied(_) => Ok(()),
+            _ => Err(error("context_compaction_not_applied")),
+        }
     }
 
     pub(super) async fn compact(
         &mut self,
         run: &mut EnteredRun,
-        timeout: Duration,
+        timeout: Option<Duration>,
         mut recovery: Option<RecoveryScope>,
     ) -> Result<(), SafeFailure> {
         #[cfg(feature = "otel")]
@@ -263,31 +306,26 @@ impl RunDriver {
         let (state, incorporated) = self.cut_state(live, run.state(), Frontier::Interrupted)?;
         let projected = recovery::projected(&state.history);
         let messages = &projected.as_ref().unwrap_or(&state.history).messages;
-        let mut proposal = capture_prefix(&state, &incorporated, messages)
-            .ok_or_else(|| error("context_compaction_no_prefix"))?;
-        let (execution, dependencies) = live.execution.ordering.as_deref().map_or_else(
-            || (state.execution.clone(), Vec::new()),
-            |ordering| {
-                let (_, live_execution, dependencies) = ordering.versioned_snapshot();
-                (
-                    merge_execution(live_execution, &state.execution),
-                    dependencies,
-                )
-            },
-        );
-        if !execution
-            .catalog_blockers(
-                &proposal.scope,
-                &proposal.dependencies.responses,
-                &dependencies,
-            )
-            .is_empty()
-        {
-            return Err(error("context_compaction_runner_busy"));
-        }
-        if !(live.authority)(&live.identity, RunUse::CompactionSummary(&proposal)) {
-            return Err(error("context_summary_denied"));
-        }
+        let Some(mut proposal) = capture_prefix(&state, &incorporated, messages, None) else {
+            return if timeout.is_none() {
+                Ok(())
+            } else {
+                Err(error("context_compaction_no_prefix"))
+            };
+        };
+        let Some(timeout) = timeout else {
+            // Without a Host summary binding, compact locally. No additional provider admission.
+            let text = summary_text(
+                &messages[..proposal.prefix_count],
+                &proposal.replacement.replay,
+            );
+            if text.is_empty() {
+                return Ok(());
+            }
+            proposal.replacement.summary = text.chars().take(2048).collect();
+            return self.install_fold(run, proposal).await;
+        };
+        authorize_summary(live, &state.execution, &proposal)?;
         let prefix = &messages[..proposal.prefix_count];
         let text = summary_text(prefix, &proposal.replacement.replay);
         let text_size = text.len();
@@ -518,10 +556,39 @@ pub(crate) fn ensure_recovery_request(history: &mut CanonicalHistory) {
     }
 }
 
+fn authorize_summary(
+    live: &LiveRun,
+    execution: &ExecutionState,
+    proposal: &CompactionPatch,
+) -> Result<(), SafeFailure> {
+    let (execution, dependencies) = live.execution.ordering.as_deref().map_or_else(
+        || (execution.clone(), Vec::new()),
+        |ordering| {
+            let (_, live_execution, dependencies) = ordering.versioned_snapshot();
+            (merge_execution(live_execution, execution), dependencies)
+        },
+    );
+    if !execution
+        .catalog_blockers(
+            &proposal.scope,
+            &proposal.dependencies.responses,
+            &dependencies,
+        )
+        .is_empty()
+    {
+        return Err(error("context_compaction_runner_busy"));
+    }
+    if !(live.authority)(&live.identity, RunUse::CompactionSummary(proposal)) {
+        return Err(error("context_summary_denied"));
+    }
+    Ok(())
+}
+
 fn capture_prefix(
     state: &HarnessState,
     incorporated: &[InputKey],
     projected: &[Message],
+    exact: Option<usize>,
 ) -> Option<CompactionPatch> {
     let (end, semantic) = protected_suffix(projected);
     let replay: BTreeSet<_> = semantic
@@ -533,25 +600,28 @@ fn capture_prefix(
         })
         .collect();
     let patch_id = uuid::Uuid::new_v4().to_string();
-    (1..=end).rev().find_map(|count| {
-        compaction::capture(
-            state,
-            incorporated,
-            patch_id.clone(),
-            count,
-            CompactionReplacement {
-                summary: "Pending summary".into(),
-                input_sources: BTreeSet::new(),
-                response_sources: BTreeSet::new(),
-                replay: if semantic.is_some_and(|index| index < count) {
-                    replay.clone()
-                } else {
-                    BTreeSet::new()
+    (1..=end)
+        .rev()
+        .filter(|&n| exact.is_none_or(|count| n == count))
+        .find_map(|count| {
+            compaction::capture(
+                state,
+                incorporated,
+                patch_id.clone(),
+                count,
+                CompactionReplacement {
+                    summary: "Pending summary".into(),
+                    input_sources: BTreeSet::new(),
+                    response_sources: BTreeSet::new(),
+                    replay: if semantic.is_some_and(|index| index < count) {
+                        replay.clone()
+                    } else {
+                        BTreeSet::new()
+                    },
                 },
-            },
-        )
-        .ok()
-    })
+            )
+            .ok()
+        })
 }
 
 fn protected_suffix(messages: &[Message]) -> (usize, Option<usize>) {

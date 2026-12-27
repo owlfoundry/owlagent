@@ -16,9 +16,9 @@ use crate::{
     testing::{BlobFault, CutFault, ExecutionEvent, GateFault, TestExecution, TestHost},
     tools::{
         ApprovalDecision, DeferredFeedback, DeferredToolEntry, DeferredToolResume,
-        ExecutionControl, ExecutionObligation, ExecutionStatus, PermissionMode, ReplayEligibility,
-        RetainedResult, ReviewAction, ReviewPolicy, ToolExecutionRuntime, ToolPermissions,
-        ToolReviewer,
+        ExecutionControl, ExecutionObligation, ExecutionStatus, ModelToolReviewer, PermissionMode,
+        ReplayEligibility, RetainedResult, ReviewAction, ReviewPolicy, ToolExecutionRuntime,
+        ToolPermissions,
     },
 };
 
@@ -154,7 +154,7 @@ async fn shell_review_without_a_safe_projection_uses_the_failure_policy() {
         let (bindings, _) = host
             .checkpoint_bindings()
             .0
-            .with_tool_reviewer(ToolReviewer::default())
+            .with_model_reviewer(ModelToolReviewer::default())
             .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
         let runner = builder()
             .capability_arc(Arc::new(EnvironmentCapability::default()))
@@ -226,7 +226,7 @@ async fn review_assesses_host_shell_projection_and_redacted_structured_file_argu
     let (bindings, _) = host
         .checkpoint_bindings()
         .0
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let runner = builder()
         .capability_arc(Arc::new(
@@ -316,7 +316,7 @@ async fn review_cannot_redirect_to_new_incarnation() {
     let (bindings, controller) = host
         .checkpoint_bindings()
         .0
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .bind_mounts(MountCatalog::new([provider.mount("work")], None).unwrap());
     let agent = agent(PermissionMode::Review);
     let (result, ()) = tokio::join!(Box::pin(agent.run(input()).host(bindings)), async {
@@ -736,6 +736,14 @@ impl Capability for EnterEnvironment {
             ..CapabilityRequirements::default()
         }
     }
+    fn bind(
+        self: std::sync::Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> std::result::Result<crate::capability::Binding, owlagent_core::SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self))
+    }
+}
+impl crate::capability::BoundCapability for EnterEnvironment {
     fn on_run_enter<'a>(
         &'a self,
         ctx: AgentContext<'a>,
