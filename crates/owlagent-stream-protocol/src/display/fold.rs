@@ -29,6 +29,7 @@ pub(super) struct Plan {
     pub omit_evidence: bool,
     creations: u64,
     clear_hidden_tails: bool,
+    step_scope: Option<RequestScope>,
     settle_child: Option<String>,
     // Exclude closed text/args from active work without treating TOOL_CALL_END as a reply.
 }
@@ -60,6 +61,7 @@ impl DisplayFold {
     }
 
     pub(super) fn commit_plan(&mut self, plan: &Plan) {
+        self.invalidate_pages(&plan.patch);
         self.items.commit(&plan.patch);
         for change in &plan.patch.changes {
             let id = match change {
@@ -72,10 +74,17 @@ impl DisplayFold {
         }
         if let Some((key, item)) = &plan.binding {
             self.calls.insert(key.clone(), item.clone());
+            self.calls.commit();
             self.inverse_calls.insert(item.clone(), key.clone());
         }
         if let Some((scope, tail)) = &plan.tail {
             self.tails.insert(scope.clone(), tail.clone());
+        }
+        // An overlapping step can still revise this owner's request tail.
+        if let Some(scope) = &plan.step_scope
+            && !self.grammar.has_open_step(scope.0.as_deref())
+        {
+            self.tails.remove(scope);
         }
         if plan.clear_hidden_tails {
             self.tails
@@ -388,6 +397,12 @@ impl Frame<'_> {
                 );
             }
             Event::MessagesSnapshot { messages, .. } => self.replace_messages(plan, messages)?,
+            Event::StepFinished { .. } => {
+                plan.step_scope = Some((
+                    self.event.owner().map(str::to_owned),
+                    self.correlation.request.clone(),
+                ));
+            }
             Event::RunFinished { outcome, .. } => {
                 let finish = DisplayFinish::from_outcome(outcome.as_ref());
                 self.settle(plan, None, |item| {

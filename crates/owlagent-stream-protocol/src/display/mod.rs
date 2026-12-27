@@ -7,6 +7,7 @@
 mod citations;
 mod fold;
 mod interactions;
+mod paging;
 mod patch;
 mod snapshot;
 
@@ -19,6 +20,7 @@ use owlagent_core::{RunId, ThreadId};
 use serde::{Deserialize, Serialize};
 
 pub use interactions::{InteractionPrompt, PendingInteraction, PendingInteractions};
+pub use paging::{DISPLAY_PAGE_ITEMS, PagedDisplaySnapshot, SealedDisplayPage};
 pub use patch::{
     FIELD_CHARS, Item, ItemChange, ItemFields, ItemId, ItemKind, ItemList, ItemPatch, ItemShape,
     ItemStatus, ItemValue, OBSERVATION_BYTES,
@@ -32,6 +34,7 @@ use crate::{
     consumer::{Grammar, RunPhase},
     correlation::{CallAssociation, ScopedCall},
     fragment::{self, CustomEventAssembler},
+    transaction::Journal,
     wire::{self, Event},
 };
 
@@ -118,7 +121,8 @@ pub struct DisplayFold {
     fragments: CustomEventAssembler,
     items: ItemList,
     active: ActiveItems,
-    calls: HashMap<ScopedCall, ItemId>,
+    calls: Journal<ScopedCall, ItemId>,
+    sealed_pages: Vec<std::sync::Arc<SealedDisplayPage>>,
     inverse_calls: HashMap<ItemId, ScopedCall>,
     tails: BTreeMap<RequestScope, ItemId>,
     pending: PendingInteractions,
@@ -136,7 +140,8 @@ impl DisplayFold {
             fragments: CustomEventAssembler::default(),
             items: ItemList::default(),
             active: HashMap::new(),
-            calls: HashMap::new(),
+            calls: Journal::default(),
+            sealed_pages: Vec::new(),
             inverse_calls: HashMap::new(),
             tails: BTreeMap::new(),
             pending: PendingInteractions::default(),

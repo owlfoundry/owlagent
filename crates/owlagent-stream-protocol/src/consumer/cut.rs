@@ -79,7 +79,7 @@ impl Grammar {
         self.display = false;
     }
 
-    pub(crate) const fn visible_state(&self) -> &serde_json::Value {
+    pub(crate) fn visible_state(&self) -> &serde_json::Value {
         &self.state
     }
 
@@ -103,6 +103,12 @@ impl Grammar {
 
     pub(crate) const fn display_finish(&self) -> Option<&DisplayFinish> {
         self.display_finish.as_ref()
+    }
+
+    pub(crate) fn has_open_step(&self, owner: Option<&str>) -> bool {
+        self.steps
+            .iter()
+            .any(|((step_owner, _), ())| step_owner.as_deref() == owner)
     }
 
     pub(crate) fn owner_is_closed(&self, owner: &Owner) -> bool {
@@ -175,7 +181,7 @@ impl Grammar {
                 && (self.entities.iter().next().is_some()
                     || self.replies.iter().next().is_some()
                     || self.children.iter().next().is_some()
-                    || self.state != Value::Null)
+                    || *self.state != Value::Null)
             || phase != RunPhase::Open && self.has_open(None)
             || ids.len() != self.order.len()
             || self

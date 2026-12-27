@@ -35,7 +35,8 @@ pub use owlagent_harness::{
     Agent, AgentBuilder, AgentDefinition, RunEvent, RunInput, RunResult, RunStream,
     composition::BuildError,
     run::{
-        CheckpointBinding, EmbeddedHost, IntoOutputError, RunBindings, RunBuilder, RunResultView,
+        CheckpointBinding, EmbeddedHost, IntoOutputError, OmittedMediaKind, PublicResultPart,
+        RunBindings, RunBuilder, RunResultView,
     },
     tools::{IntoToolOutput, Json, Tool, ToolCallContext, Toolset},
 };

@@ -1,7 +1,7 @@
 use owlagent_core::{CallArguments, CallDisposition};
 use owlagent_harness::run::{
-    BrowserHumanControlPhase, ModelPartKey, PublicCall, PublicCallRoute, PublicPartKind,
-    PublicReply, PublicResultPart, RunDisposition, RunObservation,
+    BrowserHumanControlPhase, ModelPartKey, OmittedMediaKind, PublicCall, PublicCallRoute,
+    PublicPartKind, PublicReply, PublicResultPart, RunDisposition, RunObservation,
 };
 use serde_json::{Value, json};
 
@@ -772,7 +772,11 @@ fn project_reply(reply: &PublicReply) -> Result<(MessageContent, Vec<Value>, usi
         let (text, metadata) = match item {
             PublicResultPart::Text(text) => (text.clone(), None),
             PublicResultPart::Structured(value) => (value.to_string(), None),
-            PublicResultPart::Object(reference) => {
+            PublicResultPart::Object {
+                reference,
+                media_type,
+                display_name,
+            } => {
                 let object = &reference.object_id;
                 if object.strip_prefix("obj_").is_none_or(|id| {
                     id.is_empty()
@@ -782,18 +786,39 @@ fn project_reply(reply: &PublicReply) -> Result<(MessageContent, Vec<Value>, usi
                 }) {
                     return Err(Error::Source("invalid public object identity"));
                 }
-                let reference = json!({"object_ref": format!("owlagent-object://{object}")});
-                images.push(reference.clone());
+                let kind = object_kind(media_type.as_deref());
+                let descriptor = json!({
+                    "object_ref": format!("owlagent-object://{object}"),
+                    "kind": kind,
+                    "media_type": media_type,
+                    "display_name": display_name,
+                });
+                if kind == "image" {
+                    images.push(descriptor.clone());
+                }
                 (
                     String::new(),
-                    NonNullJson::try_from(json!({"owlagent.object_ref":reference})).ok(),
+                    NonNullJson::try_from(json!({"owlagent.object_ref":descriptor})).ok(),
                 )
             }
-            PublicResultPart::ImageOmitted => {
-                unavailable += 1;
-                continue;
+            PublicResultPart::MediaOmitted {
+                kind,
+                media_type,
+                display_name,
+            } => {
+                if *kind == OmittedMediaKind::Image {
+                    unavailable += 1;
+                }
+                (
+                    String::new(),
+                    NonNullJson::try_from(json!({"owlagent.media_omitted":{
+                        "kind": kind,
+                        "media_type": media_type,
+                        "display_name": display_name,
+                    }}))
+                    .ok(),
+                )
             }
-            PublicResultPart::MediaOmitted => continue,
         };
         parts.push(ContentPart::Text {
             id: None,
@@ -822,4 +847,21 @@ fn project_reply(reply: &PublicReply) -> Result<(MessageContent, Vec<Value>, usi
         _ => MessageContent::Parts(parts),
     };
     Ok((content, images, unavailable))
+}
+
+fn object_kind(media_type: Option<&str>) -> &'static str {
+    let media_type = media_type.unwrap_or_default();
+    if media_type.starts_with("image/") {
+        "image"
+    } else if media_type.starts_with("audio/") {
+        "audio"
+    } else if media_type.starts_with("video/") {
+        "video"
+    } else if media_type.split(';').next() == Some("application/pdf")
+        || media_type.starts_with("text/")
+    {
+        "document"
+    } else {
+        "object"
+    }
 }

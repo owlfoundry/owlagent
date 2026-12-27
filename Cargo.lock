@@ -1444,6 +1444,7 @@ dependencies = [
  "owlagent-model",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "time",
  "tokio",

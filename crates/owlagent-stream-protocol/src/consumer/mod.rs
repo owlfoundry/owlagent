@@ -6,13 +6,13 @@ mod document;
 
 pub(crate) use cut::{DisplayFinish, RunPhase};
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    transaction::Journal,
+    transaction::{Journal, MessageOrder},
     wire::{
         self, DecodeError, Event, Interrupt, RunFinishedOutcome, SubagentFinishedOutcome,
         WireWarning,
@@ -139,9 +139,9 @@ pub(crate) struct Grammar {
     thread: Option<String>,
     runs: Journal<String, ()>,
     entities: Journal<Key, Entity>,
-    order: Vec<String>,
+    order: MessageOrder,
     #[serde(skip)]
-    order_before_snapshot: Option<Vec<String>>,
+    order_before_snapshot: Option<MessageOrder>,
     steps: Journal<(Owner, String), ()>,
     pending: Journal<String, usize>,
     next_call: usize,
@@ -151,9 +151,9 @@ pub(crate) struct Grammar {
     // Display cuts consume explicit projected frames; shorthand lanes belong to the decoder.
     #[serde(skip)]
     lanes: Journal<Owner, chunk::Lane>,
-    state: Value,
+    state: Arc<Value>,
     #[serde(skip)]
-    state_before: Option<Value>,
+    state_before: Option<Arc<Value>>,
 }
 
 /// A reusable decoder for sequential Runs on one Thread.
@@ -186,7 +186,7 @@ impl StreamConsumer {
     }
 
     #[must_use]
-    pub const fn state(&self) -> &Value {
+    pub fn state(&self) -> &Value {
         &self.grammar.state
     }
 

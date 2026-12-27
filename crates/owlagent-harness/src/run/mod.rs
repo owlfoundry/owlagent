@@ -38,8 +38,9 @@ pub use compaction::CompactionBinding;
 pub use embedded::EmbeddedHost;
 pub use event::{
     BrowserHumanControlPhase, EventHeader, IntoOutputError, MemoryDelivery, MemoryStatus,
-    ModelPartKey, PatchStatus, PublicCall, PublicCallRoute, PublicPartKind, PublicReply,
-    PublicResultPart, RunEvent, RunInput, RunObservation, RunResult, RunResultEvent, RunResultView,
+    ModelPartKey, OmittedMediaKind, PatchStatus, PublicCall, PublicCallRoute, PublicPartKind,
+    PublicReply, PublicResultPart, RunEvent, RunInput, RunObservation, RunResult, RunResultEvent,
+    RunResultView,
 };
 pub use projection::{
     CaptureRequestContext, ContextBudget, ContextContribution, ContextData, ContextRetention,

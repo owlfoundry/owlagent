@@ -452,7 +452,7 @@ impl Grammar {
     }
 
     pub(super) fn replace_state(&mut self, next: Value) {
-        let old = std::mem::replace(&mut self.state, next);
+        let old = std::mem::replace(&mut self.state, next.into());
         self.state_before.get_or_insert(old);
     }
 
