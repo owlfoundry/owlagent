@@ -422,7 +422,10 @@ impl BindPlan {
             native_tools,
             fallbacks,
             chain: Arc::new(crate::capability::chain::Chain {
+                native_allowed: bindings.native_allowed,
+                skills: super::SkillDirectory::default(),
                 step: std::sync::Mutex::new(Arc::new(crate::capability::chain::StepSnapshot {
+                    profile: model.profile.clone(),
                     history: owlagent_core::CanonicalHistory {
                         scope: bindings.identity.history.clone(),
                         messages: Vec::new(),

@@ -271,8 +271,9 @@ impl RunDriver {
                 continue;
             }
             if item.geometry == Geometry::Ordinary
-                && attempted < 4
                 && let Some(fallback) = &policy.file_understanding
+                && attempted < fallback.max_files_per_request
+                && fallback.max_output_chars > 0
             {
                 attempted += 1;
                 if let Some(bytes) = inline(source) {
@@ -281,7 +282,7 @@ impl RunDriver {
                         (bytes.len() <= TEXT_BYTES)
                             .then(|| std::str::from_utf8(bytes).ok())
                             .flatten()
-                            .map(ToOwned::to_owned)
+                            .map(|text| text.chars().take(fallback.max_output_chars).collect())
                     } else if bytes.len()
                         <= if item.kind == MediaKind::Image {
                             IMAGE_BYTES
@@ -293,15 +294,8 @@ impl RunDriver {
                         if resumed {
                             return Err(media_error("suspended_media_reconstruction_required"));
                         }
-                        self.read_file(
-                            live,
-                            item.kind,
-                            &mime,
-                            &fallback.intent,
-                            item.value.clone(),
-                            bytes,
-                        )
-                        .await?
+                        self.read_file(live, item.kind, &mime, fallback, item.value.clone(), bytes)
+                            .await?
                     } else {
                         None
                     };
@@ -391,10 +385,11 @@ impl RunDriver {
         live: &LiveRun,
         kind: MediaKind,
         mime: &str,
-        intent: &str,
+        policy: &crate::capability::media::FileUnderstanding,
         content: Content,
         bytes: &Bytes,
     ) -> Result<Option<String>, SafeFailure> {
+        let intent = policy.intent.as_str();
         let Some(reader) = live.file_media_understanding.get(&kind) else {
             return Ok(None);
         };
@@ -526,7 +521,7 @@ impl RunDriver {
                 }
             })
             .flatten()
-            .take(16_384)
+            .take(policy.max_output_chars)
             .collect();
         if description.trim().is_empty() {
             return Ok(None);

@@ -82,7 +82,7 @@ pub enum FileKind {
     Other,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub path: String,
     pub kind: FileKind,

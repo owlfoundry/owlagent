@@ -261,6 +261,13 @@ impl Directory {
         }
     }
 
+    pub(super) fn entry(&self, canonical: &str) -> Option<&DirectoryEntry> {
+        self.entries
+            .binary_search_by(|e| e.canonical.as_str().cmp(canonical))
+            .ok()
+            .map(|i| &self.entries[i])
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

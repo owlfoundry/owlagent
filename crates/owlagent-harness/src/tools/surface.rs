@@ -60,6 +60,42 @@ pub(crate) struct SurfaceExecution {
 }
 
 impl PreparedSurface {
+    pub(crate) fn view(
+        &self,
+        authorized: impl Fn(&Target) -> bool,
+    ) -> crate::capability::SurfaceView {
+        crate::capability::SurfaceView {
+            tools: self.tools.iter().map(|d| d.name().to_owned()).collect(),
+            targets: self
+                .targets
+                .iter()
+                .filter(|target| {
+                    target.permission != PermissionMode::Deny
+                        && target.candidate.tool.declaration.authority
+                            == super::DefinitionAuthority::Operator
+                        && authorized(target)
+                })
+                .map(|target| crate::capability::SurfaceTarget {
+                    identity: target.identity.clone(),
+                    owner: target.candidate.owner.clone(),
+                    local: target.local.clone(),
+                    declaration: {
+                        let mut declaration = target.candidate.tool.declaration.clone();
+                        if let Some(entry) = self.directory.entry(&target.name) {
+                            declaration.description.clone_from(&entry.description);
+                            declaration.schema.clone_from(&entry.definition);
+                            declaration
+                                .presentation
+                                .instructions
+                                .clone_from(&entry.guidance);
+                        }
+                        declaration
+                    },
+                })
+                .collect(),
+        }
+    }
+
     pub(crate) fn freeze(
         candidates: Vec<Candidate>,
         permissions: &ToolPermissions,

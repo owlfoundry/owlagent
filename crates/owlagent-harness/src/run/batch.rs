@@ -533,7 +533,7 @@ impl RunDriver {
             let requests = state.codeact.channel();
             let chain = run.live().chain.clone();
             let prepared = chain
-                .validate(&call.key, &target.identity, requested, gated, |args| {
+                .validate_tool(call, target, requested, gated, |args| {
                     self.prepare_codeact(
                         run,
                         state,
@@ -575,7 +575,7 @@ impl RunDriver {
             PumpPhase::Finish,
             Box::pin(
                 live.chain
-                    .validate(&call.key, &target.identity, requested, gated, |args| {
+                    .validate_tool(call, target, requested, gated, |args| {
                         self.prepare_call(
                             live,
                             target,
@@ -1281,6 +1281,35 @@ fn blocking_failure(reply: &CallReply) -> Option<SafeFailure> {
 
 fn ack(call: &CallKey, settlement: OutputSettlement) -> CallReply {
     returned(call.clone(), CallDisposition::Output(settlement))
+}
+impl crate::capability::chain::Chain {
+    async fn validate_tool<F: Future<Output = Result<PreparedCall, SafeFailure>>>(
+        &self,
+        call: &ToolCallPart,
+        target: &Target,
+        arguments: Option<Value>,
+        gated: bool,
+        terminal: impl FnOnce(Option<Value>) -> F,
+    ) -> Result<PreparedCall, SafeFailure> {
+        self.validate_or_checkpoint(
+            &call.key,
+            &target.identity,
+            arguments,
+            gated,
+            |message| {
+                Ok(PreparedCall::Reply(CallReply::Return(ToolReturnPart {
+                    call: call.key.clone(),
+                    disposition: CallDisposition::Skipped {
+                        reason: "validation_checkpoint".into(),
+                    },
+                    content: vec![Content::Text(message)],
+                    annotations: BTreeMap::new(),
+                })))
+            },
+            terminal,
+        )
+        .await
+    }
 }
 pub(super) fn skipped(call: &CallKey) -> CallReply {
     returned(

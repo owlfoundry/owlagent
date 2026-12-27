@@ -555,6 +555,133 @@ fn within_skill_roots(pinned: &Pinned, roots: &[super::EnvironmentFileRef]) -> b
 }
 
 impl Environment {
+    /// Check current authority before projecting previously captured metadata or content.
+    /// # Errors
+    /// Rejects non-read operations and routes outside the current mount and grants.
+    pub fn check_read(
+        &self,
+        selector: Selector,
+        mount: super::MountId,
+        action: Action,
+    ) -> Result<()> {
+        if selector.path.is_none() {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        if !matches!(action, Action::List | Action::Stat | Action::Read) {
+            return Err(EnvironmentError::Denied);
+        }
+        for route in self.routes_checked(&[(action, selector)], true, Some(mount))? {
+            route.authorize()?;
+        }
+        Ok(())
+    }
+
+    /// Stat a pinned path through this view's current file authority.
+    /// # Errors
+    /// Returns selection, authorization, cancellation or provider errors.
+    pub async fn stat(
+        &self,
+        selector: Selector,
+        mount: super::MountId,
+        cancel: &CancellationToken,
+    ) -> Result<FileEntry> {
+        let value = self
+            .metadata_page(selector, mount, Action::Stat, FileOperation::Stat, cancel)
+            .await?;
+        serde_json::from_value(value).map_err(|_| EnvironmentError::Unrepresentable)
+    }
+
+    /// Read a complete file; reject a larger file rather than delivering a prefix.
+    /// # Errors
+    /// Both stat and read must be authorized on the same mount incarnation.
+    pub async fn read(
+        &self,
+        selector: Selector,
+        mount: super::MountId,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes> {
+        if selector.path.is_none() {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        let mut reviewed =
+            EnvironmentCall::program(selector, limit).review_checked(self.clone(), Some(mount))?;
+        reviewed.ready(cancel).await?;
+        reviewed.capture_sessions()?;
+        reviewed
+            .pin(false)?
+            .acquire_pinned_file(
+                limit as u64,
+                &OperationId::new(uuid::Uuid::new_v4().to_string()),
+                cancel.clone(),
+                || true,
+            )
+            .await
+    }
+
+    /// List one non-recursive page of at most 256 entries on the selected mount.
+    /// # Errors
+    /// Returns selection, authorization, cancellation, bounds or provider errors.
+    pub async fn list(
+        &self,
+        selector: Selector,
+        mount: super::MountId,
+        offset: usize,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<FileEntry>, bool)> {
+        super::files::page_limit(limit)?;
+        let mut page = self
+            .metadata_page(
+                selector,
+                mount,
+                Action::List,
+                FileOperation::List {
+                    recursive: false,
+                    offset,
+                    limit,
+                },
+                cancel,
+            )
+            .await?;
+        let more = page["has_more"]
+            .as_bool()
+            .ok_or(EnvironmentError::Unrepresentable)?;
+        let entries: Vec<FileEntry> = serde_json::from_value(page["entries"].take())
+            .map_err(|_| EnvironmentError::Unrepresentable)?;
+        if entries.len() > limit {
+            return Err(EnvironmentError::Limit);
+        }
+        Ok((entries, more))
+    }
+
+    async fn metadata_page(
+        &self,
+        selector: Selector,
+        mount: super::MountId,
+        action: Action,
+        operation: FileOperation,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        if selector.path.is_none() {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        let mut reviewed = EnvironmentCall {
+            action,
+            roles: vec![(action, selector)],
+            operation: Operation::File(operation),
+            parameters: json!({}),
+        }
+        .review_checked(self.clone(), Some(mount))?;
+        reviewed.ready(cancel).await?;
+        reviewed.capture_sessions()?;
+        let call = reviewed.pin(false)?;
+        let route = call.pinned[0].route.clone();
+        let value = call.run(cancel.clone()).await?;
+        route.authorize()?;
+        Ok(value)
+    }
+
     pub(crate) fn capture_skill_file(
         &self,
         address: super::EnvironmentFileRef,
