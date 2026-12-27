@@ -28,7 +28,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-tokio = { workspace = true, features = ["net", "process", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["net", "process", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

@@ -167,6 +167,23 @@ flowchart LR
     D -. separate browser tunnel .-> B[Device CDP slot]
 ```
 
+### Reverse WebSocket write scheduling
+
+Reply to an inbound Ping with its payload in a Pong. The newest pending Pong takes priority
+over every queued EIP frame and is flushed before selecting another control or binary frame.
+An in-progress frame remains atomic.
+
+The Host sends an eight-byte sequence Ping after each batch of at least 64 KiB of outbound
+binary frames. At the outstanding-Ping window limit, the writer pauses new binary frames;
+Pong, cancellation, keepalive, and other control frames remain eligible. A matching Pong
+acknowledges its Ping and all older ones on the same carrier. Only Pings sent with no older
+Ping outstanding supply samples for the 10-second minimum RTT baseline. When the window is
+full and the latest matching Pong's RTT exceeds the baseline by less than 20 ms, grow by one
+batch. When the difference exceeds 35 ms, halve the window. The window starts at two batches
+and stays between one and sixteen. Close the carrier if the oldest outstanding Ping remains
+unacknowledged for 20 seconds after its flush completes. This carrier-level window applies only
+to WebSocket; EIPD transfer credit still applies independently.
+
 ### EIPD transfer profile
 
 WebSocket and stdio follow [EIPD binary profile 1][carriers]. Validate header and aggregate
@@ -263,6 +280,16 @@ ceiling and verifies actual stream settlement. A range that fills the effective 
 require an explicit lookahead probe; an exact-fit file is valid. Whole-file consumers require
 complete, bounded bytes before publishing a result or beginning a destination mutation. Reader
 close, abandonment and sealed writer reauthorization keep their independent effect boundaries.
+
+### Update controlled egress
+
+`ReadySession::update_egress` issues the negotiated `egress.update` method under the active
+Session's owner epoch. The caller supplies a nonzero expected revision and may replace the
+destination policy or add, replace, and remove secrets in one atomic update. Omitting the
+policy preserves it; Envd checks the revision and applies the update. Success returns the
+new revision, destination policy, and secret metadata with sentinels in place of values.
+Egress updates are ledger-external. A lost response leaves the outcome unknown; the client
+does not replay the mutation automatically.
 
 ### Reattach, retire, and close
 
@@ -390,6 +417,12 @@ fresh admission; observations invalidated by the browser scope's lifecycle remai
     Close each reader by resource kind. Reattach starts a fresh stream, not an old frame tail.
 12. **Late upgrade.** Deliver a socket before the opening reply, then revoke the attachment.
     The late reply cannot publish the socket or transfer admission to a successor slot.
+13. **Stalled WebSocket window.** Withhold Pong while EIPD credit is available. The window
+    stalls binary sends while Pong, cancellation, and keepalive pass. A delayed cumulative
+    acknowledgement can shrink the window; a missing acknowledgement closes the carrier.
+14. **Controlled egress update.** Send a typed update with the current revision and active
+    owner epoch. Decode the resulting egress revision and metadata, and reject invalid request
+    fields before dispatch.
 
 [envd]: https://github.com/converge-ai-labs/agent-foundation/tree/main/spec/a13n-envd
 [idl]: https://github.com/converge-ai-labs/agent-foundation/tree/main/proto/a13n-envd/eip/v1

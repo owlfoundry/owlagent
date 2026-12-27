@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    future::Future,
+    future::{Future, pending},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -12,7 +12,10 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::{
+    sync::{Notify, oneshot, watch},
+    time::{self, Instant},
+};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use super::{
@@ -28,8 +31,128 @@ use crate::{
 pub(super) enum Wire {
     Control(Bytes),
     Binary(Bytes),
-    Ping,
-    Pong,
+    Ping(Bytes),
+    Pong(Bytes),
+}
+
+const DATA_BATCH_BYTES: usize = 64 * 1024;
+const INITIAL_WINDOW_BATCHES: usize = 2;
+const MIN_WINDOW_BATCHES: usize = 1;
+const MAX_WINDOW_BATCHES: usize = 16;
+const EXPAND_QUEUE_DELAY: Duration = Duration::from_millis(20);
+const SHRINK_QUEUE_DELAY: Duration = Duration::from_millis(35);
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+const PONG_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct InFlightPing {
+    nonce: [u8; 8],
+    sent_at: Instant,
+    deadline: Option<Instant>,
+    solo: bool,
+}
+
+struct MinRtt {
+    current: Duration,
+    window_started: Instant,
+    window_min: Duration,
+}
+
+impl MinRtt {
+    fn new(now: Instant, rtt: Duration) -> Self {
+        Self {
+            current: rtt,
+            window_started: now,
+            window_min: Duration::MAX,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, rtt: Duration) {
+        self.window_min = self.window_min.min(rtt);
+        if rtt <= self.current || now - self.window_started >= MIN_RTT_WINDOW {
+            *self = Self::new(now, self.window_min);
+        }
+    }
+}
+
+struct WsBackpressure {
+    in_flight: VecDeque<InFlightPing>,
+    window_batches: usize,
+    batch_bytes: usize,
+    sequence: u64,
+    min_rtt: Option<MinRtt>,
+}
+
+impl Default for WsBackpressure {
+    fn default() -> Self {
+        Self {
+            in_flight: VecDeque::new(),
+            window_batches: INITIAL_WINDOW_BATCHES,
+            batch_bytes: 0,
+            sequence: 0,
+            min_rtt: None,
+        }
+    }
+}
+
+impl WsBackpressure {
+    fn can_send_data(&self) -> bool {
+        self.in_flight.len() < self.window_batches
+    }
+
+    fn next_ping(&mut self) -> Option<Bytes> {
+        if self.batch_bytes < DATA_BATCH_BYTES {
+            return None;
+        }
+        self.batch_bytes = 0;
+        self.sequence += 1;
+        Some(Bytes::copy_from_slice(&self.sequence.to_be_bytes()))
+    }
+
+    fn sent_ping(&mut self, nonce: [u8; 8], now: Instant) {
+        self.in_flight.push_back(InFlightPing {
+            nonce,
+            sent_at: now,
+            deadline: None,
+            solo: self.in_flight.is_empty(),
+        });
+    }
+
+    fn flushed_ping(&mut self, nonce: [u8; 8], now: Instant) {
+        // The only write in progress is the newest Ping, unless it already got a Pong.
+        if let Some(ping) = self.in_flight.back_mut().filter(|ping| ping.nonce == nonce) {
+            ping.deadline = Some(now + PONG_TIMEOUT);
+        }
+    }
+
+    fn acknowledge(&mut self, nonce: &[u8], now: Instant) {
+        let Some(index) = self.in_flight.iter().position(|ping| ping.nonce == nonce) else {
+            return;
+        };
+        let window_full = !self.can_send_data();
+        let ping = &self.in_flight[index];
+        let rtt = now.saturating_duration_since(ping.sent_at);
+        // Only the Pong's own Ping supplies an RTT; earlier Pings get a cumulative ACK.
+        if ping.solo {
+            if let Some(minimum) = &mut self.min_rtt {
+                minimum.observe(now, rtt);
+            } else {
+                self.min_rtt = Some(MinRtt::new(now, rtt));
+            }
+        }
+        self.in_flight.drain(..=index);
+        if let Some(minimum) = &self.min_rtt {
+            let queue_delay = rtt.saturating_sub(minimum.current);
+            if queue_delay > SHRINK_QUEUE_DELAY {
+                self.window_batches = (self.window_batches / 2).max(MIN_WINDOW_BATCHES);
+            } else if window_full && queue_delay < EXPAND_QUEUE_DELAY {
+                self.window_batches = (self.window_batches + 1).min(MAX_WINDOW_BATCHES);
+            }
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.in_flight.front().and_then(|ping| ping.deadline)
+    }
 }
 
 struct Pending {
@@ -213,22 +336,37 @@ struct State {
     completed_requests: VecDeque<Route>,
     retired_transfers: VecDeque<(Selectors, Cleanup)>,
     cursor: usize,
-    pong: bool,
+    pending_pong: Option<Bytes>,
+    backpressure: Option<WsBackpressure>,
 }
 
 impl State {
     fn next(&mut self) -> Option<Outgoing> {
-        // Give every class bounded progress. A credit-starved transfer never enters this pump.
-        const ORDER: [usize; 9] = [0, 1, 4, 2, 1, 3, 4, 3, 5];
+        // Preserve weighted progress for control and eligible data.
+        const ORDER: [usize; 8] = [0, 1, 4, 2, 1, 3, 4, 3];
+        if let Some(payload) = self.pending_pong.take() {
+            return Some(Outgoing::Unfenced(Wire::Pong(payload)));
+        }
+        if let Some(nonce) = self
+            .backpressure
+            .as_mut()
+            .and_then(WsBackpressure::next_ping)
+        {
+            return Some(Outgoing::Unfenced(Wire::Ping(nonce)));
+        }
+        let data_ready = self
+            .backpressure
+            .as_ref()
+            .is_none_or(WsBackpressure::can_send_data);
         for _ in ORDER {
             let class = ORDER[self.cursor];
             self.cursor = (self.cursor + 1) % ORDER.len();
             let frame = match class {
                 0..=3 => self.control[class].pop().map(Outgoing::Control),
-                4 => self
+                _ if data_ready => self
                     .next_data()
                     .map(|body| Outgoing::Unfenced(Wire::Binary(body))),
-                _ => std::mem::take(&mut self.pong).then_some(Outgoing::Unfenced(Wire::Ping)),
+                _ => None,
             };
             if frame.is_some() {
                 return frame;
@@ -347,6 +485,77 @@ impl Shared {
         self.changed.notify_waiters();
     }
 
+    fn pong_deadline(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .expect("EIP pump state")
+            .backpressure
+            .as_ref()
+            .and_then(WsBackpressure::deadline)
+    }
+
+    async fn wait_for_missing_pong(&self) {
+        loop {
+            let changed = self.changed.notified();
+            let deadline = self.pong_deadline();
+            tokio::select! {
+                () = changed => (),
+                () = async {
+                    if let Some(deadline) = deadline { time::sleep_until(deadline).await; } else { pending().await }
+                } => {
+                    if self.pong_deadline().is_some_and(|deadline| time::Instant::now() >= deadline) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn write_unfenced(
+        &self,
+        writer: &mut impl WriteWire,
+        packet: Wire,
+        deadline: Duration,
+        websocket: bool,
+    ) -> Result<(), TransportError> {
+        let nonce = match &packet {
+            Wire::Ping(body) => Some(body[..].try_into().expect("8-byte Ping nonce")),
+            _ => None,
+        };
+        let binary_bytes = match &packet {
+            Wire::Binary(body) if websocket => body.len(),
+            _ => 0,
+        };
+        let mut begin = |send: &mut dyn FnMut() -> bool| {
+            let sent = send();
+            // Register before flush: the read half can receive the Pong while flush is pending.
+            if sent && let Some(nonce) = nonce {
+                let mut state = self.state.lock().expect("EIP pump state");
+                let backpressure = state
+                    .backpressure
+                    .as_mut()
+                    .ok_or(TransportError::Disconnected)?;
+                backpressure.sent_ping(nonce, Instant::now());
+            }
+            Ok(sent)
+        };
+        time::timeout(deadline, writer.write(packet, &mut begin))
+            .await
+            .map_err(|_| TransportError::Disconnected)??;
+        if nonce.is_some() || binary_bytes != 0 {
+            let mut state = self.state.lock().expect("EIP pump state");
+            if let Some(backpressure) = &mut state.backpressure {
+                if let Some(nonce) = nonce {
+                    backpressure.flushed_ping(nonce, Instant::now());
+                    self.changed.notify_waiters();
+                } else {
+                    backpressure.batch_bytes += binary_bytes;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn receive(&self, packet: Wire, limits: Limits) -> Result<(), TransportError> {
         match packet {
             Wire::Control(body) => {
@@ -384,10 +593,22 @@ impl Shared {
                     }
                 }
             }
-            Wire::Ping => {
-                self.state.lock().expect("EIP pump state").pong = true;
+            Wire::Ping(payload) => {
+                self.state.lock().expect("EIP pump state").pending_pong = Some(payload);
             }
-            Wire::Pong => (),
+            Wire::Pong(nonce) => {
+                let mut state = self.state.lock().expect("EIP pump state");
+                if let Some(backpressure) = &mut state.backpressure {
+                    let now = Instant::now();
+                    if backpressure
+                        .deadline()
+                        .is_some_and(|deadline| now >= deadline)
+                    {
+                        return Err(TransportError::Disconnected);
+                    }
+                    backpressure.acknowledge(&nonce, now);
+                }
+            }
         }
         self.changed.notify_waiters();
         Ok(())
@@ -472,9 +693,17 @@ impl Framed {
         mut reader: impl ReadWire,
         mut writer: impl WriteWire,
         config: Config,
+        reverse_credential: Option<HeaderValue>,
     ) -> Result<Self, TransportError> {
         let limits = config.checked()?;
-        let shared = Arc::new(Shared::default());
+        let websocket = reverse_credential.is_some();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                backpressure: websocket.then(WsBackpressure::default),
+                ..State::default()
+            }),
+            ..Shared::default()
+        });
         let read_state = shared.clone();
         let write_state = shared.clone();
         let runtime =
@@ -530,32 +759,26 @@ impl Framed {
                             }
                         }
                         Some(Outgoing::Unfenced(packet)) => {
-                            tokio::time::timeout(
-                                config.deadline,
-                                writer.write(packet, &mut |send| Ok(send())),
-                            )
-                            .await
-                            .map_err(|_| TransportError::Disconnected)??;
+                            write_state
+                                .write_unfenced(&mut writer, packet, config.deadline, websocket)
+                                .await?;
                         }
                         None => changed.await,
                     }
                 }
             };
-            tokio::select! { _ = read => (), _ = write => () }
+            tokio::select! {
+                () = read_state.wait_for_missing_pong(), if websocket => (),
+                _ = read => (),
+                _ = write => (),
+            }
             read_state.stop();
         });
         Ok(Self {
             shared,
             deadline: config.deadline,
-            credential: None,
+            credential: reverse_credential,
         })
-    }
-}
-
-impl Framed {
-    pub(super) fn with_reverse_credential(mut self, credential: HeaderValue) -> Self {
-        self.credential = Some(credential);
-        self
     }
 }
 
@@ -980,6 +1203,154 @@ mod tests {
         inventory::{Direction, method},
         protocol::{ProtocolError, RequestId},
     };
+
+    fn issue_ping(backpressure: &mut WsBackpressure, now: Instant) -> [u8; 8] {
+        backpressure.batch_bytes += DATA_BATCH_BYTES;
+        let nonce = backpressure.next_ping().unwrap()[..].try_into().unwrap();
+        backpressure.sent_ping(nonce, now);
+        backpressure.flushed_ping(nonce, now);
+        nonce
+    }
+
+    #[test]
+    fn pong_deadline_starts_after_flush_and_early_ack_is_retained() {
+        let mut pressure = WsBackpressure::default();
+        let now = Instant::now();
+        let early = 1_u64.to_be_bytes();
+        pressure.sent_ping(early, now);
+        assert_eq!(pressure.deadline(), None);
+        pressure.acknowledge(&early, now + Duration::from_millis(10));
+        pressure.flushed_ping(early, now + Duration::from_millis(15));
+        assert!(pressure.in_flight.is_empty());
+        assert_eq!(pressure.deadline(), None);
+
+        let next = 2_u64.to_be_bytes();
+        pressure.sent_ping(next, now + Duration::from_secs(1));
+        assert_eq!(pressure.deadline(), None);
+        let flushed = now + Duration::from_secs(11);
+        pressure.flushed_ping(next, flushed);
+        assert_eq!(pressure.deadline(), Some(flushed + PONG_TIMEOUT));
+    }
+
+    #[test]
+    fn pong_coalesces_in_slot_zero_before_pending_ping_and_rpc() {
+        let shared = Shared::default();
+        let limits = Config::default().limits;
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.backpressure = Some(WsBackpressure {
+                batch_bytes: DATA_BATCH_BYTES,
+                ..WsBackpressure::default()
+            });
+            state.control[0].push(ControlPacket {
+                route: Route {
+                    id: RequestId::Integer(1),
+                    session: None,
+                },
+                body: Bytes::new(),
+                dispatch: Dispatch {
+                    session: None,
+                    transfer: None,
+                    guard: None,
+                },
+            });
+        }
+        for payload in [b"older", b"newer"] {
+            shared
+                .receive(Wire::Ping(Bytes::from_static(payload)), limits)
+                .unwrap();
+        }
+        let mut state = shared.state.lock().unwrap();
+        assert!(
+            matches!(state.next(), Some(Outgoing::Unfenced(Wire::Pong(payload))) if payload == b"newer"[..])
+        );
+        assert!(
+            matches!(state.next(), Some(Outgoing::Unfenced(Wire::Ping(nonce))) if nonce == 1_u64.to_be_bytes()[..])
+        );
+        assert!(matches!(state.next(), Some(Outgoing::Control(_))));
+        assert!(state.next().is_none());
+    }
+
+    #[test]
+    fn cumulative_pong_moves_deadline_and_bounds_window_adjustments() {
+        let mut pressure = WsBackpressure::default();
+        let start = Instant::now();
+        pressure.batch_bytes = DATA_BATCH_BYTES - 1;
+        assert!(pressure.next_ping().is_none());
+        pressure.batch_bytes = 0;
+        let first = issue_ping(&mut pressure, start);
+        let second_at = start + Duration::from_millis(1);
+        let second = issue_ping(&mut pressure, second_at);
+        assert_eq!(second, 2_u64.to_be_bytes());
+        assert!(!pressure.can_send_data());
+        assert_eq!(pressure.deadline(), Some(start + PONG_TIMEOUT));
+        pressure.acknowledge(b"unknown!", start + Duration::from_millis(8));
+        assert!(!pressure.can_send_data());
+        let mut now = start + Duration::from_millis(10);
+        pressure.acknowledge(&first, now);
+        assert_eq!(pressure.deadline(), Some(second_at + PONG_TIMEOUT));
+        assert_eq!(pressure.window_batches, INITIAL_WINDOW_BATCHES + 1);
+        pressure.acknowledge(&second, now);
+        assert_eq!(pressure.deadline(), None);
+
+        for _ in 0..MAX_WINDOW_BATCHES {
+            let last = (0..pressure.window_batches)
+                .map(|_| issue_ping(&mut pressure, now))
+                .last()
+                .unwrap();
+            assert!(!pressure.can_send_data());
+            now += Duration::from_millis(10);
+            pressure.acknowledge(&last, now);
+            assert_eq!(
+                pressure.deadline(),
+                None,
+                "latest Pong covers all older Pings"
+            );
+        }
+        assert_eq!(pressure.window_batches, MAX_WINDOW_BATCHES);
+        for expected in [8, 4, 2, 1, 1] {
+            // Use a non-solo sample when possible and keep the baseline younger than 10s.
+            let _ = issue_ping(&mut pressure, now);
+            let last = if pressure.can_send_data() {
+                issue_ping(&mut pressure, now)
+            } else {
+                pressure.in_flight[0].nonce
+            };
+            now += Duration::from_millis(46);
+            pressure.acknowledge(&last, now);
+            assert_eq!(pressure.window_batches, expected);
+        }
+    }
+
+    #[test]
+    fn only_solo_rtt_samples_update_the_baseline() {
+        let mut pressure = WsBackpressure::default();
+        let start = Instant::now();
+        let first = issue_ping(&mut pressure, start);
+        let next = issue_ping(&mut pressure, start);
+        pressure.acknowledge(&next, start + Duration::from_millis(1));
+        assert!(pressure.in_flight.is_empty());
+        assert!(
+            pressure.min_rtt.is_none(),
+            "a cumulative Pong is not a sample for the drained solo Ping"
+        );
+        let start = start + Duration::from_secs(1);
+        let seed = issue_ping(&mut pressure, start);
+        let fast = Duration::from_millis(10);
+        pressure.acknowledge(&seed, start + fast);
+        pressure.acknowledge(&first, start + fast);
+        assert_eq!(pressure.min_rtt.as_ref().unwrap().current, fast);
+
+        let now = start + MIN_RTT_WINDOW + Duration::from_secs(1);
+        let _ = issue_ping(&mut pressure, now);
+        let next = issue_ping(&mut pressure, now);
+        let slow = Duration::from_millis(50);
+        pressure.acknowledge(&next, now + slow);
+        assert_eq!(pressure.min_rtt.as_ref().unwrap().current, fast);
+        let solo = issue_ping(&mut pressure, now + slow);
+        pressure.acknowledge(&solo, now + slow * 2);
+        assert_eq!(pressure.min_rtt.as_ref().unwrap().current, slow);
+    }
 
     fn pending_keepalive(
         shared: &Shared,

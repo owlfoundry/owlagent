@@ -16,6 +16,61 @@ use crate::{
     schema::{self, Mode},
 };
 
+/// Replacement destination policy for controlled Session egress.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum EgressDestinations {
+    Public,
+    Allowlist {
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
+}
+
+/// Credential to inject only for the specified hosts. Contains the raw secret value.
+#[derive(Clone, Serialize)]
+pub struct EgressSecret {
+    pub env: String,
+    pub value: String,
+    pub inject_hosts: Vec<String>,
+}
+
+/// Compare-and-swap update for an owned Session's controlled egress.
+#[derive(Clone, Serialize)]
+pub struct EgressUpdateParams {
+    pub expected_revision: NonZeroU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destinations: Option<EgressDestinations>,
+    /// Add or replace credentials; EIP v1 calls this field `set_secrets`.
+    #[serde(rename = "set_secrets", skip_serializing_if = "Vec::is_empty")]
+    pub upsert_secrets: Vec<EgressSecret>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remove_secrets: Vec<String>,
+}
+
+/// Injected credential metadata with a sentinel in place of the original value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct EgressSecretStatus {
+    pub env: String,
+    pub sentinel: String,
+    #[serde(default)]
+    pub inject_hosts: Vec<String>,
+}
+
+/// Resulting controlled egress policy, including its revision for the next update.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct EgressStatus {
+    pub revision: NonZeroU64,
+    pub destinations: EgressDestinations,
+    #[serde(default)]
+    pub secrets: Vec<EgressSecretStatus>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EgressUpdateResult {
+    pub egress: EgressStatus,
+}
+
 /// Digest of the original canonical operands. The input uses the pinned EIP field/default
 /// omissions; relative timeout, delivery budget and operation identity are not operands.
 ///
