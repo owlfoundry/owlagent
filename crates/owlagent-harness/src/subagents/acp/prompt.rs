@@ -478,7 +478,10 @@ impl Client {
         if !attributable(params, turn.scope.prompt_request) {
             return Ok(());
         }
-        let update = &params["update"];
+        let mut update = params["update"].clone();
+        if matches!(session, ObservedSession::Root) {
+            self.settings.update(&mut update)?;
+        }
         match update["sessionUpdate"].as_str() {
             Some("user_message_chunk") | None => return Ok(()), // Do not echo projected input.
             Some("subagent_update") => {
@@ -505,7 +508,7 @@ impl Client {
                 prompt_request: turn.scope.prompt_request,
                 session_id: id.into(),
                 session,
-                update: update.clone(),
+                update,
             })
             .map_err(|_| AcpError::Unknown)
     }

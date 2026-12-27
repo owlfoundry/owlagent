@@ -1355,6 +1355,7 @@ dependencies = [
  "owlagent-model",
  "owlagent-storage",
  "reqwest",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

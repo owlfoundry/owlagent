@@ -368,24 +368,48 @@ impl SubagentOperator for OperatorFixture {
         query: subagents::Query,
     ) -> BoxFuture<'_, Result<subagents::Info, SafeFailure>> {
         Box::pin(async move {
-            let subagents::Query::Admission(key) = query else {
-                panic!("lookup the original key")
-            };
-            let receipt = self.admissions.lock().unwrap()[&key].2.clone();
-            Ok(subagents::Info::Admission(AdmissionOutcome::Accepted(
-                receipt,
-            )))
+            match query {
+                subagents::Query::Admission(key) => {
+                    let receipt = self.admissions.lock().unwrap()[&key].2.clone();
+                    Ok(subagents::Info::Admission(AdmissionOutcome::Accepted(
+                        receipt,
+                    )))
+                }
+                subagents::Query::Page {
+                    cursor,
+                    limit,
+                    status,
+                } => {
+                    assert_eq!(cursor.as_deref(), Some("opaque"));
+                    assert_eq!(limit, 1);
+                    assert_eq!(status, Some(subagents::ExecutionStatus::Running));
+                    Ok(subagents::Info::Page(subagents::ExecutionPage {
+                        items: vec![subagents::ExecutionInfo {
+                            receipt: self.initial.clone(),
+                            status: subagents::ExecutionStatus::Running,
+                            resumable: None,
+                            answer: None,
+                            error: None,
+                        }],
+                        next_cursor: Some("opaque-next".to_owned()),
+                    }))
+                }
+                subagents::Query::Execution(_) => panic!("unexpected execution lookup"),
+            }
         })
     }
 
     fn wait(
         &self,
         _caller: ParentCall,
-        execution: ExecutionId,
-        _budget: Duration,
-    ) -> BoxFuture<'_, Result<subagents::ExecutionInfo, SafeFailure>> {
+        request: subagents::WaitRequest,
+    ) -> BoxFuture<'_, Result<Vec<subagents::ExecutionInfo>, SafeFailure>> {
         Box::pin(async move {
-            assert_eq!(execution.as_str(), "job");
+            assert_eq!(
+                request.executions,
+                [ExecutionId::new("job"), ExecutionId::new("other")]
+            );
+            assert_eq!(request.mode, subagents::SubagentWaitMode::All);
             self.waiting.notify_one();
             std::future::pending().await
         })
@@ -454,6 +478,33 @@ impl SubagentOperator for OperatorFixture {
     }
 }
 
+fn delegation_and_paged_wait_host() -> (TestHost, Arc<ScriptedModel>) {
+    let scripted = model([
+        argument_turn("delegate_async", &json!({"name":"one","task":"first"})),
+        argument_turn(
+            "subagent_info",
+            &json!({"cursor":"opaque","limit":1,"status":"running"}),
+        ),
+        argument_turn(
+            "subagent_wait",
+            &json!({"executions":["job","other"],"mode":"all","timeout_ms":30000}),
+        ),
+        text("parent moved on"),
+    ]);
+    (
+        TestHost::new(scripted.clone()).with_execution(Arc::new(TestExecution::default()), true),
+        scripted,
+    )
+}
+
+fn assert_page_returned_to_model(scripted: &ScriptedModel) {
+    assert!(scripted.received().iter().any(|(request, _)| {
+        serde_json::to_string(request.history())
+            .unwrap()
+            .contains("opaque-next")
+    }));
+}
+
 #[tokio::test]
 async fn operator_recovers_lost_admission_and_top_level_wait_yields_only_observation() {
     use super::deferred;
@@ -471,15 +522,7 @@ async fn operator_recovers_lost_admission_and_top_level_wait_yields_only_observa
         .subagent_edge(edge("one", &child))
         .build()
         .unwrap();
-    let host = TestHost::new(model([
-        argument_turn("delegate_async", &json!({"name":"one","task":"first"})),
-        argument_turn(
-            "subagent_wait",
-            &json!({"execution":"job","timeout_ms":30000}),
-        ),
-        text("parent moved on"),
-    ]))
-    .with_execution(Arc::new(TestExecution::default()), true);
+    let (host, scripted) = delegation_and_paged_wait_host();
     let child_host = TestHost::new(model([vec![
         call(0, "child_approval", false),
         close(0, &json!({})),
@@ -545,6 +588,7 @@ async fn operator_recovers_lost_admission_and_top_level_wait_yields_only_observa
     let receipt = receipt.unwrap();
     assert_eq!(receipt.action, HandoffAction::YieldObservation);
     assert_eq!(result.output.as_deref(), Some("parent moved on"));
+    assert_page_returned_to_model(&scripted);
     assert_eq!(operator.admissions.lock().unwrap().len(), 1);
     assert_eq!(operator.cancelled.load(Ordering::SeqCst), 0);
     Box::pin(exercise_independent_child(

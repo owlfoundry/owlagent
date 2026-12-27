@@ -595,7 +595,12 @@ async fn lazy_poll_and_synchronous_bind_failure_keep_explicit_parent() {
 
 #[tokio::test]
 async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
-    for expected in [None, Some(0), Some(3), Some(u64::MAX)] {
+    for (reasoning, output) in [
+        (None, 5),
+        (Some(0), 5),
+        (Some(3), 5),
+        (Some(u64::MAX), u64::MAX),
+    ] {
         let (provider, exporter) = tracer();
         let agent = builder()
             .otel(trace_config(provider.clone()))
@@ -609,7 +614,9 @@ async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
                 mode: UsageUpdateMode::Cumulative,
                 usage: RequestUsage {
                     counts: Usage {
-                        reasoning_tokens: expected,
+                        reasoning_tokens: reasoning,
+                        input_tokens: Some(0),
+                        output_tokens: Some(output),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -619,7 +626,25 @@ async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
         let host = TestHost::new(model([script]));
         let run = agent
             .run(input(vec![Content::Text("request".into())]))
-            .host(host.bindings().0.with_otel_session_id("host-trace-session"))
+            .host(
+                host.bindings()
+                    .0
+                    .with_otel_session_id("host-trace-session")
+                    .with_otel_user_id("trusted-user")
+                    .with_otel_root_attributes(
+                        [
+                            ("user.id", "forged"),
+                            ("session.id", "forged"),
+                            ("owlagent.spoof", "forged"),
+                            ("langfuse.spoof", "forged"),
+                            ("gen_ai.operation.name", "forged"),
+                            ("site.workflow", "approved"),
+                        ]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect(),
+                    ),
+            )
             .await
             .unwrap();
         assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
@@ -629,12 +654,36 @@ async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
             attr(chat, "session.id"),
             Some(&Attribute::from("host-trace-session"))
         );
+        for (name, value) in [
+            ("user.id", Attribute::from("trusted-user")),
+            ("gen_ai.operation.name", Attribute::from("chat")),
+            ("gen_ai.request.model", Attribute::from("test-model")),
+            ("gen_ai.response.model", Attribute::from("test-model")),
+            ("gen_ai.usage.input_tokens", Attribute::I64(0)),
+        ] {
+            assert_eq!(attr(chat, name), Some(&value), "attribute {name}");
+        }
+        assert_eq!(
+            attr(chat, "gen_ai.usage.output_tokens").cloned(),
+            i64::try_from(output).ok().map(Attribute::from)
+        );
+        let root = span_named(&spans, "harness.run");
+        assert_eq!(
+            attr(root, "site.workflow"),
+            Some(&Attribute::from("approved"))
+        );
+        assert_eq!(
+            attr(root, "user.id"),
+            Some(&Attribute::from("trusted-user"))
+        );
+        assert!(!format!("{spans:?}").contains("forged"));
+        assert_eq!(attr(chat, "owlagent.skills.available_count"), None);
         assert!(
             matches!(attr(chat, "gen_ai.response.time_to_first_chunk"), Some(Attribute::F64(time)) if *time >= 0.0)
         );
         assert_eq!(
             attr(chat, "gen_ai.usage.reasoning.output_tokens").cloned(),
-            expected
+            reasoning
                 .and_then(|n| i64::try_from(n).ok())
                 .map(Attribute::from)
         );

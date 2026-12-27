@@ -9,8 +9,17 @@ pub use registration::ValidatedInvocation;
 mod client;
 pub(crate) mod deferred;
 pub(crate) mod effect;
+mod execution_capability;
 mod interaction;
 mod layer;
+mod local_runtime;
+pub use execution_capability::ToolExecutionCapability;
+pub use local_runtime::{
+    BlobBackedExecutionRecordStore, ExecutionAction, ExecutionAuthorizer, ExecutionRecordHead,
+    ExecutionRecordPointer, ExecutionRecordStore, ExternalContractResolver,
+    InMemoryExecutionRecordStore, LocalExecutionLimits, LocalExecutionSummary,
+    LocalToolExecutionRuntime,
+};
 pub(crate) mod objects;
 pub(crate) mod ordering;
 pub(crate) mod permissions;

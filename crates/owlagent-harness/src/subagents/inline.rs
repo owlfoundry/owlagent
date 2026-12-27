@@ -252,6 +252,7 @@ pub(crate) struct InlineTrace {
     pub(crate) parent: Option<opentelemetry::trace::SpanContext>,
     pub(crate) ceiling: crate::otel::TraceContent,
     pub(crate) session_id: Option<Arc<str>>,
+    pub(crate) user_id: Option<Arc<str>>,
 }
 
 impl InlineRun {
@@ -440,6 +441,25 @@ impl InlineRun {
         Ok(json!({"inline_ref":reference,"output":output}))
     }
 
+    #[cfg(feature = "otel")]
+    fn inherit_trace(&self, bindings: &mut crate::run::RunBindings) {
+        let config = &mut bindings.otel;
+        config.lineage = crate::otel::Lineage::Inline(None);
+        config.session_id = None;
+        config.user_id = None;
+        config.root_attributes.clear();
+        if let Some(trace) = &self.otel {
+            config.ceiling = Some(
+                config
+                    .ceiling
+                    .map_or(trace.ceiling, |limit| limit.min(trace.ceiling)),
+            );
+            config.lineage = crate::otel::Lineage::Inline(trace.parent.clone());
+            config.session_id.clone_from(&trace.session_id);
+            config.user_id.clone_from(&trace.user_id);
+        }
+    }
+
     fn stream(
         &self,
         invocation: &InlineInvocation,
@@ -450,18 +470,7 @@ impl InlineRun {
         let resources = self.host.resources(invocation);
         let mut bindings = self.host.bind(invocation)?;
         #[cfg(feature = "otel")]
-        {
-            bindings.otel.lineage = crate::otel::Lineage::Root;
-            if let Some(trace) = &self.otel {
-                let ceiling = bindings
-                    .otel
-                    .ceiling
-                    .map_or(trace.ceiling, |child| child.min(trace.ceiling));
-                bindings = bindings.with_otel_content_limit(ceiling);
-                bindings.otel.lineage = crate::otel::Lineage::Inline(trace.parent.clone());
-                bindings.otel.session_id.clone_from(&trace.session_id);
-            }
-        }
+        self.inherit_trace(&mut bindings);
         bindings.identity = invocation.child.clone();
         bindings.cancellation = cancel.child_token();
         bindings.host.mode = RunMode::InlineChild;

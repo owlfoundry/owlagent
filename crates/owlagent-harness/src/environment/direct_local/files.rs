@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -8,8 +8,8 @@ use std::{
 use owlagent_model::CancellationToken;
 
 use super::super::{
-    EnvironmentError, FileEntry, FileKind, FileOperation, FileRequest, FileResponse, PathStyle,
-    Result, SearchHit, path::AbsolutePath, provider::check_effect,
+    EnvironmentError, FileEntry, FileKind, FileOperation, FileRequest, FileResponse,
+    FilesystemScope, PathStyle, Result, SearchHit, path::AbsolutePath, provider::check_effect,
 };
 
 const MAX_IO: usize = 1024 * 1024;
@@ -78,12 +78,26 @@ impl LocalFiles {
         request: FileRequest,
         cancel: &CancellationToken,
         authorized: &(dyn Fn() -> bool + Send + Sync),
+        scope: FilesystemScope,
     ) -> Result<FileResponse> {
         let mutates = request.operation.mutates();
         let _mutation = mutates.then(|| self.mutations.lock().expect("local file mutations"));
         check_effect(cancel, authorized)?;
         let expand = matches!(request.operation, FileOperation::Write { .. });
-        let (path, meta) = self.checked(&request.path, expand)?;
+        let lookup = |input, create| {
+            if scope == FilesystemScope::Host {
+                self.host_path(input, mutates, create)
+            } else {
+                self.checked(input, create)
+            }
+        };
+        if matches!(
+            request.operation,
+            FileOperation::Write { .. } | FileOperation::Patch { .. }
+        ) {
+            PathStyle::NATIVE.file_operand(&request.path)?;
+        }
+        let (path, meta) = lookup(&request.path, expand)?;
         match request.operation {
             FileOperation::Stat => Ok(FileResponse::Stat(entry(
                 &path,
@@ -123,7 +137,7 @@ impl LocalFiles {
                 recursive,
             } => {
                 self.not_root(&path)?;
-                let (destination, present) = self.checked(&destination, true)?;
+                let (destination, present) = lookup(&destination, true)?;
                 if present.is_some() {
                     return Err(EnvironmentError::Conflict);
                 }
@@ -168,6 +182,36 @@ impl LocalFiles {
         }
     }
 
+    fn host_path(
+        &self,
+        input: &str,
+        mutation: bool,
+        create: bool,
+    ) -> Result<(PathBuf, Option<Metadata>)> {
+        let absolute = AbsolutePath::parse_host(PathStyle::NATIVE, input)?;
+        let path = PathBuf::from(absolute.to_string());
+        let found = if mutation {
+            if absolute.is_root() || self.root.suffix(&absolute).is_some() {
+                return Err(EnvironmentError::Denied);
+            }
+            let found = checked_metadata(&path);
+            if let Ok(metadata) = &found
+                && metadata.is_dir()
+                && names_root_or_ancestor(Path::new(&self.root.to_string()), &path, metadata)?
+            {
+                return Err(EnvironmentError::Denied);
+            }
+            found
+        } else {
+            fs::metadata(&path).map_err(|e| io_error(&e))
+        };
+        match found {
+            Ok(meta) => Ok((path, Some(meta))),
+            Err(EnvironmentError::NotFound) if create => Ok((path, None)),
+            Err(error) => Err(error),
+        }
+    }
+
     fn not_root(&self, path: &Path) -> Result<()> {
         if AbsolutePath::parse(
             PathStyle::NATIVE,
@@ -178,6 +222,26 @@ impl LocalFiles {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn names_root_or_ancestor(root: &Path, _: &Path, target: &Metadata) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = fs::canonicalize(root).map_err(|e| io_error(&e))?;
+    for ancestor in root.ancestors() {
+        let metadata = fs::metadata(ancestor).map_err(|e| io_error(&e))?;
+        if (metadata.dev(), metadata.ino()) == (target.dev(), target.ino()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+fn names_root_or_ancestor(root: &Path, target: &Path, _: &Metadata) -> Result<bool> {
+    let root = fs::canonicalize(root).map_err(|e| io_error(&e))?;
+    let target = fs::canonicalize(target).map_err(|e| io_error(&e))?;
+    Ok(root.starts_with(target))
 }
 
 // Native lookup can recognize additional aliases (such as a Windows short name or a
@@ -301,28 +365,165 @@ fn write(
     if data.len() > MAX_IO {
         return Err(EnvironmentError::Limit);
     }
+    if meta.is_some() && !overwrite {
+        return Err(EnvironmentError::Conflict);
+    }
+    let parent = path.parent().ok_or(EnvironmentError::InvalidPath)?;
     check_effect(cancel, authorized)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(overwrite)
-        .truncate(overwrite)
-        .create_new(!overwrite)
-        .open(path)
-        .map_err(|error| io_error(&error))?;
-    let mut remaining = data;
-    while !remaining.is_empty() {
-        // Opening already created or truncated the file. Every later failure is partial.
-        check_effect(cancel, authorized).map_err(|_| EnvironmentError::PartialWrite)?;
-        match file.write(remaining) {
-            Ok(0) => return Err(EnvironmentError::PartialWrite),
-            Ok(n) => remaining = &remaining[n..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
-            Err(_) => return Err(EnvironmentError::PartialWrite),
+    let mut stage = StagedFile::create(parent, meta.is_some()).map_err(|e| io_error(&e))?;
+    let file = stage.file.as_mut().expect("open stage");
+    for chunk in data.chunks(64 * 1024) {
+        check_effect(cancel, authorized)?;
+        file.write_all(chunk).map_err(|error| io_error(&error))?;
+    }
+    if let Some(existing) = meta {
+        file.set_permissions(existing.permissions())
+            .map_err(|error| io_error(&error))?;
+    }
+    file.sync_all().map_err(|error| io_error(&error))?;
+    drop(stage.file.take());
+    check_effect(cancel, authorized)?;
+    if overwrite {
+        match checked_metadata(path) {
+            Ok(current) if current.is_file() => (),
+            Err(EnvironmentError::NotFound) if meta.is_none() => (),
+            Ok(_) => return Err(EnvironmentError::InvalidPath),
+            Err(error) => return Err(error),
         }
     }
+    stage.publish(path, overwrite).map_err(|e| io_error(&e))?;
     Ok(FileResponse::Changed {
         bytes_written: Some(data.len() as u64),
     })
+}
+
+struct StagedFile {
+    #[cfg(unix)]
+    directory: File,
+    #[cfg(unix)]
+    name: String,
+    #[cfg(windows)]
+    _directory: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl StagedFile {
+    #[cfg(unix)]
+    fn create(parent: &Path, replaces: bool) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags, open, openat};
+
+        #[cfg(target_os = "linux")]
+        let access = OFlags::PATH;
+        #[cfg(not(target_os = "linux"))]
+        let access = OFlags::RDONLY;
+        let directory = File::from(open(
+            parent,
+            access | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let name = format!(".owlagent-stage-{}", uuid::Uuid::new_v4());
+        let permissions = if replaces { 0o600 } else { 0o666 };
+        let file = File::from(openat(
+            &directory,
+            name.as_str(),
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(permissions),
+        )?);
+        Ok(Self {
+            directory,
+            name,
+            file: Some(file),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn create(parent: &Path, _: bool) -> io::Result<Self> {
+        #[cfg(windows)]
+        let directory = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Keep the parent open without FILE_SHARE_DELETE until publication or cleanup.
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x0200_0000)
+                .open(parent)?
+        };
+        let path = parent.join(format!(".owlagent-stage-{}", uuid::Uuid::new_v4()));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self {
+            #[cfg(windows)]
+            _directory: directory,
+            path,
+            file: Some(file),
+        })
+    }
+
+    #[cfg(unix)]
+    fn publish(&self, destination: &Path, overwrite: bool) -> io::Result<()> {
+        use rustix::fs::{AtFlags, linkat, renameat};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = destination.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let current = fs::metadata(parent)?;
+        let staged = self.directory.metadata()?;
+        if (current.dev(), current.ino()) != (staged.dev(), staged.ino()) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if overwrite {
+            renameat(&self.directory, self.name.as_str(), &self.directory, name)?;
+        } else {
+            // A hard link publishes the completed inode without clobbering a racing creator.
+            linkat(
+                &self.directory,
+                self.name.as_str(),
+                &self.directory,
+                name,
+                AtFlags::empty(),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn publish(&self, destination: &Path, overwrite: bool) -> io::Result<()> {
+        if overwrite {
+            fs::rename(&self.path, destination)
+        } else {
+            fs::hard_link(&self.path, destination)
+        }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        #[cfg(unix)]
+        let _ = rustix::fs::unlinkat(
+            &self.directory,
+            self.name.as_str(),
+            rustix::fs::AtFlags::empty(),
+        );
+        #[cfg(not(unix))]
+        let _ = fs::remove_file(&self.path);
+        #[cfg(windows)]
+        if let Ok(meta) = fs::metadata(&self.path) {
+            // Only replacement stages inherit read-only permissions. A no-clobber
+            // publication has a writable inode shared with the destination.
+            let mut permissions = meta.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                if fs::set_permissions(&self.path, permissions).is_ok() {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
 }
 
 fn patch(
@@ -546,4 +747,81 @@ fn search_excludes_binary_candidates_before_paging_and_bounds_eof_probe() {
             64,
         )
     });
+}
+
+#[cfg(test)]
+mod staged_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn cancellation_and_unwind_leave_previous_bytes_without_stages() {
+        for unwind in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let target = directory.path().join("file");
+            fs::write(&target, b"old").unwrap();
+            let metadata = fs::metadata(&target).unwrap();
+            let cancel = CancellationToken::new();
+            let calls = AtomicUsize::new(0);
+            let guarded = || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                    assert!(!unwind, "unwind after stage has data");
+                    cancel.cancel();
+                    return false;
+                }
+                true
+            };
+            let written = std::panic::catch_unwind(|| {
+                write(
+                    &target,
+                    Some(&metadata),
+                    &vec![42; 2 * 64 * 1024],
+                    true,
+                    &cancel,
+                    &guarded,
+                )
+            });
+            assert_eq!(written.is_err(), unwind);
+            if let Ok(result) = written {
+                assert!(result.is_err());
+            }
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_cleanup_follows_original_directory_and_replace_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir().unwrap();
+        let parent = base.path().join("start");
+        let moved = base.path().join("moved");
+        fs::create_dir(&parent).unwrap();
+        let stage = StagedFile::create(&parent, false).unwrap();
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert!(stage.publish(&parent.join("file"), false).is_err());
+        drop(stage);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+        let target = parent.join("file");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        write(
+            &target,
+            Some(&fs::metadata(&target).unwrap()),
+            b"new",
+            true,
+            &CancellationToken::new(),
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
 }

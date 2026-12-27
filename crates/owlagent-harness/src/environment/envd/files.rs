@@ -273,7 +273,12 @@ impl Execution {
         cancel: &CancellationToken,
         effect: EffectContext<'_>,
     ) -> Result<FileResponse> {
-        let style = self.descriptor.style;
+        if !recursive {
+            let (entries, has_more) = self
+                .list_page(path, offset as u64, limit, cancel, effect)
+                .await?;
+            return Ok(FileResponse::Entries { entries, has_more });
+        }
         let mut directories = VecDeque::from([path.to_owned()]);
         let mut entries = Vec::new();
         let mut budget = WALK_PAGES;
@@ -281,40 +286,24 @@ impl Execution {
         let mut queued_bytes = path.len();
         while let Some(directory) = directories.pop_front() {
             queued_bytes -= directory.len();
-            let parent = AbsolutePath::parse(style, &directory)?;
             let mut page = 0_u64;
             loop {
-                authorize(cancel, effect)?;
                 budget = budget.checked_sub(1).ok_or(EnvironmentError::Limit)?;
-                let response = self.observe("file.list", json!({"path": {"path": to_eip_path(style, &directory)?}, "offset": page, "max_results": PAGE_ENTRIES, "include_hidden": true}), cancel).await?;
-                let batch = response["entries"]
-                    .as_array()
-                    .map_or(&[][..], Vec::as_slice);
-                if number(&response, "offset")? != page
-                    || batch.len() > PAGE_ENTRIES
-                    || number(&response, "omitted_unrepresentable_entries")? != 0
-                {
-                    return Err(EnvironmentError::Unrepresentable);
-                }
+                let (batch, has_more) = self
+                    .list_page(&directory, page, PAGE_ENTRIES, cancel, effect)
+                    .await?;
                 scan = scan
                     .checked_sub(batch.len())
                     .ok_or(EnvironmentError::Limit)?;
-                for value in batch {
-                    let entry = NativeEntry::parse(style, &value["info"])?.entry;
-                    let child = AbsolutePath::parse(style, &entry.path)?;
-                    let relative = string(value, "relative_path")?;
-                    if child.suffix(&parent).is_none_or(|suffix| suffix.len() != 1)
-                        || parent.join_component(relative)? != child
-                    {
-                        return Err(EnvironmentError::Unrepresentable);
-                    }
+                page += batch.len() as u64;
+                for entry in batch {
                     if offset == 0 && entries.len() == limit {
                         return Ok(FileResponse::Entries {
                             entries,
                             has_more: true,
                         });
                     }
-                    if recursive && entry.kind == FileKind::Directory {
+                    if entry.kind == FileKind::Directory {
                         queued_bytes += entry.path.len();
                         if queued_bytes > WALK_QUEUE_BYTES {
                             return Err(EnvironmentError::Limit);
@@ -327,19 +316,57 @@ impl Execution {
                         entries.push(entry);
                     }
                 }
-                if response["has_more"] != true {
+                if !has_more {
                     break;
                 }
-                if batch.is_empty() {
-                    return Err(EnvironmentError::Io);
-                }
-                page += batch.len() as u64;
             }
         }
         Ok(FileResponse::Entries {
             entries,
             has_more: false,
         })
+    }
+
+    async fn list_page(
+        &self,
+        directory: &str,
+        offset: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+        effect: EffectContext<'_>,
+    ) -> Result<(Vec<FileEntry>, bool)> {
+        authorize(cancel, effect)?;
+        let style = self.descriptor.style;
+        let parent = AbsolutePath::parse(style, directory)?;
+        let response = self.observe("file.list", json!({"path": {"path": to_eip_path(style, directory)?}, "offset": offset, "max_results": limit, "include_hidden": true}), cancel).await?;
+        let batch = response["entries"]
+            .as_array()
+            .ok_or(EnvironmentError::Unrepresentable)?;
+        let has_more = response["has_more"]
+            .as_bool()
+            .ok_or(EnvironmentError::Unrepresentable)?;
+        if number(&response, "offset")? != offset
+            || batch.len() > limit
+            || number(&response, "omitted_unrepresentable_entries")? != 0
+            || (has_more && batch.is_empty())
+        {
+            return Err(EnvironmentError::Unrepresentable);
+        }
+        let entries = batch
+            .iter()
+            .map(|value| {
+                let entry = NativeEntry::parse(style, &value["info"])?.entry;
+                let child = AbsolutePath::parse(style, &entry.path)?;
+                let relative = string(value, "relative_path")?;
+                if child.suffix(&parent).is_none_or(|suffix| suffix.len() != 1)
+                    || parent.join_component(relative)? != child
+                {
+                    return Err(EnvironmentError::Unrepresentable);
+                }
+                Ok(entry)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((entries, has_more))
     }
 
     async fn search(

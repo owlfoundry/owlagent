@@ -1,6 +1,8 @@
 //! ACP v1 JSON-RPC client over local stdio or an already-authorized Host stream.
 
 pub mod bridge;
+mod config;
+pub use config::ConfigValue;
 pub mod environment;
 mod prompt;
 mod transport;
@@ -126,6 +128,7 @@ pub struct Client {
     children: std::collections::BTreeMap<String, String>,
     incarnation: Uuid,
     association: Option<Association>,
+    settings: config::Settings,
     capabilities: ClientCapabilities,
     negotiated: Negotiated,
     // Pessimistic around every wire operation: dropping its future cannot allow reuse.
@@ -165,6 +168,7 @@ impl Client {
             children: std::collections::BTreeMap::new(),
             incarnation: Uuid::new_v4(),
             association: None,
+            settings: config::Settings::default(),
             capabilities: ClientCapabilities::default(),
             negotiated: Negotiated::default(),
             retired: false,
@@ -287,7 +291,7 @@ impl Client {
             return Err(AcpError::Unsupported);
         }
         let mut params = json!({"cwd":setup.cwd,"mcpServers":setup.mcp_servers});
-        let session_id = if let Some(association) = setup.existing {
+        let (session_id, result) = if let Some(association) = setup.existing {
             let method = if caps["sessionCapabilities"]["resume"].is_object() {
                 "session/resume"
             } else if caps["loadSession"] == true {
@@ -296,15 +300,18 @@ impl Client {
                 return Err(AcpError::Unsupported);
             };
             params["sessionId"] = json!(association.session_id);
-            self.request(method, params).await?;
-            association.session_id
+            let result = self.request(method, params).await?;
+            (association.session_id, result)
         } else {
-            self.request("session/new", params).await?["sessionId"]
+            let result = self.request("session/new", params).await?;
+            let id = result["sessionId"]
                 .as_str()
                 .filter(|id| valid_id(id))
                 .ok_or(AcpError::Protocol)?
-                .to_owned()
+                .to_owned();
+            (id, result)
         };
+        self.settings.setup(&result)?;
         Ok(Association {
             key: setup.key,
             session_id,
@@ -329,6 +336,7 @@ impl Client {
             tokio::time::timeout(self.limits.setup, self.request("session/close", params)).await;
         result.map_err(|_| AcpError::Unknown)??;
         self.association = None;
+        self.settings = config::Settings::default();
         // This client initializes and serves exactly one association per connection.
         Ok(())
     }
@@ -369,17 +377,25 @@ impl Client {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, AcpError> {
+        let expected_session = params["sessionId"].as_str().map(str::to_owned);
         let id = self.id()?;
         self.transport.write(request(id, method, params)).await?;
         loop {
             let frame = self.transport.read().await?;
             check_envelope(&frame)?;
             if frame["method"].is_string() {
-                // Replay and setup updates cannot gain authority. Requests receive an error.
+                // Replay notifications cannot gain callback authority.
                 if let Some(peer_id) = peer_id(&frame) {
                     self.transport
                         .write(error(peer_id, -32601, "callback unavailable during setup"))
                         .await?;
+                } else if frame["method"] == "session/update"
+                    && expected_session
+                        .as_deref()
+                        .is_some_and(|id| frame["params"]["sessionId"].as_str() == Some(id))
+                {
+                    self.settings
+                        .update(&mut frame["params"]["update"].clone())?;
                 }
             } else {
                 if frame["id"].as_u64() != Some(id) {

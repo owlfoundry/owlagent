@@ -244,6 +244,16 @@ pub struct EnvironmentDescriptor {
 pub trait EnvironmentSource: Send + Sync {
     fn descriptor(&self) -> EnvironmentDescriptor;
 
+    #[doc(hidden)]
+    fn native_paths_pending(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn filesystem_scope(&self) -> super::FilesystemScope {
+        super::FilesystemScope::Directory
+    }
+
     /// Pure validation of already hydrated state, including whether absence is compatible.
     ///
     /// # Errors
@@ -354,6 +364,17 @@ pub trait EnvironmentExecution: Send + Sync {
             check_effect(&cancel, effect.authorized)?;
             self.files(request, cancel).await
         })
+    }
+
+    /// Root-confined access for automatic context discovery, including on Host-scoped mounts.
+    #[doc(hidden)]
+    fn files_scoped<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> BoxFuture<'a, Result<FileResponse>> {
+        self.files_for(request, cancel, effect)
     }
 
     /// Owned equivalent of `files_for` for providers that dispatch on a blocking worker.

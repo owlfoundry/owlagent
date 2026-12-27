@@ -14,8 +14,8 @@ use crate::checkpoint::PortableState;
 
 use super::{
     Action, DiscoveredProcess, EnvironmentBinding, EnvironmentDescriptor, EnvironmentError,
-    EnvironmentSource, EnvironmentUse, PathStyle, ProcessControl, ProcessOperation, Result,
-    TargetEvidence,
+    EnvironmentSource, EnvironmentUse, FilesystemScope, PathStyle, ProcessControl,
+    ProcessOperation, Result, TargetEvidence,
     computer::ComputerScope,
     path::AbsolutePath,
     readiness::{self, Lease, Ready, Status},
@@ -108,19 +108,37 @@ pub(super) struct Mount {
     pub(super) config: EnvironmentMount,
     pub(super) configured: EnvironmentDescriptor,
     pub(super) actions: BTreeSet<Action>,
-    pub(super) native_root: AbsolutePath,
+    pub(super) native_root: Option<AbsolutePath>,
     pub(super) provider_cwd: Option<AbsolutePath>,
     working_directory: Option<AbsolutePath>,
+    filesystem_scope: FilesystemScope,
+    pub(super) native_paths_pending: bool,
 }
 
 impl Mount {
     fn validate(config: EnvironmentMount) -> Result<Self> {
         let configured = config.source.descriptor();
+        let filesystem_scope = config.source.filesystem_scope();
         let style = configured.style;
-        let native_root = AbsolutePath::parse(style, &configured.root)?;
+        let native_paths_pending = config.source.native_paths_pending();
+        let native_root = if native_paths_pending {
+            if !configured.root.is_empty()
+                || !configured.cwd.is_empty()
+                || config.working_directory.is_some()
+                || filesystem_scope != FilesystemScope::Directory
+            {
+                return Err(EnvironmentError::InvalidCatalog);
+            }
+            None
+        } else {
+            Some(AbsolutePath::parse(style, &configured.root)?)
+        };
         let parse_cwd = |raw: &str| {
             let cwd = AbsolutePath::parse(style, raw)?;
-            if cwd.suffix(&native_root).is_none() {
+            if native_root
+                .as_ref()
+                .is_some_and(|root| cwd.suffix(root).is_none())
+            {
                 return Err(EnvironmentError::InvalidCatalog);
             }
             Ok(cwd)
@@ -158,7 +176,37 @@ impl Mount {
             native_root,
             provider_cwd,
             working_directory,
+            filesystem_scope,
+            native_paths_pending,
         })
+    }
+
+    fn host_files(&self, action: Action) -> bool {
+        self.filesystem_scope == FilesystemScope::Host
+            && matches!(
+                action,
+                Action::Stat
+                    | Action::Read
+                    | Action::Stream
+                    | Action::List
+                    | Action::Search
+                    | Action::Write
+                    | Action::Patch
+                    | Action::Move
+                    | Action::Remove
+                    | Action::CopySource
+                    | Action::CopyDestination
+            )
+    }
+
+    pub(super) fn configured_style(&self) -> Option<PathStyle> {
+        (!self.native_paths_pending).then_some(self.configured.style)
+    }
+
+    pub(super) fn configured_root(&self) -> String {
+        self.native_root
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string)
     }
 
     pub(super) fn configured_cwd(&self) -> Option<&AbsolutePath> {
@@ -554,7 +602,7 @@ fn record_join(
 struct StateBinding {
     envelope_version: u8,
     alias: String,
-    style: PathStyle,
+    style: Option<PathStyle>,
     root: String,
     working_directory: Option<String>,
     provider_cwd: Option<String>,
@@ -574,8 +622,8 @@ fn pack(mount: &Mount, state: PortableState) -> Result<PortableState> {
     let data = StateBinding {
         envelope_version: ENVIRONMENT_STATE_VERSION,
         alias: mount.config.alias.clone(),
-        style: mount.configured.style,
-        root: mount.native_root.to_string(),
+        style: mount.configured_style(),
+        root: mount.configured_root(),
         working_directory: mount.working_directory.as_ref().map(ToString::to_string),
         provider_cwd: mount.provider_cwd.as_ref().map(ToString::to_string),
         target: binding.target.clone(),
@@ -602,8 +650,8 @@ fn unpack(mount: &Mount, state: &PortableState) -> Result<PortableState> {
     let data: StateBinding = serde_json::from_slice(bytes).map_err(|_| EnvironmentError::State)?;
     if data.envelope_version != ENVIRONMENT_STATE_VERSION
         || data.alias != mount.config.alias
-        || data.style != mount.configured.style
-        || data.root != mount.native_root.to_string()
+        || data.style != mount.configured_style()
+        || data.root != mount.configured_root()
         || data.working_directory != mount.working_directory.as_ref().map(ToString::to_string)
         || data.provider_cwd != mount.provider_cwd.as_ref().map(ToString::to_string)
         || data.target != binding.target
@@ -675,7 +723,8 @@ pub struct MountOutline {
     pub id: MountId,
     pub alias: String,
     pub default: bool,
-    pub path_style: PathStyle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_style: Option<PathStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<String>,
     pub actions_source: &'static str,
@@ -705,6 +754,7 @@ struct ProcessReference {
 pub(super) struct Route {
     pub(super) mount: Arc<Mount>,
     pub(super) action: Action,
+    pub(super) style: Option<PathStyle>,
     pub(super) native: Option<AbsolutePath>,
     pub(super) cwd: Option<AbsolutePath>,
     // Operands that depend on the verified live default, even after resolution.
@@ -714,6 +764,17 @@ pub(super) struct Route {
 }
 
 impl Route {
+    pub(super) fn live_style(&self) -> Result<PathStyle> {
+        self.style.ok_or(EnvironmentError::Stale)
+    }
+
+    pub(super) fn contains(&self, path: &AbsolutePath) -> bool {
+        self.mount
+            .native_root
+            .as_ref()
+            .is_none_or(|root| path.suffix(root).is_some())
+    }
+
     pub(super) fn authorize(&self) -> Result<()> {
         let binding = &self.mount.config.binding;
         let path = self.native.as_ref().map(ToString::to_string);
@@ -733,6 +794,7 @@ impl Route {
     pub(super) fn same(&self, other: &Self) -> bool {
         self.mount.id == other.mount.id
             && self.action == other.action
+            && self.style == other.style
             && self.native == other.native
             && self.cwd == other.cwd
             && self.process == other.process
@@ -752,6 +814,7 @@ impl Route {
         };
         self.mount.id == actual.mount.id
             && self.action == actual.action
+            && self.style.is_none_or(|style| actual.style == Some(style))
             && self.process == actual.process
             && self.relative_cwd == actual.relative_cwd
             && self.relative_path == actual.relative_path
@@ -941,7 +1004,10 @@ impl Environment {
                         id: mount.id,
                         alias: mount.config.alias.clone(),
                         default: self.default(&table) == Some(mount.id),
-                        path_style: mount.configured.style,
+                        path_style: match &entry.status {
+                            Status::Ready(ready) => Some(ready.cwd.style()),
+                            _ => mount.configured_style(),
+                        },
                         working_directory: mount
                             .working_directory
                             .as_ref()
@@ -1110,6 +1176,45 @@ impl Environment {
         self.resolve_operands(entry, action, selector, reference.as_ref(), live_cwd)
     }
 
+    fn resolve_host_operand(
+        mount: &Mount,
+        action: Action,
+        style: PathStyle,
+        raw: &str,
+    ) -> Result<AbsolutePath> {
+        let mutation = matches!(
+            action,
+            Action::Write | Action::Patch | Action::Move | Action::Remove | Action::CopyDestination
+        );
+        if mutation && matches!(raw, "." | "..") {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        if matches!(
+            action,
+            Action::Write | Action::Patch | Action::CopyDestination
+        ) {
+            style.file_operand(raw)?;
+        }
+        let path = if style.operand_is_anchored(raw) {
+            AbsolutePath::parse_host(style, raw)?
+        } else {
+            mount
+                .configured_cwd()
+                .ok_or(EnvironmentError::InvalidCatalog)?
+                .join_host(raw)?
+        };
+        if mutation
+            && (path.is_root()
+                || mount
+                    .native_root
+                    .as_ref()
+                    .is_some_and(|root| root.suffix(&path).is_some()))
+        {
+            return Err(EnvironmentError::Denied);
+        }
+        Ok(path)
+    }
+
     fn resolve_operands(
         &self,
         entry: &Entry,
@@ -1126,8 +1231,36 @@ impl Environment {
             return Err(EnvironmentError::Unsupported);
         }
         let configured_cwd = mount.configured_cwd();
+        let style = mount
+            .configured_style()
+            .or_else(|| live_cwd.map(AbsolutePath::style));
         let resolve = |raw: &str| -> Result<_> {
-            let style = mount.configured.style;
+            if mount.native_paths_pending {
+                if raw.is_empty() || raw.contains('\0') {
+                    return Err(EnvironmentError::InvalidPath);
+                }
+                let absolute = match (style, live_cwd) {
+                    (Some(style), _) if style.operand_is_anchored(raw) => {
+                        Some(AbsolutePath::parse(style, raw)?)
+                    }
+                    (_, Some(base)) => Some(base.join(raw)?),
+                    _ => None,
+                };
+                return Ok((absolute, Some(raw.to_owned())));
+            }
+            let style = style.ok_or(EnvironmentError::Stale)?;
+            if mount.host_files(action) {
+                return Self::resolve_host_operand(mount, action, style, raw)
+                    .map(|path| (Some(path), None));
+            }
+            if mount.configured.target.namespace == "direct_local"
+                && matches!(
+                    action,
+                    Action::Write | Action::Patch | Action::CopyDestination
+                )
+            {
+                style.file_operand(raw)?;
+            }
             let (absolute, relative) = if style.operand_is_anchored(raw) {
                 (Some(AbsolutePath::parse(style, raw)?), None)
             } else {
@@ -1141,10 +1274,12 @@ impl Environment {
                     )
                 }
             };
-            if absolute
-                .as_ref()
-                .is_some_and(|path| path.suffix(&mount.native_root).is_none())
-            {
+            if absolute.as_ref().is_some_and(|path| {
+                mount
+                    .native_root
+                    .as_ref()
+                    .is_some_and(|root| path.suffix(root).is_none())
+            }) {
                 return Err(EnvironmentError::InvalidPath);
             }
             Ok((absolute, relative))
@@ -1165,6 +1300,7 @@ impl Environment {
         Ok(Route {
             mount: mount.clone(),
             action,
+            style,
             native,
             cwd,
             relative_path,
@@ -1384,13 +1520,15 @@ impl Environment {
     }
 
     pub(super) fn project(route: &Route, native: &str) -> Result<String> {
-        let native = AbsolutePath::parse(route.mount.configured.style, native)
+        let native = AbsolutePath::parse(route.live_style()?, native)
             .map_err(|_| EnvironmentError::Unrepresentable)?;
         let requested = route
             .native
             .as_ref()
             .ok_or(EnvironmentError::Unrepresentable)?;
-        if native.suffix(&route.mount.native_root).is_none() || native.suffix(requested).is_none() {
+        if (!route.mount.host_files(route.action) && !route.contains(&native))
+            || native.suffix(requested).is_none()
+        {
             return Err(EnvironmentError::Unrepresentable);
         }
         Ok(native.to_string())
@@ -1438,12 +1576,9 @@ impl Environment {
                 let cwd = process
                     .cwd
                     .as_deref()
-                    .map(|raw| AbsolutePath::parse(mount.configured.style, raw))
+                    .map(|raw| AbsolutePath::parse(pinned.lease.ready.cwd.style(), raw))
                     .transpose()?;
-                if cwd
-                    .as_ref()
-                    .is_some_and(|cwd| cwd.suffix(&mount.native_root).is_none())
-                {
+                if cwd.as_ref().is_some_and(|cwd| !pinned.route.contains(cwd)) {
                     return Err(EnvironmentError::Unrepresentable);
                 }
                 Ok((

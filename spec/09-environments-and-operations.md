@@ -47,15 +47,20 @@ of the provider codec version; an older logical-addressing envelope or a swapped
 3. Parse operands using the selected target's style and enforce the provider root. POSIX uses `/`
    and case-sensitive components. Windows accepts either separator and uses target comparison
    rules for drive, UNC and components. Display `C:/…` or `//server/share/…` with original spelling.
-   Fold repeated separators and `.`; reject empty input, NUL, `..`, drive-relative paths,
-   incomplete UNC and device namespaces. Shell scripts and argument vectors are not rewritten.
+   Fold repeated separators and `.`; reject empty input, NUL, drive-relative paths, incomplete
+   UNC and device namespaces. Directory scope rejects `..`; Direct Local Host scope resolves
+   it lexically for explicit file operations. Shell scripts and argument vectors are unchanged.
 4. Resolve relative paths against the mount override, then the configured provider default, then
    the verified live default. An explicit shell `cwd` takes precedence; a relative `cwd` uses the
    same base. The root is a containment boundary and does not provide a fallback working directory.
 5. If the base is unknown, review captures the mount and normalized relative operand without
    preparing it. The Host receives no invented absolute address. On first authorized use, resolve
    against the verified live default on that incarnation and authorize the exact action and native
-   operands before pinning. Replacement or default changes cannot redirect a reviewed operation.
+   operands before pinning. An external Envd catalog can also omit static native path evidence;
+   its inert outline omits path style, and review captures undecoded operands until activation.
+   A ready Session provides the verified style and working directory. Canonical absolute paths
+   can address different Windows drives under the same authorized Session. Replacement or default
+   changes cannot redirect a reviewed operation.
 
 Returned stat, list and search paths use the selected style. Each returned address is checked
 against the provider boundary and requested entry or subtree and paired with the effective alias.
@@ -97,7 +102,7 @@ stateDiagram-v2
 context projection do not invoke it. Harness invokes it only for an admitted mount use and
 groups concurrent first uses into one readiness flight for that incarnation. The resulting
 connector opens an execution, verifies the exact target and live capability evidence, and
-requires a canonical absolute native `cwd` inside the provider root. The live Session default
+requires a canonical absolute native `cwd` inside any configured provider root. The live Session default
 matches any configured provider default; the independent mount override may differ.
 The aggregate publishes only the current incarnation and closes an invalid unpublished
 execution. The live descriptor can narrow the configured ceiling. Ready establishes a usable
@@ -215,6 +220,39 @@ Page continuation expects the original query and a compatible live filesystem vi
 snapshot or a new capability. Media reads preserve the exact captured file scope and then hand
 detached content to the [media boundary](12-memory-objects-and-media.md), which grants no
 filesystem authority to a separate inference service.
+
+### Direct Local filesystem scope
+
+Directory is the default Direct Local scope. It confines filesystem traversal to the configured
+root and rejects symbolic links in an operand. The Host can explicitly select Host scope for
+native file tools. Absolute operands use native anchors and relative operands start in the
+mount's working directory. Explicit reads can follow symbolic links. Automatic context and
+Skill discovery always use the Directory scope, and shell working directories remain confined.
+
+Mutations reject bare `.` and `..`, filesystem roots, ancestors of the configured root, and
+final symbolic-link targets. File writes and patches also reject a trailing separator or `/.`.
+Direct Local writes and patches stage a new file in the destination directory, synchronize its
+bytes, and atomically publish it. Replacements retain destination permissions. A cancelled or
+failed stage before publication leaves the previous destination intact and removes its stage
+when the worker unwinds. An abrupt process exit can leave an unpublished staging file.
+
+For Envd, a shallow list forwards its requested offset and limit to a single native page.
+Recursive listing uses bounded breadth-first traversal over native pages.
+
+### Local tool execution owner
+
+An embedded Host can bind `LocalToolExecutionRuntime` to own and observe admitted tool work.
+`ToolExecutionCapability` presents controls and pending records from that same runtime under the
+caller's current authority. See [execution ownership](06-execution-ownership-and-effect-recovery.md#tool-execution-runtime)
+for the admission and release contract.
+
+The runtime bounds active executions and retains terminal results up to configured capacity and
+TTL. A bounded set of expired records preserves admission evidence after result eviction;
+a missing record never proves that an effect can be replayed. `close` seals admission and
+requests cancellation of live native work without cancelling pending external requests.
+`retire` additionally stops the actor; retire it before reusing its private record store.
+On reopen, unfinished native execution records become lost without dispatching again.
+Ownerless external requests remain answerable under the original contract and expiry.
 
 ### File Skill sources
 

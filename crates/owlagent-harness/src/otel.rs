@@ -153,6 +153,42 @@ pub(crate) struct Binding {
     pub(crate) lineage: Lineage,
     pub(crate) ceiling: Option<TraceContent>,
     pub(crate) session_id: Option<Arc<str>>,
+    pub(crate) user_id: Option<Arc<str>>,
+    pub(crate) root_attributes: Vec<KeyValue>,
+}
+
+impl crate::run::RunBindings<'_> {
+    /// Set a Host-authorized trace user identifier. Invalid values are omitted.
+    #[must_use]
+    pub fn with_otel_user_id(mut self, user_id: impl AsRef<str>) -> Self {
+        self.otel.user_id = valid_session_id(user_id.as_ref()).map(Arc::from);
+        self
+    }
+
+    /// Set bounded, Host-approved attributes for the root Run span. Reserved and invalid keys
+    /// are omitted. Attach no credentials or other material outside your disclosure policy.
+    #[must_use]
+    pub fn with_otel_root_attributes(mut self, attributes: BTreeMap<String, String>) -> Self {
+        self.otel.root_attributes = attributes
+            .into_iter()
+            .filter(|(key, value)| {
+                !matches!(key.as_str(), "session.id" | "user.id")
+                    && !["owlagent.", "langfuse.", "gen_ai."]
+                        .iter()
+                        .any(|prefix| key.starts_with(prefix))
+                    && !key.is_empty()
+                    && key.len() <= 128
+                    && key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+                    && value.len() <= 512
+                    && !value.chars().any(char::is_control)
+            })
+            .take(32)
+            .map(|(key, value)| KeyValue::new(key, value))
+            .collect();
+        self
+    }
 }
 
 #[derive(Default)]
@@ -191,10 +227,19 @@ impl Signals {
                 .session_id
                 .or_else(|| thread.and_then(valid_session_id).map(Arc::from))
         };
+        let user_id = (content_policy != TraceContent::None)
+            .then_some(binding.user_id)
+            .flatten();
         let context = self.trace.as_ref().map(|(tracer, _)| {
+            let mut attributes = identity_attributes(session_id.as_deref(), user_id.as_deref());
+            if content_policy != TraceContent::None
+                && !matches!(binding.lineage, Lineage::Inline(_))
+            {
+                attributes.extend(binding.root_attributes);
+            }
             let mut builder = tracer
                 .span_builder("harness.run")
-                .with_attributes(session_attributes(session_id.as_deref()));
+                .with_attributes(attributes);
             let parent = match binding.lineage {
                 Lineage::Parent(parent) => parent,
                 Lineage::Inline(Some(parent)) => Context::new().with_remote_span_context(parent),
@@ -219,6 +264,7 @@ impl Signals {
             context,
             content: content_policy,
             session_id,
+            user_id,
             active,
         }
     }
@@ -314,6 +360,7 @@ pub(crate) struct Run {
     content: TraceContent,
     active: Option<Active>,
     session_id: Option<Arc<str>>,
+    user_id: Option<Arc<str>>,
 }
 
 impl Run {
@@ -333,6 +380,7 @@ impl Run {
             parent: parent.or(self.context.as_ref()).cloned(),
             content: self.content,
             session_id: self.session_id.clone(),
+            user_id: self.user_id.clone(),
         }
     }
 
@@ -468,6 +516,7 @@ pub(crate) struct Operations {
     parent: Option<Context>,
     content: TraceContent,
     session_id: Option<Arc<str>>,
+    user_id: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -479,6 +528,25 @@ pub(crate) struct DispatchStart {
 impl DispatchStart {
     pub(crate) fn elapsed(self) -> f64 {
         self.monotonic.elapsed().as_secs_f64()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GenerationAttributes {
+    pub(crate) requested: Option<String>,
+    pub(crate) served: Option<String>,
+    pub(crate) usage: owlagent_core::Usage,
+    pub(crate) skills: u32,
+}
+
+impl GenerationAttributes {
+    pub(crate) fn evidence(&mut self, evidence: &owlagent_model::GenerationEvidence) {
+        self.served = evidence
+            .served_id
+            .as_deref()
+            .and_then(valid_session_id)
+            .map(str::to_owned);
+        self.usage = evidence.usage.usage.counts;
     }
 }
 
@@ -496,7 +564,7 @@ impl Operations {
         &self,
         start: DispatchStart,
         first_chunk: Option<f64>,
-        reasoning: Option<u64>,
+        generation: &GenerationAttributes,
     ) {
         let duration = start.elapsed();
         if let Some((wall, (parent, (tracer, _)))) = start
@@ -504,17 +572,39 @@ impl Operations {
             .zip(self.parent.as_ref().zip(self.signals.trace.as_ref()))
         {
             let end = SystemTime::now();
-            let mut attributes = session_attributes(self.session_id.as_deref());
+            let mut attributes =
+                identity_attributes(self.session_id.as_deref(), self.user_id.as_deref());
+            attributes.push(KeyValue::new("gen_ai.operation.name", "chat"));
+            for (key, value) in [
+                ("gen_ai.request.model", &generation.requested),
+                ("gen_ai.response.model", &generation.served),
+            ] {
+                if let Some(value) = value {
+                    attributes.push(KeyValue::new(key, value.clone()));
+                }
+            }
+            for (key, value) in [
+                ("gen_ai.usage.input_tokens", generation.usage.input_tokens),
+                ("gen_ai.usage.output_tokens", generation.usage.output_tokens),
+                (
+                    "gen_ai.usage.reasoning.output_tokens",
+                    generation.usage.reasoning_tokens,
+                ),
+            ] {
+                if let Some(value) = value.and_then(|value| i64::try_from(value).ok()) {
+                    attributes.push(KeyValue::new(key, value));
+                }
+            }
+            if self.content != TraceContent::None && generation.skills > 0 {
+                attributes.push(KeyValue::new(
+                    "owlagent.skills.available_count",
+                    i64::from(generation.skills.min(256)),
+                ));
+            }
             if let Some(first_chunk) = first_chunk {
                 attributes.push(KeyValue::new(
                     "gen_ai.response.time_to_first_chunk",
                     first_chunk,
-                ));
-            }
-            if let Some(reasoning) = reasoning.and_then(|value| i64::try_from(value).ok()) {
-                attributes.push(KeyValue::new(
-                    "gen_ai.usage.reasoning.output_tokens",
-                    reasoning,
                 ));
             }
             tracer
@@ -541,9 +631,12 @@ impl Operations {
                 .as_ref()
                 .zip(self.parent.as_ref())
                 .map(|((tracer, _), parent)| {
-                    let builder = tracer
-                        .span_builder(kind.name())
-                        .with_attributes(session_attributes(self.session_id.as_deref()));
+                    let mut attributes =
+                        identity_attributes(self.session_id.as_deref(), self.user_id.as_deref());
+                    if matches!(kind, Kind::Tool) {
+                        attributes.push(KeyValue::new("gen_ai.operation.name", "execute_tool"));
+                    }
+                    let builder = tracer.span_builder(kind.name()).with_attributes(attributes);
                     Context::new().with_span(tracer.build_with_context(builder, parent))
                 });
         Operation {
@@ -553,6 +646,7 @@ impl Operations {
             start: self.signals.metrics.as_ref().map(|_| Instant::now()),
             content: self.content,
             session_id: self.session_id.clone(),
+            user_id: self.user_id.clone(),
         }
     }
 }
@@ -564,6 +658,7 @@ pub(crate) struct Operation {
     start: Option<Instant>,
     content: TraceContent,
     pub(crate) session_id: Option<Arc<str>>,
+    pub(crate) user_id: Option<Arc<str>>,
 }
 
 impl Operation {
@@ -675,10 +770,10 @@ pub(crate) fn valid_session_id(value: &str) -> Option<&str> {
         .then_some(value)
 }
 
-fn session_attributes(session: Option<&str>) -> Vec<KeyValue> {
-    session
+fn identity_attributes(session: Option<&str>, user: Option<&str>) -> Vec<KeyValue> {
+    [("session.id", session), ("user.id", user)]
         .into_iter()
-        .map(|id| KeyValue::new("session.id", id.to_owned()))
+        .filter_map(|(key, value)| value.map(|id| KeyValue::new(key, id.to_owned())))
         .collect()
 }
 

@@ -206,6 +206,32 @@ pub struct ExecutionInfo {
 pub enum Query {
     Execution(ExecutionId),
     Admission(AdmissionKey),
+    Page {
+        cursor: Option<String>,
+        limit: usize,
+        status: Option<ExecutionStatus>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionPage {
+    pub items: Vec<ExecutionInfo>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentWaitMode {
+    #[default]
+    Any,
+    All,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaitRequest {
+    pub executions: Vec<ExecutionId>,
+    pub mode: SubagentWaitMode,
+    pub budget: Duration,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -213,6 +239,7 @@ pub enum Query {
 pub enum Info {
     Execution(ExecutionInfo),
     Admission(AdmissionOutcome),
+    Page(ExecutionPage),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -247,9 +274,8 @@ pub trait SubagentOperator: Send + Sync {
     fn wait(
         &self,
         caller: ParentCall,
-        execution: ExecutionId,
-        budget: Duration,
-    ) -> BoxFuture<'_, Result<ExecutionInfo, SafeFailure>>;
+        request: WaitRequest,
+    ) -> BoxFuture<'_, Result<Vec<ExecutionInfo>, SafeFailure>>;
     fn steer(
         &self,
         caller: ParentCall,

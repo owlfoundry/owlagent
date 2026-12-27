@@ -1206,3 +1206,72 @@ async fn direct_local_rejects_restrictive_egress_initially_and_on_dynamic_mount(
     assert!(dynamic.view().outline().mounts.is_empty());
     close(&dynamic).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_files_are_explicit_but_skill_traversal_stays_inside_the_root() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("root");
+    let skills = parent.path().join("outside/example");
+    fs::create_dir_all(&skills).unwrap();
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    symlink(parent.path().join("outside"), root.join(".agents/skills")).unwrap();
+    fs::write(skills.join("SKILL.md"), "outside").unwrap();
+    symlink(&skills, root.join("linked-dir")).unwrap();
+    symlink(skills.join("SKILL.md"), root.join("linked-file")).unwrap();
+    let root = root.to_str().unwrap();
+    let provider = direct_local::LocalEnvironmentSource::new(root, root, None)
+        .unwrap()
+        .with_filesystem_scope(FilesystemScope::Host);
+    let (owner, _) = live([mount(Arc::new(provider), "native")], None);
+    let view = owner.view();
+    for path in [
+        "../outside/example/SKILL.md",
+        "linked-file",
+        skills.join("SKILL.md").to_str().unwrap(),
+    ] {
+        let read = call(view.clone(), Action::Read, json!({"path":path}))
+            .await
+            .unwrap();
+        assert!(read.to_string().contains("b3V0c2lkZQ"));
+    }
+    for path in ["linked-file", ".", "..", "file/", "file/."] {
+        assert!(
+            call(
+                view.clone(),
+                Action::Write,
+                json!({"path":path,"text":"replacement","overwrite":true})
+            )
+            .await
+            .is_err(),
+            "{path}"
+        );
+    }
+    for path in ["/", root, parent.path().to_str().unwrap()] {
+        assert_eq!(
+            call(
+                view.clone(),
+                Action::Remove,
+                json!({"path":path,"recursive":true})
+            )
+            .await,
+            Err(EnvironmentError::Denied)
+        );
+    }
+    assert!(
+        view.skill_files(
+            Selector {
+                path: Some(".agents/skills".into()),
+                ..Selector::default()
+            },
+            8,
+            &CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read(skills.join("SKILL.md")).unwrap(), b"outside");
+    close(&owner).await;
+}

@@ -42,6 +42,17 @@ impl PathStyle {
         })
     }
 
+    pub(crate) fn file_operand(self, value: &str) -> Result<()> {
+        let final_part = value
+            .rsplit(|c| self.separates(c))
+            .next()
+            .unwrap_or_default();
+        if matches!(final_part, "" | "." | "..") {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        Ok(())
+    }
+
     fn separates(self, c: char) -> bool {
         c == '/' || (self == Self::Windows && c == '\\')
     }
@@ -129,6 +140,14 @@ impl Eq for AbsolutePath {}
 
 impl AbsolutePath {
     pub(crate) fn parse(style: PathStyle, value: &str) -> Result<Self> {
+        Self::parse_with(style, value, false)
+    }
+
+    pub(crate) fn parse_host(style: PathStyle, value: &str) -> Result<Self> {
+        Self::parse_with(style, value, true)
+    }
+
+    fn parse_with(style: PathStyle, value: &str, host: bool) -> Result<Self> {
         let (anchor, rest) = match (style, value.as_bytes()) {
             (PathStyle::Posix, [b'/', ..]) => (Anchor::Posix, value),
             (PathStyle::Windows, [drive, b':', b'/' | b'\\', ..])
@@ -161,7 +180,11 @@ impl AbsolutePath {
             segments: Vec::new(),
             keys: Vec::new(),
         };
-        path.extend(segments(style, rest)?);
+        if host {
+            path.extend_host(rest)?;
+        } else {
+            path.extend(segments(style, rest)?);
+        }
         Ok(path)
     }
 
@@ -179,6 +202,37 @@ impl AbsolutePath {
         let mut next = self.clone();
         next.extend(segments(self.style(), relative)?);
         Ok(next)
+    }
+
+    pub(crate) fn join_host(&self, relative: &str) -> Result<Self> {
+        if relative.is_empty() || self.style().operand_is_anchored(relative) {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        let mut path = self.clone();
+        path.extend_host(relative)?;
+        Ok(path)
+    }
+
+    fn extend_host(&mut self, operand: &str) -> Result<()> {
+        let style = self.style();
+        for part in operand.split(|c| style.separates(c)) {
+            match part {
+                "" | "." => (),
+                ".." => {
+                    self.keys.pop();
+                    self.segments.pop();
+                }
+                part => {
+                    style.component(part)?;
+                    self.extend([part]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_root(&self) -> bool {
+        self.segments.is_empty()
     }
 
     pub(crate) fn join_component(&self, name: &str) -> Result<Self> {
@@ -293,4 +347,30 @@ mod tests {
             assert!(Path::parse(Windows, value).is_err(), "{value:?}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn host_windows_paths_preserve_drive_anchors_and_reject_ambiguous_file_operands() {
+    let style = PathStyle::Windows;
+    let cwd = AbsolutePath::parse(style, r"C:\work\cwd").unwrap();
+    assert_eq!(
+        cwd.join_host(r"..\file").unwrap().to_string(),
+        "C:/work/file"
+    );
+    assert_eq!(
+        AbsolutePath::parse_host(style, r"D:\elsewhere\..\file")
+            .unwrap()
+            .to_string(),
+        "D:/file"
+    );
+    assert!(AbsolutePath::parse_host(style, r"D:file").is_err());
+    assert_eq!(
+        AbsolutePath::parse_host(style, r"D:\..\file")
+            .unwrap()
+            .to_string(),
+        "D:/file"
+    );
+    assert!(style.file_operand(r"D:\file\.").is_err());
+    assert!(style.file_operand("D:/file/").is_err());
 }

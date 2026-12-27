@@ -862,3 +862,108 @@ async fn settled_output(truncated: bool, first: &str) {
         []
     );
 }
+
+#[tokio::test]
+async fn config_options_restore_and_absorb_root_updates_while_idle_and_streaming() {
+    let (host, peer) = tokio::io::duplex(16 * 1024);
+    let mut client = Client::connected(host, Limits::default());
+    let mut setup = setup();
+    setup.existing = Some(Association {
+        key: setup.key.clone(),
+        session_id: "root".into(),
+    });
+    let peer = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = BufReader::new(read);
+        let hello = recv(&mut read).await;
+        send(&mut write, &reply(hello["id"].clone(), json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}))).await;
+        let resume = recv(&mut read).await;
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(resume["params"]["sessionId"], "root");
+        send(&mut write, &reply(resume["id"].clone(), json!({"configOptions":[{"id":"reasoning","type":"select","currentValue":null,"options":[]}]}))).await;
+        let change = recv(&mut read).await;
+        assert_eq!(change["method"], "session/set_config_option");
+        assert_eq!(
+            change["params"],
+            json!({"sessionId":"root","configId":"reasoning","value":"high"})
+        );
+        send(&mut write, &reply(change["id"].clone(), json!({"configOptions":[{"id":"reasoning","type":"select","currentValue":"high","options":[]}]}))).await;
+        let prompt = recv(&mut read).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        for update in [
+            json!({"sessionUpdate":"config_option_update","configOptions":[{"id":"reasoning","type":"select","currentValue":null,"options":[]}]}),
+            json!({"sessionUpdate":"compaction_update","status":"completed"}),
+        ] {
+            send(&mut write, &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":update}})).await;
+        }
+        send(
+            &mut write,
+            &reply(prompt["id"].clone(), json!({"stopReason":"end_turn"})),
+        )
+        .await;
+    });
+    client.open(setup).await.unwrap();
+    assert_eq!(client.config_options()[0]["currentValue"], "");
+    assert_eq!(
+        client
+            .set_config_option("reasoning", ConfigValue::Select("high".into()))
+            .await
+            .unwrap()[0]["currentValue"],
+        "high"
+    );
+    let (observations, _events) = mpsc::channel(4);
+    let (controls, _steer) = PromptControls::new(CancellationToken::new());
+    client.prompt(prompt(observations), controls).await.unwrap();
+    assert_eq!(client.config_options()[0]["currentValue"], "");
+    assert!(client.take_context_reset());
+    assert!(!client.take_context_reset());
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_config_options_restore_mode_and_model_on_load() {
+    let (host, peer) = tokio::io::duplex(16 * 1024);
+    let mut client = Client::connected(host, Limits::default());
+    let mut setup = setup();
+    setup.existing = Some(Association {
+        key: setup.key.clone(),
+        session_id: "root".into(),
+    });
+    let peer = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = BufReader::new(read);
+        let hello = recv(&mut read).await;
+        send(
+            &mut write,
+            &reply(
+                hello["id"].clone(),
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+            ),
+        )
+        .await;
+        let load = recv(&mut read).await;
+        assert_eq!(load["method"], "session/load");
+        send(&mut write, &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"current_model_update","currentModelId":"observed"}}})).await;
+        send(&mut write, &reply(load["id"].clone(), json!({"modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"}]},"models":{"currentModelId":"cached","availableModels":[{"modelId":"cached","name":"Cached"}]}}))).await;
+        for (method, field, value) in [
+            ("session/set_mode", "modeId", "act"),
+            ("session/set_model", "modelId", "new"),
+        ] {
+            let change = recv(&mut read).await;
+            assert_eq!(change["method"], method);
+            assert_eq!(change["params"][field], value);
+            send(&mut write, &reply(change["id"].clone(), json!({}))).await;
+        }
+    });
+    client.open(setup).await.unwrap();
+    assert_eq!(client.config_options()[0]["currentValue"], "plan");
+    assert_eq!(client.config_options()[1]["currentValue"], "observed");
+    client.set_mode("act").await.unwrap();
+    client
+        .set_config_option("model", ConfigValue::Select("new".into()))
+        .await
+        .unwrap();
+    assert_eq!(client.config_options()[0]["currentValue"], "act");
+    assert_eq!(client.config_options()[1]["currentValue"], "new");
+    peer.await.unwrap();
+}
