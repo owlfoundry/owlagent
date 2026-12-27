@@ -113,7 +113,8 @@ impl InputReportSubscription {
 pub struct DesktopController(Arc<Desktop>);
 
 struct Desktop {
-    mode: DesktopMode,
+    initial_mode: DesktopMode,
+    modes: watch::Sender<DesktopMode>,
     grant: Option<Arc<DesktopGrant>>,
     frame_delivery: Option<Arc<FrameDelivery>>,
     state: Mutex<State>,
@@ -176,7 +177,6 @@ impl ControlScope {
         let share = self.share.as_ref().ok_or(DesktopError::Denied)?;
         if !self.controller.granted(share, action)
             || (live_anchor && !self.controller.granted(share, Action::ComputerObserve))
-            || (action.is_computer_mutation() && self.controller.0.mode != DesktopMode::Control)
         {
             return Err(DesktopError::Denied);
         }
@@ -190,14 +190,23 @@ impl ControlScope {
         live_anchor: bool,
     ) -> Result<(), DesktopError> {
         if state.closed
+            || !state.connected
             || self.revoked.is_cancelled()
             || state.stamp != self.stamp
             || state.share != self.share
         {
             return Err(DesktopError::StaleMount);
         }
-        if action.is_computer_mutation() && (state.blocked || state.paused) {
-            return Err(DesktopError::InputBlocked);
+        if action.is_computer_mutation() {
+            if state.mode != DesktopMode::Control {
+                return Err(DesktopError::Denied);
+            }
+            if state.blocked || state.paused {
+                return Err(DesktopError::InputBlocked);
+            }
+            if state.awaiting_first_frame {
+                return Err(DesktopError::FrameRequired);
+            }
         }
         if live_anchor {
             state.require(self.basis.as_ref().ok_or(DesktopError::FrameRequired)?)?;
@@ -302,6 +311,9 @@ struct Pending {
     reason = "transfer progress is independent from native control and its cleanup barrier"
 )]
 struct State {
+    mode: DesktopMode,
+    connected: bool,
+    awaiting_first_frame: bool,
     stamp: Stamp,
     epoch_token: CancellationToken,
     share: Option<DesktopShare>,
@@ -414,10 +426,14 @@ impl DesktopController {
     pub(crate) fn new(config: LiveDesktopConfig) -> Self {
         let target = OverlayTarget::new();
         Self(Arc::new(Desktop {
-            mode: config.mode,
+            initial_mode: config.mode,
+            modes: watch::channel(config.mode).0,
             grant: config.grant,
             frame_delivery: config.frame_delivery,
             state: Mutex::new(State {
+                mode: config.mode,
+                connected: true,
+                awaiting_first_frame: false,
                 stamp: Stamp { target, epoch: 0 },
                 epoch_token: CancellationToken::new(),
                 share: config.share,
@@ -498,7 +514,8 @@ impl DesktopController {
 
     pub(crate) fn offers(&self, environment: &Environment, action: Action) -> bool {
         let share = self.state().share.clone();
-        (!action.is_computer_mutation() || self.0.mode == DesktopMode::Control)
+        // The socket tool schema is stable for its lifetime. check_state enforces current mode.
+        (!action.is_computer_mutation() || self.0.initial_mode == DesktopMode::Control)
             && share.as_ref().is_some_and(|share| {
                 self.granted(share, action) && environment.desktop_available(share.mount, action)
             })
@@ -539,6 +556,45 @@ impl DesktopController {
         self.0.selection.send_replace(state.stamp.target);
     }
 
+    /// The current control authority; reconnect never upgrades a downgraded controller.
+    #[must_use]
+    pub fn mode(&self) -> DesktopMode {
+        self.state().mode
+    }
+
+    /// Observe a control downgrade independently of model delivery and display history.
+    #[must_use]
+    pub fn subscribe_mode(&self) -> watch::Receiver<DesktopMode> {
+        self.0.modes.subscribe()
+    }
+
+    pub(crate) fn transport_reset(&self, reset: owlagent_model::realtime::RealtimeTransportReset) {
+        use owlagent_model::realtime::RealtimeTransportReset;
+        let mut state = self.state();
+        if state.closed {
+            return;
+        }
+        state.next_epoch();
+        state.awaiting_first_frame = true;
+        let mut downgraded = false;
+        state.connected = match reset {
+            RealtimeTransportReset::Disconnected => false,
+            RealtimeTransportReset::Reconnected { state_restored } => {
+                if !state_restored && state.mode == DesktopMode::Control {
+                    state.mode = DesktopMode::Guide;
+                    downgraded = true;
+                }
+                true
+            }
+        };
+        self.publish(&mut state, OverlayUpdate::default());
+        self.0.selection.send_replace(state.stamp.target);
+        drop(state);
+        if downgraded {
+            self.0.modes.send_replace(DesktopMode::Guide);
+        }
+    }
+
     /// Revoke queued input before any asynchronous playback interruption.
     pub fn pause(&self) {
         let mut state = self.state();
@@ -575,9 +631,17 @@ impl DesktopController {
         let mut state = self.state();
         if !state.closed {
             state.closed = true;
+            let downgraded = !state.connected && state.mode == DesktopMode::Control;
+            if downgraded {
+                state.mode = DesktopMode::Guide;
+            }
             state.next_epoch();
             self.publish(&mut state, OverlayUpdate::default());
             self.0.selection.send_replace(state.stamp.target);
+            drop(state);
+            if downgraded {
+                self.0.modes.send_replace(DesktopMode::Guide);
+            }
         }
     }
 
@@ -716,7 +780,7 @@ impl DesktopController {
             let deadline = {
                 let mut state = self.state();
                 Self::expire_pending(&mut state);
-                if state.sending || state.closed || state.queued.is_none() {
+                if state.sending || state.closed || !state.connected || state.queued.is_none() {
                     None
                 } else if let Some(pending) = &state.pending {
                     Some(pending.deadline)
@@ -818,6 +882,7 @@ impl DesktopController {
                 state.queued = None;
             }
             state.last_digest = Some(pending.frame.digest);
+            state.awaiting_first_frame = false;
             state.delivered = pending
                 .frame
                 .basis

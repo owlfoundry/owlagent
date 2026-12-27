@@ -13,9 +13,10 @@ use owlagent_core::{
 };
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -86,6 +87,160 @@ pub struct RealtimeHistoryTurn {
     pub text: String,
 }
 
+/// A conservative JSON wire window. Keep the latest turns and mark the shortened frontier.
+pub(crate) fn bounded_seed(
+    history: &[RealtimeHistoryTurn],
+    total: usize,
+    event: usize,
+) -> Vec<RealtimeHistoryTurn> {
+    const OMITTED: &str = "[Earlier Live history omitted] ";
+    const ENVELOPE: usize = 192;
+    let mut budget = total.saturating_sub(ENVELOPE);
+    let mut turns = Vec::new();
+    for turn in history.iter().rev() {
+        let available = budget.min(event).saturating_sub(ENVELOPE);
+        if available <= OMITTED.len() {
+            break;
+        }
+        let cost = turn.text.chars().map(json_char_bytes).sum::<usize>();
+        if cost <= available {
+            budget -= cost + ENVELOPE;
+            turns.push(turn.clone());
+        } else if turns.is_empty() {
+            let mut remaining = available - OMITTED.len();
+            let mut offset = turn.text.len();
+            for (index, ch) in turn.text.char_indices().rev() {
+                let cost = json_char_bytes(ch);
+                if cost > remaining {
+                    break;
+                }
+                remaining -= cost;
+                offset = index;
+            }
+            turns.push(RealtimeHistoryTurn {
+                role: turn.role,
+                text: format!("{OMITTED}{}", &turn.text[offset..]),
+            });
+            break;
+        } else {
+            break;
+        }
+    }
+    if turns.len() < history.len()
+        && let Some(first) = turns.last_mut()
+        && !first.text.starts_with(OMITTED)
+    {
+        // Replace enough text to keep the same conservative wire bound.
+        let mut consumed = 0;
+        let mut end = 0;
+        for (index, ch) in first.text.char_indices() {
+            consumed += json_char_bytes(ch);
+            end = index + ch.len_utf8();
+            if consumed >= OMITTED.len() {
+                break;
+            }
+        }
+        if consumed >= OMITTED.len() || budget >= OMITTED.len() - consumed {
+            first.text.replace_range(..end, OMITTED);
+        }
+    }
+    turns.reverse();
+    turns
+}
+
+fn json_char_bytes(ch: char) -> usize {
+    match ch {
+        '\u{0}'..='\u{1f}' => 6,
+        '"' | '\\' => 2,
+        _ => ch.len_utf8(),
+    }
+}
+
+/// Opt-in cursor and compact seed shared with the one socket owner. The cursor counts
+/// confirmed history turns, including assistant turns; the input drain carries user text only.
+#[derive(Clone, Default)]
+pub struct RealtimeHistory(Arc<Mutex<HistoryState>>);
+
+#[derive(Default)]
+struct HistoryState {
+    position: u64,
+    input: VecDeque<String>,
+    input_bytes: usize,
+    seed: Option<(u64, Vec<RealtimeHistoryTurn>)>,
+}
+
+impl RealtimeHistory {
+    /// Drain confirmed inputs and capture the corresponding socket history position.
+    ///
+    /// # Panics
+    /// Panics if the history lock is poisoned.
+    #[must_use]
+    pub fn take_input(&self) -> (u64, Vec<String>) {
+        let mut state = self.0.lock().expect("realtime history");
+        state.input_bytes = 0;
+        (state.position, state.input.drain(..).collect())
+    }
+
+    /// Replaces the captured prefix used on the next reconnect without a provider handle.
+    /// Subsequent confirmed socket turns remain a suffix of that seed.
+    ///
+    /// # Panics
+    /// Panics if the history lock is poisoned.
+    pub fn replace_prefix(&self, through: u64, seed: Vec<RealtimeHistoryTurn>) {
+        let mut state = self.0.lock().expect("realtime history");
+        if through <= state.position
+            && state
+                .seed
+                .as_ref()
+                .is_none_or(|(prior, _)| *prior <= through)
+        {
+            state.seed = Some((through, seed));
+        }
+    }
+
+    pub(crate) fn record(&self, turn: &RealtimeHistoryTurn) {
+        let mut state = self.0.lock().expect("realtime history");
+        state.position = state
+            .position
+            .checked_add(1)
+            .expect("realtime history position");
+        if turn.role == RealtimeHistoryRole::User {
+            state.input_bytes += turn.text.len();
+            state.input.push_back(turn.text.clone());
+            while state.input_bytes > 512 * 1024 || state.input.len() > 512 {
+                if let Some(text) = state.input.pop_front() {
+                    state.input_bytes -= text.len();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn seed(
+        &self,
+        confirmed: &[RealtimeHistoryTurn],
+    ) -> Option<Vec<RealtimeHistoryTurn>> {
+        let state = self.0.lock().expect("realtime history");
+        let (through, prefix) = state.seed.as_ref()?;
+        let suffix = usize::try_from(state.position - through)
+            .unwrap_or(usize::MAX)
+            .min(confirmed.len());
+        Some(
+            prefix
+                .iter()
+                .chain(&confirmed[confirmed.len() - suffix..])
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+/// Synchronous notification used to fence native desktop state at the transport boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealtimeTransportReset {
+    Disconnected,
+    Reconnected { state_restored: bool },
+}
+
 pub(crate) type ImageGuard = Box<dyn FnOnce(&InputReceipt, &mut dyn FnMut() -> bool) + Send>;
 pub(crate) type SupplementGuard = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
 
@@ -138,6 +293,8 @@ pub struct RealtimeConfig {
     pub reconnect: ReconnectPolicy,
     pub truncation: RealtimeTruncation,
     pub history: Vec<RealtimeHistoryTurn>,
+    pub history_cursor: Option<RealtimeHistory>,
+    pub transport_reset: Option<Arc<dyn Fn(RealtimeTransportReset) + Send + Sync>>,
     pub(crate) close_hook: Option<Box<CloseHook>>,
 }
 
@@ -158,6 +315,8 @@ impl RealtimeConfig {
             },
             truncation: RealtimeTruncation::RetentionRatio(80),
             history: Vec::new(),
+            history_cursor: None,
+            transport_reset: None,
             close_hook: None,
         }
     }
@@ -641,6 +800,26 @@ pub(crate) fn closed() -> SafeFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_seed_preserves_recent_unicode_and_marks_older_history() {
+        let history = [
+            RealtimeHistoryTurn {
+                role: RealtimeHistoryRole::User,
+                text: "early".repeat(2_000),
+            },
+            RealtimeHistoryTurn {
+                role: RealtimeHistoryRole::Assistant,
+                text: format!("{} newest", "🦉\n\"".repeat(500)),
+            },
+        ];
+        let seed = bounded_seed(&history, 512, 512);
+        assert_eq!(seed.len(), 1);
+        assert_eq!(seed[0].role, RealtimeHistoryRole::Assistant);
+        assert!(seed[0].text.starts_with("[Earlier Live history omitted]"));
+        assert!(seed[0].text.ends_with("newest"));
+        assert!(serde_json::to_vec(&seed[0].text).unwrap().len() < 512);
+    }
 
     #[test]
     fn realtime_debug_omits_payloads() {

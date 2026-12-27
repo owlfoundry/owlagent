@@ -116,6 +116,8 @@ struct Owner {
     reconnect: ReconnectPolicy,
     reconnects: u32,
     history: Vec<RealtimeHistoryTurn>,
+    history_cursor: Option<crate::realtime::RealtimeHistory>,
+    transport_reset: Option<Arc<dyn Fn(crate::realtime::RealtimeTransportReset) + Send + Sync>>,
     pending_text: BTreeMap<String, RealtimeHistoryTurn>,
     pending_output: Vec<RealtimeHistoryTurn>,
     unresolved_results: Vec<ResultSend>,
@@ -171,6 +173,8 @@ pub(super) fn start(
         reconnect: config.reconnect,
         reconnects: 0,
         history: std::mem::take(&mut config.history),
+        history_cursor: config.history_cursor.take(),
+        transport_reset: config.transport_reset.take(),
         pending_text: BTreeMap::new(),
         pending_output: Vec::new(),
         unresolved_results: Vec::new(),
@@ -707,6 +711,9 @@ impl Owner {
         {
             return Err(failure);
         }
+        if let Some(notify) = &self.transport_reset {
+            notify(crate::realtime::RealtimeTransportReset::Disconnected);
+        }
         self.stop_audio();
         if let Some(result) = self.result.take() {
             self.unresolved_results.push(result.evidence.clone());
@@ -756,8 +763,17 @@ impl Owner {
             retry += 1;
             let reconnect = async {
                 tokio::time::sleep(delay).await;
+                let seed = self
+                    .history_cursor
+                    .as_ref()
+                    .and_then(|history| history.seed(&self.history));
                 self.model
-                    .open_socket(&self.thread, &self.update, &self.history, &self.dropped)
+                    .open_socket(
+                        &self.thread,
+                        &self.update,
+                        seed.as_deref().unwrap_or(&self.history),
+                        &self.dropped,
+                    )
                     .await
             };
             let result = tokio::select! {
@@ -768,6 +784,11 @@ impl Owner {
             if let Ok(socket) = result {
                 self.socket = socket;
                 // Seeds recreate confirmed text; they do not restore remote session state.
+                if let Some(notify) = &self.transport_reset {
+                    notify(crate::realtime::RealtimeTransportReset::Reconnected {
+                        state_restored: false,
+                    });
+                }
                 self.enqueue(
                     RealtimeEvent::Reconnected {
                         state_restored: false,
@@ -781,6 +802,9 @@ impl Owner {
     }
 
     fn record_turn(&mut self, turn: RealtimeHistoryTurn) {
+        if let Some(history) = &self.history_cursor {
+            history.record(&turn);
+        }
         self.history.push(turn);
         // Seed only a bounded confirmed text suffix; media and tools are never replayed.
         let limit = self.limits.total_bytes / 2;
@@ -1367,6 +1391,14 @@ impl Owner {
     }
 
     fn enqueue(&mut self, event: RealtimeEvent, suppress: Option<Arc<AtomicBool>>) {
+        if let RealtimeEvent::InputTranscriptDone { text, .. } = &event
+            && self.history_cursor.is_some()
+        {
+            self.record_turn(RealtimeHistoryTurn {
+                role: RealtimeHistoryRole::User,
+                text: text.clone(),
+            });
+        }
         if self.reconnect.max_per_drop != 0
             && let RealtimeEvent::TextDone { text, .. } | RealtimeEvent::TranscriptDone { text, .. } =
                 &event

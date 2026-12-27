@@ -11,6 +11,7 @@ pub(crate) mod codeact;
 pub(crate) mod compaction;
 pub(crate) mod configuration;
 mod context;
+pub(crate) mod context_recovery;
 mod deferred;
 mod driver;
 mod embedded;
@@ -34,7 +35,8 @@ pub use boundary::CheckpointBinding;
 #[cfg(feature = "realtime")]
 pub use builder::LiveRunBuilder;
 pub use builder::{BoundInvocation, RunBuilder};
-pub use compaction::CompactionBinding;
+pub use compaction::{CompactionBinding, CompactionOperator, CompactionTarget};
+pub use context_recovery::ContextRecoveryOptions;
 pub use embedded::EmbeddedHost;
 pub use event::{
     BrowserHumanControlPhase, EventHeader, IntoOutputError, MemoryDelivery, MemoryStatus,

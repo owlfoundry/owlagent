@@ -201,7 +201,8 @@ impl OpenAiRealtime {
             return Err(cancelled());
         }
         // A seed is restored only after this new socket acknowledges every immutable text item.
-        for (index, turn) in history.iter().enumerate() {
+        let seed = crate::realtime::bounded_seed(history, remaining / 2, limits.event_bytes);
+        for (index, turn) in seed.iter().enumerate() {
             let id = format!("seed_{index}");
             let (role, content) = match turn.role {
                 RealtimeHistoryRole::User => {

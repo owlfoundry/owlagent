@@ -90,6 +90,7 @@ pub(crate) struct Ledger {
     changed_order: BTreeMap<u64, usize>,
     settled_totals: BudgetUsage,
     open: BTreeMap<ContributionKey, usize>,
+    detached_request: Option<ContributionKey>,
     call_ids: BTreeSet<ModelCallId>,
     // Excludes open records, which consume their full reservation even after a sampled revision.
     settled_bytes: usize,
@@ -125,6 +126,7 @@ impl Ledger {
             changed_order: BTreeMap::new(),
             settled_totals: BudgetUsage::default(),
             open: BTreeMap::new(),
+            detached_request: None,
             call_ids: BTreeSet::new(),
             settled_bytes,
             reserved_bytes: 0,
@@ -150,6 +152,32 @@ impl Ledger {
         Ok(())
     }
 
+    /// Hold a generation slot while a detached worker has no usage record yet.
+    pub(crate) fn reserve_detached(&mut self, key: ContributionKey) -> Result<(), SafeFailure> {
+        if self.detached_request.is_some() {
+            return Err(usage_capacity_failure());
+        }
+        self.reserve(key.clone(), RECORD_RESERVATION)?;
+        self.detached_request = Some(key);
+        Ok(())
+    }
+
+    pub(crate) fn admission_totals(&self, own: Option<&ContributionKey>) -> BudgetUsage {
+        let mut totals = self.totals();
+        if let Some(key) = &self.detached_request
+            && Some(key) != own
+            && !self.last_changed.contains_key(key)
+            && !self
+                .pending
+                .accounting_gap
+                .as_ref()
+                .is_some_and(|gap| &gap.binding.contribution == key && gap.request_count() != 0)
+        {
+            totals.requests = totals.requests.saturating_add(1);
+        }
+        totals
+    }
+
     pub(crate) fn reserved(&self, key: &ContributionKey) -> bool {
         self.open.contains_key(key)
     }
@@ -159,6 +187,9 @@ impl Ledger {
     }
 
     pub(crate) fn settle(&mut self, key: &ContributionKey) {
+        if self.detached_request.as_ref() == Some(key) {
+            self.detached_request = None;
+        }
         if let Some(reserved) = self.open.remove(key) {
             self.reserved_bytes -= reserved;
             if let Some(&(.., index, bytes)) = self.last_changed.get(key) {
@@ -385,6 +416,23 @@ mod tests {
             record_id: UsageRecordId::new(index.to_string()),
             response_ordinal: 0,
         }
+    }
+
+    #[test]
+    fn detached_request_reserves_only_its_unsettled_admission_slot() {
+        let mut ledger = Ledger::new(UsageId::new("scope"));
+        ledger.reserve_detached(key(0)).unwrap();
+        assert_eq!(ledger.totals().requests, 0);
+        assert_eq!(ledger.admission_totals(None).requests, 1);
+        assert_eq!(ledger.admission_totals(Some(&key(0))).requests, 0);
+        assert_eq!(ledger.admission_totals(Some(&key(1))).requests, 1);
+        ledger.settle(&key(0));
+        assert_eq!(ledger.admission_totals(None).requests, 0);
+        ledger.reserve_detached(key(1)).unwrap();
+        ledger.record(fixture_record(key(1))).unwrap();
+        assert_eq!(ledger.admission_totals(None).requests, 1);
+        ledger.settle(&key(1));
+        assert_eq!(ledger.admission_totals(None).requests, 1);
     }
 
     #[test]

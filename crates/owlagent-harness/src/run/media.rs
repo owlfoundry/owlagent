@@ -138,7 +138,7 @@ pub(super) fn browser_geometry(output: &crate::browser::BrowserOutput) -> BTreeM
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
@@ -174,6 +174,81 @@ static RASTER_WORK: Semaphore = Semaphore::const_new(2);
 pub(super) struct MediaState {
     pub(super) accepted_at: Option<(ResponseId, OffsetDateTime)>,
     descriptions: BTreeMap<(String, String), String>,
+    raster: std::sync::Arc<std::sync::Mutex<RasterCache>>,
+}
+
+const RASTER_CACHE_ENTRIES: usize = 32;
+const RASTER_CACHE_BYTES: usize = 32 * 1024 * 1024;
+type Raster = Vec<(&'static str, Bytes)>;
+
+#[derive(PartialEq)]
+struct RasterKey {
+    digest: [u8; 32],
+    mime: String,
+    geometry: Geometry,
+    limits: (u32, usize, usize),
+    output: (bool, bool),
+}
+
+#[derive(Default)]
+struct RasterCache {
+    entries: VecDeque<(RasterKey, Option<Raster>, usize)>,
+    bytes: usize,
+}
+
+impl RasterCache {
+    fn get(&mut self, key: &RasterKey) -> Option<&Option<Raster>> {
+        let index = self.entries.iter().position(|entry| &entry.0 == key)?;
+        let entry = self.entries.remove(index)?;
+        self.entries.push_back(entry);
+        self.entries.back().map(|entry| &entry.1)
+    }
+
+    fn insert(&mut self, key: RasterKey, result: Option<Raster>) {
+        let bytes = result.iter().flatten().map(|entry| entry.1.len()).sum();
+        if bytes > RASTER_CACHE_BYTES || self.get(&key).is_some() {
+            return;
+        }
+        while self.entries.len() >= RASTER_CACHE_ENTRIES || self.bytes + bytes > RASTER_CACHE_BYTES
+        {
+            if let Some(entry) = self.entries.pop_front() {
+                self.bytes -= entry.2;
+            }
+        }
+        self.bytes += bytes;
+        self.entries.push_back((key, result, bytes));
+    }
+}
+
+fn prepare_raster(
+    cache: &std::sync::Mutex<RasterCache>,
+    bytes: &Bytes,
+    mime: &str,
+    geometry: Geometry,
+    limits: &crate::capability::media::ImageFilter,
+    output: (bool, bool),
+) -> Result<Option<Raster>, SafeFailure> {
+    let key = RasterKey {
+        digest: Sha256::digest(bytes).into(),
+        mime: mime.to_owned(),
+        geometry,
+        limits: (
+            limits.max_dimension,
+            limits.max_encoded_bytes,
+            limits.max_images,
+        ),
+        output,
+    };
+    let hit = cache.lock().expect("raster cache").get(&key).cloned();
+    if let Some(result) = hit {
+        return Ok(result);
+    }
+    let result = raster::prepare(bytes, mime, geometry, limits, output)?;
+    cache
+        .lock()
+        .expect("raster cache")
+        .insert(key, result.clone());
+    Ok(result)
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -348,6 +423,7 @@ impl RunDriver {
                 BTreeMap::new()
             } else {
                 let limits = limits.clone();
+                let raster_cache = self.media.raster.clone();
                 let output = (
                     image_type_allowed(live, policy, "image/png"),
                     image_type_allowed(live, policy, "image/jpeg"),
@@ -360,7 +436,8 @@ impl RunDriver {
                         tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             jobs.into_iter().filter_map(|(position, bytes, mime, detail, geometry)| {
-                                match raster::prepare(&bytes, &mime, geometry, &limits, output) {
+                                let prepared = prepare_raster(&raster_cache, &bytes, &mime, geometry, &limits, output);
+                                match prepared {
                                     Ok(Some(images)) => Some((position, Ok(images.into_iter().map(|(mime, data)| Content::Image {
                                         media_type: mime.into(), source: MediaSource::Bytes(BytesValue::Inline(data)), detail: detail.clone(),
                                     }).collect::<Vec<_>>()))),
@@ -1438,6 +1515,67 @@ mod tests {
         CallDisposition, CallKey, HistoryScope, LineageId, ModelRequest, ModelResponse,
         ResponseStatus, ThreadId, ToolReturnPart,
     };
+
+    #[test]
+    fn raster_cache_reuses_transformed_screenshot_bytes_and_isolates_output_formats() {
+        use crate::capability::media::ImageFilter;
+        let mut source = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(40, 18)
+            .write_to(&mut source, image::ImageFormat::Png)
+            .unwrap();
+        let source = Bytes::from(source.into_inner());
+        let cache = std::sync::Mutex::new(RasterCache::default());
+        let filter = ImageFilter {
+            max_dimension: 20,
+            ..ImageFilter::default()
+        };
+        let project = |formats| {
+            prepare_raster(
+                &cache,
+                &source,
+                "image/png",
+                Geometry::Browser,
+                &filter,
+                formats,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = project((false, true));
+        assert_eq!(first[0].0, "image/jpeg");
+        for _ in 0..5 {
+            let repeated = project((false, true));
+            assert_eq!(repeated[0].1.as_ptr(), first[0].1.as_ptr());
+        }
+        assert_eq!(project((true, false))[0].0, "image/png");
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn raster_cache_evicts_least_recent_entries_under_both_bounds() {
+        let key = |id| RasterKey {
+            digest: [id; 32],
+            mime: "image/jpeg".into(),
+            geometry: Geometry::Pixel,
+            limits: (1, 1, 1),
+            output: (false, true),
+        };
+        let mut cache = RasterCache::default();
+        for id in 0..32 {
+            cache.insert(key(id), None);
+        }
+        assert!(cache.get(&key(0)).is_some());
+        cache.insert(key(32), None);
+        assert_eq!(cache.entries.len(), RASTER_CACHE_ENTRIES);
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
+        let raster = Bytes::from(vec![0; RASTER_CACHE_BYTES / 2 + 1]);
+        cache.insert(key(33), Some(vec![("image/jpeg", raster.clone())]));
+        cache.insert(key(34), Some(vec![("image/jpeg", raster)]));
+        assert!(cache.get(&key(33)).is_none());
+        assert!(cache.get(&key(34)).is_some());
+        assert!(cache.bytes <= RASTER_CACHE_BYTES);
+    }
 
     fn image_slot(
         slot: usize,

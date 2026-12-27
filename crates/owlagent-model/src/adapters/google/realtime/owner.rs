@@ -404,6 +404,9 @@ impl Owner {
     }
 
     async fn reconnect(&mut self, failure: SafeFailure) -> Result<(), SafeFailure> {
+        if let Some(notify) = &self.config.transport_reset {
+            notify(crate::realtime::RealtimeTransportReset::Disconnected);
+        }
         self.activity_open = false;
         self.close
             .unresolved_inputs
@@ -435,7 +438,8 @@ impl Owner {
                 () = self.stop.cancelled() => break,
                 reopened = async {
                     sleep(delay).await;
-                    self.model.open(&self.setup, &self.history, handle.as_deref(), &self.cancel).await
+                    let seed = handle.is_none().then(|| self.config.history_cursor.as_ref().and_then(|history| history.seed(&self.history))).flatten();
+                    self.model.open(&self.setup, seed.as_deref().unwrap_or(&self.history), handle.as_deref(), &self.cancel).await
                 } => reopened,
             };
             match reopened {
@@ -463,6 +467,11 @@ impl Owner {
                     if lost.is_empty() {
                         self.resumption = handle;
                         self.resumption_current = state_restored;
+                    }
+                    if let Some(notify) = &self.config.transport_reset {
+                        notify(crate::realtime::RealtimeTransportReset::Reconnected {
+                            state_restored,
+                        });
                     }
                     self.enqueue(RealtimeEvent::Reconnected { state_restored }, None);
                     return Ok(());
@@ -1103,6 +1112,9 @@ impl Owner {
     }
 
     fn record(&mut self, turn: RealtimeHistoryTurn) {
+        if let Some(history) = &self.config.history_cursor {
+            history.record(&turn);
+        }
         self.history.push(turn);
         // Text-only fallback is best effort. Keep each seed frame inside the same wire ceiling.
         while !self.history.is_empty()

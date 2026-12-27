@@ -252,8 +252,15 @@ impl GoogleRealtime {
             return Err(protocol("google_live_setup_rejected"));
         }
         if handle.is_none() && !history.is_empty() {
-            let seed = wire::encode(&wire::seed(history), limits.event_bytes)?;
-            io.run(write(&mut socket, seed)).await??;
+            let history = crate::realtime::bounded_seed(
+                history,
+                limits.event_bytes.min(limits.total_bytes),
+                limits.event_bytes,
+            );
+            if !history.is_empty() {
+                let seed = wire::encode(&wire::seed(&history), limits.event_bytes)?;
+                io.run(write(&mut socket, seed)).await??;
+            }
         }
         Ok(socket)
     }
