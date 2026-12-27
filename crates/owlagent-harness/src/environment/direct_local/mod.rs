@@ -30,12 +30,22 @@ pub struct NativeShell {
     pub argv: Vec<String>,
 }
 
+/// Native file addressing for an explicitly configured Direct Local source.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesystemScope {
+    #[default]
+    Directory,
+    Host,
+}
+
 /// Inert configuration of one local root. Its generation is minted for this source, never
 /// inferred from a filesystem path or exported as portable provider state.
 #[derive(Clone)]
 pub struct LocalEnvironmentSource {
     descriptor: EnvironmentDescriptor,
     shell: Option<NativeShell>,
+    filesystem_scope: FilesystemScope,
 }
 
 impl LocalEnvironmentSource {
@@ -123,11 +133,23 @@ impl LocalEnvironmentSource {
                 hard_deadline: false,
             },
             shell,
+            filesystem_scope: FilesystemScope::Directory,
         })
+    }
+
+    /// Use Host-native file addressing for explicit file tools. Automatic discovery remains rooted.
+    #[must_use]
+    pub const fn with_filesystem_scope(mut self, scope: FilesystemScope) -> Self {
+        self.filesystem_scope = scope;
+        self
     }
 }
 
 impl EnvironmentSource for LocalEnvironmentSource {
+    fn filesystem_scope(&self) -> FilesystemScope {
+        self.filesystem_scope
+    }
+
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.descriptor.clone()
     }
@@ -199,6 +221,7 @@ impl LocalExecution {
         request: FileRequest,
         cancel: CancellationToken,
         authorized: F,
+        scope: FilesystemScope,
     ) -> impl Future<Output = Result<FileResponse>> + Send + use<F>
     where
         F: Fn() -> bool + Send + Sync + 'static,
@@ -206,7 +229,7 @@ impl LocalExecution {
         let root = self.root.clone();
         async move {
             let mutation = request.operation.mutates();
-            tokio::task::spawn_blocking(move || root.execute(request, &cancel, &authorized))
+            tokio::task::spawn_blocking(move || root.execute(request, &cancel, &authorized, scope))
                 .await
                 .map_err(|_| {
                     if mutation {
@@ -216,6 +239,36 @@ impl LocalExecution {
                     }
                 })?
         }
+    }
+
+    fn checked_file_job<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+        scope: FilesystemScope,
+    ) -> BoxFuture<'a, Result<FileResponse>> {
+        // A borrowed callback stays with the caller. If its future is dropped,
+        // the worker fails closed at the next check instead of applying a stale decision.
+        let (checks, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let job = self.file_job(
+            request,
+            cancel,
+            move || {
+                let (reply, checked) = tokio::sync::oneshot::channel();
+                checks.send(reply).is_ok() && checked.blocking_recv().unwrap_or(false)
+            },
+            scope,
+        );
+        Box::pin(async move {
+            tokio::pin!(job);
+            loop {
+                tokio::select! {
+                    result = &mut job => return result,
+                    Some(reply) = requests.recv() => { let _ = reply.send((effect.authorized)()); }
+                }
+            }
+        })
     }
 
     async fn shell_checked(
@@ -251,7 +304,7 @@ impl EnvironmentExecution for LocalExecution {
         request: FileRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<FileResponse>> {
-        Box::pin(self.file_job(request, cancel, || true))
+        Box::pin(self.file_job(request, cancel, || true, self.config.filesystem_scope))
     }
 
     fn files_for<'a>(
@@ -260,22 +313,16 @@ impl EnvironmentExecution for LocalExecution {
         cancel: CancellationToken,
         effect: EffectContext<'a>,
     ) -> BoxFuture<'a, Result<FileResponse>> {
-        // A borrowed callback stays with the caller. If its future is dropped,
-        // the worker fails closed at the next check instead of applying a stale decision.
-        let (checks, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let job = self.file_job(request, cancel, move || {
-            let (reply, checked) = tokio::sync::oneshot::channel();
-            checks.send(reply).is_ok() && checked.blocking_recv().unwrap_or(false)
-        });
-        Box::pin(async move {
-            tokio::pin!(job);
-            loop {
-                tokio::select! {
-                    result = &mut job => return result,
-                    Some(reply) = requests.recv() => { let _ = reply.send((effect.authorized)()); }
-                }
-            }
-        })
+        self.checked_file_job(request, cancel, effect, self.config.filesystem_scope)
+    }
+
+    fn files_scoped<'a>(
+        &'a self,
+        request: FileRequest,
+        cancel: CancellationToken,
+        effect: EffectContext<'a>,
+    ) -> BoxFuture<'a, Result<FileResponse>> {
+        self.checked_file_job(request, cancel, effect, FilesystemScope::Directory)
     }
 
     fn files_for_owned<'a>(
@@ -285,7 +332,12 @@ impl EnvironmentExecution for LocalExecution {
         _operation: &'a OperationId,
         authorized: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'a, Result<FileResponse>> {
-        Box::pin(self.file_job(request, cancel, move || authorized()))
+        Box::pin(self.file_job(
+            request,
+            cancel,
+            move || authorized(),
+            self.config.filesystem_scope,
+        ))
     }
 
     fn shell(

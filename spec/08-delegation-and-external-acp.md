@@ -145,6 +145,13 @@ final answer text. It does not expose raw child state, private storage paths, pr
 credentials, or a second unbounded copy of output. A public selector confers no read, steer, or
 cancellation authority.
 
+`subagent_info` selects one execution or requests a page of up to 50 items, with an optional
+Host-issued cursor and execution status. The cursor is opaque and remains subject to current
+caller authority. `subagent_wait` takes one to sixteen distinct execution IDs, a budget, and
+`any` or `all` mode. The operator observes the selected executions concurrently without acquiring
+ownership. `any` can return after any selected execution settles; `all` waits for all to settle
+within the budget. Timeout or parent steering releases the observation, not the children.
+
 ### Admission and completion
 
 ```mermaid
@@ -271,6 +278,18 @@ A local transport uses actual ACP stdin/stdout pipes, isolated from bounded Envi
 output; stderr is diagnostic. The trusted Host selects executable and inherited environment. It
 closes the child input and settles owned descendants on transport close. For remote placement
 the Host supplies a connected channel and its lifetime contract.
+
+### Session configuration
+
+On `session/new`, `session/resume` and `session/load`, the client adopts the peer's
+`configOptions`; a null current select value is represented as an empty string. If the standard
+field is absent, advertised legacy models and modes become select options. Root session updates
+replace the option list, update the corresponding legacy selection, or signal completed
+compaction. Updates for a different session or stale prompt do not change the association.
+
+An idle client can query the captured options or request `session/set_config_option`. Legacy
+mode and model options use `session/set_mode` and `session/set_model`. Requests have one response
+owner. An uncertain outcome retires the connection and does not authorize a replay.
 
 ### Steering and cancellation
 

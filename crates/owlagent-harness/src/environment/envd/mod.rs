@@ -51,6 +51,8 @@ type Prepare = dyn Fn(Option<String>, CancellationToken) -> BoxFuture<'static, R
 #[derive(Clone)]
 pub struct EnvdConfig {
     pub descriptor: EnvironmentDescriptor,
+    /// An empty `path_style` binds the exact Device and Session style on first use.
+    /// In that mode omit the descriptor root and cwd and the policy working directory.
     pub policy: SessionPolicy,
     /// A profile selected by the Host; absent means no Shell action.
     pub shell_profile: Option<String>,
@@ -86,33 +88,48 @@ impl EnvdEnvironmentSource {
     /// Rejects an invalid fixed scope without opening or preparing the target.
     pub fn new(mut config: EnvdConfig, prepare: Arc<Prepare>) -> Result<Self> {
         let d = &mut config.descriptor;
-        let root = AbsolutePath::parse(d.style, &d.root)?;
-        if !d.target.valid()
-            || !config.policy.configuration.is_object()
-            || serde_json::to_value(d.style).map_err(|_| EnvironmentError::InvalidCatalog)?
-                != config.policy.path_style
-        {
+        if !d.target.valid() || !config.policy.configuration.is_object() {
             return Err(EnvironmentError::InvalidCatalog);
         }
-        if let Some(cwd) = config.policy.configuration.get("working_directory") {
-            let cwd = from_eip_path(
-                d.style,
-                cwd.as_str().ok_or(EnvironmentError::InvalidCatalog)?,
-            )?;
-            if !d.cwd.is_empty() && AbsolutePath::parse(d.style, &d.cwd)? != cwd {
+        if config.policy.path_style.is_empty() {
+            if !d.root.is_empty()
+                || !d.cwd.is_empty()
+                || config
+                    .policy
+                    .configuration
+                    .get("working_directory")
+                    .is_some()
+            {
                 return Err(EnvironmentError::InvalidCatalog);
             }
-            d.cwd = cwd.to_string();
-        } else if !d.cwd.is_empty() {
-            d.cwd = AbsolutePath::parse(d.style, &d.cwd)?.to_string();
-            config.policy.configuration["working_directory"] = json!(to_eip_path(d.style, &d.cwd)?);
-        }
-        if !d.cwd.is_empty()
-            && AbsolutePath::parse(d.style, &d.cwd)?
-                .suffix(&root)
-                .is_none()
-        {
-            return Err(EnvironmentError::InvalidCatalog);
+        } else {
+            let root = AbsolutePath::parse(d.style, &d.root)?;
+            if serde_json::to_value(d.style).map_err(|_| EnvironmentError::InvalidCatalog)?
+                != config.policy.path_style
+            {
+                return Err(EnvironmentError::InvalidCatalog);
+            }
+            if let Some(cwd) = config.policy.configuration.get("working_directory") {
+                let cwd = from_eip_path(
+                    d.style,
+                    cwd.as_str().ok_or(EnvironmentError::InvalidCatalog)?,
+                )?;
+                if !d.cwd.is_empty() && AbsolutePath::parse(d.style, &d.cwd)? != cwd {
+                    return Err(EnvironmentError::InvalidCatalog);
+                }
+                d.cwd = cwd.to_string();
+            } else if !d.cwd.is_empty() {
+                d.cwd = AbsolutePath::parse(d.style, &d.cwd)?.to_string();
+                config.policy.configuration["working_directory"] =
+                    json!(to_eip_path(d.style, &d.cwd)?);
+            }
+            if !d.cwd.is_empty()
+                && AbsolutePath::parse(d.style, &d.cwd)?
+                    .suffix(&root)
+                    .is_none()
+            {
+                return Err(EnvironmentError::InvalidCatalog);
+            }
         }
         let commands = config.policy.configuration["commands"] != false;
         d.actions.retain(|action| {
@@ -219,6 +236,10 @@ fn valid_ref(value: &str) -> bool {
 }
 
 impl EnvironmentSource for EnvdEnvironmentSource {
+    fn native_paths_pending(&self) -> bool {
+        self.config.policy.path_style.is_empty()
+    }
+
     fn descriptor(&self) -> EnvironmentDescriptor {
         self.config.descriptor.clone()
     }
@@ -266,7 +287,7 @@ impl EnvironmentConnector for Connector {
     ) -> BoxFuture<'static, Result<Box<dyn EnvironmentExecution>>> {
         Box::pin(async move {
             let Self {
-                config,
+                mut config,
                 access,
                 recovery_key,
                 desktop,
@@ -276,6 +297,17 @@ impl EnvironmentConnector for Connector {
                 || expected.generation != access.device.identity().generation.to_string()
             {
                 return Err(EnvironmentError::Stale);
+            }
+            if config.policy.path_style.is_empty() {
+                let style = access.device.native_descriptor()["path_style"]
+                    .as_str()
+                    .ok_or(EnvironmentError::Stale)?;
+                config.descriptor.style = match style {
+                    "posix" => PathStyle::Posix,
+                    "windows" => PathStyle::Windows,
+                    _ => return Err(EnvironmentError::Stale),
+                };
+                config.policy.path_style = style.to_owned();
             }
             let mode = if recovery_key.is_some() {
                 Acquire::Exact

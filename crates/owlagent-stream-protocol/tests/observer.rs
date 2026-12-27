@@ -1,11 +1,8 @@
 mod schema;
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use futures_util::StreamExt;
@@ -163,9 +160,8 @@ impl SubagentOperator for Detached {
     fn wait(
         &self,
         _: ParentCall,
-        _: ExecutionId,
-        _: Duration,
-    ) -> BoxFuture<'_, Result<ExecutionInfo, SafeFailure>> {
+        _: owlagent_harness::subagents::WaitRequest,
+    ) -> BoxFuture<'_, Result<Vec<ExecutionInfo>, SafeFailure>> {
         unreachable!()
     }
     fn steer(

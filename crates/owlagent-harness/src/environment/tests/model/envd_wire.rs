@@ -802,6 +802,15 @@ impl Fixture {
         actions: &[Action],
         commands: bool,
     ) -> (EnvironmentMount, Arc<EnvdEnvironmentSource>) {
+        self.envd_mount_with_native_paths(actions, commands, false)
+    }
+
+    fn envd_mount_with_native_paths(
+        &self,
+        actions: &[Action],
+        commands: bool,
+        discover_paths: bool,
+    ) -> (EnvironmentMount, Arc<EnvdEnvironmentSource>) {
         let (style, _, root, _) = self.scenario.cwd.layout();
         let target = TargetEvidence {
             namespace: "envd".into(),
@@ -816,15 +825,25 @@ impl Fixture {
             EnvdConfig {
                 descriptor: EnvironmentDescriptor {
                     target: target.clone(),
-                    style,
-                    root: root.into(),
+                    style: if discover_paths {
+                        PathStyle::Posix
+                    } else {
+                        style
+                    },
+                    root: if discover_paths {
+                        String::new()
+                    } else {
+                        root.into()
+                    },
                     cwd: String::new(),
                     actions: actions.clone(),
                     shell_egress: EgressPolicy::Unrestricted,
                     hard_deadline: true,
                 },
                 policy: SessionPolicy {
-                    path_style: if style == PathStyle::Posix {
+                    path_style: if discover_paths {
+                        ""
+                    } else if style == PathStyle::Posix {
                         "posix"
                     } else {
                         "windows"
@@ -2387,4 +2406,46 @@ async fn loopback_esf1_frames_close_their_original_screen_reader() {
         "screen-reader"
     );
     execution.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn loopback_discovers_windows_paths_and_forwards_a_shallow_offset_once() {
+    let fixture = Fixture::new(Scenario {
+        cwd: Cwd::Drive,
+        ..Scenario::default()
+    })
+    .await;
+    let (mount, _) =
+        fixture.envd_mount_with_native_paths(&[Action::Stat, Action::List], true, true);
+    let (owner, _) = live([mount], None);
+    let view = owner.view();
+    assert_eq!(fixture.opened.load(SeqCst), 0);
+    assert_eq!(view.outline().mounts[0].path_style, None);
+    assert_eq!(view.outline().mounts[0].working_directory, None);
+    let result = call(
+        view.clone(),
+        Action::List,
+        json!({"path":"D:/data","offset":1024,"limit":7}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["entries"][0]["path"], "D:/data/file");
+    let requests = fixture.requests("file.list");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["params"]["offset"], 1024);
+    assert_eq!(requests[0]["params"]["max_results"], 7);
+    assert_eq!(
+        view.outline().mounts[0].path_style,
+        Some(PathStyle::Windows)
+    );
+    assert_eq!(
+        view.outline().mounts[0].working_directory.as_deref(),
+        Some("C:/native/default")
+    );
+    let relative = call(view, Action::Stat, json!({"path":"file"}))
+        .await
+        .unwrap();
+    assert_eq!(relative["path"], "C:/native/default/file");
+    assert_eq!(fixture.opened.load(SeqCst), 1);
+    close(&owner).await;
 }

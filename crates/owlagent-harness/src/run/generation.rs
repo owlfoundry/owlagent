@@ -79,7 +79,7 @@ pub(super) struct DispatchSpan {
     operations: crate::otel::Operations,
     chat: std::sync::OnceLock<crate::otel::DispatchStart>,
     first_chunk: std::sync::OnceLock<f64>,
-    reasoning_tokens: Option<u64>,
+    generation: crate::otel::GenerationAttributes,
 }
 
 #[cfg(feature = "otel")]
@@ -89,7 +89,7 @@ impl DispatchSpan {
             operations,
             chat: std::sync::OnceLock::new(),
             first_chunk: std::sync::OnceLock::new(),
-            reasoning_tokens: None,
+            generation: crate::otel::GenerationAttributes::default(),
         }
     }
 
@@ -109,7 +109,7 @@ impl Drop for DispatchSpan {
     fn drop(&mut self) {
         if let Some(start) = self.chat.take() {
             self.operations
-                .finish_dispatch(start, self.first_chunk.take(), self.reasoning_tokens);
+                .finish_dispatch(start, self.first_chunk.take(), &self.generation);
         }
     }
 }
@@ -428,10 +428,20 @@ impl RunDriver {
         };
         let mut drain = Drain::new(parent, &cancellation, deadline);
         #[cfg(feature = "otel")]
-        let mut dispatch = self
-            .otel
-            .as_ref()
-            .map(|otel| DispatchSpan::new(otel.operations(parent_span)));
+        let mut dispatch = self.otel.as_ref().map(|otel| {
+            let mut span = DispatchSpan::new(otel.operations(parent_span));
+            span.generation.requested =
+                crate::otel::valid_session_id(request.prepared.requested_id()).map(str::to_owned);
+            if primary {
+                span.generation.skills = context
+                    .as_ref()
+                    .and_then(|context| context.groups.get(&owlagent_core::ContextGroup::Skills))
+                    .and_then(|skills| skills.items.get("total"))
+                    .and_then(|item| item.distinct_versions)
+                    .unwrap_or_default();
+            }
+            span
+        });
         #[cfg(feature = "otel")]
         let traced = dispatch.as_ref().map(|dispatch| TracedAdmission {
             gate: &gate,
@@ -481,6 +491,11 @@ impl RunDriver {
                 return Err(drain.interruption.unwrap_or(*error.failure));
             }
             Ok(Err(error)) => {
+                #[cfg(feature = "otel")]
+                if let (Some(dispatch), Some(evidence)) = (&mut dispatch, error.evidence.as_deref())
+                {
+                    dispatch.generation.evidence(evidence);
+                }
                 if record_failure {
                     self.primary_work.failed =
                         drain.interruption.is_none() || error.cause.is_some();
@@ -711,7 +726,7 @@ impl RunDriver {
         let outcome = model.collect().await;
         #[cfg(feature = "otel")]
         if let Some(dispatch) = &mut dispatch {
-            dispatch.reasoning_tokens = outcome.evidence.usage.usage.counts.reasoning_tokens;
+            dispatch.generation.evidence(&outcome.evidence);
         }
         if record_failure {
             self.primary_work.failed = !continued

@@ -482,6 +482,7 @@ impl CapturedSkillFile {
             &OperationId::new(uuid::Uuid::new_v4().to_string()),
             cancel.clone(),
             &authorize,
+            true,
         )
         .await?;
         Ok(())
@@ -516,6 +517,7 @@ impl CapturedSkillFile {
             &OperationId::new(uuid::Uuid::new_v4().to_string()),
             cancel.clone(),
             authority,
+            true,
         )
         .await
     }
@@ -531,8 +533,11 @@ fn within_skill_roots(pinned: &Pinned, roots: &[super::EnvironmentFileRef]) -> b
         return false;
     };
     let mount = &route.mount;
-    let style = mount.configured.style;
+    let Ok(style) = route.live_style() else {
+        return false;
+    };
     let cwd = mount.configured_cwd().unwrap_or(&pinned.lease.ready.cwd);
+    let boundary = mount.native_root.as_ref().unwrap_or(cwd);
     let below = |raw| {
         let root = if style.operand_is_anchored(raw) {
             super::AbsolutePath::parse(style, raw)
@@ -540,7 +545,7 @@ fn within_skill_roots(pinned: &Pinned, roots: &[super::EnvironmentFileRef]) -> b
             cwd.join(raw)
         };
         root.is_ok_and(|root| {
-            root.suffix(&mount.native_root).is_some()
+            root.suffix(boundary).is_some()
                 && matches!(file.suffix(&root), Some([_, name]) if name == "SKILL.md")
         })
     };
@@ -701,7 +706,7 @@ impl Environment {
         if route
             .native
             .as_ref()
-            .is_none_or(|path| path.to_string() != address.path)
+            .is_none_or(|path| !route.contains(path) || path.to_string() != address.path)
         {
             return Err(EnvironmentError::InvalidPath);
         }
@@ -733,7 +738,35 @@ impl Environment {
         reviewed.capture_sessions()?;
         let call = reviewed.pin(false)?;
         let route = call.pinned[0].route.clone();
-        let page = call.run(cancel.clone()).await?;
+        let entry = &call.pinned[0];
+        let base = route.native.as_ref().ok_or(EnvironmentError::Stale)?;
+        let boundary = route
+            .mount
+            .native_root
+            .as_ref()
+            .unwrap_or(&entry.lease.ready.cwd);
+        if base.suffix(boundary).is_none() {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        let Operation::File(operation) = call.operation else {
+            unreachable!("skill list")
+        };
+        let operation_id = OperationId::new(uuid::Uuid::new_v4().to_string());
+        let authorize = || route.authorize().is_ok();
+        let response = entry
+            .lease
+            .ready
+            .execution
+            .files_scoped(
+                file_request(entry, operation),
+                cancel.clone(),
+                EffectContext {
+                    operation: &operation_id,
+                    authorized: &authorize,
+                },
+            )
+            .await?;
+        let page = project_file(entry, response)?;
         let entries = page["entries"]
             .as_array()
             .ok_or(EnvironmentError::Unrepresentable)?;
@@ -743,7 +776,7 @@ impl Environment {
             .filter(|entry| entry["kind"] == "directory")
             .map(|entry| {
                 let path = super::AbsolutePath::parse(
-                    route.mount.configured.style,
+                    route.live_style()?,
                     entry["path"]
                         .as_str()
                         .ok_or(EnvironmentError::Unrepresentable)?,
@@ -1267,7 +1300,7 @@ pub struct DurableEnvironmentEvidence {
 pub struct DurableRole {
     pub action: Action,
     pub alias: String,
-    pub style: super::PathStyle,
+    pub style: Option<super::PathStyle>,
     pub root: String,
     pub path: Option<DurableOperand>,
     pub cwd: Option<DurableOperand>,
@@ -1286,13 +1319,28 @@ pub enum DurableOperand {
     Deferred {
         relative_to_working_directory: String,
     },
+    UnresolvedNative {
+        operand: String,
+    },
 }
 
 impl DurableOperand {
-    fn capture(path: Option<&super::path::AbsolutePath>, relative: Option<&str>) -> Option<Self> {
+    fn capture(
+        path: Option<&super::path::AbsolutePath>,
+        relative: Option<&str>,
+        style: Option<super::PathStyle>,
+    ) -> Option<Self> {
         path.map(|path| Self::Path(path.to_string())).or_else(|| {
-            relative.map(|relative| Self::Deferred {
-                relative_to_working_directory: relative.into(),
+            relative.map(|relative| {
+                if style.is_some() {
+                    Self::Deferred {
+                        relative_to_working_directory: relative.into(),
+                    }
+                } else {
+                    Self::UnresolvedNative {
+                        operand: relative.into(),
+                    }
+                }
             })
         })
     }
@@ -1312,18 +1360,25 @@ impl DurableOperand {
             ) => live_relative == Some(relative_to_working_directory.as_str()),
             // An exact saved path is still mandatory after readiness. Only the unchanged
             // approved input may wait for its relative operand to be resolved.
-            (Some(Self::Path(_)), Some(Self::Deferred { .. })) => allow_unresolved,
-            (_, Some(Self::Deferred { .. })) => allow_unresolved && saved == current,
+            (Some(Self::UnresolvedNative { operand }), Some(Self::Path(_))) => {
+                live_relative == Some(operand)
+            }
+            (Some(Self::Path(_)), Some(Self::Deferred { .. } | Self::UnresolvedNative { .. })) => {
+                allow_unresolved
+            }
+            (_, Some(Self::Deferred { .. } | Self::UnresolvedNative { .. })) => {
+                allow_unresolved && saved == current
+            }
             _ => saved == current,
         }
     }
 }
 
 impl DurableRole {
-    fn same_binding(&self, current: &Self) -> bool {
+    fn same_binding(&self, current: &Self, allow_unresolved: bool) -> bool {
         self.action == current.action
             && self.alias == current.alias
-            && self.style == current.style
+            && (self.style == current.style || (allow_unresolved && current.style.is_none()))
             && self.root == current.root
             && self.working_directory_identity == current.working_directory_identity
             && self.target == current.target
@@ -1340,10 +1395,18 @@ impl From<&Route> for DurableRole {
         Self {
             action: route.action,
             alias: mount.config.alias.clone(),
-            style: mount.configured.style,
-            root: mount.native_root.to_string(),
-            path: DurableOperand::capture(route.native.as_ref(), route.relative_path.as_deref()),
-            cwd: DurableOperand::capture(route.cwd.as_ref(), route.relative_cwd.as_deref()),
+            style: route.style,
+            root: mount.configured_root(),
+            path: DurableOperand::capture(
+                route.native.as_ref(),
+                route.relative_path.as_deref(),
+                route.style,
+            ),
+            cwd: DurableOperand::capture(
+                route.cwd.as_ref(),
+                route.relative_cwd.as_deref(),
+                route.style,
+            ),
             working_directory_identity: mount.working_directory_identity(),
             target: binding.target.clone(),
             configuration_revision: binding.configuration_revision.clone(),
@@ -1371,7 +1434,7 @@ impl ReviewedOperation {
         authority: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Bytes> {
         let call = self.pin(false)?;
-        call.acquire_pinned_file(limit as u64, &operation, cancel, authority)
+        call.acquire_pinned_file(limit as u64, &operation, cancel, authority, false)
             .await
     }
 
@@ -1392,7 +1455,7 @@ impl ReviewedOperation {
                 .zip(&current.roles)
                 .zip(&self.routes)
                 .all(|((saved, current), route)| {
-                    saved.same_binding(current)
+                    saved.same_binding(current, allow_unresolved)
                         && DurableOperand::matches_approval(
                             saved.path.as_ref(),
                             current.path.as_ref(),
@@ -1796,24 +1859,24 @@ async fn stat_exact(
     operation: &OperationId,
     cancel: CancellationToken,
     authorized: &(dyn Fn() -> bool + Send + Sync),
+    scoped: bool,
 ) -> Result<FileEntry> {
-    let response = stat
-        .lease
-        .ready
-        .execution
-        .files_for(
-            file_request(stat, FileOperation::Stat),
-            cancel,
-            EffectContext {
-                operation,
-                authorized,
-            },
-        )
-        .await?;
+    let execution = &stat.lease.ready.execution;
+    let request = file_request(stat, FileOperation::Stat);
+    let effect = EffectContext {
+        operation,
+        authorized,
+    };
+    let response = if scoped {
+        execution.files_scoped(request, cancel, effect)
+    } else {
+        execution.files_for(request, cancel, effect)
+    }
+    .await?;
     let FileResponse::Stat(file) = response else {
         return Err(EnvironmentError::Stale);
     };
-    let path = super::AbsolutePath::parse(stat.route.mount.configured.style, &file.path)?;
+    let path = super::AbsolutePath::parse(stat.route.live_style()?, &file.path)?;
     if stat.route.native.as_ref() != Some(&path) {
         return Err(EnvironmentError::Stale);
     }
@@ -1830,9 +1893,10 @@ async fn acquire_file(
     operation: &OperationId,
     cancel: CancellationToken,
     authorize: Arc<dyn Fn() -> bool + Send + Sync>,
+    scoped: bool,
 ) -> Result<Bytes> {
     let execution = &stat.lease.ready.execution;
-    let file = stat_exact(stat, operation, cancel.clone(), authorize.as_ref()).await?;
+    let file = stat_exact(stat, operation, cancel.clone(), authorize.as_ref(), scoped).await?;
     if file.size > limit {
         return Err(EnvironmentError::Limit);
     }
@@ -1844,20 +1908,26 @@ async fn acquire_file(
         let offset = bytes.len() as u64;
         let chunk =
             usize::try_from((file.size - offset + 1).min(MAX_BYTES as u64)).expect("bounded chunk");
-        let response = execution
-            .files_for_owned(
-                file_request(
-                    read,
-                    FileOperation::Read {
-                        offset,
-                        limit: chunk,
-                    },
-                ),
+        let request = file_request(
+            read,
+            FileOperation::Read {
+                offset,
+                limit: chunk,
+            },
+        );
+        let response = if scoped {
+            execution.files_scoped(
+                request,
                 cancel.clone(),
-                operation,
-                authorize.clone(),
+                EffectContext {
+                    operation,
+                    authorized: &*authorize,
+                },
             )
-            .await?;
+        } else {
+            execution.files_for_owned(request, cancel.clone(), operation, authorize.clone())
+        }
+        .await?;
         let FileResponse::Bytes {
             data,
             next_offset,
@@ -1890,6 +1960,7 @@ impl PinnedCall {
         operation: &OperationId,
         cancel: CancellationToken,
         authority: impl Fn() -> bool + Send + Sync + 'static,
+        scoped: bool,
     ) -> Result<Bytes> {
         let pinned = self.pinned.clone();
         let cancellation = cancel.clone();
@@ -1907,7 +1978,16 @@ impl PinnedCall {
         {
             return Err(EnvironmentError::Stale);
         }
-        let bytes = acquire_file(stat, read, limit, operation, cancel, authorize.clone()).await?;
+        let bytes = acquire_file(
+            stat,
+            read,
+            limit,
+            operation,
+            cancel,
+            authorize.clone(),
+            scoped,
+        )
+        .await?;
         if !authorize() {
             return Err(EnvironmentError::Stale);
         }
@@ -1969,6 +2049,7 @@ impl PinnedCall {
             &operation,
             cancel.clone(),
             authorize.clone(),
+            false,
         )
         .await
         {
@@ -2265,9 +2346,8 @@ fn project_file(route: &Pinned, response: FileResponse) -> Result<Value> {
     let project = |native: &str| Environment::project(&route.route, native);
     let mut value = match response {
         FileResponse::Stat(mut entry) => {
-            let actual =
-                super::path::AbsolutePath::parse(route.route.mount.configured.style, &entry.path)
-                    .map_err(|_| EnvironmentError::Unrepresentable)?;
+            let actual = super::path::AbsolutePath::parse(route.route.live_style()?, &entry.path)
+                .map_err(|_| EnvironmentError::Unrepresentable)?;
             if route.route.native.as_ref() != Some(&actual) {
                 return Err(EnvironmentError::Unrepresentable);
             }

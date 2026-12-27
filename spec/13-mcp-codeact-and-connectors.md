@@ -241,8 +241,11 @@ suspension or the lifetime of a display stream.
 ## Restricted CodeAct orchestration
 
 `CodeActCapability` exposes `run_code`, `run_program` or both. The Host supplies a restricted
-`CodeActRuntime`. The sandbox has no ambient filesystem, network, subprocess, environment or
-credential access. It reaches Host services only through its admitted callback catalog.
+`CodeActRuntime`; the `codeact` feature links no interpreter. The Host owns the sandbox process
+or worker boundary, enforces the memory and execution ceilings, and interrupts and joins
+outstanding evaluation on close. The sandbox has no ambient filesystem, network, subprocess,
+environment or credential access. It reaches Host services only through its admitted callback
+catalog.
 A layer's approval requirement applies to both runners even after a low-risk review. Missing or
 denied approval stops the runner before execution.
 

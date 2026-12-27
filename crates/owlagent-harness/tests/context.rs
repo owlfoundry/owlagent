@@ -1370,3 +1370,54 @@ async fn image_projection_rejects_truncated_pixels_before_the_provider_can_see_t
         }
     }
 }
+
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn primary_chat_projects_only_a_count_of_distinct_skill_versions() {
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use owlagent_harness::otel::{OtelConfig, TraceLevel};
+
+    let exporter = InMemorySpanExporter::default();
+    let tracer = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let mut config = OtelConfig::default().with_tracer_provider(tracer.clone());
+    config.trace_level = Some(TraceLevel::Verbose);
+    let host = TestHost::new(Arc::new(ScriptedModel::from_steps([turn()])));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let context = RequestContext {
+        skill_sources: ["private-catalog-one", "private-catalog-two"]
+            .into_iter()
+            .map(|source| {
+                Arc::new(Skills {
+                    source,
+                    revision: "r1",
+                    calls: calls.clone(),
+                }) as Arc<dyn SkillSource>
+            })
+            .collect(),
+        ..RequestContext::default()
+    };
+    let completed = AgentBuilder::new("context-otel")
+        .unpriced()
+        .otel(config)
+        .build()
+        .unwrap()
+        .run(input("count the available skills"))
+        .host(host.bindings().0.with_request_context(context))
+        .await
+        .unwrap();
+    assert_eq!(completed.outcome.disposition(), &RunDisposition::Completed);
+    let spans = exporter.get_finished_spans().unwrap();
+    let count = KeyValue::new("owlagent.skills.available_count", 2_i64);
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|span| span.attributes.contains(&count))
+            .map(|span| span.name.as_ref())
+            .collect::<Vec<_>>(),
+        ["gen_ai.chat"]
+    );
+    assert!(!format!("{spans:?}").contains("private-catalog"));
+}

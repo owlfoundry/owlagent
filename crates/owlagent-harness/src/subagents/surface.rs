@@ -21,8 +21,8 @@ use crate::{
 
 use super::{
     AdmissionKey, AdmissionOperation, AdmissionOutcome, AppliedContext, ChildEdge, ChildEvent,
-    Children, Delegate, Operator, ParentCall, PlanLimits, Predecessor, Query, Resume, Steering,
-    SubagentPlan,
+    Children, Delegate, ExecutionStatus, Info, Operator, ParentCall, PlanLimits, Predecessor,
+    Query, Resume, Steering, SubagentPlan, SubagentWaitMode, WaitRequest,
     inline::{InlineRun, child_error, unknown_child_effect},
 };
 
@@ -104,16 +104,16 @@ impl crate::tools::BoundToolset for DelegationCapability {
             set = tool(
                 set,
                 "subagent_info",
-                "Read the current authorized disposition of one child execution.",
-                &json!({"execution":selector}),
-                &["execution"],
+                "Read one authorized child execution or a bounded page of child executions.",
+                &json!({"execution":selector,"cursor":selector,"limit":{"type":"integer","minimum":1,"maximum":50},"status":{"enum":["accepted","running","waiting","completed","failed","cancelled","lost"]}}),
+                &[],
             );
             set = tool(
                 set,
                 "subagent_wait",
-                "Observe one child for a bounded interval without assuming ownership.",
-                &json!({"execution":selector,"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}),
-                &["execution", "timeout_ms"],
+                "Observe up to sixteen children until any or all settle, or until the wait budget expires.",
+                &json!({"executions":{"type":"array","items":selector,"minItems":1,"maxItems":16,"uniqueItems":true},"mode":{"enum":["any","all"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}),
+                &["executions", "timeout_ms"],
             );
             set = tool(
                 set,
@@ -185,10 +185,15 @@ pub(crate) enum Command {
         cut: CutId,
     },
     SubagentInfo {
-        execution: ExecutionId,
+        execution: Option<ExecutionId>,
+        cursor: Option<String>,
+        limit: Option<usize>,
+        status: Option<ExecutionStatus>,
     },
     SubagentWait {
-        execution: ExecutionId,
+        executions: Vec<ExecutionId>,
+        #[serde(default)]
+        mode: SubagentWaitMode,
         timeout_ms: u64,
     },
     SubagentSteer {
@@ -220,13 +225,38 @@ impl Command {
             Self::ResumeSubagentAsync { execution, cut, .. } => {
                 valid_id(execution.as_str()) && valid_id(cut.as_str())
             }
-            Self::SubagentInfo { execution } | Self::SubagentCancel { execution } => {
-                valid_id(execution.as_str())
-            }
-            Self::SubagentWait {
+            Self::SubagentCancel { execution } => valid_id(execution.as_str()),
+            Self::SubagentInfo {
                 execution,
+                cursor,
+                limit,
+                status,
+            } => match execution {
+                Some(execution) => {
+                    valid_id(execution.as_str())
+                        && cursor.is_none()
+                        && limit.is_none()
+                        && status.is_none()
+                }
+                None => {
+                    cursor.as_deref().is_none_or(valid_id)
+                        && limit.is_none_or(|limit| (1..=50).contains(&limit))
+                }
+            },
+            Self::SubagentWait {
+                executions,
                 timeout_ms,
-            } => valid_id(execution.as_str()) && (1..=60_000).contains(timeout_ms),
+                ..
+            } => {
+                (1..=16).contains(&executions.len())
+                    && (1..=60_000).contains(timeout_ms)
+                    && executions.iter().all(|id| valid_id(id.as_str()))
+                    && executions
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == executions.len()
+            }
             Self::SubagentSteer {
                 execution, text, ..
             } => {
@@ -299,6 +329,7 @@ impl DelegationRun {
                     parent: tool.span_context(),
                     ceiling: tool.ceiling(),
                     session_id: tool.session_id.clone(),
+                    user_id: tool.user_id.clone(),
                 }
             }),
             live: InlineParent {
@@ -382,27 +413,10 @@ impl DelegationRun {
             .operator
             .ok_or_else(|| child_error("child_operator_unbound"))?;
         let caller = self.caller;
-        let plan = |edge: Option<(ChildEdge, AppliedContext)>| {
-            let (edge, context) = edge.ok_or_else(|| child_error("child_edge_unavailable"))?;
-            let mut limits = self.limits;
-            limits.intersect(edge.definition.limits());
-            limits.intersect(&edge.limits);
-            Ok::<_, SafeFailure>((
-                edge.definition.clone(),
-                SubagentPlan {
-                    name: edge.name.clone(),
-                    definition: edge.definition_identity(),
-                    context,
-                    authority: edge.authority,
-                    limits: PlanLimits::from_limits(limits),
-                    parent: caller.clone(),
-                },
-            ))
-        };
         match self.command {
             Command::DelegateAsync { .. } => {
                 let key = caller.key(AdmissionOperation::Delegate);
-                let (definition, plan) = plan(self.edge)?;
+                let (definition, plan) = operator_plan(self.edge, self.limits, caller.clone())?;
                 admission(
                     &operator,
                     caller,
@@ -420,7 +434,7 @@ impl DelegationRun {
             }
             Command::ResumeSubagentAsync { execution, cut, .. } => {
                 let key = caller.key(AdmissionOperation::Resume);
-                let (definition, plan) = plan(self.edge)?;
+                let (definition, plan) = operator_plan(self.edge, self.limits, caller.clone())?;
                 admission(
                     &operator,
                     caller,
@@ -437,23 +451,26 @@ impl DelegationRun {
                 )
                 .await
             }
-            Command::SubagentInfo { execution } => {
-                encode(&operator.info(caller, Query::Execution(execution)).await?)
-            }
-            Command::SubagentWait {
+            Command::SubagentInfo {
                 execution,
+                cursor,
+                limit,
+                status,
+            } => query_info(&operator, caller, execution, cursor, limit, status).await,
+            Command::SubagentWait {
+                executions,
+                mode,
                 timeout_ms,
             } => {
-                let budget = Duration::from_millis(timeout_ms);
-                let until = tokio::time::Instant::now() + budget;
-                match self
-                    .steering
-                    .observe(until, operator.wait(caller, execution, budget))
-                    .await
-                {
-                    Ok(info) => encode(&info?),
-                    Err(_) => Ok(json!({"status":"observation_released"})),
-                }
+                wait_executions(
+                    &operator,
+                    caller,
+                    &self.steering,
+                    executions,
+                    mode,
+                    timeout_ms,
+                )
+                .await
             }
             Command::SubagentSteer {
                 execution,
@@ -479,6 +496,107 @@ impl DelegationRun {
     }
 }
 
+fn operator_plan(
+    edge: Option<(ChildEdge, AppliedContext)>,
+    mut limits: crate::run::RunLimits,
+    parent: ParentCall,
+) -> Result<(crate::AgentDefinition, SubagentPlan), SafeFailure> {
+    let (edge, context) = edge.ok_or_else(|| child_error("child_edge_unavailable"))?;
+    limits.intersect(edge.definition.limits());
+    limits.intersect(&edge.limits);
+    Ok((
+        edge.definition.clone(),
+        SubagentPlan {
+            name: edge.name.clone(),
+            definition: edge.definition_identity(),
+            context,
+            authority: edge.authority,
+            limits: PlanLimits::from_limits(limits),
+            parent,
+        },
+    ))
+}
+
+async fn wait_executions(
+    operator: &Operator,
+    caller: ParentCall,
+    steering: &AdmissionOwner,
+    executions: Vec<ExecutionId>,
+    mode: SubagentWaitMode,
+    timeout_ms: u64,
+) -> Result<Value, SafeFailure> {
+    let budget = Duration::from_millis(timeout_ms);
+    let until = tokio::time::Instant::now() + budget;
+    let request = WaitRequest {
+        executions: executions.clone(),
+        mode,
+        budget,
+    };
+    match steering
+        .observe(until, operator.wait(caller, request))
+        .await
+    {
+        Ok(info) => {
+            let items = info?;
+            let ids = items
+                .iter()
+                .map(|item| &item.receipt.execution)
+                .collect::<std::collections::BTreeSet<_>>();
+            if ids.len() != items.len() || ids.iter().any(|id| !executions.contains(id)) {
+                return Err(child_error("child_projection_failed"));
+            }
+            encode(&items)
+        }
+        Err(_) => Ok(json!({"status":"observation_released"})),
+    }
+}
+
+async fn query_info(
+    operator: &Operator,
+    caller: ParentCall,
+    execution: Option<ExecutionId>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+    status: Option<ExecutionStatus>,
+) -> Result<Value, SafeFailure> {
+    if let Some(execution) = execution {
+        let Info::Execution(info) = operator
+            .info(caller, Query::Execution(execution.clone()))
+            .await?
+        else {
+            return Err(child_error("child_projection_failed"));
+        };
+        if info.receipt.execution != execution {
+            return Err(child_error("child_projection_failed"));
+        }
+        encode(&info)
+    } else {
+        let limit = limit.unwrap_or(20);
+        let Info::Page(page) = operator
+            .info(
+                caller,
+                Query::Page {
+                    cursor,
+                    limit,
+                    status: status.clone(),
+                },
+            )
+            .await?
+        else {
+            return Err(child_error("child_projection_failed"));
+        };
+        if page.items.len() > limit
+            || page.next_cursor.as_ref().is_some_and(|cursor| {
+                cursor.is_empty() || cursor.len() > 256 || cursor.chars().any(char::is_control)
+            })
+            || status.is_some_and(|status| page.items.iter().any(|item| item.status != status))
+        {
+            return Err(child_error("child_projection_failed"));
+        }
+        encode(&page)
+    }
+}
+
 async fn admission(
     operator: &Operator,
     caller: ParentCall,
@@ -501,4 +619,42 @@ async fn admission(
 
 fn encode(value: &impl serde::Serialize) -> Result<Value, SafeFailure> {
     serde_json::to_value(value).map_err(|_| child_error("child_projection_failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_info_and_fan_in_have_disjoint_bounded_selectors() {
+        for invalid in [
+            json!({"limit":0}),
+            json!({"limit":51}),
+            json!({"execution":"id","cursor":"next"}),
+            json!({"cursor":""}),
+        ] {
+            assert!(Command::parse("subagent_info", invalid).is_none());
+        }
+        for invalid in [
+            json!({"executions":[],"mode":"all"}),
+            json!({"executions":["same","same"],"mode":"any"}),
+            json!({"executions":(0..17).map(|i| i.to_string()).collect::<Vec<_>>(),"mode":"all"}),
+        ] {
+            assert!(Command::parse("subagent_wait", invalid).is_none());
+        }
+        assert!(
+            Command::parse(
+                "subagent_info",
+                json!({"cursor":"next","limit":50,"status":"running"})
+            )
+            .is_some()
+        );
+        assert!(
+            Command::parse(
+                "subagent_wait",
+                json!({"executions":["one","two"],"mode":"any","timeout_ms":100})
+            )
+            .is_some()
+        );
+    }
 }

@@ -28,6 +28,7 @@ pub use catalog::{
     MountId, MountOutline, Selector,
 };
 pub use computer::ComputerCapability;
+pub use direct_local::FilesystemScope;
 pub use files::{
     AppliedFileChange, EnvironmentFileRef, FileChangeAction, FileEntry, FileKind, FileOperation,
     FileRequest, FileResponse, SearchHit,

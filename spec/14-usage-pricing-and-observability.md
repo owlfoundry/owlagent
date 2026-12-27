@@ -391,8 +391,15 @@ when valid context is available. Without it, keep the separate trace and rely on
 Host execution correlation; never fabricate a parent span.
 
 Under `standard` or `full`, spans receive a bounded `session.id` at creation. The Host can
-supply an approved session identifier; otherwise a valid Thread ID is the default. Inline Runs
-inherit this correlation; a span link does not transfer it. It is never a metric dimension.
+supply approved session and user identifiers; a valid Thread ID is the default session identifier.
+Inline Runs inherit their parent's `session.id` and `user.id`. A span link does not transfer
+these attributes. Host-supplied root attributes cannot occupy `session.id`, `user.id`,
+`owlagent.*`, `langfuse.*`, or `gen_ai.*`. These identifiers are never metric dimensions.
+
+A dispatched generation records `gen_ai.operation.name = chat`, its requested model, the served
+model when known, and measured input and output token counts as `gen_ai.*` attributes. Only
+primary generation spans with nonempty projected Skill context record a bounded available-count
+attribute. Descriptions, source paths, and Skill contents do not enter this attribute.
 
 A dispatched chat records `gen_ai.response.time_to_first_chunk` in seconds at the first nonempty
 public content chunk or atomic value, before publishing the observation. Metadata, usage and

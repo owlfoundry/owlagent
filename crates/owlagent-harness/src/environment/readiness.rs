@@ -222,8 +222,13 @@ async fn acquire(
     let cwd = (|| {
         let cwd = AbsolutePath::parse(live.style, &live.cwd).ok()?;
         if live.target != mount.config.binding.target
-            || live.style != mount.configured.style
-            || AbsolutePath::parse(live.style, &live.root).as_ref() != Ok(&mount.native_root)
+            || mount
+                .configured_style()
+                .is_some_and(|style| style != live.style)
+            || mount.native_root.as_ref().map_or_else(
+                || !live.root.is_empty(),
+                |root| AbsolutePath::parse(live.style, &live.root).as_ref() != Ok(root),
+            )
             || cwd.to_string() != live.cwd
             || mount
                 .provider_cwd
@@ -234,7 +239,9 @@ async fn acquire(
         {
             return None;
         }
-        cwd.suffix(&mount.native_root)?;
+        if let Some(root) = &mount.native_root {
+            cwd.suffix(root)?;
+        }
         Some(cwd)
     })();
     let cleanup = if let Some(cwd) = cwd {
