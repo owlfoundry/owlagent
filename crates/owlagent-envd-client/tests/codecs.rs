@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 
 use bytes::{BufMut as _, Bytes};
 use owlagent_envd_client::{
+    EgressDestinations, EgressSecret, EgressUpdateParams,
     eipd::{self, Frame, FrameError, Kind, ResetStatus, Selectors, TransferError, TransferState},
     esf1,
     inventory::{
@@ -21,6 +22,87 @@ const LIMITS: Limits = Limits {
     response: 4096,
     frame: 131_072,
 };
+
+#[test]
+fn typed_egress_update_uses_pinned_wire_fields_and_schema_limits() {
+    let session = Session {
+        id: SessionId::new("session-a").unwrap(),
+        owner_epoch: NonZeroU64::MIN,
+    };
+    let mut params = EgressUpdateParams {
+        expected_revision: NonZeroU64::new(u64::MAX).unwrap(),
+        destinations: None,
+        upsert_secrets: Vec::new(),
+        remove_secrets: Vec::new(),
+    };
+    let encode = |params: &EgressUpdateParams| {
+        Request {
+            id: RequestId::Integer(1),
+            method: "egress.update",
+            session: Some(&session),
+            params,
+        }
+        .encode(LIMITS)
+    };
+    let wire = encode(&params).unwrap();
+    let wire: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(wire["params"], json!({"expected_revision": u64::MAX}));
+
+    params.destinations = Some(EgressDestinations::Allowlist {
+        hosts: vec!["api.example.com".into()],
+    });
+    params.upsert_secrets.push(EgressSecret {
+        env: "API_KEY".into(),
+        value: "test-value".into(),
+        inject_hosts: vec!["api.example.com".into()],
+    });
+    params.remove_secrets.push("OLD_KEY".into());
+    let wire = encode(&params).unwrap();
+    let wire: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(
+        wire["params"],
+        json!({
+            "expected_revision": u64::MAX,
+            "destinations": {"mode":"allowlist","hosts":["api.example.com"]},
+            "set_secrets": [{"env":"API_KEY","value":"test-value","inject_hosts":["api.example.com"]}],
+            "remove_secrets": ["OLD_KEY"]
+        })
+    );
+
+    for bad in [
+        EgressUpdateParams {
+            destinations: Some(EgressDestinations::Allowlist {
+                hosts: vec!["x".into(); 257],
+            }),
+            ..params.clone()
+        },
+        EgressUpdateParams {
+            remove_secrets: vec!["X".into(); 65],
+            ..params.clone()
+        },
+        EgressUpdateParams {
+            upsert_secrets: vec![EgressSecret {
+                value: String::new(),
+                ..params.upsert_secrets[0].clone()
+            }],
+            ..params.clone()
+        },
+        EgressUpdateParams {
+            upsert_secrets: vec![EgressSecret {
+                inject_hosts: Vec::new(),
+                ..params.upsert_secrets[0].clone()
+            }],
+            ..params
+        },
+    ] {
+        assert_eq!(encode(&bad), Err(ProtocolError::Payload));
+    }
+    let zero = br#"{"jsonrpc":"2.0","id":1,"method":"egress.update","eip_session":"session-a","eip_owner_epoch":1,"eip_max_response_bytes":4096,"params":{"expected_revision":0}}"#;
+    assert!(matches!(
+        protocol::decode_request(zero, LIMITS.request),
+        Err(ProtocolError::Payload)
+    ));
+}
 
 #[test]
 fn pinned_method_inventory_matches_every_column() {

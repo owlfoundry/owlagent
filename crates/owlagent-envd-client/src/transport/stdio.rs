@@ -33,7 +33,7 @@ pub fn bind(
         limits: config.checked()?,
         header: Vec::new(),
     };
-    Client::new(Framed::start(reader, Writer(stdin), config)?, config)
+    Client::new(Framed::start(reader, Writer(stdin), config, None)?, config)
 }
 
 struct Reader<R> {
@@ -231,6 +231,7 @@ mod tests {
             },
             Writer(write),
             config,
+            None,
         )
         .unwrap();
         let current = Arc::new(AtomicBool::new(true));

@@ -92,8 +92,12 @@ where
     .map_err(|_| TransportError::Rejected)?;
     let (sink, stream) = socket.split();
     Client::new(
-        Framed::start(Reader { stream, limits }, Writer(sink), config)?
-            .with_reverse_credential(reverse_credential.ok_or(TransportError::Rejected)?),
+        Framed::start(
+            Reader { stream, limits },
+            Writer(sink),
+            config,
+            Some(reverse_credential.ok_or(TransportError::Rejected)?),
+        )?,
         config,
     )
 }
@@ -116,8 +120,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ReadWire for Reader<S> 
                 Ok(Wire::Control(text.into()))
             }
             Message::Binary(body) => Ok(Wire::Binary(body)),
-            Message::Ping(_) => Ok(Wire::Ping),
-            Message::Pong(_) => Ok(Wire::Pong),
+            Message::Ping(payload) => Ok(Wire::Ping(payload)),
+            Message::Pong(payload) => Ok(Wire::Pong(payload)),
             _ => Err(TransportError::Disconnected),
         }
     }
@@ -136,15 +140,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WriteWire for Writer<S>
                 Message::Text(body.try_into().map_err(|_| TransportError::Disconnected)?)
             }
             Wire::Binary(body) => Message::Binary(body),
-            // Tungstenite queues the automatic pong when the ping is read.
-            Wire::Ping => {
+            Wire::Ping(nonce) => Message::Ping(nonce),
+            // The reader already queued the Pong with this payload in Tungstenite. A
+            // second explicit send could duplicate it if another poll flushed it first.
+            Wire::Pong(_) => {
                 return self
                     .0
                     .flush()
                     .await
                     .map_err(|_| TransportError::Disconnected);
             }
-            Wire::Pong => return Err(TransportError::Disconnected),
         };
         poll_fn(|cx| Pin::new(&mut self.0).poll_ready(cx))
             .await

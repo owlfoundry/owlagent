@@ -13,3 +13,7 @@ mod schema;
 pub mod session;
 pub mod transport;
 pub mod tunnel;
+
+pub use protocol::{
+    EgressDestinations, EgressSecret, EgressSecretStatus, EgressStatus, EgressUpdateParams,
+};

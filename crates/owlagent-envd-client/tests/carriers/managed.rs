@@ -5,6 +5,7 @@ use std::sync::{
 
 use futures_util::future::BoxFuture;
 use owlagent_envd_client::{
+    EgressDestinations, EgressSecret, EgressSecretStatus, EgressUpdateParams,
     inventory::Capabilities,
     session::{
         Acquire, Acquisition, AcquisitionStore, Cleanup, Device, DeviceIdentity, ReadySession,
@@ -146,6 +147,66 @@ async fn open(device: &Device, peer: &mut Peer, store: &Arc<Store>, id: &str) ->
         }
     );
     result.unwrap()
+}
+
+#[tokio::test]
+async fn typed_egress_update_uses_ready_session_and_returns_revision_and_metadata() {
+    let (raw, mut peer) = reverse_socket().await;
+    let device = initialize_on(raw, &mut peer).await;
+    let session = open(&device, &mut peer, &Store::new(), "egress").await;
+    let params = EgressUpdateParams {
+        expected_revision: NonZeroU64::new(3).unwrap(),
+        destinations: Some(EgressDestinations::Allowlist { hosts: Vec::new() }),
+        upsert_secrets: vec![EgressSecret {
+            env: "TEST_KEY".into(),
+            value: "test-value".into(),
+            inject_hosts: vec!["api.example.com".into()],
+        }],
+        remove_secrets: vec!["OLD_KEY".into()],
+    };
+    let invalid = EgressUpdateParams {
+        remove_secrets: vec!["X".into(); 65],
+        ..params.clone()
+    };
+    assert!(matches!(
+        session.update_egress(&invalid).await,
+        Err(TransportError::Local(_))
+    ));
+    let (updated, ()) = tokio::join!(session.update_egress(&params), async {
+        let update = request(&mut peer, "egress.update").await;
+        assert_eq!(update["eip_session"], "egress");
+        assert_eq!(update["eip_owner_epoch"], 1);
+        assert_eq!(update["params"]["expected_revision"], 3);
+        assert_eq!(update["params"]["set_secrets"][0]["env"], "TEST_KEY");
+        assert_eq!(update["params"]["remove_secrets"], json!(["OLD_KEY"]));
+        peer.answer(
+            &update,
+            json!({"egress":{
+                "revision":4,"destinations":{"mode":"allowlist"},"future_field":true,
+                "secrets":[{"env":"TEST_KEY","sentinel":"sentinel-test-key"}]
+            }}),
+        )
+        .await;
+    });
+    let updated = updated.unwrap();
+    assert_eq!(updated.revision.get(), 4);
+    assert_eq!(
+        updated.destinations,
+        EgressDestinations::Allowlist { hosts: Vec::new() }
+    );
+    assert_eq!(
+        updated.secrets,
+        [EgressSecretStatus {
+            env: "TEST_KEY".into(),
+            sentinel: "sentinel-test-key".into(),
+            inject_hosts: Vec::new(),
+        }]
+    );
+    session.fence();
+    assert!(matches!(
+        session.update_egress(&params).await,
+        Err(TransportError::Attachment)
+    ));
 }
 
 #[tokio::test]

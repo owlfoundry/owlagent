@@ -329,7 +329,7 @@ impl Peer {
                 match socket.next().await.unwrap().unwrap() {
                     Message::Text(text) => break (text.into(), false),
                     Message::Binary(body) => break (body, true),
-                    Message::Pong(_) => (),
+                    Message::Ping(_) | Message::Pong(_) => (),
                     other => panic!("unexpected WS message {other:?}"),
                 }
             },
@@ -1822,5 +1822,7 @@ async fn acquired_result_already_queued_for_nonpolling_waiter_is_still_cleaned()
     keepalive(&client, &mut peer, &b).await;
 }
 
+#[path = "carriers/backpressure.rs"]
+mod backpressure;
 #[path = "carriers/managed.rs"]
 mod managed;

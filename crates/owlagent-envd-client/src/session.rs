@@ -22,8 +22,8 @@ use tokio::{
 use crate::{
     inventory::{Capabilities, Scope, method},
     protocol::{
-        Effect, ErrorKind, Limits, MIN_RESPONSE_BYTES, ProtocolError, Receipt, ReceiptOutcome,
-        ReceiptStage, Session,
+        Effect, EgressStatus, EgressUpdateParams, EgressUpdateResult, ErrorKind, Limits,
+        MIN_RESPONSE_BYTES, ProtocolError, Receipt, ReceiptOutcome, ReceiptStage, Session,
     },
     transport::{self, Client, DispatchGuard, Reader, ReaderKind, Writer, session_from},
 };
@@ -988,6 +988,21 @@ impl ReadySession {
             .client
             .managed_call(Some(self.selector()), name, params)
             .await
+    }
+
+    /// Update this Session's egress policy and secrets at the expected revision.
+    ///
+    /// # Errors
+    /// Reports invalid parameters, lease or capability rejection, revision conflict,
+    /// and delivery failure. A lost response does not prove the update was rejected.
+    pub async fn update_egress(
+        &self,
+        params: &EgressUpdateParams,
+    ) -> Result<EgressStatus, transport::TransportError> {
+        let result = self.call("egress.update", params).await?;
+        serde_json::from_value::<EgressUpdateResult>(result)
+            .map(|result| result.egress)
+            .map_err(|_| transport::TransportError::InvalidResponse(ProtocolError::Payload))
     }
 
     /// Dispatch a terminal-evidence Computer mutation under a synchronous Host fence.
