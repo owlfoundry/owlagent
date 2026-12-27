@@ -289,7 +289,7 @@ fn description(text: &str) -> Result<Option<String>, StoreError> {
         .next()
         .is_some_and(|line| matches!(line, "---\n" | "---\r\n"))
     {
-        return Ok(None);
+        return Ok(body_summary(text));
     }
     let text = &text[text.find('\n').expect("opening marker") + 1..];
     let mut end = 0;
@@ -308,7 +308,7 @@ fn description(text: &str) -> Result<Option<String>, StoreError> {
             {
                 return Err(StoreError::InvalidLimit);
             }
-            return Ok(description);
+            return Ok(description.or_else(|| body_summary(&text[end + line.len()..])));
         }
         end += line.len();
         if end > MAX_FRONTMATTER_BYTES {
@@ -316,6 +316,29 @@ fn description(text: &str) -> Result<Option<String>, StoreError> {
         }
     }
     Err(StoreError::InvalidRef)
+}
+
+fn body_summary(body: &str) -> Option<String> {
+    body.lines().find_map(|line| {
+        let line = line.trim();
+        let mut markers = line.bytes().filter(|&byte| !matches!(byte, b' ' | b'\t'));
+        if let Some(marker @ (b'-' | b'*' | b'_')) = markers.next()
+            && markers.next() == Some(marker)
+            && markers.next() == Some(marker)
+            && markers.all(|byte| byte == marker)
+        {
+            return None;
+        }
+        let heading = line.trim_start_matches('#');
+        let summary = if (1..=6).contains(&(line.len() - heading.len()))
+            && (heading.is_empty() || heading.starts_with([' ', '\t']))
+        {
+            heading.trim_start()
+        } else {
+            line
+        };
+        (!summary.is_empty()).then(|| summary.chars().take(MAX_DESCRIPTION_CHARS).collect())
+    })
 }
 
 /// An independent in-memory UTF-8 tree.
@@ -469,6 +492,51 @@ impl FileMemoryStore for LocalDirFileStore {
             self.call(move |index, payloads| index.mutate(payloads, &deps, mutation, limit))
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+
+    #[test]
+    fn summary_uses_the_first_visible_body_line() {
+        for (text, expected) in [
+            ("Plain Markdown\nSecond line", Some("Plain Markdown")),
+            ("  # Title  \nBody", Some("Title")),
+            ("#42: Restore failed", Some("#42: Restore failed")),
+            ("\n \t\n---\n* * *\n___\n###\n## Heading", Some("Heading")),
+            ("---\r\nother: value\r\n---\r\n# Body", Some("Body")),
+            ("---\ndescription: Metadata\n---\n# Body", Some("Metadata")),
+            ("---\ndescription: null\n---\nBody", Some("Body")),
+            ("\n  \t\n", None),
+            ("\n---\n***\n_ _ _\n#", None),
+            ("---\nother: value\n---\n", None),
+        ] {
+            assert_eq!(description(text).unwrap().as_deref(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn derived_summary_truncates_long_unicode_lines_but_explicit_description_does_not() {
+        let visible = "界".repeat(MAX_DESCRIPTION_CHARS);
+        let long = format!("{visible}🦉");
+        assert_eq!(description(&format!("# {long}")).unwrap(), Some(visible));
+        assert_eq!(
+            description(&format!("---\ndescription: {long}\n---\nFallback")),
+            Err(StoreError::InvalidLimit)
+        );
+    }
+
+    #[test]
+    fn malformed_frontmatter_is_not_treated_as_body() {
+        for text in [
+            "---\n# No closing marker",
+            "---\ndescription: [broken\n---\nBody",
+            "---\ndescription: [not, a, string]\n---\nBody",
+        ] {
+            assert_eq!(description(text), Err(StoreError::InvalidRef), "{text:?}");
+        }
     }
 }
 

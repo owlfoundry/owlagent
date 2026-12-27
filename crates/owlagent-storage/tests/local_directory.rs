@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use owlagent_core::{BlobRef, ObjectRef};
+use owlagent_core::{BlobIntegrity, BlobRef, ObjectRef};
 use owlagent_storage::{
     StoreError,
     object::{ObjectLimits, ObjectRetention, ObjectStore, ObjectStoreConfig},
@@ -213,9 +213,10 @@ async fn directory_reads_reject_missing_truncated_and_same_length_corrupt_payloa
         .reference;
     states.close().await;
     objects.close().await;
+    let BlobIntegrity::Sha256(sha256) = &blob.integrity;
     let blob_path = namespace(&path, "state", &state_config.scope)
         .join("payloads")
-        .join(&blob.locator);
+        .join(sha256);
     let object_path = namespace(&path, "objects", &object_config.catalog_id)
         .join("payloads")
         .join(&object.object_id);
@@ -388,11 +389,13 @@ async fn directory_rejects_links_and_non_regular_managed_paths() {
     let base = namespace(&path, "state", &config.scope);
     let sentinel = outside.join("payload");
     fs::write(&sentinel, b"abc").unwrap();
+    let BlobIntegrity::Sha256(sha256) = &blob.integrity;
     for managed in [
         base.join(".owner"),
+        base.join("pins.wal"),
         base.join("manifest.json"),
         base.join("payloads"),
-        base.join("payloads").join(blob.locator),
+        base.join("payloads").join(sha256),
     ] {
         let saved = managed.with_extension("original");
         fs::rename(&managed, &saved).unwrap();

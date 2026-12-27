@@ -104,6 +104,7 @@ async fn conformance(store: &dyn FileMemoryStore, outside: &dyn FileMemoryStore)
         ["a.md", "dir/moved.md"]
     );
     assert_eq!(list[1].version, v_b);
+    assert_eq!(list[1].description.as_deref(), Some("same contents"));
     for (path, text) in [
         ("dir", "leaf"),
         ("./escape", "leaf"),
