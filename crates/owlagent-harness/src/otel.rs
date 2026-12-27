@@ -844,10 +844,14 @@ mod tests {
         let run = signals.start(Binding::default(), None);
         run.input(
             &[
-                Content::Object(ObjectRef {
-                    catalog_id: "private-catalog".into(),
-                    object_id: "private-object".into(),
-                }),
+                Content::Object {
+                    reference: ObjectRef {
+                        catalog_id: "private-catalog".into(),
+                        object_id: "private-object".into(),
+                    },
+                    media_type: Some("image/png".into()),
+                    display_name: Some("private-object-name".into()),
+                },
                 Content::Document {
                     media_type: "application/pdf".into(),
                     source: MediaSource::Url("private-url".into()),

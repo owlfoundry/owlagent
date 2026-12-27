@@ -9,7 +9,9 @@ use std::{
 };
 
 use owlagent_core::BoxFuture;
-use owlagent_core::{Content, InputId, InputKey, InputSource, Message, RequestPart, SafeFailure};
+use owlagent_core::{
+    Content, ContextGroup, InputId, InputKey, InputSource, Message, RequestPart, SafeFailure,
+};
 use owlagent_harness::{
     Agent, AgentBuilder, RunInput,
     checkpoint::RestoreRequest,
@@ -219,17 +221,28 @@ async fn trusted_order_and_data_provenance_are_detached_and_measured() {
         0
     );
     let counts = first.usage_snapshot.records[0].context.as_ref().unwrap();
-    assert_eq!(counts.system.characters, 30);
-    assert_eq!(counts.runtime_state.characters, 8);
-    assert_eq!(counts.runtime_state.distinct_versions, 2);
-    assert_eq!(counts.runtime_state.occurrences, 2);
-    assert_eq!(counts.memory.distinct_versions, 1);
-    assert_eq!(counts.environment_context.distinct_versions, 1);
-    assert_eq!(counts.conversation.characters, 5);
+    let groups = &counts.groups;
+    assert_eq!(groups[&ContextGroup::System].characters, 30);
+    let runtime = &groups[&ContextGroup::RuntimeState];
+    assert_eq!(runtime.characters, 8);
+    assert_eq!(runtime.items["total"].distinct_versions, Some(2));
+    assert_eq!(runtime.items["total"].occurrences, Some(2));
     assert_eq!(
-        counts.tools.occurrences + counts.tool_calls.occurrences + counts.skills.occurrences,
-        0
+        groups[&ContextGroup::Memory].items["total"].distinct_versions,
+        Some(1)
     );
+    assert_eq!(
+        groups[&ContextGroup::EnvironmentContext].items["total"].distinct_versions,
+        Some(1)
+    );
+    assert_eq!(groups[&ContextGroup::Conversation].characters, 5);
+    for empty in [
+        ContextGroup::Tools,
+        ContextGroup::ToolCalls,
+        ContextGroup::Skills,
+    ] {
+        assert!(!groups.contains_key(&empty));
+    }
 }
 
 #[tokio::test]
@@ -466,9 +479,10 @@ async fn retained_skill_selection_rereads_exact_source_and_revision_under_curren
             .context
             .as_ref()
             .unwrap()
-            .skills
+            .groups[&ContextGroup::Skills]
+            .items["total"]
             .distinct_versions,
-        2
+        Some(2)
     );
     let mut cut = first.checkpoint.latest_candidate().unwrap();
     assert_eq!(cut.state().context.as_ref().unwrap().skills, [selection]);
@@ -740,9 +754,10 @@ async fn projected_data_stays_after_the_entire_tool_reply_group() {
         .context
         .as_ref()
         .unwrap();
-    assert_eq!(context.tool_calls.occurrences, 5);
-    assert_eq!(context.tools.occurrences, 1);
-    assert_eq!(context.runtime_state.occurrences, 1);
+    let occurrences = |group| context.groups[&group].items["total"].occurrences;
+    assert_eq!(occurrences(ContextGroup::ToolCalls), Some(5));
+    assert_eq!(occurrences(ContextGroup::Tools), Some(1));
+    assert_eq!(occurrences(ContextGroup::RuntimeState), Some(1));
 }
 
 #[tokio::test]

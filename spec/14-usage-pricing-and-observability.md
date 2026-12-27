@@ -339,10 +339,13 @@ compact projected JSON once. Assign each occurrence to one group by provenance:
 - `system`, `tools`, `skills`, `memory` and `environment_context`;
 - `runtime_state`, `conversation`, `tool_calls` and `other`.
 
-Measure repeated occurrences separately from distinct versions. Include bounded counts of
-calls, arguments and results, using fixed detail names. Record unmeasured media as `audio` or
-`other`; byte payloads are not text. Measurements expose no prompt text, paths or identifiers.
-They describe projected characters, not provider tokens.
+`counted_input_characters` is the sum of the group character totals. Each entry in `groups`
+reports `characters` and may carry item details and an `omitted_items` count. The measurement
+reports a `total` item per measured group, counting repeated occurrences separately from distinct
+versions. Tool-call details also report measured call counts and character counts for structured
+arguments and results. `unmeasured_content` is a set of media kinds: `audio`, `image`, `video`,
+`document`, or `other`. Measurements describe projected characters rather than provider tokens;
+they expose no prompt text, paths or source version identifiers.
 
 ## OpenTelemetry
 

@@ -714,8 +714,9 @@ async fn retries_preserve_accepted_history_and_meter_each_generation() {
         .iter()
         .find_map(|record| record.context.as_ref())
         .unwrap();
-    assert_eq!(context.conversation.characters, 16);
-    assert_eq!(context.conversation.occurrences, 3);
+    let conversation = &context.groups[&owlagent_core::ContextGroup::Conversation];
+    assert_eq!(conversation.characters, 16);
+    assert_eq!(conversation.items["total"].occurrences, Some(3));
 }
 
 #[tokio::test]

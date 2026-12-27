@@ -7,7 +7,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use owlagent_core::{
     BytesValue, CallArguments, CallKey, Content, HistoryScope, MediaSource, Message,
-    ProviderOrigin, RequestPart, ResponsePart, ResponseStatus, SafeFailure,
+    ProviderOrigin, ReasoningTextKind, RequestPart, ResponsePart, ResponseStatus, SafeFailure,
 };
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -605,7 +605,8 @@ impl ReasoningReplay<'_> {
 
 fn reasoning_index(part: &ResponsePart) -> Option<u64> {
     let annotations = match part {
-        ResponsePart::ReasoningSummary {
+        ResponsePart::Reasoning {
+            kind: ReasoningTextKind::Summary,
             provenance,
             annotations,
             ..
@@ -681,8 +682,11 @@ fn collect_reasoning<'a>(
         let group = groups.entry(item).or_default();
         group.required |= required;
         match part {
-            ResponsePart::ReasoningSummary {
-                annotations, text, ..
+            ResponsePart::Reasoning {
+                kind: ReasoningTextKind::Summary,
+                annotations,
+                text,
+                ..
             } => {
                 let order = annotations
                     .get(REASONING_SUMMARY_INDEX)
@@ -1029,13 +1033,27 @@ impl HistoryLower {
             (Dialect::Chat, ResponsePart::Content(value)) => {
                 chat_content.push(lower_content(value, "assistant", self.dialect)?);
             }
-            (Dialect::Chat, ResponsePart::ReasoningSummary { text, .. }) => {
+            (
+                Dialect::Chat,
+                ResponsePart::Reasoning {
+                    kind: ReasoningTextKind::Summary,
+                    text,
+                    ..
+                },
+            ) => {
                 chat_content.push(json!({"type":"text","text":text}));
             }
             (Dialect::Responses, ResponsePart::Content(value)) => {
                 self.message("assistant", std::slice::from_ref(value), source)?;
             }
-            (Dialect::Responses, ResponsePart::ReasoningSummary { text, .. }) => {
+            (
+                Dialect::Responses,
+                ResponsePart::Reasoning {
+                    kind: ReasoningTextKind::Summary,
+                    text,
+                    ..
+                },
+            ) => {
                 self.message("assistant", &[Content::Text(text.clone())], source)?;
             }
             (Dialect::Responses, ResponsePart::PrivateReasoning(part)) => {

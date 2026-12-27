@@ -680,7 +680,7 @@ impl BoundarySink for TestCheckpoints {
                 DeferredFeedback::External(ExternalResult::Success { attachments, .. }) => {
                     !attachments
                         .iter()
-                        .any(|content| matches!(content, Content::Object(_)))
+                        .any(|content| matches!(content, Content::Object { .. }))
                 }
                 _ => true,
             };

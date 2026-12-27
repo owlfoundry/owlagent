@@ -1,8 +1,9 @@
 use std::{collections::BTreeSet, future::ready, sync::OnceLock};
 
 use owlagent_core::{
-    CallKey, DimensionTariff, HostTariffCatalog, ModelCostQuote, PricingBand, PricingDecline,
-    PricingMatcher, PricingRuleFamily, PricingTier, ServiceTier, UsageCounter, validate_history,
+    CallKey, ContextGroup, DimensionTariff, HostTariffCatalog, ModelCostQuote, PricingBand,
+    PricingDecline, PricingMatcher, PricingRuleFamily, PricingTier, ServiceTier, UsageCounter,
+    validate_history,
 };
 use owlagent_harness::composition::CatalogModelCostCapability;
 use owlagent_model::{
@@ -661,9 +662,10 @@ async fn ordinary_structured_input_and_answer_count_once_as_conversation_not_too
             .as_ref()
             .unwrap()
     };
-    assert_eq!(context(0).conversation.occurrences, 1);
+    let conversation = |index| &context(index).groups[&ContextGroup::Conversation];
+    assert_eq!(conversation(0).items["total"].occurrences, Some(1));
     assert_eq!(
-        context(0).conversation.characters,
+        conversation(0).characters,
         data.to_string().chars().count() as u64
     );
     let Message::Request(retry) = &result.public_history.messages[2] else {
@@ -676,12 +678,12 @@ async fn ordinary_structured_input_and_answer_count_once_as_conversation_not_too
         panic!("missing retry message")
     };
     assert_eq!(
-        context(1).conversation.characters,
-        context(0).conversation.characters
+        conversation(1).characters,
+        conversation(0).characters
             + (reply.to_string().chars().count() + prompt.chars().count()) as u64
     );
-    assert_eq!(context(1).conversation.occurrences, 3);
-    assert_eq!([context(0).results, context(1).results], [0, 0]);
+    assert_eq!(conversation(1).items["total"].occurrences, Some(3));
+    assert!((0..2).all(|index| !context(index).groups.contains_key(&ContextGroup::ToolCalls)));
 }
 
 #[tokio::test]

@@ -132,12 +132,14 @@ impl<'a> Occurrences<'a> {
                         .push((group, serde_json::to_string(value).ok()?, version));
                     continue;
                 }
-                Content::Audio { .. } => {
-                    self.media.push(UnmeasuredMedia::Audio);
-                    continue;
-                }
-                _ => {
-                    self.media.push(UnmeasuredMedia::Other);
+                media => {
+                    self.media.push(match media {
+                        Content::Audio { .. } => UnmeasuredMedia::Audio,
+                        Content::Image { .. } => UnmeasuredMedia::Image,
+                        Content::Video { .. } => UnmeasuredMedia::Video,
+                        Content::Document { .. } => UnmeasuredMedia::Document,
+                        _ => UnmeasuredMedia::Other,
+                    });
                     continue;
                 }
             };

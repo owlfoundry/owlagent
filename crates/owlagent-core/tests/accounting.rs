@@ -732,28 +732,44 @@ fn context_breakdown_measures_occurrences_and_distinct_versions_without_content(
     let context = ContextBreakdown::measure(
         occurrences,
         1,
-        [UnmeasuredMedia::Audio, UnmeasuredMedia::Other],
+        [
+            UnmeasuredMedia::Audio,
+            UnmeasuredMedia::Audio,
+            UnmeasuredMedia::Image,
+        ],
     )
     .unwrap();
+    let wire = serde_json::to_value(&context).unwrap();
     assert_eq!(
-        context.memory,
-        ContextCounts {
-            characters: 10,
-            occurrences: 2,
-            distinct_versions: 1
-        }
+        wire,
+        json!({
+            "method": "text_characters_v1",
+            "counted_input_characters": 30,
+            "groups": {
+                "memory": {"characters": 10, "items": {"total": {
+                    "characters": 10, "occurrences": 2, "distinct_versions": 1
+                }}},
+                "tool_calls": {"characters": 20, "items": {"total": {
+                    "characters": 20, "occurrences": 2, "calls": 1,
+                    "argument_characters": 16, "result_characters": 4
+                }}}
+            },
+            "unmeasured_content": ["audio", "image"]
+        })
     );
-    assert_eq!(context.tool_calls.characters, 20);
     assert_eq!(
-        (context.calls, context.arguments, context.results),
-        (1, 1, 1)
+        serde_json::from_value::<ContextBreakdown>(wire).unwrap(),
+        context
     );
-    assert_eq!((context.unmeasured_audio, context.unmeasured_other), (1, 1));
-    let wire = serde_json::to_string(&context).unwrap();
-    assert!(wire.contains("text_characters_v1"));
-    assert!(!wire.contains("private/version"));
-    assert!(!wire.contains('é'));
-    assert!(!wire.contains('𐐷'));
+    assert!(
+        serde_json::from_value::<ContextBreakdown>(json!({
+            "method": "text_characters_v1",
+            "counted_input_characters": 0,
+            "groups": {},
+            "unmeasured_audio": 1
+        }))
+        .is_err()
+    );
 }
 
 #[test]

@@ -811,7 +811,8 @@ pub enum ContextMeasurementMethod {
     TextCharacters,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContextGroup {
     System,
     Tools,
@@ -839,38 +840,58 @@ pub struct ContextOccurrence<'a> {
     pub text: ContextTextKind<'a>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnmeasuredMedia {
     Audio,
+    Image,
+    Video,
+    Document,
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ContextCounts {
+pub struct ContextItemUsage {
     pub characters: u64,
-    pub occurrences: u32,
-    pub distinct_versions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrences: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_versions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_characters: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_characters: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextGroupUsage {
+    pub characters: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items: BTreeMap<String, ContextItemUsage>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub omitted_items: u32,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde predicates take a reference"
+)]
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextBreakdown {
     pub method: ContextMeasurementMethod,
-    pub system: ContextCounts,
-    pub tools: ContextCounts,
-    pub skills: ContextCounts,
-    pub memory: ContextCounts,
-    pub environment_context: ContextCounts,
-    pub runtime_state: ContextCounts,
-    pub conversation: ContextCounts,
-    pub tool_calls: ContextCounts,
-    pub other: ContextCounts,
-    pub calls: u32,
-    pub arguments: u32,
-    pub results: u32,
-    pub unmeasured_audio: u32,
-    pub unmeasured_other: u32,
+    pub counted_input_characters: u64,
+    pub groups: BTreeMap<ContextGroup, ContextGroupUsage>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unmeasured_content: BTreeSet<UnmeasuredMedia>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -919,8 +940,8 @@ fn json_characters(value: &serde_json::Value) -> Result<usize, ContextMeasuremen
 }
 
 impl ContextBreakdown {
-    /// Measures final projected occurrences; the same version is counted once per provenance group.
-    /// Text without version evidence still counts as an occurrence.
+    /// Measures projected occurrences and reports one `total` item per measured group.
+    /// Text without version evidence counts as an occurrence but not as a distinct version.
     ///
     /// # Errors
     /// Rejects overflowing counters or unrepresentable structured content.
@@ -929,65 +950,68 @@ impl ContextBreakdown {
         calls: usize,
         media: impl IntoIterator<Item = UnmeasuredMedia>,
     ) -> Result<Self, ContextMeasurementError> {
-        let mut breakdown = Self {
-            calls: u32::try_from(calls).map_err(|_| ContextMeasurementError::LimitExceeded)?,
-            ..Self::default()
-        };
+        let mut totals = BTreeMap::<ContextGroup, ContextItemUsage>::new();
         let mut versions = BTreeSet::new();
+        let mut counted_input_characters = 0_u64;
         for occurrence in occurrences {
-            let length = match occurrence.text {
-                ContextTextKind::Text(text) => text_characters(text),
+            let item = totals.entry(occurrence.group).or_default();
+            let (length, detail) = match occurrence.text {
+                ContextTextKind::Text(text) => (text_characters(text), None),
                 ContextTextKind::Arguments(value) => {
-                    increment(&mut breakdown.arguments)?;
-                    json_characters(value)?
+                    (json_characters(value)?, Some(&mut item.argument_characters))
                 }
                 ContextTextKind::Result(value) => {
-                    increment(&mut breakdown.results)?;
-                    json_characters(value)?
+                    (json_characters(value)?, Some(&mut item.result_characters))
                 }
             };
-            let counts = breakdown.group_mut(occurrence.group);
-            counts.characters = counts
-                .characters
-                .checked_add(
-                    u64::try_from(length).map_err(|_| ContextMeasurementError::LimitExceeded)?,
-                )
+            let length =
+                u64::try_from(length).map_err(|_| ContextMeasurementError::LimitExceeded)?;
+            if let Some(detail) = detail {
+                add_characters(detail.get_or_insert(0), length)?;
+            }
+            add_characters(&mut item.characters, length)?;
+            add_characters(&mut counted_input_characters, length)?;
+            let occurrences = item.occurrences.get_or_insert(0);
+            *occurrences = occurrences
+                .checked_add(1)
                 .ok_or(ContextMeasurementError::LimitExceeded)?;
-            increment(&mut counts.occurrences)?;
-            if occurrence
-                .version
-                .is_some_and(|version| versions.insert((occurrence.group, version)))
-            {
-                increment(&mut counts.distinct_versions)?;
+            if let Some(version) = occurrence.version {
+                let distinct = item.distinct_versions.get_or_insert(0);
+                if versions.insert((occurrence.group, version)) {
+                    *distinct = distinct
+                        .checked_add(1)
+                        .ok_or(ContextMeasurementError::LimitExceeded)?;
+                }
             }
         }
-        for item in media {
-            increment(match item {
-                UnmeasuredMedia::Audio => &mut breakdown.unmeasured_audio,
-                UnmeasuredMedia::Other => &mut breakdown.unmeasured_other,
-            })?;
+        if calls != 0 {
+            totals.entry(ContextGroup::ToolCalls).or_default().calls =
+                Some(u32::try_from(calls).map_err(|_| ContextMeasurementError::LimitExceeded)?);
         }
-        Ok(breakdown)
-    }
-
-    fn group_mut(&mut self, group: ContextGroup) -> &mut ContextCounts {
-        match group {
-            ContextGroup::System => &mut self.system,
-            ContextGroup::Tools => &mut self.tools,
-            ContextGroup::Skills => &mut self.skills,
-            ContextGroup::Memory => &mut self.memory,
-            ContextGroup::EnvironmentContext => &mut self.environment_context,
-            ContextGroup::RuntimeState => &mut self.runtime_state,
-            ContextGroup::Conversation => &mut self.conversation,
-            ContextGroup::ToolCalls => &mut self.tool_calls,
-            ContextGroup::Other => &mut self.other,
-        }
+        Ok(Self {
+            method: ContextMeasurementMethod::TextCharacters,
+            counted_input_characters,
+            groups: totals
+                .into_iter()
+                .map(|(group, item)| {
+                    (
+                        group,
+                        ContextGroupUsage {
+                            characters: item.characters,
+                            items: BTreeMap::from([("total".into(), item)]),
+                            omitted_items: 0,
+                        },
+                    )
+                })
+                .collect(),
+            unmeasured_content: media.into_iter().collect(),
+        })
     }
 }
 
-fn increment(counter: &mut u32) -> Result<(), ContextMeasurementError> {
-    *counter = counter
-        .checked_add(1)
+fn add_characters(total: &mut u64, length: u64) -> Result<(), ContextMeasurementError> {
+    *total = total
+        .checked_add(length)
         .ok_or(ContextMeasurementError::LimitExceeded)?;
     Ok(())
 }

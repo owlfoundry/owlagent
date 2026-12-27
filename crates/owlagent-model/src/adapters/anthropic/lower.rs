@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use owlagent_core::{Content, MediaSource, Message, ModelResponse, ResponsePart, SafeFailure};
+use owlagent_core::{
+    Content, MediaSource, Message, ModelResponse, ReasoningTextKind, ResponsePart, SafeFailure,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -400,7 +402,11 @@ fn assistant<'a>(
         }
         let value = match part {
             ResponsePart::Content(value) => block(value)?,
-            ResponsePart::ReasoningSummary { text, .. } => json!({"type":"text", "text":text}),
+            ResponsePart::Reasoning {
+                kind: ReasoningTextKind::Summary,
+                text,
+                ..
+            } => json!({"type":"text", "text":text}),
             ResponsePart::ToolCall(_) | ResponsePart::OutputCall(_) => {
                 let call = Call::from_part(part)?;
                 let input = call

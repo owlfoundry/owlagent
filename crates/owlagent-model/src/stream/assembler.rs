@@ -7,8 +7,8 @@ use bytes::Bytes;
 use owlagent_core::{
     Annotations, BytesValue, CallArguments, CallKey, Content, ErrorKind, MediaSource,
     NativeToolCallPart, NativeToolResultPart, OpaqueReplayArtifact, OutputCallPart, PartRange,
-    PrivateReasoningPart, ProviderOrigin, PublicEncryptedReasoning, ResponseId, ResponsePart,
-    SafeFailure, ThoughtSignaturePart, ToolCallPart,
+    PrivateReasoningPart, ProviderOrigin, PublicEncryptedReasoning, ReasoningTextKind, ResponseId,
+    ResponsePart, SafeFailure, ThoughtSignaturePart, ToolCallPart,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -510,7 +510,8 @@ impl StreamAssembler {
                 provenance,
                 item,
                 summary_index,
-            } => ResponsePart::ReasoningSummary {
+            } => ResponsePart::Reasoning {
+                kind: ReasoningTextKind::Summary,
                 text: read_text(buffer, value)?,
                 provenance: provenance.clone(),
                 annotations: reasoning_annotations(*item, *summary_index),
@@ -784,7 +785,7 @@ fn checkpoint_value(part: &ResponsePart) -> Result<Option<PartValue>, SafeFailur
                 transcript: text, ..
             },
         )
-        | ResponsePart::ReasoningSummary { text, .. } => PartValue::Text(text.clone()),
+        | ResponsePart::Reasoning { text, .. } => PartValue::Text(text.clone()),
         ResponsePart::Content(Content::Structured { value, .. }) => PartValue::Json(value.clone()),
         ResponsePart::Content(media) => PartValue::Content(media.clone()),
         ResponsePart::PrivateReasoning(part) => private(&part.payload, &part.annotations)?,

@@ -32,8 +32,9 @@ pub use message::{
     Annotations, CallArguments, CallDisposition, Content, ContinuationSource, InstructionSource,
     MediaSource, MediaTiming, Message, ModelRequest, ModelResponse, NativeToolCallPart,
     NativeToolResultPart, OpaqueReplayArtifact, OutputCallPart, OutputSettlement, PartRange,
-    PrivateReasoningPart, ProviderOrigin, PublicEncryptedReasoning, RequestPart, ResponsePart,
-    ResponseStatus, RetryPromptSource, ThoughtSignaturePart, ToolCallPart, ToolReturnPart,
+    PrivateReasoningPart, ProviderOrigin, PublicEncryptedReasoning, ReasoningTextKind, RequestPart,
+    ResponsePart, ResponseStatus, RetryPromptSource, ThoughtSignaturePart, ToolCallPart,
+    ToolReturnPart,
 };
 pub use network::{AddressDenied, PrivateNetworkAccess};
 pub use pricing::{
@@ -44,7 +45,7 @@ pub use pricing::{
     RoundingPrecisionError, RoundingStage, ServiceTier, evaluate_cost, evaluate_cost_rules,
 };
 pub use usage::{
-    ContextBreakdown, ContextCounts, ContextGroup, ContextMeasurementError,
+    ContextBreakdown, ContextGroup, ContextGroupUsage, ContextItemUsage, ContextMeasurementError,
     ContextMeasurementMethod, ContextOccurrence, ContextTextKind, MAX_USAGE_RECORDS,
     MAX_USAGE_SNAPSHOT_BYTES, ModalityUsage, ModelUsageRecord, ModelUsageSource, RawUsageReport,
     RequestUsage, SubsetInclusion, UnmeasuredMedia, Usage, UsageAccumulator, UsageAccumulatorState,

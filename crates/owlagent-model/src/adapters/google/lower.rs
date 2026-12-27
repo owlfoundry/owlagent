@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use owlagent_core::{
-    Content, MediaSource, Message, ModelResponse, ResponsePart, SafeFailure, ThoughtSignaturePart,
+    Content, MediaSource, Message, ModelResponse, ReasoningTextKind, ResponsePart, SafeFailure,
+    ThoughtSignaturePart,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -358,7 +359,11 @@ fn assistant<'a>(
         let mut call = None;
         let mut value = match part {
             ResponsePart::Content(value) => wire_part(value, deployment)?,
-            ResponsePart::ReasoningSummary { text, .. } => json!({"text":text}),
+            ResponsePart::Reasoning {
+                kind: ReasoningTextKind::Summary,
+                text,
+                ..
+            } => json!({"text":text}),
             ResponsePart::PrivateReasoning(reasoning) => {
                 let Some(thinking) = private(&reasoning.payload) else {
                     if required(prepared, message, index)
