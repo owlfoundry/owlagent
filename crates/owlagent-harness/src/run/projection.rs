@@ -188,7 +188,9 @@ pub(super) struct RenderedProjection {
 
 impl RenderedProjection {
     pub(super) fn save_trim(&mut self, removed: &[usize]) -> Result<(), SafeFailure> {
+        let mut details = self.sidecar.split_off(&(usize::MAX, 0));
         for &index in removed {
+            details.remove(&(usize::MAX, index));
             let original = self
                 .instruction_indices
                 .get(index)
@@ -197,6 +199,17 @@ impl RenderedProjection {
                 .ok_or_else(|| invalid("trim_instruction_identity_invalid"))?;
             self.selection.omitted_instructions.insert(original);
         }
+        for ((_, index), detail) in details {
+            let previous_removed = removed.iter().filter(|&&removed| removed < index).count();
+            self.sidecar
+                .insert((usize::MAX, index - previous_removed), detail);
+        }
+        self.instruction_indices = self
+            .instruction_indices
+            .iter()
+            .enumerate()
+            .filter_map(|(index, original)| (!removed.contains(&index)).then_some(*original))
+            .collect();
         Ok(())
     }
 }
@@ -372,6 +385,21 @@ impl Snapshot {
             {
                 let instruction_indices =
                     instruction_indices(&prepared, &options, &keep_instructions);
+                for (projected, original) in instruction_indices.iter().enumerate() {
+                    let Some(original) = original else {
+                        continue;
+                    };
+                    let (source, block) = &entries[*original];
+                    let key = match source {
+                        InstructionAuthority::Capability(id) => {
+                            format!("capability:{}", id.as_str())
+                        }
+                        InstructionAuthority::Surface => format!("toolset:{}", block.stable_id),
+                        InstructionAuthority::Host => format!("host:{}", block.stable_id),
+                        InstructionAuthority::Definition => continue,
+                    };
+                    sidecar.insert((usize::MAX, projected), (ContextGroup::System, key));
+                }
                 return Ok(RenderedProjection {
                     request: prepared,
                     sidecar,

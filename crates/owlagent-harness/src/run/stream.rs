@@ -54,6 +54,8 @@ pub(crate) enum RunStart {
     Fresh(RunInput),
     #[cfg(feature = "realtime")]
     Realtime(RunInput, super::realtime::LiveStart),
+    #[cfg(feature = "realtime")]
+    RealtimeRestore(RestoreRequest, super::realtime::LiveStart),
     Restore(RestoreRequest),
 }
 
@@ -111,6 +113,10 @@ enum InvocationDependencies {
     Typed(Option<crate::composition::DependencyValue>),
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "all start modes share stream ownership and admission setup"
+)]
 fn start_inner<O>(
     definition: &AgentDefinition,
     start: RunStart,
@@ -153,7 +159,8 @@ fn start_inner<O>(
     } else {
         match start {
             #[cfg(feature = "realtime")]
-            RunStart::Realtime(input, live) => {
+            RunStart::Realtime(input, mut live) => {
+                live.initial_input = Some(input.key.clone());
                 realtime = Some(live);
                 definition
                     .bind(bindings, overrides, &CapabilityState::default())
@@ -162,6 +169,13 @@ fn start_inner<O>(
             RunStart::Fresh(input) => definition
                 .bind(bindings, overrides, &CapabilityState::default())
                 .map(|bound| Launch::Fresh(Box::new(bound), input)),
+            #[cfg(feature = "realtime")]
+            RunStart::RealtimeRestore(request, mut live) => {
+                live.initial_input = request.input.as_ref().map(|input| input.key.clone());
+                realtime = Some(live);
+                BindPlan::resolve(definition.clone(), bindings, overrides)
+                    .map(|plan| Launch::Restore(Box::new(plan), request))
+            }
             RunStart::Restore(request) => {
                 BindPlan::resolve(definition.clone(), bindings, overrides)
                     .map(|plan| Launch::Restore(Box::new(plan), request))

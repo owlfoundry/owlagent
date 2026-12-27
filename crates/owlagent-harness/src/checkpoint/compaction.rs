@@ -9,6 +9,8 @@ use owlagent_storage::state::StateBlobStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "realtime")]
+use super::Frontier;
 use super::{CheckpointCandidate, HarnessState, blobs, fork::HistoricalSettlement, state_failure};
 use crate::{
     run::{
@@ -188,6 +190,59 @@ impl CheckpointCandidate {
     }
 }
 
+/// Size of the confirmed textual Live transcript and tool payloads that are eligible for a fold.
+#[cfg(feature = "realtime")]
+pub(crate) const LIVE_COMPACTION_BYTES: usize = 64 * 1024;
+
+#[cfg(feature = "realtime")]
+impl HarnessState {
+    /// Build a summary proposal from a closed Live frontier without contacting a provider.
+    /// Resolving state blob references is the Host's responsibility before calling this method.
+    #[must_use]
+    pub fn prepare_live_compaction(
+        &self,
+        incorporated: &[InputKey],
+        patch_id: String,
+    ) -> Option<(CompactionPatch, String)> {
+        if self.history_evidence.is_some()
+            || self.deferred.is_some()
+            || self.unresolved_primary.is_some()
+            || self.pending_native.is_some()
+            || self
+                .context
+                .as_ref()
+                .is_some_and(|context| context.deferred.is_some())
+            || !matches!(
+                self.frontier,
+                Frontier::Interrupted | Frontier::ReadyForModel { .. } | Frontier::Terminal { .. }
+            )
+        {
+            return None;
+        }
+        let history = crate::run::realtime::seed_history(&self.history.messages, None);
+        let bytes: usize = history.iter().map(|turn| turn.text.len()).sum();
+        if bytes < LIVE_COMPACTION_BYTES {
+            return None;
+        }
+        let replay = BTreeSet::new();
+        let text = crate::run::compaction::summary_text(&self.history.messages, &replay);
+        let patch = capture(
+            self,
+            incorporated,
+            patch_id,
+            self.history.messages.len(),
+            CompactionReplacement {
+                summary: "Pending summary".into(),
+                input_sources: BTreeSet::new(),
+                response_sources: BTreeSet::new(),
+                replay,
+            },
+        )
+        .ok()?;
+        Some((patch, text))
+    }
+}
+
 impl CompactionPatch {
     fn valid(&self, scope: &HistoryScope) -> bool {
         &self.scope == scope
@@ -307,16 +362,12 @@ pub(crate) fn apply(
     PatchDisposition::Applied(receipt)
 }
 
-fn replaced(
-    state: &HarnessState,
-    incorporated: &[InputKey],
+fn replacement_part(
+    prefix: &[Message],
     patch: &CompactionPatch,
-    fingerprint: String,
-    recovery: Option<RecoveryScope>,
-) -> Option<(HarnessState, PatchReceipt)> {
-    let prefix = &state.history.messages[..patch.prefix_count];
-    let kept = protected_instructions(prefix);
-    let mut parts = vec![RequestPart::Continuation {
+    recovery: Option<&RecoveryScope>,
+) -> RequestPart {
+    let mut part = RequestPart::Continuation {
         source: ContinuationSource::Transformation,
         reason: "compaction".into(),
         context: vec![Content::Text(patch.replacement.summary.clone())],
@@ -330,7 +381,52 @@ fn replaced(
                 serde_json::json!(patch.replacement.response_sources),
             ),
         ]),
-    }];
+    };
+    if recovery.is_some_and(|scope| scope.lossy_consumed) {
+        use crate::run::context_recovery::{INPUT_PROVENANCE, provenance};
+        let annotations = provenance("recovery");
+        let latest = request_parts(prefix)
+            .filter_map(|part| match part {
+                RequestPart::UserInput {
+                    input, annotations, ..
+                } if annotations
+                    .get(INPUT_PROVENANCE)
+                    .is_some_and(|value| value["kind"] == "task") =>
+                {
+                    Some(input)
+                }
+                _ => None,
+            })
+            .last();
+        if let Some(input) = latest {
+            return RequestPart::UserInput {
+                input: input.clone(),
+                content: vec![Content::Text(patch.replacement.summary.clone())],
+                annotations,
+            };
+        } else if let RequestPart::Continuation {
+            reason,
+            annotations: tags,
+            ..
+        } = &mut part
+        {
+            *reason = "context_recovery".into();
+            tags.extend(annotations);
+        }
+    }
+    part
+}
+
+fn replaced(
+    state: &HarnessState,
+    incorporated: &[InputKey],
+    patch: &CompactionPatch,
+    fingerprint: String,
+    recovery: Option<RecoveryScope>,
+) -> Option<(HarnessState, PatchReceipt)> {
+    let prefix = &state.history.messages[..patch.prefix_count];
+    let kept = protected_instructions(prefix);
+    let mut parts = vec![replacement_part(prefix, patch, recovery.as_ref())];
     let mut replayed = BTreeSet::new();
     for part in request_parts(prefix) {
         if let RequestPart::UserInput { input, .. } = part

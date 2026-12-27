@@ -1,8 +1,11 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::{Future, pending},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -10,9 +13,9 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use owlagent_core::BoxFuture;
 use owlagent_core::{
-    BytesValue, CallArguments, CallDisposition, CallKey, Content, EffectDisposition, ErrorKind,
-    MediaSource, Message, RequestPart, ResponseId, ResponsePart, SafeFailure, ToolCallPart,
-    ToolReturnPart,
+    BytesValue, CallArguments, CallDisposition, CallKey, Content, ContinuationSource,
+    EffectDisposition, ErrorKind, InputKey, MediaSource, Message, ModelRequest, RequestPart,
+    ResponseId, ResponsePart, ResponseStatus, SafeFailure, ToolCallPart, ToolReturnPart,
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
@@ -20,9 +23,9 @@ use owlagent_model::{
     NewGenerationReason, ResponseCandidate, StreamMetadata, ToolDefinition, Transport,
     realtime::{
         InputReceipt, LiveCall, OutputMode, OutputPart, Playback, RealtimeBinding, RealtimeClose,
-        RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput, RealtimeModel,
-        RealtimeResultImage, RealtimeSession, RealtimeToolResult, ResponseEnd, ResponseOutcome,
-        ResultDelivery,
+        RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeHistory, RealtimeHistoryRole,
+        RealtimeHistoryTurn, RealtimeInput, RealtimeModel, RealtimeResultImage, RealtimeSession,
+        RealtimeToolResult, ResponseEnd, ResponseOutcome, ResultDelivery, ResultSend,
     },
 };
 use serde_json::{Value, json};
@@ -57,6 +60,69 @@ use crate::{
 };
 
 const OVERLAY: &str = "overlay_set";
+
+pub(crate) fn seed_history(
+    messages: &[Message],
+    skip: Option<&InputKey>,
+) -> Vec<RealtimeHistoryTurn> {
+    use super::context_recovery::content_text;
+    let mut turns = Vec::new();
+    for message in messages {
+        let mut content = Vec::new();
+        let role = match message {
+            Message::Request(request) => {
+                for part in &request.parts {
+                    match part {
+                        RequestPart::UserInput {
+                            input,
+                            content: items,
+                            ..
+                        } if skip != Some(input) => content.extend(items.iter().map(content_text)),
+                        RequestPart::Continuation { context, .. }
+                        | RequestPart::RetryPrompt {
+                            content: context, ..
+                        } => content.extend(context.iter().map(content_text)),
+                        RequestPart::ToolReturn(reply) => {
+                            content.push(format!(
+                                "[Historical tool result #{} {:?}]",
+                                reply.call.ordinal, reply.disposition
+                            ));
+                            content.extend(reply.content.iter().map(content_text));
+                        }
+                        RequestPart::Instructions { .. } | RequestPart::UserInput { .. } => (),
+                    }
+                }
+                RealtimeHistoryRole::User
+            }
+            Message::Response(response) => {
+                for part in &response.parts {
+                    match part {
+                        ResponsePart::Content(item) => content.push(content_text(item)),
+                        ResponsePart::ToolCall(call) => content.push(format!(
+                            "[Historical tool call #{} {} {:?}]",
+                            call.key.ordinal, call.tool_name, call.arguments
+                        )),
+                        ResponsePart::NativeToolCall(_) | ResponsePart::NativeToolResult(_) => {
+                            content.push("[Historical provider-native tool activity]".into());
+                        }
+                        _ => (),
+                    }
+                }
+                if response.status == ResponseStatus::InterruptedPrefix {
+                    content.push("[Interrupted response prefix]".into());
+                }
+                RealtimeHistoryRole::Assistant
+            }
+        };
+        if !content.is_empty() {
+            turns.push(RealtimeHistoryTurn {
+                role,
+                text: content.join("\n"),
+            });
+        }
+    }
+    turns
+}
 
 fn live_tool_result(
     reply: &ToolReturnPart,
@@ -239,6 +305,8 @@ struct LiveControl {
     closing: CancellationToken,
     current: Mutex<Option<Current>>,
     output: Mutex<OutputMode>,
+    unconfirmed: watch::Sender<Option<ResultSend>>,
+    transport_epoch: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -247,6 +315,7 @@ struct Current {
     fence: CancellationToken,
     steering: CancellationToken,
     desktop: Option<ControlScope>,
+    transport_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -266,6 +335,12 @@ impl LiveHandle {
     #[must_use]
     pub fn close_evidence(&self) -> Option<Arc<RealtimeClose>> {
         self.close_evidence.borrow().clone()
+    }
+
+    /// Observe unconfirmed tool-result delivery without treating it as execution failure.
+    #[must_use]
+    pub fn subscribe_delivery_unconfirmed(&self) -> watch::Receiver<Option<ResultSend>> {
+        self.shared.unconfirmed.subscribe()
     }
 
     /// Wait for the authorized manual model session to become ready.
@@ -368,6 +443,7 @@ impl LiveControl {
             fence: steering.child_token(),
             steering,
             desktop,
+            transport_epoch: self.transport_epoch.load(Ordering::Acquire),
         };
         *slot = Some(current.clone());
         Some(current)
@@ -386,6 +462,8 @@ impl LiveControl {
 }
 
 pub(crate) struct LiveStart {
+    pub(super) initial_input: Option<InputKey>,
+    history: RealtimeHistory,
     model: Arc<dyn RealtimeModel>,
     requests: mpsc::Receiver<Generate>,
     control: Arc<LiveControl>,
@@ -406,8 +484,12 @@ impl LiveStart {
             current: Mutex::new(None),
             closing: CancellationToken::new(),
             output: Mutex::new(OutputMode::Text),
+            unconfirmed: watch::channel(None).0,
+            transport_epoch: AtomicU64::new(0),
         });
         let start = Self {
+            initial_input: None,
+            history: RealtimeHistory::default(),
             model,
             requests,
             control: control.clone(),
@@ -503,6 +585,8 @@ struct Active {
 struct LiveRounds {
     first: Option<LiveHooks>,
     active: Option<Active>,
+    initial_text: VecDeque<String>,
+    summary_cursor: u64,
 }
 
 struct LiveHooks {
@@ -590,11 +674,18 @@ impl RunDriver {
             let mut rounds = LiveRounds {
                 first: Some(first),
                 active: None,
+                initial_text: self.initial_text(start.initial_input.as_ref()),
+                summary_cursor: 0,
             };
             let handle = session.handle();
-            let count = self
-                .send_initial(&live, &handle, &mut session, &start.control)
-                .await;
+            let count = Self::send_initial(
+                &live,
+                &handle,
+                &mut session,
+                &start.control,
+                &rounds.initial_text,
+            )
+            .await;
             start.connected.send_replace(Some(Connection {
                 handle: handle.clone(),
                 run: live.clone(),
@@ -619,9 +710,11 @@ impl RunDriver {
                 }
                 Err(error) => Err(error),
             };
+            self.stop_background_compaction(&live).await;
             start.control.close();
             start.connected.send_replace(None);
             let close = session.close().await;
+            self.incorporate_live_input(&start.history, &mut rounds.initial_text);
             start.close_evidence.send_replace(Some(close.clone()));
             let disposition = result
                 .as_ref()
@@ -684,6 +777,15 @@ impl RunDriver {
         config.instructions.clone_from(&declared.instructions);
         config.output = *start.control.output.lock().expect("live output mode");
         config.tools.clone_from(&declared.tools);
+        config.history = seed_history(&self.history.messages, start.initial_input.as_ref());
+        config.history_cursor = Some(start.history.clone());
+        let control = start.control.clone();
+        config.transport_reset = Some(Arc::new(move |reset| {
+            control.transport_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Some(desktop) = &control.desktop {
+                desktop.transport_reset(reset);
+            }
+        }));
         let session = tokio::select! {
             biased;
             () = start.control.closing.cancelled() => return Ok(None),
@@ -844,44 +946,96 @@ impl RunDriver {
         }
     }
 
+    fn initial_text(&self, input: Option<&InputKey>) -> VecDeque<String> {
+        input.map_or_else(VecDeque::new, |key| {
+            crate::checkpoint::compaction::request_parts(&self.history.messages)
+                .filter_map(|part| match part {
+                    RequestPart::UserInput { input, content, .. } if input == key => Some(content),
+                    _ => None,
+                })
+                .flatten()
+                .map(super::context_recovery::content_text)
+                .collect()
+        })
+    }
+
     async fn send_initial(
-        &mut self,
         live: &LiveRun,
         handle: &RealtimeHandle,
         session: &mut RealtimeSession,
         control: &LiveControl,
+        text: &VecDeque<String>,
     ) -> Result<(), SafeFailure> {
-        let messages = self
-            .history
-            .messages
-            .last()
-            .and_then(|message| match message {
-                Message::Request(request) => Some(&request.parts),
-                Message::Response(_) => None,
-            });
-        if let Some(parts) = messages {
-            for part in parts {
-                let RequestPart::UserInput { content, .. } = part else {
-                    continue;
-                };
-                for item in content {
-                    let Content::Text(text) = item else {
-                        return Err(live_error("realtime_initial_input_unsupported"));
-                    };
-                    if !live.model_authorized() {
-                        return Err(live_error("generation_route_denied"));
-                    }
-                    drive_io(
-                        session,
-                        handle,
-                        control,
-                        handle.send(RealtimeInput::Text(text.clone())),
-                    )
-                    .await?;
-                }
+        for text in text {
+            if !live.model_authorized() {
+                return Err(live_error("generation_route_denied"));
             }
+            drive_io(
+                session,
+                handle,
+                control,
+                handle.send(RealtimeInput::Text(text.clone())),
+            )
+            .await?;
         }
         Ok(())
+    }
+
+    fn incorporate_live_input(
+        &mut self,
+        history: &RealtimeHistory,
+        initial: &mut VecDeque<String>,
+    ) -> u64 {
+        let (cursor, turns) = history.take_input();
+        let mut content = Vec::new();
+        for text in turns {
+            if initial.front() == Some(&text) {
+                initial.pop_front();
+                continue;
+            }
+            content.push(Content::Text(text));
+        }
+        if !content.is_empty() {
+            let part = RequestPart::Continuation {
+                source: ContinuationSource::Driver,
+                reason: "realtime_input_transcript".into(),
+                context: content,
+                annotations: BTreeMap::new(),
+            };
+            if let Some(Message::Request(request)) = self.history.messages.last_mut() {
+                request.parts.push(part);
+            } else {
+                self.history.messages.push(Message::Request(ModelRequest {
+                    parts: vec![part],
+                    annotations: BTreeMap::new(),
+                }));
+            }
+        }
+        cursor
+    }
+
+    fn start_live_compaction(
+        &mut self,
+        entered: &EnteredRun,
+        cursor: u64,
+        summary_cursor: &mut u64,
+    ) {
+        if self.background_compaction.is_some() || entered.live().compaction_operator.is_none() {
+            return;
+        }
+        let Ok((state, incorporated)) = self.cut_state(
+            entered.live(),
+            entered.state(),
+            crate::checkpoint::Frontier::Interrupted,
+        ) else {
+            return;
+        };
+        if let Some((patch, text)) =
+            state.prepare_live_compaction(&incorporated, uuid::Uuid::new_v4().to_string())
+        {
+            self.start_background_compaction(entered.live(), &state.execution, patch, text);
+            *summary_cursor = cursor;
+        }
     }
 
     #[expect(
@@ -907,8 +1061,20 @@ impl RunDriver {
         let live = entered.live().clone();
         let environment = desktop_environment(&live);
         let mut frame_write: Option<BoxFuture<'static, ()>> = None;
-        let LiveRounds { first, active } = rounds;
+        let LiveRounds {
+            first,
+            active,
+            initial_text,
+            summary_cursor,
+        } = rounds;
+        let cursor = self.incorporate_live_input(&start.history, initial_text);
+        self.start_live_compaction(entered, cursor, summary_cursor);
         loop {
+            let summary = self
+                .background_compaction
+                .as_ref()
+                .filter(|_| active.is_none())
+                .map(|worker| worker.ready.clone());
             let steering = active
                 .as_ref()
                 .map(|active| active.current.steering.clone());
@@ -923,6 +1089,14 @@ impl RunDriver {
                     return Err(live_error("realtime_disconnected"));
                 }
                 failure = interrupted(&self.cancellation, self.deadline) => return Err(failure),
+                () = async { match summary { Some(ready) => ready.notified().await, None => pending().await } } => {
+                    if let Some(patch) = self.join_background_compaction(&live, true).await? {
+                        let text = patch.replacement.summary.clone();
+                        self.apply_patch_then(entered, &patch, None, || {
+                            start.history.replace_prefix(*summary_cursor, vec![RealtimeHistoryTurn { role: RealtimeHistoryRole::User, text }]);
+                        }).await?;
+                    }
+                }
                 outcome = async { match screen.as_mut() { Some(screen) => screen.await, None => pending().await } } => {
                     *screen = None;
                     return outcome.map_err(|_| live_error("desktop_screen_failed"))?.map_err(desktop_failure);
@@ -948,6 +1122,7 @@ impl RunDriver {
                         self.settle_live_usage(&live, &outcome.evidence, false);
                         entered.set_realtime_response(Some(response.current.fence.clone()), response.current.desktop.clone());
                         let completed = outcome.end == ResponseEnd::Completed;
+                        let cursor = self.incorporate_live_input(&start.history, initial_text);
                         let result = Box::pin(self.finish_live_response(entered, session, &handle, &start.control, &mut response, *outcome, declared)).await;
                         entered.set_realtime_response(None, None);
                         let disposition = if result.is_ok() && (!completed || response.current.fence.is_cancelled()) {
@@ -961,6 +1136,7 @@ impl RunDriver {
                         start.control.current.lock().expect("realtime response").take();
                         self.steering.phase(Phase::Preparing);
                         self.report_usage(&live, live.configuration.requires_usage_reporting(), false).await;
+                        self.start_live_compaction(entered, cursor, summary_cursor);
                     }
                     Some(event) => if let Some(active) = active.as_mut() && !active.current.fence.is_cancelled()
                         && let Some(output) = active.observe(event)
@@ -1290,7 +1466,12 @@ impl RunDriver {
         if active.current.fence.is_cancelled() {
             return Ok(());
         }
+        let same_transport =
+            || control.transport_epoch.load(Ordering::Acquire) == active.current.transport_epoch;
         for (call, key) in output {
+            if !same_transport() {
+                break;
+            }
             if handle.is_closing() {
                 control.close();
                 return Ok(());
@@ -1341,9 +1522,10 @@ impl RunDriver {
             .await
             {
                 ResultDelivery::Confirmed(_) => (),
+                ResultDelivery::NotSent(_) if !same_transport() => break,
                 ResultDelivery::NotSent(failure) => return Err(failure),
-                ResultDelivery::Unconfirmed(_) => {
-                    return Err(live_error("realtime_result_unknown"));
+                ResultDelivery::Unconfirmed(evidence) => {
+                    control.unconfirmed.send_replace(Some(evidence));
                 }
             }
         }
@@ -1427,7 +1609,7 @@ impl RunDriver {
             .configuration
             .limits()
             .budget
-            .exhausted(&ledger.totals())
+            .exhausted(&ledger.admission_totals(None))
         {
             return Err(usage_limit());
         }
@@ -1586,19 +1768,16 @@ fn point_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":axis,"y":axis}})
 }
 
-fn step_schema(kind: &str, field: &str, schema: &Value) -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["type",field],"properties":{"type":{"const":kind}, (field):schema}})
-}
-
 fn overlay_candidate() -> Candidate {
     let point = point_schema();
-    let bounds = |kind: &str| json!({"type":"object","additionalProperties":false,"required":["type","from","to"],"properties":{"type":{"const":kind},"from":point,"to":point}});
     let schema = json!({
         "type":"object","description":"Replace the transient overlay using normalized_1000 coordinates. Empty items and no cursor clear it.",
-        "additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":16,"items":{"oneOf":[
-            bounds("box"), bounds("ellipse"), bounds("arrow"), step_schema("point", "at", &point),
-            {"type":"object","additionalProperties":false,"required":["type","at","text"],"properties":{"type":{"const":"label"},"at":point,"text":{"type":"string","maxLength":512}}}
-        ]}},"virtual_cursor":point}});
+        "additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":16,"items":{
+            "type":"object","additionalProperties":false,"required":["type"],"properties":{
+                "type":{"type":"string","enum":["box","ellipse","arrow","point","label"]},
+                "from":point,"to":point,"at":point,"text":{"type":"string","maxLength":512}
+            },"description":"Use from and to for box, ellipse and arrow; at for point and label; and text for label."
+        }},"virtual_cursor":point}});
     let mut declaration = ToolDeclaration::new(OVERLAY, schema);
     declaration.grant = Some(OVERLAY.into());
     declaration.permission = PermissionMode::Allow;

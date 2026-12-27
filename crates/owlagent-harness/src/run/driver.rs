@@ -90,7 +90,8 @@ pub(super) struct RunDriver {
     pub(super) primary_work: PrimaryWork,
     pub(super) unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub(super) step_ordinal: u32,
-    last_input_tokens: Option<u64>,
+    pub(super) last_input_tokens: Option<u64>,
+    pub(super) background_compaction: Option<super::compaction::BackgroundCompaction>,
     pub(super) next_reason: NewGenerationReason,
     pub(super) tool_calls: u64,
     pub(super) tool_corrections: BTreeMap<String, u32>,
@@ -188,6 +189,7 @@ impl RunDriver {
             unresolved_primary: None,
             step_ordinal: 0,
             last_input_tokens: None,
+            background_compaction: None,
             next_reason: NewGenerationReason::Primary,
             tool_corrections: BTreeMap::new(),
             tool_calls: 0,
@@ -354,6 +356,7 @@ impl RunDriver {
         #[cfg(not(any(test, feature = "testing")))]
         let result = self.drive_steps(&mut entered).await;
         let live = entered.live().clone();
+        self.stop_background_compaction(&live).await;
         self.steering.close();
         self.emit_steering().await;
         let started = self.started;
@@ -447,6 +450,14 @@ impl RunDriver {
     ) -> Result<Option<AcceptedOutput>, SafeFailure> {
         #[cfg(feature = "realtime")]
         if let Some(start) = self.live_start.take() {
+            if self.continuation.is_some()
+                || self.deferred_restore.is_some()
+                || self.deferred.is_some()
+                || self.pending_native.is_some()
+                || self.history_evidence.is_some()
+            {
+                return Err(state_failure("realtime_checkpoint_open"));
+            }
             return self.live_steps(entered, start).await;
         }
         let chain = entered.live().chain.clone();
@@ -632,10 +643,17 @@ impl RunDriver {
             if self.steering.has_pending() {
                 self.incorporate(&bound.live).await;
             } else {
-                if !matches!(
-                    state.frontier,
-                    Frontier::Interrupted | Frontier::BeforeEffect { .. }
-                ) {
+                #[cfg(feature = "realtime")]
+                let live_reopen = self.live_start.is_some()
+                    && matches!(state.frontier, Frontier::Terminal { .. });
+                #[cfg(not(feature = "realtime"))]
+                let live_reopen = false;
+                if !live_reopen
+                    && !matches!(
+                        state.frontier,
+                        Frontier::Interrupted | Frontier::BeforeEffect { .. }
+                    )
+                {
                     return Err(state_failure("checkpoint_new_input_required"));
                 }
                 if !verified {
@@ -679,7 +697,39 @@ impl RunDriver {
     }
 
     fn take_inputs(&self) -> Vec<RequestPart> {
-        input_parts(self.steering.take_inputs())
+        self.input_parts(self.steering.take_inputs())
+    }
+
+    fn input_parts(
+        &self,
+        inputs: VecDeque<Arc<crate::checkpoint::PendingInput>>,
+    ) -> Vec<RequestPart> {
+        if inputs.is_empty() {
+            return Vec::new();
+        }
+        let steering: BTreeSet<_> = self
+            .steering
+            .snapshot()
+            .records
+            .into_iter()
+            .map(|record| record.receipt.input)
+            .collect();
+        inputs
+            .into_iter()
+            .map(|input| {
+                let input = Arc::unwrap_or_clone(input);
+                let kind = if steering.contains(&input.key) {
+                    "steer"
+                } else {
+                    "task"
+                };
+                RequestPart::UserInput {
+                    input: input.key,
+                    content: input.content,
+                    annotations: super::context_recovery::provenance(kind),
+                }
+            })
+            .collect()
     }
 
     async fn incorporate(&mut self, live: &LiveRun) {
@@ -827,13 +877,14 @@ impl RunDriver {
             check_running(&self.cancellation, self.deadline)?;
             self.primary_work = PrimaryWork::default();
             self.retry_patch(run).await?;
+            self.join_text_compaction(run).await?;
             let mut step = StepFacts {
                 ordinal: self.step_ordinal,
                 reason: self.next_reason,
                 disposition: None,
             };
             if self.deferred_restore.is_none() && self.pending_native.is_none() {
-                let mut inputs = input_parts(self.steering.take_between_steps());
+                let mut inputs = self.input_parts(self.steering.take_between_steps());
                 super::media::capture_inputs(run.live(), &mut inputs).await;
                 self.append_inputs(inputs);
             }
@@ -952,6 +1003,9 @@ impl RunDriver {
                 .ok_or_else(|| state_failure("step_ordinal_exhausted"))?;
             self.apply_actions(run, actions).await?;
             self.next_reason = reason;
+            if reason != NewGenerationReason::Recovery {
+                self.start_text_compaction(run);
+            }
             self.reporting.resume();
             if reason == NewGenerationReason::OutputRetry {
                 self.emit(
@@ -2565,22 +2619,6 @@ impl ChildPump {
         );
         self.delivery.flush().await;
     }
-}
-
-fn input_parts(
-    inputs: VecDeque<std::sync::Arc<crate::checkpoint::PendingInput>>,
-) -> Vec<RequestPart> {
-    inputs
-        .into_iter()
-        .map(|input| {
-            let input = std::sync::Arc::unwrap_or_clone(input);
-            RequestPart::UserInput {
-                input: input.key,
-                content: input.content,
-                annotations: BTreeMap::new(),
-            }
-        })
-        .collect()
 }
 
 fn preempted_attempt() -> SafeFailure {

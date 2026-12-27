@@ -104,7 +104,26 @@ fn instructions(prepared: &owlagent_model::PreparedModelRequest) -> Vec<&str> {
     reason = "check the same detached snapshot at capture, dispatch, usage and restore"
 )]
 async fn trusted_order_and_data_provenance_are_detached_and_measured() {
-    let model = Arc::new(ScriptedModel::from_steps([turn(), turn()]));
+    let reasoning = "check assumptions";
+    let first = vec![
+        Step::Emit(ProviderEvent::PartStart {
+            id: 2,
+            kind: PartKind::ReasoningSummary {
+                provenance: "fixture".into(),
+                item: None,
+                summary_index: None,
+            },
+        }),
+        Step::Emit(ProviderEvent::PartDelta {
+            id: 2,
+            delta: PartDelta::Text(reasoning.into()),
+        }),
+        Step::Emit(ProviderEvent::PartEnd { id: 2, value: None }),
+    ]
+    .into_iter()
+    .chain(turn())
+    .collect::<Vec<_>>();
+    let model = Arc::new(ScriptedModel::from_steps([first, turn()]));
     let host = TestHost::new(model.clone());
     let captured = Arc::new(AtomicUsize::new(0));
     let count = captured.clone();
@@ -242,6 +261,18 @@ async fn trusted_order_and_data_provenance_are_detached_and_measured() {
         Some(1)
     );
     assert_eq!(groups[&ContextGroup::Conversation].characters, 5);
+    let follow_up = second
+        .usage_snapshot
+        .records
+        .last()
+        .unwrap()
+        .context
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        follow_up.groups[&ContextGroup::Conversation].items["reasoning"].characters,
+        reasoning.len() as u64
+    );
     for empty in [
         ContextGroup::Tools,
         ContextGroup::ToolCalls,

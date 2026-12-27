@@ -467,6 +467,9 @@ session can seed text without generation. A lost call is cancelled. An interrupt
 can reconcile a restored exchange only when the handle covers the call and the original admission
 still owns the write. Reconnect never replays an uncertain tool result. `Reconnected.state_restored`
 reports whether provider conversation state was recovered; a text seed alone is not restoration.
+Without a current handle, a Host-authorized compact prefix and its later confirmed turns form a
+bounded text seed. The SDK transport reset hook fences desktop state before a replacement
+socket can accept actions.
 A live conversation yields observations and history independently of business output validation.
 [Live desktop](11-multi-browser-and-live-desktop.md) owns screen sharing and browser-specific control.
 

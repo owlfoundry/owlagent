@@ -86,8 +86,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> RunBuilder<D, O, RestoreRequest
 /// A duplex invocation that requires explicit Host bindings.
 #[cfg(feature = "realtime")]
 #[must_use]
-pub struct LiveRunBuilder<D, O> {
-    run: RunBuilder<D, O>,
+pub struct LiveRunBuilder<D, O, I = RunInput> {
+    run: RunBuilder<D, O, I>,
     model: Arc<dyn owlagent_model::realtime::RealtimeModel>,
     desktop: Option<crate::realtime::LiveDesktopConfig>,
 }
@@ -106,6 +106,30 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
         }
     }
 
+    /// Start a new socket from an authorized closed continuation.
+    pub fn resume(self, request: RestoreRequest) -> LiveRunBuilder<D, O, RestoreRequest> {
+        let RunBuilder {
+            definition,
+            dependencies,
+            overrides,
+            ..
+        } = self.run;
+        LiveRunBuilder {
+            run: RunBuilder {
+                definition,
+                input: request,
+                dependencies,
+                overrides,
+                output: std::marker::PhantomData,
+            },
+            model: self.model,
+            desktop: self.desktop,
+        }
+    }
+}
+
+#[cfg(feature = "realtime")]
+impl<D: Any + Send + Sync, O: Any + Send + Sync, I> LiveRunBuilder<D, O, I> {
     pub fn deps(mut self, dependencies: D) -> Self {
         self.run = self.run.deps(dependencies);
         self
@@ -120,7 +144,21 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
         self.desktop = Some(config);
         self
     }
+}
 
+#[cfg(feature = "realtime")]
+impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O, RestoreRequest> {
+    pub fn host(self, bindings: RunBindings<'_>) -> crate::realtime::LiveSession<O> {
+        let (start, handle) = super::realtime::LiveStart::new(self.model, self.desktop);
+        let invocation = self.run.bind(bindings, |request| {
+            RunStart::RealtimeRestore(request, start)
+        });
+        crate::realtime::LiveSession::new(invocation.stream(), handle)
+    }
+}
+
+#[cfg(feature = "realtime")]
+impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
     pub fn host(self, bindings: RunBindings<'_>) -> crate::realtime::LiveSession<O> {
         let (start, handle) = super::realtime::LiveStart::new(self.model, self.desktop);
         let invocation = self

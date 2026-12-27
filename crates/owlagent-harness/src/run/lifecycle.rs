@@ -381,10 +381,11 @@ impl BindPlan {
                 "The ordering authority belongs to a different Thread.",
             ));
         }
-        if bindings
-            .compaction
-            .as_ref()
-            .is_some_and(|compaction| compaction.summary_timeout.is_some())
+        if (bindings.compaction_operator.is_some()
+            || bindings
+                .compaction
+                .as_ref()
+                .is_some_and(|compaction| compaction.summary_timeout.is_some()))
             && (bindings.generation_admission.is_none() || bindings.reporters.delta.is_none())
         {
             return Err(binding_failure(
@@ -417,6 +418,18 @@ impl BindPlan {
                 "A provider-native tool requires Host authorization.",
             ));
         }
+        let compaction_operator = bindings
+            .compaction_operator
+            .take()
+            .map(|operator| {
+                operator.bind(
+                    &bindings.identity,
+                    &configuration,
+                    bindings.authority.as_ref(),
+                )
+            })
+            .transpose()?
+            .map(Arc::new);
         let live = LiveRun {
             settings,
             native_tools,
@@ -468,6 +481,8 @@ impl BindPlan {
             request_context: bindings.request_context,
             skill_mounts: Arc::default(),
             compaction: bindings.compaction,
+            context_recovery: bindings.context_recovery,
+            compaction_operator,
             model_recovery: bindings.model_recovery,
             reporters: bindings.reporters,
             checkpoint: bindings.checkpoint,

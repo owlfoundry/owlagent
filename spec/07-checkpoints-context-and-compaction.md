@@ -287,7 +287,16 @@ authority before previously selected guidance is used.
 
 [`ContextBreakdown`](14-usage-pricing-and-observability.md) reports projected text under
 `text_characters_v1` using the accounting categories. Its counts measure characters, independently
-of provider tokenization, media sizes and dispatch.
+of provider tokenization, media sizes and dispatch. Details attribute instruction blocks to their
+capability or toolset, Skills to their source, and confirmed memory reads to their mount. A proxy
+call attributes its arguments and result to the selected tool. Reasoning text contributes to the
+conversation count; replay artifacts do not. The serialized report retains group totals and
+admits the largest details in rotation across groups under a 24 KiB bound.
+
+Raster preparation caches the exact bytes produced for matching image content, media type,
+geometry, media limits and allowed output formats. A Run retains at most 32 entries and 32 MiB.
+Cache hits reuse the prepared bytes; current disclosure and serving policy still apply on each
+projection.
 
 ## Atomic compaction
 
@@ -350,6 +359,18 @@ correlation and disposition through publication or retry, and retires a retained
 with durable selection evidence. Losing the acknowledgement requires checking the selected
 frontier and original patch receipt before applying again.
 
+### Background summaries
+
+A Host can bind a detached `CompactionTarget` through a `CompactionOperator`. The target resolves
+independently under the Run's route and egress authority. Each summary has its own `Compaction`
+generation admission and usage contribution. After a text step at or above 90% of the effective
+context limit, the operator may capture one closed prefix and start a background summary. Before
+the next projection, install a completed result only if its prefix and dependencies still match.
+At 95% or higher the next projection waits for an in-flight summary within the Run's deadline.
+Concurrent suffixes, accepted steering and the display history retain their own ordering.
+Stopping a Run cancels outstanding compaction without waiting for the provider; retain any
+unresolved admission evidence for reconciliation.
+
 ### Context recovery and item count
 
 A verified native context-window overflow starts a recovery scope for the current lineage and
@@ -361,9 +382,15 @@ The scope follows the decision through retries, route changes and Host takeover.
 that decision advances through accepted generation or the Host definitively abandons it. A later
 independent decision gets its own scope.
 
-Preserve current task identity, pending inputs, exact deferred boundaries and execution ownership.
-Keep quoted historical calls as data. Prefer the latest semantic input, corrections and necessary
-effect or retrieval references. Report lost history separately from the selected continuation.
+Mark admitted task and steering inputs on their canonical parts. The mechanical rebuild performs
+no generation. It reserves the warning, retained evidence reference and resumption instructions,
+then allocates the remaining character budget to in-flight executions, steering newer than the
+latest task, the latest task, its preceding assistant reply, recent tool and reply evidence, and
+older task pairs, in that order. Present the chosen excerpts in chronological order. The default
+budget is 24,000 characters, with a minimum of 2,048 and the patch's separate UTF-8 byte ceiling.
+A Host can opt into a private retained text file with lines of at most 1,000 characters. Preserve
+pending inputs, explicit deferred boundaries and execution ownership. Quoted historical calls
+remain data. Report lost history independently of the recovery request.
 
 Persist the consumed reconstruction allowance with the replacement, under the same recovery
 scope across model attempts and authorized Host takeover. A subsequent verified overflow can try

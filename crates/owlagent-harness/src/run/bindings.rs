@@ -164,6 +164,8 @@ pub struct RunBindings<'a> {
     pub(crate) generation_admission: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) cost_catalog: Option<Arc<dyn CostCatalog>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
+    pub(crate) context_recovery: super::ContextRecoveryOptions,
+    pub(crate) compaction_operator: Option<Box<super::CompactionOperator<'a>>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
@@ -240,6 +242,8 @@ impl<'a> RunBindings<'a> {
             generation_admission: None,
             cost_catalog: None,
             compaction: None,
+            context_recovery: super::ContextRecoveryOptions::default(),
+            compaction_operator: None,
             request_context: None,
             model_recovery: None,
             fallbacks: Vec::new(),
@@ -310,6 +314,18 @@ impl<'a> RunBindings<'a> {
     #[must_use]
     pub fn with_compaction(mut self, compaction: super::CompactionBinding) -> Self {
         self.compaction = Some(Arc::new(compaction));
+        self
+    }
+
+    #[must_use]
+    pub fn with_context_recovery(mut self, options: super::ContextRecoveryOptions) -> Self {
+        self.context_recovery = options;
+        self
+    }
+
+    #[must_use]
+    pub fn with_compaction_operator(mut self, operator: super::CompactionOperator<'a>) -> Self {
+        self.compaction_operator = Some(Box::new(operator));
         self
     }
 
@@ -717,6 +733,8 @@ pub(crate) struct LiveRun {
     pub(crate) native_image_saver: Option<Arc<dyn NativeImageSaver>>,
     pub(crate) generation_admission: Option<Arc<dyn GenerationAdmission>>,
     pub(crate) compaction: Option<Arc<super::CompactionBinding>>,
+    pub(crate) context_recovery: super::ContextRecoveryOptions,
+    pub(crate) compaction_operator: Option<Arc<super::compaction::BoundCompactionOperator>>,
     pub(crate) request_context: Option<Arc<super::RequestContext>>,
     pub(crate) model_recovery: Option<super::ModelRecoveryPolicy>,
     pub(crate) reporters: Reporters,
@@ -837,6 +855,29 @@ pub(crate) enum AdmissionState {
     Permitted(ModelCallId),
 }
 
+impl GenerationGate<'_> {
+    fn check_budget(&self, request: &GenerationAdmissionRequest) -> Result<(), SafeFailure> {
+        let usage = self.expected.map_or(self.usage, |expected| {
+            expected
+                .ledger
+                .lock()
+                .admission_totals(Some(&request.binding.contribution))
+        });
+        if request.limits.usage_exhausted
+            || self.run.configuration.limits().budget.exhausted(&usage)
+        {
+            let mut error = failure(
+                ErrorKind::OutputOrLimit,
+                "usage_limit_exceeded",
+                "This Run has exhausted its generation budget.",
+            );
+            error.retry_hint = Some(RetryHint::DependencyChange);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 impl GenerationAdmission for GenerationGate<'_> {
     fn admit(
         &self,
@@ -857,16 +898,7 @@ impl GenerationAdmission for GenerationGate<'_> {
                     "The generation route is not currently authorized for this Run.",
                 ));
             }
-            let budget = &run.configuration.limits().budget;
-            if request.limits.usage_exhausted || budget.exhausted(&self.usage) {
-                let mut error = failure(
-                    ErrorKind::OutputOrLimit,
-                    "usage_limit_exceeded",
-                    "This Run has exhausted its generation budget.",
-                );
-                error.retry_hint = Some(RetryHint::DependencyChange);
-                return Err(error);
-            }
+            self.check_budget(&request)?;
             if request.limits.capacity_exhausted {
                 return Err(failure(
                     ErrorKind::OutputOrLimit,

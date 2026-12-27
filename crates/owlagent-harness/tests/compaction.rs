@@ -2233,3 +2233,241 @@ async fn fallback_rebuilds_only_the_wire_projection_and_charges_the_serving_gene
     assert_eq!(second.reason, NewGenerationReason::Fallback);
     assert_eq!(result.usage.requests, 1);
 }
+
+#[tokio::test]
+async fn double_overflow_rebuilds_the_active_task_under_budget_and_retains_wrapped_evidence() {
+    use owlagent_harness::run::ContextRecoveryOptions;
+
+    let model = Arc::new(ScriptedModel::from_steps([
+        overflow(),
+        overflow(),
+        turn("recovered"),
+    ]));
+    let host = TestHost::new(model.clone());
+    let (state, manifest) = fixture_state("bounded-recovery", None);
+    let source = publish(&host, state, manifest).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut latest = input("active-task");
+    latest.content = vec![Content::Text(format!(
+        "BEGIN CURRENT TASK {} END CURRENT TASK",
+        "界".repeat(10_000)
+    ))];
+    let result = agent()
+        .resume(RestoreRequest::new(source.clone()).with_input(latest.clone()))
+        .host(
+            host.successor_bindings(&source)
+                .unwrap()
+                .0
+                .with_compaction(summary())
+                .with_context_recovery(ContextRecoveryOptions {
+                    max_characters: 2_048,
+                    retained_history_directory: Some(directory.path().into()),
+                }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    let received = model.received();
+    assert_eq!(received.len(), 3);
+    assert_eq!(
+        host.evidence().admissions[1].reason,
+        NewGenerationReason::Compaction
+    );
+    let recovered = received[2].0.history();
+    assert_eq!(recovered.messages.len(), 1);
+    let Message::Request(request) = &recovered.messages[0] else {
+        panic!("recovery request")
+    };
+    let [
+        RequestPart::UserInput {
+            input,
+            content,
+            annotations,
+        },
+    ] = request.parts.as_slice()
+    else {
+        panic!("recovery input")
+    };
+    assert_eq!(input, &latest.key);
+    assert_eq!(annotations["owlagent.input_provenance"]["kind"], "recovery");
+    let [Content::Text(prompt)] = content.as_slice() else {
+        panic!("recovery text")
+    };
+    assert!(prompt.chars().count() <= 2_048);
+    assert!(prompt.contains("BEGIN CURRENT TASK") && prompt.contains("END CURRENT TASK"));
+    assert!(prompt.contains("Retained history:") && prompt.contains("[... truncated ...]"));
+    let mut retained = std::fs::read_dir(directory.path()).unwrap();
+    let evidence = std::fs::read_to_string(retained.next().unwrap().unwrap().path()).unwrap();
+    assert!(retained.next().is_none());
+    assert!(evidence.lines().all(|line| line.chars().count() <= 1_000));
+    assert!(evidence.contains("BEGIN CURRENT TASK") && evidence.contains("END CURRENT TASK"));
+}
+
+fn usage(tokens: u64) -> Step {
+    Step::Emit(ProviderEvent::Usage(owlagent_core::UsageUpdate {
+        position: 1,
+        mode: owlagent_core::UsageUpdateMode::Cumulative,
+        usage: owlagent_core::RequestUsage {
+            counts: owlagent_core::Usage {
+                input_tokens: Some(tokens),
+                output_tokens: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    }))
+}
+
+fn operator(model: Arc<ScriptedModel>) -> owlagent_harness::run::CompactionOperator<'static> {
+    use owlagent_harness::run::{CompactionOperator, CompactionTarget};
+    CompactionOperator::new(
+        CompactionTarget::new(ModelBinding::new(model, EgressPolicy::LocalOnly)),
+        Duration::from_secs(15),
+    )
+}
+
+fn background_agent() -> Agent<(), String> {
+    use owlagent_harness::tools::{Tool, ToolDeclaration};
+    AgentBuilder::new("background-compaction")
+        .output(OutputContract::text())
+        .unpriced()
+        .tool(Tool::raw_standalone(
+            ToolDeclaration::new("known", json!({"type":"object"})),
+            Ok::<_, SafeFailure>,
+            None,
+            |_: serde_json::Value, _| Box::pin(async { Ok(()) }),
+            |()| Ok(vec![Content::Text("latest tool result".into())]),
+        ))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn soft_watermark_overlaps_the_next_round_but_hard_watermark_joins_and_preserves_its_suffix()
+{
+    use owlagent_model::testing::StepBarrier;
+    let (mut summary_started, summary_pause) = StepBarrier::pair();
+    let (mut next_started, next_pause) = StepBarrier::pair();
+    let (mut final_started, final_pause) = StepBarrier::pair();
+    let mut profile = fixture_profile();
+    profile.capabilities.context_limit = Some(1_000);
+    let first = vec![usage(900)]
+        .into_iter()
+        .chain(grouped_tool_turn(&[11]))
+        .collect::<Vec<_>>();
+    let second = vec![Step::Pause(next_pause), usage(950)]
+        .into_iter()
+        .chain(grouped_tool_turn(&[21]))
+        .collect::<Vec<_>>();
+    let final_turn = vec![Step::Pause(final_pause)]
+        .into_iter()
+        .chain(turn("completed"))
+        .collect::<Vec<_>>();
+    let primary =
+        Arc::new(ScriptedModel::from_steps([first, second, final_turn]).with_profile(profile));
+    let mut summary_profile = fixture_profile();
+    summary_profile.route.model_id = "detached-summary".into();
+    let summary_steps = vec![Step::Pause(summary_pause)]
+        .into_iter()
+        .chain(turn("compact prefix"))
+        .collect::<Vec<_>>();
+    let detached =
+        Arc::new(ScriptedModel::from_steps([summary_steps]).with_profile(summary_profile));
+    let host =
+        TestHost::new(primary.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let (mut state, incorporated) = fixture_state("async-watermark", None);
+    state.model_profile = primary.profile().clone();
+    let source = publish(&host, state, incorporated).await;
+    let mut run = tokio::spawn(
+        background_agent()
+            .resume(request(source.clone(), "new semantic task"))
+            .host(
+                host.successor_bindings(&source)
+                    .unwrap()
+                    .0
+                    .with_compaction_operator(operator(detached.clone())),
+            ),
+    );
+    tokio::select! {
+        started = summary_started.arrived() => assert!(started.is_ok(), "summary not dispatched"),
+        result = &mut run => panic!("run completed before summary dispatch: {:?}", result.unwrap().unwrap().outcome.disposition()),
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("summary dispatch timed out"),
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        next_started.arrived().await.unwrap();
+        assert!(next_started.release());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), final_started.arrived())
+                .await
+                .is_err()
+        );
+        assert!(summary_started.release());
+        final_started.arrived().await.unwrap();
+        assert!(final_started.release());
+    })
+    .await
+    .unwrap();
+    let result = run.await.unwrap().unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    let received = primary.received();
+    let third = &received[2].0.history().messages;
+    assert!(format!("{third:?}").contains("compact prefix"));
+    assert!(format!("{third:?}").contains("new semantic task"));
+    assert_eq!(third.iter().filter(|item| matches!(item, Message::Request(request) if request.parts.iter().any(|part| matches!(part, RequestPart::ToolReturn(_))))).count(), 2);
+    assert_eq!(detached.received().len(), 1);
+    assert!(
+        result
+            .usage_snapshot
+            .records
+            .iter()
+            .any(|record| record.source == ModelUsageSource::Compaction
+                && record.model == "detached-summary")
+    );
+}
+
+#[tokio::test]
+async fn finishing_does_not_wait_for_the_soft_watermark_worker() {
+    use owlagent_model::testing::StepBarrier;
+    let (mut summary_started, summary_pause) = StepBarrier::pair();
+    let (mut last_started, last_pause) = StepBarrier::pair();
+    let mut profile = fixture_profile();
+    profile.capabilities.context_limit = Some(1_000);
+    let first = vec![usage(900)]
+        .into_iter()
+        .chain(grouped_tool_turn(&[11]))
+        .collect::<Vec<_>>();
+    let last = vec![Step::Pause(last_pause)]
+        .into_iter()
+        .chain(turn("completed"))
+        .collect::<Vec<_>>();
+    let primary = Arc::new(ScriptedModel::from_steps([first, last]).with_profile(profile));
+    let detached = Arc::new(ScriptedModel::from_steps([vec![Step::Pause(
+        summary_pause,
+    )]]));
+    let host =
+        TestHost::new(primary.clone()).with_execution(Arc::new(TestExecution::default()), false);
+    let (mut state, incorporated) = fixture_state("async-stop", None);
+    state.model_profile = primary.profile().clone();
+    let source = publish(&host, state, incorporated).await;
+    let mut run = tokio::spawn(
+        background_agent()
+            .resume(request(source.clone(), "task"))
+            .host(
+                host.successor_bindings(&source)
+                    .unwrap()
+                    .0
+                    .with_compaction_operator(operator(detached)),
+            ),
+    );
+    tokio::select! {
+        started = summary_started.arrived() => assert!(started.is_ok(), "summary not dispatched"),
+        result = &mut run => panic!("run completed before summary dispatch: {:?}", result.unwrap().unwrap().outcome.disposition()),
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("summary dispatch timed out"),
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        last_started.arrived().await.unwrap();
+        assert!(last_started.release());
+        let result = run.await.unwrap().unwrap();
+        assert!(!matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "run_deadline_elapsed"));
+    }).await.unwrap();
+}

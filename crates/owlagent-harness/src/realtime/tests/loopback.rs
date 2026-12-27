@@ -139,6 +139,11 @@ impl RealtimeModel for SingleConnection {
 }
 
 fn realtime_model(listener: &TcpListener) -> (Arc<dyn RealtimeModel>, ModelProfile) {
+    let (model, profile) = reconnecting_model(listener);
+    (Arc::new(SingleConnection(model)), profile)
+}
+
+fn reconnecting_model(listener: &TcpListener) -> (OpenAiRealtime, ModelProfile) {
     let profile = ModelProfile {
         route: ModelRoute {
             model_id: "live-fixture".into(),
@@ -178,7 +183,7 @@ fn realtime_model(listener: &TcpListener) -> (Arc<dyn RealtimeModel>, ModelProfi
         Arc::new(StaticApiKey::new("fixture-key").unwrap()),
     )
     .unwrap();
-    (Arc::new(SingleConnection(model)), profile)
+    (model, profile)
 }
 
 #[tokio::test]
@@ -350,6 +355,68 @@ async fn denied_generation_does_not_write_and_lost_tool_ack_never_replays_effect
         terminal.outcome.disposition(),
         RunDisposition::Failed(_)
     ));
+}
+
+#[tokio::test]
+async fn reconnect_does_not_deliver_remaining_results_from_the_old_socket() {
+    timeout(LIMIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let (model, profile) = reconnecting_model(&listener);
+        let host = TestHost::new(Arc::new(ScriptedModel::from_steps([]).with_profile(profile)))
+            .with_local_network()
+            .with_execution(Arc::new(TestExecution::default()), true);
+        let agent = AgentBuilder::new("live-batch-reconnect")
+            .output(OutputContract::text()).unpriced()
+            .tool(write_tool(invoked.clone())).build().unwrap();
+        let mut session = agent.live(RunInput::keyed_text("loopback", "input", "begin"), Arc::new(model))
+            .desktop(LiveDesktopConfig::new(DesktopMode::Control)).host(host.bindings().0);
+        let handle = session.handle();
+        let desktop = handle.desktop().unwrap();
+        let mut mode_changes = desktop.subscribe_mode();
+        let mut delivery = handle.subscribe_delivery_unconfirmed();
+        let drive = async {
+            let mut accepted = 0;
+            while let Some(event) = session.next().await {
+                match event {
+                    RunEvent::Observation { observation: crate::run::RunObservation::ModelResponse { accepted: true, .. }, .. } => {
+                        accepted += 1;
+                        if accepted == 2 {
+                            handle.close();
+                        }
+                    }
+                    RunEvent::Result(result) => return result.result,
+                    RunEvent::Observation { .. } => (),
+                }
+            }
+            panic!("missing terminal result")
+        };
+        let (result, (), ()) = tokio::join!(drive, async {
+            handle.ready().await.unwrap();
+            handle.create_response().await.unwrap();
+            delivery.wait_for(Option::is_some).await.unwrap();
+            mode_changes.wait_for(|mode| *mode == DesktopMode::Guide).await.unwrap();
+            handle.create_response().await.unwrap();
+        }, async {
+            let (mut peer, tool) = setup(&listener).await;
+            propose(&mut peer, &tool).await;
+            emit(&mut peer, json!({"type":"response.output_item.done","response_id":"provider-response","item":{"id":"another-proposal","type":"function_call","status":"completed","call_id":"call-second","name":tool,"arguments":"{}"}})).await;
+            finish(&mut peer, "completed").await;
+            let first = receive(&mut peer, "conversation.item.create").await;
+            assert_eq!(first["item"]["call_id"], "call-write");
+            drop(peer);
+            let (mut peer, _) = handshake(&listener).await;
+            let request = receive(&mut peer, "response.create").await;
+            emit(&mut peer, json!({"type":"response.created","response":{"id":"provider-continuation","metadata":request["response"]["metadata"]}})).await;
+            emit(&mut peer, json!({"type":"response.output_text.delta","response_id":"provider-continuation","item_id":"message","content_index":0,"delta":"continued"})).await;
+            emit(&mut peer, json!({"type":"response.output_text.done","response_id":"provider-continuation","item_id":"message","content_index":0,"text":"continued"})).await;
+            finish_named(&mut peer, "provider-continuation").await;
+            assert!(next(&mut peer).await.is_none());
+        });
+        assert_eq!(invoked.load(SeqCst), 2);
+        assert_eq!(result.usage.requests, 2);
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -1064,12 +1131,26 @@ async fn desktop_supplement_requires_the_original_share_and_current_observe_gran
                 .unwrap()
                 .contains("screenshot")
         );
-        assert!(next(&mut live.peer).await.is_none());
+        let mut delivery = live.handle.subscribe_delivery_unconfirmed();
+        let report =
+            tokio::time::timeout(Duration::from_secs(2), delivery.wait_for(Option::is_some))
+                .await
+                .unwrap()
+                .unwrap()
+                .clone();
+        // The revoked supplement was not sent. This single-socket fixture can still
+        // close on the provider's result error, independently of delivery reporting.
+        assert!(report.unwrap().supplement_item_id.is_none());
+        while let Some(frame) = next(&mut live.peer).await {
+            assert_ne!(
+                frame["item"]["type"], "message",
+                "revoked visual supplement escaped"
+            );
+        }
         let terminal = live.terminal.await.unwrap();
-        assert!(matches!(
-            terminal.outcome.disposition(),
-            RunDisposition::Failed(error) if error.code == "realtime_result_unknown"
-        ));
+        assert!(
+            !matches!(terminal.outcome.disposition(), RunDisposition::Failed(error) if error.code == "realtime_result_unknown")
+        );
     }
 }
 

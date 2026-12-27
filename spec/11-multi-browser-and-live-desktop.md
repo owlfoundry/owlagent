@@ -312,6 +312,17 @@ requires a current input grant for the selected Environment mount and display. H
 `offer_frame(jpeg, w, h)` content alone permits guidance; control also requires a trusted
 association between the delivered frame and that exact native target.
 
+`LiveRunBuilder::resume` opens a fresh OpenAI Realtime or Gemini Live socket from an authorized
+closed checkpoint. The initial text seed projects canonical history, including tool evidence,
+compaction summaries and explicit interrupted-prefix markers. Unavailable media become text
+notices, without changing the canonical source. Provider wire limits bound the seed suffix.
+
+At 64 KiB of accumulated confirmed text and tool payloads, a bound compaction operator can
+summarize a closed Live prefix while the socket continues serving. An applied summary and the
+subsequent confirmed suffix seed the next reconnect without a provider resumption handle. The
+canonical summary is also available at a successor checkpoint. A valid provider handle retains
+its own session state. Closing a Live Run cancels any unfinished summary without waiting for it.
+
 Live rounds span socket callbacks. `StepStarted` and `StepFinished` bracket a round, including
 its declaration and manual response preparation. Bound toolsets and context use the same
 read-only step view as ordinary requests. Live overlays are transient: they neither trigger
@@ -349,6 +360,12 @@ Keyboard and clipboard calls need a share but no frame. Guide admits only reads 
 Control mutations on the same target enter a FIFO. Each dispatch rechecks authority, execution,
 control epoch and any required basis at the provider's send boundary. Barge-in, `yield_control`,
 pause, share change or close revokes queued work, invalidates anchors and clears the overlay.
+A transport drop and its reconnect each advance the control epoch, clear overlays and invalidate
+prior frame delivery. Require a new verified first frame before restarting mutations. If provider
+state is not restored, atomically downgrade Control to Guide and notify mode observers. A tool
+result whose delivery cannot be confirmed remains an unsettled delivery observation, separate
+from its local tool settlement; subsequent rounds do not replay it.
+
 Calls revoked before dispatch report `NotDispatched`; the original owner settles already sent
 calls. Success requires a successful receipt, executed effect and confirmed input cleanup.
 Partial, unknown and incomplete cleanup freeze new mutations until `reconcile_input()` settles
