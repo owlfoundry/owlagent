@@ -289,6 +289,42 @@ Cleanup errors preserve the primary cause and any effect evidence.
 A required cleanup failure prevents clean success even when the Model supplied a valid output.
 Best-effort diagnostics remain distinct from required lifecycle work.
 
+### Built-in capability catalog
+
+The Host opts into each policy independently. The same hooks, authorization checks and state
+publication rules apply to application-defined and built-in capabilities.
+
+- `DetectLoopsCapability` counts consecutive matching call fingerprints and repeated errors in
+  the current Run. The configured threshold proposes a nudge or fails the scope. Recovery,
+  replacement history and fresh user input reset the streaks.
+- `ToolDiscoveryCapability` groups or defers registrations through a Toolset layer. A binding can
+  request `SurfaceView` target details after filtering, permission checks and supersession.
+  Grouped definitions use the directory's redacted presentation. The working set records dispatched
+  targets, never search hits. When an invocation leaves history, the next projection uses current
+  authorized definitions matching the saved owner, source, identity and version. Defaults are 32
+  entries, 128 KiB of state and 64 KiB of projected data.
+- `RuntimeContextCapability` projects clock, elapsed time, window usage and explicitly selected
+  metadata under a byte ceiling. `FileContextCapability` freezes bounded `AGENTS.md` and configured
+  guidance for one Run. `WorkspaceOutlineCapability` caches bounded, metadata-only listings by
+  mount incarnation and revision. Cached projections still require current read authority.
+- `WorkingStateCapability` owns tasks, dependencies and notes. Its tools commit valid updates
+  together; context omits reminders already covered by the latest replies. `HandoffCapability`
+  advertises window pressure and queues a structured summary for the next settled prefix fold.
+  This operation changes history, independently of steering or a change of execution owner.
+- `SkillsCapability` requests the authorized skill catalog before tool preparation. `read_skill`
+  selects an exact catalog reference, verifies the revision and limits, and checks read authority
+  again before returning content. Shell, path, identity and group triggers can request review.
+  `ArgumentsDraft::checkpoint` returns a skipped ordinary call with guidance, without dispatch or
+  a malformed-argument retry. Retrying still requires ordinary authorization and approval.
+- `WebCapability` selects authorized native search and URL tools for the current profile, with
+  independent local `WebProvider` fallbacks under the [Web policy](13-mcp-codeact-and-connectors.md#web-access).
+  `NativeImageGenerationCapability` declares native generation and leaves publication and recovery
+  to the [media pipeline](12-memory-objects-and-media.md). `FileUnderstanding` bounds attempted
+  files per request and output characters per file.
+- `DocumentsCapability` supplies authorized file or object bytes to a Host `DocumentConverter` and
+  bounds the Markdown result. `StructuredOutputAutoToolChoiceCapability` defaults an unforced
+  output-tool projection to `Auto` only when supported and no effective choice is present.
+
 ## Capability state
 
 A capability can retain portable data in its own namespace.

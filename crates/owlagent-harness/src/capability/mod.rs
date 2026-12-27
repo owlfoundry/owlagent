@@ -2,6 +2,8 @@
 
 #[cfg(feature = "browser")]
 pub mod browser;
+pub mod builtin;
+pub use builtin::*;
 #[cfg(feature = "codeact")]
 pub mod codeact;
 #[cfg(feature = "codeact")]

@@ -463,6 +463,13 @@ impl<D: Any + Send + Sync> Tool<D> {
         tool
     }
 
+    /// Stable implementation contract used to rebind a deferred invocation.
+    #[must_use]
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.erased.declaration.version = version.into();
+        self
+    }
+
     #[must_use]
     pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
         self.erased.declaration.permission = mode;

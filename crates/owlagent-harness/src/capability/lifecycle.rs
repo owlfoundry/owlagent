@@ -222,6 +222,18 @@ pub trait BoundCapability: Send + Sync + 'static {
     fn toolsets(self: Arc<Self>) -> Vec<Arc<dyn crate::tools::BoundToolset>> {
         Vec::new()
     }
+    /// Include the authorized definitions in `SurfacePrepared`. Large schemas are opt-in.
+    fn uses_surface_targets(&self) -> bool {
+        false
+    }
+    /// Request an authorized skill catalog before preparing tools, including on deferred rebind.
+    fn uses_skill_catalog(&self) -> bool {
+        false
+    }
+    /// Route-dependent declarations pass through the same Host gate as static native tools.
+    fn native_tools(&self, _view: RunView<'_>) -> Vec<owlagent_model::ToolDefinition> {
+        Vec::new()
+    }
     fn tool_layers(&self) -> &[Arc<dyn crate::tools::ToolsetLayer>] {
         &[]
     }

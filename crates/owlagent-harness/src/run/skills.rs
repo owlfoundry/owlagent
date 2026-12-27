@@ -341,32 +341,128 @@ impl SkillSource for BoundEnvironmentSkills<'_> {
     }
 }
 
-fn bind_environment_sources<'a>(
-    run: &'a LiveRun,
-    binding: &'a super::RequestContext,
-) -> Vec<BoundEnvironmentSkills<'a>> {
-    let environment = run.borrowed_environment.clone().or_else(|| {
-        run.environment
-            .as_ref()
-            .map(crate::environment::EnvironmentOwner::view)
-    });
-    binding
-        .environment_skills
-        .iter()
-        .filter_map(|config| {
-            environment.as_ref().map(|view| BoundEnvironmentSkills {
-                config,
-                view: view.clone(),
-                cancel: run.cancellation.child_token(),
-                mounts: &run.skill_mounts,
-                authority: &run.authority,
-            })
-        })
-        .collect()
+/// Read-only view of the last catalog prepared for this Run. Clones do not
+/// keep the Run, its Environment or an MCP client alive.
+#[derive(Clone, Default)]
+pub struct SkillAccess(std::sync::Weak<Mutex<Option<Arc<Catalog>>>>);
+
+#[derive(Default)]
+pub(crate) struct SkillDirectory(Arc<Mutex<Option<Arc<Catalog>>>>);
+impl SkillDirectory {
+    pub(crate) fn access(&self) -> SkillAccess {
+        SkillAccess(Arc::downgrade(&self.0))
+    }
 }
 
-fn catalog_text(item: SkillMetadata, version: &str) -> String {
-    if let Some(location) = item.location {
+struct Catalog {
+    items: Vec<SkillMetadata>,
+    blocks: Vec<ContextBlock>,
+    identity: RunIdentity,
+    authority: Arc<RunAuthority>,
+    binding: Arc<super::RequestContext>,
+    environment: Option<Environment>,
+    mounts: Arc<SkillMounts>,
+    cancel: CancellationToken,
+    deadline: Option<Instant>,
+}
+impl Catalog {
+    fn environment_sources(&self) -> Vec<BoundEnvironmentSkills<'_>> {
+        self.binding
+            .environment_skills
+            .iter()
+            .filter_map(|config| {
+                self.environment
+                    .as_ref()
+                    .map(|view| BoundEnvironmentSkills {
+                        config,
+                        view: view.clone(),
+                        cancel: self.cancel.child_token(),
+                        mounts: &self.mounts,
+                        authority: &self.authority,
+                    })
+            })
+            .collect()
+    }
+    fn deadline(&self) -> Instant {
+        let end = tokio::time::Instant::now().into_std() + std::time::Duration::from_secs(5);
+        self.deadline.map_or(end, |deadline| deadline.min(end))
+    }
+    fn visible(&self, reference: &SkillRef) -> bool {
+        !self.cancel.is_cancelled()
+            && (self.authority)(&self.identity, RunUse::RequestContext)
+            && (self.authority)(&self.identity, RunUse::SkillCatalog(&reference.source))
+    }
+    async fn read(
+        &self,
+        reference: &SkillRef,
+        deadline: Instant,
+    ) -> Result<SkillContent, SafeFailure> {
+        let unavailable = || super::projection::invalid("skill_unavailable");
+        let allows = || (self.authority)(&self.identity, RunUse::SkillRead(reference));
+        if !allows() {
+            return Err(unavailable());
+        }
+        let local = self.environment_sources();
+        let source = self
+            .binding
+            .skill_sources
+            .iter()
+            .map(Arc::as_ref)
+            .chain(local.iter().map(|s| s as &dyn SkillSource))
+            .find(|s| s.source() == reference.source)
+            .ok_or_else(unavailable)?;
+        let limits = self.binding.skill_limits;
+        let content = tokio::select! {
+            biased;
+            error = interrupted(&self.cancel, Some(deadline)) => return Err(error),
+            result = source.read(&self.identity, reference, limits, deadline) => result?,
+        };
+        if content.reference != *reference
+            || content.text.chars().count() > limits.read_characters
+            || !reference.matches(&content.text)
+            || !allows()
+        {
+            return Err(unavailable());
+        }
+        Ok(content)
+    }
+}
+impl SkillAccess {
+    fn snapshot(&self) -> Option<Arc<Catalog>> {
+        self.0.upgrade()?.lock().ok()?.clone()
+    }
+    #[must_use]
+    pub fn catalog(&self) -> Vec<SkillMetadata> {
+        self.snapshot().map_or_else(Vec::new, |c| {
+            c.items
+                .iter()
+                .filter(|item| c.visible(&item.reference))
+                .cloned()
+                .collect()
+        })
+    }
+    /// # Errors
+    /// Rejects stale, unauthorized, unlisted, oversized or changed content.
+    pub async fn read(&self, reference: &SkillRef) -> Result<SkillContent, SafeFailure> {
+        let unavailable = || super::projection::invalid("skill_unavailable");
+        let catalog = self.snapshot().ok_or_else(unavailable)?;
+        if !catalog.visible(reference) || !catalog.items.iter().any(|i| i.reference == *reference) {
+            return Err(unavailable());
+        }
+        let result = catalog.read(reference, catalog.deadline()).await?;
+        if !catalog.visible(reference)
+            || !self
+                .snapshot()
+                .is_some_and(|current| Arc::ptr_eq(&catalog, &current))
+        {
+            return Err(unavailable());
+        }
+        Ok(result)
+    }
+}
+
+fn catalog_text(item: &SkillMetadata, version: &str) -> String {
+    if let Some(location) = &item.location {
         let address = serde_json::to_string(&location).expect("skill address");
         format!("Skill {} ({version}) at {address}", item.name)
     } else {
@@ -374,23 +470,33 @@ fn catalog_text(item: SkillMetadata, version: &str) -> String {
     }
 }
 
-pub(super) async fn collect(
+pub(super) async fn prepare(
     run: &LiveRun,
-    binding: &super::RequestContext,
-    selected: &[SkillSelection],
-) -> Result<Vec<ContextBlock>, SafeFailure> {
-    if !selected.iter().all(|selection| selection.reference.valid()) {
-        return Err(super::projection::invalid("invalid_skill_reference"));
+    binding: &Arc<super::RequestContext>,
+) -> Result<(), SafeFailure> {
+    if !(run.authority)(&run.identity, RunUse::RequestContext) {
+        return Err(super::projection::invalid("request_context_denied"));
     }
-    let end = tokio::time::Instant::now().into_std() + std::time::Duration::from_secs(5);
-    let deadline = run
-        .configuration
-        .limits()
-        .deadline
-        .map_or(end, |deadline| deadline.min(end));
+    let mut catalog = Catalog {
+        items: Vec::new(),
+        blocks: Vec::new(),
+        identity: run.identity.clone(),
+        authority: run.authority.clone(),
+        binding: binding.clone(),
+        environment: run.borrowed_environment.clone().or_else(|| {
+            run.environment
+                .as_ref()
+                .map(crate::environment::EnvironmentOwner::view)
+        }),
+        mounts: run.skill_mounts.clone(),
+        cancel: run.cancellation.clone(),
+        deadline: run.configuration.limits().deadline,
+    };
+    let deadline = catalog.deadline();
+    let mut items = Vec::new();
     let mut limits = binding.skill_limits;
     let mut data = Vec::new();
-    let environment_sources = bind_environment_sources(run, binding);
+    let environment_sources = catalog.environment_sources();
     let sources = binding
         .skill_sources
         .iter()
@@ -422,11 +528,12 @@ pub(super) async fn collect(
                 continue;
             }
             let version = item.reference.version();
-            let text = catalog_text(item, &version);
+            let text = catalog_text(&item, &version);
             let count = text.chars().count();
             if limits.entries == 0 || count > limits.catalog_characters {
                 break;
             }
+            items.push(item);
             limits.entries -= 1;
             limits.catalog_characters -= count;
             data.push(ContextBlock::new(
@@ -437,31 +544,53 @@ pub(super) async fn collect(
             ));
         }
     }
+    drop(environment_sources);
+    catalog.items = items;
+    catalog.blocks = data;
+    *run.chain.skills.0.lock().expect("skill directory") = Some(Arc::new(catalog));
+    Ok(())
+}
+
+pub(super) async fn collect(
+    run: &LiveRun,
+    binding: &Arc<super::RequestContext>,
+    selected: &[SkillSelection],
+) -> Result<Vec<ContextBlock>, SafeFailure> {
+    if !selected.iter().all(|selection| selection.reference.valid()) {
+        return Err(super::projection::invalid("invalid_skill_reference"));
+    }
+    if !run
+        .chain
+        .layers
+        .iter()
+        .any(|layer| layer.hooks.uses_skill_catalog())
+    {
+        prepare(run, binding).await?;
+    }
+    let catalog = run
+        .chain
+        .skills
+        .access()
+        .snapshot()
+        .ok_or_else(|| super::projection::invalid("skill_directory_unavailable"))?;
+    let deadline = catalog.deadline();
+    let mut data = catalog
+        .items
+        .iter()
+        .zip(&catalog.blocks)
+        .filter(|(item, _)| catalog.visible(&item.reference))
+        .map(|(_, b)| b.clone())
+        .collect::<Vec<_>>();
     for selection in selected {
         let reference = &selection.reference;
-        let source = sources
-            .iter()
-            .find(|source| source.source() == reference.source);
-        let content = if let Some(source) = source
-            && (run.authority)(&run.identity, RunUse::SkillRead(reference))
-        {
-            tokio::select! {
-                biased;
-                error = interrupted(&run.cancellation, Some(deadline)) => return Err(error),
-                result = source.read(&run.identity, reference, binding.skill_limits, deadline) => result.ok(),
-            }
-        } else {
-            None
-        };
         let version = reference.version();
-        let text = match content {
-            Some(content)
-                if content.reference == *reference
-                    && content.text.chars().count() <= binding.skill_limits.read_characters
-                    && reference.matches(&content.text)
-                    && (run.authority)(&run.identity, RunUse::SkillRead(reference)) =>
+        let text = match catalog.read(reference, deadline).await {
+            Ok(content) => format!("Selected skill {version}:\n{}", content.text),
+            Err(error)
+                if run.cancellation.is_cancelled()
+                    || tokio::time::Instant::now().into_std() >= deadline =>
             {
-                format!("Selected skill {version}:\n{}", content.text)
+                return Err(error);
             }
             _ if selection.retention == ContextRetention::Required => {
                 return Err(super::projection::invalid("required_skill_unavailable"));

@@ -434,6 +434,7 @@ impl RunDriver {
         });
         *live.chain.step.lock().expect("step snapshot") =
             Arc::new(crate::capability::chain::StepSnapshot {
+                profile: live.model.profile.clone(),
                 history: self.history.clone(),
                 summary: crate::capability::StepSummary {
                     step: self.step_ordinal,
@@ -1579,8 +1580,7 @@ impl RunDriver {
         cancel: &CancellationToken,
         #[cfg(feature = "otel")] parent_span: Option<&opentelemetry::Context>,
     ) -> Result<GenerationEnd, SafeFailure> {
-        let request = projection.request.clone();
-        let context = measure(&request, &projection.sidecar);
+        let context = measure(&projection.request, &projection.sidecar);
         run.hooks_with(
             Entry::Request(&ModelRequestFacts {
                 attempt: binding.attempt.clone(),
@@ -1593,10 +1593,6 @@ impl RunDriver {
         )
         .await?;
         self.primary_work.entered = true;
-        self.primary_work.has_native_tools = request
-            .tools()
-            .iter()
-            .any(|tool| matches!(tool, owlagent_model::ToolDefinition::Native { .. }));
         self.primary_work.continued = matches!(path, GenerationPath::ProviderContinuation(_));
         let mut current = binding.clone();
         let mut reason = reason;
@@ -1606,6 +1602,10 @@ impl RunDriver {
         let issue_base = self.issues.len();
         let end = loop {
             let original = projection.request.clone();
+            self.primary_work.has_native_tools = original
+                .tools()
+                .iter()
+                .any(|tool| matches!(tool, owlagent_model::ToolDefinition::Native { .. }));
             let result = Box::pin(self.generate(
                 run.live(),
                 current.clone(),
@@ -1647,6 +1647,7 @@ impl RunDriver {
                 }
                 Some(owlagent_model::RecoveryProposal::Fallback { route }) => {
                     run.switch_route(&route)?;
+                    self.snapshot_step(run.live());
                     let live = run.live();
                     let mut snapshot = baseline.snapshot.clone();
                     let mut options = baseline.options.clone();
@@ -1667,7 +1668,6 @@ impl RunDriver {
             context = measure(&projection.request, &projection.sidecar);
             self.primary_work = PrimaryWork {
                 entered: true,
-                has_native_tools: self.primary_work.has_native_tools,
                 input_count_repair: reason == NewGenerationReason::Trim,
                 ..Default::default()
             };
@@ -2038,6 +2038,16 @@ impl RunDriver {
         ),
         SafeFailure,
     > {
+        let live = run.live();
+        if let Some(binding) = &live.request_context
+            && live
+                .chain
+                .layers
+                .iter()
+                .any(|layer| layer.hooks.uses_skill_catalog())
+        {
+            super::skills::prepare(live, binding).await?;
+        }
         let mut candidates = run.tool_candidates().await?;
         candidates.extend(extra);
         if realtime {
@@ -2102,14 +2112,20 @@ impl RunDriver {
                         .is_some_and(|runtime| runtime.supports_external()),
             },
         )?;
+        let targets = live
+            .chain
+            .layers
+            .iter()
+            .any(|l| l.hooks.uses_surface_targets());
         live.chain
-            .observe(&RunFact::SurfacePrepared(crate::capability::SurfaceView {
-                tools: surface
-                    .tools()
-                    .iter()
-                    .map(|d| d.name().to_string())
-                    .collect(),
-            }))
+            .observe(&RunFact::SurfacePrepared(surface.view(|t| {
+                targets
+                    && super::pipeline::passive_authority(
+                        live,
+                        t,
+                        &super::pipeline::target_scope(t),
+                    )
+            })))
             .await?;
         Ok((Arc::new(surface), output, fallback))
     }
@@ -2777,7 +2793,18 @@ impl ProjectionBaseline {
         snapshot: &mut super::projection::Snapshot,
         options: &mut ProjectionOptions,
     ) -> Result<(), SafeFailure> {
+        for layer in &live.chain.layers {
+            for tool in layer.hooks.native_tools(live.chain.view(layer, None)) {
+                if !matches!(&tool, owlagent_model::ToolDefinition::Native { kind, .. } if live.chain.native_allowed.contains(kind))
+                {
+                    return Err(state_failure("native_tool_denied"));
+                }
+                options.tools.push(tool);
+            }
+        }
         let mut projection = AttemptProjection {
+            output: options.output.clone(),
+            tool_choice: options.settings.tool_choice.clone(),
             profile: live.model.profile.clone(),
             instructions: self.request.instructions.clone(),
             messages: self.request.messages.clone(),

@@ -52,9 +52,10 @@ pub use recovery::{
     ModelContinuation, ModelContinuationFactory, ModelRecoveryContext, ModelRecoveryPolicy,
     ModelRecoveryReason, VerifyModelRecovery,
 };
+pub(crate) use skills::SkillDirectory;
 pub use skills::{
-    EnvironmentSkillSource, SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision,
-    SkillSelection, SkillSource,
+    EnvironmentSkillSource, SkillAccess, SkillContent, SkillLimits, SkillMetadata, SkillRef,
+    SkillRevision, SkillSelection, SkillSource,
 };
 pub use step::{AttemptFacts, ModelRequestFacts, ModelResponseFacts, StepFacts};
 pub use stream::{RunStream, StreamTruncated};

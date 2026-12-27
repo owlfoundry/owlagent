@@ -23,6 +23,7 @@ pub mod testing;
 pub mod usage;
 pub mod web;
 
+pub use capability::builtin::*;
 pub use composition::{Agent, AgentBuilder, AgentDefinition};
 pub use run::{RunEvent, RunInput, RunResult, RunResultEvent, RunStream, StreamTruncated};
 

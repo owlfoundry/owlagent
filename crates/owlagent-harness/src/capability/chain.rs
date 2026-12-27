@@ -92,11 +92,25 @@ pub struct MessageProjection {
 #[derive(Clone)]
 pub struct AttemptProjection {
     pub(crate) profile: owlagent_model::ModelProfile,
+    pub(crate) output: owlagent_model::OutputRequirement,
+    pub(crate) tool_choice: Option<owlagent_model::ToolChoice>,
     pub instructions: Vec<crate::run::InstructionBlock>,
     pub messages: MessageProjection,
     pub settings: crate::run::ModelSettingsPatch,
 }
 impl AttemptProjection {
+    #[must_use]
+    pub fn output(&self) -> &owlagent_model::OutputRequirement {
+        &self.output
+    }
+    /// Effective choice including Host overrides and earlier projection layers.
+    #[must_use]
+    pub fn tool_choice(&self) -> Option<&owlagent_model::ToolChoice> {
+        self.settings
+            .tool_choice
+            .as_ref()
+            .or(self.tool_choice.as_ref())
+    }
     #[must_use]
     pub fn profile(&self) -> &owlagent_model::ModelProfile {
         &self.profile
@@ -106,6 +120,14 @@ pub struct ArgumentsDraft {
     pub call: CallKey,
     pub target: String,
     pub arguments: Option<Value>,
+    checkpoint: Option<String>,
+}
+impl ArgumentsDraft {
+    /// Ask for a new decision without consuming the tool's malformed-argument budget.
+    /// The first checkpoint wins and no later wrapper can turn it into a dispatch.
+    pub fn checkpoint(&mut self, message: impl Into<String>) {
+        self.checkpoint.get_or_insert_with(|| message.into());
+    }
 }
 pub struct ApprovedCall {
     pub(crate) call: CallKey,
@@ -151,6 +173,15 @@ pub enum RunFact {
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceView {
     pub tools: Vec<String>,
+    /// Authorized local definitions after filtering, grouping and supersession.
+    pub targets: Arc<[SurfaceTarget]>,
+}
+#[derive(Clone, Debug)]
+pub struct SurfaceTarget {
+    pub identity: String,
+    pub owner: CapabilityId,
+    pub local: String,
+    pub declaration: crate::tools::ToolDeclaration,
 }
 /// A text edit can only address an existing user text part; it cannot introduce a call or reply.
 #[derive(Clone, Default)]
@@ -195,10 +226,13 @@ pub struct StepSummary {
     pub context_window: Option<u64>,
 }
 pub(crate) struct StepSnapshot {
+    pub(crate) profile: owlagent_model::ModelProfile,
     pub(crate) history: CanonicalHistory,
     pub(crate) summary: StepSummary,
 }
 pub(crate) struct Chain {
+    pub(crate) native_allowed: std::collections::BTreeSet<String>,
+    pub(crate) skills: crate::run::SkillDirectory,
     pub(crate) step: Mutex<Arc<StepSnapshot>>,
     pub(crate) driver_actions: bool,
     pub(crate) subagents: (bool, bool),
@@ -221,6 +255,23 @@ pub struct RunView<'a> {
     history: Option<&'a CanonicalHistory>,
 }
 impl<'a> RunView<'a> {
+    #[must_use]
+    pub fn profile(&self) -> &owlagent_model::ModelProfile {
+        &self.snapshot.profile
+    }
+    #[must_use]
+    pub fn native_allowed(&self, kind: &str) -> bool {
+        self.chain.native_allowed.contains(kind)
+    }
+    #[must_use]
+    pub fn skills(&self) -> crate::run::SkillAccess {
+        self.chain.skills.access()
+    }
+    #[must_use]
+    pub fn child_token(&self) -> CancellationToken {
+        self.chain.cancel.child_token()
+    }
+
     #[must_use]
     pub fn owner(&self) -> &'a CapabilityId {
         &self.layer.id
@@ -496,12 +547,44 @@ impl Chain {
         gated: bool,
         terminal: impl FnOnce(Option<Value>) -> F,
     ) -> Result<T, SafeFailure> {
+        self.validate_or_checkpoint(
+            call,
+            target,
+            arguments,
+            gated,
+            |_| {
+                Err(failure(
+                    ErrorKind::ToolOrExecution,
+                    "validation_paused",
+                    "The operation requires another model decision.",
+                ))
+            },
+            terminal,
+        )
+        .await
+    }
+    pub(crate) async fn validate_or_checkpoint<T, F: Future<Output = Result<T, SafeFailure>>>(
+        &self,
+        call: &CallKey,
+        target: &str,
+        arguments: Option<Value>,
+        gated: bool,
+        checkpoint: impl FnOnce(String) -> Result<T, SafeFailure>,
+        terminal: impl FnOnce(Option<Value>) -> F,
+    ) -> Result<T, SafeFailure> {
         let draft = ArgumentsDraft {
             call: call.clone(),
             target: target.to_owned(),
             arguments: arguments.clone(),
+            checkpoint: None,
         };
         self.around(draft, |draft| async move {
+            if let Some(message) = draft.checkpoint {
+                if message.trim().is_empty() || message.len() > 4096 {
+                    return Err(broken());
+                }
+                return checkpoint(message);
+            }
             if gated && draft.arguments != arguments {
                 return Err(failure(
                     ErrorKind::ToolOrExecution,

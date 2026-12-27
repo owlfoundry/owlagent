@@ -87,14 +87,20 @@ pub struct MediaProjection {
     pub reference_duplicate_images: bool,
 }
 
+pub type FileUnderstandingPolicy = FileUnderstanding;
+
 #[derive(Clone, Debug)]
 pub struct FileUnderstanding {
+    pub max_files_per_request: usize,
+    pub max_output_chars: usize,
     pub intent: String,
 }
 
 impl Default for FileUnderstanding {
     fn default() -> Self {
         Self {
+            max_files_per_request: 4,
+            max_output_chars: 16_384,
             intent: "Describe the supplied file accurately, including text and relevant details."
                 .into(),
         }
