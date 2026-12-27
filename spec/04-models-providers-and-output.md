@@ -128,6 +128,13 @@ If the provider enforces only a subset of constraints, local validation still en
 A representation that cannot express a required distinction fails before disclosure or dispatch.
 Unsupported tool choice cannot silently disable ordinary tools or broaden output acceptance.
 
+`RequestView` carries `InstructionBlock` values with their declared stability. Each attempt starts
+from that baseline. `AttemptProjection` exposes the selected `ModelProfile` and a request-only
+`ModelSettingsPatch`; output limits still intersect the Run ceiling and context reserve. Both
+projections can redact checked user text and omit a complete message prefix while preserving
+persistent instructions and call pairing. Fallback rebuilds from the baseline, not the failed
+route's projection. The canonical history stays unchanged.
+
 Request settings override permitted Model defaults. Explicit values remain distinct from absent values.
 Protected account, authorization, endpoint, and routing fields stay under their owning binding.
 Request-specific headers merge case-insensitively within the permitted set and never mutate shared defaults.
@@ -469,6 +476,9 @@ The Agent definition fixes one business output contract.
 A typed registration or a declarative schema supplies the value contract, decoder, and validation rules.
 The text convenience selects text explicitly. Reject conflicting or missing declarations at build.
 A per-Run override cannot replace the contract during recovery or continuation.
+`wrap_output` receives an `OutputDraft` with the candidate text, JSON or named output arguments.
+The terminal validator decodes the transformed candidate. `OutputIssue::Correct` uses the same
+correction budget as contract validation, including a rejection after the continuation returns.
 
 | Mode         | Provider-facing representation             | Local acceptance                                  |
 | ------------ | ------------------------------------------ | ------------------------------------------------- |

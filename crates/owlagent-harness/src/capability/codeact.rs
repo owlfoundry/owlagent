@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     failure,
-    run::{AgentContext, BindContext, RunDisposition, StepFacts},
+    run::{AgentContext, BindContext, RunDisposition},
     tools::{ToolDeclaration, Toolset},
 };
 
@@ -281,13 +281,45 @@ impl crate::capability::BoundCapability for CodeActCapability {
         Box::pin(std::future::ready(outcome))
     }
 
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+
+    fn on_run_exit<'a>(
         &'a self,
         mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        _: &'a RunDisposition,
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         let bound = context
             .scratch::<Arc<Bound>>()
+            .expect("bound CodeAct")
+            .clone();
+        Box::pin(async move {
+            let session = bound.fence();
+            let persisted = context.write_state(bound.snapshot());
+            if let Some(session) = session {
+                // The task owns teardown even if the lifecycle's wait expires.
+                tokio::spawn(async move { session.close().await })
+                    .await
+                    .map_err(|_| fault("codeact_cleanup_unresolved"))?;
+            }
+            persisted
+        })
+    }
+}
+impl crate::tools::BoundToolset for CodeActCapability {
+    fn id(&self) -> &'static str {
+        "CodeActCapability"
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
+        let bound = context
+            .service::<Arc<Bound>>()
             .expect("bound CodeAct")
             .clone();
         let mut tools = Toolset::default();
@@ -318,29 +350,7 @@ impl crate::capability::BoundCapability for CodeActCapability {
                 }),
             ));
         }
-        Box::pin(std::future::ready(Ok(vec![tools])))
-    }
-
-    fn on_run_exit<'a>(
-        &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a RunDisposition,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        let bound = context
-            .scratch::<Arc<Bound>>()
-            .expect("bound CodeAct")
-            .clone();
-        Box::pin(async move {
-            let session = bound.fence();
-            let persisted = context.write_state(bound.snapshot());
-            if let Some(session) = session {
-                // The task owns teardown even if the lifecycle's wait expires.
-                tokio::spawn(async move { session.close().await })
-                    .await
-                    .map_err(|_| fault("codeact_cleanup_unresolved"))?;
-            }
-            persisted
-        })
+        Box::pin(std::future::ready(Ok(tools)))
     }
 }
 

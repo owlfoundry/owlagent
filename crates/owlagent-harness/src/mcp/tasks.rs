@@ -1224,7 +1224,10 @@ impl super::catalog::Registration {
                     return failed(call, "mcp_effect_unknown", EffectDisposition::UnknownEffect);
                 }
             };
-            if server.client.legacy.is_some() && result.get("resultType").is_none() {
+            if server.client.legacy.is_some() {
+                if result.get("resultType").is_some() {
+                    return failed(call, "mcp_result_invalid", EffectDisposition::UnknownEffect);
+                }
                 let Some(result) = ToolCompletion::read(result) else {
                     return failed(call, "mcp_result_invalid", EffectDisposition::UnknownEffect);
                 };

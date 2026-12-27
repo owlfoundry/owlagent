@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::{
     capability::{Binding, Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
     failure,
-    run::{AgentContext, BindContext, RunDisposition, RunIdentity, SkillSource, StepFacts},
+    run::{AgentContext, BindContext, RunDisposition, RunIdentity, SkillSource},
     schema::{SchemaCompiler, fingerprint},
     tools::{PermissionMode, Toolset},
 };
@@ -228,8 +228,8 @@ impl McpCapability {
 
 #[derive(Default)]
 struct Scratch {
-    server: Option<Arc<Server>>,
-    validators: catalog::Validators,
+    server: std::sync::Mutex<Option<Arc<Server>>>,
+    validators: tokio::sync::Mutex<catalog::Validators>,
 }
 
 impl crate::capability::TypedCapabilityInput for McpCapability {
@@ -256,7 +256,7 @@ impl Capability for McpCapability {
     }
 
     fn bind(self: std::sync::Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
-        Ok(Binding::scratch(Scratch::default()).with_hooks(self))
+        Ok(Binding::shared(Arc::new(Scratch::default())).with_hooks(self))
     }
 }
 impl crate::capability::BoundCapability for McpCapability {
@@ -289,7 +289,12 @@ impl crate::capability::BoundCapability for McpCapability {
                 }
                 Err(error) => return Err(error),
             };
-            context.scratch::<Scratch>().expect("MCP scratch").server = Some(Arc::new(server));
+            *context
+                .scratch::<Arc<Scratch>>()
+                .expect("MCP scratch")
+                .server
+                .lock()
+                .expect("server") = Some(Arc::new(server));
             Ok(())
         })
     }
@@ -301,9 +306,11 @@ impl crate::capability::BoundCapability for McpCapability {
     ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         Box::pin(async move {
             let server = context
-                .scratch::<Scratch>()
+                .scratch::<Arc<Scratch>>()
                 .expect("MCP scratch")
                 .server
+                .lock()
+                .expect("server")
                 .take();
             if let Some(server) = server
                 && !server.client.close().await
@@ -318,18 +325,40 @@ impl crate::capability::BoundCapability for McpCapability {
         })
     }
 
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+
+    fn skill_source(&self, mut context: AgentContext<'_>) -> Option<Arc<dyn SkillSource>> {
+        let server = context
+            .scratch::<Arc<Scratch>>()?
+            .server
+            .lock()
+            .expect("server")
+            .clone()?;
+        server
+            .skills
+            .then(|| Arc::new(skills::McpSkills::new(server.clone())) as Arc<dyn SkillSource>)
+    }
+}
+impl crate::tools::BoundToolset for McpCapability {
+    fn id(&self) -> &'static str {
+        "McpCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
             let cancel = context.cancellation().clone();
             let deadline = context.deadline();
-            let releases = context.mcp_supervision().is_some();
-            let scratch = context.scratch::<Scratch>().expect("MCP scratch");
-            let Some(server) = scratch.server.as_ref() else {
-                return Ok(Vec::new());
+            let releases = context.mcp_release();
+            let scratch = context.service::<Arc<Scratch>>().expect("MCP scratch");
+            let Some(server) = scratch.server.lock().expect("server").clone() else {
+                return Ok(Toolset::default());
             };
             let release = self
                 .release_after
@@ -342,10 +371,15 @@ impl crate::capability::BoundCapability for McpCapability {
                 objects: self.objects,
             };
             match toolset
-                .discover(server, &mut scratch.validators, deadline, &cancel)
+                .discover(
+                    &server,
+                    &mut *scratch.validators.lock().await,
+                    deadline,
+                    &cancel,
+                )
                 .await
             {
-                Ok(set) => Ok(vec![set]),
+                Ok(set) => Ok(set),
                 Err(error)
                     if self.on_error == McpOnError::Skip
                         && error.code == "mcp_unavailable"
@@ -354,19 +388,12 @@ impl crate::capability::BoundCapability for McpCapability {
                     if !server.client.close().await {
                         return Err(cleanup_failed());
                     }
-                    scratch.server = None;
-                    Ok(Vec::new())
+                    *scratch.server.lock().expect("server") = None;
+                    Ok(Toolset::default())
                 }
                 Err(error) => Err(error),
             }
         })
-    }
-
-    fn skill_source(&self, mut context: AgentContext<'_>) -> Option<Arc<dyn SkillSource>> {
-        let server = context.scratch::<Scratch>()?.server.as_ref()?;
-        server
-            .skills
-            .then(|| Arc::new(skills::McpSkills::new(server.clone())) as Arc<dyn SkillSource>)
     }
 }
 

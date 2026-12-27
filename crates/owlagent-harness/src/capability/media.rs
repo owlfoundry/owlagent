@@ -15,7 +15,7 @@ use url::Url;
 use super::{Binding, Capability, CapabilityId};
 use crate::{
     failure,
-    run::{AgentContext, BindContext, RunIdentity, StepFacts},
+    run::{BindContext, RunIdentity},
     tools::{ToolDeclaration, Toolset, registration::validation_failure},
 };
 
@@ -203,7 +203,7 @@ impl Capability for MediaUrlCapability {
     }
 
     fn bind(self: std::sync::Arc<Self>, context: BindContext<'_>) -> Result<Binding, SafeFailure> {
-        Ok(Binding::scratch(
+        Ok(Binding::shared(
             context
                 .media_url_fetcher()
                 .ok_or_else(|| media_error("media_url_fetcher_missing"))?,
@@ -212,14 +212,24 @@ impl Capability for MediaUrlCapability {
     }
 }
 impl crate::capability::BoundCapability for MediaUrlCapability {
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for MediaUrlCapability {
+    fn id(&self) -> &'static str {
+        "MediaUrlCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
             let binding = context
-                .scratch::<UrlFetchBinding>()
+                .service::<UrlFetchBinding>()
                 .expect("bound media URL fetcher")
                 .clone();
             let mut d = ToolDeclaration::new(
@@ -230,7 +240,7 @@ impl crate::capability::BoundCapability for MediaUrlCapability {
             d.max_result_bytes =
                 base64::encoded_len(100 * 1024 * 1024, true).expect("bounded media length") + 1024;
             d.retry_limit = 0;
-            Ok(vec![Toolset::default().raw_standalone(
+            Ok(Toolset::default().raw_standalone(
                 d,
                 |value| {
                     let args: UrlArgs =
@@ -246,7 +256,7 @@ impl crate::capability::BoundCapability for MediaUrlCapability {
                     Box::pin(async move { binding.acquire(&args.url, cancel).await })
                 },
                 |content| Ok(vec![content]),
-            )])
+            ))
         })
     }
 }

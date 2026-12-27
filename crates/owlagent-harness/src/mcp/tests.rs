@@ -97,6 +97,41 @@ fn endpoint(port: &TcpListener) -> String {
 }
 
 #[tokio::test]
+async fn http_rejections_and_invalid_replies_are_not_optional_disconnects() {
+    for reply in [
+        "401 Unauthorized\r\nContent-Type: text/plain",
+        "403 Forbidden",
+        "200 OK\r\nContent-Type: application/json",
+        "302 Found\r\nLocation: https://outside.invalid/mcp",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = http::Http::new(
+            binding(endpoint(&listener), Arc::new(|_, _, _, _| true)),
+            Some(["127.0.0.1".to_owned()].into()),
+            PrivateNetworkAccess::AllowLocal,
+        )
+        .ok()
+        .unwrap();
+        let client = wire::Client::new(wire::Channel::Http(Box::new(http)), McpLimits::default());
+        let mut rpc = client.message("tools/list", json!({}), json!({}));
+        rpc.allow_redirects = true;
+        let cancel = CancellationToken::new();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await.unwrap();
+            let body =
+                format!("HTTP/1.1 {reply}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n!");
+            socket.write_all(body.as_bytes()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            client.rpc(rpc, Instant::now() + Duration::from_secs(2), &cancel),
+            serve
+        );
+        assert!(matches!(result, Err(wire::Fault::Invalid)));
+    }
+}
+
+#[tokio::test]
 async fn redirects_are_authorized_per_origin_and_never_replay_mutations() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -154,7 +189,7 @@ async fn redirects_are_authorized_per_origin_and_never_replay_mutations() {
             let (result, ()) = tokio::join!(dispatch, serve);
             assert!(result.is_ok());
         } else {
-            assert!(matches!(dispatch.await, Err(wire::Fault::Disconnected)));
+            assert!(matches!(dispatch.await, Err(wire::Fault::Invalid)));
             assert!(
                 tokio::time::timeout(Duration::from_millis(25), target.accept())
                     .await

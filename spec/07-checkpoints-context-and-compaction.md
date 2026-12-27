@@ -296,6 +296,12 @@ versioned basis digest, semantic dependencies and replacement. Capture ends on a
 and batch boundary. Summary generation treats historical calls as data and runs under independent
 model admission, usage and disclosure policy.
 
+An explicit capability prefix fold uses the same settlement, authority, dependency and receipt
+checks as a supplied patch. A between-step compaction action uses the Host's summary binding
+when configured. Otherwise the driver builds a bounded local excerpt of historical data and
+retains the current semantic input and latest reply group. It issues no extra model request.
+Without a settled prefix the local action leaves history unchanged.
+
 The digest version identifies the canonical encoding and digest algorithm shared by capture and
 application. Compare ordered message and part kinds, exact identities, provenance, values, call
 pairings, restricted groups and attachment associations. Preserve absent versus empty fields and

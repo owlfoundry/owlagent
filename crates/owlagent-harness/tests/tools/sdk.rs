@@ -5,7 +5,7 @@ use owlagent_core::{CallArguments, HistoryScope, LineageId, ResponsePart, RunId,
 use owlagent_harness::{
     capability::{Capability, CapabilityId, CapabilityRequirements},
     checkpoint::RestoreRequest,
-    run::{AgentContext, EgressPolicy, ModelBinding, RunBindings, RunIdentity, RunUse, StepFacts},
+    run::{AgentContext, EgressPolicy, ModelBinding, RunBindings, RunIdentity, RunUse},
     tools::{ToolSource, Toolset},
 };
 use owlagent_model::{CancellationToken, SuspensionRequirements};
@@ -358,7 +358,10 @@ impl Capability for ScopedTool {
         self: std::sync::Arc<Self>,
         _: owlagent_harness::run::BindContext<'_>,
     ) -> Result<owlagent_harness::capability::Binding, SafeFailure> {
-        Ok(owlagent_harness::capability::Binding::scratch(false).with_hooks(self))
+        Ok(
+            owlagent_harness::capability::Binding::shared(Arc::new(AtomicBool::new(false)))
+                .with_hooks(self),
+        )
     }
 }
 impl owlagent_harness::capability::BoundCapability for ScopedTool {
@@ -366,16 +369,33 @@ impl owlagent_harness::capability::BoundCapability for ScopedTool {
         &'a self,
         mut context: AgentContext<'a>,
     ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        *context.scratch::<bool>().unwrap() = true;
+        context
+            .scratch::<Arc<AtomicBool>>()
+            .unwrap()
+            .store(true, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
 
-    fn prepare_tools<'a>(
+    fn toolsets(
+        self: std::sync::Arc<Self>,
+    ) -> Vec<std::sync::Arc<dyn owlagent_harness::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl owlagent_harness::tools::BoundToolset for ScopedTool {
+    fn id(&self) -> &'static str {
+        "ScopedTool"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
-        assert!(*context.scratch::<bool>().unwrap());
+        context: owlagent_harness::capability::RunView<'a>,
+    ) -> owlagent_harness::capability::HookFuture<'a, owlagent_harness::tools::Toolset> {
+        assert!(
+            context
+                .service::<Arc<AtomicBool>>()
+                .unwrap()
+                .load(Ordering::SeqCst)
+        );
         let mut tool = ToolDeclaration::new("get", json!({"type":"object"}));
         tool.grant = Some("read".into());
         if self.proxy {
@@ -384,7 +404,7 @@ impl owlagent_harness::capability::BoundCapability for ScopedTool {
         let revoke = self.revoke.clone();
         let calls = self.calls.clone();
         Box::pin(async move {
-            Ok(vec![Toolset::default().raw_standalone(
+            Ok(Toolset::default().raw_standalone(
                 tool,
                 move |value| {
                     revoke.store(true, Ordering::SeqCst);
@@ -396,7 +416,7 @@ impl owlagent_harness::capability::BoundCapability for ScopedTool {
                     Box::pin(async { Ok(()) })
                 },
                 |()| Ok(Vec::new()),
-            )])
+            ))
         })
     }
 }
@@ -481,11 +501,20 @@ impl Capability for ResumeTool {
     }
 }
 impl owlagent_harness::capability::BoundCapability for ResumeTool {
-    fn prepare_tools<'a>(
+    fn toolsets(
+        self: std::sync::Arc<Self>,
+    ) -> Vec<std::sync::Arc<dyn owlagent_harness::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl owlagent_harness::tools::BoundToolset for ResumeTool {
+    fn id(&self) -> &'static str {
+        "ResumeTool"
+    }
+    fn prepare<'a>(
         &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        _: owlagent_harness::capability::RunView<'a>,
+    ) -> owlagent_harness::capability::HookFuture<'a, owlagent_harness::tools::Toolset> {
         let mut tool = ToolDeclaration::new("get", json!({"type":"object"}));
         let changed = self.source_changed.load(Ordering::SeqCst);
         tool.source = ToolSource::Named(if changed { "replacement" } else { "original" }.into());
@@ -497,13 +526,7 @@ impl owlagent_harness::capability::BoundCapability for ResumeTool {
         if self.proxy {
             group(&mut tool);
         }
-        Box::pin(async move {
-            Ok(vec![Toolset::default().tool(counting_tool(
-                tool,
-                &self.calls,
-                true,
-            ))])
-        })
+        Box::pin(async move { Ok(Toolset::default().tool(counting_tool(tool, &self.calls, true))) })
     }
 }
 

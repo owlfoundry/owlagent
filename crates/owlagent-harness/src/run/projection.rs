@@ -75,6 +75,7 @@ pub struct InstructionBlock {
 /// contributions without granting instruction authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextBlock {
+    pub(crate) memory: Option<(crate::capability::memory::MemorySource, usize)>,
     pub key: String,
     pub kind: ContextGroup,
     pub placement: i32,
@@ -91,6 +92,7 @@ impl ContextBlock {
     ) -> Self {
         Self {
             key: key.into(),
+            memory: None,
             kind,
             placement: 0,
             content: content.into(),
@@ -207,6 +209,7 @@ pub(super) enum ProjectionMode<'a> {
 
 #[derive(Default, Clone)]
 pub(super) struct Snapshot {
+    pub(super) messages: crate::capability::MessageProjection,
     pub(super) instructions: Vec<(InstructionAuthority, InstructionBlock)>,
     pub(super) data: Vec<ContextBlock>,
 }

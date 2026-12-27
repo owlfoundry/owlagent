@@ -5,8 +5,8 @@ use owlagent_core::SafeFailure;
 use serde::{Deserialize, Serialize};
 
 use super::chain::{
-    ApprovedCall, ArgumentsDraft, AttemptProjection, Call, HistoryPatch, HookFuture, OutputDraft,
-    RequestView, RunDraft, RunFact, RunView, StepDraft,
+    ApprovedCall, ArgumentsDraft, AttemptProjection, Call, HistoryPatch, HookFuture, HookPhase,
+    OutputCall, OutputHookFuture, RequestView, RunDraft, RunFact, RunView, StepDraft,
 };
 use super::{PostRunParticipant, StateCodec, state::FrozenCodec};
 use crate::{
@@ -209,10 +209,18 @@ pub struct Ordering {
     pub wraps: Vec<CapabilityId>,
     pub wrapped_by: Vec<CapabilityId>,
 }
-impl BoundCapability for () {}
+impl BoundCapability for () {
+    fn wraps(&self, _: HookPhase) -> bool {
+        false
+    }
+}
 pub trait BoundCapability: Send + Sync + 'static {
-    fn toolsets(&self) -> &[Arc<dyn crate::tools::BoundToolset>] {
-        &[]
+    /// Custom implementations may opt out of phases with no wrapper. `Hooks` infers them.
+    fn wraps(&self, _phase: HookPhase) -> bool {
+        true
+    }
+    fn toolsets(self: Arc<Self>) -> Vec<Arc<dyn crate::tools::BoundToolset>> {
+        Vec::new()
     }
     fn tool_layers(&self) -> &[Arc<dyn crate::tools::ToolsetLayer>] {
         &[]
@@ -232,7 +240,7 @@ pub trait BoundCapability: Send + Sync + 'static {
     fn wrap_execute<'a>(&'a self, c: Call<'a, ApprovedCall>) -> HookFuture<'a> {
         c.proceed()
     }
-    fn wrap_output<'a>(&'a self, c: Call<'a, OutputDraft>) -> HookFuture<'a> {
+    fn wrap_output<'a>(&'a self, c: OutputCall<'a>) -> OutputHookFuture<'a> {
         c.proceed()
     }
     fn process_history<'a>(&'a self, _v: RunView<'a>) -> HookFuture<'a, Option<HistoryPatch>> {
@@ -281,42 +289,6 @@ pub trait BoundCapability: Send + Sync + 'static {
     /// collector applies its own authorization and projection limits.
     fn skill_source(&self, _context: AgentContext<'_>) -> Option<Arc<dyn crate::run::SkillSource>> {
         None
-    }
-
-    /// Contribute owned registrations for this step. No sibling inventory is visible here.
-    fn prepare_tools<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<crate::tools::Toolset>, SafeFailure>> {
-        Box::pin(std::future::ready(Ok(Vec::new())))
-    }
-
-    /// Contribute request-local data and trusted guidance under this bound owner's identity.
-    fn prepare_context<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::StepFacts,
-    ) -> BoxFuture<'a, Result<crate::run::ContextContribution, SafeFailure>> {
-        Box::pin(std::future::ready(Ok(
-            crate::run::ContextContribution::default(),
-        )))
-    }
-
-    fn on_step_enter<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn on_step_exit<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        Box::pin(std::future::ready(Ok(())))
     }
 
     fn on_attempt_enter<'a>(

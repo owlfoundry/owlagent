@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use owlagent_storage::{
     StoreError,
@@ -20,10 +19,7 @@ use super::{
         self, Guards, MemoryAccess, MemoryCodec, MemoryResult, MemoryRuntime, safe, store_error,
     },
 };
-use crate::{
-    run::{AgentContext, BindContext, StepFacts},
-    tools::Toolset,
-};
+use crate::{run::BindContext, tools::Toolset};
 
 const VIEW_BYTES: usize = 16 * 1024;
 const WRITE_RETRIES: usize = 3;
@@ -107,6 +103,20 @@ impl Capability for FileMemoryCapability {
     }
 }
 impl crate::capability::BoundCapability for FileMemoryCapability {
+    fn context<'a>(
+        &'a self,
+        view: super::RunView<'a>,
+    ) -> super::HookFuture<'a, crate::run::ContextContribution> {
+        Box::pin(async move {
+            let bound = view.service::<Arc<BoundFiles>>().expect("bound memory");
+            Ok(bound
+                .state
+                .context(&view, super::memory::MemorySource::File, |_| async move {
+                    bound.context().await
+                })
+                .await)
+        })
+    }
     fn checkpoint(
         &self,
         view: crate::capability::RunView<'_>,
@@ -116,18 +126,26 @@ impl crate::capability::BoundCapability for FileMemoryCapability {
             .map(|bound| bound.state.namespace()))
     }
 
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for FileMemoryCapability {
+    fn id(&self) -> &'static str {
+        "FileMemoryCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
-            Ok(vec![
-                context
-                    .scratch::<Arc<BoundFiles>>()
-                    .expect("bound file memory")
-                    .tools(),
-            ])
+            Ok(context
+                .service::<Arc<BoundFiles>>()
+                .expect("bound file memory")
+                .tools())
         })
     }
 }

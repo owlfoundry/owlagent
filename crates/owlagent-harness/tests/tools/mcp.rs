@@ -82,7 +82,7 @@ impl SchemaCompiler for Host {
 impl McpHost for Host {
     fn protocol(&self, _: &str) -> owlagent_harness::mcp::McpProtocol {
         use owlagent_harness::mcp::McpProtocol;
-        if self.mode == "legacy" {
+        if self.mode.starts_with("legacy") {
             McpProtocol::LegacyInitialize {
                 version: "2025-11-25".into(),
             }
@@ -504,7 +504,7 @@ async fn codeact_keeps_mcp_on_the_model_surface_and_calls_only_the_local_child()
 #[tokio::test]
 async fn legacy_initialization_is_explicit_and_optional_sources_only_skip_disconnects() {
     use owlagent_harness::mcp::McpOnError;
-    for mode in ["legacy", "invalid", "offline"] {
+    for mode in ["legacy", "invalid", "bad_json", "oversize", "offline"] {
         let directory = tempfile::tempdir().unwrap();
         let server = subprocess_host(fixture_python(), directory.path(), false, mode);
         let capability = McpCapability::new("fixture", "local")
@@ -538,7 +538,7 @@ async fn legacy_initialization_is_explicit_and_optional_sources_only_skip_discon
                     .to_owned()
             })
             .collect::<Vec<_>>();
-        if mode == "invalid" {
+        if matches!(mode, "invalid" | "bad_json" | "oversize") {
             assert!(matches!(
                 result.outcome.disposition(),
                 RunDisposition::Failed(_)
@@ -568,6 +568,40 @@ async fn legacy_initialization_is_explicit_and_optional_sources_only_skip_discon
             }
         }
     }
+}
+
+#[tokio::test]
+async fn legacy_profile_rejects_modern_elicitation_without_continuing() {
+    use super::{CallDisposition, disposition, reply_group};
+    let directory = tempfile::tempdir().unwrap();
+    let server = subprocess_host(
+        fixture_python(),
+        directory.path(),
+        false,
+        "legacy_elicitation",
+    );
+    let capability = McpCapability::new("fixture", "local").unwrap();
+    let owner = capability.id().clone();
+    let agent = builder().capability(capability).build().unwrap();
+    let provider = model([argument_turn("local_native_tool", &json!({})), text("done")]);
+    let host =
+        TestHost::new(provider).with_execution(Arc::new(super::TestExecution::default()), false);
+    let result = agent
+        .run(input())
+        .host(
+            host.bindings()
+                .0
+                .with_erased_capability_input(owner, McpRunInput(server.clone())),
+        )
+        .await
+        .unwrap();
+    assert!(server.offered.lock().unwrap().is_empty());
+    let wire = fs::read_to_string(directory.path().join("wire.ndjson")).unwrap();
+    assert_eq!(wire.matches("tools/call").count(), 1);
+    assert!(!wire.contains("requestState"));
+    assert!(
+        matches!(disposition(&reply_group(&result, 0)[0]), CallDisposition::Failed(error) if error.code == "mcp_result_invalid")
+    );
 }
 
 #[tokio::test]
@@ -688,8 +722,8 @@ impl Capability for DirectoryLayer {
     }
 }
 impl owlagent_harness::capability::BoundCapability for DirectoryLayer {
-    fn toolsets(&self) -> &[Arc<dyn owlagent_harness::tools::BoundToolset>] {
-        &self.sources
+    fn toolsets(self: Arc<Self>) -> Vec<Arc<dyn owlagent_harness::tools::BoundToolset>> {
+        self.sources.clone()
     }
     fn tool_layers(&self) -> &[Arc<dyn owlagent_harness::tools::ToolsetLayer>] {
         &self.layers

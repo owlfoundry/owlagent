@@ -65,11 +65,14 @@ remote work.
 `McpProtocol::Current` negotiates MCP 2026-07-28 using `server/discover` and per-request profile
 metadata. A Host can instead select `LegacyInitialize` with 2025-11-25, 2025-06-18 or 2025-03-26.
 Verify the exact version and capabilities before `notifications/initialized`. Keep any HTTP session
-identifier on the original binding. Protocol errors never trigger negotiation on a different profile.
+identifier on the original binding. Legacy results cannot start a modern `input_required`
+continuation. Protocol errors never trigger negotiation on a different profile.
 
 `McpOnError::Fail` propagates connection and discovery errors. `Skip` makes a source optional:
 on an availability failure close it and discard the entire catalog. Authority refusal, invalid
 negotiation, malformed catalogs, cancellation, required recovery and failed cleanup still fail.
+A clean peer EOF can signal unavailability. HTTP 401 or 403, a denied redirect, malformed JSON,
+a partial frame and an oversized frame remain failures regardless of content type.
 
 Use the Host-bound server and account identity and verify advertised operations before tool
 discovery. Bound pages, schema size, response bytes and time. Pin the prepared target's
@@ -240,6 +243,8 @@ suspension or the lifetime of a display stream.
 `CodeActCapability` exposes `run_code`, `run_program` or both. The Host supplies a restricted
 `CodeActRuntime`. The sandbox has no ambient filesystem, network, subprocess, environment or
 credential access. It reaches Host services only through its admitted callback catalog.
+A layer's approval requirement applies to both runners even after a low-risk review. Missing or
+denied approval stops the runner before execution.
 
 ### Source and session identity
 
@@ -305,7 +310,8 @@ This enumerates the captured directory, not a way to load new tools. Resolve `(g
 arguments)` against that directory and check the real member's eligibility. Keep grouped
 members behind the proxy and enforce conservative sequential ordering for proxy dispatch.
 [Directory inspection](05-tools-permissions-and-deferred.md#discovery-and-forwarding) uses the
-same redacted definition view as the model batch. Callback pages fit both the configured result
+same redacted definition view as the model batch. Each description, list or discovery callback
+reserves a parent Run tool call before querying. Callback pages fit both the configured result
 limit and the invocation's remaining traffic allowance after argument and reservation charges.
 
 Before each attempt reserve callback count, bytes and concurrency and check the parent tool-call

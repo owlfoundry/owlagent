@@ -1,9 +1,10 @@
 //! Run-local extension scopes. Only the driver polls the protected terminal operation.
 use super::{BoundCapability, CapabilityId, Namespace, Services};
 use crate::{
+    composition::{OutputCandidate, OutputIssue},
     failure,
     run::{
-        RunIdentity, StepFacts,
+        CleanupIssue, RunIdentity, StepFacts,
         bindings::{OwnerResources, interrupted},
     },
 };
@@ -30,7 +31,9 @@ pub enum CapabilityMessage {
 }
 pub type CapabilitySink = dyn Fn(&CapabilityId, CapabilityMessage) + Send + Sync;
 
-pub type HookFuture<'a, T = Completion> = BoxFuture<'a, Result<T, SafeFailure>>;
+pub type HookFuture<'a, T = Completion, E = SafeFailure> = BoxFuture<'a, Result<T, E>>;
+pub type OutputCall<'a> = Call<'a, OutputDraft, Completion, OutputIssue>;
+pub type OutputHookFuture<'a> = HookFuture<'a, Completion, OutputIssue>;
 /// The continuation is linear. Constructing the future alone does not dispatch work.
 /// ```compile_fail
 /// use owlagent_harness::capability::{Next,RunDraft};
@@ -39,19 +42,21 @@ pub type HookFuture<'a, T = Completion> = BoxFuture<'a, Result<T, SafeFailure>>;
 ///     let _ = n.run(draft).await;
 /// }
 /// ```
-pub struct Next<'a, I, O = Completion>(Box<dyn FnOnce(I) -> HookFuture<'a, O> + Send + 'a>);
-impl<'a, I, O> Next<'a, I, O> {
-    pub fn run(self, input: I) -> HookFuture<'a, O> {
+pub struct Next<'a, I, O = Completion, E = SafeFailure>(
+    Box<dyn FnOnce(I) -> HookFuture<'a, O, E> + Send + 'a>,
+);
+impl<'a, I, O, E> Next<'a, I, O, E> {
+    pub fn run(self, input: I) -> HookFuture<'a, O, E> {
         (self.0)(input)
     }
 }
-pub struct Call<'a, I, O = Completion> {
+pub struct Call<'a, I, O = Completion, E = SafeFailure> {
     pub view: RunView<'a>,
     pub input: I,
-    pub next: Next<'a, I, O>,
+    pub next: Next<'a, I, O, E>,
 }
-impl<'a, I, O> Call<'a, I, O> {
-    pub fn proceed(self) -> HookFuture<'a, O> {
+impl<'a, I, O, E> Call<'a, I, O, E> {
+    pub fn proceed(self) -> HookFuture<'a, O, E> {
         self.next.run(self.input)
     }
 }
@@ -75,17 +80,27 @@ pub struct StepDraft {
 }
 #[derive(Clone, Default)]
 pub struct RequestView {
-    pub instructions: Arc<Vec<String>>,
+    pub instructions: Vec<crate::run::InstructionBlock>,
+    pub messages: MessageProjection,
 }
-impl RequestView {
-    pub fn push(&mut self, instruction: impl Into<String>) {
-        Arc::make_mut(&mut self.instructions).push(instruction.into());
-    }
+/// Edits use canonical indices. Prefix omission runs after edits and only affects the wire request.
+#[derive(Clone, Default)]
+pub struct MessageProjection {
+    pub edits: Vec<TextEdit>,
+    pub omit_prefix: usize,
 }
 #[derive(Clone)]
 pub struct AttemptProjection {
-    pub route: owlagent_model::ModelRoute,
-    pub instructions: Vec<String>,
+    pub(crate) profile: owlagent_model::ModelProfile,
+    pub instructions: Vec<crate::run::InstructionBlock>,
+    pub messages: MessageProjection,
+    pub settings: crate::run::ModelSettingsPatch,
+}
+impl AttemptProjection {
+    #[must_use]
+    pub fn profile(&self) -> &owlagent_model::ModelProfile {
+        &self.profile
+    }
 }
 pub struct ArgumentsDraft {
     pub call: CallKey,
@@ -107,6 +122,7 @@ impl ApprovedCall {
     }
 }
 pub struct OutputDraft {
+    pub candidate: Option<OutputCandidate>,
     pub invalid_structured_output: bool,
 }
 #[derive(Clone, Debug)]
@@ -119,6 +135,16 @@ pub enum DriverAction {
 pub enum RunFact {
     StepStarted(StepFacts),
     StepFinished(StepFacts),
+    ToolCall {
+        call: CallKey,
+        name: String,
+        arguments_digest: String,
+    },
+    ToolResult {
+        call: CallKey,
+        disposition: Option<owlagent_core::CallDisposition>,
+        content_digest: String,
+    },
     HistoryReplaced,
     SurfacePrepared(SurfaceView),
 }
@@ -130,11 +156,18 @@ pub struct SurfaceView {
 #[derive(Clone, Default)]
 pub struct HistoryPatch {
     pub edits: Vec<TextEdit>,
+    pub fold: Option<PrefixFold>,
+}
+#[derive(Clone)]
+pub struct PrefixFold {
+    pub message_count: usize,
+    pub summary: String,
 }
 #[derive(Clone)]
 pub struct TextEdit {
     pub message: usize,
     pub part: usize,
+    pub content: usize,
     pub expected: String,
     pub replacement: String,
 }
@@ -146,70 +179,116 @@ pub(crate) struct Outbox {
 pub(crate) struct Layer {
     pub(crate) id: CapabilityId,
     pub(crate) hooks: Arc<dyn BoundCapability>,
+    pub(crate) sources: Vec<Arc<dyn crate::tools::BoundToolset>>,
+    pub(crate) dependencies: Option<Arc<dyn Any + Send + Sync>>,
     pub(crate) services: Arc<Services>,
     pub(crate) requires: Vec<CapabilityId>,
     pub(crate) resources: OwnerResources,
     pub(crate) codec: Option<super::FrozenCodec>,
     pub(crate) outbox: Mutex<Outbox>,
 }
+#[derive(Clone, Debug, Default)]
+pub struct StepSummary {
+    pub step: u32,
+    pub input_source: Option<owlagent_core::InputSource>,
+    pub last_input_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+}
+pub(crate) struct StepSnapshot {
+    pub(crate) history: CanonicalHistory,
+    pub(crate) summary: StepSummary,
+}
 pub(crate) struct Chain {
+    pub(crate) step: Mutex<Arc<StepSnapshot>>,
+    pub(crate) driver_actions: bool,
+    pub(crate) subagents: (bool, bool),
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_release: bool,
     pub(crate) sink: Option<Arc<CapabilitySink>>,
     pub(crate) layers: Vec<Layer>,
+    pub(crate) active: [Vec<usize>; 6],
+    pub(crate) late: Mutex<Vec<CleanupIssue>>,
     pub(crate) identity: RunIdentity,
     pub(crate) cancel: CancellationToken,
     pub(crate) deadline: Option<Instant>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct RunView<'a> {
+    pub(crate) live_overlay: bool,
     layer: &'a Layer,
     chain: &'a Chain,
+    snapshot: Arc<StepSnapshot>,
     history: Option<&'a CanonicalHistory>,
 }
 impl<'a> RunView<'a> {
     #[must_use]
-    pub fn owner(self) -> &'a CapabilityId {
+    pub fn owner(&self) -> &'a CapabilityId {
         &self.layer.id
     }
     #[must_use]
-    pub fn identity(self) -> &'a RunIdentity {
+    pub fn identity(&self) -> &'a RunIdentity {
         &self.chain.identity
     }
     #[must_use]
-    pub fn history(self) -> Option<&'a CanonicalHistory> {
-        self.history
+    pub fn history(&self) -> &CanonicalHistory {
+        self.history.unwrap_or(&self.snapshot.history)
     }
     #[must_use]
-    pub fn is_cancelled(self) -> bool {
+    pub fn summary(&self) -> &StepSummary {
+        &self.snapshot.summary
+    }
+    #[must_use]
+    pub fn service<T: Any>(&self) -> Option<&'a T> {
+        self.layer.services.get()
+    }
+    #[must_use]
+    pub fn deps<T: Any>(&self) -> Option<&'a T> {
+        self.layer.dependencies.as_deref()?.downcast_ref()
+    }
+    #[must_use]
+    pub fn subagent_support(&self) -> (bool, bool) {
+        self.chain.subagents
+    }
+    #[cfg(feature = "mcp")]
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
+        &self.chain.cancel
+    }
+    #[cfg(feature = "mcp")]
+    pub(crate) fn mcp_release(&self) -> bool {
+        self.chain.mcp_release
+    }
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
         self.chain.cancel.is_cancelled()
     }
-    pub async fn cancelled(self) {
+    pub async fn cancelled(&self) {
         self.chain.cancel.cancelled().await;
     }
     #[must_use]
-    pub fn deadline(self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         self.chain.deadline
     }
     #[must_use]
-    pub fn input<T: Any>(self) -> Option<&'a T> {
+    pub fn input<T: Any>(&self) -> Option<&'a T> {
         self.layer.resources.input.as_deref()?.downcast_ref()
     }
     #[must_use]
-    pub fn environment(self) -> Option<&'a crate::environment::Environment> {
+    pub fn environment(&self) -> Option<&'a crate::environment::Environment> {
         self.layer.resources.environment.as_ref()
     }
     #[must_use]
-    pub fn object_store(self) -> Option<&'a dyn owlagent_storage::object::ObjectStore> {
+    pub fn object_store(&self) -> Option<&'a dyn owlagent_storage::object::ObjectStore> {
         self.layer.resources.object_store.as_deref()
     }
     #[must_use]
-    pub fn peer<T: Any>(self, id: &CapabilityId) -> Option<&'a T> {
+    pub fn peer<T: Any>(&self, id: &CapabilityId) -> Option<&'a T> {
         if id != self.owner() && !self.layer.requires.contains(id) {
             return None;
         }
         self.chain.service(id)
     }
-    fn message(self, message: CapabilityMessage) {
-        if self.chain.sink.is_some() {
+    fn message(&self, message: CapabilityMessage) {
+        if self.chain.sink.is_some() || matches!(message, CapabilityMessage::Proposal(_)) {
             self.layer
                 .outbox
                 .lock()
@@ -218,49 +297,74 @@ impl<'a> RunView<'a> {
                 .push(message);
         }
     }
-    pub fn emit(self, event: String) {
+    pub fn emit(&self, event: String) {
         self.message(CapabilityMessage::Event(event));
     }
-    pub fn stage(self, value: Namespace) {
+    pub fn stage(&self, value: Namespace) {
         self.layer
             .outbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .state = Some(value);
     }
-    pub fn propose(self, action: DriverAction) {
+    pub fn propose(&self, action: DriverAction) {
         self.message(CapabilityMessage::Proposal(action));
     }
 }
-type Hook<I> = dyn for<'a> Fn(Call<'a, I>) -> HookFuture<'a> + Send + Sync;
+type Hook<I, E> =
+    dyn for<'a> Fn(Call<'a, I, Completion, E>) -> HookFuture<'a, Completion, E> + Send + Sync;
+
+pub(crate) trait Phase: Send + 'static + Sized {
+    type Error: From<SafeFailure> + Send + 'static;
+    const PHASE: HookPhase;
+    fn dispatch<'a>(
+        hooks: &'a dyn BoundCapability,
+        call: Call<'a, Self, Completion, Self::Error>,
+    ) -> HookFuture<'a, Completion, Self::Error>;
+    fn failure(error: Self::Error) -> SafeFailure;
+}
+
 macro_rules! hooks {
-    ($($name:ident: $ty:ty),+ $(,)?) => {
+    ($($name:ident: $ty:ident => $variant:ident, $error:ty, $failure:expr);+ $(;)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum HookPhase { $($variant),+ }
+
+        impl HookPhase {
+            pub(crate) const ALL: [Self; 6] = [$(Self::$variant),+];
+        }
+        $(impl Phase for $ty {
+            type Error = $error;
+            const PHASE: HookPhase = HookPhase::$variant;
+            fn dispatch<'a>(hooks: &'a dyn BoundCapability, call: Call<'a, Self, Completion, $error>) -> HookFuture<'a, Completion, $error> {
+                hooks.$name(call)
+            }
+            fn failure(error: $error) -> SafeFailure { ($failure)(error) }
+        })+
+
         #[derive(Default)]
         pub struct Hooks {
-            $($name: Option<Box<Hook<$ty>>>),+
+            $($name: Option<Box<Hook<$ty, $error>>>),+
         }
-
         impl Hooks {
             #[must_use]
-            pub fn new() -> Self {
-                Self::default()
-            }
-
+            pub fn new() -> Self { Self::default() }
             $(
                 #[must_use]
                 pub fn $name(
                     mut self,
-                    hook: impl for<'a> Fn(Call<'a, $ty>) -> HookFuture<'a> + Send + Sync + 'static,
+                    hook: impl for<'a> Fn(Call<'a, $ty, Completion, $error>) -> HookFuture<'a, Completion, $error> + Send + Sync + 'static,
                 ) -> Self {
                     self.$name = Some(Box::new(hook));
                     self
                 }
             )+
         }
-
         impl BoundCapability for Hooks {
+            fn wraps(&self, phase: HookPhase) -> bool {
+                match phase { $(HookPhase::$variant => self.$name.is_some()),+ }
+            }
             $(
-                fn $name<'a>(&'a self, call: Call<'a, $ty>) -> HookFuture<'a> {
+                fn $name<'a>(&'a self, call: Call<'a, $ty, Completion, $error>) -> HookFuture<'a, Completion, $error> {
                     match &self.$name {
                         Some(hook) => hook(call),
                         None => call.proceed(),
@@ -271,14 +375,13 @@ macro_rules! hooks {
     };
 }
 hooks!(
-    wrap_run: RunDraft,
-    wrap_step: StepDraft,
-    wrap_model: RequestView,
-    wrap_validate: ArgumentsDraft,
-    wrap_execute: ApprovedCall,
-    wrap_output: OutputDraft,
+    wrap_run: RunDraft => Run, SafeFailure, std::convert::identity;
+    wrap_step: StepDraft => Step, SafeFailure, std::convert::identity;
+    wrap_model: RequestView => Model, SafeFailure, std::convert::identity;
+    wrap_validate: ArgumentsDraft => Validate, SafeFailure, std::convert::identity;
+    wrap_execute: ApprovedCall => Execute, SafeFailure, std::convert::identity;
+    wrap_output: OutputDraft => Output, OutputIssue, OutputIssue::into_failure;
 );
-type Dispatch<I> = for<'a> fn(&'a dyn BoundCapability, Call<'a, I>) -> HookFuture<'a>;
 fn broken() -> SafeFailure {
     failure(
         ErrorKind::CapabilityOrLifecycle,
@@ -297,35 +400,65 @@ impl Chain {
     pub(crate) fn snapshot(
         &self,
         current: &super::CapabilityState,
-    ) -> Result<super::CapabilityState, SafeFailure> {
+    ) -> Result<super::CapabilityState, Box<CleanupIssue>> {
         let mut staged = current.clone();
         for layer in &self.layers {
+            let issue = |failure| {
+                Box::new(CleanupIssue {
+                    owner: layer.id.clone(),
+                    failure,
+                    required: true,
+                })
+            };
             let proposed = layer
                 .hooks
-                .checkpoint(self.view(layer, None))?
+                .checkpoint(self.view(layer, None))
+                .map_err(issue)?
                 .or_else(|| layer.outbox.lock().expect("outbox").state.clone());
             if let Some(value) = proposed {
                 let codec = layer.codec.as_ref().ok_or_else(|| {
-                    failure(
+                    issue(failure(
                         ErrorKind::StateOrIntegrity,
                         "state_codec_missing",
                         "A staged namespace requires a codec.",
-                    )
+                    ))
                 })?;
-                staged.write_checked(&layer.id, codec, value, || Ok(()))?;
+                staged
+                    .write_checked(&layer.id, codec, value, || Ok(()))
+                    .map_err(issue)?;
             }
         }
         Ok(staged)
     }
-    pub(crate) fn drain(&self) {
+
+    pub(crate) fn commit(
+        &self,
+        state: &mut super::CapabilityState,
+    ) -> Result<(), Box<CleanupIssue>> {
+        *state = self.snapshot(state)?;
         for layer in &self.layers {
-            let outbox = std::mem::take(&mut *layer.outbox.lock().expect("outbox"));
-            if let Some(sink) = &self.sink {
-                for message in outbox.messages {
-                    sink(&layer.id, message);
+            layer.outbox.lock().expect("outbox").state = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain_messages(&self, issues: &mut Vec<CleanupIssue>) -> Vec<DriverAction> {
+        let mut actions = Vec::new();
+        issues.append(&mut self.late.lock().expect("hook failures"));
+        for layer in &self.layers {
+            let messages = std::mem::take(&mut layer.outbox.lock().expect("outbox").messages);
+            for message in messages {
+                if let Some(sink) = &self.sink {
+                    sink(&layer.id, message.clone());
+                }
+                if self.driver_actions
+                    && let CapabilityMessage::Proposal(action) = message
+                {
+                    actions.push(action);
                 }
             }
         }
+        actions
     }
     pub(crate) async fn guard<T>(&self, future: HookFuture<'_, T>) -> Result<T, SafeFailure> {
         tokio::select! {
@@ -348,8 +481,10 @@ impl Chain {
         history: Option<&'a CanonicalHistory>,
     ) -> RunView<'a> {
         RunView {
+            live_overlay: false,
             layer,
             chain: self,
+            snapshot: self.step.lock().expect("step snapshot").clone(),
             history,
         }
     }
@@ -366,71 +501,84 @@ impl Chain {
             target: target.to_owned(),
             arguments: arguments.clone(),
         };
-        self.around(
-            draft,
-            |h, c| h.wrap_validate(c),
-            |draft| async move {
-                if gated && draft.arguments != arguments {
-                    return Err(failure(
-                        ErrorKind::ToolOrExecution,
-                        "definition_gate_override_denied",
-                        "A gated call cannot change its arguments.",
-                    ));
-                }
-                terminal(draft.arguments).await
-            },
-        )
+        self.around(draft, |draft| async move {
+            if gated && draft.arguments != arguments {
+                return Err(failure(
+                    ErrorKind::ToolOrExecution,
+                    "definition_gate_override_denied",
+                    "A gated call cannot change its arguments.",
+                ));
+            }
+            terminal(draft.arguments).await
+        })
         .await
     }
 
-    pub(crate) async fn around<
-        I: Send + 'static,
-        T,
-        E: From<SafeFailure>,
-        F: Future<Output = Result<T, E>>,
-    >(
+    pub(crate) async fn around<I, T, E, F>(
         &self,
         input: I,
-        dispatch: Dispatch<I>,
         terminal: impl FnOnce(I) -> F,
-    ) -> Result<T, E> {
-        if self.layers.is_empty() {
+    ) -> Result<T, E>
+    where
+        I: Phase,
+        E: From<I::Error>,
+        F: Future<Output = Result<T, E>>,
+    {
+        let active = &self.active[I::PHASE as usize];
+        if active.is_empty() {
             return Box::pin(terminal(input)).await;
         }
-        let (send, recv) = oneshot::channel();
+        let (send, mut recv) = oneshot::channel();
         let (done, wait) = oneshot::channel();
-        let mut next = Next(Box::new(move |i| {
+        let origin = std::sync::OnceLock::new();
+        let mut next: Next<'_, I, Completion, I::Error> = Next(Box::new(move |i| {
             Box::pin(async move {
                 send.send(i).map_err(|_| broken())?;
-                wait.await.map_err(|_| broken())
+                wait.await.map_err(|_| broken().into())
             })
         }));
-        for layer in self.layers.iter().rev() {
+        for &index in active.iter().rev() {
+            let layer = &self.layers[index];
             let view = self.view(layer, None);
+            let origin = &origin;
             next = Next(Box::new(move |input| {
-                dispatch(&*layer.hooks, Call { view, input, next })
+                Box::pin(async move {
+                    I::dispatch(&*layer.hooks, Call { view, input, next })
+                        .await
+                        .inspect_err(|_| {
+                            origin.get_or_init(|| layer.id.clone());
+                        })
+                })
             }));
         }
-        // A timeout/drop in a wrapper can only release the response receiver. The terminal
-        // runs on this future, with the driver's own cancellation and settlement protocol.
+        // Distinguish an interrupted waiter from a returned hook error. Only the driver
+        // polls the terminal, even if a wrapper drops its continuation after handoff.
         let observe = async {
             tokio::select! {
                 biased;
                 error = interrupted(&self.cancel, self.deadline) => Err(error),
-                result = AssertUnwindSafe(async move { next.run(input).await }).catch_unwind() => result.map_err(|_| broken())?,
+                result = AssertUnwindSafe(async move { next.run(input).await }).catch_unwind() => Ok(result.unwrap_or_else(|_| Err(broken().into()))),
             }
         };
         let mut observe = std::pin::pin!(observe);
-        let mut recv = recv;
-        // Complete synchronous scopes in one poll. Yielding between admission and its
-        // receipt lets a sibling's cancellation overtake an already answered call.
         let (input, early) = tokio::select! {
             biased;
             result = &mut observe => (recv.try_recv().ok(), Some(result)),
             request = &mut recv => (request.ok(), None),
         };
         let Some(input) = input else {
-            return Err(early.and_then(Result::err).unwrap_or_else(broken).into());
+            // Dropping Next is not a result. The wrapper may still be deciding, or the
+            // cancellation it just requested may not have been polled yet.
+            let outcome = match early {
+                Some(result) => result,
+                None => observe.await,
+            };
+            let error = match outcome {
+                Ok(Err(error)) => error,
+                Err(error) => error.into(),
+                Ok(Ok(_)) => broken().into(),
+            };
+            return Err(error.into());
         };
         let mut terminal = Box::pin(terminal(input));
         if early.is_some() {
@@ -439,10 +587,18 @@ impl Chain {
         tokio::select! {
             biased;
             result = &mut terminal => {
-                let _ = done.send(Completion { succeeded: result.is_ok() });
-                // Post-dispatch hooks are observers. Neither a late error nor a timeout
-                // can revoke a completed admission or turn a receipt into a skipped call.
-                let _ = observe.await;
+                if done.send(Completion { succeeded: result.is_ok() }).is_ok()
+                    && let Ok(Err(error)) = observe.await
+                {
+                    if matches!(I::PHASE, HookPhase::Validate | HookPhase::Output) {
+                        return Err(error.into());
+                    }
+                    self.late.lock().expect("hook failures").push(CleanupIssue {
+                        owner: origin.get().unwrap_or(&self.layers[active[0]].id).clone(),
+                        failure: I::failure(error),
+                        required: true,
+                    });
+                }
                 result
             },
             _ = &mut observe => terminal.await,

@@ -283,8 +283,8 @@ async fn dynamic_local_adapter_requires_both_owner_and_original_tool_name() {
         }
     }
     impl BoundCapability for Catalog {
-        fn toolsets(&self) -> &[Arc<dyn BoundToolset>] {
-            &self.1
+        fn toolsets(self: Arc<Self>) -> Vec<Arc<dyn BoundToolset>> {
+            self.1.to_vec()
         }
     }
 

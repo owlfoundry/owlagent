@@ -14,7 +14,7 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 use crate::{
     capability::{Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
-    run::{AgentContext, ContextBlock, ContextContribution, ContextRetention, StepFacts},
+    run::{ContextBlock, ContextContribution, ContextRetention},
     tools::{
         EffectTarget, OrderingPolicy, Tool, ToolDeclaration, ToolSource, Toolset,
         registration::ToolResult,
@@ -98,41 +98,17 @@ impl Capability for EnvironmentCapability {
     }
 }
 impl crate::capability::BoundCapability for EnvironmentCapability {
-    fn prepare_tools<'a>(
-        &'a self,
-        context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, std::result::Result<Vec<Toolset>, SafeFailure>> {
-        Box::pin(async move {
-            let Some(environment) = context.environment() else {
-                return Ok(Vec::new());
-            };
-            let actions = environment.visible_actions();
-            let has = |action| actions.contains(&action);
-            let tools = Action::ALL
-                .iter()
-                .copied()
-                .filter(|action| !action.is_computer())
-                .filter(|action| match action {
-                    Action::CopySource => false,
-                    Action::CopyDestination => has(Action::CopySource) && has(*action),
-                    _ => has(*action),
-                })
-                .map(|action| self.register(action))
-                .collect::<Vec<_>>();
-            Ok(if tools.is_empty() {
-                Vec::new()
-            } else {
-                vec![tools.into_iter().collect()]
-            })
-        })
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
     }
 
-    fn prepare_context<'a>(
+    fn context<'a>(
         &'a self,
-        context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, std::result::Result<ContextContribution, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, ContextContribution> {
         Box::pin(async move {
             let Some(environment) = context.environment() else {
                 return Ok(ContextContribution::default());
@@ -154,6 +130,35 @@ impl crate::capability::BoundCapability for EnvironmentCapability {
                 data,
                 ..ContextContribution::default()
             })
+        })
+    }
+}
+impl crate::tools::BoundToolset for EnvironmentCapability {
+    fn id(&self) -> &'static str {
+        "EnvironmentCapability"
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
+        Box::pin(async move {
+            let Some(environment) = context.environment() else {
+                return Ok(Toolset::default());
+            };
+            let actions = environment.visible_actions();
+            let has = |action| actions.contains(&action);
+            let tools = Action::ALL
+                .iter()
+                .copied()
+                .filter(|action| !action.is_computer())
+                .filter(|action| match action {
+                    Action::CopySource => false,
+                    Action::CopyDestination => has(Action::CopySource) && has(*action),
+                    _ => has(*action),
+                })
+                .map(|action| self.register(action))
+                .collect::<Vec<_>>();
+            Ok(tools.into_iter().collect())
         })
     }
 }

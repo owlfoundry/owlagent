@@ -39,6 +39,7 @@ pub(crate) struct LocalTools {
 pub struct EmbeddedHost<'a> {
     model: ModelBinding<'a>,
     workspace: Option<MountCatalog>,
+    driver_actions: bool,
     pricing: Option<Arc<dyn CostCatalog>>,
     cancellation: CancellationToken,
     local: HashSet<(crate::capability::CapabilityId, String)>,
@@ -49,6 +50,7 @@ impl<'a> EmbeddedHost<'a> {
         Self {
             model,
             workspace: None,
+            driver_actions: true,
             local: HashSet::new(),
             pricing: None,
             cancellation: CancellationToken::new(),
@@ -77,6 +79,11 @@ impl<'a> EmbeddedHost<'a> {
         self
     }
 
+    pub fn with_driver_actions(mut self, enabled: bool) -> Self {
+        self.driver_actions = enabled;
+        self
+    }
+
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = cancellation;
         self
@@ -98,7 +105,10 @@ impl<'a> EmbeddedHost<'a> {
         let authority: Arc<RunAuthority> = Arc::new(move |caller, use_| {
             caller == &scope
                 && match use_ {
-                    RunUse::EnterRun | RunUse::Model(_) | RunUse::RequestContext => true,
+                    RunUse::EnterRun
+                    | RunUse::Model(_)
+                    | RunUse::RequestContext
+                    | RunUse::ApplyCompaction(_) => true,
                     RunUse::Effect {
                         target,
                         method,
@@ -124,6 +134,7 @@ impl<'a> EmbeddedHost<'a> {
             claims: Arc::default(),
         };
         let mut bindings = RunBindings::new(identity, self.model, authority, self.cancellation)
+            .with_driver_actions(self.driver_actions)
             .with_execution_guards(Arc::new(ordering), Arc::new(gate))
             .restrict_host_limits(&RunLimits {
                 private_network_access: Some(PrivateNetworkAccess::Deny),

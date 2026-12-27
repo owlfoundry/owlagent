@@ -153,6 +153,7 @@ pub struct RunBindings<'a> {
     pub(crate) authority: Arc<RunAuthority>,
     pub(crate) model: ModelBinding<'a>,
     pub(crate) fallbacks: Vec<ModelBinding<'a>>,
+    pub(crate) driver_actions: bool,
     pub(crate) capability_sink: Option<Arc<crate::capability::CapabilitySink>>,
     pub(crate) native_allowed: std::collections::BTreeSet<String>,
     pub(crate) media_projection: Option<Arc<MediaProjection>>,
@@ -243,6 +244,7 @@ impl<'a> RunBindings<'a> {
             model_recovery: None,
             fallbacks: Vec::new(),
             native_allowed: std::collections::BTreeSet::default(),
+            driver_actions: true,
             capability_sink: None,
             reporters: Reporters::default(),
             checkpoint: BoundaryBindings::default(),
@@ -543,8 +545,14 @@ impl<'a> RunBindings<'a> {
         self.fallbacks.push(model);
         self
     }
-    /// Receive owner-attributed events and proposals at driver boundaries. The Host decides
-    /// whether to act on proposals through its ordinary control plane.
+    /// Enable built-in between-step nudges and compaction (enabled by default).
+    #[must_use]
+    pub fn with_driver_actions(mut self, enabled: bool) -> Self {
+        self.driver_actions = enabled;
+        self
+    }
+
+    /// Receive proposals and events even when built-in actions are disabled.
     #[must_use]
     pub fn with_capability_sink(mut self, sink: Arc<crate::capability::CapabilitySink>) -> Self {
         self.capability_sink = Some(sink);

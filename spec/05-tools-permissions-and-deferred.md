@@ -58,7 +58,8 @@ Current grants or a disconnect can still stop dispatch. Prepare a new surface fo
 
 Static registrations, `BoundToolset` contributions and local MCP catalogs share one `Inventory`.
 Each `TargetHandle` addresses a retained registration in this preparation only. A layer can filter,
-prefix, rename, set metadata, add a return schema, restrict visibility or require approval. These
+prefix, rename, set metadata, group tools, select deferred loading, add a return schema, restrict
+visibility or require approval. Removing a target invalidates its handle for later layers. These
 operations preserve the original owner, canonical identity and handler. `ToolAdapter` validates
 owned arguments into an invocation that the driver dispatches behind the same effect gate as a
 typed function. The Host supplies transport leases. `EmbeddedHost::allow_local` authorizes a dynamic
@@ -278,6 +279,12 @@ A default, coercion, alias resolution, or rewrite that changes the target, comma
 object selection, or other reviewed meaning cannot inherit approval for the earlier value.
 A semantic no-op can retain its evidence. A changed proposal receives a new decision or denial.
 The final coverage check uses the validated values without invoking a transforming validator twice.
+
+Freeze the original model arguments and the proposal produced by `wrap_validate` separately.
+Resume matches the original call and route, then rechecks the frozen proposal under current
+policy without repeating a stateful transformation. A new authorized override passes through
+`wrap_validate` before local validation; the claim preserves the transformed override. A definition
+gate rejects overrides and argument changes.
 
 An override requires current policy checks even when attached to a positive decision.
 When review depends on a value available only after conversion, the front gate reserves that decision

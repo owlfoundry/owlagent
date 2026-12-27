@@ -27,7 +27,7 @@ use owlagent_harness::{
     run::{
         AgentContext, AttemptFacts, BindContext, BudgetLimits, HostConfiguration,
         ModelRequestFacts, ModelResponseFacts, RunDisposition, RunLimits, RunObservation,
-        RunOverrides, StepFacts,
+        RunOverrides,
     },
     testing::{CutFault, TestHost, TestReporting},
 };
@@ -373,8 +373,17 @@ impl owlagent_harness::capability::BoundCapability for Lifecycle {
         Box::pin(std::future::ready(self.note("run_enter")))
     }
     hook!(on_run_exit, RunDisposition, "run_exit");
-    hook!(on_step_enter, StepFacts, "step_enter");
-    hook!(on_step_exit, StepFacts, "step_exit");
+    fn wrap_step<'a>(
+        &'a self,
+        c: owlagent_harness::capability::Call<'a, owlagent_harness::capability::StepDraft>,
+    ) -> owlagent_harness::capability::HookFuture<'a> {
+        Box::pin(async move {
+            self.note("step_enter")?;
+            let result = c.proceed().await;
+            self.note("step_exit")?;
+            result
+        })
+    }
     hook!(on_attempt_enter, AttemptFacts, "attempt_enter");
     hook!(on_attempt_exit, AttemptFacts, "attempt_exit");
     hook!(on_model_request, ModelRequestFacts, "request");
@@ -1713,13 +1722,15 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
                 ErrorKind::CapabilityOrLifecycle,
             ))))
         }
-        fn on_step_exit<'a>(
+        fn wrap_step<'a>(
             &'a self,
-            _: AgentContext<'a>,
-            _: &'a StepFacts,
-        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-            self.host.cancel();
-            Box::pin(std::future::ready(Ok(())))
+            c: owlagent_harness::capability::Call<'a, owlagent_harness::capability::StepDraft>,
+        ) -> owlagent_harness::capability::HookFuture<'a> {
+            Box::pin(async move {
+                let result = c.proceed().await;
+                self.host.cancel();
+                result
+            })
         }
     }
     let host = TestHost::new(Arc::new(TestModel::new()));

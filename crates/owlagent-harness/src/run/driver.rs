@@ -31,7 +31,8 @@ use super::{
     stream::{Finished, Launch},
 };
 use crate::capability::{
-    AttemptProjection, OutputDraft, RequestView, RunDraft, RunFact, StepDraft,
+    AttemptProjection, DriverAction, MessageProjection, OutputDraft, RequestView, RunDraft,
+    RunFact, StepDraft, TextEdit,
 };
 use crate::{
     capability::{CapabilityId, CapabilityState},
@@ -89,6 +90,7 @@ pub(super) struct RunDriver {
     pub(super) primary_work: PrimaryWork,
     pub(super) unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pub(super) step_ordinal: u32,
+    last_input_tokens: Option<u64>,
     pub(super) next_reason: NewGenerationReason,
     pub(super) tool_calls: u64,
     pub(super) tool_corrections: BTreeMap<String, u32>,
@@ -185,6 +187,7 @@ impl RunDriver {
             primary_work: PrimaryWork::default(),
             unresolved_primary: None,
             step_ordinal: 0,
+            last_input_tokens: None,
             next_reason: NewGenerationReason::Primary,
             tool_corrections: BTreeMap::new(),
             tool_calls: 0,
@@ -320,13 +323,18 @@ impl RunDriver {
         if let Some(key) = self.memory_input.take() {
             self.memory.seed(&key);
         }
+        self.snapshot_step(entered.live());
         let preflight = self.preflight(entered.live());
         #[cfg(feature = "otel")]
         drop(preparation);
         if let Err(error) = preflight {
+            self.commit_exit_state(&mut entered);
             return (
                 entered
-                    .exit_with(self.disposition(Some(&error)), Vec::new())
+                    .exit_with(
+                        self.disposition(Some(&error)),
+                        std::mem::take(&mut self.issues),
+                    )
                     .await,
                 None,
             );
@@ -358,7 +366,7 @@ impl RunDriver {
         let disposition = self.disposition(result.as_ref().err());
         let output = result.ok().flatten();
         let required = live.configuration.requires_usage_reporting();
-        live.chain.drain();
+        let state_valid = self.commit_exit_state(&mut entered);
         let mut outcome = entered
             .exit_with(disposition, std::mem::take(&mut self.issues))
             .await;
@@ -377,7 +385,7 @@ impl RunDriver {
             self.report_usage(&live, required, true).await;
             outcome.add_cleanup(std::mem::take(&mut self.issues));
         }
-        if !self.boundary.blocked {
+        if state_valid && !self.boundary.blocked {
             let frontier = Frontier::Terminal {
                 disposition: outcome.disposition().clone(),
                 cleanup: outcome.cleanup_issues().to_vec(),
@@ -396,6 +404,43 @@ impl RunDriver {
         (outcome, output)
     }
 
+    fn commit_exit_state(&mut self, entered: &mut EnteredRun) -> bool {
+        let result = entered.commit_state();
+        entered.live().chain.drain_messages(&mut self.issues);
+        if let Err(issue) = result {
+            if !self.issues.contains(&issue) {
+                self.issues.push(*issue);
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn snapshot_step(&self, live: &LiveRun) {
+        if live.chain.layers.is_empty() {
+            return;
+        }
+        let input_source = self.history.messages.iter().rev().find_map(|message| {
+            let Message::Request(request) = message else {
+                return None;
+            };
+            request.parts.iter().rev().find_map(|part| match part {
+                RequestPart::UserInput { input, .. } => Some(input.source.clone()),
+                _ => None,
+            })
+        });
+        *live.chain.step.lock().expect("step snapshot") =
+            Arc::new(crate::capability::chain::StepSnapshot {
+                history: self.history.clone(),
+                summary: crate::capability::StepSummary {
+                    step: self.step_ordinal,
+                    input_source,
+                    last_input_tokens: self.last_input_tokens,
+                    context_window: live.model.profile.capabilities.context_limit,
+                },
+            });
+    }
+
     async fn drive_steps(
         &mut self,
         entered: &mut EnteredRun,
@@ -405,17 +450,9 @@ impl RunDriver {
             return self.live_steps(entered, start).await;
         }
         let chain = entered.live().chain.clone();
-        let result = chain
-            .around(
-                RunDraft { _sealed: () },
-                |h, c| h.wrap_run(c),
-                |_| Box::pin(self.steps(entered)),
-            )
-            .await;
-        if result.is_ok() {
-            entered.flush_state()?;
-        }
-        result
+        chain
+            .around(RunDraft { _sealed: () }, |_| Box::pin(self.steps(entered)))
+            .await
     }
 
     async fn start_fresh(
@@ -696,7 +733,9 @@ impl RunDriver {
         let capabilities = if matches!(frontier, Frontier::Terminal { .. }) {
             capabilities.clone()
         } else {
-            live.chain.snapshot(capabilities)?
+            live.chain
+                .snapshot(capabilities)
+                .map_err(|issue| issue.failure)?
         };
         let history = if matches!(frontier, Frontier::Terminal { .. }) {
             // The terminal cut keeps the full private history. The only remaining reader
@@ -793,6 +832,12 @@ impl RunDriver {
                 reason: self.next_reason,
                 disposition: None,
             };
+            if self.deferred_restore.is_none() && self.pending_native.is_none() {
+                let mut inputs = input_parts(self.steering.take_between_steps());
+                super::media::capture_inputs(run.live(), &mut inputs).await;
+                self.append_inputs(inputs);
+            }
+            self.snapshot_step(run.live());
             let observed_step = self.started;
             if observed_step {
                 self.emit(
@@ -807,28 +852,16 @@ impl RunDriver {
                 .chain
                 .observe(&RunFact::StepStarted(step.clone()))
                 .await?;
-            let mut entered = 0;
             let issue_base = self.issues.len();
-            let result = match run.hooks(Entry::Step(&step), Some(&mut entered)).await {
-                Ok(()) => {
-                    let chain = run.live().chain.clone();
-                    let result = chain
-                        .around(
-                            StepDraft {
-                                facts: step.clone(),
-                            },
-                            |h, c| h.wrap_step(c),
-                            |_| Box::pin(self.step(run, &step)),
-                        )
-                        .await;
-                    if result.is_ok() {
-                        run.flush_state().map_err(StepFailure::Run).and(result)
-                    } else {
-                        result
-                    }
-                }
-                Err(error) => Err(StepFailure::Run(error)),
-            };
+            let chain = run.live().chain.clone();
+            let result = chain
+                .around(
+                    StepDraft {
+                        facts: step.clone(),
+                    },
+                    |_| Box::pin(self.step(run, &step)),
+                )
+                .await;
             if matches!(
                 &result,
                 Err(StepFailure::Run(_)) | Ok(StepEnd::Completed(_) | StepEnd::Suspended)
@@ -837,8 +870,6 @@ impl RunDriver {
             }
             step.disposition =
                 Some(self.disposition(result.as_ref().err().map(StepFailure::failure)));
-            run.unwind(Exit::Step(&step), entered, &mut self.issues)
-                .await;
             if observed_step {
                 self.emit(
                     RunObservation::StepFinished {
@@ -854,6 +885,12 @@ impl RunDriver {
                     .observe(&RunFact::StepFinished(step.clone()))
                     .await?;
             }
+            if let Err(issue) = run.commit_state() {
+                let failure = issue.failure.clone();
+                self.issues.push(*issue);
+                return Err(failure);
+            }
+            let actions = run.live().chain.drain_messages(&mut self.issues);
             let reason = match result {
                 Err(StepFailure::Run(error)) => return Err(error),
                 Err(StepFailure::Model(failed)) => {
@@ -913,6 +950,7 @@ impl RunDriver {
                 .step_ordinal
                 .checked_add(1)
                 .ok_or_else(|| state_failure("step_ordinal_exhausted"))?;
+            self.apply_actions(run, actions).await?;
             self.next_reason = reason;
             self.reporting.resume();
             if reason == NewGenerationReason::OutputRetry {
@@ -930,6 +968,44 @@ impl RunDriver {
         }
     }
 
+    async fn apply_actions(
+        &mut self,
+        run: &mut EnteredRun,
+        actions: Vec<DriverAction>,
+    ) -> Result<(), SafeFailure> {
+        if actions.is_empty() || self.continuation.is_some() || self.history_evidence.is_some() {
+            return Ok(());
+        }
+        if actions
+            .iter()
+            .any(|action| matches!(action, DriverAction::RequestCompaction))
+        {
+            let timeout = run
+                .live()
+                .compaction
+                .as_ref()
+                .and_then(|c| c.summary_timeout);
+            self.compact(run, timeout, None).await?;
+        }
+        self.append_inputs(
+            actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    DriverAction::Nudge(text) if !text.trim().is_empty() => {
+                        Some(RequestPart::RetryPrompt {
+                            call: None,
+                            source: RetryPromptSource::Policy,
+                            content: vec![Content::Text(text)],
+                            annotations: BTreeMap::new(),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect(),
+        );
+        Ok(())
+    }
+
     async fn step(
         &mut self,
         run: &mut EnteredRun,
@@ -943,19 +1019,14 @@ impl RunDriver {
         if let Some(pending) = self.pending_native.clone() {
             return Box::pin(self.resume_native_response(run, step, pending)).await;
         }
-        let mut inputs = input_parts(self.steering.take_between_steps());
-        super::media::capture_inputs(run.live(), &mut inputs).await;
-        self.append_inputs(inputs);
         let chain = run.live().chain.clone();
         if self.continuation.is_none() {
             self.process_history(run).await?;
         }
         let (surface, requirement, accepted, issue_base) = chain
-            .around(
-                RequestView::default(),
-                |h, c| h.wrap_model(c),
-                |request| Box::pin(self.model_step(run, step, request)),
-            )
+            .around(RequestView::default(), |request| {
+                Box::pin(self.model_step(run, step, request))
+            })
             .await?;
         self.finish_step(run, &surface, &requirement, accepted, issue_base)
             .await
@@ -963,6 +1034,7 @@ impl RunDriver {
     async fn process_history(&mut self, run: &mut EnteredRun) -> Result<(), SafeFailure> {
         let live = run.live();
         let mut staged = None;
+        let mut fold = None;
         for layer in &live.chain.layers {
             let view = live
                 .chain
@@ -971,22 +1043,11 @@ impl RunDriver {
                 continue;
             };
             let next = staged.get_or_insert_with(|| self.history.clone());
-            for edit in patch.edits {
-                let invalid = || state_failure("invalid_history_patch");
-                let Some(Message::Request(request)) = next.messages.get_mut(edit.message) else {
-                    return Err(invalid());
-                };
-                let Some(RequestPart::UserInput { content, .. }) = request.parts.get_mut(edit.part)
-                else {
-                    return Err(invalid());
-                };
-                let [Content::Text(text)] = content.as_mut_slice() else {
-                    return Err(invalid());
-                };
-                if *text != edit.expected {
-                    return Err(invalid());
-                }
-                *text = edit.replacement;
+            edit_text(next, &patch.edits)?;
+            if let Some(prefix) = patch.fold
+                && fold.replace(prefix).is_some()
+            {
+                return Err(state_failure("conflicting_history_folds"));
             }
         }
         if let Some(next) = staged {
@@ -999,7 +1060,14 @@ impl RunDriver {
             .map_err(|_| state_failure("invalid_history_patch"))?;
             // Validate every owner namespace before publishing the edited history.
             run.flush_state()?;
-            self.history = next;
+            let original = std::mem::replace(&mut self.history, next);
+            if let Some(prefix) = fold
+                && let Err(error) = self.fold_prefix(run, prefix).await
+            {
+                self.history = original;
+                return Err(error);
+            }
+            self.snapshot_step(run.live());
             run.live().chain.observe(&RunFact::HistoryReplaced).await?;
         }
         Ok(())
@@ -1381,23 +1449,27 @@ impl RunDriver {
             .limits()
             .budget
             .exhausted(&self.recovery.lock().totals());
-        live.chain.around(OutputDraft{invalid_structured_output},|h,c|h.wrap_output(c),|_|async {
-        if invalid_structured_output {
-            return Err(StepFailure::from(OutputIssue::validation(output::malformed_native_json())));
+        let candidate = if invalid_structured_output {
+            None
+        } else {
+            output::candidate(requirement, parts).map_err(OutputIssue::validation)?
+        };
+        let output = &self.definition.0.output;
+        let result = live.chain.around(OutputDraft { candidate, invalid_structured_output }, |draft| async move {
+            if invalid_structured_output {
+                return Err(OutputIssue::validation(output::malformed_native_json()));
+            }
+            tokio::select! {
+                biased;
+                error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(OutputIssue::Fatal(error)),
+                result = output.accept(draft.candidate) => result,
+            }
+        }).await?;
+        if self.steering.close_or_continue(may_continue) {
+            Ok(StepEnd::Continue(NewGenerationReason::Primary))
+        } else {
+            Ok(StepEnd::Completed(Some(result)))
         }
-        let candidate = output::candidate(requirement, parts).map_err(OutputIssue::validation)?;
-        tokio::select! {
-            biased;
-            error = interrupted(&self.cancellation, self.deadline) => Err(StepFailure::Run(error)),
-            result = self.definition.0.output.accept(candidate) => {
-                if result.is_ok() && self.steering.close_or_continue(may_continue) {
-                    Ok(StepEnd::Continue(NewGenerationReason::Primary))
-                } else {
-                    result.map(|value| StepEnd::Completed(Some(value))).map_err(StepFailure::from)
-                }
-            },
-        }
-}).await
     }
 
     async fn protect_request(
@@ -1523,8 +1595,8 @@ impl RunDriver {
                     run.switch_route(&route)?;
                     let live = run.live();
                     let mut snapshot = baseline.snapshot.clone();
-                    baseline.project(live, &mut snapshot).await?;
                     let mut options = baseline.options.clone();
+                    baseline.project(live, &mut snapshot, &mut options).await?;
                     options.requested_id = live.model.selector.id.clone();
                     projection = self
                         .render_media(live, &snapshot, options, baseline.fallback.as_ref(), None)
@@ -1552,6 +1624,7 @@ impl RunDriver {
             self.steering.commit_attempt(&binding.attempt, true);
             return Ok(end);
         };
+        self.last_input_tokens = candidate.usage.counts.input_tokens;
         let facts = ModelResponseFacts {
             attempt: candidate.metadata.attempt.clone(),
             response: candidate.id.clone(),
@@ -1899,7 +1972,7 @@ impl RunDriver {
     pub(super) async fn prepare_surface_with(
         &mut self,
         run: &mut EnteredRun,
-        step: &StepFacts,
+        _step: &StepFacts,
         extra: Vec<crate::tools::surface::Candidate>,
         realtime: bool,
         #[cfg(feature = "realtime")] desktop: Option<&crate::realtime::DesktopController>,
@@ -1911,7 +1984,7 @@ impl RunDriver {
         ),
         SafeFailure,
     > {
-        let mut candidates = run.tool_candidates(step).await?;
+        let mut candidates = run.tool_candidates().await?;
         candidates.extend(extra);
         if realtime {
             if candidates.iter().any(|c| {
@@ -1998,7 +2071,7 @@ impl RunDriver {
         let live = run.live();
         let mut tools = surface.tools().to_vec();
         tools.extend(live.native_tools.clone());
-        let options = ProjectionOptions {
+        let mut options = ProjectionOptions {
             requested_id: live.configuration.model().id.clone(),
             provider_file_authorizer: live.provider_file_authorizer.clone(),
             output,
@@ -2012,7 +2085,7 @@ impl RunDriver {
             options: options.clone(),
             fallback: fallback.clone(),
         });
-        baseline.project(live, &mut snapshot).await?;
+        baseline.project(live, &mut snapshot, &mut options).await?;
         let suspended = self.continuation.as_ref().map(|restore| {
             restore
                 .routes
@@ -2039,7 +2112,7 @@ impl RunDriver {
                 else {
                     return Err(error);
                 };
-                self.compact(run, timeout, None).await?;
+                self.compact(run, Some(timeout), None).await?;
                 self.memory.discard_projection(&mut snapshot.data);
                 self.render_media(run.live(), &snapshot, options, fallback.as_ref(), None)
                     .await?
@@ -2063,6 +2136,7 @@ impl RunDriver {
     ) -> Result<super::projection::RenderedProjection, SafeFailure> {
         use super::projection::ProjectionMode;
         use std::borrow::Cow;
+        let projected = self.project_messages(&snapshot.messages)?;
         let canonical = std::mem::replace(
             &mut self.history,
             CanonicalHistory {
@@ -2070,7 +2144,8 @@ impl RunDriver {
                 messages: Vec::new(),
             },
         );
-        let history = recovery::projected(&canonical).map_or(Cow::Borrowed(&canonical), Cow::Owned);
+        let wire = projected.as_ref().unwrap_or(&canonical);
+        let history = recovery::projected(wire).map_or(Cow::Borrowed(wire), Cow::Owned);
         let media = self.project_media(live, history, suspended.is_some()).await;
         let result = media.and_then(|media| {
             if let Some(saved) = suspended
@@ -2114,7 +2189,7 @@ impl RunDriver {
         {
             return Err(super::projection::invalid("request_context_denied"));
         }
-        let mut contribution = run.context_contribution(step).await?;
+        let mut contribution = run.context_contribution(!include_memory).await?;
         contribution.data.extend(surface.definition_data());
         let live = run.live();
         let mut instructions = Vec::new();
@@ -2185,18 +2260,44 @@ impl RunDriver {
         }
         instructions.extend(contribution.instructions);
         contribution.data.sort_by_key(|block| block.placement);
-        if include_memory {
-            let deadline = self.deadline;
-            tokio::select! {
-                biased;
-                error = interrupted(&self.cancellation, deadline) => return Err(error),
-                () = self.memory.project(&self.history, &mut contribution.data) => (),
-            }
-        }
+        self.memory.index(&contribution.data);
         Ok(Snapshot {
             instructions,
             data: contribution.data,
+            messages: MessageProjection::default(),
         })
+    }
+
+    fn project_messages(
+        &self,
+        projection: &MessageProjection,
+    ) -> Result<Option<CanonicalHistory>, SafeFailure> {
+        if projection.edits.is_empty() && projection.omit_prefix == 0 {
+            return Ok(None);
+        }
+        let mut history = self.history.clone();
+        edit_text(&mut history, &projection.edits)?;
+        let count = projection.omit_prefix;
+        let invalid = || state_failure("invalid_request_projection");
+        if count > 0 {
+            if count>=history.messages.len() || history.messages[..count].iter().any(|m|matches!(m,Message::Request(r) if r.parts.iter().any(|p|matches!(p,RequestPart::Instructions{..})))) { return Err(invalid()); }
+            let suffix = history.messages.split_off(count);
+            if validate_history(&self.identity.history, &history, &self.retired, None)
+                .map_err(|_| invalid())?
+                != owlagent_core::HistoryFrontier::Complete
+            {
+                return Err(invalid());
+            }
+            history.messages = suffix;
+        }
+        validate_history(
+            &self.identity.history,
+            &history,
+            &self.retired,
+            self.history_evidence.as_ref(),
+        )
+        .map_err(|_| invalid())?;
+        Ok(Some(history))
     }
 
     fn check_history(&self) -> Result<(), SafeFailure> {
@@ -2636,10 +2737,13 @@ impl ProjectionBaseline {
         &self,
         live: &LiveRun,
         snapshot: &mut super::projection::Snapshot,
+        options: &mut ProjectionOptions,
     ) -> Result<(), SafeFailure> {
         let mut projection = AttemptProjection {
-            route: live.model.profile.route.clone(),
-            instructions: self.request.instructions.as_ref().clone(),
+            profile: live.model.profile.clone(),
+            instructions: self.request.instructions.clone(),
+            messages: self.request.messages.clone(),
+            settings: super::ModelSettingsPatch::default(),
         };
         for layer in &live.chain.layers {
             projection = live
@@ -2651,22 +2755,39 @@ impl ProjectionBaseline {
                 )
                 .await?;
         }
-        for (index, text) in projection.instructions.into_iter().enumerate() {
-            snapshot.instructions.push((
-                super::projection::InstructionAuthority::Surface,
-                super::InstructionBlock {
-                    stable_id: format!("request:{index}"),
-                    placement: super::InstructionPlacement {
-                        position: 0,
-                        exclusive: false,
-                    },
-                    role: None,
-                    stability: InstructionStability::Dynamic,
-                    text,
-                    retention: super::ContextRetention::Required,
-                },
-            ));
+        let ceiling = options.settings.max_output_tokens;
+        projection.settings.apply(&mut options.settings);
+        if let Some(max) = ceiling {
+            options.settings.max_output_tokens =
+                Some(options.settings.max_output_tokens.unwrap_or(max).min(max));
         }
+        snapshot.messages = projection.messages;
+        snapshot.instructions.extend(
+            projection
+                .instructions
+                .into_iter()
+                .map(|block| (super::projection::InstructionAuthority::Surface, block)),
+        );
         Ok(())
     }
+}
+
+fn edit_text(history: &mut CanonicalHistory, edits: &[TextEdit]) -> Result<(), SafeFailure> {
+    let invalid = || state_failure("invalid_history_patch");
+    for edit in edits {
+        let Some(Message::Request(request)) = history.messages.get_mut(edit.message) else {
+            return Err(invalid());
+        };
+        let Some(RequestPart::UserInput { content, .. }) = request.parts.get_mut(edit.part) else {
+            return Err(invalid());
+        };
+        let Some(Content::Text(text)) = content.get_mut(edit.content) else {
+            return Err(invalid());
+        };
+        if *text != edit.expected {
+            return Err(invalid());
+        }
+        text.clone_from(&edit.replacement);
+    }
+    Ok(())
 }

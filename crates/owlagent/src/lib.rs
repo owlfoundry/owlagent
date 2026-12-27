@@ -36,24 +36,28 @@ pub use owlagent_harness::run::LiveRunBuilder;
 pub use owlagent_harness::{
     Agent, AgentBuilder, AgentDefinition, RunEvent, RunInput, RunResult, RunStream,
     capability::{
-        AttemptProjection, Binding, BoundCapability, Call, Capability, CapabilityId, DriverAction,
-        HistoryPatch, Hooks, Next, Ordering, Position, RequestView, RunFact, RunView, Services,
-        SurfaceView,
+        ApprovedCall, ArgumentsDraft, AttemptProjection, Binding, BoundCapability, Call,
+        Capability, CapabilityId, CapabilityMessage, CapabilitySink, Completion, DriverAction,
+        HistoryPatch, HookFuture, HookPhase, Hooks, MessageProjection, Next, Ordering, OutputCall,
+        OutputDraft, OutputHookFuture, Position, PrefixFold, RequestView, RunDraft, RunFact,
+        RunView, Services, StepDraft, StepSummary, SurfaceView, TextEdit, WriterFence,
     },
-    composition::{BuildError, Correction, OutputContract, OutputIssue},
+    composition::{BuildError, Correction, OutputCandidate, OutputContract, OutputIssue},
     run::{
-        BindContext, CheckpointBinding, ContextBlock, EmbeddedHost, IntoOutputError,
-        ModelSettingsPatch, OmittedMediaKind, PublicResultPart, RunBindings, RunBuilder,
-        RunOverrides, RunResultView,
+        BindContext, CheckpointBinding, ContextBlock, ContextContribution, ContextRetention,
+        EmbeddedHost, InstructionBlock, InstructionPlacement, IntoOutputError, ModelSettingsPatch,
+        OmittedMediaKind, PublicResultPart, RunBindings, RunBuilder, RunOverrides, RunResultView,
+        StepFacts,
     },
     tools::{
         BoundToolset, DefinitionAuthority, IntoToolOutput, Inventory, Json, TargetHandle, Tool,
-        ToolAdapter, ToolCallContext, ToolReviewer, Toolset, ToolsetLayer, ValidatedInvocation,
+        ToolAdapter, ToolCallContext, ToolGroup, ToolReviewer, Toolset, ToolsetLayer,
+        ValidatedInvocation,
     },
 };
 pub use owlagent_model::{
-    CancellationToken, FallbackPolicy, Model, ModelBinding, RecoveryPolicy, SelfHealingPolicy,
-    ToolDefinition,
+    CancellationToken, FallbackPolicy, InstructionStability, Model, ModelBinding, ModelProfile,
+    RecoveryPolicy, SelfHealingPolicy, ToolDefinition,
     adapters::{
         anthropic::AnthropicMessages,
         google::GoogleGenerateContent,

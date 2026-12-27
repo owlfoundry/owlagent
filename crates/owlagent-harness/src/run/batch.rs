@@ -178,6 +178,17 @@ impl RunDriver {
         };
         let mut deferred_wait = None;
         for call in functions {
+            if !live.chain.layers.is_empty() && state.stopped.is_none() {
+                state.stopped = live
+                    .chain
+                    .observe(&crate::capability::RunFact::ToolCall {
+                        call: call.key.clone(),
+                        name: call.tool_name.clone(),
+                        arguments_digest: fact_digest(&call.arguments),
+                    })
+                    .await
+                    .err();
+            }
             self.fold_ready(live, &mut state)?;
             if state.stopped.is_none() {
                 state.stopped =
@@ -278,6 +289,36 @@ impl RunDriver {
         self.capture_reply_group(live).await;
         self.complete_reply_group(live)?;
         self.deferred = None;
+        if !live.chain.layers.is_empty()
+            && state.stopped.is_none()
+            && let Some(owlagent_core::Message::Request(request)) = self.history.messages.last()
+        {
+            for part in &request.parts {
+                let (call, disposition, content) = match part {
+                    owlagent_core::RequestPart::ToolReturn(reply)
+                        if !matches!(
+                            reply.disposition,
+                            owlagent_core::CallDisposition::Output(_)
+                        ) =>
+                    {
+                        (&reply.call, Some(reply.disposition.clone()), &reply.content)
+                    }
+                    owlagent_core::RequestPart::RetryPrompt {
+                        call: Some(call),
+                        content,
+                        ..
+                    } if !outputs.iter().any(|output| output.key == *call) => (call, None, content),
+                    _ => continue,
+                };
+                live.chain
+                    .observe(&crate::capability::RunFact::ToolResult {
+                        call: call.clone(),
+                        disposition,
+                        content_digest: fact_digest(content),
+                    })
+                    .await?;
+            }
+        }
         if matches!(end, StepEnd::Continue(_)) && state.stopped.is_none() {
             self.steering.phase(crate::steering::Phase::BetweenSteps);
         } else if state.stopped.is_some() {
@@ -344,9 +385,8 @@ impl RunDriver {
                     Err(OutputIssue::Fatal(error))
                 },
                 result = live.chain.around(
-                    crate::capability::OutputDraft { invalid_structured_output: false },
-                    |hooks, call| hooks.wrap_output(call),
-                    |_| self.definition.0.output.accept(candidate),
+                    crate::capability::OutputDraft { candidate, invalid_structured_output: false },
+                    |draft| self.definition.0.output.accept(draft.candidate),
                 ) => result,
             };
             state.recheck_receipts(live);
@@ -645,7 +685,6 @@ impl RunDriver {
                             call: call.key.clone(),
                             target: target.identity.clone(),
                         },
-                        |h, c| h.wrap_execute(c),
                         |_| async {
                             let wait = self
                                 .admit_prepared(live, capabilities, *invocation, Some(state))
@@ -1314,4 +1353,11 @@ pub(super) fn resolve_tool<'a>(
             .direct(&call.tool_name)
             .map(|target| (target, json_arguments(call.arguments.as_ref()), false)))
     }
+}
+
+fn fact_digest(value: &impl serde::Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(value).expect("serializable call evidence"),
+    ))
 }

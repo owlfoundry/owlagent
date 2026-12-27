@@ -32,6 +32,8 @@ mod deferred;
 mod effects;
 #[path = "common/feedback.rs"]
 mod feedback;
+#[path = "tools/hooks.rs"]
+mod hooks;
 #[cfg(all(feature = "mcp", unix))]
 #[path = "tools/mcp.rs"]
 mod mcp;
@@ -570,22 +572,32 @@ impl owlagent_harness::capability::Capability for RotatingTools {
     }
 }
 impl owlagent_harness::capability::BoundCapability for RotatingTools {
-    fn prepare_tools<'a>(
+    fn toolsets(
+        self: std::sync::Arc<Self>,
+    ) -> Vec<std::sync::Arc<dyn owlagent_harness::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl owlagent_harness::tools::BoundToolset for RotatingTools {
+    fn id(&self) -> &'static str {
+        "RotatingTools"
+    }
+    fn prepare<'a>(
         &'a self,
-        context: owlagent_harness::run::AgentContext<'a>,
-        step: &'a owlagent_harness::run::StepFacts,
-    ) -> owlagent_core::BoxFuture<'a, Result<Vec<owlagent_harness::tools::Toolset>, SafeFailure>>
-    {
+        context: owlagent_harness::capability::RunView<'a>,
+    ) -> owlagent_harness::capability::HookFuture<'a, owlagent_harness::tools::Toolset> {
         assert_eq!(context.owner(), &self.id);
         assert!(context.deps::<()>().is_none());
-        assert!(step.disposition.is_none());
-        self.steps.lock().unwrap().push(step.ordinal);
+        self.steps.lock().unwrap().push(context.summary().step);
         let tool = counting_tool(
-            ToolDeclaration::new(format!("turn_{}", step.ordinal), json!({"type":"object"})),
+            ToolDeclaration::new(
+                format!("turn_{}", context.summary().step),
+                json!({"type":"object"}),
+            ),
             &self.calls,
             true,
         );
-        Box::pin(async { Ok(vec![owlagent_harness::tools::Toolset::default().tool(tool)]) })
+        Box::pin(async { Ok(owlagent_harness::tools::Toolset::default().tool(tool)) })
     }
 }
 

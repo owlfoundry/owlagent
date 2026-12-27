@@ -4,8 +4,8 @@ use std::{
 };
 
 use owlagent_core::{
-    BoxFuture, BytesValue, Content, EffectDisposition, ErrorKind, HistoryScope, InputKey,
-    SafeFailure,
+    BoxFuture, BytesValue, CanonicalHistory, Content, EffectDisposition, ErrorKind, HistoryScope,
+    InputKey, Message, RequestPart, SafeFailure,
 };
 use owlagent_storage::{
     StoreError,
@@ -287,6 +287,26 @@ impl StateCodec for MemoryCodec {
     }
 }
 
+fn input<'a>(history: &'a CanonicalHistory, key: &InputKey) -> Option<&'a [Content]> {
+    // New ordinary input must be at the request frontier, not in a committed prefix.
+    if let Some(Message::Request(request)) = history.messages.last() {
+        request.parts.iter().find_map(|part| match part {
+            RequestPart::UserInput { input, content, .. } if input == key => {
+                Some(content.as_slice())
+            }
+            _ => None,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemorySource {
+    File,
+    Record,
+}
+
 pub(crate) struct MemoryRuntime {
     owner: CapabilityId,
     state: Mutex<MemoryState>,
@@ -362,6 +382,57 @@ impl MemoryRuntime {
 
     pub fn input(&self, key: &InputKey) {
         self.lock().next_input = Some(key.clone());
+    }
+
+    pub(super) async fn context<'a, F: Future<Output = Vec<FrozenBlock>>>(
+        &self,
+        view: &'a super::RunView<'_>,
+        source: MemorySource,
+        load: impl FnOnce(&'a [Content]) -> F,
+    ) -> crate::run::ContextContribution {
+        use crate::run::{ContextBlock, ContextContribution, ContextRetention};
+        let history = view.history();
+        if view.live_overlay {
+            return ContextContribution::default();
+        }
+        let Some(content) = self
+            .prepare(|key| input(history, key).is_some())
+            .and_then(|key| input(history, &key))
+        else {
+            return ContextContribution::default();
+        };
+        let blocks = if let Some(blocks) = self.blocks() {
+            blocks
+        } else {
+            let blocks = load(content).await;
+            self.freeze(blocks.clone());
+            blocks
+        };
+        let label = match source {
+            MemorySource::File => "file",
+            MemorySource::Record => "record",
+        };
+        let data = blocks
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                let text = block.text?;
+                let mut block = ContextBlock::sourced(
+                    owlagent_core::ContextGroup::Memory,
+                    "Memory",
+                    label,
+                    &digest(&text),
+                    &text,
+                    ContextRetention::Optional { priority: 0 },
+                );
+                block.memory = Some((source, index));
+                Some(block)
+            })
+            .collect();
+        ContextContribution {
+            data,
+            ..Default::default()
+        }
     }
 
     pub fn prepare(&self, present: impl Fn(&InputKey) -> bool) -> Option<InputKey> {

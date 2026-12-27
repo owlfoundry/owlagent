@@ -2104,6 +2104,20 @@ use owlagent_harness::{
     },
     run::{BindContext, ModelRequirements},
 };
+fn test_instruction(id: &str, text: &str) -> owlagent_harness::run::InstructionBlock {
+    use owlagent_harness::run::{ContextRetention, InstructionBlock, InstructionPlacement};
+    InstructionBlock {
+        stable_id: id.into(),
+        placement: InstructionPlacement {
+            position: 0,
+            exclusive: false,
+        },
+        role: None,
+        stability: owlagent_model::InstructionStability::Static,
+        text: text.into(),
+        retention: ContextRetention::Required,
+    }
+}
 struct Redact(CapabilityId, Arc<AtomicUsize>);
 impl Capability for Redact {
     fn id(&self) -> &CapabilityId {
@@ -2115,10 +2129,12 @@ impl Capability for Redact {
 }
 impl BoundCapability for Redact {
     fn process_history<'a>(&'a self, view: RunView<'a>) -> HookFuture<'a, Option<HistoryPatch>> {
-        assert_eq!(view.history().unwrap().messages.len(), 1);
+        assert_eq!(view.history().messages.len(), 1);
         Box::pin(ready(Ok(Some(HistoryPatch {
+            fold: None,
             edits: vec![TextEdit {
                 message: 0,
+                content: 1,
                 part: 0,
                 expected: "private-value".into(),
                 replacement: "redacted-value".into(),
@@ -2127,7 +2143,16 @@ impl BoundCapability for Redact {
     }
     fn wrap_model<'a>(&'a self, mut call: Call<'a, RequestView>) -> HookFuture<'a> {
         self.1.fetch_add(1, Ordering::SeqCst);
-        call.input.push("request-only");
+        call.input
+            .instructions
+            .push(test_instruction("request-only", "request-only"));
+        call.input.messages.edits.push(TextEdit {
+            message: 0,
+            part: 0,
+            content: 1,
+            expected: "redacted-value".into(),
+            replacement: "wire-only".into(),
+        });
         call.proceed()
     }
     fn project<'a>(
@@ -2135,9 +2160,11 @@ impl BoundCapability for Redact {
         _: RunView<'a>,
         mut projection: AttemptProjection,
     ) -> HookFuture<'a, AttemptProjection> {
+        let id = projection.profile().route.model_id.clone();
         projection
             .instructions
-            .push(format!("route:{}", projection.route.model_id));
+            .push(test_instruction("route", &format!("route:{id}")));
+        projection.settings.max_output_tokens = Some(if id == "backup" { 73 } else { 91 });
         Box::pin(ready(Ok(projection)))
     }
 }
@@ -2173,7 +2200,10 @@ async fn fallback_rebuilds_only_the_wire_projection_and_charges_the_serving_gene
         .unwrap();
     let result = agent
         .run(RunInput {
-            content: vec![Content::Text("private-value".into())],
+            content: vec![
+                Content::Text("keep".into()),
+                Content::Text("private-value".into()),
+            ],
             ..input("stable-key")
         })
         .host(host.checkpoint_bindings().0.with_fallback_model(fallback))
@@ -2188,6 +2218,8 @@ async fn fallback_rebuilds_only_the_wire_projection_and_charges_the_serving_gene
     let wire = format!("{:?}", sent[0].0.instructions());
     assert!(wire.contains("request-only") && wire.contains("route:backup"));
     assert!(!wire.contains("route:test-model"));
+    assert_eq!(sent[0].0.settings().max_output_tokens, Some(73));
+    assert!(format!("{:?}", sent[0].0.history()).contains("wire-only"));
     let cut = result.checkpoint.latest_candidate().unwrap();
     let history = serde_json::to_string(&cut.state().history).unwrap();
     assert!(history.contains("redacted-value"));

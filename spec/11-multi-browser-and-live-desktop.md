@@ -312,6 +312,11 @@ requires a current input grant for the selected Environment mount and display. H
 `offer_frame(jpeg, w, h)` content alone permits guidance; control also requires a trusted
 association between the delivered frame and that exact native target.
 
+Live rounds span socket callbacks. `StepStarted` and `StepFinished` bracket a round, including
+its declaration and manual response preparation. Bound toolsets and context use the same
+read-only step view as ordinary requests. Live overlays are transient: they neither trigger
+first-input memory recall nor consume between-step actions for an ordinary primary decision.
+
 ### Frame and anchor
 
 `open_screen_stream` captures at most one frame per second with a 1280-pixel longest edge and

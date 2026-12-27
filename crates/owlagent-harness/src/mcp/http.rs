@@ -186,10 +186,11 @@ impl Http {
         let mut previous = None;
         let proxies = &self.binding.proxies;
         for hop in 0..=limits.max_redirects {
+            // Once a redirect has been received, preserve possible prior dispatch.
             let refusal = if hop == 0 {
                 Fault::Refused
             } else {
-                Fault::Disconnected
+                Fault::Invalid
             };
             let destination = url.as_str().parse().map_err(|_| refusal)?;
             let (proxy, client) = if self.proxy_matcher.intercept(&destination).is_some() {
@@ -233,21 +234,24 @@ impl Http {
                         Fault::Disconnected
                     }
                 })?;
+            if matches!(response.status().as_u16(), 401 | 403) {
+                return Err(Fault::Invalid);
+            }
             if response.status().is_redirection() {
                 // A 3xx is not evidence that a mutation or task operation is safe to replay.
                 if legacy || !request.allow_redirects || hop == limits.max_redirects {
-                    return Err(Fault::Disconnected);
+                    return Err(Fault::Invalid);
                 }
                 let location = response
                     .headers()
                     .get(header::LOCATION)
                     .and_then(|raw| raw.to_str().ok())
                     .filter(|s| s.len() <= 4096)
-                    .ok_or(Fault::Disconnected)?;
+                    .ok_or(Fault::Invalid)?;
                 let next = crate::egress::redirect(&url, location, self.allowed_hosts.as_ref())
-                    .map_err(|_| Fault::Disconnected)?;
+                    .map_err(|_| Fault::Invalid)?;
                 if next.fragment().is_some() {
-                    return Err(Fault::Disconnected);
+                    return Err(Fault::Invalid);
                 }
                 previous = Some(url);
                 url = next;
@@ -264,7 +268,7 @@ impl Http {
             }
             return frames(response, limits);
         }
-        Err(Fault::Disconnected)
+        Err(Fault::Invalid)
     }
 }
 
@@ -345,7 +349,7 @@ fn frames(mut response: Response, limits: &McpLimits) -> Result<Frames, Fault> {
             }
         })))
     } else {
-        Err(Fault::Disconnected)
+        Err(Fault::Invalid)
     }
 }
 
@@ -371,7 +375,11 @@ impl Sse {
                     .await
                     .map_err(|_| Fault::Disconnected)?
                 else {
-                    return Ok(None);
+                    return if self.line.is_empty() && self.data.is_empty() {
+                        Ok(None)
+                    } else {
+                        Err(Fault::Invalid)
+                    };
                 };
                 if chunk.len() > self.max_total - self.received {
                     return Err(Fault::Invalid);

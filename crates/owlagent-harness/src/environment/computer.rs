@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use owlagent_core::BoxFuture;
 use owlagent_core::{
     BytesValue, Content, EffectDisposition, ErrorKind, MediaSource, OperationId, SafeFailure,
 };
@@ -19,7 +18,6 @@ use uuid::Uuid;
 
 use crate::{
     capability::{Capability, CapabilityId, CapabilityRequirements, ResourceRequirement},
-    run::{AgentContext, StepFacts},
     tools::{Tool, ToolDeclaration, ToolSource, Toolset},
 };
 
@@ -76,14 +74,24 @@ impl Capability for ComputerCapability {
     }
 }
 impl crate::capability::BoundCapability for ComputerCapability {
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for ComputerCapability {
+    fn id(&self) -> &'static str {
+        "ComputerCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, std::result::Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
             let Some(environment) = context.environment() else {
-                return Ok(Vec::new());
+                return Ok(Toolset::default());
             };
             let actions = environment.visible_actions();
             let tools = Action::COMPUTER
@@ -93,11 +101,7 @@ impl crate::capability::BoundCapability for ComputerCapability {
                 .map(|action| register(action, self.coordinates))
                 .chain(super::accessibility::registered(&actions, self.coordinates))
                 .collect::<Vec<_>>();
-            Ok(if tools.is_empty() {
-                Vec::new()
-            } else {
-                vec![tools.into_iter().collect()]
-            })
+            Ok(tools.into_iter().collect())
         })
     }
 }

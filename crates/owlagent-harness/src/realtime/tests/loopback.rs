@@ -40,7 +40,7 @@ use crate::{
     run::{
         AgentContext, AttemptFacts, ContextContribution, InstructionBlock, ModelRequestFacts,
         ModelResponseFacts, RunBindings, RunDisposition, RunEvent, RunIdentity, RunInput,
-        RunResult, RunUse, StepFacts,
+        RunResult, RunUse,
     },
     testing::{TestExecution, TestHost},
     tools::{
@@ -621,7 +621,11 @@ async fn peer_eof_fences_a_waiting_input_before_its_permit() {
     live.propose("waiting", &click()).await;
     finish_named(&mut live.peer, "waiting").await;
     reached(&live.native.before_step).await;
-    drop(live.peer);
+    // Send FIN explicitly and retain the read half. Dropping a socket with unread
+    // frames can reset the connection instead of delivering an orderly EOF on Windows.
+    tokio::io::AsyncWriteExt::shutdown(live.peer.get_mut())
+        .await
+        .unwrap();
     assert_eq!(
         timeout(LIMIT, overlays.changed())
             .await
@@ -1315,26 +1319,17 @@ impl Capability for RoundHooks {
     }
 }
 impl crate::capability::BoundCapability for RoundHooks {
-    fn prepare_tools<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        step: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
-        Box::pin(async {
-            assert_eq!(self.events.lock().unwrap().last(), Some(&"step enter"));
-            Ok(if step.ordinal == 0 {
-                vec![Toolset::default().tool(write_tool(self.invoked.clone()))]
-            } else {
-                Vec::new()
-            })
-        })
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
     }
 
-    fn prepare_context<'a>(
+    fn context<'a>(
         &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<ContextContribution, SafeFailure>> {
+        _: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, ContextContribution> {
         Box::pin(async {
             Ok(ContextContribution {
                 instructions: vec![InstructionBlock {
@@ -1353,19 +1348,16 @@ impl crate::capability::BoundCapability for RoundHooks {
         })
     }
 
-    fn on_step_enter<'a>(
+    fn observe<'a>(
         &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.record("step enter")
-    }
-    fn on_step_exit<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.record("step exit")
+        _: crate::capability::RunView<'a>,
+        fact: &'a crate::capability::RunFact,
+    ) -> crate::capability::HookFuture<'a, ()> {
+        match fact {
+            crate::capability::RunFact::StepStarted(_) => self.record("step enter"),
+            crate::capability::RunFact::StepFinished(_) => self.record("step exit"),
+            _ => Box::pin(async { Ok(()) }),
+        }
     }
     fn on_attempt_enter<'a>(
         &'a self,
@@ -1404,6 +1396,24 @@ impl crate::capability::BoundCapability for RoundHooks {
                 ));
             }
             Ok(())
+        })
+    }
+}
+impl crate::tools::BoundToolset for RoundHooks {
+    fn id(&self) -> &'static str {
+        "RoundHooks"
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
+        Box::pin(async move {
+            assert_eq!(self.events.lock().unwrap().last(), Some(&"step enter"));
+            Ok(if context.summary().step == 0 {
+                Toolset::default().tool(write_tool(self.invoked.clone()))
+            } else {
+                Toolset::default()
+            })
         })
     }
 }

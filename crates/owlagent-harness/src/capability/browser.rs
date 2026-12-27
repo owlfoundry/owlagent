@@ -13,7 +13,7 @@ use crate::{
     failure,
     run::{
         AgentContext, AttemptFacts, BindContext, ContextContribution, ContextRetention,
-        InstructionBlock, InstructionPlacement, StepFacts,
+        InstructionBlock, InstructionPlacement,
     },
     tools::{ToolDeclaration, Toolset},
 };
@@ -75,6 +75,7 @@ pub(crate) struct BrowserRegistration {
     pub run: Arc<BrowserRun>,
 }
 
+#[derive(Clone)]
 struct Bound {
     catalog: Arc<BrowserCatalog>,
     run: Arc<BrowserRun>,
@@ -101,62 +102,24 @@ impl Capability for BrowserCapability {
             catalog.clone(),
             context.identity().history.thread_id.as_str().to_owned(),
         ));
-        Ok(Binding::scratch(Bound { catalog, run }).with_hooks(self))
+        Ok(Binding::shared(Bound { catalog, run }).with_hooks(self))
     }
 }
 impl crate::capability::BoundCapability for BrowserCapability {
-    fn prepare_tools<'a>(
-        &'a self,
-        mut context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
-        Box::pin(async move {
-            let bound = context
-                .scratch::<Bound>()
-                .expect("bound browser capability");
-            let enabled = bound.catalog.offered(&self.enabled);
-            if enabled.is_empty() {
-                return Ok(Vec::new());
-            }
-            let toolset = enabled
-                .into_iter()
-                .fold(Toolset::default(), |toolset, kind| {
-                    let mut declaration = ToolDeclaration::new(kind.name(), kind.schema().clone());
-                    declaration.max_result_bytes = crate::browser::RESULT_BYTES
-                        + if kind == BrowserTool::Screenshot {
-                            // Inline media serializes as base64; leave envelope space for the two parts.
-                            crate::browser::JPEG_BYTES.div_ceil(3) * 4 + 1024
-                        } else {
-                            0
-                        };
-                    declaration.max_dispatch_bytes = Some(128 * 1024);
-                    #[cfg(feature = "codeact")]
-                    if self.codeact.contains(&kind) {
-                        declaration.codeact = super::codeact::CodeActToolPolicy::Inline;
-                    }
-                    toolset.tool(
-                        crate::tools::Tool::adapted(
-                            declaration,
-                            crate::tools::adapter::Transport::Browser(BrowserRegistration {
-                                kind,
-                                run: bound.run.clone(),
-                            }),
-                        )
-                        .redact_review_args(review_arguments),
-                    )
-                });
-            Ok(vec![toolset])
-        })
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
     }
 
-    fn prepare_context<'a>(
+    fn context<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<ContextContribution, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, ContextContribution> {
         Box::pin(async move {
             let bound = context
-                .scratch::<Bound>()
+                .service::<Bound>()
                 .expect("bound browser capability");
             if bound.catalog.is_empty() {
                 return Ok(ContextContribution::default());
@@ -192,6 +155,53 @@ impl crate::capability::BoundCapability for BrowserCapability {
             .run
             .enter_attempt();
         Box::pin(std::future::ready(Ok(())))
+    }
+}
+impl crate::tools::BoundToolset for BrowserCapability {
+    fn id(&self) -> &'static str {
+        "BrowserCapability"
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
+        Box::pin(async move {
+            let bound = context
+                .service::<Bound>()
+                .expect("bound browser capability");
+            let enabled = bound.catalog.offered(&self.enabled);
+            if enabled.is_empty() {
+                return Ok(Toolset::default());
+            }
+            let toolset = enabled
+                .into_iter()
+                .fold(Toolset::default(), |toolset, kind| {
+                    let mut declaration = ToolDeclaration::new(kind.name(), kind.schema().clone());
+                    declaration.max_result_bytes = crate::browser::RESULT_BYTES
+                        + if kind == BrowserTool::Screenshot {
+                            // Inline media serializes as base64; leave envelope space for the two parts.
+                            crate::browser::JPEG_BYTES.div_ceil(3) * 4 + 1024
+                        } else {
+                            0
+                        };
+                    declaration.max_dispatch_bytes = Some(128 * 1024);
+                    #[cfg(feature = "codeact")]
+                    if self.codeact.contains(&kind) {
+                        declaration.codeact = super::codeact::CodeActToolPolicy::Inline;
+                    }
+                    toolset.tool(
+                        crate::tools::Tool::adapted(
+                            declaration,
+                            crate::tools::adapter::Transport::Browser(BrowserRegistration {
+                                kind,
+                                run: bound.run.clone(),
+                            }),
+                        )
+                        .redact_review_args(review_arguments),
+                    )
+                });
+            Ok(toolset)
+        })
     }
 }
 

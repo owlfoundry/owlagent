@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use owlagent_core::BoxFuture;
 use owlagent_core::{Content, EffectDisposition, ErrorKind, ObjectRef, SafeFailure};
 use owlagent_storage::{
     StoreError,
@@ -12,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     failure,
-    run::{AgentContext, BindContext, StepFacts, bindings::ObjectCatalog},
+    run::{BindContext, bindings::ObjectCatalog},
     tools::{
         Tool, ToolDeclaration, Toolset, ValidatedInvocation,
         adapter::Transport,
@@ -71,24 +70,34 @@ impl Capability for ObjectStoreCapability {
             .object_catalog()
             .ok_or_else(|| object_error("capability_object_store_missing"))?;
         Ok(
-            Binding::scratch(Arc::new(BoundObjects::new(catalog, self.max_object_bytes)?))
+            Binding::shared(Arc::new(BoundObjects::new(catalog, self.max_object_bytes)?))
                 .with_hooks(self),
         )
     }
 }
 impl crate::capability::BoundCapability for ObjectStoreCapability {
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for ObjectStoreCapability {
+    fn id(&self) -> &'static str {
+        "ObjectStoreCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
             let files = context.environment().is_some();
             let bound = context
-                .scratch::<Arc<BoundObjects>>()
+                .service::<Arc<BoundObjects>>()
                 .expect("bound object capability")
                 .clone();
-            Ok(vec![bound.tools(files)])
+            Ok(bound.tools(files))
         })
     }
 }

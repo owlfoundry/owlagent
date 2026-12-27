@@ -97,6 +97,12 @@ request rather than changing the suspended request.
 6. For an accepted response, settle calls and output under the prepared step's contracts.
 7. Leave the step and choose another step, recovery, suspension, or a terminal candidate.
 
+At a continuing, settled step boundary the driver consumes `DriverAction` proposals by default,
+including under `EmbeddedHost`. A `Nudge` appends an unbound policy correction to the next
+request. Coalesce `RequestCompaction` proposals into one [compaction](07-checkpoints-context-and-compaction.md)
+before adding nudges. Handoff stays a Host decision. `with_driver_actions(false)` disables built-in
+consumption without suppressing sink events. Actions cannot reopen a terminal or suspended step.
+
 The driver serializes response acceptance against preemption.
 If preemption wins, no call from that response dispatches.
 If acceptance wins, the batch keeps its obligations and subsequent steering follows settlement rules.

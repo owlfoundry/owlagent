@@ -17,7 +17,7 @@ use owlagent_harness::{
     },
     run::{
         AgentContext, AttemptFacts, HostConfiguration, RunBindings, RunEvent, RunMode,
-        RunObservation, StepFacts,
+        RunObservation,
     },
     testing::{AdmitFault, CutFault, ExecutionEvent, GateFault},
     tools::{
@@ -228,6 +228,76 @@ fn question() -> Value {
 
 fn answer() -> DeferredFeedback {
     DeferredFeedback::External(ExternalResult::Answer(json!({"choices":[" One "]})))
+}
+
+#[tokio::test]
+async fn deferred_resume_reuses_wrapped_proposals_and_validates_fresh_overrides() {
+    use owlagent_harness::{
+        capability::{Binding, Hooks},
+        run::BindContext,
+    };
+    struct Normalize(CapabilityId, Arc<AtomicUsize>);
+    impl Capability for Normalize {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+        fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+            Ok(Binding::new(Hooks::new().wrap_validate(move |mut call| {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                if call.input.arguments == Some(json!({"reject":true})) {
+                    return Box::pin(async { Err(failure("override_rejected")) });
+                }
+                assert_eq!(call.input.arguments, Some(json!({"remove":true})));
+                call.input.arguments = Some(json!({}));
+                call.proceed()
+            })))
+        }
+    }
+    for reject in [true, false] {
+        let validations = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = builder()
+            .output(output_contract())
+            .capability(Normalize(
+                CapabilityId::new("normalize"),
+                validations.clone(),
+            ))
+            .tool(mutate("write", "fixture", false, &calls))
+            .tool(registered_external("external"))
+            .build()
+            .unwrap();
+        let host = TestHost::new(model([turn(
+            &[
+                ("write", json!({"remove":true})),
+                ("external", json!({"remove":true})),
+            ],
+            true,
+        )]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+        let issued = issue(&agent, &host).await;
+        let cut = head(&host, &issued);
+        assert_eq!(validations.load(Ordering::SeqCst), 2);
+        let feedback = request(&cut, |id| {
+            if id.ends_with("/external") {
+                external_result(json!({"receipt":"ok"}))
+            } else if reject {
+                DeferredFeedback::Approval(ApprovalDecision::Approve {
+                    authorized_override: Some(json!({"reject":true})),
+                    decision_ref: "override".into(),
+                })
+            } else {
+                approving()
+            }
+        });
+        let result = restore(&agent, &host, feedback).await;
+        if reject {
+            assert_eq!(failed(&result), "override_rejected");
+        } else {
+            assert_eq!(result.output.as_deref(), Some("original"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!reject));
+        assert_eq!(validations.load(Ordering::SeqCst), 2 + usize::from(reject));
+    }
 }
 
 #[tokio::test]
@@ -1485,29 +1555,21 @@ impl owlagent_harness::capability::BoundCapability for Probe {
         self.counts[0].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
-    fn on_step_enter<'a>(
+    fn wrap_step<'a>(
         &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.counts[1].fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        c: owlagent_harness::capability::Call<'a, owlagent_harness::capability::StepDraft>,
+    ) -> owlagent_harness::capability::HookFuture<'a> {
+        Box::pin(async move {
+            self.counts[1].fetch_add(1, Ordering::SeqCst);
+            let result = c.proceed().await;
+            self.counts[3].fetch_add(1, Ordering::SeqCst);
+            result
+        })
     }
-    fn prepare_tools<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
-        self.counts[2].fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn on_step_exit<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.counts[3].fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+    fn toolsets(
+        self: std::sync::Arc<Self>,
+    ) -> Vec<std::sync::Arc<dyn owlagent_harness::tools::BoundToolset>> {
+        vec![self]
     }
     fn on_attempt_enter<'a>(
         &'a self,
@@ -1516,6 +1578,18 @@ impl owlagent_harness::capability::BoundCapability for Probe {
     ) -> BoxFuture<'a, Result<(), SafeFailure>> {
         self.counts[4].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
+    }
+}
+impl owlagent_harness::tools::BoundToolset for Probe {
+    fn id(&self) -> &'static str {
+        "Probe"
+    }
+    fn prepare<'a>(
+        &'a self,
+        _: owlagent_harness::capability::RunView<'a>,
+    ) -> owlagent_harness::capability::HookFuture<'a, owlagent_harness::tools::Toolset> {
+        self.counts[2].fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Toolset::default()) })
     }
 }
 

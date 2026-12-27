@@ -257,6 +257,136 @@ fn approved_object_tool(calls: Arc<AtomicUsize>) -> Tool<()> {
 }
 
 #[tokio::test]
+async fn runner_low_risk_review_cannot_clear_layer_approval() {
+    use owlagent_harness::{
+        capability::{Binding, BoundCapability, Capability, HookFuture, RunView},
+        run::BindContext,
+        tools::{Inventory, ReviewRequest, Risk, ToolPermissions, ToolReviewer, ToolsetLayer},
+    };
+    struct RequireApproval;
+    impl ToolsetLayer for RequireApproval {
+        fn apply<'a>(&'a self, _: RunView<'a>, inventory: &'a mut Inventory) -> HookFuture<'a, ()> {
+            Box::pin(async move {
+                let handle = inventory
+                    .iter()
+                    .find(|(_, _, d)| d.name == "run_code")
+                    .unwrap()
+                    .0;
+                inventory.require_approval(handle)
+            })
+        }
+    }
+    struct Layer(CapabilityId, [Arc<dyn ToolsetLayer>; 1]);
+    impl Capability for Layer {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+        fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+            Ok(Binding::default().with_hooks(self))
+        }
+    }
+    impl BoundCapability for Layer {
+        fn tool_layers(&self) -> &[Arc<dyn ToolsetLayer>] {
+            &self.1
+        }
+    }
+    struct Low(Arc<AtomicUsize>);
+    impl ToolReviewer for Low {
+        fn revision(&self) -> &'static str {
+            "low"
+        }
+        fn review<'a>(&'a self, _: &'a ReviewRequest) -> HookFuture<'a, Risk> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Risk::Low) })
+        }
+    }
+    for grant in [None, Some(false), Some(true)] {
+        let runtime = Arc::new(Runtime::default());
+        let reviewed = Arc::new(AtomicUsize::new(0));
+        let approvals = Arc::new(AtomicUsize::new(0));
+        let provider = model([argument_turn("run_code", &inline(&json!([]))), text("done")]);
+        let host =
+            TestHost::new(provider).with_execution(Arc::new(TestExecution::default()), false);
+        let agent = builder()
+            .output_text()
+            .tool_permissions(ToolPermissions {
+                default: PermissionMode::Review,
+                ..Default::default()
+            })
+            .capability(CodeActCapability::new([CodeActRunner::Inline]))
+            .capability(Layer(
+                CapabilityId::new("approval"),
+                [Arc::new(RequireApproval)],
+            ))
+            .build()
+            .unwrap();
+        let mut bindings = host
+            .bindings()
+            .0
+            .with_codeact_runtime(runtime.clone())
+            .with_tool_reviewer(Arc::new(Low(reviewed.clone())));
+        if let Some(approve) = grant {
+            let count = approvals.clone();
+            bindings = bindings.with_codeact_approval(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { approve })
+            }));
+        }
+        let result = agent.run(input()).host(bindings).await.unwrap();
+        assert_eq!(result.output.as_deref(), Some("done"));
+        assert_eq!(reviewed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            approvals.load(Ordering::SeqCst),
+            usize::from(grant.is_some())
+        );
+        assert_eq!(
+            runtime.opened.load(Ordering::SeqCst),
+            usize::from(grant == Some(true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn directory_callbacks_require_parent_tool_budget() {
+    for name in ["list_tools", "describe_tool", "discover_tools"] {
+        let mut member = eligible("member");
+        member.presentation.group = Some(ToolGroup {
+            name: "ops".into(),
+            description: "Operations".into(),
+        });
+        let instructions = inline(&json!([{"op":"call", "name":name,"denied":true}]));
+        let host = TestHost::new(model([
+            argument_turn("run_code", &instructions),
+            text("done"),
+        ]))
+        .with_execution(Arc::new(TestExecution::default()), false);
+        let agent = builder()
+            .output_text()
+            .capability(CodeActCapability::new([CodeActRunner::Inline]))
+            .tool(counting_tool(member, &Arc::default(), true))
+            .build()
+            .unwrap();
+        let mut overrides = RunOverrides::default();
+        overrides.limits.budget.tool_calls = Some(1);
+        let result = agent
+            .run(input())
+            .overrides(overrides)
+            .host(
+                host.bindings()
+                    .0
+                    .with_codeact_runtime(Arc::new(Runtime::default())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome.disposition(), RunDisposition::Failed(e) if e.code == "tool_call_limit"),
+            "{name}: {:?}",
+            result.outcome.disposition()
+        );
+    }
+}
+
+#[tokio::test]
 async fn codeact_tool_directory_redacts_referenced_literal_defaults() {
     let mut member = eligible("member");
     member.presentation.group = Some(ToolGroup {

@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-use owlagent_core::BoxFuture;
 use owlagent_core::{
     CallDisposition, CallReply, Content, CutId, EffectDisposition, ExecutionId, SafeFailure,
     TerminalEffectOutcome, ToolReturnPart,
@@ -14,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::{
     capability::{Capability, CapabilityId},
     environment::Environment,
-    run::{AgentContext, RunConfiguration, StepFacts, bindings::LiveRun},
+    run::{RunConfiguration, bindings::LiveRun},
     steering::{AdmissionOwner, HandoffMode},
     tools::{EffectEvidence, EffectGate, ToolDeclaration, Toolset},
     usage::Reporters,
@@ -51,11 +50,21 @@ impl Capability for DelegationCapability {
     }
 }
 impl crate::capability::BoundCapability for DelegationCapability {
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for DelegationCapability {
+    fn id(&self) -> &'static str {
+        "DelegationCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        context: AgentContext<'a>,
-        _facts: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         let (inline, host) = context.subagent_support();
         let mut set = Toolset::default();
         let text = json!({"type":"string","minLength":1,"maxLength":16384});
@@ -121,7 +130,7 @@ impl crate::capability::BoundCapability for DelegationCapability {
                 &["execution"],
             );
         }
-        Box::pin(async move { Ok(vec![set]) })
+        Box::pin(async move { Ok(set) })
     }
 }
 

@@ -3,7 +3,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
-use owlagent_core::BoxFuture;
 use owlagent_core::SafeFailure;
 use owlagent_storage::{
     StoreError,
@@ -21,10 +20,7 @@ use super::{
         store_error,
     },
 };
-use crate::{
-    run::{AgentContext, BindContext, StepFacts},
-    tools::Toolset,
-};
+use crate::{run::BindContext, tools::Toolset};
 
 const RECALL_BYTES: usize = 8192;
 const RECALL_LIMIT: usize = 5;
@@ -101,6 +97,33 @@ impl Capability for RecordMemoryCapability {
     }
 }
 impl crate::capability::BoundCapability for RecordMemoryCapability {
+    fn context<'a>(
+        &'a self,
+        view: super::RunView<'a>,
+    ) -> super::HookFuture<'a, crate::run::ContextContribution> {
+        Box::pin(async move {
+            let bound = view.service::<Arc<BoundRecords>>().expect("bound memory");
+            Ok(bound
+                .state
+                .context(
+                    &view,
+                    super::memory::MemorySource::Record,
+                    |content| async move {
+                        let text: String = content
+                            .iter()
+                            .filter_map(|item| match item {
+                                owlagent_core::Content::Text(t) => Some(t.as_str()),
+                                _ => None,
+                            })
+                            .flat_map(|text| text.chars().chain(['\n']))
+                            .take(2000)
+                            .collect();
+                        bound.recall(&text).await
+                    },
+                )
+                .await)
+        })
+    }
     fn checkpoint(
         &self,
         view: crate::capability::RunView<'_>,
@@ -110,18 +133,26 @@ impl crate::capability::BoundCapability for RecordMemoryCapability {
             .map(|bound| bound.state.namespace()))
     }
 
-    fn prepare_tools<'a>(
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
+    fn toolsets(self: std::sync::Arc<Self>) -> Vec<std::sync::Arc<dyn crate::tools::BoundToolset>> {
+        vec![self]
+    }
+}
+impl crate::tools::BoundToolset for RecordMemoryCapability {
+    fn id(&self) -> &'static str {
+        "RecordMemoryCapability"
+    }
+    fn prepare<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _: &'a StepFacts,
-    ) -> BoxFuture<'a, Result<Vec<Toolset>, SafeFailure>> {
+        context: crate::capability::RunView<'a>,
+    ) -> crate::capability::HookFuture<'a, crate::tools::Toolset> {
         Box::pin(async move {
-            Ok(vec![
-                context
-                    .scratch::<Arc<BoundRecords>>()
-                    .expect("bound record memory")
-                    .tools(),
-            ])
+            Ok(context
+                .service::<Arc<BoundRecords>>()
+                .expect("bound record memory")
+                .tools())
         })
     }
 }

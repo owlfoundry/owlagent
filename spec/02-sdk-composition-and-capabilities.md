@@ -248,19 +248,31 @@ input and a consuming `Next`. Polling the innermost continuation hands the propo
 driver. Returning before handoff short-circuits the operation. Dropping the waiter after handoff
 stops observation; the driver still settles the operation and unwinds entered owners. A completion
 reports success or failure without transferring a permit, receipt or mutable driver reference.
+An explicit error after `proceed` rejects argument or output validation. For scopes that already
+handed off dispatch or settlement, retain the evidence and report the error as a cleanup issue.
 
-`RunView::peer` exposes only the current owner and its declared dependencies. Resource access
-follows binding requirements. `emit` and `propose` deliver owner-attributed messages to a Host
-sink at driver boundaries. Nudges, handoff and compaction requests are proposals; the Host uses
-its regular control plane to admit them. `stage` and `checkpoint` contribute owner namespaces to
-a detached state snapshot. The driver validates owner, version, codec and references before use.
+`RunView` shares a read-only history snapshot across wrappers, toolsets, layers, context,
+projection, observations and checkpoints. `StepSummary` records the step ordinal, latest input
+source, last reported input tokens and model context window. `peer` exposes the current owner and
+its declared dependencies. Resource access follows binding requirements. `RunFact` covers step
+boundaries, history replacement, the frozen surface, and correlated tool calls and replies with
+argument and content digests. A correction has no return disposition.
 
-On a fresh decision, `process_history` returns checked `HistoryPatch` edits against existing user
-text. Check every expected value and validate the complete candidate history before replacing it.
-A `ContextBlock` contributes ordered data with a stable key, accounting group and retention.
-`RequestView` changes the step's copy-on-write request; `AttemptProjection` derives route-local
-instructions from that baseline. Neither modifies canonical history. `RunFact` includes step
-boundaries, successful history replacement and the frozen `SurfaceView`.
+`BoundToolset::prepare` supplies registrations. `BoundCapability::context` supplies instructions
+and ordered `ContextBlock` data, including file and record memory. Delivery evidence follows
+selection and response acceptance. `wrap_step` surrounds the ordinary step; observations report
+its boundaries. `emit` and `propose` deliver owner-attributed messages to the configured sink.
+The [driver](03-run-driver-steering-and-recovery.md) processes enabled actions independently.
+
+`stage` and `checkpoint` contribute owner namespaces to a detached snapshot. Validate ownership,
+version, codec and references at every step boundary and before Run exit, including recovery,
+failure and cancellation. Draining messages leaves staged state intact. A failed exit snapshot
+records a cleanup issue for its owner and preserves the last valid published cut.
+
+On a fresh decision, `process_history` sees edits staged by earlier owners. `HistoryPatch` checks
+the expected user text at each message, part and content index. One `PrefixFold` may replace a
+settled prefix through [atomic compaction](07-checkpoints-context-and-compaction.md). Validate the
+complete candidate before publishing it. Request and attempt projections remain ephemeral.
 
 Validate a transformed input before use. Every replacement candidate, including a short circuit,
 passes the output decoder, validators, correlation, state and pending-work checks before acceptance.

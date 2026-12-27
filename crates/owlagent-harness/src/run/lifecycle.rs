@@ -422,7 +422,28 @@ impl BindPlan {
             native_tools,
             fallbacks,
             chain: Arc::new(crate::capability::chain::Chain {
+                step: std::sync::Mutex::new(Arc::new(crate::capability::chain::StepSnapshot {
+                    history: owlagent_core::CanonicalHistory {
+                        scope: bindings.identity.history.clone(),
+                        messages: Vec::new(),
+                    },
+                    summary: crate::capability::StepSummary::default(),
+                })),
+                subagents: (
+                    bindings.inline_host.is_some(),
+                    bindings.subagent_operator.is_some(),
+                ),
+                #[cfg(feature = "mcp")]
+                mcp_release: bindings
+                    .execution
+                    .runtime
+                    .as_ref()
+                    .and_then(|r| r.mcp_supervision())
+                    .is_some(),
+                driver_actions: bindings.driver_actions,
                 sink: bindings.capability_sink,
+                active: Default::default(),
+                late: std::sync::Mutex::default(),
                 layers: Vec::new(),
                 identity: bindings.identity.clone(),
                 cancel: bindings.cancellation.clone(),
@@ -540,6 +561,11 @@ impl BindPlan {
                 let owner = &core.capabilities[bound.index];
                 crate::capability::chain::Layer {
                     id: owner.id.clone(),
+                    sources: bound.hooks.clone().toolsets(),
+                    dependencies: owner
+                        .requirements
+                        .agent_deps
+                        .then(|| live.dependencies.clone()),
                     hooks: bound.hooks.clone(),
                     services: bound.services.clone(),
                     requires: owner.dependencies.clone(),
@@ -549,6 +575,15 @@ impl BindPlan {
                 }
             })
             .collect();
+        let chain = Arc::get_mut(&mut live.chain).expect("unpublished chain");
+        chain.active = crate::capability::HookPhase::ALL.map(|phase| {
+            chain
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, layer)| layer.hooks.wraps(phase).then_some(index))
+                .collect()
+        });
         Ok(BoundRun {
             definition,
             live,
@@ -768,54 +803,22 @@ impl EnteredRun {
     }
 
     pub(super) fn flush_state(&mut self) -> Result<(), SafeFailure> {
-        let chain = &self.0.live.chain;
-        self.0.state = chain.snapshot(&self.0.state)?;
-        chain.drain();
-        Ok(())
+        self.commit_state().map_err(|issue| issue.failure)
+    }
+    pub(super) fn commit_state(&mut self) -> Result<(), Box<CleanupIssue>> {
+        self.0.live.chain.commit(&mut self.0.state)
     }
     pub(super) async fn context_contribution(
         &mut self,
-        step: &super::StepFacts,
+        live_overlay: bool,
     ) -> Result<super::projection::Snapshot, SafeFailure> {
         use super::projection::{InstructionAuthority, Snapshot};
-        let core = &self.0.definition.0;
         let live = &self.0.live;
-        let deadline = live.configuration.limits().deadline;
         let mut contribution = Snapshot::default();
-        for bound in &mut self.0.owners {
-            let owner = &core.capabilities[bound.index];
-            let context = AgentContext {
-                owner,
-                live,
-                resources: &bound.resources,
-                state: &mut self.0.state,
-                scratch: bound.scratch.as_mut(),
-                cancellation: &live.cancellation,
-                deadline,
-            };
-            let values = tokio::select! {
-                biased;
-                error = interrupted(&live.cancellation, deadline) => return Err(error),
-                result = bound.hooks.prepare_context(context, step) => result?,
-            };
-            contribution.instructions.extend(
-                values
-                    .instructions
-                    .into_iter()
-                    .map(|block| (InstructionAuthority::Capability(owner.id.clone()), block)),
-            );
-            contribution.data.extend(
-                values
-                    .data
-                    .into_iter()
-                    .map(|block| block.owned_by(&owner.id)),
-            );
-        }
         for layer in &live.chain.layers {
-            let values = live
-                .chain
-                .guard(layer.hooks.context(live.chain.view(layer, None)))
-                .await?;
+            let mut view = live.chain.view(layer, None);
+            view.live_overlay = live_overlay;
+            let values = live.chain.guard(layer.hooks.context(view)).await?;
             contribution.instructions.extend(
                 values
                     .instructions
@@ -834,12 +837,10 @@ impl EnteredRun {
 
     pub(super) async fn tool_candidates(
         &mut self,
-        step: &super::StepFacts,
     ) -> Result<Vec<crate::tools::surface::Candidate>, SafeFailure> {
         use crate::tools::surface::{Candidate, NATIVE_OWNER};
         let core = &self.0.definition.0;
         let live = &self.0.live;
-        let deadline = live.configuration.limits().deadline;
         let mut candidates: Vec<_> = core
             .tools
             .iter()
@@ -864,22 +865,9 @@ impl EnteredRun {
             {
                 continue;
             }
-            let context = AgentContext {
-                owner,
-                live,
-                resources: &bound.resources,
-                state: &mut self.0.state,
-                scratch: bound.scratch.as_mut(),
-                cancellation: &live.cancellation,
-                deadline,
-            };
-            let mut toolsets = tokio::select! {
-                biased;
-                error = interrupted(&live.cancellation, deadline) => return Err(error),
-                result = bound.hooks.prepare_tools(context, step) => result?,
-            };
+            let mut toolsets = Vec::new();
             let mut ids = BTreeSet::new();
-            for source in bound.hooks.toolsets() {
+            for source in &layer.sources {
                 if source.id().is_empty() || !ids.insert(source.id()) {
                     return Err(binding_failure(
                         "duplicate_toolset",
@@ -897,12 +885,6 @@ impl EnteredRun {
                     set.0.retain(|tool| {
                         let d = &tool.declaration;
                         tool.is_embedded_local()
-                            && matches!(
-                                d.source,
-                                crate::tools::ToolSource::Native
-                                    | crate::tools::ToolSource::Named(_)
-                            )
-                            && !d.transferable
                             && !d.defer
                             && scope.allowed.contains(&(owner.id.clone(), d.name.clone()))
                     });
@@ -956,14 +938,6 @@ impl EnteredRun {
         Ok(candidates)
     }
 
-    pub(super) async fn hooks(
-        &mut self,
-        entry: Entry<'_>,
-        entered: Option<&mut usize>,
-    ) -> Result<(), SafeFailure> {
-        self.hooks_with(entry, entered, None).await
-    }
-
     pub(super) async fn hooks_with(
         &mut self,
         entry: Entry<'_>,
@@ -986,7 +960,6 @@ impl EnteredRun {
                 deadline,
             };
             let hook = match entry {
-                Entry::Step(facts) => bound.hooks.on_step_enter(context, facts),
                 Entry::Attempt(facts) => bound.hooks.on_attempt_enter(context, facts),
                 Entry::Request(facts) => bound.hooks.on_model_request(context, facts),
                 Entry::Response(facts) => bound.hooks.on_model_response(context, facts),
@@ -1033,7 +1006,6 @@ impl EnteredRun {
                 deadline: Some(deadline.into_std()),
             };
             let hook = match exit {
-                Exit::Step(facts) => bound.hooks.on_step_exit(context, facts),
                 Exit::Attempt(facts) => bound.hooks.on_attempt_exit(context, facts),
             };
             let failure = match tokio::time::timeout_at(deadline, hook).await {

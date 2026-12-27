@@ -113,6 +113,22 @@ impl Inventory {
     }
     /// # Errors
     /// Rejects a stale handle.
+    pub fn set_group(
+        &mut self,
+        h: TargetHandle,
+        group: Option<super::ToolGroup>,
+    ) -> Result<(), SafeFailure> {
+        self.declaration(h)?.presentation.group = group;
+        Ok(())
+    }
+    /// # Errors
+    /// Rejects a stale handle or a hidden target.
+    pub fn set_defer_loading(&mut self, h: TargetHandle, defer: bool) -> Result<(), SafeFailure> {
+        self.declaration(h)?.defer_loading = defer;
+        Ok(())
+    }
+    /// # Errors
+    /// Rejects a stale handle.
     pub fn require_approval(&mut self, h: TargetHandle) -> Result<(), SafeFailure> {
         self.declaration(h)?.approval_required = true;
         Ok(())
