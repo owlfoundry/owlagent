@@ -1097,8 +1097,9 @@ impl<'a> Drain<'a> {
 mod tests {
     use super::*;
     use owlagent_core::{
-        ContextCounts, ContributionKey, LineageId, ModelCallId, RawUsageReport, SubsetInclusion,
-        Usage, UsageCounter, UsageId, UsageIssue, UsageIssueKind, UsageRecordId,
+        ContextGroup, ContextGroupUsage, ContextItemUsage, ContributionKey, LineageId, ModelCallId,
+        RawUsageReport, SubsetInclusion, UnmeasuredMedia, Usage, UsageCounter, UsageId, UsageIssue,
+        UsageIssueKind, UsageRecordId,
     };
 
     fn full_usage_evidence() -> RequestUsage {
@@ -1185,26 +1186,53 @@ mod tests {
     }
 
     fn full_context() -> ContextBreakdown {
-        let stats = ContextCounts {
-            characters: u64::MAX,
-            occurrences: u32::MAX,
-            distinct_versions: u32::MAX,
+        use ContextGroup::{
+            Conversation, EnvironmentContext, Memory, Other, RuntimeState, Skills, System,
+            ToolCalls, Tools,
         };
+        let mut groups = BTreeMap::new();
+        for group in [
+            System,
+            Tools,
+            Skills,
+            Memory,
+            EnvironmentContext,
+            RuntimeState,
+            Conversation,
+            ToolCalls,
+            Other,
+        ] {
+            let tool_calls = group == ToolCalls;
+            groups.insert(
+                group,
+                ContextGroupUsage {
+                    characters: u64::MAX,
+                    items: BTreeMap::from([(
+                        "total".into(),
+                        ContextItemUsage {
+                            characters: u64::MAX,
+                            occurrences: Some(u32::MAX),
+                            distinct_versions: Some(u32::MAX),
+                            calls: tool_calls.then_some(u32::MAX),
+                            argument_characters: tool_calls.then_some(u64::MAX),
+                            result_characters: tool_calls.then_some(u64::MAX),
+                        },
+                    )]),
+                    omitted_items: 0,
+                },
+            );
+        }
         ContextBreakdown {
-            system: stats,
-            tools: stats,
-            skills: stats,
-            memory: stats,
-            environment_context: stats,
-            runtime_state: stats,
-            conversation: stats,
-            tool_calls: stats,
-            other: stats,
-            calls: u32::MAX,
-            arguments: u32::MAX,
-            results: u32::MAX,
-            unmeasured_audio: u32::MAX,
-            unmeasured_other: u32::MAX,
+            counted_input_characters: u64::MAX,
+            groups,
+            unmeasured_content: [
+                UnmeasuredMedia::Audio,
+                UnmeasuredMedia::Image,
+                UnmeasuredMedia::Video,
+                UnmeasuredMedia::Document,
+                UnmeasuredMedia::Other,
+            ]
+            .into(),
             ..ContextBreakdown::default()
         }
     }

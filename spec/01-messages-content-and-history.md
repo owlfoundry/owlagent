@@ -11,23 +11,24 @@ A canonical message has one direction and an ordered sequence of parts.
 Direction determines which parts are legal; provenance determines who supplied them.
 A tool return travels toward the Model without becoming user-authored input.
 
-| Request part | Source                                      | Meaning                                      |
-| ------------ | ------------------------------------------- | -------------------------------------------- |
-| Instructions | Definition or authorized capability         | Behavior for the selected scope              |
-| User input   | Admitted caller or steering source          | Ordered content and input identity           |
-| Tool return  | Settlement of a specific call               | Result content and truthful disposition      |
-| Retry prompt | Validator or policy                         | Corrective input, optionally bound to a call |
-| Continuation | Driver or authorized history transformation | Reason and context for continued generation  |
+| Request part | Source                                        | Meaning                                      |
+| ------------ | --------------------------------------------- | -------------------------------------------- |
+| Instructions | Definition, authorized capability, or toolset | Behavior for the selected scope              |
+| User input   | Admitted caller or steering source            | Ordered content and input identity           |
+| Tool return  | Settlement of a specific call                 | Result content and truthful disposition      |
+| Retry prompt | Validator or policy                           | Corrective input, optionally bound to a call |
+| Continuation | Driver or authorized history transformation   | Reason and context for continued generation  |
 
-| Response part                         | Source               | Meaning                                              |
-| ------------------------------------- | -------------------- | ---------------------------------------------------- |
-| Text or media                         | Model                | Answer content in emission order                     |
-| Reasoning or thought signature        | Originating provider | Restricted data for compatible replay                |
-| Function call                         | Model                | Request to invoke a prepared tool                    |
-| Output call                           | Model                | Candidate for an output contract                     |
-| Native call or result                 | Provider             | Provider-owned activity and correlation              |
-| Opaque replay artifact                | Originating provider | Private replay data bound to its origin              |
-| Public encrypted reasoning or summary | Provider adapter     | Explicitly disclosed artifact or public summary text |
+| Response part                          | Source               | Meaning                                       |
+| -------------------------------------- | -------------------- | --------------------------------------------- |
+| Text or media                          | Model                | Answer content in emission order              |
+| Private reasoning or thought signature | Originating provider | Restricted data for compatible replay         |
+| Function call                          | Model                | Request to invoke a prepared tool             |
+| Output call                            | Model                | Candidate for an output contract              |
+| Native call or result                  | Provider             | Provider-owned activity and correlation       |
+| Opaque replay artifact                 | Originating provider | Private replay data bound to its origin       |
+| Public encrypted reasoning             | Provider adapter     | Explicitly disclosed artifact                 |
+| `Reasoning`                            | Provider adapter     | Summary or raw reasoning text with provenance |
 
 A message can mix compatible parts. Text on both sides of a call remains at its original positions.
 Quoted instructions retain the enclosing part's authority. A retrieved document remains data.
@@ -48,15 +49,16 @@ Content is an ordered composition of typed values. A scalar text convenience inp
 Empty content, an absent field, an empty string, JSON `null`, and an empty byte sequence remain distinct.
 Each receiving contract decides which of those values it accepts.
 
-| Content          | Canonical information                        | Projection constraint                   |
-| ---------------- | -------------------------------------------- | --------------------------------------- |
-| Text             | Exact Unicode text                           | Preserve boundaries that carry meaning  |
-| Structured data  | JSON value and intended role                 | Preserve types and numeric meaning      |
-| Image            | Media type, source and optional detail       | Match supported image inputs or outputs |
-| Audio            | Media type, source and format metadata       | Preserve encoding and channel semantics |
-| Video            | Media type, source and applicable timing     | Preserve ordering and declared ranges   |
-| Document or file | Media type, source and optional display name | Treat the name as metadata              |
-| Provider file    | Opaque file identity and origin              | Require compatible authorized access    |
+| Content          | Canonical information                             | Projection constraint                   |
+| ---------------- | ------------------------------------------------- | --------------------------------------- |
+| Text             | Exact Unicode text                                | Preserve boundaries that carry meaning  |
+| Structured data  | JSON value and intended role                      | Preserve types and numeric meaning      |
+| Image            | Media type, source and optional detail            | Match supported image inputs or outputs |
+| Audio            | Media type, source and format metadata            | Preserve encoding and channel semantics |
+| Video            | Media type, source and applicable timing          | Preserve ordering and declared ranges   |
+| Document or file | Media type, source and optional display name      | Treat the name as metadata              |
+| Provider file    | Opaque file identity and origin                   | Require compatible authorized access    |
+| `Object`         | `ObjectRef`, optional media type and display name | Resolve under current object authority  |
 
 Binary content uses a declared media type and a byte value or an explicitly supported external source.
 A URL is a locator. Passing a URL to a provider and fetching its bytes locally are different operations.
@@ -101,7 +103,9 @@ flowchart LR
 `BlobRef` serves private state reconstruction. A Model receives supported content, never a
 private locator. Missing, corrupt or unauthorized required bytes fail reconstruction.
 
-`ObjectRef` names an explicitly admitted [Agent object](12-memory-objects-and-media.md).
+`ObjectRef` names an explicitly admitted [Agent object](12-memory-objects-and-media.md) by catalog
+and object IDs. Optional `media_type` and `display_name` belong to the containing `Object` part
+and do not affect storage identity.
 [Tool substitution](05-tools-permissions-and-deferred.md) resolves it under current authority.
 Saving the reference in a message neither pins the object nor renews access.
 
@@ -119,7 +123,7 @@ An adapter must establish compatibility from trusted binding data before forward
 | Thought signature                              | Exact value and associated part                          | Compatible signed sequence only                    |
 | Private origin-bound replay artifact           | Exact payload, origin, type and attachment               | Compatible provider replay only                    |
 | Authorized public encrypted reasoning artifact | Exact encrypted value and adapter disclosure designation | Unmodified projection to an authorized audience    |
-| Public reasoning summary                       | Separate public text with summary provenance             | Audiences permitted by policy                      |
+| Reasoning text (`summary` or `raw`)            | Text, kind and nonempty provenance                       | Public summary projection accepts only `summary`   |
 
 A provider can associate a signature with a call, a text fragment, or a sequence.
 The Harness preserves that association, including relative order and required opaque companions.
@@ -141,10 +145,14 @@ Only an authorized history transformation can remove an omitted artifact from ca
 Public streams and telemetry exclude private replay data. Diagnostics, indexes and usage reports
 also exclude it. Checkpoint blobs inherit its access and retention policy.
 
-A public reasoning summary is separately supplied public text with summary provenance. The
-Harness never generates one by exposing hidden content. For public encrypted reasoning, the
-adapter must explicitly designate that exact value for disclosure and Host audience policy must
-permit it. [Display projection](15-ag-ui-stream-protocol-and-display.md) forwards it unchanged as
+`ResponsePart::Reasoning` carries text with an explicit `ReasoningTextKind`: `summary` for a
+separately supplied summary and `raw` for unabridged reasoning text. Raw text does not enter the
+summary projection. With no compatible replay mapping, model projection omits optional raw text
+and rejects required raw text. The Harness never generates a summary by exposing hidden content.
+
+For public encrypted reasoning, the adapter must explicitly designate that exact value for
+disclosure and Host audience policy must permit it.
+[Display projection](15-ag-ui-stream-protocol-and-display.md) forwards it unchanged as
 `REASONING_ENCRYPTED_VALUE`. Unmarked opaque values default to private replay data.
 
 ## From stream to response

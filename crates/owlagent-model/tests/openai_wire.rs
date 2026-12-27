@@ -13,8 +13,8 @@ use futures_util::StreamExt;
 use owlagent_core::{
     Annotations, BytesValue, CallArguments, CallDisposition, CallKey, Content, ErrorKind, InputId,
     InputKey, InputSource, InstructionSource, MediaSource, Message, ModelRequest, ModelResponse,
-    ProviderOrigin, RequestPart, ResponseId, ResponsePart, ResponseStatus, ThreadId, ToolCallPart,
-    ToolReturnPart,
+    ProviderOrigin, ReasoningTextKind, RequestPart, ResponseId, ResponsePart, ResponseStatus,
+    ThreadId, ToolCallPart, ToolReturnPart,
 };
 use owlagent_model::{
     BudgetDisposition, CancellationToken, DispatchDisposition, DispatchError, DispatchEvidence,
@@ -516,7 +516,7 @@ async fn responses_http_and_websocket_share_call_reasoning_and_native_semantics(
             matches!(&candidate.parts[0],ResponsePart::OutputCall(call) if call.provider_call_id.as_deref()==Some("call_portable") && call.key.ordinal == 0 && call.arguments==Some(CallArguments::InvalidRaw("{invalid".into())))
         );
         assert!(
-            matches!(&candidate.parts[1],ResponsePart::ReasoningSummary { text,.. } if text=="summary")
+            matches!(&candidate.parts[1],ResponsePart::Reasoning { kind: ReasoningTextKind::Summary, text,.. } if text=="summary")
         );
         assert!(
             matches!(&candidate.parts[2],ResponsePart::PrivateReasoning(part) if part.origin==model.profile().route.origin)
@@ -2592,7 +2592,7 @@ async fn edited_reasoning_cannot_replay_an_old_companion_or_drop_a_required_valu
     for replace_summary in [true, false] {
         let mut parts = candidate.parts.clone();
         if replace_summary {
-            let ResponsePart::ReasoningSummary { text, .. } = &mut parts[0] else {
+            let ResponsePart::Reasoning { text, .. } = &mut parts[0] else {
                 unreachable!()
             };
             *text = "edited summary".into();
@@ -2791,7 +2791,7 @@ async fn responses_ignores_progress_and_accepts_terminal_snapshot_extensions() {
         panic!("{result:?}");
     };
     assert!(
-        matches!(&candidate.parts[..], [ResponsePart::Content(Content::Text(text)), ResponsePart::ReasoningSummary { text: summary, .. }] if text == "kept" && summary == "summary")
+        matches!(&candidate.parts[..], [ResponsePart::Content(Content::Text(text)), ResponsePart::Reasoning { kind: ReasoningTextKind::Summary, text: summary, .. }] if text == "kept" && summary == "summary")
     );
     assert_eq!(result.evidence.native_effects, []);
     let outcome = model

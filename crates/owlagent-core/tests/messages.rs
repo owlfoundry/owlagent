@@ -120,6 +120,98 @@ fn validate(history: &CanonicalHistory) -> Result<HistoryFrontier, HistoryError>
 }
 
 #[test]
+fn reasoning_text_kind_is_explicit_on_the_wire() {
+    assert_eq!(ReasoningTextKind::default(), ReasoningTextKind::Summary);
+    for (kind, label) in [
+        (ReasoningTextKind::Summary, "summary"),
+        (ReasoningTextKind::Raw, "raw"),
+    ] {
+        let part = ResponsePart::Reasoning {
+            kind,
+            text: "reasoning text".into(),
+            provenance: "adapter".into(),
+            annotations: Annotations::new(),
+        };
+        let wire = json!({"reasoning": {
+            "kind": label, "text": "reasoning text", "provenance": "adapter"
+        }});
+        assert_eq!(serde_json::to_value(&part).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<ResponsePart>(wire).unwrap(), part);
+    }
+    assert!(
+        serde_json::from_value::<ResponsePart>(json!({"reasoning_summary": {
+            "text": "reasoning text", "provenance": "adapter"
+        }}))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ResponsePart>(json!({"reasoning": {
+            "text": "reasoning text", "provenance": "adapter"
+        }}))
+        .is_err()
+    );
+}
+
+#[test]
+fn object_content_keeps_metadata_outside_the_storage_identity() {
+    let reference = ObjectRef {
+        catalog_id: "catalog".into(),
+        object_id: "obj_image".into(),
+    };
+    let key = json!({"catalog_id": "catalog", "object_id": "obj_image"});
+    assert_eq!(serde_json::to_value(&reference).unwrap(), key);
+    for (media_type, display_name) in [
+        (None, None),
+        (Some("image/png".into()), Some("image.png".into())),
+    ] {
+        let content = Content::Object {
+            reference: reference.clone(),
+            media_type,
+            display_name,
+        };
+        let wire = if matches!(
+            &content,
+            Content::Object {
+                media_type: Some(_),
+                ..
+            }
+        ) {
+            json!({"object": {"reference": key, "media_type": "image/png", "display_name": "image.png"}})
+        } else {
+            json!({"object": {"reference": key}})
+        };
+        assert_eq!(serde_json::to_value(&content).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Content>(wire).unwrap(), content);
+    }
+}
+
+#[test]
+fn toolset_instruction_source_round_trips_as_distinct_provenance() {
+    let source = InstructionSource::Toolset("files".into());
+    let wire = json!({"toolset": "files"});
+    assert_eq!(serde_json::to_value(&source).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<InstructionSource>(wire).unwrap(),
+        source
+    );
+    let instructions = |source| {
+        history(vec![Message::Request(request(vec![
+            RequestPart::Instructions {
+                source,
+                scope: "global".into(),
+                content: vec![Content::Text("toolset instructions".into())],
+                annotations: Annotations::new(),
+            },
+        ]))])
+    };
+    assert!(validate(&instructions(source)).is_ok());
+    assert!(matches!(
+        validate(&instructions(InstructionSource::Toolset(String::new()))),
+        Err(HistoryError::InvalidProvenance)
+    ));
+}
+
+#[test]
 fn opaque_ids_preserve_empty_unicode_and_leading_zeroes() {
     for value in ["", "  ä\u{301}  ", "thread-ä", "run-01", "197"] {
         let id = RunId::new(value);

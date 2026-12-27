@@ -997,14 +997,11 @@ async fn input_count_repairs_once_in_the_same_attempt_without_summary_or_reproje
         assert_eq!(evidence.admissions.len(), expected_calls);
         if !reject_again && exact {
             assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
-            assert_eq!(
-                result.usage_snapshot.records[0]
-                    .context
-                    .as_ref()
-                    .unwrap()
-                    .system
-                    .occurrences,
-                0
+            let context = result.usage_snapshot.records[0].context.as_ref().unwrap();
+            assert!(
+                !context
+                    .groups
+                    .contains_key(&owlagent_core::ContextGroup::System)
             );
         }
     }

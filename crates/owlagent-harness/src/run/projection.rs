@@ -600,21 +600,7 @@ fn fits(
         ContextBudget::Characters { input_limit } => {
             let counts = crate::usage::measure(request, sidecar)
                 .ok_or_else(|| invalid("request_context_measure_failed"))?;
-            let text = [
-                counts.system,
-                counts.tools,
-                counts.skills,
-                counts.memory,
-                counts.environment_context,
-                counts.runtime_state,
-                counts.conversation,
-                counts.tool_calls,
-                counts.other,
-            ];
-            Ok(text
-                .into_iter()
-                .try_fold(0_u64, |total, count| total.checked_add(count.characters))
-                .is_some_and(|size| size <= *input_limit))
+            Ok(counts.counted_input_characters <= *input_limit)
         }
     }
 }

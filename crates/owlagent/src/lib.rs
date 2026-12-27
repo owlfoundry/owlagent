@@ -25,7 +25,10 @@ pub use owlagent_storage as storage;
 #[cfg(feature = "stream-protocol")]
 pub use owlagent_stream_protocol as stream_protocol;
 
-pub use owlagent_core::{BoxFuture, Content, SafeFailure, Usage};
+pub use owlagent_core::{
+    BoxFuture, Content, ContextGroupUsage, ContextItemUsage, ReasoningTextKind, SafeFailure,
+    UnmeasuredMedia, Usage,
+};
 #[cfg(feature = "realtime")]
 pub use owlagent_harness::run::LiveRunBuilder;
 pub use owlagent_harness::{
@@ -84,6 +87,10 @@ mod tests {
         same_type_id::<super::RunEvent<String>, harness::RunEvent<String>>();
         same_type_id::<super::RunStream<String>, harness::RunStream<String>>();
         same_type_id::<super::Content, owlagent_core::Content>();
+        same_type_id::<super::ReasoningTextKind, owlagent_core::ReasoningTextKind>();
+        same_type_id::<super::UnmeasuredMedia, owlagent_core::UnmeasuredMedia>();
+        same_type_id::<super::ContextItemUsage, owlagent_core::ContextItemUsage>();
+        same_type_id::<super::ContextGroupUsage, owlagent_core::ContextGroupUsage>();
         same_type_id::<super::Usage, owlagent_core::Usage>();
         same_type_id::<super::SafeFailure, owlagent_core::SafeFailure>();
         same_type_id::<dyn super::Model, dyn model::Model>();

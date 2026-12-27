@@ -140,7 +140,9 @@ impl From<&owlagent_core::CallReply> for PublicReply {
                     Content::Structured { value, .. } => {
                         PublicResultPart::Structured(value.clone())
                     }
-                    Content::Object(reference) => PublicResultPart::Object(reference.clone()),
+                    Content::Object { reference, .. } => {
+                        PublicResultPart::Object(reference.clone())
+                    }
                     Content::Image { .. } => PublicResultPart::ImageOmitted,
                     _ => PublicResultPart::MediaOmitted,
                 })

@@ -384,7 +384,7 @@ impl TestExecution {
             .control(control, |entry| entry.external.clone())?
             .ok_or_else(test_conflict)?
             .result(result, |attachment| {
-                !matches!(attachment, owlagent_core::Content::Object(_))
+                !matches!(attachment, owlagent_core::Content::Object { .. })
             })?;
         self.control(control, |entry| {
             if pending(entry.status) {

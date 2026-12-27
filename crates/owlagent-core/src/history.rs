@@ -498,7 +498,8 @@ fn is_reply(part: &RequestPart) -> bool {
 fn check_request_part(part: &RequestPart) -> Result<(), HistoryError> {
     let content = match part {
         RequestPart::Instructions {
-            source: crate::InstructionSource::Capability(name),
+            source:
+                crate::InstructionSource::Capability(name) | crate::InstructionSource::Toolset(name),
             ..
         } if name.is_empty() => return Err(HistoryError::InvalidProvenance),
         RequestPart::Instructions { content, .. }
@@ -729,7 +730,7 @@ fn response_slots(response: &ModelResponse) -> Result<Vec<CallSlot>, HistoryErro
             {
                 return Err(HistoryError::InvalidProvenance);
             }
-            ResponsePart::ReasoningSummary { provenance, .. } if provenance.is_empty() => {
+            ResponsePart::Reasoning { provenance, .. } if provenance.is_empty() => {
                 return Err(HistoryError::InvalidProvenance);
             }
             ResponsePart::Content(content) => check_content(content)?,

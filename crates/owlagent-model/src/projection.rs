@@ -6,7 +6,8 @@ use std::{
 
 use owlagent_core::{
     BytesValue, CanonicalHistory, Content, ErrorKind, MediaSource, Message, ModelResponse,
-    PartRange, ProviderOrigin, RequestPart, ResponseId, ResponsePart, SafeFailure,
+    PartRange, ProviderOrigin, ReasoningTextKind, RequestPart, ResponseId, ResponsePart,
+    SafeFailure,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -1006,7 +1007,7 @@ fn validate_content(
                 }
                 continue;
             }
-            Content::Object(_) => return Err(projection_failure("unresolved_content")),
+            Content::Object { .. } => return Err(projection_failure("unresolved_content")),
             Content::Text(_) | Content::Structured { .. } | Content::Speech { .. } => continue,
         };
         require_set(types.as_ref(), media_type, "unsupported_media_type")?;
@@ -1237,6 +1238,10 @@ fn project_response(
             }
         }
         match part {
+            ResponsePart::Reasoning {
+                kind: ReasoningTextKind::Raw,
+                ..
+            } => invalid[i] = true,
             ResponsePart::NativeToolCall(call) => {
                 if let Some(prior) = native.insert(&call.key, (i, call)) {
                     groups.join(i, prior.0);
@@ -1268,7 +1273,8 @@ fn project_response(
         .iter()
         .enumerate()
         .map(|(i, part)| {
-            restricted_origin(part).is_none() || !invalid_groups.contains(&groups.root(i))
+            (!invalid[i] && restricted_origin(part).is_none())
+                || !invalid_groups.contains(&groups.root(i))
         })
         .collect();
     if required.iter().any(|&i| {

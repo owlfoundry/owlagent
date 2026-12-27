@@ -408,10 +408,14 @@ async fn malformed_feedback_has_no_checkpoint_usage_or_execution_side_effects() 
                 else {
                     unreachable!()
                 };
-                attachments.push(Content::Object(ObjectRef {
-                    catalog_id: "foreign".into(),
-                    object_id: "secret".into(),
-                }));
+                attachments.push(Content::Object {
+                    reference: ObjectRef {
+                        catalog_id: "foreign".into(),
+                        object_id: "secret".into(),
+                    },
+                    media_type: None,
+                    display_name: None,
+                });
             }
             _ => unreachable!(),
         }

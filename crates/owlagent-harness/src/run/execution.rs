@@ -1995,7 +1995,7 @@ pub(crate) fn validate_external_result(
         ExternalResult::Failure => return Ok(()),
         ExternalResult::Success { attachments, .. }
             if !attachments.iter().all(|content| match content {
-                Content::Object(_) => true,
+                Content::Object { .. } => true,
                 Content::Image { source, .. }
                 | Content::Audio { source, .. }
                 | Content::Video { source, .. }

@@ -7,7 +7,7 @@ use owlagent_core::{
     Annotations, BlobIntegrity, BlobRef, BytesValue, CallArguments, CallDisposition, CallKey,
     Content, InputId, InputKey, InputSource, MediaSource, Message, ModelRequest, ModelResponse,
     NativeToolCallPart, NativeToolResultPart, OpaqueReplayArtifact, PartRange,
-    PrivateReasoningPart, RequestPart, ResponseId, ResponsePart, ResponseStatus,
+    PrivateReasoningPart, ReasoningTextKind, RequestPart, ResponseId, ResponsePart, ResponseStatus,
     ThoughtSignaturePart, ToolCallPart, ToolReturnPart,
 };
 use owlagent_model::{
@@ -280,7 +280,8 @@ fn replay_drops_incompatible_dependency_closure_and_remaps_independent_ranges() 
             ResponsePart::NativeToolCall(native),
             ResponsePart::NativeToolResult(result),
             ResponsePart::ToolCall(call),
-            ResponsePart::ReasoningSummary {
+            ResponsePart::Reasoning {
+                kind: ReasoningTextKind::Summary,
                 text: "portable".into(),
                 provenance: "provider".into(),
                 annotations: Annotations::new(),
@@ -317,7 +318,10 @@ fn replay_drops_incompatible_dependency_closure_and_remaps_independent_ranges() 
     let [
         ResponsePart::Content(Content::Text(first)),
         ResponsePart::ToolCall(call),
-        ResponsePart::ReasoningSummary { .. },
+        ResponsePart::Reasoning {
+            kind: ReasoningTextKind::Summary,
+            ..
+        },
         ResponsePart::Content(Content::Text(_)),
         ResponsePart::ThoughtSignature(retained),
     ] = projected.parts.as_slice()
@@ -354,6 +358,50 @@ fn replay_drops_incompatible_dependency_closure_and_remaps_independent_ranges() 
             &current,
             ProjectionOptions {
                 replay: required,
+                ..options()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "required_replay_unavailable"
+    );
+}
+
+#[test]
+fn projection_omits_optional_raw_reasoning_and_rejects_required_raw_reasoning() {
+    let profile = fixture_profile();
+    let mut history = history();
+    let id = ResponseId::new("prior");
+    let answer = ResponsePart::Content(Content::Text("answer".into()));
+    history.messages.push(Message::Response(ModelResponse {
+        id: id.clone(),
+        provider_response_id: None,
+        status: ResponseStatus::Accepted,
+        parts: vec![
+            ResponsePart::Reasoning {
+                kind: ReasoningTextKind::Raw,
+                text: "raw reasoning".into(),
+                provenance: "adapter".into(),
+                annotations: Annotations::new(),
+            },
+            answer.clone(),
+        ],
+        annotations: Annotations::new(),
+    }));
+    let prepared = prepare(&history, &profile, options()).unwrap();
+    let Message::Response(projected) = &prepared.history().messages[0] else {
+        panic!("response preserved");
+    };
+    assert_eq!(projected.parts, [answer]);
+    assert_eq!(
+        prepare(
+            &history,
+            &profile,
+            ProjectionOptions {
+                replay: ReplayRequirements {
+                    required_parts: BTreeMap::from([(id, BTreeSet::from([0]))]),
+                    ..ReplayRequirements::default()
+                },
                 ..options()
             }
         )

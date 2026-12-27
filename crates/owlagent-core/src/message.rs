@@ -31,6 +31,7 @@ pub struct ModelRequest {
 pub enum InstructionSource {
     Definition,
     Capability(String),
+    Toolset(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -99,6 +100,14 @@ pub enum ResponseStatus {
     InterruptedPrefix,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningTextKind {
+    #[default]
+    Summary,
+    Raw,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResponsePart {
@@ -107,7 +116,8 @@ pub enum ResponsePart {
     ThoughtSignature(ThoughtSignaturePart),
     OpaqueReplayArtifact(OpaqueReplayArtifact),
     PublicEncryptedReasoning(PublicEncryptedReasoning),
-    ReasoningSummary {
+    Reasoning {
+        kind: ReasoningTextKind,
         text: String,
         provenance: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -298,7 +308,13 @@ pub enum Content {
         media_type: Option<String>,
         display_name: Option<String>,
     },
-    Object(ObjectRef),
+    Object {
+        reference: ObjectRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+    },
     Speech {
         transcript: String,
         timing: Option<MediaTiming>,
