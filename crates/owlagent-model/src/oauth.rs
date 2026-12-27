@@ -266,7 +266,7 @@ impl OAuthTarget {
             Transport::WebSocket,
             allow_loopback_cleartext,
         )?;
-        crate::realtime::set_live_model(&mut target.url, &route.model_id);
+        crate::adapters::openai::realtime::set_live_model(&mut target.url, &route.model_id);
         Ok(target)
     }
 

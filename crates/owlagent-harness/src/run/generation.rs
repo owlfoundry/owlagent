@@ -184,7 +184,9 @@ impl RunDriver {
             ModelStreamEvent::PartStart { id, kind } => {
                 let kind = match kind {
                     PartKind::Text => PublicPartKind::Text,
-                    PartKind::ReasoningSummary { .. } => PublicPartKind::Reasoning,
+                    PartKind::ReasoningSummary { .. } | PartKind::ReasoningRaw { .. } => {
+                        PublicPartKind::Reasoning
+                    }
                     PartKind::FunctionCall { .. } | PartKind::OutputCall { .. } => {
                         PublicPartKind::ToolArguments
                     }

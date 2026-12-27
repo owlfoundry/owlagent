@@ -112,7 +112,7 @@ impl Model for LocalModel {
                 let turn = self.turns.fetch_add(1, Ordering::Relaxed);
                 let (mut events, reason, input, output) = match turn {
                     0 => {
-                        assert_eq!(dispatch.prepared.tools()[0].name, "local_lookup");
+                        assert_eq!(dispatch.prepared.tools()[0].name(), "local_lookup");
                         (
                             part(
                                 0,

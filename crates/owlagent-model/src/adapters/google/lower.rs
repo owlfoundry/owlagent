@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    OutputRequirement, PreparedModelRequest, ToolChoice, ToolKind,
+    OutputRequirement, PreparedModelRequest, Strictness, ToolChoice, ToolDefinition,
     projection::{projection_digest, projection_failure},
     stream::REPLAY_BINDING,
 };
@@ -104,6 +104,10 @@ fn push_user_parts(contents: &mut Vec<Value>, parts: Vec<Value>, is_reply: bool)
     turn(contents, "user", "parts", parts, merge);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "apply the validated generation configuration together"
+)]
 fn configure(
     prepared: &PreparedModelRequest,
     options: &GenerateContentOptions,
@@ -164,22 +168,38 @@ fn configure(
     let mut tools = Vec::new();
     let mut declarations = Vec::new();
     for tool in prepared.tools().iter().chain(out) {
-        match &tool.kind {
-            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => {
-                if !tool.schema.is_object() {
+        match tool {
+            ToolDefinition::Function {
+                name,
+                input_schema,
+                description,
+                strict,
+                defer_loading,
+            } => {
+                if !input_schema.is_object() || *defer_loading || *strict == Strictness::Required {
                     return Err(unsupported());
                 }
-                declarations.push(json!({"name":tool.name, "parametersJsonSchema":tool.schema}));
+                let mut declaration = json!({"name":name, "parametersJsonSchema":input_schema});
+                if let Some(description) = description {
+                    declaration["description"] = json!(description);
+                }
+                declarations.push(declaration);
             }
-            ToolKind::Native { kind }
-                if kind == "code_execution"
-                    && tool.schema.as_object().is_some_and(Map::is_empty) =>
+            ToolDefinition::Native { kind, options, .. }
+                if options.as_object().is_some_and(Map::is_empty) =>
             {
-                tools.push(json!({"codeExecution":{}}));
+                let key = match kind.as_str() {
+                    "code_execution" => "codeExecution",
+                    "google_search" => "googleSearch",
+                    "url_context" => "urlContext",
+                    _ => return Err(unsupported()),
+                };
+                tools.push(json!({(key):{}}));
             }
-            ToolKind::Native { .. } => return Err(unsupported()),
+            ToolDefinition::Native { .. } => return Err(unsupported()),
         }
     }
+
     if !declarations.is_empty() {
         tools.push(json!({"functionDeclarations":declarations}));
     }

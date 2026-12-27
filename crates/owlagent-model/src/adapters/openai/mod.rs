@@ -32,8 +32,8 @@ use super::{
     AuthSource, EndpointPolicy, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, scoped_client},
     http::{
-        ReadFailure, SseConnection, SseResponse, after_send, before_send, extract_http_cause,
-        headers, stream_error_cause,
+        ReadFailure, SseConnection, SseOperation, SseResponse, after_send, before_send,
+        extract_http_cause, headers, stream_error_cause,
     },
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
@@ -73,11 +73,20 @@ pub enum ResponsesTransport {
     PreferWsAllowHttp,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PromptCacheKeyPolicy {
+    #[default]
+    Auto,
+    Disabled,
+}
+
 #[derive(Clone, Default)]
 pub struct ResponsesOptions {
     pub websocket_url: Option<String>,
     pub transport: ResponsesTransport,
-    pub prompt_cache_key: bool,
+    pub prompt_cache_key: PromptCacheKeyPolicy,
+    /// Opt in to provider-stored background responses and HTTP stream retrieval.
+    pub background: bool,
     /// Host-bound header. Explicit permitted request cache keys still take precedence in the body.
     pub affinity_header: Option<String>,
     pub retained_prefix: Option<RetainedPrefix>,
@@ -125,7 +134,7 @@ impl Connection {
     async fn sse(
         &self,
         dispatch: &DispatchRequest,
-        body: &Value,
+        operation: SseOperation<'_>,
         lowered: Option<&ResponsesRequest>,
         owned: &HeaderMap,
         attempt: &mut ReplayAttempt,
@@ -135,7 +144,7 @@ impl Connection {
             .http
             .send(
                 dispatch,
-                body,
+                operation,
                 owned,
                 attempt,
                 |_| Ok(()),
@@ -255,6 +264,13 @@ impl OpenAiResponses {
             .public_encrypted_reasoning
             .as_ref()
             .is_some_and(String::is_empty)
+        {
+            return Err(projection_failure("invalid_responses_options"));
+        }
+        if options.background
+            && ["stream", "starting_after"]
+                .iter()
+                .any(|key| policy.fixed_query.contains_key(*key))
         {
             return Err(projection_failure("invalid_responses_options"));
         }
@@ -384,6 +400,10 @@ impl OpenAiResponses {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bind establishment to exactly one authorized transport path"
+    )]
     async fn establish_on(
         &self,
         request: ModelStreamRequest,
@@ -400,10 +420,6 @@ impl OpenAiResponses {
             cancel,
             transport,
             |dispatch| async move {
-                no_continuation(&dispatch)?;
-                let lowered = self
-                    .lower(&dispatch.prepared, transport)
-                    .map_err(before_send)?;
                 let mut owned = HeaderMap::new();
                 if let Some(name) = &self.affinity_header {
                     let affinity =
@@ -416,17 +432,64 @@ impl OpenAiResponses {
                         })?,
                     );
                 }
+                let endpoint_digest = || {
+                    use sha2::{Digest as _, Sha256};
+                    Sha256::digest(self.common.http.endpoint.target.url().as_bytes()).into()
+                };
+                if let Some(suspension) = &dispatch.continuation {
+                    if !self.options.background || transport != Transport::Http {
+                        return Err(before_send(projection_failure(
+                            "openai_continuation_unsupported",
+                        )));
+                    }
+                    let requirements = suspension.requirements();
+                    let (decoder, starting_after) = ResponsesDecoder::resume(
+                        requirements,
+                        &dispatch.binding.response,
+                        self.options.public_encrypted_reasoning.as_deref(),
+                        endpoint_digest(),
+                        self.common.http.endpoint.limits.total_bytes,
+                    )
+                    .map_err(before_send)?;
+                    let wire = self
+                        .common
+                        .sse(
+                            &dispatch,
+                            SseOperation::Retrieve {
+                                response_id: &requirements.predecessor,
+                                starting_after,
+                            },
+                            None,
+                            &owned,
+                            &mut attempt,
+                        )
+                        .await?;
+                    return open(
+                        wire,
+                        Decoder::Responses(decoder),
+                        transport,
+                        None,
+                        Some(self.common.http.endpoint.limits.total_bytes),
+                        #[cfg(feature = "oauth")]
+                        &attempt,
+                    )
+                    .await;
+                }
+                let lowered = self
+                    .lower(&dispatch.prepared, transport)
+                    .map_err(before_send)?;
                 let decoder = Decoder::Responses(ResponsesDecoder::new(
                     dispatch.prepared.output(),
                     self.options.public_encrypted_reasoning.clone(),
                     dispatch.binding.response.clone(),
+                    self.options.background.then(endpoint_digest),
                 ));
                 let wire = match transport {
                     Transport::Http => {
                         self.common
                             .sse(
                                 &dispatch,
-                                &lowered.body,
+                                SseOperation::Create(&lowered.body),
                                 Some(&lowered),
                                 &owned,
                                 &mut attempt,
@@ -454,6 +517,9 @@ impl OpenAiResponses {
                     decoder,
                     transport,
                     Some(&lowered),
+                    self.options
+                        .background
+                        .then_some(self.common.http.endpoint.limits.total_bytes),
                     #[cfg(feature = "oauth")]
                     &attempt,
                 )
@@ -653,6 +719,7 @@ impl OpenAiResponses {
 #[derive(Clone)]
 pub struct ChatCompletionsOptions {
     pub include_usage: bool,
+    pub prompt_cache_key: PromptCacheKeyPolicy,
     /// Name of a compatibility delta property containing private reasoning text.
     pub private_reasoning_field: Option<String>,
 }
@@ -661,6 +728,7 @@ impl Default for ChatCompletionsOptions {
     fn default() -> Self {
         Self {
             include_usage: true,
+            prompt_cache_key: PromptCacheKeyPolicy::Auto,
             private_reasoning_field: None,
         }
     }
@@ -765,7 +833,7 @@ impl Model for OpenAiChatCompletions {
                         transport,
                         move |dispatch| async move {
                             no_continuation(&dispatch)?;
-                            let body = lower::chat(&dispatch.prepared, self.options.include_usage)
+                            let body = lower::chat(&dispatch.prepared, &self.options)
                                 .map_err(before_send)?;
                             let decoder = Decoder::Chat(ChatDecoder::new(
                                 dispatch.prepared.output(),
@@ -773,12 +841,19 @@ impl Model for OpenAiChatCompletions {
                             ));
                             let wire = self
                                 .common
-                                .sse(&dispatch, &body, None, &HeaderMap::new(), &mut attempt)
+                                .sse(
+                                    &dispatch,
+                                    SseOperation::Create(&body),
+                                    None,
+                                    &HeaderMap::new(),
+                                    &mut attempt,
+                                )
                                 .await?;
                             open(
                                 wire,
                                 decoder,
                                 transport,
+                                None,
                                 None,
                                 #[cfg(feature = "oauth")]
                                 &attempt,
@@ -917,6 +992,7 @@ struct StreamState {
     wire: Wire,
     decoder: Decoder,
     events: events::Events,
+    resume_limit: Option<usize>,
 }
 
 async fn open(
@@ -924,6 +1000,7 @@ async fn open(
     mut decoder: Decoder,
     transport: Transport,
     lowered: Option<&ResponsesRequest>,
+    resume_limit: Option<usize>,
     #[cfg(feature = "oauth")] attempt: &ReplayAttempt,
 ) -> Result<DispatchStream, DispatchError> {
     #[cfg(feature = "oauth")]
@@ -992,6 +1069,7 @@ async fn open(
             wire,
             decoder,
             events,
+            resume_limit,
         },
         StreamState::next,
     );
@@ -1043,10 +1121,30 @@ impl StreamState {
             }
             match self.wire.next().await {
                 Ok(Some(frame)) => self.decoder.decode(&frame, &mut self.events),
-                Ok(None) => return None,
-                Err(failure) => return Some((failure.into_event(), self)),
+                Ok(None) => {
+                    let event = self.suspend()?;
+                    return Some((event, self));
+                }
+                Err(failure) => {
+                    let event = if failure.failure.code == "provider_http_io"
+                        && matches!(&self.wire, Wire::Sse(reader) if reader.at_frame_boundary())
+                    {
+                        self.suspend().unwrap_or_else(|| failure.into_event())
+                    } else {
+                        failure.into_event()
+                    };
+                    return Some((event, self));
+                }
             }
         }
+    }
+
+    fn suspend(&mut self) -> Option<ProviderEvent> {
+        let limit = self.resume_limit.take()?;
+        if let (Wire::Sse(_), Decoder::Responses(decoder)) = (&self.wire, &self.decoder) {
+            return decoder.suspension(limit).map(ProviderEvent::Suspended);
+        }
+        None
     }
 }
 

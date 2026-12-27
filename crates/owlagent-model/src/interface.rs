@@ -40,11 +40,6 @@ pub trait Model: Send + Sync {
         None
     }
 
-    #[doc(hidden)]
-    fn recovery_plan(&self) -> Option<&crate::recovery::RecoveryPlan> {
-        None
-    }
-
     /// Returns one effective, exact wire repair of the detached projection, if supported.
     fn repair_projection(
         &self,
@@ -128,6 +123,7 @@ pub struct ResponseCandidate {
     pub metadata: StreamMetadata,
     pub parts: Vec<ResponsePart>,
     pub finish_reason: FinishReason,
+    pub invalid_structured_output: bool,
     pub safe_detail: Option<String>,
     pub usage: RequestUsage,
 }
@@ -955,6 +951,10 @@ impl ModelStream {
     }
 
     fn completed(&mut self, reason: FinishReason, safe_detail: Option<String>) {
+        let invalid_structured_output = self.assembler.invalid_structured_output();
+        if invalid_structured_output && reason != FinishReason::Stop {
+            return self.interrupt(protocol("invalid_structured_part"));
+        }
         let parts = if reason.truncated() {
             self.assembler.interrupted_parts()
         } else {
@@ -980,6 +980,7 @@ impl ModelStream {
                 metadata: self.metadata.clone(),
                 parts,
                 finish_reason: reason,
+                invalid_structured_output,
                 safe_detail,
                 usage: self.usage.usage().clone(),
             })),

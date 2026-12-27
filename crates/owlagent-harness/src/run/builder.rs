@@ -88,7 +88,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> RunBuilder<D, O, RestoreRequest
 #[must_use]
 pub struct LiveRunBuilder<D, O> {
     run: RunBuilder<D, O>,
-    model: Arc<owlagent_model::realtime::OpenAiRealtime>,
+    model: Arc<dyn owlagent_model::realtime::RealtimeModel>,
     desktop: Option<crate::realtime::LiveDesktopConfig>,
 }
 
@@ -97,7 +97,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
     pub(crate) fn new(
         definition: AgentDefinition,
         input: RunInput,
-        model: Arc<owlagent_model::realtime::OpenAiRealtime>,
+        model: Arc<dyn owlagent_model::realtime::RealtimeModel>,
     ) -> Self {
         Self {
             run: RunBuilder::new(definition, input),

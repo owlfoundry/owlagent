@@ -78,7 +78,11 @@
                     "type": "function"
                   }
                 ],
-                "type": "realtime"
+                "type": "realtime",
+                "truncation": {
+                  "type": "retention_ratio",
+                  "retention_ratio": 0.8
+                }
               },
               "type": "session.update"
             }

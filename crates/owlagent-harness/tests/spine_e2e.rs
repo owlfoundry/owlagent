@@ -52,7 +52,7 @@ use owlagent_harness::{
 };
 use owlagent_model::{
     BudgetDisposition, CacheTtl, DispatchEvidence, InstructionStability, Model,
-    NewGenerationReason, PromptCacheConfig, Support, ToolKind, ToolSchemaSpec,
+    NewGenerationReason, PromptCacheConfig, Support, ToolDefinition,
     adapters::{
         EndpointPolicy, StaticApiKey, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions},
@@ -383,10 +383,12 @@ fn failure(code: &str) -> SafeFailure {
 fn output() -> OutputContract<String> {
     OutputContract::new(
         OutputSchema::Tools {
-            declarations: vec![ToolSchemaSpec {
+            declarations: vec![ToolDefinition::Function {
                 name: "answer".into(),
-                schema: json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}),
-                kind: ToolKind::Function,
+                input_schema: json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}),
+                description: None,
+                strict: owlagent_model::Strictness::Auto,
+                defer_loading: false,
             }],
             forced_choice: None,
         },

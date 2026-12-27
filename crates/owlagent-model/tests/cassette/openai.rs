@@ -1,3 +1,4 @@
+use crate::common::recovery::{FallbackScenario, FreshPlan, GenerationProjector, RepairScenario};
 use std::{collections::BTreeSet, sync::Arc};
 
 use owlagent_core::{
@@ -6,11 +7,10 @@ use owlagent_core::{
     ResponseId, ResponsePart, ResponseStatus, ToolCallPart, ToolReturnPart,
 };
 use owlagent_model::{
-    BudgetDisposition, CancellationToken, EstablishError, FreshPlan, GenerationBinding,
-    GenerationLimits, GenerationProjector, InstructionOverlay, Model, ModelCapabilities,
-    ModelFallback, ModelProfile, ModelRoute, ModelStreamOutcome, NewGenerationReason,
-    ProjectionOptions, ResponseCandidate, SelfHealingModel, StreamDisposition, Support, ToolKind,
-    ToolSchemaSpec, TransientInstruction, Transport,
+    BudgetDisposition, CancellationToken, EstablishError, GenerationBinding, GenerationLimits,
+    InstructionOverlay, Model, ModelCapabilities, ModelProfile, ModelRoute, ModelStreamOutcome,
+    NewGenerationReason, ProjectionOptions, ResponseCandidate, StreamDisposition, Support,
+    ToolDefinition, TransientInstruction, Transport,
     adapters::{
         StaticApiKey,
         openai::{
@@ -66,11 +66,13 @@ pub fn profile(adapter: &str, family: &str, name: &str, role: &str) -> ModelProf
     }
 }
 
-pub fn tool(name: &str) -> ToolSchemaSpec {
-    ToolSchemaSpec {
+pub fn tool(name: &str) -> ToolDefinition {
+    ToolDefinition::Function {
         name: name.into(),
-        kind: ToolKind::Function,
-        schema: json!({"type":"object","properties":{"n":{"type":"integer"}}}),
+        input_schema: json!({"type":"object","properties":{"n":{"type":"integer"}}}),
+        description: None,
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
     }
 }
 
@@ -200,7 +202,7 @@ pub async fn text_cache(case: &str) {
         &wire,
         "gpt-fixture",
         ResponsesOptions {
-            prompt_cache_key: true,
+            prompt_cache_key: owlagent_model::adapters::openai::PromptCacheKeyPolicy::Auto,
             ..ResponsesOptions::default()
         },
     );
@@ -379,7 +381,7 @@ fn fresh_after_unused(admission: &Admission, reason: NewGenerationReason) {
 pub async fn rate_limit(case: &str) {
     let wire = super::replay(case).await;
     let primary = Arc::new(responses(&wire, "gpt-primary", ResponsesOptions::default()));
-    let fallback = ModelFallback::new(
+    let fallback = FallbackScenario::new(
         primary.clone(),
         [Arc::new(responses(
             &wire,
@@ -454,7 +456,7 @@ pub async fn input_limit(case: &str) {
         .await
         .err()
         .unwrap();
-    let wrapped = SelfHealingModel::new(model, &projector(h.clone(), plan.clone()));
+    let wrapped = RepairScenario::new(model, &projector(h.clone(), plan.clone()));
     let admission = Admission::default();
     let (_, snap) = run(&wrapped, 2, &h, plan.clone(), &admission)
         .await

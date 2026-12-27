@@ -9,7 +9,7 @@ use owlagent_core::{
     PartRange, ProviderOrigin, ReasoningTextKind, RequestPart, ResponseId, ResponsePart,
     SafeFailure,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -18,22 +18,58 @@ use crate::{
     Transport, failure,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ToolSchemaSpec {
-    pub name: String,
-    pub schema: Value,
-    pub kind: ToolKind,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strictness {
+    #[default]
+    Auto,
+    Required,
+    Off,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub enum ToolKind {
-    Function,
-    /// Preserve the external schema without asking the provider to enforce strict mode.
-    NonStrictFunction,
-    Proxy,
-    Native {
-        kind: String,
+impl Strictness {
+    pub(crate) const fn enabled(self, capability: Support) -> bool {
+        match self {
+            Self::Auto => matches!(capability, Support::Yes),
+            Self::Required => true,
+            Self::Off => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ToolDefinition {
+    Function {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        input_schema: Value,
+        strict: Strictness,
+        #[serde(default)]
+        defer_loading: bool,
     },
+    Native {
+        name: String,
+        kind: String,
+        options: Value,
+    },
+}
+
+impl ToolDefinition {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Function { name, .. } | Self::Native { name, .. } => name,
+        }
+    }
+
+    #[must_use]
+    pub const fn input_schema(&self) -> Option<&Value> {
+        match self {
+            Self::Function { input_schema, .. } => Some(input_schema),
+            Self::Native { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -48,7 +84,7 @@ pub enum OutputRequirement {
         schema: Value,
     },
     OutputTool {
-        declarations: Vec<ToolSchemaSpec>,
+        declarations: Vec<ToolDefinition>,
         forced_choice: Option<String>,
     },
 }
@@ -222,7 +258,7 @@ pub struct ProjectionOptions {
     /// Exact canonical request media positions for which a text notice is authorized.
     pub lossy_media: BTreeSet<MediaTarget>,
     pub requires_predecessor: bool,
-    pub tools: Vec<ToolSchemaSpec>,
+    pub tools: Vec<ToolDefinition>,
     pub output: OutputRequirement,
     pub settings: RequestSettings,
     pub replay: ReplayRequirements,
@@ -241,7 +277,7 @@ struct Prepared {
     history: Arc<CanonicalHistory>,
     instructions: Vec<TransientInstruction>,
     history_instruction_role: Option<&'static str>,
-    tools: Vec<ToolSchemaSpec>,
+    tools: Vec<ToolDefinition>,
     output: OutputRequirement,
     settings: RequestSettings,
     headers: BTreeMap<String, String>,
@@ -282,7 +318,7 @@ macro_rules! request_accessors {
 impl PreparedModelRequest {
     request_accessors! {
         profile: ModelProfile, requested_id: str, history: CanonicalHistory,
-        instructions: [TransientInstruction], tools: [ToolSchemaSpec], output: OutputRequirement,
+        instructions: [TransientInstruction], tools: [ToolDefinition], output: OutputRequirement,
         settings: RequestSettings, headers: BTreeMap<String, String>,
         overlays: BTreeMap<usize, InstructionOverlay>, required_parts: BTreeSet<PartTarget>,
         lossy_media: BTreeSet<MediaTarget>,
@@ -396,7 +432,7 @@ impl PreparedModelRequest {
             requested_id: &'a str,
             history: &'a CanonicalHistory,
             instructions: &'a [TransientInstruction],
-            tools: &'a [ToolSchemaSpec],
+            tools: &'a [ToolDefinition],
             output: &'a OutputRequirement,
             settings: RequestSettings,
             transport: Transport,
@@ -841,21 +877,34 @@ fn valid_name(name: &str) -> bool {
 
 fn validate_tools(
     profile: &ModelProfile,
-    tools: &[ToolSchemaSpec],
+    tools: &[ToolDefinition],
     output: &OutputRequirement,
     settings: &RequestSettings,
 ) -> Result<(), SafeFailure> {
     let cap = &profile.capabilities;
     let mut names = BTreeSet::new();
     for tool in tools {
-        if !valid_name(&tool.name) || !names.insert(tool.name.as_str()) {
+        if !valid_name(tool.name()) || !names.insert(tool.name()) {
             return Err(projection_failure("invalid_tool_name"));
         }
-        match &tool.kind {
-            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => {
+        match tool {
+            ToolDefinition::Function {
+                strict,
+                defer_loading,
+                ..
+            } => {
                 require(cap.function_tools, "unsupported_function_tools")?;
+                if *strict == Strictness::Required {
+                    require(cap.strict_tools, "unsupported_strict_tools")?;
+                }
+                if *defer_loading
+                    && (settings.deferral.is_none()
+                        || matches!(&settings.tool_choice, Some(ToolChoice::Named(name)) if name == tool.name()))
+                {
+                    return Err(projection_failure("inactive_deferred_tool"));
+                }
             }
-            ToolKind::Native { kind } => {
+            ToolDefinition::Native { kind, .. } => {
                 require(cap.native_tools, "unsupported_native_tools")?;
                 require_set(
                     cap.native_tool_kinds.as_ref(),
@@ -889,16 +938,24 @@ fn validate_tools(
                 return Err(projection_failure("missing_output_tool"));
             }
             for tool in declarations {
-                if tool.kind != ToolKind::Function
-                    || !valid_name(&tool.name)
-                    || !names.insert(tool.name.as_str())
-                {
+                let ToolDefinition::Function {
+                    strict,
+                    defer_loading: false,
+                    ..
+                } = tool
+                else {
+                    return Err(projection_failure("invalid_output_tool"));
+                };
+                if *strict == Strictness::Required {
+                    require(cap.strict_tools, "unsupported_strict_tools")?;
+                }
+                if !valid_name(tool.name()) || !names.insert(tool.name()) {
                     return Err(projection_failure("invalid_output_tool"));
                 }
             }
             if let Some(name) = forced_choice {
                 require(cap.forced_output_choice, "unsupported_forced_output_choice")?;
-                if !declarations.iter().any(|tool| &tool.name == name)
+                if !declarations.iter().any(|tool| tool.name() == name)
                     || settings.tool_choice.is_some()
                 {
                     return Err(projection_failure("invalid_forced_output_choice"));

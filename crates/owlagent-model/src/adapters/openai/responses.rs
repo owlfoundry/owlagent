@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     FinishReason, NativeEffectEvidence, OutputRequirement, PartId, PartKind, PartValue,
-    ProviderEvent, ReplayBytes, stream::protocol,
+    ProviderEvent, ReplayBytes, SuspensionRequirements, stream::protocol,
 };
 
 use super::super::output::OutputKinds;
@@ -17,9 +17,11 @@ use super::events::{
     nonempty,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ResponsesDecoder {
     state: EventState,
     response: ResponseId,
+    #[serde(skip)]
     frame_native: Vec<NativeEffectEvidence>,
     kinds: OutputKinds,
     items: BTreeMap<usize, Item>,
@@ -27,8 +29,11 @@ pub(super) struct ResponsesDecoder {
     call_ids: BTreeSet<String>,
     public_encrypted: Option<String>,
     refusal: bool,
+    resume_endpoint: Option<[u8; 32]>,
+    cursor: Option<u64>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Item {
     index: u32,
     id: String,
@@ -41,11 +46,13 @@ struct Item {
     closed_snapshot: Option<Value>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Function {
     id: String,
     name: String,
     arguments: Fragment,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Native {
     part: PartId,
     observed: NativeEffectEvidence,
@@ -63,6 +70,7 @@ impl ResponsesDecoder {
         output: &OutputRequirement,
         public_encrypted: Option<String>,
         response: ResponseId,
+        resume_endpoint: Option<[u8; 32]>,
     ) -> Self {
         Self {
             state: EventState::default(),
@@ -74,7 +82,46 @@ impl ResponsesDecoder {
             call_ids: BTreeSet::new(),
             public_encrypted,
             refusal: false,
+            resume_endpoint,
+            cursor: None,
         }
+    }
+
+    pub(super) fn resume(
+        requirements: &SuspensionRequirements,
+        response: &ResponseId,
+        disclosure: Option<&str>,
+        endpoint: [u8; 32],
+        limit: usize,
+    ) -> DecodeResult<(Self, u64)> {
+        let denied = || protocol("openai_invalid_resume_state");
+        if requirements.continuation.len() > limit {
+            return Err(denied());
+        }
+        let state: Self = serde_json::from_str(&requirements.continuation).map_err(|_| denied())?;
+        let cursor = state.cursor.ok_or_else(denied)?;
+        if state.resume_endpoint != Some(endpoint)
+            || &state.response != response
+            || state.public_encrypted.as_deref() != disclosure
+            || state.response_id() != Some(requirements.predecessor.as_str())
+            || !valid_response_id(&requirements.predecessor)
+        {
+            return Err(denied());
+        }
+        Ok((state, cursor))
+    }
+
+    pub(super) fn suspension(&self, limit: usize) -> Option<SuspensionRequirements> {
+        self.cursor?;
+        let predecessor = self
+            .response_id()
+            .filter(|id| valid_response_id(id))?
+            .to_owned();
+        let continuation = serde_json::to_string(self).ok()?;
+        (continuation.len() <= limit).then_some(SuspensionRequirements {
+            predecessor,
+            continuation,
+        })
     }
 
     #[expect(
@@ -83,6 +130,16 @@ impl ResponsesDecoder {
     )]
     pub(super) fn step(&mut self, wire: &Value, events: &mut Events) -> DecodeResult {
         let kind = field(wire, "type")?;
+        if kind == "keepalive" {
+            return Ok(());
+        }
+        if self.resume_endpoint.is_some() {
+            let cursor = wire["sequence_number"].as_u64().ok_or_else(invalid)?;
+            if self.cursor.is_some_and(|previous| previous >= cursor) {
+                return Err(protocol("openai_conflicting_sequence_number"));
+            }
+            self.cursor = Some(cursor);
+        }
         let action = kind.rsplit('.').next();
         if let Some(response) = wire.get("response").filter(|value| value.is_object()) {
             self.state.observe(response, false, events)?;
@@ -175,7 +232,11 @@ impl ResponsesDecoder {
                     events,
                 )?;
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done" => {
+                let raw = kind.starts_with("response.reasoning_text.");
                 let closure = if action == Some("done") {
                     Closure::Explicit
                 } else {
@@ -191,8 +252,19 @@ impl ResponsesDecoder {
                 )?;
                 self.text(
                     wire,
-                    index(wire, "summary_index")?,
-                    FragmentKind::Summary,
+                    index(
+                        wire,
+                        if raw {
+                            "content_index"
+                        } else {
+                            "summary_index"
+                        },
+                    )?,
+                    if raw {
+                        FragmentKind::Raw
+                    } else {
+                        FragmentKind::Summary
+                    },
                     Some(value),
                     closure,
                     events,
@@ -360,9 +432,8 @@ impl ResponsesDecoder {
         events: &mut Events,
     ) -> DecodeResult {
         let item = find_item(&mut self.items, wire)?;
-        if (kind == FragmentKind::Summary && item.kind != "reasoning")
-            || (kind != FragmentKind::Summary && item.kind != "message")
-        {
+        let reasoning = matches!(kind, FragmentKind::Summary | FragmentKind::Raw);
+        if (reasoning && item.kind != "reasoning") || (!reasoning && item.kind != "message") {
             return Err(invalid());
         }
         update_fragment(item, index, kind, value, closure, &mut self.state, events)
@@ -386,7 +457,7 @@ impl ResponsesDecoder {
         }
         let native = match kind {
             "message" | "reasoning" | "function_call" => None,
-            "web_search_call" | "file_search_call" | "code_interpreter_call" => {
+            _ if is_native(kind) => {
                 let tool = kind.strip_suffix("_call").ok_or_else(invalid)?;
                 let observed = NativeEffectEvidence {
                     key: CallKey {
@@ -486,21 +557,30 @@ impl ResponsesDecoder {
         closure: Closure,
         events: &mut Events,
     ) -> DecodeResult {
-        let summary = raw["type"] == "reasoning";
-        let key = if summary { "summary" } else { "content" };
-        if !summary && raw.get("role").is_some_and(|role| role != "assistant") {
+        let reasoning = raw["type"] == "reasoning";
+        if !reasoning && raw.get("role").is_some_and(|role| role != "assistant") {
             return Err(invalid());
         }
-        if matches!(closure, Closure::Explicit | Closure::Complete) && !raw[key].is_array() {
-            return Err(protocol("openai_incomplete_output_snapshot"));
-        }
-        if let Some(parts) = raw[key].as_array() {
+        let keys: &[_] = if reasoning {
+            &["summary", "content"]
+        } else {
+            &["content"]
+        };
+        for &key in keys {
+            let raw_reasoning = reasoning && key == "content";
+            let parts = raw[key].as_array();
+            let closing = matches!(closure, Closure::Explicit | Closure::Complete);
+            if (closing && !raw_reasoning || !raw[key].is_null()) && parts.is_none() {
+                return Err(protocol("openai_incomplete_output_snapshot"));
+            }
+            let parts = parts.map_or(&[][..], Vec::as_slice);
             for (position, part) in parts.iter().enumerate() {
-                let kind = if summary {
-                    if part["type"] != "summary_text" {
-                        return Err(invalid());
+                let kind = if reasoning {
+                    match (raw_reasoning, field(part, "type")?) {
+                        (true, "reasoning_text") => FragmentKind::Raw,
+                        (false, "summary_text") => FragmentKind::Summary,
+                        _ => return Err(invalid()),
                     }
-                    FragmentKind::Summary
                 } else {
                     self.text_kind(field(part, "type")?)?
                 };
@@ -508,7 +588,7 @@ impl ResponsesDecoder {
                     self.items.get_mut(&index).ok_or_else(invalid)?,
                     position,
                     kind,
-                    if matches!(closure, Closure::Explicit | Closure::Complete) {
+                    if closing {
                         Some(field(part, text_field(kind))?)
                     } else {
                         part.get(text_field(kind)).and_then(Value::as_str)
@@ -518,16 +598,16 @@ impl ResponsesDecoder {
                     events,
                 )?;
             }
-            if matches!(closure, Closure::Explicit | Closure::Complete)
+            if closing
                 && self.items[&index]
                     .fragments
                     .keys()
-                    .any(|&part| part >= parts.len())
+                    .any(|&key| (key % 2 == 1) == raw_reasoning && key / 2 >= parts.len())
             {
                 return Err(protocol("openai_incomplete_output_snapshot"));
             }
         }
-        if summary
+        if reasoning
             && closure != Closure::Added
             && let Some(encrypted) = raw["encrypted_content"].as_str()
         {
@@ -698,28 +778,50 @@ fn same_snapshot(left: &Value, right: &Value) -> bool {
     {
         return false;
     }
-    let key = match left["type"].as_str() {
-        Some("message") => "content",
-        Some("reasoning") => "summary",
+    let keys: &[_] = match left["type"].as_str() {
+        Some("message") => &["content"],
+        Some("reasoning") => &["summary", "content"],
         _ => return true,
     };
-    match (left[key].as_array(), right[key].as_array()) {
-        (Some(a), Some(b)) => {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|(a, b)| {
-                    ["type", "text", "refusal"]
-                        .into_iter()
-                        .all(|field| a[field] == b[field])
-                })
-        }
-        _ => left[key] == right[key],
-    }
+    keys.iter()
+        .all(|&key| match (left[key].as_array(), right[key].as_array()) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(a, b)| {
+                        ["type", "text", "refusal"]
+                            .into_iter()
+                            .all(|field| a[field] == b[field])
+                    })
+            }
+            (None, Some(parts)) | (Some(parts), None)
+                if key == "content" && left["type"] == "reasoning" =>
+            {
+                parts.is_empty() && (left[key].is_null() || right[key].is_null())
+            }
+            _ => left[key] == right[key],
+        })
+}
+
+fn valid_response_id(id: &str) -> bool {
+    id.starts_with("resp_")
+        && id.len() > 5
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 fn is_native(kind: &str) -> bool {
     matches!(
         kind,
-        "web_search_call" | "file_search_call" | "code_interpreter_call"
+        "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "tool_search_call"
+            | "mcp_call"
+            | "mcp_list_tools"
+            | "computer_call"
+            | "image_generation_call"
     )
 }
 
@@ -751,10 +853,14 @@ fn update_fragment(
     events: &mut Events,
 ) -> DecodeResult {
     use std::collections::btree_map::Entry;
-    let fragment = match item.fragments.entry(index) {
+    let key = index
+        .checked_mul(2)
+        .and_then(|index| index.checked_add(usize::from(kind == FragmentKind::Raw)))
+        .ok_or_else(invalid)?;
+    let fragment = match item.fragments.entry(key) {
         Entry::Occupied(value) => value.into_mut(),
         Entry::Vacant(entry) => {
-            let source = if kind == FragmentKind::Summary {
+            let source = if matches!(kind, FragmentKind::Summary | FragmentKind::Raw) {
                 Some((item.index, u32::try_from(index).map_err(|_| invalid())?))
             } else {
                 None

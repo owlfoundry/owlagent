@@ -33,6 +33,10 @@ impl SseReader {
         }
     }
 
+    pub(super) const fn at_frame_boundary(&self) -> bool {
+        self.parser.event_bytes == 0
+    }
+
     pub(super) async fn next_frame(&mut self) -> Result<Option<SseFrame>, ReadFailure> {
         loop {
             // Check deadlines even when the previous read buffered several complete frames.

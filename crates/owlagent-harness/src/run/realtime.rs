@@ -17,10 +17,10 @@ use owlagent_core::{
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, FinishReason, GenerationAdmission,
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
-    NewGenerationReason, ResponseCandidate, StreamMetadata, ToolKind, ToolSchemaSpec, Transport,
+    NewGenerationReason, ResponseCandidate, StreamMetadata, ToolDefinition, Transport,
     realtime::{
-        InputReceipt, LiveCall, OpenAiRealtime, OutputMode, OutputPart, Playback, RealtimeBinding,
-        RealtimeClose, RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput,
+        InputReceipt, LiveCall, OutputMode, OutputPart, Playback, RealtimeBinding, RealtimeClose,
+        RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeInput, RealtimeModel,
         RealtimeResultImage, RealtimeSession, RealtimeToolResult, ResponseEnd, ResponseOutcome,
         ResultDelivery,
     },
@@ -386,7 +386,7 @@ impl LiveControl {
 }
 
 pub(crate) struct LiveStart {
-    model: Arc<OpenAiRealtime>,
+    model: Arc<dyn RealtimeModel>,
     requests: mpsc::Receiver<Generate>,
     control: Arc<LiveControl>,
     connected: watch::Sender<Option<Connection>>,
@@ -395,7 +395,7 @@ pub(crate) struct LiveStart {
 
 impl LiveStart {
     pub(crate) fn new(
-        model: Arc<OpenAiRealtime>,
+        model: Arc<dyn RealtimeModel>,
         desktop: Option<LiveDesktopConfig>,
     ) -> (Self, LiveHandle) {
         let (request, requests) = mpsc::channel(1);
@@ -519,7 +519,7 @@ struct LiveHooks {
 #[derive(PartialEq)]
 struct LiveDeclaration {
     instructions: String,
-    tools: Vec<ToolSchemaSpec>,
+    tools: Vec<ToolDefinition>,
 }
 
 impl RunDriver {
@@ -547,7 +547,9 @@ impl RunDriver {
                     .allowed_hosts
                     .as_ref()
                     .is_some_and(|hosts| {
-                        !start.model.permits_egress(hosts.iter().map(String::as_str))
+                        !start
+                            .model
+                            .permits_egress(&hosts.iter().map(String::as_str).collect::<Vec<_>>())
                     })
                 || start.model.private_network_access()
                     > live.configuration.private_network_access()
@@ -750,8 +752,8 @@ impl RunDriver {
             .tools()
             .iter()
             .filter(|tool| {
-                matches!(tool.kind, ToolKind::Function | ToolKind::NonStrictFunction)
-                    && surface.direct(&tool.name).is_some_and(|target| {
+                matches!(tool, ToolDefinition::Function { .. })
+                    && surface.direct(tool.name()).is_some_and(|target| {
                         if target.candidate.tool.computer_coordinates().is_some() {
                             super::pipeline::passive_grant(&live, target)
                         } else {
@@ -769,7 +771,7 @@ impl RunDriver {
         let alias_outline = tools
             .iter()
             .filter_map(|tool| {
-                let target = surface.direct(&tool.name)?;
+                let target = surface.direct(tool.name())?;
                 let view = live.environment_for(&target.candidate.owner)?;
                 let outline = view.outline();
                 Some((
@@ -1164,7 +1166,7 @@ impl RunDriver {
         let mut output = Vec::new();
         let mut normal = Vec::new();
         for call in std::mem::take(&mut active.calls) {
-            if !declared.tools.iter().any(|tool| tool.name == call.name) {
+            if !declared.tools.iter().any(|tool| tool.name() == call.name) {
                 return Err(live_error("realtime_tool_not_declared"));
             }
             if active
@@ -1194,6 +1196,7 @@ impl RunDriver {
         active.parts.extend(normal);
         let evidence = &outcome.evidence;
         let candidate = ResponseCandidate {
+            invalid_structured_output: false,
             id: active.binding.response.clone(),
             metadata: metadata(evidence),
             safe_detail: None,
@@ -1331,7 +1334,9 @@ impl RunDriver {
             {
                 ResultDelivery::Confirmed(_) => (),
                 ResultDelivery::NotSent(failure) => return Err(failure),
-                ResultDelivery::Unknown(_) => return Err(live_error("realtime_result_unknown")),
+                ResultDelivery::Unconfirmed(_) => {
+                    return Err(live_error("realtime_result_unknown"));
+                }
             }
         }
         Ok(())

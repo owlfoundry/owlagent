@@ -2,7 +2,7 @@ use std::{any::Any, marker::PhantomData, sync::Arc};
 
 use owlagent_core::BoxFuture;
 use owlagent_core::{ErrorKind, SafeFailure};
-use owlagent_model::ToolSchemaSpec;
+use owlagent_model::ToolDefinition;
 use serde_json::Value;
 
 use crate::failure;
@@ -14,7 +14,7 @@ pub enum OutputSchema {
     Text,
     Json(Value),
     Tools {
-        declarations: Vec<ToolSchemaSpec>,
+        declarations: Vec<ToolDefinition>,
         forced_choice: Option<String>,
     },
 }
@@ -94,7 +94,7 @@ impl ErasedOutputContract {
         })?;
         let declared_tool = matches!((&self.schema, &candidate),
             (OutputSchema::Tools { declarations, .. }, OutputCandidate::Tool { name, arguments })
-                if arguments.is_object() && declarations.iter().any(|tool| &tool.name == name));
+                if arguments.is_object() && declarations.iter().any(|tool| tool.name() == name));
         if !declared_tool
             && !matches!(
                 (&self.schema, &candidate),

@@ -20,6 +20,7 @@ use crate::{GenerationBinding, projection::ContinuationProjection};
 pub type PartId = u32;
 
 pub(crate) const REASONING_ITEM: &str = "provider_reasoning_item";
+pub(crate) const REASONING_RAW_INDEX: &str = "provider_reasoning_raw_index";
 pub(crate) const REASONING_SUMMARY_INDEX: &str = "provider_reasoning_summary_index";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -55,6 +56,11 @@ pub enum PartKind {
         item: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_index: Option<u32>,
+    },
+    ReasoningRaw {
+        provenance: String,
+        item: u32,
+        content_index: u32,
     },
     FunctionCall {
         name: String,
@@ -127,6 +133,8 @@ pub enum PartDelta {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum PartValue {
     Text(String),
+    /// Original malformed JSON from a completed native output.
+    InvalidOutputJson(String),
     Json(Value),
     Content(Content),
     Arguments(String),

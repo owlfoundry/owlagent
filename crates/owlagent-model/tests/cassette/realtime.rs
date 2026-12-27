@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use owlagent_core::ThreadId;
+use owlagent_model::adapters::openai::realtime::OpenAiRealtime;
 use owlagent_model::{
     CancellationToken, GenerationLimits, Support,
     adapters::StaticApiKey,
     realtime::{
-        LiveCall, OpenAiRealtime, RealtimeBinding, RealtimeConfig, RealtimeEvent, RealtimeSession,
-        ResponseEnd, ResultDelivery,
+        LiveCall, RealtimeBinding, RealtimeConfig, RealtimeEvent, RealtimeSession, ResponseEnd,
+        ResultDelivery,
     },
 };
 use serde_json::{Value, json};

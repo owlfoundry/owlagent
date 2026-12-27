@@ -1062,7 +1062,7 @@ async fn inline_browser_requires_explicit_delegation() {
             .0
             .tools()
             .iter()
-            .any(|tool| tool.name == "browser_tabs")
+            .any(|tool| tool.name() == "browser_tabs")
     );
 }
 

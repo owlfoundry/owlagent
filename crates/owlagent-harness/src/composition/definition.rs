@@ -150,7 +150,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
     pub fn live(
         &self,
         input: impl Into<RunInput>,
-        realtime_model: Arc<owlagent_model::realtime::OpenAiRealtime>,
+        realtime_model: Arc<dyn owlagent_model::realtime::RealtimeModel>,
     ) -> crate::run::LiveRunBuilder<D, O> {
         crate::run::LiveRunBuilder::new(self.definition.clone(), input.into(), realtime_model)
     }
@@ -645,10 +645,14 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
             forced_choice,
         } = &output.schema
             && (declarations.is_empty()
-                || declarations.iter().any(|tool| !tool.schema.is_object())
+                || declarations.iter().any(|tool| {
+                    !tool
+                        .input_schema()
+                        .is_some_and(serde_json::Value::is_object)
+                })
                 || forced_choice
                     .as_ref()
-                    .is_some_and(|name| !declarations.iter().any(|tool| &tool.name == name)))
+                    .is_some_and(|name| !declarations.iter().any(|tool| tool.name() == name)))
         {
             return Err(BuildError::InvalidOutputSchema);
         }

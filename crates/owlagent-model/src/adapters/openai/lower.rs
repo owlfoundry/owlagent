@@ -14,12 +14,15 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     InstructionStability, MediaTarget, OutputRequirement, PartTarget, PreparedModelRequest,
-    Support, ToolChoice, ToolKind, ToolSchemaSpec, TransientInstruction, Transport,
+    Support, ToolChoice, ToolDefinition, TransientInstruction, Transport,
     projection::{instruction_role, projection_digest, projection_failure},
-    stream::{REASONING_ITEM, REASONING_SUMMARY_INDEX},
+    stream::{REASONING_ITEM, REASONING_RAW_INDEX, REASONING_SUMMARY_INDEX},
 };
 
-use super::{ModelAffinity, REASONING_REPLAY_ARTIFACT, ResponsesOptions};
+use super::{
+    ChatCompletionsOptions, ModelAffinity, PromptCacheKeyPolicy, REASONING_REPLAY_ARTIFACT,
+    ResponsesOptions,
+};
 
 /// A Host-confirmed, exact provider-retained prefix ending at an accepted response.
 #[derive(Clone)]
@@ -317,12 +320,7 @@ pub(super) fn responses(
     destination: [u8; 32],
 ) -> Result<ResponsesRequest, SafeFailure> {
     let settings = prepared.settings();
-    if settings.thinking.is_some()
-        || settings.duplex
-        || settings.deferral.is_some()
-        || settings.addition.is_some()
-        || settings.search.is_some()
-    {
+    if settings.thinking.is_some() || settings.duplex || settings.addition.is_some() {
         return Err(unsupported());
     }
     let explicit = PrefixLocator::explicit(prepared);
@@ -366,6 +364,13 @@ pub(super) fn responses(
         Transport::WebSocket => body["type"] = json!("response.create"),
         Transport::InMemory => return Err(unsupported()),
     }
+    if options.background {
+        if transport != Transport::Http {
+            return Err(unsupported());
+        }
+        body["background"] = json!(true);
+        body["store"] = json!(true);
+    }
     if prepared.profile().capabilities.reasoning_replay == crate::Support::Yes {
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
@@ -377,11 +382,7 @@ pub(super) fn responses(
         Some(PrefixLocator::Conversation(id)) => body["conversation"] = json!(id),
         None => (),
     }
-    if let Some(value) = settings.prompt_cache_key.clone().or_else(|| {
-        options
-            .prompt_cache_key
-            .then(|| ModelAffinity::from_thread(&prepared.history().scope.thread_id).to_string())
-    }) {
+    if let Some(value) = cache_key(prepared, options.prompt_cache_key) {
         body["prompt_cache_key"] = json!(value);
     }
     if let Some(retention) = settings.prompt_cache_retention {
@@ -411,7 +412,7 @@ pub(super) fn responses(
 
 pub(super) fn chat(
     prepared: &PreparedModelRequest,
-    include_usage: bool,
+    options: &ChatCompletionsOptions,
 ) -> Result<Value, SafeFailure> {
     let settings = prepared.settings();
     if settings.predecessor.is_some()
@@ -429,7 +430,7 @@ pub(super) fn chat(
     history.instructions(prepared.instructions().iter().enumerate())?;
     history.history(prepared, 0)?;
     let mut body = json!({"model": prepared.profile().route.model_id, "messages": history.items, "n": 1, "stream": true});
-    if include_usage {
+    if options.include_usage {
         body["stream_options"] = json!({"include_usage": true});
     }
     if let Some(value) = settings.max_output_tokens {
@@ -438,7 +439,7 @@ pub(super) fn chat(
     if let Some(value) = settings.reasoning.as_deref() {
         body["reasoning_effort"] = json!(value);
     }
-    if let Some(value) = settings.prompt_cache_key.as_deref() {
+    if let Some(value) = cache_key(prepared, options.prompt_cache_key) {
         body["prompt_cache_key"] = json!(value);
     }
     if let Some(retention) = settings.prompt_cache_retention {
@@ -490,7 +491,7 @@ fn lower_tools_output(
         .tools()
         .iter()
         .chain(output_tools)
-        .map(|tool| lower_tool(tool, dialect))
+        .map(|tool| lower_tool(tool, dialect, prepared.profile().capabilities.strict_tools))
         .collect::<Result<Vec<_>, _>>()?;
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
@@ -511,8 +512,12 @@ fn lower_tools_output(
             ToolChoice::Named(name) => prepared
                 .tools()
                 .iter()
-                .find_map(|tool| match &tool.kind {
-                    ToolKind::Native { kind } if tool.name == *name => Some(json!({"type":kind})),
+                .find_map(|tool| match tool {
+                    ToolDefinition::Native {
+                        name: native_name,
+                        kind,
+                        ..
+                    } if native_name == name => Some(json!({"type":kind})),
                     _ => None,
                 })
                 .unwrap_or_else(|| named(name)),
@@ -524,38 +529,69 @@ fn lower_tools_output(
     Ok(())
 }
 
-fn lower_tool(tool: &ToolSchemaSpec, dialect: Dialect) -> Result<Value, SafeFailure> {
-    match &tool.kind {
-        ToolKind::Native { kind } => {
+fn cache_key(prepared: &PreparedModelRequest, policy: PromptCacheKeyPolicy) -> Option<String> {
+    prepared.settings().prompt_cache_key.clone().or_else(|| {
+        (policy == PromptCacheKeyPolicy::Auto
+            && prepared.profile().capabilities.prompt_cache_key == Support::Yes)
+            .then(|| ModelAffinity::from_thread(&prepared.history().scope.thread_id).to_string())
+    })
+}
+
+fn lower_tool(
+    tool: &ToolDefinition,
+    dialect: Dialect,
+    strict_capability: Support,
+) -> Result<Value, SafeFailure> {
+    match tool {
+        ToolDefinition::Native { kind, options, .. } => {
             if dialect != Dialect::Responses
                 || !matches!(
                     kind.as_str(),
-                    "web_search" | "web_search_preview" | "file_search" | "code_interpreter"
+                    "tool_search"
+                        | "mcp"
+                        | "web_search"
+                        | "web_search_preview"
+                        | "file_search"
+                        | "code_interpreter"
+                        | "computer_use_preview"
+                        | "image_generation"
                 )
             {
                 return Err(unsupported());
             }
-            // These fields configure only this explicitly declared tool, not the entire request.
-            let mut definition = tool.schema.as_object().cloned().ok_or_else(unsupported)?;
+            let mut definition = options.as_object().cloned().ok_or_else(unsupported)?;
             if definition.insert("type".into(), json!(kind)).is_some() {
                 return Err(unsupported());
             }
             Ok(Value::Object(definition))
         }
-        ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => Ok(match dialect {
-            Dialect::Chat => {
-                json!({"type":"function","function":{"name":tool.name,"parameters":tool.schema}})
+        ToolDefinition::Function {
+            name,
+            description,
+            input_schema,
+            strict,
+            defer_loading,
+        } => {
+            let mut function = json!({"name":name,"parameters":input_schema,"strict":strict.enabled(strict_capability)});
+            if let Some(description) = description {
+                function["description"] = json!(description);
             }
-            Dialect::Responses => {
-                json!({"type":"function","name":tool.name,"parameters":tool.schema,"strict":false})
+            if dialect == Dialect::Chat {
+                return Ok(json!({"type":"function","function":function}));
             }
-        }),
+            function["type"] = json!("function");
+            if *defer_loading {
+                function["defer_loading"] = json!(true);
+            }
+            Ok(function)
+        }
     }
 }
 
 #[derive(Default)]
 struct ReasoningReplay<'a> {
     summaries: Vec<(Option<u64>, &'a str)>,
+    raw: Vec<(Option<u64>, &'a str)>,
     encrypted: Option<EncryptedReplay<'a>>,
     public: Option<(usize, &'a str)>,
     required: bool,
@@ -571,20 +607,25 @@ struct EncryptedReplay<'a> {
 impl ReasoningReplay<'_> {
     fn wire_item(&mut self) -> Result<Option<(usize, Value)>, SafeFailure> {
         self.summaries.sort_by_key(|(index, _)| *index);
+        self.raw.sort_by_key(|(index, _)| *index);
         let item = self.encrypted.as_ref().and_then(|encrypted| {
             if self.invalid || encrypted.attached_to != self.public.map(|(index, _)| index) {
                 return None;
             }
             let item = replay_reasoning(encrypted.payload).ok()?;
-            let summary = item["summary"].as_array()?;
-            if summary.len() != self.summaries.len()
-                || summary.iter().zip(&self.summaries).enumerate().any(
-                    |(index, (raw, (order, text)))| {
-                        *order != Some(index as u64)
-                            || raw["type"] != "summary_text"
-                            || raw["text"].as_str() != Some(text)
-                    },
-                )
+            let matches = |key, kind, normalized: &[(Option<u64>, &str)]| {
+                let parts = item[key].as_array().map_or(&[][..], Vec::as_slice);
+                parts.len() == normalized.len()
+                    && parts.iter().zip(normalized).enumerate().all(
+                        |(index, (raw, (order, text)))| {
+                            *order == Some(index as u64)
+                                && raw["type"] == kind
+                                && raw["text"].as_str() == Some(*text)
+                        },
+                    )
+            };
+            if !matches("summary", "summary_text", &self.summaries)
+                || !matches("content", "reasoning_text", &self.raw)
                 || self
                     .public
                     .is_some_and(|(_, value)| item["encrypted_content"].as_str() != Some(value))
@@ -683,15 +724,16 @@ fn collect_reasoning<'a>(
         group.required |= required;
         match part {
             ResponsePart::Reasoning {
-                kind: ReasoningTextKind::Summary,
+                kind,
                 annotations,
                 text,
                 ..
             } => {
-                let order = annotations
-                    .get(REASONING_SUMMARY_INDEX)
-                    .and_then(Value::as_u64);
-                group.summaries.push((order, text));
+                let (group, key) = match kind {
+                    ReasoningTextKind::Summary => (&mut group.summaries, REASONING_SUMMARY_INDEX),
+                    ReasoningTextKind::Raw => (&mut group.raw, REASONING_RAW_INDEX),
+                };
+                group.push((annotations.get(key).and_then(Value::as_u64), text));
             }
             ResponsePart::PrivateReasoning(part) => {
                 group.invalid |= group

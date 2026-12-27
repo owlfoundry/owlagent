@@ -7,9 +7,11 @@ use owlagent_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
-use crate::{ToolKind, ToolSchemaSpec, projection::projection_failure, stream::protocol};
+use crate::{ToolDefinition, projection::projection_failure, stream::protocol};
 
-use super::{OutputMode, Playback, RealtimeConfig, RealtimeResultImage, ResponseEnd};
+use crate::realtime::{
+    OutputMode, Playback, RealtimeConfig, RealtimeResultImage, RealtimeTruncation, ResponseEnd,
+};
 
 #[derive(Serialize)]
 #[serde(tag = "type")]
@@ -92,6 +94,7 @@ pub(super) enum ClientItem<'a> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum InputContent<'a> {
     InputText { text: &'a str },
+    OutputText { text: &'a str },
 }
 
 #[derive(Serialize)]
@@ -103,6 +106,7 @@ pub(super) struct SessionUpdate<'a> {
     tool_choice: &'static str,
     output_modalities: [&'static str; 1],
     audio: SessionAudio,
+    truncation: Value,
 }
 
 impl<'a> SessionUpdate<'a> {
@@ -118,11 +122,19 @@ impl<'a> SessionUpdate<'a> {
                 "auto"
             },
             output_modalities: [if pcm_output { "audio" } else { "text" }],
+            truncation: match config.truncation {
+                RealtimeTruncation::Auto => serde_json::json!("auto"),
+                RealtimeTruncation::RetentionRatio(ratio) => {
+                    serde_json::json!({"type":"retention_ratio","retention_ratio": f64::from(ratio) / 100.0})
+                }
+            },
             audio: SessionAudio {
                 input: SessionInput {
                     format: pcm_input.then_some(Pcm::FORMAT),
                     turn_detection: (),
-                    transcription: (),
+                    transcription: config
+                        .input_transcription
+                        .then(|| serde_json::json!({"model":"gpt-4o-mini-transcribe"})),
                 },
                 output: pcm_output.then_some(SessionOutput {
                     format: Pcm::FORMAT,
@@ -140,20 +152,29 @@ struct Tool<'a> {
     name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parameters: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
 }
 
-impl<'a> From<&'a ToolSchemaSpec> for Tool<'a> {
-    fn from(spec: &'a ToolSchemaSpec) -> Self {
-        match &spec.kind {
-            ToolKind::Function | ToolKind::NonStrictFunction | ToolKind::Proxy => Self {
+impl<'a> From<&'a ToolDefinition> for Tool<'a> {
+    fn from(spec: &'a ToolDefinition) -> Self {
+        match spec {
+            ToolDefinition::Function {
+                name,
+                input_schema,
+                description,
+                ..
+            } => Self {
                 kind: "function",
-                name: Some(&spec.name),
-                parameters: Some(&spec.schema),
+                name: Some(name),
+                parameters: Some(input_schema),
+                description: description.as_deref(),
             },
-            ToolKind::Native { kind } => Self {
+            ToolDefinition::Native { kind, .. } => Self {
                 kind,
                 name: None,
                 parameters: None,
+                description: None,
             },
         }
     }
@@ -171,7 +192,7 @@ struct SessionInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<Pcm>,
     turn_detection: (),
-    transcription: (),
+    transcription: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -323,6 +344,8 @@ pub(super) enum EventKind {
     McpCompleted,
     McpFailed,
     OtherResponse,
+    InputTranscriptDelta,
+    InputTranscriptDone,
     InputTranscription,
     Other,
 }
@@ -335,6 +358,8 @@ impl EventKind {
                 | Self::SessionUpdated
                 | Self::Error
                 | Self::InputTranscription
+                | Self::InputTranscriptDelta
+                | Self::InputTranscriptDone
                 | Self::ItemAdded
                 | Self::ItemDone
                 | Self::ItemTruncated
@@ -375,6 +400,8 @@ where
         "response.mcp_call.in_progress" => EventKind::McpInProgress,
         "response.mcp_call.completed" => EventKind::McpCompleted,
         "response.mcp_call.failed" => EventKind::McpFailed,
+        "conversation.item.input_audio_transcription.delta" => EventKind::InputTranscriptDelta,
+        "conversation.item.input_audio_transcription.completed" => EventKind::InputTranscriptDone,
         kind if kind.starts_with("response.") => EventKind::OtherResponse,
         kind if kind.starts_with("conversation.item.input_audio_transcription.") => {
             EventKind::InputTranscription

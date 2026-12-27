@@ -169,3 +169,27 @@ impl GenerationAdmission for Admission {
         })
     }
 }
+
+pub mod recovery;
+
+/// Model-only continuation fixture: reattach the original contribution under a fresh writer.
+pub fn resume(
+    mut req: ModelStreamRequest,
+    suspension: Box<owlagent_model::ProviderSuspension>,
+    admission: &Admission,
+) -> ModelStreamRequest {
+    use owlagent_model::{ContinuationRebindProof, UsageWriterFence};
+    req.binding.run = RunId::new("run-resumed");
+    req.binding.attempt = ModelAttemptId::new("attempt-resumed");
+    let fence = UsageWriterFence::verified_by_host(
+        suspension.run().clone(),
+        req.binding.run.clone(),
+        req.binding.contribution.usage_id.clone(),
+    );
+    let permit = admission.permit(req.binding.clone(), suspension.call_id().clone());
+    let predecessor = suspension.requirements().predecessor.clone();
+    req.path = GenerationPath::ProviderContinuation(
+        ContinuationRebindProof::verify(suspension, permit, &fence, &predecessor, true).unwrap(),
+    );
+    req
+}

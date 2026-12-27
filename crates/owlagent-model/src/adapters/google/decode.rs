@@ -9,7 +9,7 @@ use owlagent_core::{
     BytesValue, CallKey, Content, MediaSource, PartRange, RawUsageReport, RequestUsage, ResponseId,
     SafeFailure, ServiceTier, SubsetInclusion, Usage, UsageCounter, UsageIssue, UsageIssueKind,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -47,6 +47,7 @@ pub(super) struct GoogleDecoder {
     observed_code_count: u32,
     usage: GoogleUsage,
     usage_position: u64,
+    native_metadata: BTreeMap<&'static str, Value>,
 }
 
 impl GoogleDecoder {
@@ -72,6 +73,7 @@ impl GoogleDecoder {
             observed_code_count: 0,
             usage: GoogleUsage::default(),
             usage_position: 0,
+            native_metadata: BTreeMap::new(),
         }
     }
 
@@ -287,6 +289,17 @@ impl GoogleDecoder {
         {
             return Err(protocol("google_multiple_candidates_unsupported"));
         }
+        for (field, tool) in [
+            ("groundingMetadata", "google_search"),
+            ("urlContextMetadata", "url_context"),
+        ] {
+            if let Some(metadata) = candidate.get(field).filter(|value| !value.is_null()) {
+                if !metadata.is_object() {
+                    return Err(protocol("google_invalid_native_metadata"));
+                }
+                self.native_metadata.insert(tool, metadata.clone());
+            }
+        }
         let reason = optional_text(candidate, "finishReason")?
             .filter(|reason| !matches!(*reason, "" | "FINISH_REASON_UNSPECIFIED"));
         // A provider failure may precede the last usage frame. Do not project any calls
@@ -478,6 +491,30 @@ impl Decoder for GoogleDecoder {
             None => None,
         };
         self.close_answer(id, events)?;
+        for (tool, result) in std::mem::take(&mut self.native_metadata) {
+            let id = format!("google:{tool}");
+            let args = match tool {
+                "google_search" => json!({"queries":result["webSearchQueries"]}),
+                "url_context" => json!({"urls":result["urlMetadata"]}),
+                _ => unreachable!("closed metadata mapping"),
+            };
+            let call = self.parts.complete(
+                PartKind::NativeCall {
+                    kind: tool.into(),
+                    provider_call_id: id.clone(),
+                },
+                PartValue::Json(args),
+                events,
+            );
+            self.parts.complete(
+                PartKind::NativeResult {
+                    call,
+                    provider_call_id: id,
+                },
+                PartValue::Json(result),
+                events,
+            );
+        }
         terminal(events, reason);
         Ok(())
     }
@@ -612,7 +649,7 @@ fn gla_service_tier(label: &str) -> Option<ServiceTier> {
 }
 
 #[derive(Clone, Default)]
-struct GoogleUsage {
+pub(super) struct GoogleUsage {
     prompt: Option<u64>,
     cache: Option<u64>,
     tool: Option<u64>,
@@ -626,7 +663,11 @@ struct GoogleUsage {
 }
 
 impl GoogleUsage {
-    fn update(&mut self, value: &Value, thought: bool) -> Result<RequestUsage, SafeFailure> {
+    pub(super) fn update(
+        &mut self,
+        value: &Value,
+        thought: bool,
+    ) -> Result<RequestUsage, SafeFailure> {
         if !value.is_object() {
             return Err(protocol("provider_invalid_usage"));
         }

@@ -14,8 +14,7 @@ Provider completion, accepted generation, and a validated Agent result are three
 | `ModelProfile`         | Capabilities and projection constraints for a serving route           | Effective Model selection |
 | `RunModelResolver`     | Authorized resolution of a logical model ID                           | Current Run binding       |
 | `Model`                | Incremental request execution and provider normalization              | Bound resource scope      |
-| `ModelFallback`        | Ordered availability fallback over Host-authorized routes             | Individual request        |
-| `SelfHealingModel`     | One exact request-only compatibility repair                           | Individual request        |
+| `RecoveryPolicy`       | Proposes exact compatibility repair or an authorized fallback route   | Reusable policy           |
 | `OutputContract`       | Accepted value, representation and validation                         | Agent definition          |
 | `RealtimeSession`      | Optional duplex conversation and media controls                       | Live connection scope     |
 
@@ -56,8 +55,8 @@ Resolution follows one precedence order:
 A resolver rejection or invalid return ends resolution without catalog fallback. A gateway is
 an explicit route with its own destination and credential authority.
 
-Record the requested ID, actual provider and Model, and effective profile. `ModelFallback` tries
-the next explicitly authorized route in order only on a configured availability failure before
+Record the requested ID, actual provider and Model, and effective profile. `FallbackPolicy` proposes
+the next eligible Host-authorized route in driver order only on an availability failure before
 stream exposure, with evidence that the failed route did not begin generation. Recheck tools,
 output, origin, disclosure and spend on a fresh projection. Admission or authorization denial,
 invalid input, cancellation and possible dispatch without conclusive evidence stop fallback.
@@ -110,6 +109,12 @@ project a batch of call-bound replies as a dedicated `user` content entry in cal
 Ordinary user, unbound retry, and continuation parts stay outside that entry, including
 when they share a canonical request or follow in the next request.
 
+`ToolDefinition` distinguishes a function declaration from a provider-native kind with options.
+A function carries its description, input schema, strictness and deferral marker. `Required`
+strictness needs affirmative profile support; `Auto` lets the supported adapter apply strict
+validation, and `Off` disables it. Deferred functions need a deferral mode and cannot be forced
+before activation. Native types are scoped to the selected provider's allowed kinds.
+
 An adapter can remove schema annotations that carry no validation semantics.
 If the provider enforces only a subset of constraints, local validation still enforces the full contract.
 A representation that cannot express a required distinction fails before disclosure or dispatch.
@@ -122,9 +127,14 @@ Request-specific headers merge case-insensitively within the permitted set and n
 Anthropic Messages cache writes are opt-in, with independent tool, static-system and message TTLs.
 An explicitly disabled request overrides route defaults. The configured profile caps explicit
 breakpoints at four, selected from the last loaded tool, the static system tail, the latest message
-tail and the previous user-side tail when at least 18 top-level blocks separate them. Selected TTLs
+tail and the previous user-side tail when at least 18 top-level blocks separate them. A message
+tail skips blocks annotated `owlagent.cache_ephemeral = true`; if the latest user turn has no
+stable block, use the preceding stable block. Dynamic instructions do not anchor cache writes.
+Selected TTLs
 are nonincreasing in provider evaluation order. OpenAI cache retention is independent of the cache
-key and requires support for the exact requested value. Provider-specific cache fields do not cross
+key and requires support for the exact requested value. An explicit key takes precedence.
+With `PromptCacheKeyPolicy::Auto`, an affirmatively supported route derives the key from thread
+affinity when no key is supplied; `Disabled` disables derivation. Provider-specific cache fields do not cross
 provider boundaries.
 
 The Harness supplies content authorized for the selected route.
@@ -196,7 +206,15 @@ The adapter distinguishes stop, tool request, output limit, context exhaustion, 
 provider suspension, and failure where the provider supplies that evidence.
 A raw context-limit reason takes precedence over a generic length signal.
 An explicit suspension carries its provider-owned continuation requirements and origin.
-A disconnected socket alone proves neither suspension nor success.
+A disconnected socket alone proves neither suspension nor success. OpenAI Responses only
+retrieves an HTTP stream when the binding explicitly enables stored background responses and
+records a valid response ID and sequence cursor at an intact SSE boundary. Retrieve checks the
+original projection and endpoint and starts after the stored event, without a new generation.
+Anthropic `pause_turn` suspends at `message_stop`; continuation appends the retained assistant
+blocks and preserves the execution container when the provider supplies one.
+
+OpenAI reasoning summaries and raw reasoning are separate ordered parts. Replay validates both
+against the origin-bound item snapshot.
 
 Late response metadata updates the open stream and its accounting evidence. The final candidate
 uses the observed served tier and model, including fields supplied only by the terminal frame.
@@ -211,19 +229,14 @@ A partial stream remains observable; it cannot be replayed as a fresh complete r
 
 ## Exact request repair
 
-`SelfHealingModel` preserves the wrapped Model's profile and public streaming behavior.
-It applies at most one effective repair to one detached request before stream establishment.
-Composition reuses an explicitly wrapped Model; stacking wrappers cannot multiply the allowance.
+`SelfHealingPolicy` proposes an exact, effective repair for a rejected detached projection.
+`FallbackPolicy` proposes a route from the driver's current allowed order. Neither policy opens a
+stream, executes retries or requests admission. A leading provider error can qualify before an
+adapter exposes its stream, even after HTTP success. Stream exposure ends policy eligibility.
 
-1. Invoke the selected Model with the prepared request.
-2. On establishment rejection, match the first configured rule with exact provider evidence.
-3. Construct a detached replacement and verify an actual permitted change.
-4. Obtain fresh generation admission and establish once more on the same route with unaffected settings.
-5. Propagate a second failure without another repair.
-
-A leading provider error read before the adapter returns the stream can qualify even after HTTP success.
-Stream exposure ends repair eligibility, even before the first text token.
-An unmatched error or a repair that changes nothing propagates the original failure.
+The driver owns routing, bounds, re-projection and a fresh admission for a replacement generation.
+A rejection with possible dispatch, usage, native effects, or an unsettled obligation cannot
+justify replacement through either policy.
 
 | Exact rejection                                 | Permitted request-only change                                                                                                 |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -405,18 +418,18 @@ Tokens, account secrets, and raw authentication responses stay out of history, d
 
 ## Duplex conversation
 
-`owlagent-model/realtime` provides `RealtimeSession` for live text, audio and supported media.
-`OpenAiRealtime` uses the authorized account, origin and affinity of its live route. A live profile
-must declare duplex support independently of ordinary Responses WebSocket support.
+`owlagent_model::realtime` defines `RealtimeModel`, session handles and events for text, audio
+and supported media. `OpenAiRealtime` and `GoogleRealtime` implement it on their bound routes.
+A profile must declare duplex separately from ordinary streaming WebSocket support.
 
-| Transition              | Required evidence and behavior                                                  |
-| ----------------------- | ------------------------------------------------------------------------------- |
-| Connect → ready         | Authenticate the live route and establish instructions and advertised tools     |
-| Ready → active          | Admit each `response.create` as a generation and bind its response identity     |
-| Active → ready          | Settle completed output and usage for that response                             |
-| Active → draining       | Interrupt the named response, recording the declared playback unit and position |
-| Draining → ready        | Consume or fence late updates and settle available usage before a successor     |
-| Any live state → closed | Stop new sends, close owned waits and report unresolved sends or effects        |
+| Transition              | Required evidence and behavior                                                   |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| Connect → ready         | Authenticate the live route and establish instructions and advertised tools      |
+| Ready → active          | Admit each new generation before `response.create` or the Google activity writes |
+| Active → ready          | Settle completed output and usage for that response                              |
+| Active → draining       | Interrupt the named response, recording the declared playback unit and position  |
+| Draining → ready        | Consume or fence late updates and settle available usage before a successor      |
+| Any live state → closed | Stop new sends, close owned waits and report unresolved sends or effects         |
 
 Automatic creation requires the same admission before its triggering action. Disable automatic
 creation or reject the mode if the provider can bypass this check. Send, media commit and clear
@@ -425,13 +438,20 @@ Playback position is an estimate. Live tool calls require current preparation, a
 execution ownership. The Harness can project alias names and defaults from its scoped Environment
 catalog; arbitrary retrieved context does not become instructions.
 
-The adapter sends the bounded JSON function result and any authorized tool images as a single
-result settlement. OpenAI Realtime's function output is text, so its adapter sends a separate
-visual item linked to the output item and call ID. Each image names its corresponding result
-geometry ID. Both items require provider confirmation before continuation. The visual item is
-adapter-owned context and does not become authored input, canonical history or a display message.
-An interrupted or ambiguous send stays unresolved. Reconnect establishes a new ready scope and
-rebuilds context from confirmed facts; never reissue a mutation to reconstruct a missing result.
+OpenAI Realtime sends a tool result and its optional linked visual context as separate items.
+Both require provider acknowledgment for `Confirmed`. Gemini Live sends tool images in the
+function response and has no result acknowledgment: a started write yields `Unconfirmed`.
+Tool calls are scoped to the admitted response and cancelled when their provider turn ends or is
+lost. Non-blocking Gemini results can use `INTERRUPT` while that response is active; they cannot
+trigger a new response after its admission has ended.
+
+Reconnect defaults to three attempts per drop and fifty per session, with bounded backoff. OpenAI
+reapplies its session configuration (by default retaining 80 percent at truncation) and seeds a
+bounded confirmed text history. Gemini restores a current session handle when available; a fresh
+session can seed text without generation. A lost call is cancelled. An interrupted call response
+can reconcile a restored exchange only when the handle covers the call and the original admission
+still owns the write. Reconnect never replays an uncertain tool result. `Reconnected.state_restored`
+reports whether provider conversation state was recovered; a text seed alone is not restoration.
 A live conversation yields observations and history independently of business output validation.
 [Live desktop](11-multi-browser-and-live-desktop.md) owns screen sharing and browser-specific control.
 
@@ -462,8 +482,10 @@ derive the schema from the business type, then validate the candidate before des
 projection, and `output_json_public` explicitly opts in to serializing the business value.
 Adapters normalize wire fragments of one answer before local acceptance. A text-encoded native
 JSON answer becomes structured output only on a successful finish; truncation keeps the provider
-finish reason and usage without parsing a partial document. Prompted output exposes incremental
-text for the same logical answer.
+finish reason and usage without parsing a partial document. On a valid stop, malformed native
+JSON remains bounded text with `invalid_structured_output` so the validator can request a correction.
+An interrupted stream or malformed protocol frame is not a candidate. Prompted output exposes
+incremental text for the same logical answer.
 
 Run synchronous or asynchronous typed validators inside the loop before terminal selection.
 A correctable failure supplies a safe retry prompt within the correction limit. It never enters

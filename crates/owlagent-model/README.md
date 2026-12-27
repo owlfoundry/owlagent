@@ -32,24 +32,23 @@ For private reasoning replay, retain the accepted response's `StreamMetadata.ori
 missing or changed required replay material. The Host authorizes media URLs for the selected
 route; the adapters pass locators through without downloading them.
 
-`ModelFallback` retries configured availability rejections on an explicitly selected route.
-`SelfHealingModel` repairs at most one exact, effective wire incompatibility per request. Both
-operate before exposing a stream and obtain fresh admission from a Host-reprojected binding.
+`SelfHealingPolicy` and `FallbackPolicy` propose replacements from typed, pre-dispatch rejection
+evidence. They perform no I/O or admission; the caller owns whether and how to retry.
 
 ## Duplex realtime
 
-Enable `realtime` on `owlagent-model` or `owlagent`. Bind a `realtime::OpenAiRealtime` with a
-profile that declares duplex support, an exact query-free WebSocket endpoint, and Host-scoped
-authentication. The adapter adds the selected model to the credential target before connecting.
-`connect` returns a `RealtimeSession` after the provider confirms manual response creation.
+Enable `realtime` and bind a duplex profile plus scoped credentials. Use
+`adapters::openai::realtime::OpenAiRealtime` for OpenAI or
+`adapters::google::realtime::GoogleRealtime` for Gemini Live on the Developer API or Vertex AI.
+Both implement `realtime::RealtimeModel`. Poll a connected `RealtimeSession` while a cloned handle
+sends inputs. Each new response requires `create_response` with a fresh Host response and
+contribution before any action that could trigger generation.
 
-Poll the session for typed observations while a cloned `RealtimeHandle` sends inputs. Each response
-requires `create_response` with a fresh Host response and contribution; inputs and tool results never
-create responses by themselves. The Host executes prepared function calls. `send_result` distinguishes
-provider confirmation from an unknown send; reconnect explicitly and reconcile before replacing it.
-Use `interrupt` with the local response identity and an optional playback cursor, and await `close`
-for unresolved sends and effects. Keep a handle or register `RealtimeConfig::on_close` to receive
-this evidence when dropping the event consumer.
+The Host executes `FunctionCall` events. OpenAI acknowledges each result item; Gemini Live
+reports `Unconfirmed` for a result it transmits because it has no explicit acknowledgment.
+Reconnect is bounded, cancels lost calls and never replays an uncertain result. Use `interrupt`
+with the response identity and an optional playback cursor. Await `close` for unresolved sends
+and generation evidence, or register `RealtimeConfig::on_close` when dropping the event stream.
 
 ## Model fixtures and retained evidence
 

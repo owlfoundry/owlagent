@@ -755,13 +755,6 @@ impl RunDriver {
 
     fn preflight(&self, run: &LiveRun) -> Result<(), SafeFailure> {
         check_running(&self.cancellation, self.deadline)?;
-        if run.model.model.recovery_plan().is_some() {
-            return Err(failure(
-                ErrorKind::InputOrBinding,
-                "model_recovery_unsupported",
-                "This Run driver requires one bound model route without recovery wrappers.",
-            ));
-        }
         validate_attribution(run, &run.model)?;
         self.check_history()
     }
@@ -1209,8 +1202,15 @@ impl RunDriver {
                 return Ok(StepEnd::Suspended);
             }
         };
-        self.finish_response(run, surface, requirement, &candidate.parts, issue_base)
-            .await
+        self.finish_response(
+            run,
+            surface,
+            requirement,
+            &candidate.parts,
+            candidate.invalid_structured_output,
+            issue_base,
+        )
+        .await
     }
 
     async fn finish_response(
@@ -1219,6 +1219,7 @@ impl RunDriver {
         surface: &Arc<PreparedSurface>,
         requirement: &OutputRequirement,
         parts: &[ResponsePart],
+        invalid_structured_output: bool,
         issue_base: usize,
     ) -> Result<StepEnd, StepFailure> {
         let live = run.live();
@@ -1263,6 +1264,9 @@ impl RunDriver {
             .limits()
             .budget
             .exhausted(&self.recovery.lock().totals());
+        if invalid_structured_output {
+            return Err(StepFailure::Output(output::malformed_native_json()));
+        }
         let candidate = output::candidate(requirement, parts).map_err(StepFailure::Output)?;
         tokio::select! {
             biased;
@@ -1346,7 +1350,7 @@ impl RunDriver {
         self.primary_work.has_native_tools = request
             .tools()
             .iter()
-            .any(|tool| matches!(tool.kind, owlagent_model::ToolKind::Native { .. }));
+            .any(|tool| matches!(tool, owlagent_model::ToolDefinition::Native { .. }));
         let live = run.live();
         self.primary_work.continued = matches!(path, GenerationPath::ProviderContinuation(_));
         let native_tools = self.primary_work.has_native_tools;
@@ -1519,7 +1523,7 @@ impl RunDriver {
         self.commit_native_response(run.live(), response, &batch, &surface)
             .await;
         self.emit_memory().await;
-        self.finish_response(run, &surface, &output, &parts, issue_base)
+        self.finish_response(run, &surface, &output, &parts, false, issue_base)
             .await
     }
 

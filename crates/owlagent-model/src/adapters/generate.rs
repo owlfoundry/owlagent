@@ -16,8 +16,8 @@ use super::{
     AuthSource, EndpointPolicy, ScopedHeaders, TransportLimits,
     endpoint::{BoundEndpoint, IoScope, append_sse_query},
     http::{
-        ReadFailure, SseConnection, SseResponse, after_send, bearer_token, before_send,
-        extract_http_cause,
+        ReadFailure, SseConnection, SseOperation, SseResponse, after_send, bearer_token,
+        before_send, extract_http_cause,
     },
     replay::{ReplayAttempt, establish_once},
     sse::SseReader,
@@ -29,6 +29,9 @@ pub(super) struct HttpModel {
 }
 
 impl HttpModel {
+    pub(super) const fn total_bytes(&self) -> usize {
+        self.connection.endpoint.limits.total_bytes
+    }
     pub fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
         self.connection
             .endpoint
@@ -176,7 +179,7 @@ impl HttpModel {
             .connection
             .send(
                 request,
-                &body,
+                SseOperation::Create(&body),
                 owned,
                 attempt,
                 |auth| self.validate_headers(auth, credentials),
@@ -320,7 +323,8 @@ fn observed_error(failure: ReadFailure, events: &Events) -> DispatchError {
 
 pub(super) fn stateless(dispatch: &DispatchRequest) -> Result<(), DispatchError> {
     let settings = dispatch.prepared.settings();
-    if dispatch.continuation.is_some()
+    let anthropic = dispatch.prepared.profile().route.origin.adapter == "anthropic";
+    if (dispatch.continuation.is_some() && !anthropic)
         || dispatch.prepared.requires_predecessor()
         || settings.predecessor.is_some()
         || settings.conversation.is_some()
@@ -330,9 +334,10 @@ pub(super) fn stateless(dispatch: &DispatchRequest) -> Result<(), DispatchError>
         )));
     }
     if settings.prompt_cache_key.is_some()
-        || settings.deferral.is_some()
-        || settings.search.is_some()
-        || settings.addition.is_some()
+        || (!anthropic
+            && (settings.deferral.is_some()
+                || settings.search.is_some()
+                || settings.addition.is_some()))
         || settings.duplex
         || settings.reasoning.is_some()
     {
@@ -433,6 +438,10 @@ pub(super) fn terminal(events: &mut Events, reason: FinishReason) {
 pub(super) struct Parts(PartId);
 
 impl Parts {
+    pub(super) const fn at(next: PartId) -> Self {
+        Self(next)
+    }
+
     pub fn start(&mut self, kind: PartKind, events: &mut Events) -> PartId {
         let id = self.0;
         self.0 += 1;
@@ -451,6 +460,7 @@ impl Parts {
 }
 
 /// One public answer assembled by a provider that transports JSON as text fragments.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum JsonAnswer {
     Native(Option<String>),
     Prompted(Option<PartId>),
@@ -500,13 +510,12 @@ impl JsonAnswer {
             Self::Native(buffer) if reason == FinishReason::Stop => buffer
                 .take()
                 .map(|buffer| {
-                    let value = serde_json::from_str(&buffer)
-                        .map_err(|_| protocol("invalid_structured_part"))?;
+                    let value = super::output::output_json(&buffer);
                     Ok(parts.complete(
                         PartKind::Structured {
                             role: "output".into(),
                         },
-                        PartValue::Json(value),
+                        value,
                         events,
                     ))
                 })

@@ -2,6 +2,8 @@
 
 mod decode;
 mod lower;
+#[cfg(feature = "realtime")]
+pub mod realtime;
 
 use std::{collections::BTreeMap, sync::Arc};
 

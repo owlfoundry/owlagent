@@ -9,14 +9,15 @@ use futures_util::StreamExt;
 use owlagent_core::{
     Annotations, BytesValue, CallArguments, CallDisposition, CanonicalHistory, Content, InputId,
     InputKey, InputSource, MediaSource, Message, ModelRequest, ModelResponse, NativeToolCallPart,
-    NativeToolResultPart, OutputSettlement, ProviderOrigin, RequestPart, ResponsePart,
+    NativeToolResultPart, OutputSettlement, ProviderOrigin, RequestPart, ResponseId, ResponsePart,
     ResponseStatus, ToolReturnPart,
 };
 use owlagent_model::{
     BudgetDisposition, CacheTtl, CancellationToken, EstablishError, FinishReason, Model,
     ModelCapabilities, ModelProfile, ModelStreamEvent, ModelStreamOutcome, OutputRequirement,
-    PrimaryFailureCause, PrimaryFailureKind as FailureKind, PromptCacheConfig, ReplayRequirements,
-    ResponseCandidate, StreamDisposition, Support, ToolKind, ToolSchemaSpec, TransientInstruction,
+    PrimaryFailureCause, PrimaryFailureKind as FailureKind, ProjectionOptions, PromptCacheConfig,
+    ReplayRequirements, ResponseCandidate, StreamDisposition, Support, ToolDefinition,
+    TransientInstruction,
     adapters::{
         AuthSource, CallbackAuth, EndpointPolicy, ScopedHeaders, StaticApiKey, TransportLimits,
         anthropic::{AnthropicMessages, MessagesOptions, PublicEncryptedBlock},
@@ -49,6 +50,7 @@ fn profile() -> ModelProfile {
         capabilities: ModelCapabilities {
             http: Support::Yes,
             function_tools: Support::Yes,
+            strict_tools: Support::Yes,
             native_tools: Support::Yes,
             tool_choice: Support::Yes,
             parallel_tools: Support::Yes,
@@ -133,11 +135,13 @@ fn google(
     .unwrap()
 }
 
-fn tool(name: &str) -> ToolSchemaSpec {
-    ToolSchemaSpec {
+fn tool(name: &str) -> ToolDefinition {
+    ToolDefinition::Function {
         name: name.into(),
-        schema: json!({"type":"object","properties":{}}),
-        kind: ToolKind::Function,
+        input_schema: json!({"type":"object","properties":{}}),
+        description: None,
+        strict: owlagent_model::Strictness::Auto,
+        defer_loading: false,
     }
 }
 
@@ -308,7 +312,6 @@ async fn anthropic_request_headers_cache_breakpoints_usage_and_fragmented_sse() 
         &wire,
         MessagesOptions {
             beta: Some("fixture-beta".into()),
-            strict_tools: true,
             prompt_cache: PromptCacheConfig::all(CacheTtl::FiveMinutes),
             ..MessagesOptions::default()
         },
@@ -436,7 +439,7 @@ async fn anthropic_tool_placeholders_invalid_raw_and_output_declarations() {
     assert!(!request.headers.contains_key("anthropic-beta"));
     let body = request.json();
     assert_eq!(body["tool_choice"], json!({"type":"tool","name":"answer"}));
-    assert!(body["tools"][0].get("strict").is_none());
+    assert_eq!(body["tools"][0]["strict"], true);
     plan.settings.thinking = Some("adaptive".into());
     assert_eq!(
         run(&model, &dialog(), plan).await.unwrap_err().failure.code,
@@ -1424,7 +1427,7 @@ async fn provider_evidence_survives_first_error_late_error_and_early_drop() {
             "anthropic_missing_message_stop",
             Some(FailureKind::EmptyOrMissingTerminalFrame),
         ),
-        ("anthropic_pause_without_continuation", None),
+        ("anthropic_invalid_pause_state", None),
     ] {
         let outcome = run(&model, &dialog(), options()).await.unwrap();
         assert_eq!(outcome.cause, cause.map(PrimaryFailureCause::new));
@@ -1647,6 +1650,60 @@ async fn google_rejected_candidates_reconcile_native_evidence_without_cross_pair
         assert!(
             matches!(&admission.log()[..], [BudgetLog::Finished(_, disposition)] if **disposition == BudgetDisposition::Reconcile(*evidence))
         );
+    }
+}
+
+#[tokio::test]
+async fn google_search_and_url_context_project_and_pair_their_metadata() {
+    let grounding = json!({"webSearchQueries":["fixture query"]});
+    let urls = json!({"urlMetadata":[{"retrievedUrl":"https://example.com/fixture","urlRetrievalStatus":"URL_RETRIEVAL_STATUS_SUCCESS"}]});
+    let mut frame = g_frame(json!([{"text":"answer"}]), json!("STOP"), Value::Null);
+    frame["candidates"][0]["groundingMetadata"] = grounding.clone();
+    frame["candidates"][0]["urlContextMetadata"] = urls.clone();
+    let wire = Wire::new([Action::sse(vec![sse(&frame)])]).await;
+    let mut route = profile();
+    route.capabilities.native_tool_kinds = Some(BTreeSet::from([
+        "google_search".into(),
+        "url_context".into(),
+    ]));
+    let model = GoogleGenerateContent::bind(
+        route,
+        GoogleDeployment::GenerativeLanguage,
+        Some(&wire.http("")),
+        GenerateContentOptions::default(),
+        &policy(&wire),
+        TransportLimits::default(),
+        auth("x-goog-api-key", "google-test-secret"),
+    )
+    .unwrap();
+    let mut plan = options();
+    plan.tools = ["google_search", "url_context"]
+        .map(|kind| ToolDefinition::Native {
+            name: kind.into(),
+            kind: kind.into(),
+            options: json!({}),
+        })
+        .to_vec();
+    let output = run(&model, &dialog(), plan).await.unwrap();
+    assert_eq!(
+        http(&wire, 0).json()["tools"],
+        json!([{"googleSearch":{}}, {"urlContext":{}}])
+    );
+    assert_eq!(output.evidence.native_effects.len(), 2);
+    let answer = completed(output);
+    for (kind, metadata) in [("google_search", grounding), ("url_context", urls)] {
+        let call = answer
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                ResponsePart::NativeToolCall(call) if call.kind == kind => Some(call),
+                _ => None,
+            })
+            .expect("native call");
+        assert!(answer.parts.iter().any(|part| matches!(
+            part, ResponsePart::NativeToolResult(result)
+            if result.call_key == call.key && result.payload == metadata
+        )));
     }
 }
 
@@ -2576,4 +2633,183 @@ async fn google_rejects_private_signature_group_edits_without_displacing_later_c
         );
         assert_eq!(wire.accepts(), attempts);
     }
+}
+
+#[tokio::test]
+async fn anthropic_pause_restores_partial_blocks_container_and_original_usage_obligation() {
+    let mut begin = anth_start(json!({"input_tokens":4}));
+    begin["message"]["container"] = json!({"id":"container_1"});
+    let mut continuation = begin.clone();
+    continuation["message"]["id"] = "msg_2".into();
+    let wire = Wire::new([
+        Action::sse(
+            [
+                sse(&begin),
+                anth_block(0, json!({"type":"text","text":"first"})),
+                anth_delta(0, json!({"type":"text_delta","text":" half"})),
+                anth_stop(0),
+            ]
+            .into_iter()
+            .chain(anth_end("pause_turn", json!({"output_tokens":2})))
+            .collect(),
+        ),
+        Action::sse(
+            [
+                sse(&continuation),
+                anth_block(0, json!({"type":"text","text":"second half"})),
+                anth_stop(0),
+            ]
+            .into_iter()
+            .chain(anth_end("end_turn", json!({"output_tokens":3})))
+            .collect(),
+        ),
+    ])
+    .await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    let admission = Admission::default();
+    let h = dialog();
+    let request = || request_with(model.profile(), 0, &h, options());
+    let first = model
+        .stream(request(), &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Suspended(suspension) = first.disposition else {
+        panic!("{first:?}");
+    };
+    assert_eq!(suspension.requirements().predecessor, "msg_1");
+    let serialized = serde_json::to_vec(&suspension).unwrap();
+    let mut changed = h.clone();
+    changed.messages.push(message(vec![user(
+        2,
+        vec![Content::Text("changed projection".into())],
+    )]));
+    let rejected = common::resume(
+        request_with(model.profile(), 0, &changed, options()),
+        serde_json::from_slice(&serialized).unwrap(),
+        &admission,
+    );
+    assert_eq!(
+        model
+            .stream(rejected, &admission, CancellationToken::new())
+            .await
+            .unwrap_err()
+            .failure
+            .code,
+        "usage_resume_required"
+    );
+    assert_eq!(wire.accepts(), 1);
+    let rebound = common::resume(
+        request(),
+        serde_json::from_slice(&serialized).unwrap(),
+        &admission,
+    );
+    let result = model
+        .stream(rebound, &admission, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(first.metadata.call_id, result.metadata.call_id);
+    assert_eq!(admission.calls(), 1);
+    let candidate = completed(result);
+    assert_eq!(
+        candidate.parts,
+        [
+            ResponsePart::Content(Content::Text("first half".into())),
+            ResponsePart::Content(Content::Text("second half".into()))
+        ]
+    );
+    assert_eq!(candidate.usage.counts.output_tokens, Some(5));
+    let body = http(&wire, 1).json();
+    assert_eq!(body["container"], "container_1");
+    assert_eq!(
+        body["messages"][1],
+        json!({"role":"assistant","content":[{"type":"text","text":"first half"}]})
+    );
+}
+
+#[tokio::test]
+async fn anthropic_cache_skips_ephemeral_input_and_falls_back_across_message_boundaries() {
+    let wire = Wire::new([anth_ok(), anth_ok()]).await;
+    let model = anthropic(&wire, MessagesOptions::default());
+    let mut opts = options();
+    opts.settings.anthropic_cache = Some(PromptCacheConfig {
+        messages: Some(CacheTtl::FiveMinutes),
+        ..PromptCacheConfig::OFF
+    });
+    let mut overlay = user(2, vec![Content::Text("dynamic request context".into())]);
+    if let RequestPart::UserInput { annotations, .. } = &mut overlay {
+        annotations.insert("owlagent.cache_ephemeral".into(), Value::Bool(true));
+    }
+    let mut h = history();
+    h.messages.push(message(vec![
+        user(1, vec![Content::Text("stable".into())]),
+        overlay.clone(),
+    ]));
+    run(&model, &h, opts.clone()).await.unwrap();
+    h.messages = dialog().messages;
+    h.messages.push(Message::Response(ModelResponse {
+        id: ResponseId::new("prior"),
+        provider_response_id: None,
+        status: ResponseStatus::Accepted,
+        parts: vec![ResponsePart::Content(Content::Text("stable answer".into()))],
+        annotations: Annotations::new(),
+    }));
+    h.messages.push(message(vec![overlay]));
+    run(&model, &h, opts).await.unwrap();
+    let first = http(&wire, 0).json();
+    let second = http(&wire, 1).json();
+    let marker = json!({"type":"ephemeral"});
+    assert_eq!(first["messages"][0]["content"][0]["cache_control"], marker);
+    assert!(
+        first["messages"][0]["content"][1]
+            .get("cache_control")
+            .is_none()
+    );
+    assert_eq!(second["messages"][1]["content"][0]["cache_control"], marker);
+    assert!(
+        second["messages"][2]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn google_completed_bad_json_is_preserved_but_cuts_remain_interrupted() {
+    let wire = Wire::new([
+        Action::sse(vec![sse(&g_frame(
+            json!([{"text":"{"}]),
+            json!("STOP"),
+            Value::Null,
+        ))]),
+        Action::sse(vec![
+            sse(&g_frame(json!([{"text":"{"}]), Value::Null, Value::Null)),
+            Segment::Disconnect,
+        ]),
+    ])
+    .await;
+    let model = google(
+        &wire,
+        GoogleDeployment::GenerativeLanguage,
+        GenerateContentOptions::default(),
+    );
+    let opts = ProjectionOptions {
+        output: OutputRequirement::Native {
+            schema: Some(json!({"type":"object"})),
+        },
+        ..options()
+    };
+    let result = completed(run(&model, &dialog(), opts.clone()).await.unwrap());
+    assert!(result.invalid_structured_output);
+    assert_eq!(
+        result.parts,
+        [ResponsePart::Content(Content::Text("{".into()))]
+    );
+    let outcome = run(&model, &dialog(), opts).await.unwrap();
+    assert!(matches!(
+        outcome.disposition,
+        StreamDisposition::Interrupted { .. }
+    ));
 }

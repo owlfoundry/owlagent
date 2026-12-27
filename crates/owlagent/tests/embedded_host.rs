@@ -105,7 +105,7 @@ impl Model for Script {
                         .prepared
                         .tools()
                         .iter()
-                        .map(|tool| tool.name.as_str())
+                        .map(owlagent::model::ToolDefinition::name)
                         .collect::<Vec<_>>(),
                     self.expected_tools
                 );

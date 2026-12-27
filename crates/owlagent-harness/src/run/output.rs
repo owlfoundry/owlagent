@@ -103,7 +103,15 @@ pub(super) fn correctable(error: &SafeFailure) -> bool {
         && matches!(error.retry_hint, None | Some(RetryHint::Retry))
 }
 
-pub(super) fn invalid_output() -> SafeFailure {
+pub(super) fn malformed_native_json() -> SafeFailure {
+    failure(
+        ErrorKind::OutputOrLimit,
+        "invalid_output_representation",
+        "The provider completed the response, but the native output was not valid JSON.",
+    )
+}
+
+fn invalid_output() -> SafeFailure {
     failure(
         ErrorKind::OutputOrLimit,
         "invalid_output_representation",

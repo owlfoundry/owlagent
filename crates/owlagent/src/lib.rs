@@ -40,8 +40,6 @@ pub use owlagent_harness::{
     },
     tools::{IntoToolOutput, Json, Tool, ToolCallContext, Toolset},
 };
-#[cfg(feature = "realtime")]
-pub use owlagent_model::realtime::OpenAiRealtime;
 pub use owlagent_model::{
     CancellationToken, Model, ModelBinding,
     adapters::{
@@ -49,6 +47,11 @@ pub use owlagent_model::{
         google::GoogleGenerateContent,
         openai::{OpenAiChatCompletions, OpenAiResponses},
     },
+};
+#[cfg(feature = "realtime")]
+pub use owlagent_model::{
+    adapters::{google::realtime::GoogleRealtime, openai::realtime::OpenAiRealtime},
+    realtime::RealtimeModel,
 };
 #[cfg(feature = "prices-refresh")]
 pub use owlagent_prices::PriceCache;

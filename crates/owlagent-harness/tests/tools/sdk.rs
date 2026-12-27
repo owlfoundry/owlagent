@@ -32,10 +32,12 @@ async fn omitted_argument_frames_are_empty_objects_only_at_the_decoding_boundary
     group(&mut hidden);
     let contract = OutputContract::new(
         OutputSchema::Tools {
-            declarations: vec![ToolSchemaSpec {
+            declarations: vec![ToolDefinition::Function {
                 name: "answer".into(),
-                schema: json!({"type":"object"}),
-                kind: ToolKind::Function,
+                input_schema: json!({"type":"object"}),
+                description: None,
+                strict: owlagent_model::Strictness::Auto,
+                defer_loading: false,
             }],
             forced_choice: None,
         },
