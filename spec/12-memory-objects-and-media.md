@@ -17,6 +17,30 @@ backends, retention and access scopes. Harness capabilities expose the authorize
 context. A `BlobRef` and an `ObjectRef` belong to disjoint namespaces even when the Host stores
 both on one backend.
 
+## Local checkpoint blobs
+
+`LocalDirStateBlobStore` stores immutable payloads at `payloads/{sha256}` within the private
+state scope. The content digest is 64 lowercase hexadecimal characters. A reference uses
+`blob_{scope_hash}{domain}{sha256}`, where `scope_hash` is the SHA-256 of the scope and `domain`
+is the persistent namespace identifier. Identical bytes in one namespace share a reference and
+payload file. A `put` that finds the indexed digest with the expected file size only attaches a
+pin; `load` verifies the length and digest under current Host authorization.
+
+The store durably publishes new payload bytes before appending a length-framed, SHA-256-checked
+`Put`, `Pin`, or `Release` record to `pins.wal`. Each record applies its complete pin change once.
+The namespace owner compacts the WAL into `manifest.json` at 64 records or 256 KiB, and during
+sweep and reopen. A durable manifest records the last included sequence before the WAL is
+truncated. Recovery skips sequences already in the manifest, discards an incomplete final frame,
+and rejects a complete frame with an invalid checksum or invalid operation.
+
+An uncertain publication fences the owner with `OutcomeUnknown` until reopen. Releasing a pin
+retires it; all other pins keep their payloads. A sweep durably removes unpinned payloads from the
+index before unlinking their files. Power-loss ordering requires a local filesystem with durable
+same-directory replacement and directory sync. On Windows, the reference store flushes published
+files and recovers from process interruption; it does not guarantee namespace durability across
+power loss. This local format requires a fresh namespace in place of the previous UUID-based
+layout.
+
 ## Object catalog
 
 `ObjectStoreCapability` requires `RunBindings.object_store`. Missing required stores and orphan
@@ -146,9 +170,13 @@ Include an authorized bounded `current` snapshot, or `null` for absence, in the 
 
 Defaults limit a file to 64 KiB, an NFC relative path to 256 UTF-8 bytes and YAML frontmatter
 to 2 KiB. Reject empty, dot and parent components, leading or trailing slashes, backslashes and
-control characters. Frontmatter is a mapping; only `description` is interpreted, up to 200
-characters. Lowering a write limit preserves readable existing files; mark clipped views as
-truncated.
+control characters. On a create or content-changing write, extract the description from the new
+text. An opening `---` line starts YAML frontmatter. Frontmatter is a mapping; only `description`
+is interpreted, up to 200 characters. Unclosed or malformed frontmatter is rejected. If there is
+no description, use the first visible body line. Skip blank lines and Markdown thematic breaks,
+strip leading heading markers and surrounding whitespace, and truncate to 200 Unicode characters.
+A body without a visible line has no description. Lowering a write limit preserves readable
+existing files; mark clipped views as truncated.
 
 `LocalDirFileStore` exposes content-based versions, rejects symlinks, serializes publication
 across processes and makes each mutation atomic. A listing-digest cursor can request full

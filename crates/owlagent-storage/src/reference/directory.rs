@@ -142,7 +142,7 @@ impl Directory {
         )
     }
 
-    pub(super) fn load_index<I: DirectoryIndex>(
+    pub(super) fn load_index<I: Serialize + DeserializeOwned>(
         &mut self,
         initialize: impl FnOnce() -> I,
         validate: impl FnOnce(&I) -> Result<(), StoreError>,
@@ -161,7 +161,7 @@ impl Directory {
             }
             validate(&manifest.index)?;
             // Reconcile a prior owner that may have stopped immediately after replace.
-            sync_dir(&self.namespace)?;
+            sync_published(&self.namespace, &manifest_path)?;
             manifest.index
         } else {
             // The payload directory is created only after the first manifest commits.
@@ -204,7 +204,36 @@ impl Directory {
         Ok(())
     }
 
-    fn write_index<I: Serialize>(&mut self, index: &I) -> Result<(), StoreError> {
+    /// Initialize a log before the first snapshot. An initialized namespace must keep both.
+    pub(super) fn open_log(&self, name: &str) -> Result<File, StoreError> {
+        let path = self.namespace.join(name);
+        let initialized = regular_file(&self.namespace.join(MANIFEST))?.is_some();
+        match regular_file(&path)? {
+            Some(metadata) if !initialized && metadata.len() != 0 => {
+                return Err(StoreError::Integrity);
+            }
+            Some(_) => (),
+            None if initialized => return Err(StoreError::Integrity),
+            None => {
+                let staged = stage_file(&self.namespace, |_| Ok(()))?;
+                rename_staged(&staged, &path)?;
+                sync_published(&self.namespace, &path)?;
+            }
+        }
+        // Windows needs write access to truncate this handle after checkpointing.
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(io_failure)
+    }
+
+    pub(super) fn mark_uncertain(&mut self) -> StoreError {
+        self.uncertain = true;
+        StoreError::OutcomeUnknown
+    }
+
+    pub(super) fn write_index<I: Serialize>(&mut self, index: &I) -> Result<(), StoreError> {
         let destination = self.namespace.join(MANIFEST);
         regular_file(&destination)?;
         let staged = stage_file(&self.namespace, |file| {
@@ -228,12 +257,10 @@ impl Directory {
         rename_staged(&staged, &destination)?;
         #[cfg(test)]
         if self.take_fault(Fault::AfterManifestReplace) {
-            self.uncertain = true;
-            return Err(StoreError::OutcomeUnknown);
+            return Err(self.mark_uncertain());
         }
-        if sync_dir(&self.namespace).is_err() {
-            self.uncertain = true;
-            return Err(StoreError::OutcomeUnknown);
+        if sync_published(&self.namespace, &destination).is_err() {
+            return Err(self.mark_uncertain());
         }
         Ok(())
     }
@@ -335,6 +362,33 @@ impl Payloads for Directory {
 }
 
 impl Directory {
+    pub(super) fn publish_payload(
+        &mut self,
+        key: &str,
+        payload: &Payload,
+        replace_orphan: bool,
+    ) -> Result<(), StoreError> {
+        let destination = self.payloads.join(key);
+        if regular_file(&destination)?.is_some() && !replace_orphan {
+            return Err(StoreError::Integrity);
+        }
+        let staged = stage_file(&self.payloads, |file| {
+            file.write_all(&payload.bytes).map_err(io_failure)
+        })?;
+        #[cfg(test)]
+        if self.take_fault(Fault::BeforePayloadPublish) {
+            let _ = fs::remove_file(&staged);
+            return Err(StoreError::Io);
+        }
+        rename_staged(&staged, &destination)?;
+        let result = sync_published(&self.payloads, &destination)
+            .and_then(|()| self.verify(key, payload.len(), &payload.sha256));
+        if result.is_err() {
+            let _ = fs::remove_file(&destination);
+        }
+        result
+    }
+
     fn commit<I: Serialize>(
         &mut self,
         index: &I,
@@ -342,26 +396,11 @@ impl Directory {
         removed: &[String],
     ) -> Result<(), StoreError> {
         if let Some((key, payload)) = added {
-            let destination = self.payloads.join(key);
-            if regular_file(&destination)?.is_some() {
-                return Err(StoreError::Integrity);
-            }
-            let staged = stage_file(&self.payloads, |file| {
-                file.write_all(&payload.bytes).map_err(io_failure)
-            })?;
-            #[cfg(test)]
-            if self.take_fault(Fault::BeforePayloadPublish) {
-                let _ = fs::remove_file(&staged);
-                return Err(StoreError::Io);
-            }
-            rename_staged(&staged, &destination)?;
-            let commit = sync_dir(&self.payloads)
-                .and_then(|()| self.verify(key, payload.len(), &payload.sha256))
-                .and_then(|()| self.write_index(index));
-            if let Err(error) = commit {
+            self.publish_payload(key, &payload, false)?;
+            if let Err(error) = self.write_index(index) {
                 // A replaced manifest may already reference the fresh file.
                 if error != StoreError::OutcomeUnknown {
-                    let _ = fs::remove_file(&destination);
+                    let _ = fs::remove_file(self.payloads.join(key));
                 }
                 return Err(error);
             }
@@ -537,6 +576,22 @@ fn sync_dir(directory: &Path) -> Result<(), StoreError> {
 fn sync_dir(_: &Path) -> Result<(), StoreError> {
     // Use the staged file's sync and native replacement on platforms without directory sync here.
     Ok(())
+}
+
+#[cfg(windows)]
+fn sync_published(_: &Path, destination: &Path) -> Result<(), StoreError> {
+    // Flush the published file's data and metadata. This is not a guarantee that
+    // Windows persists the parent's directory entry across a system power loss.
+    OpenOptions::new()
+        .write(true)
+        .open(destination)
+        .and_then(|file| file.sync_all())
+        .map_err(io_failure)
+}
+
+#[cfg(not(windows))]
+fn sync_published(directory: &Path, _: &Path) -> Result<(), StoreError> {
+    sync_dir(directory)
 }
 
 fn io_failure(_: io::Error) -> StoreError {
