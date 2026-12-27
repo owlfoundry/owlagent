@@ -505,7 +505,11 @@ async fn local_skills_reject_non_catalog_paths_and_stale_bytes() {
     let source = EnvironmentSkillSource::new("local", vec![]).with_content_digest(
         EnvironmentFileRef {
             alias: "workspace".into(),
-            path: path.to_str().unwrap().into(),
+            // The inventory key must match the mount's slash-rendered address, even on Windows.
+            path: path
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
         },
         Sha256::digest("Build carefully").into(),
     );
