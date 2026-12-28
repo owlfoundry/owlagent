@@ -1738,6 +1738,14 @@ fn paged_restore_rejects_corruption_and_recomputes_optional_content() {
     let mut corrupt = cut.clone();
     Arc::make_mut(&mut corrupt.sealed_pages[0]).items[0].position += 1;
     let available = expected(&scope, Some(watermark), &|_| ContentAvailability::Available);
+    cut.sealed_pages[0].verify().unwrap();
+    assert!(corrupt.sealed_pages[0].verify().is_err());
+    let flat = cut.clone().into_snapshot();
+    let restored = DisplayFold::from_snapshot(flat.clone(), available).unwrap();
+    assert_eq!(restored.snapshot(), flat);
+    let mut stale = flat;
+    stale.continuation.watermark = None;
+    assert!(DisplayFold::from_snapshot(stale, available).is_err());
     assert!(DisplayFold::from_paged_snapshot(corrupt, available).is_err());
     let mut misplaced = cut.clone();
     let page = Arc::make_mut(&mut misplaced.sealed_pages[0]);

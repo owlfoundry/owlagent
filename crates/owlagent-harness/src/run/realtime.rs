@@ -1,3 +1,4 @@
+use crate::capability::RunFact;
 use std::{
     collections::{BTreeMap, VecDeque},
     future::{Future, pending},
@@ -41,7 +42,6 @@ use super::{
     },
     driver::{RunDriver, StepEnd},
     generation::{GenerationPurpose, usage_limit, valuation},
-    step::{Entry, Exit},
 };
 use crate::capability::{MessageProjection, RequestView, StepDraft};
 use crate::{
@@ -241,6 +241,20 @@ pub enum LiveOutput {
     AudioFinal { part: OutputPart },
 }
 
+#[cfg(feature = "otel")]
+impl LiveOutput {
+    fn has_content(&self) -> bool {
+        match self {
+            Self::Text { text, .. }
+            | Self::TextFinal { text, .. }
+            | Self::Transcript { text, .. }
+            | Self::TranscriptFinal { text, .. } => !text.is_empty(),
+            Self::Audio { pcm16, .. } => !pcm16.is_empty(),
+            Self::AudioFinal { .. } => false,
+        }
+    }
+}
+
 /// Poll this stream while issuing input through its separate handle. The Run result uses
 /// the ordinary terminal boundary; live media is not the Agent's typed business output.
 pub struct LiveSession<O> {
@@ -256,75 +270,6 @@ impl<O> LiveSession<O> {
     #[must_use]
     pub fn handle(&self) -> LiveHandle {
         self.handle.clone()
-    }
-
-    /// Set the input audio format before polling the session.
-    ///
-    /// # Panics
-    /// Panics if the internal configuration lock was poisoned.
-    #[must_use]
-    pub fn with_input_audio(self, value: RealtimeAudioFormat) -> Self {
-        self.handle
-            .shared
-            .options
-            .lock()
-            .expect("live options")
-            .input_audio = Some(value);
-        self
-    }
-
-    /// Set the input transcription policy before polling the session.
-    ///
-    /// # Panics
-    /// Panics if the internal configuration lock was poisoned.
-    #[must_use]
-    pub fn with_input_transcription(self, value: bool) -> Self {
-        self.handle
-            .shared
-            .options
-            .lock()
-            .expect("live options")
-            .input_transcription = Some(value);
-        self
-    }
-
-    /// Set the context truncation policy before polling the session.
-    ///
-    /// # Panics
-    /// Panics if the internal configuration lock was poisoned.
-    #[must_use]
-    pub fn with_truncation(self, value: RealtimeTruncation) -> Self {
-        self.handle
-            .shared
-            .options
-            .lock()
-            .expect("live options")
-            .truncation = Some(value);
-        self
-    }
-
-    /// Set the reconnect policy before polling the session.
-    ///
-    /// # Panics
-    /// Panics if the internal configuration lock was poisoned.
-    #[must_use]
-    pub fn with_reconnect(self, value: ReconnectPolicy) -> Self {
-        self.handle
-            .shared
-            .options
-            .lock()
-            .expect("live options")
-            .reconnect = Some(value);
-        self
-    }
-    /// Set the provider output before polling the session.
-    ///
-    /// # Panics
-    /// Panics if the internal configuration lock was poisoned.
-    #[must_use]
-    pub fn with_output_mode(self, mode: OutputMode) -> Self {
-        *self.handle.shared.output.lock().expect("live output mode") = mode;
-        self
     }
 
     /// # Errors
@@ -363,6 +308,7 @@ pub struct LiveHandle {
 
 #[derive(Default)]
 pub(super) struct LiveOptions {
+    pub(super) output: Option<OutputMode>,
     pub(super) input_audio: Option<RealtimeAudioFormat>,
     pub(super) input_transcription: Option<bool>,
     pub(super) truncation: Option<RealtimeTruncation>,
@@ -370,12 +316,11 @@ pub(super) struct LiveOptions {
 }
 
 struct LiveControl {
-    options: Mutex<LiveOptions>,
+    options: LiveOptions,
     pending: Mutex<VecDeque<RealtimeEvent>>,
     desktop: Option<DesktopController>,
     closing: CancellationToken,
     current: Mutex<Option<Current>>,
-    output: Mutex<OutputMode>,
     unconfirmed: watch::Sender<Option<ResultSend>>,
     transport_epoch: AtomicU64,
 }
@@ -543,6 +488,22 @@ pub(crate) struct LiveStart {
 }
 
 impl LiveStart {
+    pub(super) fn check_binding(
+        &self,
+        adapter: &owlagent_model::ModelAdapter,
+    ) -> Result<(), SafeFailure> {
+        // A route does not identify the endpoint or credential source of a socket owner.
+        if let owlagent_model::ModelAdapter::Realtime(bound) = adapter
+            && !Arc::ptr_eq(bound, &self.model)
+        {
+            return Err(super::configuration::binding_failure(
+                "realtime_adapter_mismatch",
+                "Pass the same realtime adapter to the Run and its Host binding.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn new(
         model: Arc<dyn RealtimeModel>,
         desktop: Option<LiveDesktopConfig>,
@@ -552,12 +513,11 @@ impl LiveStart {
         let (connected, read) = watch::channel(None);
         let (close_evidence, evidence) = watch::channel(None);
         let control = Arc::new(LiveControl {
-            options: Mutex::new(options),
+            options,
             pending: Mutex::default(),
             desktop: desktop.map(DesktopController::new),
             current: Mutex::new(None),
             closing: CancellationToken::new(),
-            output: Mutex::new(OutputMode::Text),
             unconfirmed: watch::channel(None).0,
             transport_epoch: AtomicU64::new(0),
         });
@@ -641,6 +601,18 @@ impl GenerationAdmission for LiveAdmission {
     }
 }
 
+#[cfg(feature = "otel")]
+impl LiveHooks {
+    fn finish_dispatch(&mut self, evidence: &GenerationEvidence) {
+        // The admission callback releases its reference before create_response returns.
+        if let Some(mut span) = self.dispatch.take() {
+            Arc::get_mut(&mut span)
+                .expect("settled live admission")
+                .evidence(evidence);
+        }
+    }
+}
+
 struct FunctionCall {
     call: LiveCall,
     name: String,
@@ -684,6 +656,8 @@ struct LiveHooks {
 
 #[derive(PartialEq)]
 struct LiveDeclaration {
+    temperature: Option<serde_json::Number>,
+    max_output_tokens: Option<u64>,
     messages: MessageProjection,
     instructions: String,
     tools: Vec<ToolDefinition>,
@@ -811,23 +785,27 @@ impl RunDriver {
                     .await;
             }
             if let Some(mut active) = rounds.active {
-                self.exit_live_round(entered, &mut active.hooks, disposition)
-                    .await;
                 if let Some(evidence) = close
                     .unresolved_generation
                     .as_deref()
                     .filter(|e| e.binding == active.binding)
                 {
+                    #[cfg(feature = "otel")]
+                    active.hooks.finish_dispatch(evidence);
                     self.settle_live_usage(&live, evidence, true);
                 } else if let Some(outcome) = close
                     .response
                     .as_deref()
                     .filter(|e| e.evidence.binding == active.binding)
                 {
+                    #[cfg(feature = "otel")]
+                    active.hooks.finish_dispatch(&outcome.evidence);
                     self.settle_live_usage(&live, &outcome.evidence, false);
                 } else {
                     self.release_live_reservation(&active.binding);
                 }
+                self.exit_live_round(entered, &mut active.hooks, disposition)
+                    .await;
             }
             cancel.cancel();
             if let Some(screen) = screen
@@ -859,7 +837,8 @@ impl RunDriver {
         let (_, declared) = self.prepare_live(entered, &first.step, start).await?;
         let mut config = RealtimeConfig::new(entered.live().identity.history.thread_id.clone());
         {
-            let options = start.control.options.lock().expect("live options");
+            let options = &start.control.options;
+            config.output = options.output.unwrap_or(config.output);
             config.input_audio = options.input_audio;
             config.input_transcription = options
                 .input_transcription
@@ -867,8 +846,9 @@ impl RunDriver {
             config.truncation = options.truncation.unwrap_or(config.truncation);
             config.reconnect = options.reconnect.unwrap_or(config.reconnect);
         }
+        config.temperature.clone_from(&declared.temperature);
+        config.max_output_tokens = declared.max_output_tokens;
         config.instructions.clone_from(&declared.instructions);
-        config.output = *start.control.output.lock().expect("live output mode");
         config.tools.clone_from(&declared.tools);
         let projected = self.project_messages(&declared.messages)?;
         let messages = &projected.as_ref().unwrap_or(&self.history).messages;
@@ -973,6 +953,8 @@ impl RunDriver {
             ..Default::default()
         };
         Self::project_request(&request, &live, &mut snapshot, &mut options).await?;
+        let temperature = options.settings.temperature.take();
+        let max_output_tokens = options.settings.max_output_tokens.take();
         if !options.tools.is_empty()
             || options.settings != owlagent_model::RequestSettings::default()
         {
@@ -1038,6 +1020,8 @@ impl RunDriver {
         Ok((
             surface,
             LiveDeclaration {
+                temperature,
+                max_output_tokens,
                 messages: snapshot.messages,
                 instructions: instructions.join("\n\n"),
                 tools,
@@ -1056,7 +1040,7 @@ impl RunDriver {
         if let Some((mut attempt, count)) = hooks.attempt.take() {
             attempt.disposition = Some(disposition);
             entered
-                .unwind(Exit::Attempt(&attempt), count, &mut self.issues)
+                .finish_attempt(attempt, count, &mut self.issues)
                 .await;
         }
         #[cfg(feature = "otel")]
@@ -1278,7 +1262,7 @@ impl RunDriver {
                         }
                         let mut response = active.take().expect("matched response");
                         #[cfg(feature = "otel")]
-                        drop(response.hooks.dispatch.take());
+                        response.hooks.finish_dispatch(&outcome.evidence);
                         self.settle_live_usage(&live, &outcome.evidence, false);
                         entered.set_realtime_response(Some(response.current.fence.clone()), response.current.desktop.clone());
                         let completed = outcome.end == ResponseEnd::Completed;
@@ -1301,6 +1285,8 @@ impl RunDriver {
                     Some(event) => if let Some(active) = active.as_mut() && !active.current.fence.is_cancelled()
                         && let Some(output) = active.observe(event)
                     {
+                        #[cfg(feature = "otel")]
+                        if output.has_content() && let Some(dispatch) = &active.hooks.dispatch { dispatch.chunk(); }
                         self.emit(RunObservation::LiveOutput(output), true).await;
                     },
                     None => {
@@ -1402,15 +1388,15 @@ impl RunDriver {
         }
         let (attempt, entered_count) = hooks.attempt.as_mut().expect("live attempt entry");
         entered
-            .hooks_with(
-                Entry::Attempt(attempt),
+            .observe_attempt(
+                RunFact::AttemptStarted(attempt.clone()),
                 Some(entered_count),
-                Some(&steering),
+                &steering,
             )
             .await?;
         entered
-            .hooks_with(
-                Entry::Request(&ModelRequestFacts {
+            .observe_attempt(
+                RunFact::ModelRequest(ModelRequestFacts {
                     attempt: binding.attempt.clone(),
                     response: binding.response.clone(),
                     selected_model_id: binding.route.model_id.clone(),
@@ -1418,7 +1404,7 @@ impl RunDriver {
                     context: None,
                 }),
                 None,
-                Some(&steering),
+                &steering,
             )
             .await?;
         self.reserve_live(&live, &binding)?;
@@ -1436,6 +1422,7 @@ impl RunDriver {
                             .as_ref()
                             .and_then(crate::otel::Operation::context),
                     ),
+                    &binding.route.model_id,
                 ))
             });
         }
@@ -1470,6 +1457,8 @@ impl RunDriver {
                     .expect("realtime response")
                     .take();
                 if let Some(evidence) = error.evidence {
+                    #[cfg(feature = "otel")]
+                    hooks.finish_dispatch(&evidence);
                     self.settle_live_usage(&live, &evidence, true);
                 } else {
                     self.release_live_reservation(&binding);
@@ -1598,7 +1587,7 @@ impl RunDriver {
             session,
             handle,
             control,
-            entered.hooks_with(Entry::Response(&facts), None, Some(&active.current.fence)),
+            entered.observe_attempt(RunFact::ModelResponse(facts), None, &active.current.fence),
         )
         .await;
         let accepted = self.acceptance(

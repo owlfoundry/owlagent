@@ -52,7 +52,7 @@ Register [Core Capabilities](./capabilities) on the same builder to add policies
 | `.output_json_public::<Report>()`       | `Report`     | Whole serialized value; requires `Serialize` |
 | `.output_json_with_view::<Report>(...)` | `Report`     | Projection selected by your closure          |
 
-JSON output uses `JsonSchema` and `Deserialize` to check and decode the final value. The default retry count is zero. With `max_output_retries(1)`, a repairable validation failure gives the model one correction attempt within the run budget. Log the terminal disposition and usage when a correction fails.
+JSON output uses `JsonSchema` and `Deserialize` to check and decode the final value. JSON schema contracts allow two correction attempts by default. Use `max_output_retries(0)` to disable them. Text and output-tool contracts default to zero. Schema corrections identify the schema pointer and constraint, not the rejected value. With `max_output_retries(1)`, a repairable validation failure gives the model one correction attempt within the run budget. Log the terminal disposition and usage when a correction fails.
 
 ::: tip Public view
 The projection selects the final JSON shown to a consumer. Apply your audience policy separately to history, tool results and streamed text.

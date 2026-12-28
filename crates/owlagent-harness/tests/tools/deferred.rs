@@ -15,10 +15,7 @@ use owlagent_harness::{
         BoundaryKind, CheckpointCandidate, ExternalSettlement, ForkStores, ForkTarget, Frontier,
         RestoreRequest,
     },
-    run::{
-        AgentContext, AttemptFacts, HostConfiguration, RunBindings, RunEvent, RunMode,
-        RunObservation,
-    },
+    run::{AgentContext, HostConfiguration, RunBindings, RunEvent, RunMode, RunObservation},
     testing::{AdmitFault, CutFault, ExecutionEvent, GateFault},
     tools::{
         ApprovalDecision, ClientTool, ClientToolsCapability, ClientToolsInput, CloseStatus,
@@ -1571,11 +1568,17 @@ impl owlagent_harness::capability::BoundCapability for Probe {
     ) -> Vec<std::sync::Arc<dyn owlagent_harness::tools::BoundToolset>> {
         vec![self]
     }
-    fn on_attempt_enter<'a>(
+    fn observe<'a>(
         &'a self,
-        _: AgentContext<'a>,
-        _: &'a AttemptFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+        _: owlagent_harness::capability::RunView<'a>,
+        fact: &'a owlagent_harness::capability::RunFact,
+    ) -> owlagent_harness::capability::HookFuture<'a, ()> {
+        if !matches!(
+            fact,
+            owlagent_harness::capability::RunFact::AttemptStarted(_)
+        ) {
+            return Box::pin(async { Ok(()) });
+        }
         self.counts[4].fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }

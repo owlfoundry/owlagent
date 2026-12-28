@@ -306,13 +306,25 @@ activity; it grants no Environment access.
 ## Live Desktop and overlays
 
 `Agent::live(input, realtime_model)` prepares a [duplex Run](04-models-providers-and-output.md).
-`LiveRunBuilder` accepts dependencies, overrides, and an optional `LiveDesktopConfig` via
-`.desktop(config)`. `.host(bindings)` binds current Host authority and returns a `LiveSession`. `guide` permits screen observation and guidance only. `control`
+Pass the same adapter to `ModelBinding::from_realtime` in `RunBindings`. `LiveRunBuilder`
+accepts dependencies, overrides, optional `.desktop(config)` and the session options
+`output_mode`, `input_audio`, `input_transcription`, `truncation` and `reconnect`. Configure
+these before `.host(bindings)` binds current Host authority and returns a `LiveSession`.
+Input is little-endian mono PCM16 at 24 kHz for OpenAI and 16 or 24 kHz for Gemini Live.
+
+The socket declaration supports role-free instructions and authorized direct function tools.
+Only `EnvironmentContext` data is eligible; the Harness derives mount aliases from scoped grants,
+not from contributed text. Other `ContextBlock` kinds, provider-native tools and between-turn
+driver actions are incompatible. `ModelSettingsPatch` supports `max_output_tokens` on both
+routes (1–4096 on OpenAI), and `temperature` from 0 through 2 only on Gemini Live. The
+profile's output ceiling still applies. Reject other explicit request settings.
+
+`guide` permits screen observation and guidance only. `control`
 requires a current input grant for the selected Environment mount and display. Host-pushed
 `offer_frame(jpeg, w, h)` content alone permits guidance; control also requires a trusted
 association between the delivered frame and that exact native target.
 
-`LiveRunBuilder::resume` opens a fresh OpenAI Realtime or Gemini Live socket from an authorized
+`Agent::resume_live(cut, realtime_model)` opens a fresh OpenAI Realtime or Gemini Live socket from an authorized
 closed checkpoint. The initial text seed projects canonical history, including tool evidence,
 compaction summaries and explicit interrupted-prefix markers. Unavailable media become text
 notices, without changing the canonical source. Provider wire limits bound the seed suffix.

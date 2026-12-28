@@ -47,7 +47,7 @@ flowchart TD
 | `Toolset<D>` | 多个函数使用相同的依赖类型               | 将函数分组，用 `.toolset(...)` 注册到需要它们的智能体上       |
 | `Capability` | 需要动态准备工具目录，或使用受控资源     | 用 `.capability(...)` 注册，运行时通过 `RunBindings` 提供资源 |
 
-`EmbeddedHost` 默认向模型开放静态注册的本地工具。例如，[编码 CLI](./app-cli-agent) 用两个这样的函数读取项目。要授权某个能力动态提供的本地函数，调用 `EmbeddedHost::new(model).allow_local(owner, "lookup")`，传入该能力的 `CapabilityId` 和工具加前缀或改名前的原名。
+`EmbeddedHost` 默认向模型开放静态注册的本地工具以及内置的工作状态和交接工具。例如，[编码 CLI](./app-cli-agent) 用两个这样的函数读取项目。要授权某个能力动态提供的本地函数，调用 `EmbeddedHost::new(model).allow_local(owner, "lookup")`，传入该能力的 `CapabilityId` 和工具加前缀或改名前的原名。
 
 如果工具目录依赖宿主资源，应用按请求选择资源：
 

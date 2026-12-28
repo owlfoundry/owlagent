@@ -727,11 +727,17 @@ async fn required_cleanup_failure_takes_precedence_over_primary_recovery() {
         }
     }
     impl owlagent_harness::capability::BoundCapability for FailingCleanup {
-        fn on_attempt_exit<'a>(
+        fn observe<'a>(
             &'a self,
-            _: AgentContext<'a>,
-            _: &'a AttemptFacts,
-        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+            _: owlagent_harness::capability::RunView<'a>,
+            fact: &'a owlagent_harness::capability::RunFact,
+        ) -> owlagent_harness::capability::HookFuture<'a, ()> {
+            if !matches!(
+                fact,
+                owlagent_harness::capability::RunFact::AttemptFinished(_)
+            ) {
+                return Box::pin(async { Ok(()) });
+            }
             Box::pin(std::future::ready(Err(error(
                 "required_cleanup",
                 ErrorKind::CapabilityOrLifecycle,

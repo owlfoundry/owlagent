@@ -59,7 +59,7 @@ impl AcceptedOutput {
     }
 }
 
-/// Only the explicit hint and a closed category are visible to the model.
+/// Only a closed category, schema location and keyword, or an authorized hint reach the model.
 #[derive(Debug)]
 pub struct Correction {
     pub(crate) failure: Box<SafeFailure>,
@@ -304,18 +304,32 @@ impl<O: serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'stat
         let schema = crate::schema::for_type::<O>();
         let validator = crate::schema::compile_local(&schema);
         let invalid_schema = validator.is_none();
-        let mut contract = Self::new(
+        let mut contract = Self::with_issues(
             OutputSchema::Json(schema),
             move |candidate| {
                 let OutputCandidate::Json(value) = candidate else {
                     unreachable!("representation checked by the contract");
                 };
-                if !validator.as_ref().is_some_and(|validate| validate(&value)) {
-                    return Err(invalid_json_output());
+                let validator = validator
+                    .as_ref()
+                    .expect("schema checked when building the agent");
+                if let Err(error) = validator.validate(&value) {
+                    // Only the schema path and keyword are contract metadata. The instance
+                    // path, error message and diagnostic details can contain model input.
+                    return Err(OutputIssue::Correct(Correction {
+                        failure: Box::new(invalid_json_output()),
+                        category: "schema_mismatch",
+                        hint: Some(format!(
+                            "Correct the {} constraint at schema pointer {}.",
+                            error.kind().keyword(),
+                            error.schema_path()
+                        )),
+                    }));
                 }
-                serde_json::from_value(value).map_err(|_| invalid_json_output())
+                serde_json::from_value(value)
+                    .map_err(|_| OutputIssue::validation(invalid_json_output()))
             },
-            |_| Ok(()),
+            |_| Box::pin(std::future::ready(Ok(()))),
             public_view,
         );
         contract.erased.invalid_schema = invalid_schema;

@@ -36,13 +36,3 @@ pub struct ModelResponseFacts {
     pub finish: FinishReason,
     pub usage: Usage,
 }
-
-pub(super) enum Entry<'a> {
-    Attempt(&'a AttemptFacts),
-    Request(&'a ModelRequestFacts),
-    Response(&'a ModelResponseFacts),
-}
-
-pub(super) enum Exit<'a> {
-    Attempt(&'a AttemptFacts),
-}

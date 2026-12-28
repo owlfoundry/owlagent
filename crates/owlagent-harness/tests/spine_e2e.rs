@@ -456,6 +456,40 @@ impl SkillSource for FixtureSkill {
     }
 }
 
+#[tokio::test]
+async fn anthropic_cache_anchors_on_tool_results_before_runtime_context() {
+    let (model, server) = loopback(vec![
+        Reply::tools(&[("lookup", json!({}))], 10),
+        Reply::text("done", 15),
+    ])
+    .await;
+    let host = TestHost::new(model)
+        .with_local_network()
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let agent = AgentBuilder::new("cache")
+        .unpriced()
+        .capability(owlagent_harness::capability::builtin::RuntimeContextCapability::default())
+        .tool_no_args("lookup", "Look up a value", || async { "stable reply" })
+        .build()
+        .unwrap();
+    let bindings = host.bindings().0.with_request_context(RequestContext {
+        anthropic_cache: Some(PromptCacheConfig::all(CacheTtl::FiveMinutes)),
+        ..Default::default()
+    });
+    let result = Box::pin(agent.run(input("cache")).host(bindings))
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_deref(), Some("done"));
+    let wire = server.await.unwrap();
+    let tail = wire[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tail[0]["type"], "tool_result");
+    assert_eq!(tail[0]["cache_control"]["type"], "ephemeral");
+    assert!(tail[1]["text"].as_str().unwrap().contains("Elapsed:"));
+    assert!(tail[1].get("cache_control").is_none());
+}
+
 fn context() -> RequestContext {
     RequestContext {
         capture: Some(Arc::new(|_, _| {

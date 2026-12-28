@@ -47,6 +47,12 @@ pub(super) fn setup(
     if !config.instructions.is_empty() {
         setup["systemInstruction"] = json!({"parts":[{"text": config.instructions}]});
     }
+    if let Some(temperature) = &config.temperature {
+        setup["generationConfig"]["temperature"] = json!(temperature);
+    }
+    if let Some(tokens) = config.max_output_tokens {
+        setup["generationConfig"]["maxOutputTokens"] = json!(tokens);
+    }
     if let Some(budget) = options.thinking_budget {
         setup["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": budget});
     }

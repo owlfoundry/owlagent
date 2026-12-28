@@ -431,6 +431,7 @@ impl Owner {
             notify(crate::realtime::RealtimeTransportReset::Disconnected);
         }
         self.activity_open = false;
+        let inputs_confirmed = self.inputs_on_wire.is_empty();
         self.close
             .unresolved_inputs
             .append(&mut self.inputs_on_wire);
@@ -487,10 +488,8 @@ impl Owner {
                         self.finish(active, ResponseEnd::Interrupted, false).await?;
                     }
                     self.socket = socket;
-                    let state_restored = current
-                        && handle.is_some()
-                        && lost.is_empty()
-                        && self.close.unresolved_inputs.is_empty();
+                    let state_restored =
+                        current && handle.is_some() && lost.is_empty() && inputs_confirmed;
                     // Keep a valid quiescent handle across repeated rotations. A tool repair may
                     // have advanced the remote exchange, so that handle is deliberately retired.
                     if lost.is_empty() {
@@ -713,6 +712,17 @@ impl Owner {
         Ok(receipt)
     }
 
+    async fn write_turn(&mut self, frame: String) -> Result<(), SafeFailure> {
+        #[cfg(feature = "testing")]
+        if let Some(left) = self.model.fail_turn_write.take() {
+            if left == 0 {
+                return Err(protocol("google_live_connection_lost"));
+            }
+            self.model.fail_turn_write = Some(left - 1);
+        }
+        write(&mut self.socket, frame).await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "keep admission and first-write evidence in the same owner transition"
@@ -774,6 +784,9 @@ impl Owner {
         self.contributions
             .insert(guard.evidence().binding.contribution.clone());
         let mut pending = std::mem::take(&mut self.pending);
+        // Once the batch leaves staging no failed write may discard or replay its suffix.
+        self.inputs_on_wire
+            .extend(pending.iter().map(|(receipt, _, _)| receipt.clone()));
         self.pending_bytes = 0;
         let input = pending
             .iter_mut()
@@ -784,27 +797,32 @@ impl Owner {
             .run(async {
                 guard.dispatch_possible();
                 if start {
-                    write(
-                        &mut self.socket,
-                        r#"{"realtimeInput":{"activityStart":{}}}"#.into(),
-                    )
-                    .await?;
+                    self.write_turn(r#"{"realtimeInput":{"activityStart":{}}}"#.into())
+                        .await?;
                 }
-                for (receipt, frame, _) in pending {
-                    self.inputs_on_wire.push(receipt);
-                    write(&mut self.socket, frame.to_string()).await?;
+                for (_, frame, _) in pending {
+                    self.write_turn(frame.to_string()).await?;
                 }
-                write(
-                    &mut self.socket,
-                    r#"{"realtimeInput":{"activityEnd":{}}}"#.into(),
-                )
-                .await
+                self.write_turn(r#"{"realtimeInput":{"activityEnd":{}}}"#.into())
+                    .await
             })
             .await
             .and_then(std::convert::identity);
         self.activity_open = false;
         self.resumption_current = false;
         self.repair_handle = None;
+        if let Err(failure) = sent {
+            let mut error = establishment(correlate(failure.clone(), &call));
+            let evidence = Box::new(guard.evidence().clone());
+            self.close.unresolved_generation = Some(evidence.clone());
+            error.evidence = Some(evidence);
+            let disposition = guard.unresolved_disposition();
+            let cleanup = self.dispose(guard, disposition).await;
+            error.cleanup_failure = cleanup.clone().err().map(Box::new);
+            let _ = reply.send(Err(error));
+            cleanup?;
+            return Err(failure);
+        }
         self.active = Some(Active {
             guard,
             deadline: Instant::now() + self.limits.deadline,
@@ -824,16 +842,8 @@ impl Owner {
             interrupted: false,
             interrupt: None,
         });
-        let returned = sent.clone().map(|()| call.clone()).map_err(|failure| {
-            let mut error = establishment(correlate(failure, &call));
-            error.evidence = self
-                .active
-                .as_ref()
-                .map(|active| Box::new(active.guard.evidence().clone()));
-            error
-        });
-        let _ = reply.send(returned);
-        sent
+        let _ = reply.send(Ok(call));
+        Ok(())
     }
 
     async fn deliver(
@@ -1054,6 +1064,16 @@ impl Owner {
             active.ready_batch(&mut out);
         }
         let suppressed = active.suppress.clone();
+        // The first function batch establishes the causal input before the Harness can
+        // publish the call. Draining it here also keeps turnComplete from recording it twice.
+        if out
+            .iter()
+            .any(|event| matches!(event, RealtimeEvent::FunctionBatchReady { .. }))
+        {
+            for turn in std::mem::take(&mut active.input) {
+                self.record(turn);
+            }
+        }
         if out.len().saturating_add(self.events.len()) > MAX_USAGE_RECORDS {
             return Err(invalid());
         }

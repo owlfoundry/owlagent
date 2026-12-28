@@ -94,10 +94,10 @@ pub struct LiveRunBuilder<D, O, I = RunInput> {
 }
 
 #[cfg(feature = "realtime")]
-impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
+impl<D: Any + Send + Sync, O: Any + Send + Sync, I> LiveRunBuilder<D, O, I> {
     pub(crate) fn new(
         definition: AgentDefinition,
-        input: RunInput,
+        input: I,
         model: Arc<dyn owlagent_model::realtime::RealtimeModel>,
     ) -> Self {
         Self {
@@ -108,31 +108,11 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
         }
     }
 
-    /// Start a new socket from an authorized closed continuation.
-    pub fn resume(self, request: RestoreRequest) -> LiveRunBuilder<D, O, RestoreRequest> {
-        let RunBuilder {
-            definition,
-            dependencies,
-            overrides,
-            ..
-        } = self.run;
-        LiveRunBuilder {
-            run: RunBuilder {
-                definition,
-                input: request,
-                dependencies,
-                overrides,
-                output: std::marker::PhantomData,
-            },
-            model: self.model,
-            desktop: self.desktop,
-            options: self.options,
-        }
+    pub fn output_mode(mut self, value: owlagent_model::realtime::OutputMode) -> Self {
+        self.options.output = Some(value);
+        self
     }
-}
 
-#[cfg(feature = "realtime")]
-impl<D: Any + Send + Sync, O: Any + Send + Sync, I> LiveRunBuilder<D, O, I> {
     pub fn deps(mut self, dependencies: D) -> Self {
         self.run = self.run.deps(dependencies);
         self

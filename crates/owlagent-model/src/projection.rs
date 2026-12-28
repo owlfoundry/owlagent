@@ -204,6 +204,8 @@ pub enum ToolChoice {
 pub struct RequestSettings {
     pub transport: Option<Transport>,
     pub input_tokens: Option<u64>,
+    /// Sampling temperature for Gemini Live (0 through 2).
+    pub temperature: Option<serde_json::Number>,
     pub max_output_tokens: Option<u64>,
     pub anthropic_cache: Option<PromptCacheConfig>,
     pub parallel_tools: Option<bool>,
@@ -756,6 +758,9 @@ fn validate_settings(
 ) -> Result<(), SafeFailure> {
     let cap = &profile.capabilities;
     let adapter = profile.route.origin.adapter.as_str();
+    if settings.temperature.is_some() {
+        return Err(projection_failure("unsupported_temperature"));
+    }
     if let Some(cache) = settings.anthropic_cache
         && (adapter != "anthropic"
             || (cache != PromptCacheConfig::OFF && cap.cache_breakpoints != Support::Yes))

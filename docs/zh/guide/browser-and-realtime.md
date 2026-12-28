@@ -116,7 +116,9 @@ fn retire_after_verified_cleanup(
 
 ## 驱动实时语音与桌面会话
 
-将 `OpenAiRealtime` 绑定到获准的 WebSocket 端点和双工模型配置。调用 `agent.live(input, live_model)` 开始构造运行；需要桌面时添加 `.desktop(config)`，最后使用 `.host(bindings)`。纯语音可直接进入 `.host(bindings)`。一个任务持续轮询 `LiveSession`，另一个任务持有克隆的 `LiveHandle`，负责麦克风输入、推帧、中断和关闭。
+用获准的端点和双工模型配置构造 `OpenAiRealtime` 或 `GoogleRealtime`。将同一个 `Arc` 分别传给 `ModelBinding::from_realtime` 和 `agent.live(input, model)`。从已关闭的检查点恢复时，确认权限后，用新一轮的宿主绑定调用 `agent.resume_live(cut, model)`。仅支持实时会话的绑定不能用于 `agent.run(...)`。
+
+在 `LiveRunBuilder` 上设置 `output_mode`、`input_audio`、`input_transcription`、`truncation` 和 `reconnect`，再调用 `.host(bindings)`。只有共享桌面时才加 `.desktop(config)`。一个任务持续轮询 `LiveSession`，另一个任务通过克隆的 `LiveHandle` 发送输入、中断响应或关闭会话。
 
 | 模式                   | 配置                                                                            | 用户获得的体验                                   |
 | ---------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------ |
@@ -127,23 +129,43 @@ fn retire_after_verified_cleanup(
 
 ```rust
 use bytes::Bytes;
-use owlagent::harness::{
-    realtime::{DesktopError, LiveDesktopConfig, LiveHandle, LiveSession},
-    run::StreamTruncated,
+use owlagent::{
+    Agent, CancellationToken, LiveDesktopConfig, LiveHandle, LiveSession, ModelBinding,
+    OutputMode, RealtimeAudioFormat, RealtimeInput, RealtimeModel, RealtimeTruncation,
+    ReconnectPolicy, RunAuthority, RunBindings, RunIdentity, RunInput, RunResult, SafeFailure,
+    harness::{checkpoint::RestoreRequest, realtime::DesktopError, run::StreamTruncated},
 };
-use owlagent::{Agent, RealtimeInput, RealtimeModel, RunBindings, RunInput, RunResult, SafeFailure};
 use std::sync::Arc;
 
 fn start_session(
     agent: &Agent,
-    bindings: RunBindings<'_>,
+    identity: RunIdentity,
+    authority: Arc<RunAuthority>,
     input: RunInput,
     model: Arc<dyn RealtimeModel>,
     config: LiveDesktopConfig,
 ) -> (LiveSession<String>, LiveHandle) {
-    let session = agent.live(input, model).desktop(config).host(bindings);
+    let bindings = RunBindings::new(
+        identity, ModelBinding::from_realtime(model.clone()), authority, CancellationToken::new(),
+    );
+    let session = agent.live(input, model)
+        .output_mode(OutputMode::Audio)
+        .input_audio(RealtimeAudioFormat::Pcm16Mono { sample_rate_hz: 24_000 })
+        .input_transcription(false)
+        .truncation(RealtimeTruncation::Auto)
+        .reconnect(ReconnectPolicy::default())
+        .desktop(config)
+        .host(bindings);
     let handle = session.handle();
     (session, handle)
+}
+fn resume_session(
+    agent: &Agent,
+    cut: RestoreRequest,
+    model: Arc<dyn RealtimeModel>,
+    successor: RunBindings<'_>,
+) -> LiveSession<String> {
+    agent.resume_live(cut, model).output_mode(OutputMode::Text).host(successor)
 }
 async fn drive(session: LiveSession<String>) -> Result<RunResult<String>, StreamTruncated> {
     session.collect().await
@@ -166,11 +188,17 @@ fn offer_preview(
 }
 ```
 
-音频块采用 24 kHz 单声道、小端 PCM16。用户一句话结束时发送 `Commit`，再调用 `create_response`。播放音频和呈现转写时应消费输出事件。用户退出时调用 `handle.close()`，继续轮询到终态。启用 `stream-protocol` 后，可通过 [AG-UI](./stream-and-display) 渲染 `owlagent.desktop.overlay` 更新。
+`input_audio` 应与单声道小端 PCM16 音频块一致：OpenAI 使用 24 kHz，Gemini Live 支持 16 或 24 kHz。用户一句话结束时发送 `Commit`，再调用 `create_response`。播放音频和呈现转写时应消费输出事件。用户退出时调用 `handle.close()`，继续轮询到终态。启用 `stream-protocol` 后，可通过 [AG-UI](./stream-and-display) 渲染 `owlagent.desktop.overlay` 更新。
 
 Live Control 使用 `normalized_1000` 坐标。`observation_id: "live"` 选中当前响应使用的已确认原生帧。输入清理结果不明确时，会话暂停接纳新输入。确认原操作并释放仍按住的输入后，通过 `DesktopController` 调用 `reconcile_input()` 与 `resume_control()`。等待当前控制 epoch 中新的原生帧交付，或重新调用 `computer_observe`。如果原执行方已丢失，结束会话并重新建立获准的共享。
 
-OpenAI 使用 `OpenAiRealtime`；Gemini Live（Google AI 或 Vertex AI）使用携带限域凭据的 `GoogleRealtime`。二者均实现 `RealtimeModel`，可以共用同一个会话驱动逻辑。提交输入后，逐次明确接纳新的响应。`ResultDelivery::Unconfirmed` 表示 Gemini Live 已发出结果但没有提供方确认；重连时不会重复发送这条结果。直接配置 `RealtimeSession` 时，用 `ReconnectPolicy` 和 `RealtimeTruncation` 限定恢复及截断策略。
+Gemini Live（Google AI 或 Vertex AI）发送工具结果后，如果提供方没有确认，会返回 `ResultDelivery::Unconfirmed`。重连不会重发这些结果或未确认的输入。先检查关闭报告，再决定是否需要用户重复输入。
+
+### 实时会话支持哪些能力？
+
+使用未指定角色的指令和获准直接调用的函数工具。各轮声明必须保持一致。Harness 接受 `EnvironmentContext` 数据块，并从获准的挂载生成别名列表。其他类型的 `ContextBlock`（包括 `RuntimeContextCapability` 生成的运行信息和工作状态提醒）与实时会话不兼容。不要启用提供方原生工具或轮次之间的驱动动作。
+
+两条路线都支持 `ModelSettingsPatch::max_output_tokens`，受模型配置上限约束（OpenAI 允许 1–4096）。Gemini Live 还支持 0 到 2 的 `temperature`。OpenAI Realtime GA 和普通单次请求会拒绝 `temperature`。实时路径不支持其余显式请求设置，包括 `tool_choice`、`parallel_tools` 和 `reasoning`。
 
 ## 给 CodeAct 提供桌面回调
 

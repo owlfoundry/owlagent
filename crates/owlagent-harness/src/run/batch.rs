@@ -396,7 +396,7 @@ impl RunDriver {
                     Err(OutputIssue::Fatal(error))
                 },
                 result = live.chain.around(
-                    crate::capability::OutputDraft { candidate, invalid_structured_output: false },
+                    crate::capability::OutputDraft { candidate, invalid_structured_output: false, ambiguous: false },
                     |draft| self.definition.0.output.accept(draft.candidate),
                 ) => result,
             };

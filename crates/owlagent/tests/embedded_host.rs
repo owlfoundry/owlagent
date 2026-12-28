@@ -407,7 +407,8 @@ async fn schema_validation_precedes_deserialization_and_terminal_failure_retains
         RunResultView::Failed(_)
     ));
     let original = incomplete.into_result();
-    assert_eq!(original.usage.requests, 1);
+    // The initial candidate and both default JSON corrections retain usage evidence.
+    assert_eq!(original.usage.requests, 3);
     assert_ne!(original.public_history.messages, []);
     assert_eq!(original.execution_obligations, []);
 }
@@ -436,6 +437,11 @@ async fn facade_composes_custom_capability_layers_builtins_and_owned_execution()
                 inventory.retain(|_, d| d.name == "lookup");
                 let handle = inventory.iter().next().expect("local registration").0;
                 inventory.rename(handle, "report")?;
+                inventory.set_description(handle, "Fetch the report")?;
+                assert_eq!(
+                    inventory.iter().next().unwrap().2.description.as_deref(),
+                    Some("Fetch the report")
+                );
                 Ok(())
             })
         }
@@ -443,7 +449,6 @@ async fn facade_composes_custom_capability_layers_builtins_and_owned_execution()
 
     struct Policy {
         id: CapabilityId,
-        layers: [Arc<dyn ToolsetLayer>; 1],
         wrapped: AtomicBool,
     }
     impl Capability for Policy {
@@ -455,9 +460,6 @@ async fn facade_composes_custom_capability_layers_builtins_and_owned_execution()
         }
     }
     impl BoundCapability for Policy {
-        fn tool_layers(&self) -> &[Arc<dyn ToolsetLayer>] {
-            &self.layers
-        }
         fn wrap_run<'a>(&'a self, call: Call<'a, RunDraft>) -> HookFuture<'a> {
             self.wrapped.store(true, Ordering::Relaxed);
             call.proceed()
@@ -466,12 +468,12 @@ async fn facade_composes_custom_capability_layers_builtins_and_owned_execution()
 
     let policy = Arc::new(Policy {
         id: CapabilityId::new("fixture.layer"),
-        layers: [Arc::new(ExportedName)],
         wrapped: AtomicBool::new(false),
     });
     let execution = Arc::new(ToolExecutionCapability::default());
     let agent = Agent::builder("facade-v03")
         .capability_arc(policy.clone())
+        .tool_layer(ExportedName)
         .capability(DetectLoopsCapability::default())
         .capability_arc(execution.clone())
         .tool_no_args("lookup", "Look up the count", || async { "2" })
@@ -503,4 +505,116 @@ async fn facade_composes_custom_capability_layers_builtins_and_owned_execution()
             .retire(Instant::now() + Duration::from_secs(5))
             .await
     );
+}
+
+#[tokio::test]
+async fn embedded_memory_tools_keep_working_state_and_accept_handoff() {
+    let agent = Agent::builder("working")
+        .capability(owlagent::WorkingStateCapability)
+        .capability(owlagent::HandoffCapability::default())
+        .output_json::<Answer>()
+        .build()
+        .unwrap();
+    let mut script = Script::new(json!({"count": 1, "private": "ok"}));
+    script.calls = vec![
+        ("note_write", r#"{"key":"topic","value":"rust"}"#),
+        ("note_read", r#"{"key":"topic"}"#),
+        ("task_list", "{}"),
+        ("handoff", r#"{"summary":"Saved the topic"}"#),
+    ];
+    script.expected_tools = vec![
+        "task_create",
+        "task_update",
+        "task_list",
+        "task_delete",
+        "note_write",
+        "note_read",
+        "handoff",
+    ];
+    script.expected_results = vec![
+        Some(Content::Structured {
+            role: "owlagent.notes".into(),
+            value: json!({"written":"topic"}),
+        }),
+        Some(Content::Structured {
+            role: "owlagent.notes".into(),
+            value: json!("rust"),
+        }),
+        Some(Content::Structured {
+            role: "owlagent.tasks".into(),
+            value: json!({}),
+        }),
+        Some(Content::Text(
+            "Summary queued for the next settled history boundary.".into(),
+        )),
+    ];
+    let result = agent.run("work").embedded(script.binding()).await.unwrap();
+    assert_eq!(result.into_output().unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn embedded_skills_read_the_configured_revision() {
+    use owlagent::{
+        RequestContext, RunIdentity, SafeFailure, SkillContent, SkillLimits, SkillMetadata,
+        SkillRef, SkillRevision, SkillSource, SkillsCapability,
+    };
+    struct Source(SkillRef);
+    impl SkillSource for Source {
+        fn source(&self) -> &'static str {
+            "fixture"
+        }
+        fn catalog<'a>(
+            &'a self,
+            _: &'a RunIdentity,
+            _: SkillLimits,
+            _: Instant,
+        ) -> BoxFuture<'a, Result<Vec<SkillMetadata>, SafeFailure>> {
+            Box::pin(async {
+                Ok(vec![SkillMetadata {
+                    reference: self.0.clone(),
+                    name: "build".into(),
+                    description: "Build policy".into(),
+                    location: None,
+                }])
+            })
+        }
+        fn read<'a>(
+            &'a self,
+            _: &'a RunIdentity,
+            reference: &'a SkillRef,
+            _: SkillLimits,
+            _: Instant,
+        ) -> BoxFuture<'a, Result<SkillContent, SafeFailure>> {
+            Box::pin(async move {
+                assert_eq!(reference, &self.0);
+                Ok(SkillContent {
+                    reference: reference.clone(),
+                    text: "Run checks".into(),
+                })
+            })
+        }
+    }
+    let reference = SkillRef {
+        source: "fixture".into(),
+        id: "build".into(),
+        revision: SkillRevision::Revision("v1".into()),
+    };
+    let agent = Agent::builder("skills")
+        .capability(SkillsCapability::default())
+        .output_json::<Answer>()
+        .build()
+        .unwrap();
+    let mut script = Script::new(json!({"count":1,"private":"ok"}));
+    script.calls = vec![("read_skill", r#"{"name":"build"}"#)];
+    script.expected_tools = vec!["read_skill"];
+    script.expected_results = vec![Some(Content::Structured {
+        role: "owlagent.skill".into(),
+        value: json!({"reference":reference,"text":"Run checks"}),
+    })];
+    let host = EmbeddedHost::new(script.binding()).with_request_context(RequestContext {
+        skill_sources: vec![Arc::new(Source(reference))],
+        ..Default::default()
+    });
+    let result = agent.run("build").embedded(host).await.unwrap();
+    assert_eq!(result.into_output().unwrap().count, 1);
 }

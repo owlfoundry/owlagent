@@ -27,12 +27,11 @@ use super::{
     generation::{GenerationEnd, GenerationPurpose, usage_limit, validate_attribution},
     output,
     recovery::{self, ModelFailure, PrimaryWork},
-    step::{Entry, Exit},
     stream::{Finished, Launch},
 };
 use crate::capability::{
-    AttemptProjection, DriverAction, MessageProjection, OutputDraft, RequestView, RunDraft,
-    RunFact, StepDraft, TextEdit,
+    AttemptProjection, DriverAction, MessageProjection, RequestView, RunDraft, RunFact, StepDraft,
+    TextEdit,
 };
 use crate::{
     capability::{CapabilityId, CapabilityState},
@@ -1221,10 +1220,10 @@ impl RunDriver {
         #[cfg(feature = "otel")]
         let attempt_span = self.otel.as_mut().map(crate::otel::Run::attempt);
         let accepted = match run
-            .hooks_with(
-                Entry::Attempt(&attempt),
+            .observe_attempt(
+                RunFact::AttemptStarted(attempt.clone()),
                 Some(&mut entered),
-                Some(&attempt_cancel),
+                &attempt_cancel,
             )
             .await
         {
@@ -1277,8 +1276,7 @@ impl RunDriver {
                 self.disposition(accepted.as_ref().err())
             },
         );
-        run.unwind(Exit::Attempt(&attempt), entered, &mut self.issues)
-            .await;
+        run.finish_attempt(attempt, entered, &mut self.issues).await;
         #[cfg(feature = "otel")]
         drop(attempt_span);
         let shield = accepted.is_err() || self.issues.len() > issue_base;
@@ -1543,20 +1541,14 @@ impl RunDriver {
             .limits()
             .budget
             .exhausted(&self.recovery.lock().totals());
-        let candidate = if invalid_structured_output {
-            None
-        } else {
-            output::candidate(requirement, parts).map_err(OutputIssue::validation)?
-        };
+        let draft = output::draft(requirement, parts, invalid_structured_output);
         let output = &self.definition.0.output;
-        let result = live.chain.around(OutputDraft { candidate, invalid_structured_output }, |draft| async move {
-            if invalid_structured_output {
-                return Err(OutputIssue::validation(output::malformed_native_json()));
-            }
+        let result = live.chain.around(draft, |draft| async move {
+            let candidate = output::candidate(requirement, draft).map_err(OutputIssue::validation)?;
             tokio::select! {
                 biased;
                 error = interrupted(&live.cancellation, live.configuration.limits().deadline) => Err(OutputIssue::Fatal(error)),
-                result = output.accept(draft.candidate) => result,
+                result = output.accept(candidate) => result,
             }
         }).await?;
         if self.steering.close_or_continue(may_continue) {
@@ -1620,15 +1612,15 @@ impl RunDriver {
         #[cfg(feature = "otel")] parent_span: Option<&opentelemetry::Context>,
     ) -> Result<GenerationEnd, SafeFailure> {
         let context = measure(&projection.request, &projection.sidecar);
-        run.hooks_with(
-            Entry::Request(&ModelRequestFacts {
+        run.observe_attempt(
+            RunFact::ModelRequest(ModelRequestFacts {
                 attempt: binding.attempt.clone(),
                 response: binding.response.clone(),
                 context: context.clone(),
                 selected_model_id: run.live().model.profile.route.model_id.clone(),
             }),
             None,
-            Some(cancel),
+            cancel,
         )
         .await?;
         self.primary_work.entered = true;
@@ -1732,7 +1724,7 @@ impl RunDriver {
             usage: candidate.usage.counts,
         };
         let observed = run
-            .hooks_with(Entry::Response(&facts), None, Some(cancel))
+            .observe_attempt(RunFact::ModelResponse(facts), None, cancel)
             .await;
         if observed.is_ok() {
             self.primary_work.failed = matches!(

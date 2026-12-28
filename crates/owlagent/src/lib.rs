@@ -43,8 +43,9 @@ pub use owlagent_harness::{
     run::{
         BindContext, CheckpointBinding, CompactionBinding, CompactionOperator, CompactionTarget,
         ContextBlock, ContextBudget, ContextContribution, ContextRecoveryOptions, ContextRetention,
-        EmbeddedHost, InstructionBlock, InstructionPlacement, IntoOutputError, ModelSettingsPatch,
-        OmittedMediaKind, PublicResultPart, RunAuthority, RunBindings, RunBuilder, RunDisposition,
+        EmbeddedHost, EnvironmentSkillSource, InstructionBlock, InstructionPlacement,
+        IntoOutputError, ModelRecoveryPolicy, ModelSettingsPatch, OmittedMediaKind,
+        PublicResultPart, RequestContext, RunAuthority, RunBindings, RunBuilder, RunDisposition,
         RunIdentity, RunLimits, RunOverrides, RunResultView, RunUse, StepFacts,
     },
     subagents::{
@@ -80,8 +81,8 @@ pub use owlagent_harness::{
 // Tool registration, presentation, review and owned execution.
 #[cfg(feature = "mcp")]
 pub use owlagent_harness::mcp::{
-    McpBinding, McpCapability, McpHost, McpOnError, McpProtocol, McpRunInput, McpToolPolicy,
-    McpTransport,
+    HttpBinding, McpBinding, McpCapability, McpHost, McpIdentity, McpLimits, McpOnError,
+    McpProtocol, McpRunInput, McpToolPolicy, McpTransport, McpUse, StdioBinding,
 };
 #[cfg(feature = "acp")]
 pub use owlagent_harness::subagents::acp::ConfigValue;
@@ -104,10 +105,15 @@ pub use owlagent_harness::{
 
 // Models, provider adapters and recovery policy.
 #[cfg(feature = "realtime")]
-pub use owlagent_harness::run::LiveRunBuilder;
+pub use owlagent_harness::{
+    realtime::{
+        DesktopController, DesktopMode, LiveDesktopConfig, LiveHandle, LiveOutput, LiveSession,
+    },
+    run::LiveRunBuilder,
+};
 pub use owlagent_model::{
-    CancellationToken, FallbackPolicy, InstructionStability, Model, ModelBinding, ModelProfile,
-    RecoveryPolicy, RecoveryProposal, SelfHealingPolicy, Strictness, ToolChoice, ToolDefinition,
+    CancellationToken, InstructionStability, Model, ModelBinding, ModelProfile, RecoveryProposal,
+    Strictness, ToolChoice, ToolDefinition,
     adapters::{
         anthropic::AnthropicMessages,
         google::GoogleGenerateContent,
@@ -147,7 +153,8 @@ pub use owlagent_storage::{
 pub use owlagent_stream_protocol::{
     AguiEventProcessor, AguiObserver,
     display::{
-        DisplayContinuation, DisplayFold, DisplaySnapshot, PagedDisplaySnapshot, SealedDisplayPage,
+        ContentAvailability, DisplayContinuation, DisplayFold, DisplayIdentity, DisplaySnapshot,
+        FrameCorrelation, FramePosition, PagedDisplaySnapshot, ResumeExpected, SealedDisplayPage,
     },
 };
 
@@ -158,6 +165,42 @@ mod tests {
     impl<T: ?Sized> Same<T> for T {}
 
     fn same<Direct: ?Sized, Facade: ?Sized + Same<Direct>>() {}
+
+    #[test]
+    fn public_integration_types_match_their_owners() {
+        same::<super::ModelRecoveryPolicy, owlagent_harness::run::ModelRecoveryPolicy>();
+        #[cfg(feature = "mcp")]
+        {
+            same::<super::McpIdentity, owlagent_harness::mcp::McpIdentity>();
+            same::<super::McpUse<'static>, owlagent_harness::mcp::McpUse<'static>>();
+            same::<super::McpLimits, owlagent_harness::mcp::McpLimits>();
+            same::<super::HttpBinding, owlagent_harness::mcp::HttpBinding>();
+            same::<super::StdioBinding, owlagent_harness::mcp::StdioBinding>();
+        }
+        #[cfg(feature = "realtime")]
+        {
+            same::<super::LiveSession<String>, owlagent_harness::realtime::LiveSession<String>>();
+            same::<super::LiveHandle, owlagent_harness::realtime::LiveHandle>();
+            same::<super::LiveOutput, owlagent_harness::realtime::LiveOutput>();
+            same::<super::LiveDesktopConfig, owlagent_harness::realtime::LiveDesktopConfig>();
+            same::<super::DesktopMode, owlagent_harness::realtime::DesktopMode>();
+            same::<super::DesktopController, owlagent_harness::realtime::DesktopController>();
+        }
+        #[cfg(feature = "stream-protocol")]
+        {
+            same::<super::DisplayIdentity, owlagent_stream_protocol::display::DisplayIdentity>();
+            same::<
+                super::ResumeExpected<'static>,
+                owlagent_stream_protocol::display::ResumeExpected<'static>,
+            >();
+            same::<super::FramePosition, owlagent_stream_protocol::display::FramePosition>();
+            same::<super::FrameCorrelation, owlagent_stream_protocol::display::FrameCorrelation>();
+            same::<
+                super::ContentAvailability,
+                owlagent_stream_protocol::display::ContentAvailability,
+            >();
+        }
+    }
 
     #[test]
     fn root_api_preserves_the_owning_type_ids() {

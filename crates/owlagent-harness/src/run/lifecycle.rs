@@ -13,12 +13,11 @@ use super::{
     AgentContext, BindContext, RunBindings, RunConfiguration, RunIdentity, RunOverrides, RunUse,
     bindings::{LiveRun, OwnerResources, check_running, interrupted},
     configuration::binding_failure,
-    step::{Entry, Exit},
 };
 use crate::{
     capability::{
         CapabilityId, CapabilityState, FrozenCapability, PostRunParticipants, PostRunSession,
-        ResourceRequirement,
+        ResourceRequirement, RunFact,
     },
     composition::{AgentDefinition, DependencyValue},
     failure,
@@ -248,6 +247,7 @@ impl BindPlan {
         )?;
         let mut fallbacks = std::collections::VecDeque::new();
         for fallback in bindings.fallbacks {
+            fallback.adapter().unary()?;
             let selector = fallback.default_selector();
             if !core.models.allowed_overrides.contains(&selector) {
                 return Err(binding_failure(
@@ -279,6 +279,7 @@ impl BindPlan {
             .file_media_understanding
             .into_iter()
             .map(|(kind, binding)| {
+                binding.model.adapter().unary()?;
                 let selector = binding.model.default_selector();
                 let reader = super::bindings::resolve_model(
                     binding.model,
@@ -882,11 +883,12 @@ impl EnteredRun {
 
         for (bound, layer) in self.0.owners.iter_mut().zip(&live.chain.layers) {
             let owner = &core.capabilities[bound.index];
-            if live
+            let restricted = live
                 .execution
                 .local_only
                 .as_ref()
-                .is_some_and(|scope| !scope.allowed.iter().any(|(id, _)| id == &owner.id))
+                .filter(|scope| !scope.builtin(owner.hooks.as_ref()));
+            if restricted.is_some_and(|scope| !scope.allowed.iter().any(|(id, _)| id == &owner.id))
             {
                 continue;
             }
@@ -905,13 +907,15 @@ impl EnteredRun {
                         .await?,
                 );
             }
-            if let Some(scope) = &live.execution.local_only {
+            if live.execution.local_only.is_some() {
                 for set in &mut toolsets {
                     set.0.retain(|tool| {
                         let d = &tool.declaration;
                         tool.is_embedded_local()
                             && !d.defer
-                            && scope.allowed.contains(&(owner.id.clone(), d.name.clone()))
+                            && restricted.is_none_or(|scope| {
+                                scope.allowed.contains(&(owner.id.clone(), d.name.clone()))
+                            })
                     });
                 }
             }
@@ -963,32 +967,19 @@ impl EnteredRun {
         Ok(candidates)
     }
 
-    pub(super) async fn hooks_with(
+    pub(super) async fn observe_attempt(
         &mut self,
-        entry: Entry<'_>,
+        fact: RunFact,
         mut entered: Option<&mut usize>,
-        attempt: Option<&CancellationToken>,
+        token: &CancellationToken,
     ) -> Result<(), SafeFailure> {
         let live = &self.0.live;
         let deadline = live.configuration.limits().deadline;
-        let token = attempt.unwrap_or(&live.cancellation);
-        for bound in &mut self.0.owners {
+        for layer in &live.chain.layers {
             check_running(token, deadline)?;
-            let owner = &self.0.definition.0.capabilities[bound.index];
-            let context = AgentContext {
-                owner,
-                live,
-                resources: &bound.resources,
-                state: &mut self.0.state,
-                scratch: bound.scratch.as_mut(),
-                cancellation: token,
-                deadline,
-            };
-            let hook = match entry {
-                Entry::Attempt(facts) => bound.hooks.on_attempt_enter(context, facts),
-                Entry::Request(facts) => bound.hooks.on_model_request(context, facts),
-                Entry::Response(facts) => bound.hooks.on_model_response(context, facts),
-            };
+            let mut view = live.chain.view(layer, None);
+            view.cancellation = token;
+            let hook = layer.observe(view, &fact);
             tokio::select! {
                 biased;
                 result = hook => match result {
@@ -1008,31 +999,25 @@ impl EnteredRun {
         check_running(token, deadline)
     }
 
-    pub(super) async fn unwind(
+    pub(super) async fn finish_attempt(
         &mut self,
-        exit: Exit<'_>,
+        attempt: super::AttemptFacts,
         entered: usize,
         issues: &mut Vec<CleanupIssue>,
     ) {
         let end = tokio::time::Instant::now() + CLEANUP_BUDGET;
-        for (index, bound) in self.0.owners[..entered].iter_mut().enumerate().rev() {
-            let owner = &self.0.definition.0.capabilities[bound.index];
+        let fact = RunFact::AttemptFinished(attempt);
+        let chain = &self.0.live.chain;
+        for (index, layer) in chain.layers[..entered].iter().enumerate().rev() {
+            let owner = &self.0.definition.0.capabilities[self.0.owners[index].index];
             let now = tokio::time::Instant::now();
             let slots = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let deadline = now + end.saturating_duration_since(now) / slots;
             let cancellation = CancellationToken::new();
-            let context = AgentContext {
-                owner,
-                live: &self.0.live,
-                resources: &bound.resources,
-                state: &mut self.0.state,
-                scratch: bound.scratch.as_mut(),
-                cancellation: &cancellation,
-                deadline: Some(deadline.into_std()),
-            };
-            let hook = match exit {
-                Exit::Attempt(facts) => bound.hooks.on_attempt_exit(context, facts),
-            };
+            let mut view = chain.view(layer, None);
+            view.cancellation = &cancellation;
+            view.deadline = Some(deadline.into_std());
+            let hook = layer.observe(view, &fact);
             let failure = match tokio::time::timeout_at(deadline, hook).await {
                 Ok(Ok(())) => continue,
                 Ok(Err(error)) => error,

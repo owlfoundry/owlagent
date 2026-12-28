@@ -93,6 +93,131 @@ async fn failed_step_retains_state_and_invalid_unwind_cannot_replace_an_accepted
     }
 }
 
+fn native_document(value: PartValue) -> Vec<Step> {
+    vec![
+        Step::Emit(ProviderEvent::PartStart {
+            id: 0,
+            kind: PartKind::Structured {
+                role: "output".into(),
+            },
+        }),
+        Step::Emit(ProviderEvent::PartEnd {
+            id: 0,
+            value: Some(value),
+        }),
+        finish(FinishReason::Stop),
+    ]
+}
+
+#[tokio::test]
+async fn output_wrappers_repair_prompted_fences_and_malformed_native_json_before_parsing() {
+    use owlagent_harness::composition::JsonProjection;
+    for native in [false, true] {
+        let (projection, turn) = if native {
+            (
+                JsonProjection::NativeSchema,
+                native_document(PartValue::InvalidOutputJson(r#"{"answer":"fixed""#.into())),
+            )
+        } else {
+            (
+                JsonProjection::Prompted,
+                text("```json\n{\"answer\":\"fixed\"}\n```"),
+            )
+        };
+        let hooks = Hooks::new().wrap_output(move |mut call| {
+            assert_eq!(call.input.invalid_structured_output, native);
+            let Some(OutputCandidate::Text(raw)) = &mut call.input.candidate else {
+                panic!("expected raw JSON")
+            };
+            if native {
+                raw.push('}');
+                call.input.invalid_structured_output = false;
+            } else {
+                *raw = raw
+                    .strip_prefix("```json\n")
+                    .unwrap()
+                    .strip_suffix("\n```")
+                    .unwrap()
+                    .to_owned();
+            }
+            call.proceed()
+        });
+        let contract = OutputContract::new(
+            OutputSchema::Json(json!({"type":"object"})),
+            |candidate| {
+                let OutputCandidate::Json(value) = candidate else {
+                    panic!("expected parsed document")
+                };
+                Ok(value["answer"].as_str().unwrap().to_string())
+            },
+            |_| Ok(()),
+            |_| None,
+        )
+        .json_projection(projection);
+        let agent = builder()
+            .max_output_retries(0)
+            .capability(Probe::new(hooks))
+            .output(contract)
+            .build()
+            .unwrap();
+        let result = run(&agent, &TestHost::new(model([turn]))).await;
+        assert_eq!(result.output.as_deref(), Some("fixed"));
+        assert_eq!(result.usage.requests, 1);
+    }
+}
+
+#[tokio::test]
+async fn schema_output_defaults_to_two_safe_corrections_and_honors_zero() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Answer {
+        count: u32,
+    }
+    for disable in [false, true] {
+        let bad = || native_document(PartValue::Json(json!({"count":"private-candidate"})));
+        let provider = model([
+            bad(),
+            bad(),
+            native_document(PartValue::Json(json!({"count":42}))),
+        ]);
+        let agent = if disable {
+            builder().max_output_retries(0)
+        } else {
+            builder()
+        };
+        let agent = agent.output_json::<Answer>().build().unwrap();
+        let host = TestHost::new(provider.clone());
+        let result = Box::pin(agent.run(input()).host(host.bindings().0))
+            .await
+            .unwrap();
+        if disable {
+            assert!(
+                matches!(result.outcome.disposition(), RunDisposition::Failed(e) if e.code == "output_validation_failed")
+            );
+            assert_eq!(provider.received().len(), 1);
+        } else {
+            assert_eq!(result.output.unwrap().count, 42);
+            let requests = provider.received();
+            assert_eq!(requests.len(), 3);
+            for (request, _) in &requests[1..] {
+                let Some(Message::Request(last)) = request.history().messages.last() else {
+                    panic!("retry")
+                };
+                let RequestPart::RetryPrompt { content, .. } = &last.parts[0] else {
+                    panic!("correction")
+                };
+                let [Content::Text(hint)] = &content[..] else {
+                    panic!("text hint")
+                };
+                assert!(
+                    hint.contains("/properties/count/type") && hint.contains("type constraint"),
+                    "{hint}"
+                );
+                assert!(!hint.contains("private-candidate"));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn output_transform_and_post_validation_correction_share_the_retry_budget() {
     for tool in [false, true] {

@@ -575,7 +575,14 @@ fn insert_data(
                 source: ContinuationSource::Transformation,
                 reason: "request_context".into(),
                 context: vec![Content::Text(text.clone())],
-                annotations: BTreeMap::new(),
+                annotations: if *group == ContextGroup::RuntimeState {
+                    BTreeMap::from([(
+                        "owlagent.cache_ephemeral".into(),
+                        serde_json::Value::Bool(true),
+                    )])
+                } else {
+                    BTreeMap::new()
+                },
             }
         });
     request.parts.splice(index..index, context);

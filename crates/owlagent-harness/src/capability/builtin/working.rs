@@ -160,7 +160,7 @@ impl Working {
                 move |r: Read| {
                     let state = read.clone();
                     async move {
-                        state.change(NOTES, |s| match r.key {
+                        state.read(NOTES, |s| match r.key {
                             Some(k) => s
                                 .notes
                                 .get(&k)
@@ -172,6 +172,17 @@ impl Working {
                 },
             ),
         ]
+    }
+    fn read(
+        &self,
+        role: &str,
+        apply: impl FnOnce(&State) -> Result<Value, SafeFailure>,
+    ) -> Result<Content, SafeFailure> {
+        let value = apply(&self.0.lock().expect("working state"))?;
+        Ok(Content::Structured {
+            role: role.into(),
+            value,
+        })
     }
     fn change(
         &self,
@@ -293,7 +304,7 @@ impl BoundToolset for Working {
                     "List all tasks and their dependencies.",
                     move || {
                         let state = list.clone();
-                        async move { state.change(TASKS, |s| Ok(json!(s.tasks))) }
+                        async move { state.read(TASKS, |s| Ok(json!(s.tasks))) }
                     },
                 ),
                 Tool::from_fn(

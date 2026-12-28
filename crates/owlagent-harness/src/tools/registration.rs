@@ -446,7 +446,9 @@ impl<D: Any + Send + Sync> Tool<D> {
             dependencies,
             Arc::new(move |value| {
                 if !value.is_object()
-                    || !validator.as_ref().is_some_and(|validate| validate(&value))
+                    || !validator
+                        .as_ref()
+                        .is_some_and(|schema| schema.is_valid(&value))
                 {
                     return Err(validation_failure());
                 }

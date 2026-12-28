@@ -68,7 +68,6 @@ struct Entry {
     source: Value,
     version: String,
     call: CallKey,
-    pending: bool,
 }
 impl Entry {
     fn matches(&self, t: &SurfaceTarget) -> bool {
@@ -124,6 +123,9 @@ struct WorkingSet {
     targets: Arc<[SurfaceTarget]>,
 }
 impl BoundCapability for Directory {
+    fn wraps(&self, _: crate::capability::HookPhase) -> bool {
+        false
+    }
     fn uses_surface_targets(&self) -> bool {
         true
     }
@@ -150,7 +152,6 @@ impl BoundCapability for Directory {
                             version: target.declaration.version.clone(),
                             identity: id.clone(),
                             call: occurrence.call.clone(),
-                            pending: false,
                         };
                         state.entries.retain(|e| e.identity != entry.identity);
                         state.entries.push(entry);
@@ -174,7 +175,7 @@ impl BoundCapability for Directory {
         Box::pin(async move {
             let state = self.state.lock().expect("directory");
             let mut text = String::new();
-            for entry in state.entries.iter().rev().filter(|entry| !entry.pending) {
+            for entry in state.entries.iter().rev() {
                 if view.history().messages.iter().any(|m| {
                     matches!(m, Message::Response(r) if r.parts.iter().any(|p| {
                         matches!(p, ResponsePart::ToolCall(c) if c.key == entry.call)

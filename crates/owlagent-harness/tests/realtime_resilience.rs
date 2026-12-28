@@ -125,7 +125,7 @@ async fn gemini_live_compacts_a_long_turn_downgrades_and_seeds_a_successor() {
         let cut = result.checkpoint.latest_candidate().unwrap();
         assert!(cut.state().history.messages.iter().any(|message| format!("{message:?}").contains("Retained Gemini summary")));
         assert!(!cut.state().history.messages.iter().any(|message| format!("{message:?}").contains(&"a".repeat(500))));
-        let follow = agent.live("unused builder input", realtime).resume(RestoreRequest::new(cut.clone()))
+        let follow = agent.resume_live(RestoreRequest::new(cut.clone()), realtime)
             .host(host.successor_bindings(&cut).unwrap().0);
         let follow_handle = follow.handle();
         let follow = tokio::spawn(follow.collect());
@@ -171,8 +171,9 @@ fn gemini(listener: &TcpListener) -> (TestHost, Arc<GoogleRealtime>) {
         )
         .unwrap(),
     );
-    let primary = Arc::new(ScriptedModel::from_steps([]).with_profile(profile));
-    let host = TestHost::new(primary).with_local_network();
+    let bound = realtime.clone();
+    let host = TestHost::from_binding(move || ModelBinding::from_realtime(bound.clone()))
+        .with_local_network();
     (host, realtime)
 }
 use owlagent_harness::capability::{
@@ -199,11 +200,17 @@ impl Capability for Redact {
     }
 }
 impl BoundCapability for Redact {
-    fn on_model_response<'a>(
+    fn observe<'a>(
         &'a self,
-        _: owlagent_harness::run::AgentContext<'a>,
-        _: &'a owlagent_harness::run::ModelResponseFacts,
-    ) -> HookFuture<'a, ()> {
+        _: owlagent_harness::capability::RunView<'a>,
+        fact: &'a owlagent_harness::capability::RunFact,
+    ) -> owlagent_harness::capability::HookFuture<'a, ()> {
+        if !matches!(
+            fact,
+            owlagent_harness::capability::RunFact::ModelResponse(_)
+        ) {
+            return Box::pin(async { Ok(()) });
+        }
         Box::pin(async move {
             if self.2.responses.fetch_add(1, Ordering::SeqCst) == 0 {
                 self.2.entered.notify_one();
@@ -268,8 +275,8 @@ async fn gemini_settles_multiple_batches_inside_one_projected_live_turn() {
                 sample_rate_hz: 16000,
             })
             .reconnect(ReconnectPolicy::default())
-            .host(host.checkpoint_bindings().0)
-            .with_input_transcription(true);
+            .input_transcription(true)
+            .host(host.checkpoint_bindings().0);
         let handle = live.handle();
         let close = handle.clone();
         let driver = tokio::spawn(async move {
@@ -380,4 +387,253 @@ async fn tool_peer(listener: TcpListener, peer: Arc<Pause>) {
     }
     send(&mut socket,json!({"serverContent":{"modelTurn":{"parts":[{"text":"done"}]},"turnComplete":true},"usageMetadata":{"promptTokenCount":5,"responseTokenCount":2,"totalTokenCount":7}})).await;
     let _ = socket.next().await;
+}
+
+#[tokio::test]
+async fn realtime_only_binding_rejects_unary_invocation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, _) = gemini(&listener);
+    let agent = AgentBuilder::new("unary").unpriced().build().unwrap();
+    let result = agent.run("input").host(host.bindings().0).await.unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), owlagent_harness::run::RunDisposition::Failed(error) if error.code == "realtime_binding_requires_live")
+    );
+}
+
+#[tokio::test]
+async fn realtime_binding_rejects_a_different_socket_owner_on_the_same_route() {
+    let allowed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, _) = gemini(&allowed);
+    let (_, different) = gemini(&other);
+    let agent = AgentBuilder::new("binding").unpriced().build().unwrap();
+    let result = agent
+        .live("input", different)
+        .host(host.bindings().0)
+        .collect()
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome.disposition(), owlagent_harness::run::RunDisposition::Failed(error) if error.code == "realtime_adapter_mismatch")
+    );
+}
+
+async fn manual_turn(peer: &mut Peer, text: &str) {
+    assert!(receive(peer).await["realtimeInput"]["activityStart"].is_object());
+    assert_eq!(receive(peer).await["realtimeInput"]["text"], text);
+    assert!(receive(peer).await["realtimeInput"]["activityEnd"].is_object());
+}
+
+async fn answer(peer: &mut Peer, text: &str) {
+    send(peer, json!({"serverContent":{"modelTurn":{"parts":[{"text":text}]},"turnComplete":true},"usageMetadata":{"promptTokenCount":5,"responseTokenCount":2,"totalTokenCount":7}})).await;
+}
+
+fn assert_causal_order(text: &str) {
+    assert_eq!(text.matches("question-two").count(), 1, "{text}");
+    let mut rest = text;
+    for marker in [
+        "answer-one",
+        "question-two",
+        "lookup",
+        "lookup-result",
+        "answer-two",
+    ] {
+        rest = rest
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("missing {marker} in {rest}"))
+            .1;
+    }
+}
+
+async fn manual_tool_server(listener: TcpListener) {
+    let (mut socket, setup_body) = setup(&listener).await;
+    let config = &setup_body["setup"]["generationConfig"];
+    assert_eq!(config["maxOutputTokens"], 32);
+    assert_eq!(config["temperature"], 0.5);
+    manual_turn(&mut socket, "question-one").await;
+    answer(&mut socket, "answer-one").await;
+    manual_turn(&mut socket, "question-two").await;
+    send(
+        &mut socket,
+        json!({"toolCall":{"functionCalls":[{"id":"tool-id","name":"lookup","args":{}}]}}),
+    )
+    .await;
+    assert!(
+        receive(&mut socket)
+            .await
+            .to_string()
+            .contains("lookup-result")
+    );
+    answer(&mut socket, "answer-two").await;
+    let _ = socket.next().await;
+    let (mut resumed, _) = setup(&listener).await;
+    assert_causal_order(&receive(&mut resumed).await.to_string());
+    let _ = resumed.next().await;
+}
+
+#[tokio::test]
+async fn manual_input_precedes_tool_exchange_in_checkpoint_and_resume_seed() {
+    use owlagent_harness::{
+        testing::TestExecution,
+        tools::{PermissionMode, ToolPermissions},
+    };
+    use owlagent_model::realtime::{OutputMode, RealtimeInput};
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (host, realtime) = gemini(&listener);
+        let host = host.with_execution(Arc::new(TestExecution::default()), true);
+        let server = tokio::spawn(manual_tool_server(listener));
+        let agent = AgentBuilder::new("manual-tools")
+            .unpriced()
+            .model_settings(owlagent_harness::run::ModelSettingsPatch {
+                max_output_tokens: Some(32),
+                temperature: serde_json::Number::from_f64(0.5),
+                ..Default::default()
+            })
+            .tool_permissions(ToolPermissions {
+                default: PermissionMode::Allow,
+                ..Default::default()
+            })
+            .tool_no_args("lookup", "Lookup", || async { "lookup-result" })
+            .build()
+            .unwrap();
+        let mut live = agent
+            .live("question-one", realtime.clone())
+            .output_mode(OutputMode::Text)
+            .host(host.checkpoint_bindings().0);
+        let handle = live.handle();
+        let (first, ready) = oneshot::channel();
+        let close = handle.clone();
+        let driver = tokio::spawn(async move {
+            let mut first = Some(first);
+            let mut responses = 0;
+            while let Some(event) = live.next().await {
+                match event {
+                    RunEvent::Observation {
+                        observation: RunObservation::ModelResponse { accepted: true, .. },
+                        ..
+                    } => {
+                        responses += 1;
+                        if let Some(first) = first.take() {
+                            first.send(()).unwrap();
+                        }
+                        if responses == 3 {
+                            close.close();
+                        }
+                    }
+                    RunEvent::Result(result) => return result.result,
+                    RunEvent::Observation { .. } => (),
+                }
+            }
+            panic!("missing result")
+        });
+        handle.ready().await.unwrap();
+        handle.create_response().await.unwrap();
+        ready.await.unwrap();
+        handle
+            .send(RealtimeInput::Text("question-two".into()))
+            .await
+            .unwrap();
+        handle.create_response().await.unwrap();
+        let result = driver.await.unwrap();
+        let cut = result.checkpoint.latest_candidate().unwrap();
+        assert_causal_order(&serde_json::to_string(&cut.state().history.messages).unwrap());
+        let next = agent
+            .resume_live(RestoreRequest::new(cut.clone()), realtime)
+            .host(host.successor_bindings(&cut).unwrap().0);
+        let handle = next.handle();
+        let driver = tokio::spawn(next.collect());
+        handle.ready().await.unwrap();
+        handle.close();
+        driver.await.unwrap().unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn live_chat_span_records_first_public_chunk_and_final_usage() {
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use owlagent_harness::otel::{OtelConfig, TraceLevel};
+    for text in ["done", ""] {
+        timeout(DEADLINE, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (host, realtime) = gemini(&listener);
+            let server = tokio::spawn(async move {
+                let (mut peer, _) = setup(&listener).await;
+                manual_turn(&mut peer, "input").await;
+                answer(&mut peer, text).await;
+                let _ = peer.next().await;
+            });
+            let exporter = InMemorySpanExporter::default();
+            let provider = SdkTracerProvider::builder()
+                .with_simple_exporter(exporter.clone())
+                .build();
+            let mut config = OtelConfig::default().with_tracer_provider(provider.clone());
+            config.trace_level = Some(TraceLevel::Verbose);
+            let agent = AgentBuilder::new("live-tracing")
+                .unpriced()
+                .otel(config)
+                .build()
+                .unwrap();
+            let mut live = agent.live("input", realtime).host(host.bindings().0);
+            let handle = live.handle();
+            let close = handle.clone();
+            let driver = tokio::spawn(async move {
+                while let Some(event) = live.next().await {
+                    if matches!(
+                        event,
+                        RunEvent::Observation {
+                            observation: RunObservation::ModelResponse { accepted: true, .. },
+                            ..
+                        }
+                    ) {
+                        close.close();
+                    }
+                }
+            });
+            handle.ready().await.unwrap();
+            handle.create_response().await.unwrap();
+            driver.await.unwrap();
+            server.await.unwrap();
+            let spans = exporter.get_finished_spans().unwrap();
+            let chat = spans.iter().find(|s| s.name == "gen_ai.chat").unwrap();
+            let attribute = |name| {
+                &chat
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == name)
+                    .unwrap()
+                    .value
+            };
+            assert_eq!(
+                attribute("gen_ai.request.model").to_string(),
+                "gemini-live-fixture"
+            );
+            assert_eq!(attribute("gen_ai.provider.name").to_string(), "google");
+            assert_eq!(
+                attribute("gen_ai.usage.input_tokens"),
+                &opentelemetry::Value::I64(5)
+            );
+            assert_eq!(
+                attribute("gen_ai.usage.output_tokens"),
+                &opentelemetry::Value::I64(2)
+            );
+            let ttft = chat
+                .attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "gen_ai.response.time_to_first_chunk");
+            if text.is_empty() {
+                assert!(ttft.is_none());
+            } else {
+                assert!(
+                    matches!(ttft.unwrap().value, opentelemetry::Value::F64(time) if time >= 0.0)
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
 }

@@ -8,6 +8,7 @@ use serde::{
 };
 
 use crate::{
+    capability::OutputDraft,
     composition::{AgentDefinition, JsonProjection, OutputCandidate, OutputSchema},
     failure,
 };
@@ -48,52 +49,69 @@ pub(super) fn requirements(
     }
 }
 
-pub(super) fn candidate(
+pub(super) fn draft(
     output: &OutputRequirement,
     parts: &[ResponsePart],
-) -> Result<Option<OutputCandidate>, SafeFailure> {
-    let mut text = parts.iter().filter_map(|part| match part {
-        ResponsePart::Content(Content::Text(text)) => Some(text.as_str()),
+    invalid_structured_output: bool,
+) -> OutputDraft {
+    let mut documents = parts.iter().filter_map(|part| match (output, part) {
+        (
+            OutputRequirement::Native { .. },
+            ResponsePart::Content(Content::Structured { role, value }),
+        ) if role == "output" => Some(OutputCandidate::Json(value.clone())),
+        (
+            OutputRequirement::Text | OutputRequirement::Prompted { .. },
+            ResponsePart::Content(Content::Text(text)),
+        ) => Some(OutputCandidate::Text(text.clone())),
+        (OutputRequirement::Native { .. }, ResponsePart::Content(Content::Text(text)))
+            if invalid_structured_output =>
+        {
+            Some(OutputCandidate::Text(text.clone()))
+        }
         _ => None,
     });
-    match output {
-        OutputRequirement::Text => Ok(text.next().map(|first| {
-            let mut value = first.to_owned();
-            for part in text {
-                value.push_str(part);
+    let mut candidate = documents.next();
+    if matches!(output, OutputRequirement::Text)
+        && let Some(OutputCandidate::Text(text)) = &mut candidate
+    {
+        for part in documents.by_ref() {
+            if let OutputCandidate::Text(rest) = part {
+                text.push_str(&rest);
             }
-            OutputCandidate::Text(value)
-        })),
-        OutputRequirement::Native { .. } => {
-            let mut values = parts.iter().filter_map(|part| match part {
-                ResponsePart::Content(Content::Structured { role, value }) if role == "output" => {
-                    Some(value)
-                }
-                _ => None,
-            });
-            let value = values.next();
-            if values.next().is_some() {
-                return Err(invalid_output());
-            }
-            Ok(value.cloned().map(OutputCandidate::Json))
         }
-        OutputRequirement::Prompted { .. } => {
-            let Some(value) = text.next() else {
-                return Ok(None);
-            };
-            if text.next().is_some() {
-                return Err(invalid_output());
-            }
-            serde_json::from_str::<UniqueJson>(value).map_err(|_| invalid_output())?;
-            serde_json::from_str(value)
-                .map(|value| Some(OutputCandidate::Json(value)))
-                .map_err(|_| invalid_output())
-        }
-        OutputRequirement::OutputTool { .. } => Ok(None),
+    }
+    OutputDraft {
+        candidate,
+        invalid_structured_output,
+        ambiguous: documents.next().is_some(),
     }
 }
 
-pub(super) fn malformed_native_json() -> SafeFailure {
+pub(super) fn candidate(
+    output: &OutputRequirement,
+    draft: OutputDraft,
+) -> Result<Option<OutputCandidate>, SafeFailure> {
+    if draft.invalid_structured_output {
+        return Err(malformed_native_json());
+    }
+    if draft.ambiguous {
+        return Err(invalid_output());
+    }
+    match (output, draft.candidate) {
+        (
+            OutputRequirement::Native { .. } | OutputRequirement::Prompted { .. },
+            Some(OutputCandidate::Text(raw)),
+        ) => {
+            serde_json::from_str::<UniqueJson>(&raw).map_err(|_| invalid_output())?;
+            serde_json::from_str(&raw)
+                .map(|value| Some(OutputCandidate::Json(value)))
+                .map_err(|_| invalid_output())
+        }
+        (_, candidate) => Ok(candidate),
+    }
+}
+
+fn malformed_native_json() -> SafeFailure {
     failure(
         ErrorKind::OutputOrLimit,
         "invalid_output_representation",
@@ -176,12 +194,13 @@ mod tests {
             schema: Value::Bool(true),
         };
         let make = |text: &str| ResponsePart::Content(Content::Text(text.into()));
+        let parse = |parts: &[ResponsePart]| candidate(&output, draft(&output, parts, false));
         for invalid in ["null null", "[1]junk", r#"{"a":[{"b":1,"b":2}]}"#] {
-            assert!(candidate(&output, &[make(invalid)]).is_err());
+            assert!(parse(&[make(invalid)]).is_err());
         }
-        assert!(candidate(&output, &[make("{"), make("}")]).is_err());
+        assert!(parse(&[make("{"), make("}")]).is_err());
         assert_eq!(
-            candidate(&output, &[make("null")]).unwrap(),
+            parse(&[make("null")]).unwrap(),
             Some(OutputCandidate::Json(Value::Null))
         );
     }

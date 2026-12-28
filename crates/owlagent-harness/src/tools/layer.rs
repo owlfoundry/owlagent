@@ -113,6 +113,16 @@ impl Inventory {
     }
     /// # Errors
     /// Rejects a stale handle.
+    pub fn set_description(
+        &mut self,
+        h: TargetHandle,
+        description: impl Into<String>,
+    ) -> Result<(), SafeFailure> {
+        self.declaration(h)?.description = Some(description.into());
+        Ok(())
+    }
+    /// # Errors
+    /// Rejects a stale handle or a hidden target.
     pub fn set_group(
         &mut self,
         h: TargetHandle,

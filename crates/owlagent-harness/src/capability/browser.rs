@@ -12,8 +12,7 @@ use crate::{
     browser::{BrowserCatalog, BrowserError, BrowserOutput, BrowserRun, BrowserTool},
     failure,
     run::{
-        AgentContext, AttemptFacts, BindContext, ContextContribution, ContextRetention,
-        InstructionBlock, InstructionPlacement,
+        BindContext, ContextContribution, ContextRetention, InstructionBlock, InstructionPlacement,
     },
     tools::{ToolDeclaration, Toolset},
 };
@@ -144,16 +143,17 @@ impl crate::capability::BoundCapability for BrowserCapability {
         })
     }
 
-    fn on_attempt_enter<'a>(
+    fn observe<'a>(
         &'a self,
-        mut context: AgentContext<'a>,
-        _facts: &'a AttemptFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        context
-            .scratch::<Bound>()
-            .expect("bound browser capability")
-            .run
-            .enter_attempt();
+        view: super::RunView<'a>,
+        fact: &'a super::RunFact,
+    ) -> super::HookFuture<'a, ()> {
+        if matches!(fact, super::RunFact::AttemptStarted(_)) {
+            view.service::<Bound>()
+                .expect("bound browser capability")
+                .run
+                .enter_attempt();
+        }
         Box::pin(std::future::ready(Ok(())))
     }
 }

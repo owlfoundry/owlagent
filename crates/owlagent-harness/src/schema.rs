@@ -36,9 +36,8 @@ pub(crate) fn self_contained(value: &Value) -> bool {
 }
 
 /// Compile local authored contracts without retrieving schemas from disk or the network.
-pub(crate) fn compile_local(schema: &Value) -> Option<SchemaValidator> {
-    let validator = jsonschema::options().offline().build(schema).ok()?;
-    Some(Arc::new(move |value| validator.is_valid(value)))
+pub(crate) fn compile_local(schema: &Value) -> Option<jsonschema::Validator> {
+    jsonschema::options().offline().build(schema).ok()
 }
 
 pub(crate) fn for_type<T: schemars::JsonSchema>() -> Value {
