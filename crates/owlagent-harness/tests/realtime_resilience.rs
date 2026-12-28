@@ -10,8 +10,8 @@ use owlagent_harness::{
     composition::OutputContract,
     realtime::{DesktopMode, LiveDesktopConfig},
     run::{
-        CompactionOperator, CompactionTarget, EgressPolicy, ModelBinding, PatchStatus,
-        RunObservation,
+        CompactionBinding, CompactionOperator, CompactionTarget, EgressPolicy, ModelBinding,
+        PatchStatus, RunObservation,
     },
     testing::TestHost,
 };
@@ -94,7 +94,9 @@ async fn gemini_live_compacts_a_long_turn_downgrades_and_seeds_a_successor() {
         });
         let agent = AgentBuilder::new("gemini-live-compaction").output(OutputContract::text()).unpriced().build().unwrap();
         let mut live = agent.live("Original task", realtime.clone()).desktop(LiveDesktopConfig::new(DesktopMode::Control))
-            .host(host.checkpoint_bindings().0.with_compaction_operator(operator));
+            .host(host.checkpoint_bindings().0.with_compaction(CompactionBinding {
+                summary_timeout: Some(DEADLINE), ..Default::default()
+            }).with_compaction_operator(operator));
         let handle = live.handle();
         let desktop = handle.desktop().unwrap();
         let mut modes = desktop.subscribe_mode();
@@ -390,6 +392,46 @@ async fn tool_peer(listener: TcpListener, peer: Arc<Pause>) {
 }
 
 #[tokio::test]
+async fn realtime_only_binding_rejects_unary_work_before_connecting() {
+    use owlagent_harness::{run::RunDisposition, tools::ModelToolReviewer};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, model) = gemini(&listener);
+    let agent = AgentBuilder::new("live-preflight")
+        .unpriced()
+        .build()
+        .unwrap();
+    for (bindings, code, alternative) in [
+        (
+            host.bindings()
+                .0
+                .with_model_reviewer(ModelToolReviewer::default()),
+            "model_reviewer_requires_unary",
+            "with_tool_reviewer",
+        ),
+        (
+            host.bindings().0.with_compaction(CompactionBinding {
+                summary_timeout: Some(DEADLINE),
+                ..Default::default()
+            }),
+            "compaction_summary_requires_unary",
+            "CompactionTarget",
+        ),
+    ] {
+        let live = agent.live("input", model.clone()).host(bindings);
+        tokio::select! {
+            _ = listener.accept() => panic!("opened socket before rejecting {code}"),
+            result = timeout(DEADLINE, live.collect()) => {
+                let result = result.unwrap().unwrap();
+                let RunDisposition::Failed(error) = result.outcome.disposition() else { panic!("expected {code}") };
+                assert_eq!(error.code, code);
+                assert!(error.message.contains("unary ModelBinding"));
+                assert!(error.message.contains(alternative));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn realtime_only_binding_rejects_unary_invocation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (host, _) = gemini(&listener);
@@ -445,14 +487,25 @@ fn assert_causal_order(text: &str) {
     }
 }
 
-async fn manual_tool_server(listener: TcpListener) {
+async fn manual_tool_server(listener: TcpListener, spoken: bool) {
     let (mut socket, setup_body) = setup(&listener).await;
     let config = &setup_body["setup"]["generationConfig"];
     assert_eq!(config["maxOutputTokens"], 32);
     assert_eq!(config["temperature"], 0.5);
     manual_turn(&mut socket, "question-one").await;
     answer(&mut socket, "answer-one").await;
-    manual_turn(&mut socket, "question-two").await;
+    if spoken {
+        assert!(receive(&mut socket).await["realtimeInput"]["activityStart"].is_object());
+        assert!(receive(&mut socket).await["realtimeInput"]["audio"].is_object());
+        assert!(receive(&mut socket).await["realtimeInput"]["activityEnd"].is_object());
+        send(
+            &mut socket,
+            json!({"serverContent":{"inputTranscription":{"text":"question-"}}}),
+        )
+        .await;
+    } else {
+        manual_turn(&mut socket, "question-two").await;
+    }
     send(
         &mut socket,
         json!({"toolCall":{"functionCalls":[{"id":"tool-id","name":"lookup","args":{}}]}}),
@@ -464,6 +517,13 @@ async fn manual_tool_server(listener: TcpListener) {
             .to_string()
             .contains("lookup-result")
     );
+    if spoken {
+        send(
+            &mut socket,
+            json!({"serverContent":{"inputTranscription":{"text":"two"}}}),
+        )
+        .await;
+    }
     answer(&mut socket, "answer-two").await;
     let _ = socket.next().await;
     let (mut resumed, _) = setup(&listener).await;
@@ -473,16 +533,25 @@ async fn manual_tool_server(listener: TcpListener) {
 
 #[tokio::test]
 async fn manual_input_precedes_tool_exchange_in_checkpoint_and_resume_seed() {
+    check_manual_input(false).await;
+}
+
+#[tokio::test]
+async fn spoken_input_spanning_a_tool_batch_precedes_it_in_checkpoint_and_resume_seed() {
+    check_manual_input(true).await;
+}
+
+async fn check_manual_input(spoken: bool) {
     use owlagent_harness::{
         testing::TestExecution,
         tools::{PermissionMode, ToolPermissions},
     };
-    use owlagent_model::realtime::{OutputMode, RealtimeInput};
+    use owlagent_model::realtime::{OutputMode, RealtimeAudioFormat, RealtimeInput};
     timeout(DEADLINE, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (host, realtime) = gemini(&listener);
         let host = host.with_execution(Arc::new(TestExecution::default()), true);
-        let server = tokio::spawn(manual_tool_server(listener));
+        let server = tokio::spawn(manual_tool_server(listener, spoken));
         let agent = AgentBuilder::new("manual-tools")
             .unpriced()
             .model_settings(owlagent_harness::run::ModelSettingsPatch {
@@ -499,6 +568,10 @@ async fn manual_input_precedes_tool_exchange_in_checkpoint_and_resume_seed() {
             .unwrap();
         let mut live = agent
             .live("question-one", realtime.clone())
+            .input_audio(RealtimeAudioFormat::Pcm16Mono {
+                sample_rate_hz: 16_000,
+            })
+            .input_transcription(spoken)
             .output_mode(OutputMode::Text)
             .host(host.checkpoint_bindings().0);
         let handle = live.handle();
@@ -531,7 +604,11 @@ async fn manual_input_precedes_tool_exchange_in_checkpoint_and_resume_seed() {
         handle.create_response().await.unwrap();
         ready.await.unwrap();
         handle
-            .send(RealtimeInput::Text("question-two".into()))
+            .send(if spoken {
+                RealtimeInput::Audio(vec![0, 0].into())
+            } else {
+                RealtimeInput::Text("question-two".into())
+            })
             .await
             .unwrap();
         handle.create_response().await.unwrap();

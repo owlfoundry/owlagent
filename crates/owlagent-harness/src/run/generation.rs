@@ -376,7 +376,7 @@ impl RunDriver {
             binding,
             reason,
             ledger: &recovery,
-            admission: Mutex::new(AdmissionState::Unchecked),
+            admission: &Mutex::new(AdmissionState::Unchecked),
         };
         let (model, disclose) = match purpose {
             GenerationPurpose::Media {
@@ -575,7 +575,7 @@ impl RunDriver {
                     self.model_cleanup(*cleanup);
                 }
                 if !had_evidence {
-                    let unfenced = self.retain_unfenced(&expected);
+                    let unfenced = self.retain_unfenced(binding, expected.admission);
                     if unfenced && review_admission_timed_out(purpose, drain.interruption.as_ref())
                     {
                         return Err(unfenced_review());
@@ -603,7 +603,7 @@ impl RunDriver {
                 });
             }
             Err(error) => {
-                let unfenced = self.retain_unfenced(&expected);
+                let unfenced = self.retain_unfenced(binding, expected.admission);
                 self.model_cleanup(drain_failure());
                 return Err(
                     if unfenced && review_admission_timed_out(purpose, Some(&error)) {
@@ -672,7 +672,7 @@ impl RunDriver {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(error) => {
-                    self.retain_unfenced(&expected);
+                    self.retain_unfenced(binding, expected.admission);
                     self.model_cleanup(drain_failure());
                     {
                         let mut ledger = recovery.lock();
@@ -899,12 +899,12 @@ impl RunDriver {
         result
     }
 
-    fn retain_unfenced(&self, expected: &GateExpectation<'_>) -> bool {
-        let admission = expected
-            .admission
-            .lock()
-            .expect("generation gate state")
-            .clone();
+    pub(super) fn retain_unfenced(
+        &self,
+        binding: &GenerationBinding,
+        progress: &Mutex<AdmissionState>,
+    ) -> bool {
+        let admission = progress.lock().expect("generation gate state").clone();
         let call = match admission {
             AdmissionState::Checking => None,
             AdmissionState::Permitted(call) => Some(call),
@@ -914,7 +914,7 @@ impl RunDriver {
             .lock()
             .pending
             .unfenced
-            .push((expected.binding.clone(), call));
+            .push((binding.clone(), call));
         true
     }
 

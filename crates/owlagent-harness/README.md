@@ -261,7 +261,7 @@ CDP dispatch, even when the reply is lost. Use `BrowserScope::release_upload` af
 confirmed consumption or explicit revocation. Download reports contain activity metadata,
 not browser-host file access.
 
-See [Multi-browser and live desktop](../../spec/11-multi-browser-and-live-desktop.md) for
+See [Multi-browser and live desktop](https://github.com/owlfoundry/owlagent/blob/main/spec/11-multi-browser-and-live-desktop.md) for
 the tool and authority contracts. Run the explicit native browser gate with:
 
 ```sh
@@ -299,10 +299,12 @@ discover, describe, or call a member. A directory cursor can cross requests whil
 and query stay unchanged. The `call_tool` envelope stays in model history; the resolved member
 owns permission, retry accounting, and effect evidence.
 
-`ToolPermissions` chooses the target's permission before decoding. A Host can bind a
-`ToolReviewer` for inline `Review` decisions using the authorized model route. Review runs on
-isolated input with its own generation and normal usage limits and reporting. If decoding changes
-the approved semantics, the driver checks effective coverage again before dispatch.
+`ToolPermissions` chooses the target's permission before decoding. For `Review` decisions, bind a
+`ModelToolReviewer` with `with_model_reviewer` to run an isolated generation on the authorized
+unary model route, subject to normal usage limits and reporting. For code-based or external
+review, bind a `ToolReviewer` with `with_tool_reviewer`. This option also works with realtime-only
+bindings. If decoding changes the approved semantics, the driver checks effective coverage again
+before dispatch.
 
 Object export is opt-in per target and restricted to declared string slots and the owner's
 `ObjectExport` binding. The driver checks catalog identity, export authorization, and the compact

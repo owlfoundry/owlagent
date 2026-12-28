@@ -331,7 +331,6 @@ struct Current {
     fence: CancellationToken,
     steering: CancellationToken,
     desktop: Option<ControlScope>,
-    transport_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -459,7 +458,6 @@ impl LiveControl {
             fence: steering.child_token(),
             steering,
             desktop,
-            transport_epoch: self.transport_epoch.load(Ordering::Acquire),
         };
         *slot = Some(current.clone());
         Some(current)
@@ -550,6 +548,7 @@ impl Drop for LiveStart {
 
 struct Reserved {
     binding: GenerationBinding,
+    progress: Arc<Mutex<AdmissionState>>,
     fence: CancellationToken,
     #[cfg(feature = "otel")]
     dispatch: Option<Arc<super::generation::DispatchSpan>>,
@@ -557,6 +556,8 @@ struct Reserved {
 
 struct LiveAdmission {
     run: LiveRun,
+    control: Arc<LiveControl>,
+    admitted_epoch: AtomicU64,
     ledger: UsageRecoveryHandle,
     next: Mutex<Option<Reserved>>,
 }
@@ -574,13 +575,19 @@ impl GenerationAdmission for LiveAdmission {
                 .take()
                 .filter(|reserved| reserved.binding == request.binding)
                 .ok_or_else(|| live_error("generation_permit_denied"))?;
+            // A create queued during reconnect belongs to the socket that admits it.
+            // The owner serializes admission, the write and subsequent transport resets.
+            self.admitted_epoch.store(
+                self.control.transport_epoch.load(Ordering::Acquire),
+                Ordering::Release,
+            );
             let mut run = self.run.clone();
             run.cancellation = reserved.fence;
             let expected = GateExpectation {
                 binding: &reserved.binding,
                 reason: NewGenerationReason::Realtime,
                 ledger: &self.ledger,
-                admission: Mutex::new(AdmissionState::Unchecked),
+                admission: &reserved.progress,
             };
             let usage = self.ledger.lock().totals();
             let permit = GenerationGate {
@@ -629,6 +636,8 @@ enum LiveSegment<'a> {
 
 struct Active {
     current: Current,
+    transport_epoch: u64,
+    before_tools: Option<usize>,
     binding: GenerationBinding,
     calls: Vec<FunctionCall>,
     parts: Vec<ResponsePart>,
@@ -701,6 +710,8 @@ impl RunDriver {
             let desktop = start.control.desktop.clone();
             let admission = Arc::new(LiveAdmission {
                 run: live.clone(),
+                control: start.control.clone(),
+                admitted_epoch: AtomicU64::new(0),
                 ledger: self.recovery.clone(),
                 next: Mutex::new(None),
             });
@@ -771,7 +782,11 @@ impl RunDriver {
             start.control.close();
             start.connected.send_replace(None);
             let close = session.close().await;
-            self.incorporate_live_input(&start.history, &mut rounds.initial_text);
+            self.incorporate_live_input(
+                &start.history,
+                &mut rounds.initial_text,
+                rounds.active.as_ref(),
+            );
             start.close_evidence.send_replace(Some(close.clone()));
             let disposition = result
                 .as_ref()
@@ -1114,6 +1129,7 @@ impl RunDriver {
         &mut self,
         history: &RealtimeHistory,
         initial: &mut VecDeque<String>,
+        active: Option<&Active>,
     ) -> u64 {
         let (cursor, turns) = history.take_input();
         let mut content = Vec::new();
@@ -1131,13 +1147,22 @@ impl RunDriver {
                 context: content,
                 annotations: BTreeMap::new(),
             };
-            if let Some(Message::Request(request)) = self.history.messages.last_mut() {
+            // The socket owner may finalize a spoken input after this turn's tool batches.
+            // Keep the input at its causal boundary; compaction only runs between turns.
+            let messages = &mut self.history.messages;
+            let at = active
+                .and_then(|turn| turn.before_tools)
+                .unwrap_or(messages.len());
+            if let Some(Message::Request(request)) = messages[..at].last_mut() {
                 request.parts.push(part);
             } else {
-                self.history.messages.push(Message::Request(ModelRequest {
-                    parts: vec![part],
-                    annotations: BTreeMap::new(),
-                }));
+                messages.insert(
+                    at,
+                    Message::Request(ModelRequest {
+                        parts: vec![part],
+                        annotations: BTreeMap::new(),
+                    }),
+                );
             }
         }
         cursor
@@ -1196,7 +1221,7 @@ impl RunDriver {
             initial_text,
             summary_cursor,
         } = rounds;
-        let cursor = self.incorporate_live_input(&start.history, initial_text);
+        let cursor = self.incorporate_live_input(&start.history, initial_text, None);
         self.start_live_compaction(entered, cursor, summary_cursor);
         loop {
             let summary = self
@@ -1242,7 +1267,8 @@ impl RunDriver {
                         let response = active.as_mut().filter(|response| response.binding == evidence.binding)
                             .ok_or_else(|| live_error("realtime_response_stale"))?;
                         entered.set_realtime_response(Some(response.current.fence.clone()), response.current.desktop.clone());
-                        self.incorporate_live_input(&start.history, initial_text);
+                        self.incorporate_live_input(&start.history, initial_text, Some(response));
+                        response.before_tools.get_or_insert(self.history.messages.len());
                         let result = Box::pin(self.finish_live_response(entered, session, &handle, &start.control, response, LiveSegment::Tools(&evidence, &calls), declared)).await;
                         entered.set_realtime_response(None, None);
                         result?;
@@ -1266,7 +1292,7 @@ impl RunDriver {
                         self.settle_live_usage(&live, &outcome.evidence, false);
                         entered.set_realtime_response(Some(response.current.fence.clone()), response.current.desktop.clone());
                         let completed = outcome.end == ResponseEnd::Completed;
-                        let cursor = self.incorporate_live_input(&start.history, initial_text);
+                        let cursor = self.incorporate_live_input(&start.history, initial_text, Some(&response));
                         let result = Box::pin(self.finish_live_response(entered, session, &handle, &start.control, &mut response, LiveSegment::Final(&outcome), declared)).await;
                         entered.set_realtime_response(None, None);
                         let disposition = if result.is_ok() && (!completed || response.current.fence.is_cancelled()) {
@@ -1318,7 +1344,8 @@ impl RunDriver {
                     match Box::pin(self.open_response(entered, start, admission, &handle, declared, &mut hooks)).await {
                         Ok((current, binding, surface)) => {
                             let _ = reply.send(Ok(binding.response.clone()));
-                            *active = Some(Active { current, binding, surface, hooks, calls: Vec::new(), parts: Vec::new() });
+                            let transport_epoch = admission.admitted_epoch.load(Ordering::Acquire);
+                            *active = Some(Active { current, binding, surface, hooks, transport_epoch, before_tools: None, calls: Vec::new(), parts: Vec::new() });
                         }
                         Err(error) => {
                             self.steering.phase(Phase::Preparing);
@@ -1426,8 +1453,11 @@ impl RunDriver {
                 ))
             });
         }
+        // The socket owner can drop the admission future while the Host is establishing a hold.
+        let progress = Arc::new(Mutex::new(AdmissionState::Unchecked));
         *admission.next.lock().expect("realtime reservation") = Some(Reserved {
             binding: binding.clone(),
+            progress: progress.clone(),
             fence: current.fence.clone(),
             #[cfg(feature = "otel")]
             dispatch: hooks.dispatch.clone(),
@@ -1460,7 +1490,7 @@ impl RunDriver {
                     #[cfg(feature = "otel")]
                     hooks.finish_dispatch(&evidence);
                     self.settle_live_usage(&live, &evidence, true);
-                } else {
+                } else if !self.retain_unfenced(&binding, &progress) {
                     self.release_live_reservation(&binding);
                 }
                 Err(*error.failure)
@@ -1654,7 +1684,7 @@ impl RunDriver {
             return Ok(());
         }
         let same_transport =
-            || control.transport_epoch.load(Ordering::Acquire) == active.current.transport_epoch;
+            || control.transport_epoch.load(Ordering::Acquire) == active.transport_epoch;
         for (call, key, revoked) in output {
             if revoked.is_cancelled() {
                 continue;

@@ -196,6 +196,8 @@ async fn vertex_manual_turn_fences_writes_and_reports_unconfirmed_multimodal_res
     });
     let mut config = tools_config();
     config.output = OutputMode::Audio;
+    let history = owlagent_model::realtime::RealtimeHistory::default();
+    config.history_cursor = Some(history.clone());
     config.input_transcription = true;
     config.input_audio = Some(RealtimeAudioFormat::Pcm16Mono {
         sample_rate_hz: 16_000,
@@ -279,6 +281,7 @@ async fn vertex_manual_turn_fences_writes_and_reports_unconfirmed_multimodal_res
         }
     }
     assert!(audio && transcript);
+    assert_eq!(history.take_input(), (2, vec!["look".into()]));
     assert!(matches!(
         handle
             .send_result(
@@ -435,6 +438,87 @@ async fn expect_text_turn(peer: &mut Peer, expected: &str) {
         receive(peer).await,
         json!({"realtimeInput":{"activityEnd":{}}})
     );
+}
+
+#[tokio::test]
+async fn spoken_input_precedes_the_answer_in_history_and_cold_reconnect() {
+    let listener = listen().await;
+    let (model, profile) = bound(&listener, "google-gla", GoogleRealtimeOptions::default());
+    let server = tokio::spawn(async move {
+        let path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+        let mut old = accept(&listener, path, "x-goog-api-key").await;
+        assert_eq!(
+            receive(&mut old).await["setup"]["inputAudioTranscription"],
+            json!({})
+        );
+        emit(&mut old, json!({"setupComplete":{}})).await;
+        assert!(receive(&mut old).await["realtimeInput"]["activityStart"].is_object());
+        assert_eq!(
+            receive(&mut old).await["realtimeInput"]["audio"]["mimeType"],
+            "audio/pcm;rate=16000"
+        );
+        assert!(receive(&mut old).await["realtimeInput"]["activityEnd"].is_object());
+        for text in ["spoken ", "question"] {
+            emit(
+                &mut old,
+                json!({"serverContent":{"inputTranscription":{"text":text}}}),
+            )
+            .await;
+        }
+        emit(&mut old, json!({"serverContent":{"modelTurn":{"parts":[{"text":"answer"}]},"turnComplete":true}})).await;
+        emit(&mut old, json!({"goAway":{"timeLeft":"1s"}})).await;
+        let mut new = accept(&listener, path, "x-goog-api-key").await;
+        assert_eq!(
+            receive(&mut new).await["setup"]["sessionResumption"],
+            json!({})
+        );
+        emit(&mut new, json!({"setupComplete":{}})).await;
+        assert_eq!(
+            receive(&mut new).await["clientContent"],
+            json!({"turnComplete":false,"turns":[
+                {"role":"user","parts":[{"text":"spoken question"}]},
+                {"role":"model","parts":[{"text":"answer"}]}
+            ]})
+        );
+        assert!(next_text(&mut new).await.is_none());
+    });
+    let history = owlagent_model::realtime::RealtimeHistory::default();
+    let mut config = tools_config();
+    config.history_cursor = Some(history.clone());
+    config.input_transcription = true;
+    config.input_audio = Some(RealtimeAudioFormat::Pcm16Mono {
+        sample_rate_hz: 16_000,
+    });
+    let mut session = model
+        .connect(
+            config,
+            Arc::new(Admission::default()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let handle = session.handle();
+    handle
+        .send(RealtimeInput::Audio(Bytes::from_static(&[0, 0])))
+        .await
+        .unwrap();
+    handle
+        .create_response(binding(&profile, 1), GenerationLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        super::outcome(&mut session).await.end,
+        ResponseEnd::Completed
+    );
+    assert_eq!(history.take_input(), (2, vec!["spoken question".into()]));
+    assert!(matches!(
+        event(&mut session).await,
+        RealtimeEvent::Reconnected {
+            state_restored: false
+        }
+    ));
+    session.close().await;
+    server.await.unwrap();
 }
 
 #[tokio::test]

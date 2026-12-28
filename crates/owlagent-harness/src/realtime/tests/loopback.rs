@@ -280,6 +280,122 @@ async fn terminal(mut session: LiveSession<String>) -> RunResult<String> {
 }
 
 #[tokio::test]
+async fn cancelled_live_admission_retains_the_unknown_hold_but_denial_does_not() {
+    for deny in [false, true] {
+        timeout(LIMIT, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (model, _) = realtime_model(&listener);
+            let bound = model.clone();
+            let host = TestHost::from_binding(move || ModelBinding::from_realtime(bound.clone()))
+                .with_local_network();
+            let (bindings, cancel) = host.checkpoint_bindings();
+            if deny {
+                host.reject_admission(true);
+            } else {
+                host.pause_next_admission();
+            }
+            let agent = AgentBuilder::new("live-admission")
+                .unpriced()
+                .build()
+                .unwrap();
+            let live = agent.live("begin", model).host(bindings);
+            let handle = live.handle();
+            let driver = tokio::spawn(live.collect());
+            let (mut peer, _) = handshake(&listener).await;
+            handle.ready().await.unwrap();
+            let (created, ()) = tokio::join!(handle.create_response(), async {
+                if !deny {
+                    eventually(|| !host.evidence().admissions.is_empty()).await;
+                    cancel.cancel();
+                }
+            });
+            assert!(created.is_err());
+            handle.close();
+            let result = driver.await.unwrap().unwrap();
+            assert!(next(&mut peer).await.is_none());
+            assert_eq!(result.usage.requests, 0);
+            assert_eq!(result.pending_usage.unfenced.len(), usize::from(!deny));
+            if !deny {
+                assert_eq!(
+                    result.pending_usage.unfenced[0],
+                    (host.evidence().admissions[0].binding.clone(), None)
+                );
+            }
+            let cut = result.checkpoint.latest_candidate().unwrap();
+            assert_eq!(
+                serde_json::to_value(&cut.state().usage).unwrap()["unfenced"],
+                json!(result.pending_usage.unfenced)
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn manual_text_survives_checkpoint_and_resume_without_reconnect() {
+    use crate::{checkpoint::RestoreRequest, run::RunObservation};
+    use owlagent_model::realtime::RealtimeInput;
+    timeout(LIMIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (model, _) = realtime_model(&listener);
+        let bound = model.clone();
+        let host = TestHost::from_binding(move || ModelBinding::from_realtime(bound.clone())).with_local_network();
+        let agent = AgentBuilder::new("live-history").output(OutputContract::text()).unpriced().build().unwrap();
+        let mut live = agent.live("begin", model.clone())
+            .reconnect(ReconnectPolicy { max_per_drop: 0, ..Default::default() })
+            .host(host.checkpoint_bindings().0);
+        let handle = live.handle();
+        let (accepted, mut responses) = tokio::sync::mpsc::channel(2);
+        let driver = tokio::spawn(async move {
+            while let Some(event) = live.next().await {
+                match event {
+                    RunEvent::Observation { observation: RunObservation::ModelResponse { accepted: true, .. }, .. } => accepted.send(()).await.unwrap(),
+                    RunEvent::Result(result) => return result.result,
+                    RunEvent::Observation { .. } => (),
+                }
+            }
+            panic!("missing terminal result")
+        });
+        let (mut peer, _) = handshake(&listener).await;
+        handle.ready().await.unwrap();
+        for (id, text) in [("one", "answer-one"), ("two", "answer-two")] {
+            if id == "two" {
+                handle.send(RealtimeInput::Text("question-two".into())).await.unwrap();
+                let item = receive(&mut peer, "conversation.item.create").await;
+                assert_eq!(item["item"]["content"][0]["text"], "question-two");
+                ack(&mut peer, &item).await;
+            }
+            begin(&handle, &mut peer, id).await;
+            emit(&mut peer, json!({"type":"response.output_text.done","response_id":id,"item_id":id,"content_index":0,"text":text})).await;
+            finish_named(&mut peer, id).await;
+            responses.recv().await.unwrap();
+        }
+        handle.close();
+        let result = driver.await.unwrap();
+        let cut = result.checkpoint.latest_candidate().unwrap();
+        let messages = serde_json::to_string(&cut.state().history.messages).unwrap();
+        assert_eq!(messages.matches("question-two").count(), 1);
+        assert!(messages.find("answer-one").unwrap() < messages.find("question-two").unwrap());
+        assert!(messages.find("question-two").unwrap() < messages.find("answer-two").unwrap());
+        let next = agent.resume_live(RestoreRequest::new(cut.clone()), model)
+            .host(host.successor_bindings(&cut).unwrap().0);
+        let handle = next.handle();
+        let driver = tokio::spawn(next.collect());
+        let (mut peer, _) = handshake(&listener).await;
+        for (role, text) in [("assistant", "answer-one"), ("user", "question-two"), ("assistant", "answer-two")] {
+            let item = receive(&mut peer, "conversation.item.create").await;
+            assert_eq!(item["item"]["role"], role);
+            assert_eq!(item["item"]["content"][0]["text"], text);
+            ack(&mut peer, &item).await;
+        }
+        handle.ready().await.unwrap();
+        handle.close();
+        driver.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn denied_generation_does_not_write_and_lost_tool_ack_never_replays_effect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let invoked = Arc::new(AtomicUsize::new(0));
@@ -332,6 +448,63 @@ async fn denied_generation_does_not_write_and_lost_tool_ack_never_replays_effect
         terminal.outcome.disposition(),
         RunDisposition::Failed(_)
     ));
+}
+
+#[tokio::test]
+async fn create_queued_during_reconnect_delivers_results_on_the_new_socket() {
+    timeout(LIMIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (model, _) = realtime_model(&listener);
+        let model = Arc::new((*model).clone().fail_create_write());
+        let bound = model.clone();
+        let host = TestHost::from_binding(move || ModelBinding::from_realtime(bound.clone()))
+            .with_local_network()
+            .with_execution(Arc::new(TestExecution::default()), true);
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let agent = AgentBuilder::new("live-retry")
+            .unpriced()
+            .tool_permissions(ToolPermissions {
+                default: PermissionMode::Allow,
+                ..Default::default()
+            })
+            .tool(write_tool(invoked.clone()))
+            .build()
+            .unwrap();
+        let live = agent.live("begin", model).host(host.bindings().0);
+        let handle = live.handle();
+        let driver = tokio::spawn(live.collect());
+        let (mut first, _) = setup(&listener).await;
+        // Make the initial item ACK visible to the owner before injecting the failed write.
+        first
+            .send(Message::Ping(bytes::Bytes::new()))
+            .await
+            .unwrap();
+        assert!(matches!(first.next().await, Some(Ok(Message::Pong(_)))));
+        handle.ready().await.unwrap();
+        assert_eq!(
+            handle.create_response().await.unwrap_err().code,
+            "realtime_write_failed"
+        );
+        let (created, (mut peer, tool)) =
+            tokio::join!(biased; handle.create_response(), setup(&listener));
+        created.unwrap();
+        propose(&mut peer, &tool).await;
+        finish(&mut peer, "completed").await;
+        let result = receive(&mut peer, "conversation.item.create").await;
+        assert_eq!(result["item"]["call_id"], "call-write");
+        assert!(
+            result["item"]["output"]
+                .as_str()
+                .unwrap()
+                .contains("written")
+        );
+        ack(&mut peer, &result).await;
+        handle.close();
+        driver.await.unwrap().unwrap();
+        assert_eq!(invoked.load(SeqCst), 1);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
