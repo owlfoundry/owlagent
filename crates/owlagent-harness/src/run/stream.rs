@@ -151,7 +151,16 @@ fn start_inner<O>(
             duplicate
         }
     };
-    let launch = if dependency_conflict {
+    let mode = match &start {
+        #[cfg(feature = "realtime")]
+        RunStart::Realtime(_, live) | RunStart::RealtimeRestore(_, live) => {
+            live.check_binding(bindings.model.adapter())
+        }
+        RunStart::Fresh(_) | RunStart::Restore(_) => bindings.model.adapter().unary().map(|_| ()),
+    };
+    let launch = if let Err(error) = mode {
+        Err(error)
+    } else if dependency_conflict {
         Err(super::configuration::binding_failure(
             "typed_run_dependencies_in_bindings",
             "Use RunBuilder::deps to supply dependencies to a typed Run.",

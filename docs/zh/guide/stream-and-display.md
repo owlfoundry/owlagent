@@ -125,8 +125,7 @@ fn reconnect(
     content: &dyn Fn(&ContentRef) -> ContentAvailability,
     suffix: impl IntoIterator<Item = (u64, Event, FrameCorrelation)>,
 ) -> Result<DisplayFold, DisplayError> {
-    let mut restored = DisplayFold::new(identity.clone());
-    restored.resume(
+    let mut restored = DisplayFold::from_snapshot(
         snapshot,
         ResumeExpected {
             identity,
@@ -145,7 +144,7 @@ fn reconnect(
 
 从 `n + 1` 开始读取后缀（初始状态从 `1` 开始），追到最新已提交位点，再无缝订阅新提交的帧。`DisplayFold` 会校验位点连续性。标识、回放证据或必需内容校验失败时，获取新的兼容快照，或从授权日志重建。可选内容已经不可用时，显示附件不可用。如果传输层有意重发快照位点对应的帧，把日志中的原始事件和关联传给 `watermark_frame`，由 `DisplayFold` 根据保留的证据核对是否为同一帧。
 
-长时间运行的界面可以调用 `DisplayFold::export_paged_snapshot`：多次导出复用不可变的封存页，只复制仍可修改的尾部。将 `PagedDisplaySnapshot` 与受众和日志切点一同保存，再用 `DisplayFold::from_paged_snapshot` 和相同的 `ResumeExpected` 校验恢复。传输层需要平铺格式时，用 `into_snapshot` 将其展开。
+长时间运行的界面可以调用 `DisplayFold::export_paged_snapshot`：多次导出复用不可变的封存页，只复制仍可修改的尾部。将 `PagedDisplaySnapshot` 与受众和日志切点一同保存，再用 `DisplayFold::from_paged_snapshot` 和相同的 `ResumeExpected` 校验恢复。通过 `SealedDisplayPage::verify()` 可单独校验每页的序号范围、摘要和内容清单。恢复时仍需校验完整快照。传输层需要平铺格式时，用 `into_snapshot` 将其展开。
 
 ## 跨运行继续执行
 

@@ -9,6 +9,7 @@ use crate::{
     },
     run::{BindContext, ContextContribution},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use owlagent_core::{Content, ContextGroup, Message, RequestPart, SafeFailure};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -177,7 +178,33 @@ impl Capability for FileContextCapability {
 struct File {
     mount: MountId,
     selector: Selector,
+    content: String,
     text: String,
+}
+impl File {
+    fn present(&self, part: &RequestPart) -> bool {
+        // Environment file_read returns bounded bytes, not the rendered guidance.
+        #[derive(serde::Deserialize)]
+        struct Read<'a> {
+            base64: &'a str,
+        }
+        let content = match part {
+            RequestPart::Instructions { content, .. } | RequestPart::UserInput { content, .. } => {
+                content
+            }
+            RequestPart::ToolReturn(t) => &t.content,
+            _ => return false,
+        };
+        content.iter().any(|c| {
+            let Content::Text(s) = c else {
+                return false;
+            };
+            s.contains(&self.content)
+                || (matches!(part, RequestPart::ToolReturn(_))
+                    && serde_json::from_str::<Read<'_>>(s)
+                        .is_ok_and(|r| r.base64 == STANDARD.encode(&self.content)))
+        })
+    }
 }
 struct Guidance {
     config: Arc<FileContextCapability>,
@@ -232,6 +259,7 @@ impl Guidance {
                 files.push(File {
                     mount: mount.id,
                     selector: route,
+                    content: content.to_owned(),
                     text,
                 });
             }
@@ -259,17 +287,7 @@ impl BoundCapability for Guidance {
                     let Message::Request(request) = m else {
                         return false;
                     };
-                    request.parts.iter().any(|part| {
-                        let content = match part {
-                            RequestPart::Instructions { content, .. }
-                            | RequestPart::UserInput { content, .. } => content,
-                            RequestPart::ToolReturn(t) => &t.content,
-                            _ => return false,
-                        };
-                        content
-                            .iter()
-                            .any(|c| matches!(c, Content::Text(s) if s.contains(&f.text)))
-                    })
+                    request.parts.iter().any(|part| f.present(part))
                 });
                 if !present {
                     text.push_str(&f.text);

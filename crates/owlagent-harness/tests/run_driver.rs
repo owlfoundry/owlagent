@@ -25,9 +25,8 @@ use owlagent_harness::{
     checkpoint::{BoundaryKind, Frontier},
     composition::{JsonProjection, OutputCandidate, OutputContract, OutputSchema},
     run::{
-        AgentContext, AttemptFacts, BindContext, BudgetLimits, HostConfiguration,
-        ModelRequestFacts, ModelResponseFacts, RunDisposition, RunLimits, RunObservation,
-        RunOverrides,
+        AgentContext, BindContext, BudgetLimits, HostConfiguration, RunDisposition, RunLimits,
+        RunObservation, RunOverrides,
     },
     testing::{CutFault, TestHost, TestReporting},
 };
@@ -384,10 +383,24 @@ impl owlagent_harness::capability::BoundCapability for Lifecycle {
             result
         })
     }
-    hook!(on_attempt_enter, AttemptFacts, "attempt_enter");
-    hook!(on_attempt_exit, AttemptFacts, "attempt_exit");
-    hook!(on_model_request, ModelRequestFacts, "request");
-    hook!(on_model_response, ModelResponseFacts, "response");
+    fn observe<'a>(
+        &'a self,
+        _: owlagent_harness::capability::RunView<'a>,
+        fact: &'a owlagent_harness::capability::RunFact,
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+        use owlagent_harness::capability::RunFact;
+        if matches!(fact, RunFact::AttemptFinished(_)) && self.fail == Some("panic_exit") {
+            return Box::pin(async { panic!("inner cleanup failed") });
+        }
+        let result = match fact {
+            RunFact::AttemptStarted(_) => self.note("attempt_enter"),
+            RunFact::AttemptFinished(_) => self.note("attempt_exit"),
+            RunFact::ModelRequest(_) => self.note("request"),
+            RunFact::ModelResponse(_) => self.note("response"),
+            _ => Ok(()),
+        };
+        Box::pin(std::future::ready(result))
+    }
 }
 
 fn owners(
@@ -416,6 +429,27 @@ fn owners(
             .capability_arc(b),
         a,
     )
+}
+
+#[tokio::test]
+async fn panicking_attempt_observer_preserves_outer_cleanup_and_optional_success() {
+    let (builder, outer) = owners(Some("panic_exit"), false);
+    let agent = builder.build().unwrap();
+    let host = TestHost::new(Arc::new(TestModel::new()));
+    let result = agent.run(input()).host(host.bindings().0).await.unwrap();
+    assert!(result.output.is_some());
+    let [issue] = result.outcome.cleanup_issues() else {
+        panic!("one cleanup issue")
+    };
+    assert_eq!(issue.owner.as_str(), "b");
+    assert_eq!(issue.failure.code, "capability_interrupted");
+    assert!(
+        outer
+            .log
+            .lock()
+            .unwrap()
+            .contains(&("attempt_exit", "a".into()))
+    );
 }
 
 #[tokio::test]
@@ -1712,11 +1746,17 @@ async fn cancellation_during_outer_exit_keeps_inner_cleanup_as_a_diagnostic() {
         }
     }
     impl owlagent_harness::capability::BoundCapability for CancelOnStepExit {
-        fn on_attempt_exit<'a>(
+        fn observe<'a>(
             &'a self,
-            _: AgentContext<'a>,
-            _: &'a AttemptFacts,
-        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+            _: owlagent_harness::capability::RunView<'a>,
+            fact: &'a owlagent_harness::capability::RunFact,
+        ) -> owlagent_harness::capability::HookFuture<'a, ()> {
+            if !matches!(
+                fact,
+                owlagent_harness::capability::RunFact::AttemptFinished(_)
+            ) {
+                return Box::pin(async { Ok(()) });
+            }
             Box::pin(std::future::ready(Err(error(
                 "attempt_cleanup_failed",
                 ErrorKind::CapabilityOrLifecycle,

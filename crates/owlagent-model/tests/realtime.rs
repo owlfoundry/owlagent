@@ -240,6 +240,44 @@ async fn outcome(session: &mut RealtimeSession) -> Box<ResponseOutcome> {
 }
 
 #[tokio::test]
+async fn realtime_output_limit_narrows_the_profile_and_ga_rejects_temperature() {
+    let listener = listen().await;
+    let model = model(&listener, limits());
+    let mut settings = config();
+    settings.temperature = Some(1.into());
+    let admission = Arc::new(Admission::default());
+    assert!(
+        model
+            .connect(settings, admission.clone(), CancellationToken::new())
+            .await
+            .is_err()
+    );
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener).await;
+        ready(&mut ws).await;
+        let event = recv(&mut ws, "response.create").await;
+        assert_eq!(event["response"]["max_output_tokens"], 32);
+        emit(&mut ws, json!({"type":"response.created","response":{"id":"limited","metadata":event["response"]["metadata"]}})).await;
+        done(&mut ws, "limited", "completed").await;
+        assert!(next_text(&mut ws).await.is_none());
+    });
+    let mut settings = config();
+    settings.max_output_tokens = Some(32);
+    let mut session = model
+        .connect(settings, admission, CancellationToken::new())
+        .await
+        .unwrap();
+    session
+        .handle()
+        .create_response(binding(1), GenerationLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(outcome(&mut session).await.end, ResponseEnd::Completed);
+    session.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_mode_gate_fails_closed_and_duplex_is_explicit() {
     let listener = listen().await;
     for duplex in [Support::Unknown, Support::No] {
@@ -1870,6 +1908,31 @@ mod oauth {
         .await
         .unwrap();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn live_oauth_refresh_cannot_claim_the_socket_allowlist_or_private_network_ban() {
+        use owlagent_core::PrivateNetworkAccess::{AllowLocal, Deny};
+        use owlagent_model::{ModelBinding, ModelProfileOverride};
+        let raw = "wss://api.example/realtime";
+        let (auth, _) = source(OAuthTarget::for_live(&profile().route, raw, false).unwrap());
+        let model =
+            OpenAiRealtime::bind(profile(), raw, &EndpointPolicy::default(), limits(), auth)
+                .unwrap();
+        assert_eq!(model.private_network_access(), AllowLocal);
+        assert!(!model.permits_egress(["api.example"]));
+        let binding = ModelBinding::from_realtime(Arc::new(model));
+        let hosts = BTreeSet::from(["api.example".to_owned()]);
+        for (allowed, access) in [(None, Deny), (Some(&hosts), AllowLocal)] {
+            let result = binding.clone().resolve(
+                &binding.default_selector(),
+                allowed,
+                access,
+                |_| true,
+                &ModelProfileOverride::default(),
+            );
+            assert_eq!(result.err().unwrap().code, "model_egress_unenforceable");
+        }
     }
 
     #[tokio::test]

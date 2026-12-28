@@ -271,7 +271,9 @@ OWLAGENT_CHROMIUM=/path/to/chromium cargo test --locked --no-default-features \
 
 ## Live Desktop
 
-Enable `realtime` for Live Desktop over a duplex model session. The Host supplies the display
+Enable `realtime` for Live Desktop over a duplex model session. Use the same adapter in
+`ModelBinding::from_realtime` and `Agent::live` or `Agent::resume_live`. Set input and output
+options on `LiveRunBuilder` before calling `.host(bindings)`. The Host supplies the display
 share and authorized Environment input route. Browser bindings and desktop grants are separate.
 The facade combination `realtime,stream-protocol` projects `OverlaySnapshot` values to
 `owlagent.desktop.overlay` AG-UI `CUSTOM` events. Use `owlagent-stream-protocol` downstream for AG-UI 1.0 observation and resumable display

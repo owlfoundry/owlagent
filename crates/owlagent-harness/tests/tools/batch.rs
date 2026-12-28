@@ -598,32 +598,24 @@ impl owlagent_harness::capability::Capability for ResponseLatch {
     }
 }
 impl owlagent_harness::capability::BoundCapability for ResponseLatch {
-    fn on_model_response<'a>(
+    fn observe<'a>(
         &'a self,
-        _: owlagent_harness::run::AgentContext<'a>,
-        _: &'a owlagent_harness::run::ModelResponseFacts,
-    ) -> owlagent_core::BoxFuture<'a, Result<(), SafeFailure>> {
-        let wait = self.wait.lock().unwrap().take();
+        _: owlagent_harness::capability::RunView<'a>,
+        fact: &'a owlagent_harness::capability::RunFact,
+    ) -> owlagent_harness::capability::HookFuture<'a, ()> {
+        use owlagent_harness::capability::RunFact;
+        let wait = match fact {
+            RunFact::ModelResponse(_) => self.wait.lock().unwrap().take(),
+            RunFact::AttemptFinished(_) => {
+                self.exits.fetch_add(1, Ordering::SeqCst);
+                self.exit.lock().unwrap().take()
+            }
+            _ => None,
+        };
         Box::pin(async move {
             if let Some((arrived, release)) = wait {
                 arrived.send(()).unwrap();
                 let _ = release.await;
-            }
-            Ok(())
-        })
-    }
-
-    fn on_attempt_exit<'a>(
-        &'a self,
-        _: owlagent_harness::run::AgentContext<'a>,
-        _: &'a owlagent_harness::run::AttemptFacts,
-    ) -> owlagent_core::BoxFuture<'a, Result<(), SafeFailure>> {
-        self.exits.fetch_add(1, Ordering::SeqCst);
-        let exit = self.exit.lock().unwrap().take();
-        Box::pin(async move {
-            if let Some((arrived, release)) = exit {
-                arrived.send(()).unwrap();
-                release.await.unwrap();
             }
             Ok(())
         })

@@ -31,7 +31,19 @@ type LocalTargets = Arc<Mutex<HashMap<String, (CapabilityId, String)>>>;
 pub(crate) struct LocalTools {
     pub(super) allowed: HashSet<(crate::capability::CapabilityId, String)>,
     pub(super) targets: LocalTargets,
+    skills: bool,
 }
+impl LocalTools {
+    // Registration names and public capability IDs alone cannot grant local execution.
+    pub(super) fn builtin(&self, capability: &dyn crate::capability::Capability) -> bool {
+        use crate::capability::{HandoffCapability, SkillsCapability, WorkingStateCapability};
+        let capability: &dyn std::any::Any = capability;
+        capability.is::<WorkingStateCapability>()
+            || capability.is::<HandoffCapability>()
+            || (self.skills && capability.is::<SkillsCapability>())
+    }
+}
+
 /// A single-process Host for static local tools and explicitly authorized dynamic handlers.
 /// Its execution evidence lasts for this Run only. Use application-owned bindings for recovery,
 /// provider proxies, or external authority.
@@ -39,6 +51,7 @@ pub(crate) struct LocalTools {
 pub struct EmbeddedHost<'a> {
     model: ModelBinding<'a>,
     workspace: Option<MountCatalog>,
+    context: Option<super::RequestContext>,
     driver_actions: bool,
     pricing: Option<Arc<dyn CostCatalog>>,
     cancellation: CancellationToken,
@@ -50,6 +63,7 @@ impl<'a> EmbeddedHost<'a> {
         Self {
             model,
             workspace: None,
+            context: None,
             driver_actions: true,
             local: HashSet::new(),
             pricing: None,
@@ -57,12 +71,19 @@ impl<'a> EmbeddedHost<'a> {
         }
     }
 
-    /// Provide an explicitly chosen, file-only workspace to capabilities that declare an Environment.
+    /// Provide a file root for context and trusted skill reads. This does not trust skill
+    /// files automatically or enable `EnvironmentCapability` file and process tools.
     /// # Errors
     /// Rejects invalid paths and paths that do not identify a directory.
     pub fn with_workspace(mut self, path: impl AsRef<Path>) -> environment::Result<Self> {
         self.workspace = Some(LocalEnvironmentSource::workspace(path)?);
         Ok(self)
+    }
+
+    /// Supply explicit skill sources, trusted workspace inventories and request context.
+    pub fn with_request_context(mut self, context: super::RequestContext) -> Self {
+        self.context = Some(context);
+        self
     }
 
     /// Allow a local registration by owner and original name, before any presentation layer.
@@ -102,6 +123,11 @@ impl<'a> EmbeddedHost<'a> {
         let local_tools = LocalTargets::default();
         let dispatch = local_tools.clone();
         let scope = identity.clone();
+        let skills = self.workspace.is_some()
+            || self
+                .context
+                .as_ref()
+                .is_some_and(|context| !context.skill_sources.is_empty());
         let authority: Arc<RunAuthority> = Arc::new(move |caller, use_| {
             caller == &scope
                 && match use_ {
@@ -109,6 +135,7 @@ impl<'a> EmbeddedHost<'a> {
                     | RunUse::Model(_)
                     | RunUse::RequestContext
                     | RunUse::ApplyCompaction(_) => true,
+                    RunUse::SkillCatalog(_) | RunUse::SkillRead(_) => skills,
                     RunUse::Effect {
                         target,
                         method,
@@ -141,9 +168,13 @@ impl<'a> EmbeddedHost<'a> {
                 ..RunLimits::default()
             });
         bindings.execution.local_only = Some(LocalTools {
+            skills,
             allowed: self.local,
             targets: local_tools,
         });
+        if let Some(context) = self.context {
+            bindings = bindings.with_request_context(context);
+        }
         if let Some(workspace) = self.workspace {
             bindings = bindings.with_mounts(workspace);
         }

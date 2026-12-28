@@ -541,6 +541,13 @@ pub(crate) struct GenerationAttributes {
 }
 
 impl GenerationAttributes {
+    pub(crate) fn new(requested: &str) -> Self {
+        Self {
+            requested: valid_session_id(requested).map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn evidence(&mut self, evidence: &owlagent_model::GenerationEvidence) {
         self.provider = valid_session_id(&evidence.binding.route.origin.adapter).map(str::to_owned);
         self.served = evidence

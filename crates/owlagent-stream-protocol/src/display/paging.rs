@@ -38,6 +38,37 @@ impl SealedDisplayPage {
         page
     }
 
+    /// Check a page independently of the Host's journal and the rest of its snapshot.
+    ///
+    /// # Errors
+    /// Rejects invalid ordinal ranges, digests or content manifests.
+    pub fn verify(&self) -> Result<(), DisplayError> {
+        let end = self
+            .page_index
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(DISPLAY_PAGE_ITEMS))
+            .ok_or(DisplayError::Cut("invalid sealed display page"))? as u64;
+        let first = end - DISPLAY_PAGE_ITEMS as u64 + 1;
+        if self.first_ordinal != first
+            || self.last_ordinal != end
+            || self.items.len() != DISPLAY_PAGE_ITEMS
+            || self
+                .items
+                .iter()
+                .zip(first..=end)
+                .any(|(item, ordinal)| item.ordinal != ordinal)
+            || self.digest_sha256 != self.digest()
+        {
+            return Err(DisplayError::Cut("invalid sealed display page"));
+        }
+        if references(&self.items) != self.content_bindings {
+            return Err(DisplayError::Content(
+                "sealed page reference manifest disagrees",
+            ));
+        }
+        Ok(())
+    }
+
     fn digest(&self) -> String {
         let payload = (
             self.page_index,
@@ -161,20 +192,10 @@ impl DisplayFold {
             return Err(DisplayError::Cut("inconsistent paged snapshot envelope"));
         }
         for (index, page) in snapshot.sealed_pages.iter().enumerate() {
-            let first = (index * DISPLAY_PAGE_ITEMS) as u64 + 1;
-            if page.page_index != index
-                || page.first_ordinal != first
-                || page.last_ordinal != first + DISPLAY_PAGE_ITEMS as u64 - 1
-                || page.items.len() != DISPLAY_PAGE_ITEMS
-                || page.digest_sha256 != page.digest()
-            {
-                return Err(DisplayError::Cut("invalid sealed display page"));
+            if page.page_index != index {
+                return Err(DisplayError::Cut("invalid sealed display page order"));
             }
-            if references(&page.items) != page.content_bindings {
-                return Err(DisplayError::Content(
-                    "sealed page reference manifest disagrees",
-                ));
-            }
+            page.verify()?;
         }
         if references(&snapshot.active_tail) != snapshot.tail_bindings {
             return Err(DisplayError::Content(
@@ -182,7 +203,7 @@ impl DisplayFold {
             ));
         }
         let (flat, pages) = snapshot.split();
-        let mut fold = Self::restore(flat, expected)?;
+        let mut fold = Self::from_snapshot(flat, expected)?;
         let mut reuse = true;
         let (blocks, _) = fold.items.items().as_chunks::<DISPLAY_PAGE_ITEMS>();
         for (page, items) in pages.into_iter().zip(blocks) {

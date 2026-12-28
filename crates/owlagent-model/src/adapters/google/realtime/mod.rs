@@ -51,6 +51,8 @@ pub struct GoogleRealtime {
     model: String,
     credential: &'static str,
     options: GoogleRealtimeOptions,
+    #[cfg(feature = "testing")]
+    fail_turn_write: Option<usize>,
 }
 
 impl GoogleRealtime {
@@ -140,7 +142,17 @@ impl GoogleRealtime {
             model,
             credential,
             options,
+            #[cfg(feature = "testing")]
+            fail_turn_write: None,
         })
+    }
+
+    /// Fail one zero-based manual-turn write on each test connection owner.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn fail_turn_write(mut self, index: usize) -> Self {
+        self.fail_turn_write = Some(index);
+        self
     }
 
     /// Establish a manually driven Live connection and seed text without generating a response.
@@ -149,13 +161,23 @@ impl GoogleRealtime {
     /// Rejects invalid session configuration, denied credentials, or a failed setup exchange.
     pub async fn connect(
         &self,
-        config: RealtimeConfig,
+        mut config: RealtimeConfig,
         admission: Arc<dyn GenerationAdmission>,
         cancel: CancellationToken,
     ) -> Result<RealtimeSession, SafeFailure> {
         let caps = &self.profile.capabilities;
+        if let Some(limit) = caps.output_limit {
+            config.max_output_tokens = Some(config.max_output_tokens.unwrap_or(limit).min(limit));
+        }
         let mut names = std::collections::BTreeSet::new();
         if config.thread.as_str().is_empty()
+            || config
+                .temperature
+                .as_ref()
+                .is_some_and(|v| v.as_f64().is_none_or(|t| !(0.0..=2.0).contains(&t)))
+            || config
+                .max_output_tokens
+                .is_some_and(|v| !(1..=i32::MAX as u64).contains(&v))
             || (self.options.proactive_audio && config.output != OutputMode::Audio)
             || config.input_audio.is_some_and(
                 |RealtimeAudioFormat::Pcm16Mono { sample_rate_hz }| {

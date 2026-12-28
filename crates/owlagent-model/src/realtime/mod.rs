@@ -286,6 +286,9 @@ pub struct RealtimeConfig {
     pub thread: ThreadId,
     pub instructions: String,
     pub tools: Vec<ToolDefinition>,
+    /// Sampling temperature for Gemini Live (0 through 2).
+    pub temperature: Option<serde_json::Number>,
+    pub max_output_tokens: Option<u64>,
     pub output: OutputMode,
     pub input_audio: Option<RealtimeAudioFormat>,
     pub input_transcription: bool,
@@ -305,6 +308,8 @@ impl RealtimeConfig {
             thread,
             instructions: String::new(),
             tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
             output: OutputMode::Text,
             input_audio: None,
             input_transcription: false,

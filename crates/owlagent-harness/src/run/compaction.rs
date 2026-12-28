@@ -62,6 +62,7 @@ impl<'a> CompactionTarget<'a> {
         configuration: &super::RunConfiguration,
         authority: &super::RunAuthority,
     ) -> Result<BoundModel, SafeFailure> {
+        self.binding.adapter().unary()?;
         let selector = self.binding.default_selector();
         let (model, profile) = self.binding.clone().resolve(
             &selector,
@@ -212,6 +213,8 @@ async fn summarize_detached(
         match live
             .model
             .model
+            .unary()
+            .expect("validated compaction target")
             .stream(request, &gate, live.cancellation.clone())
             .await
         {

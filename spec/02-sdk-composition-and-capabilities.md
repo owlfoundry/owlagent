@@ -118,7 +118,8 @@ contradictions and cycles fail construction.
 `bind` receives the staged `BindContext` and returns one `Binding` per Run. Its `BoundCapability`
 owns the hooks, `Services` holds typed exports and `post_run` supplies an independent participant.
 The definition may reuse immutable code or construct a new bound implementation. `Hooks` adapts
-individual wrapper functions. All bindings finish before entry or peer lookup.
+individual wrapper functions. `BoundCapability::wraps` selects the phases an owner wraps;
+observation-only owners can opt out of every wrapper. All bindings finish before entry or peer lookup.
 
 A capability can provide several Toolsets or share a declared collaborator with another capability.
 Wrapping a Toolset for discovery retains its owning capability and Run binding.
@@ -135,6 +136,11 @@ The Harness does not expose another capability's private mutable state through a
 replace defaults; independent restrictions intersect, including limits inherited by a child.
 `RunBindings` supplies the live authority and services for that invocation. Reload affects later
 admissions. Revocation and tighter resource policy take effect at the owner before further use.
+
+`EmbeddedHost` admits static local tools and the in-memory working-state and handoff tools.
+A workspace provides a read-only context root, not permission to execute Environment tools.
+`read_skill` uses explicitly configured sources or a trusted workspace digest inventory. A file's
+presence alone grants no Skill trust. An application-defined capability needs its own local grants.
 
 | Input or service                                | Owner and requirement                                        | Absence or restriction                                                     |
 | ----------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------------- |
@@ -245,7 +251,9 @@ It cannot change a known dispatch into non-execution or reopen a settled scope.
 The six wrappers nest in resolved order at Run, step, model request, argument validation,
 approved execution and output validation. `Call` carries the scoped `RunView`, a phase-specific
 input and a consuming `Next`. Polling the innermost continuation hands the proposal to the
-driver. Returning before handoff short-circuits the operation. Dropping the waiter after handoff
+driver. Reject before handoff with `Err`. Returning `Ok` without handing off fails with
+`capability_interrupted`. To skip an ordinary tool with guidance, set `ArgumentsDraft::checkpoint`
+and pass the draft onward; the driver settles the skip without dispatch. Dropping the waiter after handoff
 stops observation; the driver still settles the operation and unwinds entered owners. A completion
 reports success or failure without transferring a permit, receipt or mutable driver reference.
 `wrap_execute` covers admission. `Completion::admitted` reports the handoff; it does not mean
@@ -264,7 +272,13 @@ its declared dependencies. Resource access follows binding requirements. `RunFac
 boundaries, history replacement, the frozen surface, and correlated tool calls and replies with
 argument and content digests. A correction has no return disposition.
 
-`BoundToolset::prepare` supplies registrations. `BoundCapability::context` supplies instructions
+`observe` receives `RunFact::AttemptStarted`, `ModelRequest`, `ModelResponse` and
+`AttemptFinished` for the attempt lifecycle. Only successfully entered owners receive the final
+fact, in reverse order with an independent cleanup deadline.
+
+`BoundToolset::prepare` supplies registrations. `AgentBuilder::tool_layer` and `Hooks::tool_layer`
+attach inventory transformations; `Inventory::set_description` changes presentation without
+changing target identity or authority. `BoundCapability::context` supplies instructions
 and ordered `ContextBlock` data, including file and record memory. Delivery evidence follows
 selection and response acceptance. `wrap_step` surrounds the ordinary step; observations report
 its boundaries. `emit` and `propose` deliver owner-attributed messages to the configured sink.
@@ -280,8 +294,9 @@ the expected user text at each message, part and content index. One `PrefixFold`
 settled prefix through [atomic compaction](07-checkpoints-context-and-compaction.md). Validate the
 complete candidate before publishing it. Request and attempt projections remain ephemeral.
 
-Validate a transformed input before use. Every replacement candidate, including a short circuit,
-passes the output decoder, validators, correlation, state and pending-work checks before acceptance.
+Validate a transformed input before use. `wrap_output` can edit raw JSON text before parsing.
+Every replacement candidate passes the output decoder, validators, correlation, state and
+pending-work checks before acceptance.
 An unchanged accepted candidate keeps its validation evidence through collection and extraction.
 All entered scopes unwind on either path.
 
@@ -311,7 +326,8 @@ publication rules apply to application-defined and built-in capabilities.
   entries, 128 KiB of state and 64 KiB of projected data.
 - `RuntimeContextCapability` projects clock, elapsed time, window usage and explicitly selected
   metadata under a byte ceiling. `FileContextCapability` freezes bounded `AGENTS.md` and configured
-  guidance for one Run. `WorkspaceOutlineCapability` caches bounded, metadata-only listings by
+  guidance for one Run, omitting content already present in input or tool replies.
+  `WorkspaceOutlineCapability` caches bounded, metadata-only listings by
   mount incarnation and revision. Cached projections still require current read authority.
 - `WorkingStateCapability` owns tasks, dependencies and notes. Its tools commit valid updates
   together; context omits reminders already covered by the latest replies. `HandoffCapability`

@@ -403,14 +403,20 @@ async fn cooperative_attempt_entry_cancellation_cannot_deliver_post_run_work() {
         }
     }
     impl owlagent_harness::capability::BoundCapability for Cooperative {
-        fn on_attempt_enter<'a>(
+        fn observe<'a>(
             &'a self,
-            cx: AgentContext<'a>,
-            _: &'a AttemptFacts,
-        ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+            cx: owlagent_harness::capability::RunView<'a>,
+            fact: &'a owlagent_harness::capability::RunFact,
+        ) -> owlagent_harness::capability::HookFuture<'a, ()> {
+            if !matches!(
+                fact,
+                owlagent_harness::capability::RunFact::AttemptStarted(_)
+            ) {
+                return Box::pin(async { Ok(()) });
+            }
             Box::pin(async move {
                 self.started.notify_one();
-                cx.cancellation().cancelled().await;
+                cx.cancelled().await;
                 Err(error("cooperative_hook", ErrorKind::CapabilityOrLifecycle))
             })
         }

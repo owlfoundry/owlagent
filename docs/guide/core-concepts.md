@@ -47,7 +47,7 @@ Start with the narrowest interface that fits your application:
 | `Toolset<D>` | Several functions share a dependency type                                   | Group the functions and register `.toolset(...)` on each agent that uses them                |
 | `Capability` | An integration prepares a catalog dynamically or needs controlled resources | Register `.capability(...)` on the definition and supply the resources through `RunBindings` |
 
-`EmbeddedHost` exposes statically registered local tools by default. For example, the [coding CLI](./app-cli-agent) uses two such functions to read a project. To authorize a local handler supplied by a capability, call `EmbeddedHost::new(model).allow_local(owner, "lookup")` with its `CapabilityId` and original tool name, before any prefix or rename.
+`EmbeddedHost` exposes statically registered local tools and the built-in working-state and handoff tools by default. For example, the [coding CLI](./app-cli-agent) uses two such functions to read a project. To authorize a local handler supplied by a capability, call `EmbeddedHost::new(model).allow_local(owner, "lookup")` with its `CapabilityId` and original tool name, before any prefix or rename.
 
 For a catalog backed by host resources, select the resources for each request:
 

@@ -299,6 +299,40 @@ async fn handoff_folds_a_settled_prefix_and_reprojects_only_invoked_group_member
 }
 
 #[tokio::test]
+async fn file_context_skips_guidance_already_delivered_by_file_read() {
+    let root = tempfile::tempdir().unwrap();
+    let guidance = "Run the tests.\nInclude examples.\n";
+    std::fs::write(root.path().join("AGENTS.md"), guidance).unwrap();
+    for native in [false, true] {
+        let agent = builder().capability(FileContextCapability::default());
+        let (agent, args) = if native {
+            (
+                agent.capability(owlagent_harness::environment::EnvironmentCapability::default()),
+                json!({"path":"AGENTS.md"}),
+            )
+        } else {
+            (
+                agent.tool_no_args(
+                    "file_read",
+                    "Read guidance",
+                    move || async move { guidance },
+                ),
+                json!({}),
+            )
+        };
+        let model = script([tool("file_read", &args), done()]);
+        let h = host(&model);
+        run(
+            &agent.build().unwrap(),
+            h.bindings().0.with_workspace(root.path()).unwrap(),
+        )
+        .await;
+        assert!(context(&model, 0).contains(guidance));
+        assert!(!context(&model, 1).contains(guidance), "native={native}");
+    }
+}
+
+#[tokio::test]
 async fn context_order_byte_caps_and_file_versions_are_run_local() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -1122,7 +1156,7 @@ async fn approval_resume_preserves_prior_dispatch_and_queued_handoff_without_rep
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["identity"] == "tool/native/work" && entry["pending"] == false)
+            .any(|entry| entry["identity"] == "tool/native/work" && entry.get("pending").is_none())
     );
     assert_eq!(
         result

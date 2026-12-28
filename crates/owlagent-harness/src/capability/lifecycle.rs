@@ -142,7 +142,7 @@ impl Binding {
 
 /// Trusted compiled behavior. The Harness freezes declarations once and supplies a fresh
 /// binding per Run. Future driver phases can use these same bound owners.
-pub trait Capability: Send + Sync {
+pub trait Capability: Any + Send + Sync {
     fn id(&self) -> &CapabilityId;
 
     fn ordering(&self) -> Ordering {
@@ -215,7 +215,9 @@ impl BoundCapability for () {
     }
 }
 pub trait BoundCapability: Send + Sync + 'static {
-    /// Custom implementations may opt out of phases with no wrapper. `Hooks` infers them.
+    /// Return true only for phases with a wrapper. The default includes every phase;
+    /// observers and tool-only bindings should return false to skip continuation allocation.
+    /// `Hooks` infers the active phases from its registered closures.
     fn wraps(&self, _phase: HookPhase) -> bool {
         true
     }
@@ -309,38 +311,6 @@ pub trait BoundCapability: Send + Sync + 'static {
     /// collector applies its own authorization and projection limits.
     fn skill_source(&self, _context: AgentContext<'_>) -> Option<Arc<dyn crate::run::SkillSource>> {
         None
-    }
-
-    fn on_attempt_enter<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::AttemptFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn on_attempt_exit<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::AttemptFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn on_model_request<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::ModelRequestFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn on_model_response<'a>(
-        &'a self,
-        _context: AgentContext<'a>,
-        _facts: &'a crate::run::ModelResponseFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        Box::pin(std::future::ready(Ok(())))
     }
 }
 

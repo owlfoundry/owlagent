@@ -16,7 +16,7 @@ use owlagent_core::{
 };
 use owlagent_model::{
     AdmittedGeneration, CancellationToken, GenerationAdmission, GenerationAdmissionRequest,
-    GenerationBinding, Model, ModelProfile, ModelRoute, ModelSelector, NewGenerationReason,
+    GenerationBinding, ModelAdapter, ModelProfile, ModelRoute, ModelSelector, NewGenerationReason,
     ProviderFileAuthorizer,
 };
 use owlagent_storage::{object::ObjectStore, state::StateBlobStore};
@@ -123,7 +123,7 @@ pub(crate) fn resolve_model(
 #[derive(Clone)]
 pub(crate) struct BoundModel {
     pub(crate) selector: ModelSelector,
-    pub(crate) model: Arc<dyn Model>,
+    pub(crate) model: ModelAdapter,
     pub(crate) profile: ModelProfile,
 }
 

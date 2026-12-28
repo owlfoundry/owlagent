@@ -69,7 +69,7 @@ struct HostState {
 /// Fresh binding factory with in-memory admissions, holds and durable usage acknowledgements.
 #[derive(Clone)]
 pub struct TestHost {
-    model: Arc<dyn Model>,
+    model: Arc<dyn Fn() -> ModelBinding<'static> + Send + Sync>,
     state: Arc<HostState>,
     reporting: TestReporting,
     private_network_access: Option<PrivateNetworkAccess>,
@@ -80,8 +80,13 @@ pub struct TestHost {
 impl TestHost {
     #[must_use]
     pub fn new(model: Arc<dyn Model>) -> Self {
+        Self::from_binding(move || ModelBinding::new(model.clone(), EgressPolicy::LocalOnly))
+    }
+
+    #[must_use]
+    pub fn from_binding(model: impl Fn() -> ModelBinding<'static> + Send + Sync + 'static) -> Self {
         Self {
-            model,
+            model: Arc::new(model),
             state: Arc::new(HostState::default()),
             reporting: TestReporting::default(),
             private_network_access: None,
@@ -141,7 +146,7 @@ impl TestHost {
         let token = CancellationToken::new();
         let mut bindings = RunBindings::new(
             identity,
-            ModelBinding::new(self.model.clone(), EgressPolicy::LocalOnly),
+            (self.model)(),
             Arc::new(|_, _| true),
             token.clone(),
         )
@@ -162,7 +167,7 @@ impl TestHost {
     /// Bind a different adapter while retaining the same test Host state.
     #[must_use]
     pub fn with_model(mut self, model: Arc<dyn Model>) -> Self {
-        self.model = model;
+        self.model = Arc::new(move || ModelBinding::new(model.clone(), EgressPolicy::LocalOnly));
         self
     }
 
@@ -699,7 +704,7 @@ mod tests {
             usage_id: usage_id.clone(),
             sequence,
         };
-        let route = host.model.profile().route.clone();
+        let route = (host.model)().adapter().profile().route.clone();
         let contribution = ContributionKey {
             usage_id: usage_id.clone(),
             record_id: UsageRecordId::new("first"),

@@ -157,6 +157,8 @@ pub struct ModelSettingsPatch {
     pub parallel_tools: Option<bool>,
     pub tool_choice: Option<owlagent_model::ToolChoice>,
     pub deferral: Option<owlagent_model::Deferral>,
+    /// Sampling temperature for Gemini Live (0 through 2).
+    pub temperature: Option<serde_json::Number>,
     pub max_output_tokens: Option<u64>,
 }
 impl ModelSettingsPatch {
@@ -175,6 +177,9 @@ impl ModelSettingsPatch {
         }
         if let Some(v) = self.deferral {
             to.deferral = Some(v);
+        }
+        if let Some(v) = self.temperature {
+            to.temperature = Some(v);
         }
         if let Some(v) = self.max_output_tokens {
             to.max_output_tokens = Some(v);

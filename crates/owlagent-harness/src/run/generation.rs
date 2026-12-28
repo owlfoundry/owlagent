@@ -84,12 +84,12 @@ pub(super) struct DispatchSpan {
 
 #[cfg(feature = "otel")]
 impl DispatchSpan {
-    pub(super) fn new(operations: crate::otel::Operations) -> Self {
+    pub(super) fn new(operations: crate::otel::Operations, requested: &str) -> Self {
         Self {
             operations,
             chat: std::sync::OnceLock::new(),
             first_chunk: std::sync::OnceLock::new(),
-            generation: crate::otel::GenerationAttributes::default(),
+            generation: crate::otel::GenerationAttributes::new(requested),
         }
     }
 
@@ -97,7 +97,11 @@ impl DispatchSpan {
         self.chat.get_or_init(|| self.operations.mark_dispatch());
     }
 
-    fn chunk(&self) {
+    pub(super) fn evidence(&mut self, evidence: &GenerationEvidence) {
+        self.generation.evidence(evidence);
+    }
+
+    pub(super) fn chunk(&self) {
         if let Some(start) = self.chat.get() {
             self.first_chunk.get_or_init(|| start.elapsed());
         }
@@ -380,6 +384,7 @@ impl RunDriver {
             } => (model, Some(disclose)),
             _ => (&run.model, None),
         };
+        let adapter = model.model.unary()?;
         validate_attribution(run, model)?;
         let gate = GenerationGate {
             run,
@@ -429,9 +434,10 @@ impl RunDriver {
         let mut drain = Drain::new(parent, &cancellation, deadline);
         #[cfg(feature = "otel")]
         let mut dispatch = self.otel.as_ref().map(|otel| {
-            let mut span = DispatchSpan::new(otel.operations(parent_span));
-            span.generation.requested =
-                crate::otel::valid_session_id(request.prepared.requested_id()).map(str::to_owned);
+            let mut span = DispatchSpan::new(
+                otel.operations(parent_span),
+                request.prepared.requested_id(),
+            );
             if primary {
                 span.generation.skills = context
                     .as_ref()
@@ -459,7 +465,7 @@ impl RunDriver {
             .map_or(admission, |traced| traced as &dyn GenerationAdmission);
         let original = request.prepared.clone();
         let established = drain
-            .drive(model.model.stream(request, admission, cancellation.clone()))
+            .drive(adapter.stream(request, admission, cancellation.clone()))
             .await;
         let mut model = match established {
             Ok(Ok(stream)) => stream,
@@ -494,7 +500,7 @@ impl RunDriver {
                 #[cfg(feature = "otel")]
                 if let (Some(dispatch), Some(evidence)) = (&mut dispatch, error.evidence.as_deref())
                 {
-                    dispatch.generation.evidence(evidence);
+                    dispatch.evidence(evidence);
                 }
                 if record_failure {
                     self.primary_work.failed =
@@ -524,7 +530,7 @@ impl RunDriver {
                                 .iter()
                                 .map(|m| m.profile.route.clone())
                                 .collect::<Vec<_>>();
-                            FallbackPolicy.propose(&*model.model, &original, &error, &routes)
+                            FallbackPolicy.propose(adapter, &original, &error, &routes)
                         } else if matches!(
                             reason,
                             NewGenerationReason::Trim | NewGenerationReason::ExactRepair
@@ -532,7 +538,7 @@ impl RunDriver {
                             None
                         } else {
                             SelfHealingPolicy.propose(
-                                &*model.model,
+                                adapter,
                                 &original,
                                 &error,
                                 std::slice::from_ref(&model.profile.route),
@@ -726,7 +732,7 @@ impl RunDriver {
         let outcome = model.collect().await;
         #[cfg(feature = "otel")]
         if let Some(dispatch) = &mut dispatch {
-            dispatch.generation.evidence(&outcome.evidence);
+            dispatch.evidence(&outcome.evidence);
         }
         if record_failure {
             self.primary_work.failed = !continued

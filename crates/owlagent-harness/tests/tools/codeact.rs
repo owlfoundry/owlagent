@@ -2113,7 +2113,7 @@ fn assert_discovered_targets(result: &RunResult<String>) {
         assert!(
             entries.iter().any(
                 |entry| entry["identity"].as_str().unwrap().ends_with(target)
-                    && entry["pending"] == false
+                    && entry.get("pending").is_none()
             ),
             "{target}: {entries:?}"
         );

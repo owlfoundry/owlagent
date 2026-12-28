@@ -20,6 +20,22 @@ use crate::{
     tools::{ReviewPolicy, Tool, ToolOverride, ToolPermissions, registration::RegisteredTool},
 };
 
+struct InventoryLayer {
+    id: CapabilityId,
+    hooks: Arc<crate::capability::Hooks>,
+}
+impl Capability for InventoryLayer {
+    fn id(&self) -> &CapabilityId {
+        &self.id
+    }
+    fn bind(
+        self: Arc<Self>,
+        _: crate::run::BindContext<'_>,
+    ) -> Result<crate::capability::Binding, SafeFailure> {
+        Ok(crate::capability::Binding::default().with_hooks(self.hooks.clone()))
+    }
+}
+
 pub(crate) type DependencyValue = Arc<dyn Any + Send + Sync>;
 type DefaultDependencies = dyn Fn() -> DependencyValue + Send + Sync;
 // Erased registrations use exact TypeIds, including for function pointer types.
@@ -143,6 +159,16 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> Agent<D, O> {
         request: crate::checkpoint::RestoreRequest,
     ) -> crate::run::RunBuilder<D, O, crate::checkpoint::RestoreRequest> {
         crate::run::RunBuilder::new(self.definition.clone(), request)
+    }
+
+    /// Open a fresh duplex socket from an authorized closed checkpoint.
+    #[cfg(feature = "realtime")]
+    pub fn resume_live(
+        &self,
+        request: crate::checkpoint::RestoreRequest,
+        model: Arc<dyn owlagent_model::realtime::RealtimeModel>,
+    ) -> crate::run::LiveRunBuilder<D, O, crate::checkpoint::RestoreRequest> {
+        crate::run::LiveRunBuilder::new(self.definition.clone(), request, model)
     }
 
     /// Start a duplex Run. Bind the builder to a Host, then poll its stream while using its input handle.
@@ -331,7 +357,7 @@ pub struct AgentBuilder<D = (), O = String> {
     settings: crate::run::ModelSettingsPatch,
     native_tools: Vec<owlagent_model::ToolDefinition>,
     outputs: Vec<ErasedOutputContract>,
-    max_output_retries: u32,
+    max_output_retries: Option<u32>,
     limits: RunLimits,
     capabilities: Vec<Arc<dyn Capability>>,
     policies: Vec<ModelCostPolicy>,
@@ -355,7 +381,7 @@ impl AgentBuilder<(), String> {
             settings: crate::run::ModelSettingsPatch::default(),
             native_tools: Vec::new(),
             outputs: Vec::new(),
-            max_output_retries: 0,
+            max_output_retries: None,
             limits: RunLimits::default(),
             capabilities: Vec::new(),
             policies: Vec::new(),
@@ -479,8 +505,9 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
         self
     }
 
+    /// Override the replacement budget: two for JSON schemas, zero for other contracts.
     pub fn max_output_retries(mut self, count: u32) -> Self {
-        self.max_output_retries = count;
+        self.max_output_retries = Some(count);
         self
     }
 
@@ -550,6 +577,15 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
     pub fn capability_arc(mut self, capability: Arc<dyn Capability>) -> Self {
         self.capabilities.push(capability);
         self
+    }
+
+    /// Apply a presentation or restriction layer to each authorized inventory in registration order.
+    pub fn tool_layer(self, layer: impl crate::tools::ToolsetLayer) -> Self {
+        let id = CapabilityId::new(format!("owlagent.tool_layer.{}", self.capabilities.len()));
+        self.capability(InventoryLayer {
+            id,
+            hooks: Arc::new(crate::capability::Hooks::new().tool_layer(layer)),
+        })
     }
 
     pub fn tool(mut self, tool: Tool<D>) -> Self {
@@ -754,7 +790,10 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> AgentBuilder<D, O> {
             id: self.id,
             children,
             instructions: self.instructions,
-            max_output_retries: self.max_output_retries,
+            max_output_retries: self.max_output_retries.unwrap_or(match output.schema {
+                OutputSchema::Json(_) => 2,
+                _ => 0,
+            }),
             dependency_type: TypeId::of::<D>(),
             default_dependencies: self.default_dependencies,
             models: self.models,

@@ -26,11 +26,43 @@ impl EgressPolicy {
     }
 }
 
+/// Transport selected by a resolved model binding.
+#[derive(Clone)]
+pub enum ModelAdapter {
+    Unary(Arc<dyn Model>),
+    #[cfg(feature = "realtime")]
+    Realtime(Arc<dyn crate::realtime::RealtimeModel>),
+}
+
+impl ModelAdapter {
+    #[must_use]
+    pub fn profile(&self) -> &ModelProfile {
+        match self {
+            Self::Unary(model) => model.profile(),
+            #[cfg(feature = "realtime")]
+            Self::Realtime(model) => model.profile(),
+        }
+    }
+
+    /// # Errors
+    /// A realtime-only transport cannot service a unary request.
+    pub fn unary(&self) -> Result<&dyn Model, SafeFailure> {
+        match self {
+            Self::Unary(model) => Ok(model.as_ref()),
+            #[cfg(feature = "realtime")]
+            Self::Realtime(_) => Err(input_failure(
+                "realtime_binding_requires_live",
+                "Use Agent::live or Agent::resume_live with a realtime-only model binding.",
+            )),
+        }
+    }
+}
+
 /// A concrete, scoped Model adapter with optional borrowed profile-resolution inputs.
 /// An adapter's egress declaration describes the policy its owner actually enforces.
 #[derive(Clone)]
 pub struct ModelBinding<'a> {
-    model: Arc<dyn Model>,
+    model: ModelAdapter,
     egress: EgressPolicy,
     catalog: Option<&'a ProviderCatalog>,
     resolver: Option<&'a RunModelResolver<'a>>,
@@ -39,11 +71,28 @@ pub struct ModelBinding<'a> {
 impl<'a> ModelBinding<'a> {
     pub fn new(model: Arc<dyn Model>, egress: EgressPolicy) -> Self {
         Self {
-            model,
+            model: ModelAdapter::Unary(model),
             egress,
             catalog: None,
             resolver: None,
         }
+    }
+
+    /// Bind the socket owner and use its destination and credential policy at resolution.
+    #[cfg(feature = "realtime")]
+    #[must_use]
+    pub fn from_realtime(model: Arc<dyn crate::realtime::RealtimeModel>) -> Self {
+        Self {
+            model: ModelAdapter::Realtime(model),
+            egress: EgressPolicy::Unrestricted,
+            catalog: None,
+            resolver: None,
+        }
+    }
+
+    #[must_use]
+    pub fn adapter(&self) -> &ModelAdapter {
+        &self.model
     }
 
     #[must_use]
@@ -82,13 +131,23 @@ impl<'a> ModelBinding<'a> {
         private_network_access: PrivateNetworkAccess,
         authorize: impl Fn(&ModelProfile) -> bool,
         profile_limits: &ModelProfileOverride,
-    ) -> Result<(Arc<dyn Model>, ModelProfile), SafeFailure> {
-        if !self.egress.enforces(allowed_hosts)
-            || self
-                .model
-                .private_network_access()
-                .is_some_and(|access| access > private_network_access)
-        {
+    ) -> Result<(ModelAdapter, ModelProfile), SafeFailure> {
+        let permitted = match &self.model {
+            ModelAdapter::Unary(model) => {
+                self.egress.enforces(allowed_hosts)
+                    && model
+                        .private_network_access()
+                        .is_none_or(|access| access <= private_network_access)
+            }
+            #[cfg(feature = "realtime")]
+            ModelAdapter::Realtime(model) => {
+                model.private_network_access() <= private_network_access
+                    && allowed_hosts.is_none_or(|hosts| {
+                        model.permits_egress(&hosts.iter().map(String::as_str).collect::<Vec<_>>())
+                    })
+            }
+        };
+        if !permitted {
             return Err(input_failure(
                 "model_egress_unenforceable",
                 "The model adapter cannot enforce the effective egress limit.",

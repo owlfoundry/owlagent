@@ -125,8 +125,7 @@ fn reconnect(
     content: &dyn Fn(&ContentRef) -> ContentAvailability,
     suffix: impl IntoIterator<Item = (u64, Event, FrameCorrelation)>,
 ) -> Result<DisplayFold, DisplayError> {
-    let mut restored = DisplayFold::new(identity.clone());
-    restored.resume(
+    let mut restored = DisplayFold::from_snapshot(
         snapshot,
         ResumeExpected {
             identity,
@@ -145,7 +144,7 @@ fn reconnect(
 
 Read the suffix starting at `n + 1` (or `1` for an empty cut), catch up to the last committed position, then attach the viewer to new committed frames without a gap. `DisplayFold` checks continuity. If identity, evidence, or required content validation fails, obtain a fresh compatible cut or rebuild from the authorized journal. Optional unavailable content can be shown as an unavailable attachment. If a transport deliberately redelivers the watermark, supply the original event and correlation as `watermark_frame` so the fold can check exact redelivery against its bounded evidence.
 
-For a long-lived display, call `DisplayFold::export_paged_snapshot` to share immutable sealed pages across exports and copy only the revisable tail. Persist the `PagedDisplaySnapshot` with its audience and journal cut; restore it with `DisplayFold::from_paged_snapshot` and the same `ResumeExpected` checks. A transport can use `into_snapshot` when it needs the flat representation.
+For a long-lived display, call `DisplayFold::export_paged_snapshot` to share immutable sealed pages across exports and copy only the revisable tail. Persist the `PagedDisplaySnapshot` with its audience and journal cut; restore it with `DisplayFold::from_paged_snapshot` and the same `ResumeExpected` checks. Use `SealedDisplayPage::verify()` to check the range, digest and content manifest of an individual page. The complete cut still needs validation. A transport can use `into_snapshot` when it needs the flat representation.
 
 ## Continue an execution across Runs
 

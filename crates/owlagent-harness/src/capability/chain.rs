@@ -155,20 +155,27 @@ impl ApprovedCall {
         &self.target
     }
 }
+/// Unvalidated output. Prompted JSON and malformed native JSON arrive as raw
+/// `Text`; repair the text (or replace it with `Json`) before proceeding.
 pub struct OutputDraft {
     pub candidate: Option<OutputCandidate>,
+    /// Clear this after repairing a malformed native document.
     pub invalid_structured_output: bool,
+    pub(crate) ambiguous: bool,
 }
 #[derive(Clone, Debug)]
 pub enum DriverAction {
     Nudge(String),
-    RequestHandoff,
     RequestCompaction,
 }
 #[derive(Clone, Debug)]
 pub enum RunFact {
     StepStarted(StepFacts),
     StepFinished(StepFacts),
+    AttemptStarted(crate::run::AttemptFacts),
+    AttemptFinished(crate::run::AttemptFacts),
+    ModelRequest(crate::run::ModelRequestFacts),
+    ModelResponse(crate::run::ModelResponseFacts),
     ToolCall {
         call: CallKey,
         name: String,
@@ -238,6 +245,18 @@ pub(crate) struct Layer {
     pub(crate) codec: Option<super::FrozenCodec>,
     pub(crate) outbox: Mutex<Outbox>,
 }
+impl Layer {
+    pub(crate) async fn observe(
+        &self,
+        view: RunView<'_>,
+        fact: &RunFact,
+    ) -> Result<(), SafeFailure> {
+        AssertUnwindSafe(async { self.hooks.observe(view, fact).await })
+            .catch_unwind()
+            .await
+            .map_err(|_| broken())?
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub struct StepSummary {
     pub step: u32,
@@ -269,6 +288,8 @@ pub(crate) struct Chain {
 #[derive(Clone)]
 pub struct RunView<'a> {
     pub(crate) live_overlay: bool,
+    pub(crate) cancellation: &'a CancellationToken,
+    pub(crate) deadline: Option<Instant>,
     layer: &'a Layer,
     chain: &'a Chain,
     snapshot: Arc<StepSnapshot>,
@@ -289,7 +310,7 @@ impl<'a> RunView<'a> {
     }
     #[must_use]
     pub fn child_token(&self) -> CancellationToken {
-        self.chain.cancel.child_token()
+        self.cancellation.child_token()
     }
 
     #[must_use]
@@ -322,7 +343,7 @@ impl<'a> RunView<'a> {
     }
     #[cfg(feature = "mcp")]
     pub(crate) fn cancellation(&self) -> &CancellationToken {
-        &self.chain.cancel
+        self.cancellation
     }
     #[cfg(feature = "mcp")]
     pub(crate) fn mcp_release(&self) -> bool {
@@ -330,14 +351,14 @@ impl<'a> RunView<'a> {
     }
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.chain.cancel.is_cancelled()
+        self.cancellation.is_cancelled()
     }
     pub async fn cancelled(&self) {
-        self.chain.cancel.cancelled().await;
+        self.cancellation.cancelled().await;
     }
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
-        self.chain.deadline
+        self.deadline
     }
     #[must_use]
     pub fn input<T: Any>(&self) -> Option<&'a T> {
@@ -414,11 +435,17 @@ macro_rules! hooks {
 
         #[derive(Default)]
         pub struct Hooks {
+            layers: Vec<Arc<dyn crate::tools::ToolsetLayer>>,
             $($name: Option<Box<Hook<$ty, $error>>>),+
         }
         impl Hooks {
             #[must_use]
             pub fn new() -> Self { Self::default() }
+            #[must_use]
+            pub fn tool_layer(mut self, layer: impl crate::tools::ToolsetLayer) -> Self {
+                self.layers.push(Arc::new(layer));
+                self
+            }
             $(
                 #[must_use]
                 pub fn $name(
@@ -431,6 +458,7 @@ macro_rules! hooks {
             )+
         }
         impl BoundCapability for Hooks {
+            fn tool_layers(&self) -> &[Arc<dyn crate::tools::ToolsetLayer>] { &self.layers }
             fn wraps(&self, phase: HookPhase) -> bool {
                 match phase { $(HookPhase::$variant => self.$name.is_some()),+ }
             }
@@ -541,8 +569,11 @@ impl Chain {
 
     pub(crate) async fn observe(&self, fact: &RunFact) -> Result<(), SafeFailure> {
         for layer in &self.layers {
-            self.guard(layer.hooks.observe(self.view(layer, None), fact))
-                .await?;
+            tokio::select! {
+                biased;
+                error = interrupted(&self.cancel, self.deadline) => return Err(error),
+                result = layer.observe(self.view(layer, None), fact) => result?,
+            }
         }
         Ok(())
     }
@@ -553,6 +584,8 @@ impl Chain {
     ) -> RunView<'a> {
         RunView {
             live_overlay: false,
+            cancellation: &self.cancel,
+            deadline: self.deadline,
             layer,
             chain: self,
             snapshot: self.step.lock().expect("step snapshot").clone(),

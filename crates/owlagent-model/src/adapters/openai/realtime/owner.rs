@@ -108,6 +108,7 @@ impl Drop for ResultAwaiting {
 }
 
 struct Owner {
+    max_output_tokens: Option<u64>,
     socket: Socket,
     session: u64,
     model: OpenAiRealtime,
@@ -164,6 +165,11 @@ pub(super) fn start(
     let (report, terminal) = watch::channel(None);
     let closing = CancellationToken::new();
     let mut owner = Owner {
+        max_output_tokens: config
+            .max_output_tokens
+            .into_iter()
+            .chain(model.profile().capabilities.output_limit)
+            .min(),
         socket,
         session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
         profile: model.profile().clone(),
@@ -1030,7 +1036,7 @@ impl Owner {
             return Err(admission_failure("model_call_check_failed"));
         }
         ClientEvent::Create {
-            response: wire::CreateResponse::new(call, self.profile.capabilities.output_limit),
+            response: wire::CreateResponse::new(call, self.max_output_tokens),
             event_id: call.as_str(),
         }
         .encode(self.limits.event_bytes)

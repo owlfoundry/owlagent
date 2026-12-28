@@ -116,7 +116,9 @@ fn retire_after_verified_cleanup(
 
 ## Drive a live voice and desktop session
 
-Bind `OpenAiRealtime` to an authorized WebSocket endpoint and duplex model profile. Call `agent.live(input, live_model)` to start building a Run. Add `.desktop(config)` to share a desktop, then `.host(bindings)`. For voice alone, use `.host(bindings)` directly. Keep polling the `LiveSession` in one task while another task uses a cloned `LiveHandle` for microphone input, frame pushes, interruptions, and close.
+Bind `OpenAiRealtime` or `GoogleRealtime` to an authorized endpoint and duplex profile. Pass the same `Arc` to `ModelBinding::from_realtime` and `agent.live(input, model)`. For an authorized closed checkpoint, use `agent.resume_live(cut, model)` with successor bindings. A realtime-only binding cannot serve `agent.run(...)`.
+
+Set `output_mode`, `input_audio`, `input_transcription`, `truncation` and `reconnect` on `LiveRunBuilder` before `.host(bindings)`. Add `.desktop(config)` only when sharing a desktop. Keep polling the `LiveSession` in one task while another uses its cloned `LiveHandle` for input, interruption and close.
 
 | Mode                   | Setup                                                                     | What the user gets                                                                |
 | ---------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
@@ -127,23 +129,43 @@ A `DesktopShare` names the exact mount incarnation and display. The grant covers
 
 ```rust
 use bytes::Bytes;
-use owlagent::harness::{
-    realtime::{DesktopError, LiveDesktopConfig, LiveHandle, LiveSession},
-    run::StreamTruncated,
+use owlagent::{
+    Agent, CancellationToken, LiveDesktopConfig, LiveHandle, LiveSession, ModelBinding,
+    OutputMode, RealtimeAudioFormat, RealtimeInput, RealtimeModel, RealtimeTruncation,
+    ReconnectPolicy, RunAuthority, RunBindings, RunIdentity, RunInput, RunResult, SafeFailure,
+    harness::{checkpoint::RestoreRequest, realtime::DesktopError, run::StreamTruncated},
 };
-use owlagent::{Agent, RealtimeInput, RealtimeModel, RunBindings, RunInput, RunResult, SafeFailure};
 use std::sync::Arc;
 
 fn start_session(
     agent: &Agent,
-    bindings: RunBindings<'_>,
+    identity: RunIdentity,
+    authority: Arc<RunAuthority>,
     input: RunInput,
     model: Arc<dyn RealtimeModel>,
     config: LiveDesktopConfig,
 ) -> (LiveSession<String>, LiveHandle) {
-    let session = agent.live(input, model).desktop(config).host(bindings);
+    let bindings = RunBindings::new(
+        identity, ModelBinding::from_realtime(model.clone()), authority, CancellationToken::new(),
+    );
+    let session = agent.live(input, model)
+        .output_mode(OutputMode::Audio)
+        .input_audio(RealtimeAudioFormat::Pcm16Mono { sample_rate_hz: 24_000 })
+        .input_transcription(false)
+        .truncation(RealtimeTruncation::Auto)
+        .reconnect(ReconnectPolicy::default())
+        .desktop(config)
+        .host(bindings);
     let handle = session.handle();
     (session, handle)
+}
+fn resume_session(
+    agent: &Agent,
+    cut: RestoreRequest,
+    model: Arc<dyn RealtimeModel>,
+    successor: RunBindings<'_>,
+) -> LiveSession<String> {
+    agent.resume_live(cut, model).output_mode(OutputMode::Text).host(successor)
 }
 async fn drive(session: LiveSession<String>) -> Result<RunResult<String>, StreamTruncated> {
     session.collect().await
@@ -166,11 +188,17 @@ fn offer_preview(
 }
 ```
 
-Encode each audio chunk as little-endian mono PCM16 at 24 kHz; send `Commit` when the speaker finishes the turn and then call `create_response`. Stream output events when you need to render audio or transcripts. Call `handle.close()` on session exit and keep polling until you get the terminal result. With `stream-protocol`, render `owlagent.desktop.overlay` updates through [AG-UI](./stream-and-display).
+Match `input_audio` to little-endian mono PCM16 chunks: 24 kHz for OpenAI, 16 or 24 kHz for Gemini Live. Send `Commit` when the speaker finishes the turn and then call `create_response`. Stream output events when you need to render audio or transcripts. Call `handle.close()` on session exit and keep polling until you get the terminal result. With `stream-protocol`, render `owlagent.desktop.overlay` updates through [AG-UI](./stream-and-display).
 
 Use `normalized_1000` coordinates for Live Control. `observation_id: "live"` selects the confirmed native frame captured for that response. If input cleanup becomes uncertain, the session pauses new input. Confirm the original operation and release held inputs, then call `reconcile_input()` and `resume_control()` on the `DesktopController`. Wait for a new delivered native frame in that control epoch, or request a fresh `computer_observe`. If the original execution owner is gone, end the session and establish a new authorized share.
 
-Use `OpenAiRealtime` for OpenAI or bind `GoogleRealtime` with scoped credentials for Gemini Live (Google AI or Vertex AI). Both implement `RealtimeModel`, so the same session driver works with either. Commit input and admit each new response explicitly. `ResultDelivery::Unconfirmed` means Gemini Live sent a result without a provider acknowledgment; a reconnect does not resend that uncertain result. Bound resumption and truncation with `ReconnectPolicy` and `RealtimeTruncation` when configuring a direct `RealtimeSession`.
+Gemini Live (Google AI or Vertex AI) reports `ResultDelivery::Unconfirmed` after sending a result without provider acknowledgment. Reconnect does not resend uncertain results or pending inputs. Check the close evidence before deciding what to ask the user to repeat.
+
+### Which capabilities can run live?
+
+Use instructions without an explicit role and authorized direct function tools. Keep the declaration stable across turns. The Harness accepts `EnvironmentContext` blocks and derives the alias outline from authorized mounts. Other `ContextBlock` kinds, including `RuntimeContextCapability` and working-state reminders, are incompatible. Leave provider-native tools and between-turn driver actions off.
+
+Both routes accept `ModelSettingsPatch::max_output_tokens` within the profile ceiling (1–4096 on OpenAI). Gemini Live also accepts `temperature` from 0 through 2. OpenAI Realtime GA and unary requests reject `temperature`. Other explicit request settings, including `tool_choice`, `parallel_tools` and `reasoning`, are unsupported on the live path.
 
 ## Offer a desktop callback to CodeAct
 

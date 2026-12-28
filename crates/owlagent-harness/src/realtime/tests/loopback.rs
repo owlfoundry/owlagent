@@ -12,9 +12,10 @@ use owlagent_core::{
     Content, EffectDisposition, ErrorKind, ModelUsageSource, ProviderOrigin, SafeFailure,
 };
 use owlagent_model::{
-    CancellationToken, ModelCapabilities, ModelProfile, ModelRoute, NewGenerationReason, Support,
+    CancellationToken, ModelBinding, ModelCapabilities, ModelProfile, ModelRoute,
+    NewGenerationReason, Support,
     adapters::{EndpointPolicy, StaticApiKey, TransportLimits, openai::realtime::OpenAiRealtime},
-    realtime::{RealtimeConfig, RealtimeModel, RealtimeSession},
+    realtime::ReconnectPolicy,
     testing::{ScriptedModel, Step},
 };
 use serde_json::{Value, json};
@@ -39,9 +40,8 @@ use crate::{
         LiveSession, OverlayItem, OverlayUpdate, Point,
     },
     run::{
-        AgentContext, AttemptFacts, ContextContribution, InstructionBlock, ModelRequestFacts,
-        ModelResponseFacts, RunBindings, RunDisposition, RunEvent, RunIdentity, RunInput,
-        RunResult, RunUse,
+        ContextContribution, InstructionBlock, RunBindings, RunDisposition, RunEvent, RunIdentity,
+        RunInput, RunResult, RunUse,
     },
     testing::{TestExecution, TestHost},
     tools::{
@@ -85,14 +85,20 @@ fn live_script(
     TestHost,
     CancellationToken,
     LiveSession<String>,
-    Arc<ScriptedModel>,
+    Option<Arc<ScriptedModel>>,
 ) {
     let (model, profile) = realtime_model(listener);
     let execution = Arc::new(TestExecution::default());
-    let script = Arc::new(ScriptedModel::from_steps(review_steps).with_profile(profile));
-    let host = TestHost::new(script.clone())
-        .with_local_network()
-        .with_execution(execution.clone(), true);
+    let script = (!review_steps.is_empty())
+        .then(|| Arc::new(ScriptedModel::from_steps(review_steps).with_profile(profile)));
+    let bound = model.clone();
+    let host = if let Some(script) = &script {
+        TestHost::new(script.clone())
+    } else {
+        TestHost::from_binding(move || ModelBinding::from_realtime(bound.clone()))
+    }
+    .with_local_network()
+    .with_execution(execution.clone(), true);
     let agent = configure(
         AgentBuilder::new("realtime-loopback")
             .default_dependencies(|| ())
@@ -109,41 +115,13 @@ fn live_script(
     let session = agent
         .live(RunInput::keyed_text("loopback", "input", "begin"), model)
         .desktop(desktop)
+        // These fixtures accept a single socket; peer loss should settle the session.
+        .reconnect(ReconnectPolicy { max_per_drop: 0, ..Default::default() })
         .host(bind(bindings, execution));
     (host, cancellation, session, script)
 }
 
-// These fixtures accept one socket. Peer loss must settle this session, not retry a
-// listener that is no longer accepting connections. Adapter tests own reconnect behavior.
-struct SingleConnection(OpenAiRealtime);
-
-impl RealtimeModel for SingleConnection {
-    fn profile(&self) -> &ModelProfile {
-        self.0.profile()
-    }
-    fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
-        self.0.private_network_access()
-    }
-    fn permits_egress(&self, hosts: &[&str]) -> bool {
-        RealtimeModel::permits_egress(&self.0, hosts)
-    }
-    fn connect(
-        &self,
-        mut config: RealtimeConfig,
-        admission: Arc<dyn owlagent_model::GenerationAdmission>,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'_, Result<RealtimeSession, SafeFailure>> {
-        config.reconnect.max_per_drop = 0;
-        RealtimeModel::connect(&self.0, config, admission, cancel)
-    }
-}
-
-fn realtime_model(listener: &TcpListener) -> (Arc<dyn RealtimeModel>, ModelProfile) {
-    let (model, profile) = reconnecting_model(listener);
-    (Arc::new(SingleConnection(model)), profile)
-}
-
-fn reconnecting_model(listener: &TcpListener) -> (OpenAiRealtime, ModelProfile) {
+fn realtime_model(listener: &TcpListener) -> (Arc<OpenAiRealtime>, ModelProfile) {
     let profile = ModelProfile {
         route: ModelRoute {
             model_id: "live-fixture".into(),
@@ -183,17 +161,16 @@ fn reconnecting_model(listener: &TcpListener) -> (OpenAiRealtime, ModelProfile) 
         Arc::new(StaticApiKey::new("fixture-key").unwrap()),
     )
     .unwrap();
-    (model, profile)
+    (Arc::new(model), profile)
 }
 
 #[tokio::test]
 async fn live_requires_declared_dependencies_before_connecting() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let (model, profile) = realtime_model(&listener);
-    let host = TestHost::new(Arc::new(
-        ScriptedModel::from_steps([]).with_profile(profile),
-    ))
-    .with_local_network();
+    let (model, _) = realtime_model(&listener);
+    let bound = model.clone();
+    let host = TestHost::from_binding(move || ModelBinding::from_realtime(bound.clone()))
+        .with_local_network();
     let agent = AgentBuilder::new("typed-live")
         .deps::<u8>()
         .output(OutputContract::text())
@@ -362,14 +339,15 @@ async fn reconnect_does_not_deliver_remaining_results_from_the_old_socket() {
     timeout(LIMIT, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let invoked = Arc::new(AtomicUsize::new(0));
-        let (model, profile) = reconnecting_model(&listener);
-        let host = TestHost::new(Arc::new(ScriptedModel::from_steps([]).with_profile(profile)))
+        let (model, _) = realtime_model(&listener);
+        let bound = model.clone();
+        let host = TestHost::from_binding(move || ModelBinding::from_realtime(bound.clone()))
             .with_local_network()
             .with_execution(Arc::new(TestExecution::default()), true);
         let agent = AgentBuilder::new("live-batch-reconnect")
             .output(OutputContract::text()).unpriced()
             .tool(write_tool(invoked.clone())).build().unwrap();
-        let mut session = agent.live(RunInput::keyed_text("loopback", "input", "begin"), Arc::new(model))
+        let mut session = agent.live(RunInput::keyed_text("loopback", "input", "begin"), model)
             .desktop(LiveDesktopConfig::new(DesktopMode::Control)).host(host.bindings().0);
         let handle = session.handle();
         let desktop = handle.desktop().unwrap();
@@ -479,7 +457,7 @@ impl NativeSession {
         configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
         bind: impl FnOnce(RunBindings<'static>, Arc<TestExecution>) -> RunBindings<'static>,
         review_steps: Vec<Vec<Step>>,
-    ) -> (Self, Arc<ScriptedModel>) {
+    ) -> (Self, Option<Arc<ScriptedModel>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let NativeFixture {
             provider,
@@ -1249,7 +1227,7 @@ async fn accessibility_review_redacts_exact_operands_and_readback_requires_curre
             .iter()
             .all(|arguments| arguments["request"]["value"] == private)
     );
-    assert_review_operands(&script, private);
+    assert_review_operands(&script.unwrap(), private);
     assert_eq!(
         live.close().await.outcome.disposition(),
         &RunDisposition::Completed
@@ -1464,47 +1442,25 @@ impl crate::capability::BoundCapability for RoundHooks {
         match fact {
             crate::capability::RunFact::StepStarted(_) => self.record("step enter"),
             crate::capability::RunFact::StepFinished(_) => self.record("step exit"),
+            crate::capability::RunFact::AttemptStarted(_) => self.record("attempt enter"),
+            crate::capability::RunFact::AttemptFinished(_) => self.record("attempt exit"),
+            crate::capability::RunFact::ModelRequest(_) => self.record("request"),
+            crate::capability::RunFact::ModelResponse(_) => {
+                let recorded = self.record("response");
+                Box::pin(async move {
+                    recorded.await?;
+                    if self.reject_response {
+                        return Err(failure(
+                            ErrorKind::CapabilityOrLifecycle,
+                            "fixture_response_denied",
+                            "Fixture veto.",
+                        ));
+                    }
+                    Ok(())
+                })
+            }
             _ => Box::pin(async { Ok(()) }),
         }
-    }
-    fn on_attempt_enter<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a AttemptFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.record("attempt enter")
-    }
-    fn on_attempt_exit<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a AttemptFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.record("attempt exit")
-    }
-    fn on_model_request<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a ModelRequestFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        self.record("request")
-    }
-    fn on_model_response<'a>(
-        &'a self,
-        _: AgentContext<'a>,
-        _: &'a ModelResponseFacts,
-    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
-        let recorded = self.record("response");
-        Box::pin(async move {
-            recorded.await?;
-            if self.reject_response {
-                return Err(failure(
-                    ErrorKind::CapabilityOrLifecycle,
-                    "fixture_response_denied",
-                    "Fixture veto.",
-                ));
-            }
-            Ok(())
-        })
     }
 }
 impl crate::tools::BoundToolset for RoundHooks {

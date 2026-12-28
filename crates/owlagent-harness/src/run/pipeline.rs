@@ -715,9 +715,12 @@ impl RunDriver {
         if response_bytes.is_none_or(|bytes| bytes > 4096) {
             return Ok(None);
         }
-        let candidate = output::candidate(&requirement, &candidate.parts)
-            .ok()
-            .flatten();
+        let draft = output::draft(
+            &requirement,
+            &candidate.parts,
+            candidate.invalid_structured_output,
+        );
+        let candidate = output::candidate(&requirement, draft).ok().flatten();
         let Some(crate::composition::OutputCandidate::Json(value)) = candidate else {
             return Ok(None);
         };

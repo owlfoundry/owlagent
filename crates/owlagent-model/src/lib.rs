@@ -26,7 +26,7 @@ pub use interface::{
     StreamMetadata, Transport, establish,
 };
 mod binding;
-pub use binding::{EgressPolicy, ModelBinding};
+pub use binding::{EgressPolicy, ModelAdapter, ModelBinding};
 
 pub use profile::{
     ModelCapabilities, ModelProfile, ModelProfileOverride, ModelRoute, ModelSelector, Provider,

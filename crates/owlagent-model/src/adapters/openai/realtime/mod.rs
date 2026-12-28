@@ -52,12 +52,14 @@ impl OpenAiRealtime {
 
     #[must_use]
     pub fn private_network_access(&self) -> owlagent_core::PrivateNetworkAccess {
-        self.endpoint.private_network_access
+        self.endpoint
+            .effective_private_network_access(self.auth.as_ref())
     }
 
     /// Verify the actual fixed destination, including its port. A proxy needs a separate policy.
     pub fn permits_egress<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) -> bool {
-        !self.endpoint.via_proxy()
+        self.auth.is_network_free()
+            && !self.endpoint.via_proxy()
             && hosts.into_iter().any(|host| {
                 super::super::endpoint::host_ceiling(host, self.endpoint.target.parsed_url())
             })
@@ -113,6 +115,10 @@ impl OpenAiRealtime {
     ) -> Result<RealtimeSession, SafeFailure> {
         let caps = &self.profile.capabilities;
         if config.thread.as_str().is_empty()
+            || config.temperature.is_some()
+            || config
+                .max_output_tokens
+                .is_some_and(|tokens| !(1..=4096).contains(&tokens))
             || config.input_audio.is_some_and(|format| {
                 format
                     != RealtimeAudioFormat::Pcm16Mono {

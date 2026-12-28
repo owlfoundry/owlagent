@@ -131,7 +131,7 @@ async fn vertex_manual_turn_fences_writes_and_reports_unconfirmed_multimodal_res
         );
         assert_eq!(
             setup["setup"]["generationConfig"],
-            json!({"responseModalities":["AUDIO"],"thinkingConfig":{"thinkingBudget":128}})
+            json!({"responseModalities":["AUDIO"],"thinkingConfig":{"thinkingBudget":128},"maxOutputTokens":100})
         );
         assert_eq!(
             setup["setup"]["tools"][0]["functionDeclarations"][0]["behavior"],
@@ -425,6 +425,18 @@ async fn proactive_gla_resumes_by_handle_and_repairs_lost_call_inside_original_a
     server.await.unwrap();
 }
 
+async fn expect_text_turn(peer: &mut Peer, expected: &str) {
+    assert_eq!(
+        receive(peer).await,
+        json!({"realtimeInput":{"activityStart":{}}})
+    );
+    assert_eq!(receive(peer).await["realtimeInput"]["text"], expected);
+    assert_eq!(
+        receive(peer).await,
+        json!({"realtimeInput":{"activityEnd":{}}})
+    );
+}
+
 #[tokio::test]
 async fn stale_live_handle_uses_confirmed_seed_and_preserves_uncertain_input() {
     let listener = listen().await;
@@ -440,18 +452,7 @@ async fn stale_live_handle_uses_confirmed_seed_and_preserves_uncertain_input() {
             json!({"sessionResumptionUpdate":{"resumable":true,"newHandle":"stale"}}),
         )
         .await;
-        assert_eq!(
-            receive(&mut old).await,
-            json!({"realtimeInput":{"activityStart":{}}})
-        );
-        assert_eq!(
-            receive(&mut old).await["realtimeInput"]["text"],
-            "uncertain input"
-        );
-        assert_eq!(
-            receive(&mut old).await,
-            json!({"realtimeInput":{"activityEnd":{}}})
-        );
+        expect_text_turn(&mut old, "uncertain input").await;
         drop(old);
 
         let mut new = accept(&listener, path, "x-goog-api-key").await;
@@ -461,19 +462,22 @@ async fn stale_live_handle_uses_confirmed_seed_and_preserves_uncertain_input() {
         );
         emit(&mut new, json!({"setupComplete":{}})).await;
         assert_eq!(receive(&mut new).await, seed);
-        assert_eq!(
-            receive(&mut new).await,
-            json!({"realtimeInput":{"activityStart":{}}})
-        );
-        assert_eq!(
-            receive(&mut new).await["realtimeInput"]["text"],
-            "next input"
-        );
-        assert_eq!(
-            receive(&mut new).await,
-            json!({"realtimeInput":{"activityEnd":{}}})
-        );
+        expect_text_turn(&mut new, "next input").await;
         emit(&mut new, json!({"serverContent":{"turnComplete":true}})).await;
+        emit(
+            &mut new,
+            json!({"sessionResumptionUpdate":{"resumable":true,"newHandle":"fresh"}}),
+        )
+        .await;
+        for _ in 0..2 {
+            emit(&mut new, json!({"goAway":{"timeLeft":"1s"}})).await;
+            new = accept(&listener, path, "x-goog-api-key").await;
+            assert_eq!(
+                receive(&mut new).await["setup"]["sessionResumption"]["handle"],
+                "fresh"
+            );
+            emit(&mut new, json!({"setupComplete":{}})).await;
+        }
         assert!(next_text(&mut new).await.is_none());
     });
     let mut config = tools_config();
@@ -518,6 +522,14 @@ async fn stale_live_handle_uses_confirmed_seed_and_preserves_uncertain_input() {
         super::outcome(&mut session).await.end,
         ResponseEnd::Completed
     );
+    for _ in 0..2 {
+        assert!(matches!(
+            event(&mut session).await,
+            RealtimeEvent::Reconnected {
+                state_restored: true
+            }
+        ));
+    }
     assert_eq!(admission.calls(), 2);
     assert_eq!(session.close().await.unresolved_inputs, [receipt]);
     server.await.unwrap();
@@ -579,4 +591,74 @@ async fn flushed_desktop_frames_advance_delivery_and_allow_confirmed_rotation() 
     ));
     assert_eq!(session.close().await.unresolved_inputs, []);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_manual_turn_retains_all_receipts_and_never_finishes_twice() {
+    // activityStart, first text, activityEnd (after both texts).
+    for failed in [0, 1, 3] {
+        let listener = listen().await;
+        let (model, profile) = bound(&listener, "google-gla", GoogleRealtimeOptions::default());
+        let server = tokio::spawn(async move {
+            let path =
+                "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+            let mut old = accept(&listener, path, "x-goog-api-key").await;
+            receive(&mut old).await;
+            emit(&mut old, json!({"setupComplete":{}})).await;
+            for _ in 0..failed {
+                receive(&mut old).await;
+            }
+            let mut new = accept(&listener, path, "x-goog-api-key").await;
+            receive(&mut new).await;
+            emit(&mut new, json!({"setupComplete":{}})).await;
+            assert!(receive(&mut new).await["realtimeInput"]["activityStart"].is_object());
+            assert_eq!(receive(&mut new).await["realtimeInput"]["text"], "next");
+            assert!(receive(&mut new).await["realtimeInput"]["activityEnd"].is_object());
+            emit(&mut new, json!({"serverContent":{"turnComplete":true}, "usageMetadata":{"promptTokenCount":1,"responseTokenCount":2,"totalTokenCount":3}})).await;
+            assert!(next_text(&mut new).await.is_none());
+        });
+        let admission = Arc::new(Admission::default());
+        let mut session = model
+            .fail_turn_write(failed)
+            .connect(tools_config(), admission.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        let handle = session.handle();
+        let a = handle.send(RealtimeInput::Text("a".into())).await.unwrap();
+        let b = handle.send(RealtimeInput::Text("b".into())).await.unwrap();
+        let error = handle
+            .create_response(binding(&profile, 1), GenerationLimits::default())
+            .await
+            .unwrap_err();
+        let evidence = error.evidence.unwrap();
+        assert_eq!(evidence.binding.response, binding(&profile, 1).response);
+        assert!(matches!(
+            event(&mut session).await,
+            RealtimeEvent::Reconnected {
+                state_restored: false
+            }
+        ));
+        handle
+            .send(RealtimeInput::Text("next".into()))
+            .await
+            .unwrap();
+        handle
+            .create_response(binding(&profile, 2), GenerationLimits::default())
+            .await
+            .unwrap();
+        let outcome = super::outcome(&mut session).await;
+        assert_eq!(
+            outcome.evidence.binding.response,
+            binding(&profile, 2).response
+        );
+        assert_eq!(outcome.end, ResponseEnd::Completed);
+        let close = session.close().await;
+        assert_eq!(close.unresolved_inputs, [a, b]);
+        assert_eq!(
+            close.unresolved_generation.as_deref(),
+            Some(evidence.as_ref())
+        );
+        assert_eq!(admission.calls(), 2);
+        server.await.unwrap();
+    }
 }

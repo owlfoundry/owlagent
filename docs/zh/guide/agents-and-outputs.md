@@ -52,7 +52,7 @@ async fn report(model: ModelBinding<'_>, repo: String)
 | `.output_json_public::<Report>()`       | `Report` | 整个序列化结果，需实现 `Serialize` |
 | `.output_json_with_view::<Report>(...)` | `Report` | 闭包挑选的字段                     |
 
-JSON 模式用 `JsonSchema` 和 `Deserialize` 校验并解码最终值。默认重试次数为零。设为 `max_output_retries(1)` 后，遇到可修正的校验错误，模型可在运行预算内再尝试一次。修正失败时，记录终态和用量。
+JSON 模式用 `JsonSchema` 和 `Deserialize` 校验并解码最终值。JSON Schema 输出默认允许两次修正。用 `max_output_retries(0)` 可关闭重试。文本和输出工具默认不重试。校验提示会指出 Schema 中的位置和约束类型，不会回显被拒绝的值。设为 `max_output_retries(1)` 后，遇到可修正的校验错误，模型可在运行预算内再尝试一次。修正失败时，记录终态和用量。
 
 ::: tip 公开视图
 公开视图决定向调用方展示哪些最终 JSON 字段。历史、工具结果和流式文本分别按受众策略筛选。

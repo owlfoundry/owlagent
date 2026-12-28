@@ -532,6 +532,8 @@ alone nor a transient delivery advances a cut through a partially consumed conve
 
 ### Restore and reconnect
 
+`DisplayFold::from_snapshot` constructs a fold from a flat cut. `SealedDisplayPage::verify`
+checks a single page's ordinal range, digest and content manifest independently of the journal.
 Validate the entire snapshot and continuation together before publication. Check supported
 version or explicit migration, exact Thread, Run and producer, current audience and policy,
 watermark, unique IDs, ordinal continuity, ownership and references, valid open and closed sets,

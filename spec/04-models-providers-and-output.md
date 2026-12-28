@@ -155,7 +155,9 @@ An explicitly disabled request overrides route defaults. The configured profile 
 breakpoints at four, selected from the last loaded tool, the static system tail, the latest message
 tail and the previous user-side tail when at least 18 top-level blocks separate them. A message
 tail skips blocks annotated `owlagent.cache_ephemeral = true`; if the latest user turn has no
-stable block, use the preceding stable block. Dynamic instructions do not anchor cache writes.
+stable block, use the preceding stable block. The Harness marks `RuntimeState` request-context
+continuations ephemeral, including time, usage and working-state reminders. Stable context stays
+eligible. Dynamic instructions do not anchor cache writes.
 Selected TTLs
 are nonincreasing in provider evaluation order. OpenAI cache retention is independent of the cache
 key and requires support for the exact requested value. An explicit key takes precedence.
@@ -450,6 +452,9 @@ Tokens, account secrets, and raw authentication responses stay out of history, d
 `owlagent_model::realtime` defines `RealtimeModel`, session handles and events for text, audio
 and supported media. `OpenAiRealtime` and `GoogleRealtime` implement it on their bound routes.
 A profile must declare duplex separately from ordinary streaming WebSocket support.
+`ModelBinding::from_realtime` binds the exact duplex adapter, including its endpoint and
+credential source. A different instance with the same profile cannot replace it. This binding
+cannot serve unary requests. Network ceilings apply to both the endpoint and credential refresh.
 
 | Transition              | Required evidence and behavior                                                   |
 | ----------------------- | -------------------------------------------------------------------------------- |
@@ -470,8 +475,11 @@ catalog; arbitrary retrieved context does not become instructions.
 Live enters the same Run wrapper as ordinary generation. Step and request wrappers prepare
 the socket declaration, projected history and initial input. Reject incompatible settings,
 native tools and declared between-turn actions before opening the socket. The Host selects
-input audio, transcription, truncation and reconnect policy before polling the session.
+input audio, transcription, truncation and reconnect policy on the builder before binding the session.
 
+Gemini Live tracks the full pending input batch before the first activity write. A failed
+`create_response` retains unconfirmed receipts for close without replay or a later `ResponseDone`.
+Commit confirmed manual input once, before the first tool batch or the final answer of its turn.
 `FunctionBatchReady` closes a batch of calls inside an active turn. The Harness settles each
 batch in its own canonical response namespace, without new admission or duplicate usage.
 Cancellation revokes each pending call before dispatch or result delivery. `ResponseDone`
@@ -491,6 +499,8 @@ session can seed text without generation. A lost call is cancelled. An interrupt
 can reconcile a restored exchange only when the handle covers the call and the original admission
 still owns the write. Reconnect never replays an uncertain tool result. `Reconnected.state_restored`
 reports whether provider conversation state was recovered; a text seed alone is not restoration.
+Only inputs in flight at that disconnect affect restoration. Older unresolved receipts remain in
+the close report.
 Without a current handle, a Host-authorized compact prefix and its later confirmed turns form a
 bounded text seed. The SDK transport reset hook fences desktop state before a replacement
 socket can accept actions.
@@ -504,7 +514,9 @@ A typed registration or a declarative schema supplies the value contract, decode
 The text convenience selects text explicitly. Reject conflicting or missing declarations at build.
 A per-Run override cannot replace the contract during recovery or continuation.
 `wrap_output` receives an `OutputDraft` with the candidate text, JSON or named output arguments.
-The terminal validator decodes the transformed candidate. `OutputIssue::Correct` uses the same
+Prompted JSON and malformed native JSON arrive as raw text. A wrapper can replace that text or
+supply a JSON value and clear `invalid_structured_output` after repair. The terminal validator
+checks the flag, rejects ambiguous documents and decodes the transformed candidate. `OutputIssue::Correct` uses the same
 correction budget as contract validation, including a rejection after the continuation returns.
 
 | Mode         | Provider-facing representation             | Local acceptance                                  |
@@ -534,7 +546,8 @@ incremental text for the same logical answer.
 
 Run synchronous or asynchronous typed validators inside the loop before terminal selection.
 `OutputIssue::Correct` supplies a structured category and a safe retry prompt within the correction
-limit. Only an explicit `Correction::model_safe` hint discloses business guidance. Decoder messages,
+limit. A typed JSON schema mismatch can identify the schema pointer and constraint keyword,
+never the instance path or value. Only an explicit `Correction::model_safe` hint discloses business guidance. Decoder messages,
 validator diagnostics and rejected values stay out of the prompt. `OutputIssue::Fatal` stops the
 Run. A completed `invalid_structured_output` follows the correction path, never transport recovery.
 
@@ -582,6 +595,8 @@ output retry. Only genuinely outstanding work remains pending in the display pro
 
 ### Correction limits
 
+The default is two corrections for JSON schema contracts and zero for text or output tools.
+An explicit `max_output_retries` overrides the default, including zero.
 A configured output retry limit counts replacement requests for rejected business candidates
 within one logical Run, once per rejected response regardless of validator count. A function
 correction consumes one allowance per corrected invocation against the actual target's Run limit.

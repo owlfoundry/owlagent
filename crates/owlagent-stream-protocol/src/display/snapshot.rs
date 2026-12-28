@@ -164,12 +164,16 @@ impl DisplayFold {
                 "cannot replace this fold with a different projection or Run",
             ));
         }
-        let replacement = Self::restore(snapshot, expected)?;
+        let replacement = Self::from_snapshot(snapshot, expected)?;
         *self = replacement;
         Ok(())
     }
 
-    pub(super) fn restore(
+    /// Construct a fold from a validated flat cut at the expected journal watermark.
+    ///
+    /// # Errors
+    /// Rejects inconsistent continuations, mismatched identity or unavailable required content.
+    pub fn from_snapshot(
         snapshot: DisplaySnapshot,
         expected: ResumeExpected<'_>,
     ) -> Result<Self, DisplayError> {
