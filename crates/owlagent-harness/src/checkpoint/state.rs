@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use owlagent_core::{
     BlobRef, BytesValue, CallSlotKind, CanonicalHistory, Content, CutId, ErrorKind,
     FrontierEvidence, HistoryFrontier, InputKey, LineageId, Message, ModelCallId, ModelResponse,
-    OperationId, RequestPart, ResponseId, RunId, SafeFailure, validate_history,
+    RequestPart, ResponseId, RunId, SafeFailure, validate_history,
 };
 use owlagent_model::ModelProfile;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -120,7 +120,7 @@ pub(crate) struct PendingNativeResponse {
 
 /// Portable state at a producer frontier. Only detached data belongs here.
 #[derive(Clone, Eq, PartialEq, Deserialize)]
-#[serde(try_from = "HarnessStateFields")]
+#[serde(from = "HarnessStateFields")]
 pub struct HarnessState {
     pub history: CanonicalHistory,
     pub retired: Vec<ResponseId>,
@@ -263,14 +263,7 @@ struct HarnessStateFields {
     unresolved_primary: Option<Box<owlagent_model::GenerationEvidence>>,
     pending_native: Option<Box<PendingNativeResponse>>,
     last_response_at: Option<(ResponseId, time::OffsetDateTime)>,
-    #[serde(default, deserialize_with = "present_execution")]
-    execution: Option<ExecutionState>,
-    #[serde(
-        rename = "obligations",
-        default,
-        deserialize_with = "legacy_obligations"
-    )]
-    legacy_obligations: Option<()>,
+    execution: ExecutionState,
     environments: BTreeMap<String, PortableState>,
     children: Vec<PortableState>,
     companions: Vec<BlobRef>,
@@ -278,16 +271,9 @@ struct HarnessStateFields {
     extensions: BTreeMap<String, Value>,
 }
 
-impl TryFrom<HarnessStateFields> for HarnessState {
-    type Error = &'static str;
-
-    fn try_from(fields: HarnessStateFields) -> Result<Self, Self::Error> {
-        let execution = match (fields.execution, fields.legacy_obligations) {
-            (Some(execution), _) => execution,
-            (None, Some(())) => ExecutionState::default(),
-            (None, None) => return Err("missing checkpoint execution state"),
-        };
-        Ok(Self {
+impl From<HarnessStateFields> for HarnessState {
+    fn from(fields: HarnessStateFields) -> Self {
+        Self {
             history: fields.history,
             retired: fields.retired,
             capabilities: fields.capabilities,
@@ -309,12 +295,12 @@ impl TryFrom<HarnessStateFields> for HarnessState {
             unresolved_primary: fields.unresolved_primary,
             pending_native: fields.pending_native,
             last_response_at: fields.last_response_at,
+            execution: fields.execution,
             environments: fields.environments,
             children: fields.children,
             companions: fields.companions,
             extensions: fields.extensions,
-            execution,
-        })
+        }
     }
 }
 
@@ -757,22 +743,6 @@ impl<'de> Deserialize<'de> for Format {
             1 => Ok(Self),
             _ => Err(de::Error::custom("unsupported checkpoint schema version")),
         }
-    }
-}
-
-fn present_execution<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<ExecutionState>, D::Error> {
-    ExecutionState::deserialize(deserializer).map(Some)
-}
-
-fn legacy_obligations<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<()>, D::Error> {
-    if Vec::<OperationId>::deserialize(deserializer)?.is_empty() {
-        Ok(Some(()))
-    } else {
-        Err(de::Error::custom(
-            "legacy obligations are missing execution correlation",
-        ))
     }
 }
 

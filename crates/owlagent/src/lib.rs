@@ -53,7 +53,7 @@ pub use owlagent_harness::{
     },
 };
 
-// Capability 2.0, including its SDK-defined opt-in policies.
+// Capabilities, hooks, and SDK-defined opt-in policies.
 pub use owlagent_harness::capability::{
     ApprovedCall, ArgumentsDraft, AttemptProjection, Binding, BoundCapability, Call, Capability,
     CapabilityId, CapabilityMessage, CapabilityRequirements, CapabilitySink, CapabilityState,

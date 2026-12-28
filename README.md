@@ -57,7 +57,7 @@ Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies 
 
 ## Why OwlAgent
 
-- **Compose behavior with Capability 2.0.** Build one typed `Agent` with opt-in [Core Capabilities](https://owlagent-docs.owlfoundry.org/guide/capabilities), custom hooks, and tool layers. Bind a principal, model and scoped tools for each Run.
+- **Compose behavior with Capabilities.** Build one typed `Agent` with opt-in [Core Capabilities](https://owlagent-docs.owlfoundry.org/guide/capabilities), custom hooks, and tool layers. Bind a principal, model and scoped tools for each Run.
 - **Keep recovery in your application.** Commit checkpoints in your storage transaction, use SHA-256 content-addressed state blobs locally, and bind a separate model for background compaction. `LocalToolExecutionRuntime` owns transferable tools across foreground release.
 - **Choose where work runs.** Address local files or remote environments by alias. Envd reverse WebSockets apply outbound backpressure. Bind an authorized browser or desktop separately and use OpenAI Realtime or Gemini Live for duplex interaction.
 - **Serve a separate view for each audience.** Filter AG-UI events and restore a display from sealed snapshot pages and its journal without calling the model again.

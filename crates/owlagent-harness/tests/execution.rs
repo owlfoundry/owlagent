@@ -1164,7 +1164,7 @@ async fn an_uncooperative_foreground_send_preserves_unknown_even_after_local_cle
 }
 
 #[tokio::test]
-async fn checkpoint_parser_accepts_empty_legacy_obligations_and_rejects_orphan_operations() {
+async fn checkpoint_parser_requires_execution_and_rejects_obligations_fields() {
     let (agent, host, _) = fixture(false);
     let result = agent
         .run(input("input"))
@@ -1172,15 +1172,28 @@ async fn checkpoint_parser_accepts_empty_legacy_obligations_and_rejects_orphan_o
         .await
         .unwrap();
     let cut = result.checkpoint.latest_candidate().unwrap();
-    let mut value = serde_json::to_value(cut.state()).unwrap();
-    let wire = value.as_object_mut().unwrap();
-    wire.remove("execution");
-    wire.insert("obligations".into(), json!([]));
-    let restored: owlagent_harness::checkpoint::HarnessState =
-        serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(restored.execution.entries, []);
-    value["obligations"] = json!(["orphan"]);
-    assert!(serde_json::from_value::<owlagent_harness::checkpoint::HarnessState>(value).is_err());
+    let mut state_value = serde_json::to_value(cut.state()).unwrap();
+    state_value.as_object_mut().unwrap().remove("execution");
+    assert!(
+        serde_json::from_value::<owlagent_harness::checkpoint::HarnessState>(state_value.clone())
+            .is_err()
+    );
+    for obligations in [json!([]), json!(["orphan"])] {
+        let mut with_obligations = state_value.clone();
+        with_obligations["obligations"] = obligations;
+        assert!(
+            serde_json::from_value::<owlagent_harness::checkpoint::HarnessState>(with_obligations)
+                .is_err()
+        );
+    }
+    let mut candidate_value = serde_json::to_value(&*cut).unwrap();
+    candidate_value["obligations"] = json!([]);
+    assert!(
+        serde_json::from_value::<owlagent_harness::checkpoint::CheckpointCandidate>(
+            candidate_value
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -45,7 +45,7 @@ async fn repeat(binding: ModelBinding<'_>) -> Result<(), Box<dyn std::error::Err
 
 Each embedded run starts with a fresh identity and history. An application Host can supply its own bindings and use [`agent.resume(request).host(bindings)`](./host-runs) to continue from committed history. Text output and disabled pricing are the defaults; opt in to pricing with `.pricing(...)`.
 
-[Capability 2.0](./capabilities) binds per-Run hooks and services. The driver freezes each step's request and tool surface after the contributions are applied. The Host can attach a [local execution owner](./tools-and-connectors#own-long-running-tool-work) and an independent [background summarizer](./compaction) to the same definition.
+[Capabilities](./capabilities) bind per-Run hooks and services. The driver freezes each step's request and tool surface after the contributions are applied. The Host can attach a [local execution owner](./tools-and-connectors#own-long-running-tool-work) and an independent [background summarizer](./compaction) to the same definition.
 
 ## Life of a run
 
