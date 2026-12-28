@@ -173,14 +173,15 @@ Reply to an inbound Ping with its payload in a Pong. The newest pending Pong tak
 over every queued EIP frame and is flushed before selecting another control or binary frame.
 An in-progress frame remains atomic.
 
-The Host sends an eight-byte sequence Ping after each batch of at least 64 KiB of outbound
-binary frames. At the outstanding-Ping window limit, the writer pauses new binary frames;
-Pong, cancellation, keepalive, and other control frames remain eligible. A matching Pong
-acknowledges its Ping and all older ones on the same carrier. Only Pings sent with no older
-Ping outstanding supply samples for the 10-second minimum RTT baseline. When the window is
-full and the latest matching Pong's RTT exceeds the baseline by less than 20 ms, grow by one
-batch. When the difference exceeds 35 ms, halve the window. The window starts at two batches
-and stays between one and sixteen. Close the carrier if the oldest outstanding Ping remains
+The Host sends an eight-byte sequence Ping after each batch of at least 64 KiB of outbound binary
+frames, or earlier when the next frame cannot fit. The writer budgets outstanding binary bytes in
+64 KiB units; a frame larger than the current window can go only by itself. Pong, cancellation,
+keepalive, and other control frames remain eligible when binary sends pause. A matching Pong
+acknowledges its Ping and all older ones on the same carrier. Any matching Pong can seed or lower
+the minimum RTT. Only a Ping sent without older Pings outstanding can raise the baseline after
+10 seconds. When the window is full and the latest matching Pong's RTT exceeds the baseline by
+less than 20 ms, grow by one batch. When the difference exceeds 35 ms, halve the window. The
+window starts at two batches and stays between one and sixteen. Close the carrier if the oldest outstanding Ping remains
 unacknowledged for 20 seconds after its flush completes. This carrier-level window applies only
 to WebSocket; EIPD transfer credit still applies independently.
 

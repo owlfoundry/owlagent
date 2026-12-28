@@ -59,14 +59,27 @@ async fn pong(socket: &mut Socket, nonce: Bytes) {
     socket.get_mut().allow_pong = false;
 }
 
-async fn batch(socket: &mut Socket, sequence: u64) -> Bytes {
+fn chunk_end(selectors: &Selectors, batches: u64) -> u64 {
+    // The outbound Attach occupies header bytes in the first Ping's batch.
+    batches * (BATCH - selectors.overhead()) as u64
+        - if batches > 0 {
+            selectors.overhead() as u64
+        } else {
+            0
+        }
+}
+
+async fn batch(socket: &mut Socket, sequence: u64, selectors: &Selectors) -> Bytes {
     let Message::Binary(body) = socket.next().await.unwrap().unwrap() else {
         panic!("expected an outbound EIPD chunk");
     };
     let frame = Frame::decode(&body, FRAME_LIMIT).unwrap();
     assert_eq!(frame.kind, Kind::Chunk);
-    assert_eq!(frame.offset, (sequence - 1) * BATCH as u64);
-    assert_eq!(frame.payload.len(), BATCH);
+    assert_eq!(frame.offset, chunk_end(selectors, sequence - 1));
+    assert_eq!(
+        frame.offset + frame.payload.len() as u64,
+        chunk_end(selectors, sequence)
+    );
     let Message::Ping(nonce) = socket.next().await.unwrap().unwrap() else {
         panic!("expected a Ping after a complete batch");
     };
@@ -79,7 +92,7 @@ async fn credit(socket: &mut Socket, selectors: &Selectors, batches: u64) {
         selectors: selectors.clone(),
         kind: Kind::Credit,
         reset: None,
-        offset: batches * BATCH as u64,
+        offset: chunk_end(selectors, batches),
         payload: Bytes::new(),
     };
     socket
@@ -145,8 +158,8 @@ async fn websocket_window_pipelines_and_preserves_control_progress_until_pong_ti
     let watchdog = tokio::task::spawn_blocking(move || wait.recv_timeout(DEADLINE));
     tokio::time::pause();
     let exercise = async {
-        let first = batch(&mut socket, 1).await;
-        let _ = batch(&mut socket, 2).await;
+        let first = batch(&mut socket, 1, &selectors).await;
+        let _ = batch(&mut socket, 2, &selectors).await;
         pong(&mut socket, Bytes::from_static(b"unknown!")).await;
         let ping = Bytes::from_static(b"peer-heartbeat");
         socket.send(Message::Ping(ping.clone())).await.unwrap();
@@ -167,24 +180,24 @@ async fn websocket_window_pipelines_and_preserves_control_progress_until_pong_ti
         // A solo sample at a full window grows it from two to three: ACKing
         // only the first Ping admits two more batches with the second still outstanding.
         pong(&mut socket, first).await;
-        let _ = batch(&mut socket, 3).await;
-        let fourth = batch(&mut socket, 4).await;
+        let _ = batch(&mut socket, 3, &selectors).await;
+        let fourth = batch(&mut socket, 4, &selectors).await;
         keepalive(&client, &b, &mut socket).await;
         credit(&mut socket, &selectors, 4).await;
         pong(&mut socket, fourth).await;
         // ACKing only the newest Ping cumulatively releases Pings 2–4 and grows
         // the window to four. The following four batches arrive before any other Pong.
         for sequence in 5..8 {
-            let _ = batch(&mut socket, sequence).await;
+            let _ = batch(&mut socket, sequence, &selectors).await;
         }
-        let eighth = batch(&mut socket, 8).await;
+        let eighth = batch(&mut socket, 8, &selectors).await;
         credit(&mut socket, &selectors, 8).await;
         keepalive(&client, &b, &mut socket).await;
 
         tokio::time::advance(Duration::from_millis(36)).await;
         pong(&mut socket, eighth).await;
-        let _ = batch(&mut socket, 9).await;
-        let _ = batch(&mut socket, 10).await;
+        let _ = batch(&mut socket, 9, &selectors).await;
+        let _ = batch(&mut socket, 10, &selectors).await;
         // The delayed Pong halves the window to two, leaving queued chunk 11 blocked.
         tokio::time::advance(Duration::from_secs(19)).await;
         keepalive(&client, &b, &mut socket).await;
@@ -199,8 +212,12 @@ async fn websocket_window_pipelines_and_preserves_control_progress_until_pong_ti
         assert!(matches!(failed, Err(TransportError::Disconnected)));
     };
     let produce = async {
-        let payload = Bytes::from(vec![0x6b; BATCH]);
-        for _ in 0..11 {
+        let payload = Bytes::from(vec![0x6b; BATCH - selectors.overhead()]);
+        writer
+            .send(payload.slice(..payload.len() - selectors.overhead()))
+            .await
+            .unwrap();
+        for _ in 1..11 {
             writer.send(payload.clone()).await.unwrap();
         }
         pending::<()>().await;

@@ -53,6 +53,16 @@ impl PathStyle {
         Ok(())
     }
 
+    pub(crate) fn ends_in_dot_segment(self, value: &str) -> bool {
+        matches!(
+            value
+                .trim_end_matches(|c| self.separates(c))
+                .rsplit(|c| self.separates(c))
+                .next(),
+            Some("." | ".."),
+        )
+    }
+
     fn separates(self, c: char) -> bool {
         c == '/' || (self == Self::Windows && c == '\\')
     }
@@ -129,11 +139,14 @@ pub(crate) struct AbsolutePath {
     anchor_key: AnchorKey,
     segments: Vec<String>,
     keys: Vec<String>,
+    directory_required: bool,
 }
 
 impl PartialEq for AbsolutePath {
     fn eq(&self, other: &Self) -> bool {
-        self.anchor_key == other.anchor_key && self.keys == other.keys
+        self.anchor_key == other.anchor_key
+            && self.keys == other.keys
+            && self.directory_required == other.directory_required
     }
 }
 impl Eq for AbsolutePath {}
@@ -160,9 +173,8 @@ impl AbsolutePath {
                     .split_once(|c| style.separates(c))
                     .ok_or(EnvironmentError::InvalidPath)?;
                 let rest = rest.trim_start_matches(|c| style.separates(c));
-                let (share, rest) = rest
-                    .split_once(|c| style.separates(c))
-                    .unwrap_or((rest, ""));
+                let (share, rest) =
+                    rest.split_at(rest.find(|c| style.separates(c)).unwrap_or(rest.len()));
                 style.component(server)?;
                 style.component(share)?;
                 (Anchor::Unc(server.into(), share.into()), rest)
@@ -179,6 +191,7 @@ impl AbsolutePath {
             anchor_key,
             segments: Vec::new(),
             keys: Vec::new(),
+            directory_required: false,
         };
         if host {
             path.extend_host(rest)?;
@@ -215,13 +228,12 @@ impl AbsolutePath {
 
     fn extend_host(&mut self, operand: &str) -> Result<()> {
         let style = self.style();
+        self.directory_required = operand.ends_with(|c| style.separates(c))
+            || operand.rsplit(|c| style.separates(c)).next() == Some(".");
         for part in operand.split(|c| style.separates(c)) {
             match part {
                 "" | "." => (),
-                ".." => {
-                    self.keys.pop();
-                    self.segments.pop();
-                }
+                ".." => self.extend([part]),
                 part => {
                     style.component(part)?;
                     self.extend([part]);
@@ -229,6 +241,10 @@ impl AbsolutePath {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn directory_required(&self) -> bool {
+        self.directory_required
     }
 
     pub(crate) fn is_root(&self) -> bool {
@@ -267,7 +283,11 @@ impl fmt::Display for AbsolutePath {
                 }
             }
         }
-        f.write_str(&self.segments.join("/"))
+        f.write_str(&self.segments.join("/"))?;
+        if self.directory_required && (!self.is_root() || matches!(self.anchor, Anchor::Unc(..))) {
+            f.write_str("/")?;
+        }
+        Ok(())
     }
 }
 
@@ -356,21 +376,46 @@ fn host_windows_paths_preserve_drive_anchors_and_reject_ambiguous_file_operands(
     let cwd = AbsolutePath::parse(style, r"C:\work\cwd").unwrap();
     assert_eq!(
         cwd.join_host(r"..\file").unwrap().to_string(),
-        "C:/work/file"
+        "C:/work/cwd/../file"
     );
     assert_eq!(
         AbsolutePath::parse_host(style, r"D:\elsewhere\..\file")
             .unwrap()
             .to_string(),
-        "D:/file"
+        "D:/elsewhere/../file"
     );
     assert!(AbsolutePath::parse_host(style, r"D:file").is_err());
     assert_eq!(
         AbsolutePath::parse_host(style, r"D:\..\file")
             .unwrap()
             .to_string(),
-        "D:/file"
+        "D:/../file"
     );
+    let directory = cwd.join_host(r"..\folder\").unwrap();
+    assert_eq!(directory.to_string(), "C:/work/cwd/../folder/");
+    assert!(directory.directory_required());
+    assert!(!cwd.join_host(r"..\folder").unwrap().directory_required());
     assert!(style.file_operand(r"D:\file\.").is_err());
     assert!(style.file_operand("D:/file/").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn windows_host_unc_share_root_round_trips_directory_intent() {
+    let style = PathStyle::Windows;
+    let root = AbsolutePath::parse(style, r"\\server\share").unwrap();
+    let dotted = root.join_host(".").unwrap();
+    assert_eq!(dotted.to_string(), "//server/share/");
+    assert_eq!(
+        AbsolutePath::parse_host(style, &dotted.to_string()).unwrap(),
+        dotted
+    );
+    assert_eq!(
+        AbsolutePath::parse_host(style, r"\\server\share\.").unwrap(),
+        dotted
+    );
+    assert_ne!(
+        AbsolutePath::parse_host(style, r"\\server\share").unwrap(),
+        dotted
+    );
 }

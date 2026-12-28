@@ -388,7 +388,8 @@ A media descriptor uses a text part with empty text and structured metadata. Its
 display name are nullable. Inline bytes, base64, storage locators and `BlobRef` stay private.
 
 - `owlagent.object_ref` carries `{object_ref, kind, media_type, display_name}`. The reference is
-  the canonical `owlagent-object://obj_*` URI. MIME types in the `image/`, `audio/` and `video/`
+  the canonical `owlagent-object://obj_*` URI. Classification ignores ASCII case, surrounding
+  whitespace and MIME parameters. MIME types in the `image/`, `audio/` and `video/`
   families select those kinds; PDF and `text/` select `document`; other and unknown MIME types
   select `object`. The Host checks catalog and audience rights before resolving the URI.
 - `owlagent.media_omitted` carries `{kind, media_type, display_name}`. The authored media kind is
@@ -566,8 +567,10 @@ Project authored input separately. A peer stop retains its reported reason and a
 
 On an ACP tool observation named `call_mcp_tool`, unwrap only a JSON object `rawInput` whose
 `ServerName` exactly matches the configured Host MCP server and whose `ToolName` is a nonempty
-string. Set the projected tool name to `ToolName`, project its `Arguments` as `rawInput` when
-present, and mark the row as `hostTool`. Keep the native tool call ID and session provenance.
+string. Project its `Arguments` as `rawInput` when present and mark the row as `hostTool`. Strip
+`mcp__{server}__` or `{server}/` from the projected tool name when the prefix identifies the
+configured server. Mark direct calls with either Host prefix as `hostTool` and project their
+unprefixed name without `rawInput`. Keep the native tool call ID and session provenance.
 Within the prompt and peer session, an announced wrapper can receive its envelope on a later
 update. Use the cached target name for status-only updates and completion frames with the same
 tool call ID. An envelope for another server or a direct call

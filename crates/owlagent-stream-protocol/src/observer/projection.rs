@@ -850,18 +850,16 @@ fn project_reply(reply: &PublicReply) -> Result<(MessageContent, Vec<Value>, usi
 }
 
 fn object_kind(media_type: Option<&str>) -> &'static str {
-    let media_type = media_type.unwrap_or_default();
-    if media_type.starts_with("image/") {
-        "image"
-    } else if media_type.starts_with("audio/") {
-        "audio"
-    } else if media_type.starts_with("video/") {
-        "video"
-    } else if media_type.split(';').next() == Some("application/pdf")
-        || media_type.starts_with("text/")
-    {
-        "document"
-    } else {
-        "object"
+    let media_type = media_type
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim();
+    match media_type.split_once('/') {
+        Some((kind, _)) if kind.eq_ignore_ascii_case("image") => "image",
+        Some((kind, _)) if kind.eq_ignore_ascii_case("audio") => "audio",
+        Some((kind, _)) if kind.eq_ignore_ascii_case("video") => "video",
+        Some((kind, _)) if kind.eq_ignore_ascii_case("text") => "document",
+        _ if media_type.eq_ignore_ascii_case("application/pdf") => "document",
+        _ => "object",
     }
 }

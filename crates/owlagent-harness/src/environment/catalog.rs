@@ -181,7 +181,7 @@ impl Mount {
         })
     }
 
-    fn host_files(&self, action: Action) -> bool {
+    fn host_operands(&self, action: Action) -> bool {
         self.filesystem_scope == FilesystemScope::Host
             && matches!(
                 action,
@@ -196,6 +196,7 @@ impl Mount {
                     | Action::Remove
                     | Action::CopySource
                     | Action::CopyDestination
+                    | Action::Shell
             )
     }
 
@@ -775,9 +776,18 @@ impl Route {
             .is_none_or(|root| path.suffix(root).is_some())
     }
 
+    pub(super) fn parse_result_path(&self, path: &str) -> Result<AbsolutePath> {
+        let style = self.live_style()?;
+        if self.mount.host_operands(self.action) {
+            AbsolutePath::parse_host(style, path)
+        } else {
+            AbsolutePath::parse(style, path)
+        }
+    }
+
     pub(super) fn check_confined_operand(&self, raw: &str) -> Result<()> {
-        if self.mount.host_files(self.action) {
-            // The Host route resolves parent segments. Validate the original operand with
+        if self.mount.host_operands(self.action) {
+            // The Host route preserves parent segments. Validate the original operand with
             // Directory grammar before readiness, then enforce the root on the pinned path.
             let style = self.live_style()?;
             if style.operand_is_anchored(raw) {
@@ -1203,7 +1213,7 @@ impl Environment {
             action,
             Action::Write | Action::Patch | Action::Move | Action::Remove | Action::CopyDestination
         );
-        if mutation && matches!(raw, "." | "..") {
+        if mutation && style.ends_in_dot_segment(raw) {
             return Err(EnvironmentError::InvalidPath);
         }
         if matches!(
@@ -1266,7 +1276,7 @@ impl Environment {
                 return Ok((absolute, Some(raw.to_owned())));
             }
             let style = style.ok_or(EnvironmentError::Stale)?;
-            if mount.host_files(action) {
+            if mount.host_operands(action) {
                 return Self::resolve_host_operand(mount, action, style, raw)
                     .map(|path| (Some(path), None));
             }
@@ -1536,14 +1546,16 @@ impl Environment {
         })
     }
 
-    pub(super) fn project(route: &Route, native: &str) -> Result<String> {
-        let native = AbsolutePath::parse(route.live_style()?, native)
+    pub(super) fn project(route: &Route, native: &str, exact: bool) -> Result<String> {
+        let native = route
+            .parse_result_path(native)
             .map_err(|_| EnvironmentError::Unrepresentable)?;
         let requested = route
             .native
             .as_ref()
             .ok_or(EnvironmentError::Unrepresentable)?;
-        if (!route.mount.host_files(route.action) && !route.contains(&native))
+        if (!route.mount.host_operands(route.action) && !route.contains(&native))
+            || (exact && &native != requested)
             || native.suffix(requested).is_none()
         {
             return Err(EnvironmentError::Unrepresentable);

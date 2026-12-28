@@ -48,8 +48,9 @@ of the provider codec version; an older logical-addressing envelope or a swapped
    and case-sensitive components. Windows accepts either separator and uses target comparison
    rules for drive, UNC and components. Display `C:/…` or `//server/share/…` with original spelling.
    Fold repeated separators and `.`; reject empty input, NUL, drive-relative paths, incomplete
-   UNC and device namespaces. Directory scope rejects `..`; Direct Local Host scope resolves
-   it lexically for explicit file operations. Shell scripts and argument vectors are unchanged.
+   UNC and device namespaces. Directory scope rejects `..`. Direct Local Host scope preserves
+   it for native resolution in explicit file operands and shell `cwd`. Shell scripts and argument
+   vectors are unchanged.
 4. Resolve relative paths against the mount override, then the configured provider default, then
    the verified live default. An explicit shell `cwd` takes precedence; a relative `cwd` uses the
    same base. The root is a containment boundary and does not provide a fallback working directory.
@@ -182,7 +183,9 @@ Run-local `MountId` as a durable identifier. If evidence is absent or the backin
 changed, reapproval is required. If approval captured a resolved address for a relative operand
 and the same binding opens lazily in the new Run, first verify the unchanged approved input and
 Host continuity. Then resolve the operand on that binding and compare its exact native address
-with the saved address before claiming the approval. Recovery never redirects a pending mutation
+with the saved address before claiming the approval. When the approved binding had no native path
+style yet, first activation can resolve the unchanged operand using the verified Session style and
+working directory. Recovery never redirects a pending mutation
 to a new default mount. [Tools, permissions, and deferred calls](05-tools-permissions-and-deferred.md) owns the
 general policy gate; this chapter owns the Environment target binding. Owl versions pending
 Environment evidence and the affected tool declarations at the alias/native cut. A cut using
@@ -225,16 +228,19 @@ filesystem authority to a separate inference service.
 
 Directory is the default Direct Local scope. It confines filesystem traversal to the configured
 root and rejects symbolic links in an operand. The Host can explicitly select Host scope for
-native file tools. Absolute operands use native anchors and relative operands start in the
-mount's working directory. Explicit reads can follow symbolic links. Automatic context and
-Skill discovery always use the Directory scope, and shell working directories remain confined.
+native file tools and shell working directories. Absolute operands use native anchors and
+relative operands start in the mount's working directory. The operating system resolves parent
+components and link traversal; shell `cwd` must identify an existing directory. A trailing native
+separator on a file operand requires a directory. Automatic context and Skill discovery always
+use the Directory scope.
 `Environment::read` and `Environment::list` take `ReadScope::Confined` for automatic file context
 and outlines. Confined operations validate the original operand with Directory grammar and use the
 Directory provider path even on a Host mount. Explicit document tools use `ReadScope::Mount`;
 both modes retain the same mount-incarnation and current-grant checks.
 
 Mutations reject bare `.` and `..`, filesystem roots, ancestors of the configured root, and
-final symbolic-link targets. File writes and patches also reject a trailing separator or `/.`.
+final symbolic-link targets. In Host scope, mutations resolve the parent directory before
+inspecting the final name. File writes and patches reject directory operands.
 Direct Local writes and patches stage a new file in the destination directory, synchronize its
 bytes, and atomically publish it. Replacements retain destination permissions. A cancelled or
 failed stage before publication leaves the previous destination intact and removes its stage

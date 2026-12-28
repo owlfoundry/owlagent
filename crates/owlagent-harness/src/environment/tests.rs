@@ -1291,3 +1291,210 @@ async fn host_files_are_explicit_but_skill_traversal_stays_inside_the_root() {
     assert_eq!(fs::read(skills.join("SKILL.md")).unwrap(), b"outside");
     close(&owner).await;
 }
+
+#[tokio::test]
+async fn host_file_operands_with_a_trailing_separator_require_a_directory() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("regular.txt"), "needle").unwrap();
+    fs::create_dir(root.path().join("folder")).unwrap();
+    fs::write(root.path().join("folder/child.txt"), "needle").unwrap();
+    let native = root.path().to_str().unwrap();
+    let provider = direct_local::LocalEnvironmentSource::new(native, native, None)
+        .unwrap()
+        .with_filesystem_scope(FilesystemScope::Host);
+    let (owner, _) = live([mount(Arc::new(provider), "work")], None);
+    let view = owner.view();
+    let endings = if cfg!(windows) {
+        &["/", "\\"][..]
+    } else {
+        &["/"][..]
+    };
+    for ending in endings {
+        let file = format!("regular.txt{ending}");
+        let directory = format!("folder{ending}");
+        for (action, args) in [
+            (Action::Stat, json!({"path":file})),
+            (Action::Read, json!({"path":file})),
+            (Action::Search, json!({"path":file,"literal":"needle"})),
+            (Action::Move, json!({"src":file,"dst":"renamed"})),
+            (
+                Action::Move,
+                json!({"src":"regular.txt","dst":format!("missing{ending}")}),
+            ),
+            (Action::Remove, json!({"path":file})),
+        ] {
+            assert!(
+                call(view.clone(), action, args).await.is_err(),
+                "{action:?} {ending:?}"
+            );
+        }
+        assert!(
+            call(view.clone(), Action::Stat, json!({"path":directory}))
+                .await
+                .is_ok()
+        );
+        let hits = call(
+            view.clone(),
+            Action::Search,
+            json!({"path":directory,"literal":"needle"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fs::read(root.path().join("regular.txt")).unwrap(),
+            b"needle"
+        );
+    }
+    call(
+        view,
+        Action::Remove,
+        json!({"path":"folder/","recursive":true}),
+    )
+    .await
+    .unwrap();
+    assert!(!root.path().join("folder").exists());
+    close(&owner).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_file_parent_components_follow_native_directory_lookup() {
+    use std::{fs, os::unix::fs::symlink};
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let sibling = workspace.path().join("sibling");
+    fs::create_dir_all(sibling.join("child")).unwrap();
+    symlink(sibling.join("child"), root.join("linked")).unwrap();
+    symlink(&root, sibling.join("root-link")).unwrap();
+    fs::write(root.join("regular.txt"), "file").unwrap();
+    fs::write(root.join("target.txt"), "local").unwrap();
+    fs::write(sibling.join("target.txt"), "native").unwrap();
+    let native = root.to_str().unwrap();
+    let provider = direct_local::LocalEnvironmentSource::new(native, native, None)
+        .unwrap()
+        .with_filesystem_scope(FilesystemScope::Host);
+    let (owner, _) = live([mount(Arc::new(provider), "work")], None);
+    let view = owner.view();
+    for (action, args) in [
+        (Action::Stat, json!({"path":"regular.txt/../target.txt"})),
+        (Action::Remove, json!({"path":"regular.txt/../target.txt"})),
+        (
+            Action::Write,
+            json!({"path":"regular.txt/../target.txt","text":"bad","overwrite":true}),
+        ),
+        (
+            Action::Move,
+            json!({"src":"target.txt","dst":"regular.txt/../renamed"}),
+        ),
+        (
+            Action::Remove,
+            json!({"path":"linked/../root-link/","recursive":true}),
+        ),
+    ] {
+        assert_eq!(
+            call(view.clone(), action, args).await,
+            Err(EnvironmentError::InvalidPath)
+        );
+    }
+    let native = call(
+        view.clone(),
+        Action::Read,
+        json!({"path":"linked/../target.txt"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(native["base64"], "bmF0aXZl");
+    call(
+        view.clone(),
+        Action::Write,
+        json!({"path":"linked/../target.txt","text":"changed","overwrite":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(sibling.join("target.txt")).unwrap(), b"changed");
+    call(
+        view.clone(),
+        Action::Move,
+        json!({"src":"linked/../target.txt","dst":"linked/../moved.txt"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"local");
+    assert_eq!(fs::read(sibling.join("moved.txt")).unwrap(), b"changed");
+    assert_eq!(
+        call(
+            view,
+            Action::Remove,
+            json!({"path":"linked/../../workspace","recursive":true})
+        )
+        .await,
+        Err(EnvironmentError::Denied),
+    );
+    assert!(workspace.path().is_dir());
+    close(&owner).await;
+}
+
+#[tokio::test]
+async fn host_shell_uses_existing_absolute_and_parent_working_directories() {
+    use std::{fs, path::PathBuf};
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(parent.path().join("marker.txt"), "host cwd marker").unwrap();
+    #[cfg(unix)]
+    let (shell, command) = (
+        direct_local::NativeShell {
+            executable: PathBuf::from("/bin/sh"),
+            argv: vec!["-c".into()],
+        },
+        "cat marker.txt",
+    );
+    #[cfg(windows)]
+    let (shell, command) = (
+        direct_local::NativeShell {
+            executable: PathBuf::from(std::env::var_os("COMSPEC").unwrap()),
+            argv: vec!["/d".into(), "/c".into()],
+        },
+        "type marker.txt",
+    );
+    let native = root.to_str().unwrap();
+    let provider = direct_local::LocalEnvironmentSource::new(native, native, Some(shell)).unwrap();
+    for scope in [FilesystemScope::Directory, FilesystemScope::Host] {
+        let provider = provider.clone().with_filesystem_scope(scope);
+        let (owner, _) = live([mount(Arc::new(provider), "work")], None);
+        let view = owner.view();
+        for cwd in ["..", parent.path().to_str().unwrap()] {
+            let result = call(
+                view.clone(),
+                Action::Shell,
+                json!({"cwd":cwd,"command":command}),
+            )
+            .await;
+            if scope == FilesystemScope::Host {
+                let result = result.unwrap();
+                assert_eq!(
+                    result["observation"]["stdout"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .trim(),
+                    "host cwd marker"
+                );
+            } else {
+                assert_eq!(result, Err(EnvironmentError::InvalidPath));
+            }
+        }
+        assert!(
+            call(
+                view,
+                Action::Shell,
+                json!({"cwd":"../marker.txt","command":command})
+            )
+            .await
+            .is_err()
+        );
+        close(&owner).await;
+    }
+}

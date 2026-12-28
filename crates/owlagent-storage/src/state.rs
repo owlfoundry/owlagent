@@ -68,7 +68,8 @@ pub trait StateBlobStore: Send + Sync {
     /// Loads authorized bytes after verifying the exact length and digest.
     fn load<'a>(&'a self, reference: &'a BlobRef) -> StoreFuture<'a, Bytes>;
 
-    /// Irreversibly retires a pin. Releasing the same pin again succeeds.
+    /// Retires a pin that the Host will no longer use for publication. Releasing it again
+    /// succeeds. A backend may bound its recent-release fence; the Host never reuses an ID.
     fn release_pin<'a>(&'a self, pin: &'a PinId) -> StoreFuture<'a, ()>;
 
     /// Collects unpinned blobs and returns the number removed from lookup.

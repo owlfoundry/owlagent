@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     sync::{Mutex, MutexGuard},
 };
@@ -23,6 +23,49 @@ use crate::{
 mod wal;
 
 const PREFIX: &str = "blob_";
+const RETIRED_PIN_WINDOW: usize = 4096;
+
+// Keep the existing manifest array format. Its order is now oldest release first;
+// legacy snapshots stored the set in lexicographic order and have no release times.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "VecDeque<PinId>", into = "VecDeque<PinId>")]
+struct RetiredPins {
+    order: VecDeque<PinId>,
+    members: BTreeSet<PinId>,
+}
+
+impl RetiredPins {
+    fn insert(&mut self, pin: PinId) {
+        if self.members.insert(pin.clone()) {
+            self.order.push_back(pin);
+        }
+    }
+
+    fn trim_local_window(&mut self) -> bool {
+        let trimmed = self.order.len() > RETIRED_PIN_WINDOW;
+        while self.order.len() > RETIRED_PIN_WINDOW {
+            let oldest = self.order.pop_front().expect("retired pin above window");
+            self.members.remove(&oldest);
+        }
+        trimmed
+    }
+}
+
+impl From<VecDeque<PinId>> for RetiredPins {
+    fn from(order: VecDeque<PinId>) -> Self {
+        let mut pins = Self::default();
+        for pin in order {
+            pins.insert(pin);
+        }
+        pins
+    }
+}
+
+impl From<RetiredPins> for VecDeque<PinId> {
+    fn from(pins: RetiredPins) -> Self {
+        pins.order
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,7 +74,7 @@ struct Index {
     domain: String,
     blobs: BTreeMap<String, BlobRef>,
     pins: BTreeMap<PinId, BTreeSet<String>>,
-    retired: BTreeSet<PinId>,
+    retired: RetiredPins,
 }
 
 impl Index {
@@ -41,7 +84,7 @@ impl Index {
             domain: Uuid::new_v4().simple().to_string(),
             blobs: BTreeMap::new(),
             pins: BTreeMap::new(),
-            retired: BTreeSet::new(),
+            retired: RetiredPins::default(),
         }
     }
 
@@ -59,7 +102,7 @@ impl Index {
                     || refs.is_empty()
                     || refs.iter().any(|key| !self.blobs.contains_key(key))
             })
-            || self.retired.iter().any(|pin| pin.as_str().is_empty())
+            || self.retired.order.iter().any(|pin| pin.as_str().is_empty())
         {
             return Err(StoreError::Integrity);
         }
@@ -67,7 +110,7 @@ impl Index {
     }
 
     fn active_pin(&self, pin: &PinId) -> bool {
-        !pin.as_str().is_empty() && !self.retired.contains(pin)
+        !pin.as_str().is_empty() && !self.retired.members.contains(pin)
     }
 
     fn unreferenced(&self) -> Vec<String> {
@@ -245,13 +288,18 @@ impl LocalBlobs {
             true,
         )?;
         let prefix = locator_prefix(scope, &index.domain);
-        let through = wal.replay(through, |operation| index.replay(&prefix, &operation))?;
+        let mut retired_trimmed = index.retired.trim_local_window();
+        let through = wal.replay(through, |operation| {
+            index.replay(&prefix, &operation)?;
+            retired_trimmed |= index.retired.trim_local_window();
+            Ok(())
+        })?;
         let mut backend = Self {
             wal,
             directory,
             through,
         };
-        if !backend.wal.is_empty() {
+        if retired_trimmed || !backend.wal.is_empty() {
             backend.checkpoint(&index)?;
         }
         backend.directory.reap(&index)?;
@@ -297,6 +345,7 @@ impl BlobBackend for LocalBlobs {
             .append(&frame)
             .map_err(|_| self.directory.mark_uncertain())?;
         index.apply(&operation);
+        index.retired.trim_local_window();
         self.through = sequence;
         if self.wal.needs_checkpoint() && self.checkpoint(index).is_err() {
             // The requested operation already reached the WAL. Fence the owner even if
@@ -448,7 +497,7 @@ impl<P: BlobBackend> Blobs<P> {
         if pin.as_str().is_empty() {
             return Err(StoreError::InvalidRef);
         }
-        if self.index.retired.contains(pin) {
+        if self.index.retired.members.contains(pin) {
             return Ok(());
         }
         self.backend.commit(
@@ -581,6 +630,59 @@ mod tests {
 
     use super::*;
     use crate::reference::directory::Fault;
+
+    #[tokio::test]
+    async fn manifest_retains_a_bounded_window_in_release_order() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let config = config();
+        let namespace = Directory::namespace(&root, "state", &config.scope).unwrap();
+        let manifest = namespace.join("manifest.json");
+        let store = LocalDirStateBlobStore::open(&root, config.clone())
+            .await
+            .unwrap();
+        let oldest = PinId::new("z-last-in-lexical-order");
+        let payload = Bytes::from_static(b"shared payload");
+        let removed = store.put(&oldest, payload.clone()).await.unwrap();
+        store.release_pin(&oldest).await.unwrap();
+        let mut size = 0;
+        for round in 0..2 {
+            let count = if round == 0 { RETIRED_PIN_WINDOW } else { 20 };
+            for i in 0..count {
+                let pin = PinId::new(format!("cut-{round}-{i:04}"));
+                store.put(&pin, payload.clone()).await.unwrap();
+                store.release_pin(&pin).await.unwrap();
+            }
+            assert_eq!(store.sweep_unreferenced().await, Ok(1));
+            let bytes = fs::read(&manifest).unwrap();
+            let mut envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let checkpoint: Checkpoint<Index> =
+                serde_json::from_value(envelope["index"].take()).unwrap();
+            assert!(checkpoint.index.pins.is_empty());
+            assert_eq!(checkpoint.index.retired.order.len(), RETIRED_PIN_WINDOW);
+            assert!(!checkpoint.index.retired.members.contains(&oldest));
+            if round == 0 {
+                size = bytes.len();
+            } else {
+                assert_eq!(bytes.len(), size);
+            }
+        }
+        store.close().await;
+        let reopened = LocalDirStateBlobStore::open(&root, config).await.unwrap();
+        let recent = PinId::new("cut-1-0019");
+        assert_eq!(
+            reopened.put(&recent, payload).await,
+            Err(StoreError::InvalidRef)
+        );
+        assert_eq!(
+            reopened.pin(&recent, &[removed]).await,
+            Err(StoreError::InvalidRef)
+        );
+        reopened.release_pin(&recent).await.unwrap();
+        assert_eq!(reopened.sweep_unreferenced().await, Ok(0));
+        assert_eq!(fs::metadata(&manifest).unwrap().len(), size as u64);
+        reopened.close().await;
+    }
 
     #[tokio::test]
     async fn pin_outcome_survives_lost_owner_reply() {
