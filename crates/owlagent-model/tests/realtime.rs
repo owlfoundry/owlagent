@@ -435,6 +435,58 @@ async fn no_response_create_for_invalid_limits_denial_or_cancelled_permit() {
 }
 
 #[tokio::test]
+async fn failed_create_reconnects_without_an_orphan_response_done() {
+    let listener = listen().await;
+    let model = model(&listener, limits()).fail_create_write();
+    let server = tokio::spawn(async move {
+        let mut first = accept(&listener).await;
+        ready(&mut first).await;
+        let mut next = accept(&listener).await;
+        ready(&mut next).await;
+        assert!(next_text(&mut first).await.is_none());
+        created(&mut next, "second").await;
+        done(&mut next, "second", "completed").await;
+        assert!(next_text(&mut next).await.is_none());
+    });
+    let admission = Arc::new(Admission::default());
+    let mut session = connect(
+        &model,
+        config(),
+        admission.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+    let handle = session.handle();
+    let error = handle
+        .create_response(binding(1), GenerationLimits::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.failure.code, "realtime_write_failed");
+    let evidence = error.evidence.unwrap();
+    assert_eq!(evidence.binding.response, binding(1).response);
+    assert_eq!(evidence.dispatch, DispatchEvidence::Possible);
+    assert!(matches!(
+        event(&mut session).await,
+        RealtimeEvent::Reconnected {
+            state_restored: false
+        }
+    ));
+    handle
+        .create_response(binding(2), GenerationLimits::default())
+        .await
+        .unwrap();
+    let second = outcome(&mut session).await;
+    assert_eq!(second.end, ResponseEnd::Completed);
+    assert_eq!(second.evidence.binding.response, binding(2).response);
+    assert_eq!(session.close().await.unresolved_generation, Some(evidence));
+    assert!(
+        matches!(admission.log().as_slice(), [BudgetLog::Finished(_, first), BudgetLog::Finished(_, second)]
+        if matches!(first.as_ref(), BudgetDisposition::Reconcile(_)) && matches!(second.as_ref(), BudgetDisposition::Settle(_)))
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn sequential_generations_have_independent_admission_and_usage() {
     let listener = listen().await;
     let model = model(&listener, limits());

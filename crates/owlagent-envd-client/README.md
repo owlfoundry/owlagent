@@ -39,6 +39,6 @@ Route the separate `a13n.cdp.v1` upgrade to `BrowserSlot::accept` on the origina
 single-use token and authenticated `opening` state must both match before the Host gets a
 CDP message stream. No browser runtime is linked by this crate.
 
-The client embeds the [EIP v1 schema](assets/eip-v1/schema.json). The reviewed upstream revision,
+The client embeds the [EIP v1 schema](https://github.com/owlfoundry/owlagent/blob/main/crates/owlagent-envd-client/assets/eip-v1/schema.json). The reviewed upstream revision,
 artifact checksums, and conformance fixtures are recorded in the
-[EIP v1 fixture manifest](tests/fixtures/eip-v1/README.md).
+[EIP v1 fixture manifest](https://github.com/owlfoundry/owlagent/blob/main/crates/owlagent-envd-client/tests/fixtures/eip-v1/README.md).

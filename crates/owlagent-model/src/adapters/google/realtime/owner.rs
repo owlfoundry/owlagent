@@ -44,6 +44,7 @@ struct Active {
     remaining: usize,
     delivered: Vec<ResultSend>,
     input: Vec<RealtimeHistoryTurn>,
+    recorded_input: usize,
     text: String,
     transcript: String,
     input_transcript: String,
@@ -829,6 +830,7 @@ impl Owner {
             remaining: self.limits.total_bytes,
             delivered: Vec::new(),
             input,
+            recorded_input: 0,
             text: String::new(),
             transcript: String::new(),
             input_transcript: String::new(),
@@ -1065,12 +1067,14 @@ impl Owner {
         }
         let suppressed = active.suppress.clone();
         // The first function batch establishes the causal input before the Harness can
-        // publish the call. Draining it here also keeps turnComplete from recording it twice.
-        if out
-            .iter()
-            .any(|event| matches!(event, RealtimeEvent::FunctionBatchReady { .. }))
+        // publish the call. Keep the text until turnComplete to deduplicate transcription.
+        if active.recorded_input < active.input.len()
+            && out
+                .iter()
+                .any(|event| matches!(event, RealtimeEvent::FunctionBatchReady { .. }))
         {
-            for turn in std::mem::take(&mut active.input) {
+            active.recorded_input = active.input.len();
+            for turn in active.input.clone() {
                 self.record(turn);
             }
         }
@@ -1131,6 +1135,20 @@ impl Owner {
         }
         self.close.unresolved_results.append(&mut active.delivered);
         if end == ResponseEnd::Completed {
+            // Deltas can straddle function batches. Record the same final text as
+            // InputTranscriptDone unless a matching manual input already represents it.
+            if self.config.input_transcription
+                && !active.input_transcript.is_empty()
+                && !active
+                    .input
+                    .iter()
+                    .any(|turn| turn.text == active.input_transcript)
+            {
+                active.input.push(RealtimeHistoryTurn {
+                    role: RealtimeHistoryRole::User,
+                    text: active.input_transcript,
+                });
+            }
             if !active.text.is_empty() || !active.transcript.is_empty() {
                 let text = if active.text.is_empty() {
                     std::mem::take(&mut active.transcript)
@@ -1142,7 +1160,7 @@ impl Owner {
                     text,
                 });
             }
-            for turn in active.input {
+            for turn in active.input.into_iter().skip(active.recorded_input) {
                 self.record(turn);
             }
         }

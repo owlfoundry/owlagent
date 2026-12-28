@@ -42,6 +42,8 @@ pub struct OpenAiRealtime {
     endpoint: Arc<BoundEndpoint>,
     client: Client,
     auth: Arc<dyn AuthSource>,
+    #[cfg(feature = "testing")]
+    fail_create_write: bool,
 }
 
 impl OpenAiRealtime {
@@ -100,7 +102,17 @@ impl OpenAiRealtime {
             endpoint: Arc::new(endpoint),
             client: scoped_client(policy, crate::Transport::WebSocket)?,
             auth,
+            #[cfg(feature = "testing")]
+            fail_create_write: false,
         })
+    }
+
+    /// Fail the first response.create write on each test connection owner.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn fail_create_write(mut self) -> Self {
+        self.fail_create_write = true;
+        self
     }
 
     /// Establish the manual connection. A single background task owns the socket after readiness.

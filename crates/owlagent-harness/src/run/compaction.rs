@@ -189,7 +189,7 @@ async fn summarize_detached(
         binding: &binding,
         reason: NewGenerationReason::Compaction,
         ledger: &ledger,
-        admission: Mutex::new(AdmissionState::Unchecked),
+        admission: &Mutex::new(AdmissionState::Unchecked),
     };
     let usage = ledger.lock().totals();
     let gate = SummaryAdmission {
@@ -655,29 +655,15 @@ impl RunDriver {
                 }
                 self.retain_evidence(&evidence, hold);
             } else {
-                hold = self.retain_unfenced_summary(task);
+                hold = self.retain_unfenced(&task.binding, &task.progress);
             }
         } else {
-            hold = self.retain_unfenced_summary(task);
+            hold = self.retain_unfenced(&task.binding, &task.progress);
         }
         if !hold {
             self.recovery.lock().settle(&task.binding.contribution);
         }
         summary
-    }
-
-    fn retain_unfenced_summary(&self, task: &BackgroundCompaction) -> bool {
-        let call = match &*task.progress.lock().expect("summary admission") {
-            AdmissionState::Checking => None,
-            AdmissionState::Permitted(call) => Some(call.clone()),
-            AdmissionState::Unchecked | AdmissionState::Denied => return false,
-        };
-        self.recovery
-            .lock()
-            .pending
-            .unfenced
-            .push((task.binding.clone(), call));
-        true
     }
 
     pub(super) async fn retry_patch(&mut self, run: &mut EnteredRun) -> Result<(), SafeFailure> {

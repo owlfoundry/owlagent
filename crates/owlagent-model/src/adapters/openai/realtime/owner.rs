@@ -990,14 +990,14 @@ impl Owner {
         let body = self.create_body(&call, reply.is_closed());
         let body = match body {
             Ok(body) => body,
-            Err(failure) => return self.release(guard, failure, reply).await,
+            Err(failure) => return self.fail_create(guard, failure, reply).await,
         };
         self.call_ids.insert(call.clone());
         self.responses
             .insert(guard.evidence().binding.response.clone());
         self.contributions
             .insert(guard.evidence().binding.contribution.clone());
-        self.active = Some(Active {
+        let mut active = Active {
             guard,
             deadline: Instant::now() + self.limits.deadline,
             remaining: self.limits.total_bytes,
@@ -1007,25 +1007,29 @@ impl Owner {
             suppressed: suppress_flag(),
             drain: None,
             terminal: None,
-        });
-        // The guard is now owned by the active slot. Mark inside the IO gate, before the write.
-        let active = self.active.as_mut().expect("installed active generation");
+        };
+        // Only successful creates own a future ResponseDone, including across reconnect.
         let sent = tokio::select! {
             biased;
             () = self.dropped.cancelled() => Err(cancelled()),
             result = io.run(async {
                 active.guard.dispatch_possible();
+                #[cfg(feature = "testing")]
+                if std::mem::take(&mut self.model.fail_create_write) {
+                    return Err(protocol("realtime_write_failed"));
+                }
                 self.socket.send(Message::Text(body.into())).await
                     .map_err(|_| protocol("realtime_write_failed"))
             }) => result.and_then(std::convert::identity),
         };
-        let result = sent.clone().map(|()| call).map_err(|failure| {
-            let mut error = establishment(active.correlate(failure));
-            error.evidence = Some(Box::new(active.guard.evidence().clone()));
-            error
-        });
-        let _ = reply.send(result);
-        sent
+        if let Err(failure) = sent {
+            self.fail_create(active.guard, failure.clone(), reply)
+                .await?;
+            return Err(failure);
+        }
+        self.active = Some(active);
+        let _ = reply.send(Ok(call));
+        Ok(())
     }
 
     fn create_body(&self, call: &ModelCallId, abandoned: bool) -> Result<String, SafeFailure> {
@@ -1042,24 +1046,26 @@ impl Owner {
         .encode(self.limits.event_bytes)
     }
 
-    async fn release(
+    async fn fail_create(
         &mut self,
         guard: AdmissionGuard,
         failure: SafeFailure,
         reply: oneshot::Sender<Result<ModelCallId, EstablishError>>,
     ) -> Result<(), SafeFailure> {
         let evidence = guard.evidence().clone();
-        let cleanup = finish_budget(guard, BudgetDisposition::ReleaseUnused, self.limits)
-            .await
-            .err();
+        let disposition = guard.unresolved_disposition();
+        let reconcile = matches!(disposition, BudgetDisposition::Reconcile(_));
+        let cleanup = finish_budget(guard, disposition, self.limits).await.err();
         let mut error = establishment(correlate(failure.clone(), &evidence.call_id));
         error.cleanup_failure = cleanup.clone().map(Box::new);
         error.evidence = Some(Box::new(evidence.clone()));
         let _ = reply.send(Err(error));
-        if let Some(cleanup) = cleanup {
+        if reconcile || cleanup.is_some() {
             self.unresolved_generation = Some(Box::new(evidence));
+        }
+        if let Some(cleanup) = cleanup {
             self.cleanup_failure = Some(cleanup);
-            return Err(failure);
+            return Err(protocol("realtime_budget_unconfirmed"));
         }
         Ok(())
     }
@@ -1197,7 +1203,9 @@ impl Owner {
                     },
                 }
                 .encode(limit);
-                if body.is_ok() && self.reconnect.max_per_drop != 0 {
+                if body.is_ok()
+                    && (self.history_cursor.is_some() || self.reconnect.max_per_drop != 0)
+                {
                     self.pending_text.insert(
                         id.clone(),
                         RealtimeHistoryTurn {

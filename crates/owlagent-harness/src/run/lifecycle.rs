@@ -382,11 +382,25 @@ impl BindPlan {
                 "The ordering authority belongs to a different Thread.",
             ));
         }
-        if (bindings.compaction_operator.is_some()
-            || bindings
-                .compaction
-                .as_ref()
-                .is_some_and(|compaction| compaction.summary_timeout.is_some()))
+        let inline_summary = bindings
+            .compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.summary_timeout.is_some());
+        if !matches!(model.model, owlagent_model::ModelAdapter::Unary(_)) {
+            if bindings.reviewer.is_some() {
+                return Err(binding_failure(
+                    "model_reviewer_requires_unary",
+                    "ModelToolReviewer requires a unary ModelBinding. Use with_tool_reviewer for realtime-only sessions.",
+                ));
+            }
+            if inline_summary && bindings.compaction_operator.is_none() {
+                return Err(binding_failure(
+                    "compaction_summary_requires_unary",
+                    "Model summaries require a unary ModelBinding. Use with_compaction_operator with a unary CompactionTarget for realtime-only sessions.",
+                ));
+            }
+        }
+        if (bindings.compaction_operator.is_some() || inline_summary)
             && (bindings.generation_admission.is_none() || bindings.reporters.delta.is_none())
         {
             return Err(binding_failure(

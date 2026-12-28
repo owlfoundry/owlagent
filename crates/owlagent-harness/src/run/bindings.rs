@@ -849,7 +849,7 @@ pub(crate) struct GateExpectation<'a> {
     pub(crate) binding: &'a GenerationBinding,
     pub(crate) reason: NewGenerationReason,
     pub(crate) ledger: &'a crate::usage::UsageRecoveryHandle,
-    pub(crate) admission: Mutex<AdmissionState>,
+    pub(crate) admission: &'a Mutex<AdmissionState>,
 }
 
 #[derive(Clone)]
