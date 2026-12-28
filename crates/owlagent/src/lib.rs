@@ -14,12 +14,11 @@
 //! and browser tools. Select `prices` (bundled catalog), `prices-refresh` (explicit HTTP
 //! refresh), and `testing` (deterministic model and Harness fixtures) separately.
 
+// Owning namespaces retain the complete specialized APIs.
 pub use owlagent_core as core;
 #[cfg(feature = "envd-client")]
 pub use owlagent_envd_client as envd_client;
 pub use owlagent_harness as harness;
-#[cfg(feature = "mcp")]
-pub use owlagent_harness::mcp::{McpOnError, McpProtocol};
 pub use owlagent_model as model;
 #[cfg(feature = "prices")]
 pub use owlagent_prices as prices;
@@ -27,52 +26,130 @@ pub use owlagent_storage as storage;
 #[cfg(feature = "stream-protocol")]
 pub use owlagent_stream_protocol as stream_protocol;
 
+// Canonical messages, identities and measurement.
 pub use owlagent_core::{
-    BoxFuture, Content, ContextGroupUsage, ContextItemUsage, ReasoningTextKind, SafeFailure,
-    UnmeasuredMedia, Usage,
+    BoxFuture, CallDisposition, CallKey, Content, ContextBreakdown, ContextGroup,
+    ContextGroupUsage, ContextItemUsage, ContextMeasurementMethod, ContextOccurrence,
+    ContextTextKind, ErrorKind, ExecutionId, HistoryScope, LineageId, Message, ReasoningTextKind,
+    RequestPart, ResponsePart, RunId, SafeFailure, ThreadId, UnmeasuredMedia, Usage,
 };
-#[cfg(feature = "realtime")]
-pub use owlagent_harness::run::LiveRunBuilder;
+
+// Agent composition, Run bindings and background work.
 pub use owlagent_harness::{
     Agent, AgentBuilder, AgentDefinition, RunEvent, RunInput, RunResult, RunStream,
-    capability::{
-        ApprovedCall, ArgumentsDraft, AttemptProjection, Binding, BoundCapability, Call,
-        Capability, CapabilityId, CapabilityMessage, CapabilitySink, Completion, DriverAction,
-        HistoryPatch, HookFuture, HookPhase, Hooks, MessageProjection, Next, Ordering, OutputCall,
-        OutputDraft, OutputHookFuture, Position, PrefixFold, RequestView, RunDraft, RunFact,
-        RunView, Services, StepDraft, StepSummary, SurfaceView, TextEdit, WriterFence,
+    composition::{
+        BuildError, Correction, OutputCandidate, OutputContract, OutputIssue, OutputSchema,
     },
-    composition::{BuildError, Correction, OutputCandidate, OutputContract, OutputIssue},
     run::{
-        BindContext, CheckpointBinding, ContextBlock, ContextContribution, ContextRetention,
+        BindContext, CheckpointBinding, CompactionBinding, CompactionOperator, CompactionTarget,
+        ContextBlock, ContextBudget, ContextContribution, ContextRecoveryOptions, ContextRetention,
         EmbeddedHost, InstructionBlock, InstructionPlacement, IntoOutputError, ModelSettingsPatch,
-        OmittedMediaKind, PublicResultPart, RunBindings, RunBuilder, RunOverrides, RunResultView,
-        StepFacts,
+        OmittedMediaKind, PublicResultPart, RunAuthority, RunBindings, RunBuilder, RunDisposition,
+        RunIdentity, RunLimits, RunOverrides, RunResultView, RunUse, StepFacts,
     },
-    tools::{
-        BoundToolset, DefinitionAuthority, IntoToolOutput, Inventory, Json, TargetHandle, Tool,
-        ToolAdapter, ToolCallContext, ToolGroup, ToolReviewer, Toolset, ToolsetLayer,
-        ValidatedInvocation,
+    subagents::{
+        ExecutionInfo, ExecutionPage, Info, Query, SubagentOperator, SubagentWaitMode, WaitRequest,
     },
 };
+
+// Capability 2.0, including its SDK-defined opt-in policies.
+pub use owlagent_harness::capability::{
+    ApprovedCall, ArgumentsDraft, AttemptProjection, Binding, BoundCapability, Call, Capability,
+    CapabilityId, CapabilityMessage, CapabilityRequirements, CapabilitySink, CapabilityState,
+    Completion, DriverAction, HistoryPatch, HookFuture, HookPhase, Hooks, MessageProjection,
+    Namespace, Next, Ordering, OutputCall, OutputDraft, OutputHookFuture, Position, PrefixFold,
+    RequestView, ResourceRequirement, RunDraft, RunFact, RunView, Services, StateCodec,
+    StateEnvelopeError, StepDraft, StepSummary, SurfaceTarget, SurfaceView, TextEdit,
+    TypedCapabilityInput, WriterFence,
+    builtin::{
+        DetectLoopsCapability, DocumentConverter, DocumentFormat, DocumentsCapability,
+        FileContextCapability, HandoffCapability, LoopAction, NativeImageGenerationCapability,
+        RuntimeContextCapability, RuntimeMetadata, SkillRule, SkillTrigger, SkillsCapability,
+        StructuredOutputAutoToolChoiceCapability, ToolDiscoveryCapability, WebCapability,
+        WorkingStateCapability, WorkspaceOutlineCapability,
+    },
+    media::{FileUnderstandingPolicy, NativeImageSaver, NativeImageStatus},
+};
+pub use owlagent_harness::{
+    run::{
+        SkillAccess, SkillContent, SkillLimits, SkillMetadata, SkillRef, SkillRevision, SkillSource,
+    },
+    web::{SearchHit, WebProvider, WebRequest},
+};
+
+// Tool registration, presentation, review and owned execution.
+#[cfg(feature = "mcp")]
+pub use owlagent_harness::mcp::{
+    McpBinding, McpCapability, McpHost, McpOnError, McpProtocol, McpRunInput, McpToolPolicy,
+    McpTransport,
+};
+#[cfg(feature = "acp")]
+pub use owlagent_harness::subagents::acp::ConfigValue;
+pub use owlagent_harness::{
+    environment::{
+        Environment, EnvironmentBinding, EnvironmentCapability, EnvironmentFileRef,
+        EnvironmentMount, EnvironmentSource, FilesystemScope, MountCatalog, MountId, ReadScope,
+        Selector, direct_local::LocalEnvironmentSource,
+    },
+    tools::{
+        BlobBackedExecutionRecordStore, BoundToolset, DefinitionAuthority, ExecutionAction,
+        ExecutionAuthorizer, ExecutionRecordHead, ExecutionRecordPointer, ExecutionRecordStore,
+        ExternalContractResolver, InMemoryExecutionRecordStore, IntoToolOutput, Inventory, Json,
+        LocalExecutionLimits, LocalExecutionSummary, LocalToolExecutionRuntime, ModelToolReviewer,
+        ReviewRequest, TargetHandle, Tool, ToolAdapter, ToolCallContext, ToolDeclaration,
+        ToolExecutionCapability, ToolExecutionRuntime, ToolGroup, ToolPresentation, ToolReviewer,
+        ToolSource, ToolTransport, Toolset, ToolsetLayer, ValidatedInvocation,
+    },
+};
+
+// Models, provider adapters and recovery policy.
+#[cfg(feature = "realtime")]
+pub use owlagent_harness::run::LiveRunBuilder;
 pub use owlagent_model::{
     CancellationToken, FallbackPolicy, InstructionStability, Model, ModelBinding, ModelProfile,
-    RecoveryPolicy, SelfHealingPolicy, ToolDefinition,
+    RecoveryPolicy, RecoveryProposal, SelfHealingPolicy, Strictness, ToolChoice, ToolDefinition,
     adapters::{
         anthropic::AnthropicMessages,
         google::GoogleGenerateContent,
-        openai::{OpenAiChatCompletions, OpenAiResponses},
+        openai::{OpenAiChatCompletions, OpenAiResponses, PromptCacheKeyPolicy},
     },
 };
 #[cfg(feature = "realtime")]
 pub use owlagent_model::{
-    adapters::{google::realtime::GoogleRealtime, openai::realtime::OpenAiRealtime},
-    realtime::RealtimeModel,
+    adapters::{
+        google::realtime::{GoogleRealtime, GoogleRealtimeOptions},
+        openai::realtime::OpenAiRealtime,
+    },
+    realtime::{
+        InputReceipt, LiveCall, OutputMode, OutputPart, Playback, RealtimeAudioFormat,
+        RealtimeBinding, RealtimeClose, RealtimeConfig, RealtimeEvent, RealtimeHandle,
+        RealtimeHistory, RealtimeHistoryRole, RealtimeHistoryTurn, RealtimeInput, RealtimeModel,
+        RealtimeResultImage, RealtimeSession, RealtimeToolResult, RealtimeTransportReset,
+        RealtimeTruncation, ReconnectPolicy, ResponseEnd, ResponseOutcome, ResultDelivery,
+        ResultSend,
+    },
+};
+
+// Persistence, observation and optional integrations.
+#[cfg(feature = "envd-client")]
+pub use owlagent_envd_client::{
+    EgressDestinations, EgressSecret, EgressSecretStatus, EgressStatus, EgressUpdateParams,
 };
 #[cfg(feature = "prices-refresh")]
 pub use owlagent_prices::PriceCache;
 #[cfg(feature = "prices")]
 pub use owlagent_prices::bundled as bundled_prices;
+pub use owlagent_storage::{
+    reference::{InMemoryStateBlobStore, LocalDirStateBlobStore},
+    state::StateBlobStore,
+};
+#[cfg(feature = "stream-protocol")]
+pub use owlagent_stream_protocol::{
+    AguiEventProcessor, AguiObserver,
+    display::{
+        DisplayContinuation, DisplayFold, DisplaySnapshot, PagedDisplaySnapshot, SealedDisplayPage,
+    },
+};
 
 #[cfg(test)]
 mod tests {

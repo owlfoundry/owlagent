@@ -145,6 +145,8 @@ fn reconnect(
 
 Read the suffix starting at `n + 1` (or `1` for an empty cut), catch up to the last committed position, then attach the viewer to new committed frames without a gap. `DisplayFold` checks continuity. If identity, evidence, or required content validation fails, obtain a fresh compatible cut or rebuild from the authorized journal. Optional unavailable content can be shown as an unavailable attachment. If a transport deliberately redelivers the watermark, supply the original event and correlation as `watermark_frame` so the fold can check exact redelivery against its bounded evidence.
 
+For a long-lived display, call `DisplayFold::export_paged_snapshot` to share immutable sealed pages across exports and copy only the revisable tail. Persist the `PagedDisplaySnapshot` with its audience and journal cut; restore it with `DisplayFold::from_paged_snapshot` and the same `ResumeExpected` checks. A transport can use `into_snapshot` when it needs the flat representation.
+
 ## Continue an execution across Runs
 
 Viewer reconnect uses `DisplayFold::resume`; deferred execution continues through [`Agent::resume`](./host-runs) with fresh Host bindings. Keep the Host's pending approval and input state alongside its execution record and reconnect that UI separately. A normal frontend tool turn supplies its messages through `RunAgentInput.messages`; a provider-only wait continues through the Host's provider integration.

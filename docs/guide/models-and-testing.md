@@ -85,7 +85,7 @@ Share a `RotationOwner` across all routes using one refresh token. Across proces
 
 ## Test the result offline
 
-Enable `testing` with `cargo add --dev owlagent@0.2 --features testing` and Tokio's `rt,macros` features. Put this test in `tests/answer.rs` and run `cargo test --test answer`.
+Enable `testing` with `cargo add --dev owlagent@0.3 --features testing` and Tokio's `rt,macros` features. Put this test in `tests/answer.rs` and run `cargo test --test answer`.
 
 ```rust
 use owlagent::{Agent, ModelBinding, model::{EgressPolicy, testing::TestModel}};

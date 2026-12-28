@@ -32,6 +32,8 @@ For private reasoning replay, retain the accepted response's `StreamMetadata.ori
 missing or changed required replay material. The Host authorizes media URLs for the selected
 route; the adapters pass locators through without downloading them.
 
+`ToolDefinition` carries function schemas with `Strictness` or provider-native tool options. `PromptCacheKeyPolicy` controls OpenAI prompt cache keys. The canonical `ResponsePart::Reasoning` records provider reasoning text and its `ReasoningTextKind`; opaque replay artifacts remain separate.
+
 `SelfHealingPolicy` and `FallbackPolicy` propose replacements from typed, pre-dispatch rejection
 evidence. They perform no I/O or admission; the caller owns whether and how to retry.
 

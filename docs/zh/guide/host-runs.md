@@ -161,6 +161,8 @@ fn checkpoint<'a>(
 
 每个已提交候选都应保留日志记录，供后续对账查询；此时头指针可能已经前进。`latest_candidate()` 和候选状态适合诊断，恢复时应从宿主已提交的日志选择输入。
 
+本地私有 Blob 后端可以用 `LocalDirStateBlobStore`。同一作用域内，相同载荷共享 SHA-256 内容地址，保留标记记录仍依赖该载荷的已提交检查点。发布结果不明确时保留标记；只有明确拒绝或检查点退役后才释放。后台历史替换见[上下文与压缩](./compaction)。
+
 ## 在运行中接纳补充输入
 
 在运行任务中持续轮询 `agent.run(input).host(bindings).stream()`，并把 `stream.steering()` 克隆给输入任务。为每次提交使用稳定的提交 ID；例如选择 `HandoffMode::Queued`，让输入在下一次合规的模型请求边界进入。接纳时，在内存中同步核对调用方的当前权限。将检查作为 [`before_accept`](./human-in-the-loop-and-steering) 传入，回调内禁止 I/O，也不能重入运行或引导句柄。保存接纳回执，再用原来源和提交 ID 查询 `delivery`，向界面说明该输入何时进入模型请求。

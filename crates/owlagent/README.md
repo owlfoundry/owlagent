@@ -11,7 +11,7 @@ Run a deterministic agent without a provider account. Use stable Rust and add th
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent@0.2 --no-default-features --features testing
+cargo add owlagent@0.3 --no-default-features --features testing
 cargo add tokio --features rt,macros
 ```
 
@@ -45,13 +45,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies a fixed response. Keep the same agent and [connect a provider or bind your own host](https://owlagent-docs.owlfoundry.org/guide/getting-started).
 
+## Compose an application
+
+Import `Capability` and `BoundCapability` to bind per-Run behavior. Use the opt-in Core Capabilities for workspace context, Skills, working state, tools, and model policies. `BoundToolset` contributes registrations; `ToolsetLayer` narrows the inventory. Add `LocalToolExecutionRuntime` for locally owned work that can outlive foreground waits, and `CompactionOperator` for independently admitted background summaries.
+
+The root reexports common embedding types. `owlagent::core`, `owlagent::harness`, `owlagent::model`, and `owlagent::storage` retain the owning APIs. Optional features expose additional integrations: `realtime` includes Gemini Live and OpenAI Realtime, `stream-protocol` adds paged display snapshots, and `envd-client` adds typed egress and a backpressured WebSocket carrier.
+
 ## Optional features
 
 `default = []`. Start with the features you intend to bind. For example, to connect a browser over an authorized Envd session:
 
 ```toml
 [dependencies]
-owlagent = { version = "0.2", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.3", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 | Feature           | Adds                                                                             |

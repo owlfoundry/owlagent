@@ -103,28 +103,34 @@ impl<P: ReaderPolicy> InlineHost for ReaderHost<P> {
 
 `SubagentOperator` 实现 `delegate`、`info`、`wait`、`steer`、`cancel` 和 `resume`，把 OwlAgent 接到宿主的任务存储和调度器上。用一个事务做准入：核对调用者和执行计划、认领父历史分支及调用键、持久化原请求与执行标识，再安排调度。`AdmissionOutcome::Accepted(receipt)` 给父智能体一个跟踪入口。回执丢失时，先用相同的 `Query::Admission` 键核查原接纳。同一个准入身份对应的参数不同，应报告冲突。
 
-| 智能体工具              | 输入                               | 如何处理响应                                 |
-| ----------------------- | ---------------------------------- | -------------------------------------------- |
-| `delegate_async`        | `name`、`task`                     | 保存已接纳的执行标识，同时推进其他工作。     |
-| `subagent_info`         | `execution`                        | 读取当前状态、可用答案和精确的可恢复检查点。 |
-| `subagent_wait`         | `execution`、`timeout_ms`          | 限时等待，根据返回状态安排下一步。           |
-| `subagent_steer`        | `execution`、`text`、可选 `mode`   | 记录输入接纳，然后跟踪实际交付。             |
-| `subagent_cancel`       | `execution`                        | 请求取消，再查询最终状态。                   |
-| `resume_subagent_async` | `name`、`task`、`execution`、`cut` | 核对当前权限与前驱，在同一线程接纳关联执行。 |
+| 智能体工具              | 输入                                       | 如何处理响应                                                 |
+| ----------------------- | ------------------------------------------ | ------------------------------------------------------------ |
+| `delegate_async`        | `name`、`task`                             | 保存已接纳的执行标识，同时推进其他工作。                     |
+| `subagent_info`         | `execution` 或 `cursor`、`limit`、`status` | 查看单次执行，或分页查看已授权的子执行。                     |
+| `subagent_wait`         | `executions`、`timeout_ms`、可选 `mode`    | 最多观察 16 个子执行，任一或全部结算时返回，也可以限时返回。 |
+| `subagent_steer`        | `execution`、`text`、可选 `mode`           | 记录输入接纳，然后跟踪实际交付。                             |
+| `subagent_cancel`       | `execution`                                | 请求取消，再查询最终状态。                                   |
+| `resume_subagent_async` | `name`、`task`、`execution`、`cut`         | 核对当前权限与前驱，在同一线程接纳关联执行。                 |
 
 宿主工作进程根据保存的计划和当前授权创建子运行 `RunBindings`，用选中的子任务 writer epoch 隔离写入。子任务正在等待审批时，继续原执行，在一个新 Run 中接纳已确认的反馈；从精确检查点发起关联恢复时，则分配新的执行标识。两种情况都走[检查点恢复](./host-runs)，并分别处理父运行的取消与已接纳的后台任务。
 
 ```rust
-use owlagent::harness::subagents::{ExecutionInfo, ParentCall, SubagentOperator};
-use owlagent::{SafeFailure, core::ExecutionId};
+use owlagent::{
+    ExecutionId, ExecutionInfo, SafeFailure, SubagentOperator, SubagentWaitMode, WaitRequest,
+    harness::subagents::ParentCall,
+};
 use std::time::Duration;
 
 async fn check_child(
     operator: &dyn SubagentOperator,
     caller: ParentCall,
-    child: ExecutionId,
-) -> Result<ExecutionInfo, SafeFailure> {
-    operator.wait(caller, child, Duration::from_secs(2)).await
+    children: Vec<ExecutionId>,
+) -> Result<Vec<ExecutionInfo>, SafeFailure> {
+    operator.wait(caller, WaitRequest {
+        executions: children,
+        mode: SubagentWaitMode::Any,
+        budget: Duration::from_secs(2),
+    }).await
 }
 ```
 

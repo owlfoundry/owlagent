@@ -131,15 +131,14 @@ use owlagent::harness::{
     realtime::{DesktopError, LiveDesktopConfig, LiveHandle, LiveSession},
     run::StreamTruncated,
 };
-use owlagent::model::realtime::RealtimeInput;
-use owlagent::{Agent, OpenAiRealtime, RunBindings, RunInput, RunResult, SafeFailure};
+use owlagent::{Agent, RealtimeInput, RealtimeModel, RunBindings, RunInput, RunResult, SafeFailure};
 use std::sync::Arc;
 
 fn start_session(
     agent: &Agent,
     bindings: RunBindings<'_>,
     input: RunInput,
-    model: Arc<OpenAiRealtime>,
+    model: Arc<dyn RealtimeModel>,
     config: LiveDesktopConfig,
 ) -> (LiveSession<String>, LiveHandle) {
     let session = agent.live(input, model).desktop(config).host(bindings);
@@ -170,6 +169,8 @@ fn offer_preview(
 音频块采用 24 kHz 单声道、小端 PCM16。用户一句话结束时发送 `Commit`，再调用 `create_response`。播放音频和呈现转写时应消费输出事件。用户退出时调用 `handle.close()`，继续轮询到终态。启用 `stream-protocol` 后，可通过 [AG-UI](./stream-and-display) 渲染 `owlagent.desktop.overlay` 更新。
 
 Live Control 使用 `normalized_1000` 坐标。`observation_id: "live"` 选中当前响应使用的已确认原生帧。输入清理结果不明确时，会话暂停接纳新输入。确认原操作并释放仍按住的输入后，通过 `DesktopController` 调用 `reconcile_input()` 与 `resume_control()`。等待当前控制 epoch 中新的原生帧交付，或重新调用 `computer_observe`。如果原执行方已丢失，结束会话并重新建立获准的共享。
+
+OpenAI 使用 `OpenAiRealtime`；Gemini Live（Google AI 或 Vertex AI）使用携带限域凭据的 `GoogleRealtime`。二者均实现 `RealtimeModel`，可以共用同一个会话驱动逻辑。提交输入后，逐次明确接纳新的响应。`ResultDelivery::Unconfirmed` 表示 Gemini Live 已发出结果但没有提供方确认；重连时不会重复发送这条结果。直接配置 `RealtimeSession` 时，用 `ReconnectPolicy` 和 `RealtimeTruncation` 限定恢复及截断策略。
 
 ## 给 CodeAct 提供桌面回调
 

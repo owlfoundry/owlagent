@@ -775,6 +775,23 @@ impl Route {
             .is_none_or(|root| path.suffix(root).is_some())
     }
 
+    pub(super) fn check_confined_operand(&self, raw: &str) -> Result<()> {
+        if self.mount.host_files(self.action) {
+            // The Host route resolves parent segments. Validate the original operand with
+            // Directory grammar before readiness, then enforce the root on the pinned path.
+            let style = self.live_style()?;
+            if style.operand_is_anchored(raw) {
+                AbsolutePath::parse(style, raw)?;
+            } else {
+                style.relative(raw)?;
+            }
+            if self.native.as_ref().is_none_or(|path| !self.contains(path)) {
+                return Err(EnvironmentError::InvalidPath);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn authorize(&self) -> Result<()> {
         let binding = &self.mount.config.binding;
         let path = self.native.as_ref().map(ToString::to_string);

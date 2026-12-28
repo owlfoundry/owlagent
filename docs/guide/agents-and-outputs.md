@@ -41,6 +41,8 @@ async fn report(model: ModelBinding<'_>, repo: String)
 
 `build()` fixes the contract. `.deps(value)` supplies one value for this run; tools share it via `Arc<D>`. For a local default, register `.default_dependencies(|| Deps { repo: "owl".into() })`. An explicit run value takes precedence.
 
+Register [Core Capabilities](./capabilities) on the same builder to add policies such as loop detection, working state, and automatic selection of a supported structured output tool.
+
 ## Choose what to publish
 
 | Builder                                 | Typed output | `result.public_view` for JSON                |

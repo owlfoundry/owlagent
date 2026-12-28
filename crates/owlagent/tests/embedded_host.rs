@@ -411,3 +411,96 @@ async fn schema_validation_precedes_deserialization_and_terminal_failure_retains
     assert_ne!(original.public_history.messages, []);
     assert_eq!(original.execution_obligations, []);
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn facade_composes_custom_capability_layers_builtins_and_owned_execution() {
+    use owlagent::{
+        BindContext, Binding, BoundCapability, Call, Capability, CapabilityId,
+        DetectLoopsCapability, HookFuture, Inventory, LocalExecutionLimits,
+        LocalToolExecutionRuntime, RunDraft, RunView, SafeFailure, ToolExecutionCapability,
+        ToolsetLayer,
+        harness::testing::{TestExecution, TestHost},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ExportedName;
+    impl ToolsetLayer for ExportedName {
+        fn apply<'a>(&'a self, _: RunView<'a>, inventory: &'a mut Inventory) -> HookFuture<'a, ()> {
+            Box::pin(async move {
+                assert!(
+                    inventory
+                        .iter()
+                        .any(|(_, _, d)| d.name == "tool_execution_info")
+                );
+                inventory.retain(|_, d| d.name == "lookup");
+                let handle = inventory.iter().next().expect("local registration").0;
+                inventory.rename(handle, "report")?;
+                Ok(())
+            })
+        }
+    }
+
+    struct Policy {
+        id: CapabilityId,
+        layers: [Arc<dyn ToolsetLayer>; 1],
+        wrapped: AtomicBool,
+    }
+    impl Capability for Policy {
+        fn id(&self) -> &CapabilityId {
+            &self.id
+        }
+        fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+            Ok(Binding::default().with_hooks(self))
+        }
+    }
+    impl BoundCapability for Policy {
+        fn tool_layers(&self) -> &[Arc<dyn ToolsetLayer>] {
+            &self.layers
+        }
+        fn wrap_run<'a>(&'a self, call: Call<'a, RunDraft>) -> HookFuture<'a> {
+            self.wrapped.store(true, Ordering::Relaxed);
+            call.proceed()
+        }
+    }
+
+    let policy = Arc::new(Policy {
+        id: CapabilityId::new("fixture.layer"),
+        layers: [Arc::new(ExportedName)],
+        wrapped: AtomicBool::new(false),
+    });
+    let execution = Arc::new(ToolExecutionCapability::default());
+    let agent = Agent::builder("facade-v03")
+        .capability_arc(policy.clone())
+        .capability(DetectLoopsCapability::default())
+        .capability_arc(execution.clone())
+        .tool_no_args("lookup", "Look up the count", || async { "2" })
+        .output_json::<Answer>()
+        .unpriced()
+        .build()
+        .unwrap();
+    let mut script = Script::new(json!({"count": 2, "private": "fixture"}));
+    script.calls = vec![("report", "{}")];
+    script.expected_tools = vec!["report"];
+    script.expected_results = vec![Some(Content::Text("2".into()))];
+    let host =
+        TestHost::new(Arc::new(script)).with_execution(Arc::new(TestExecution::default()), false);
+    let runtime = LocalToolExecutionRuntime::in_memory(
+        LocalExecutionLimits::default(),
+        Arc::new(|_, _, _| true),
+    )
+    .await
+    .unwrap();
+    let result = agent
+        .run("Look up the count")
+        .host(execution.attach(host.checkpoint_bindings().0, runtime.clone()))
+        .await
+        .unwrap();
+    assert_eq!(result.into_output().unwrap().count, 2);
+    assert!(policy.wrapped.load(Ordering::Relaxed));
+    assert!(
+        runtime
+            .retire(Instant::now() + Duration::from_secs(5))
+            .await
+    );
+}

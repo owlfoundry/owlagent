@@ -1219,7 +1219,7 @@ async fn host_files_are_explicit_but_skill_traversal_stays_inside_the_root() {
     fs::create_dir_all(root.join(".agents")).unwrap();
     symlink(parent.path().join("outside"), root.join(".agents/skills")).unwrap();
     fs::write(skills.join("SKILL.md"), "outside").unwrap();
-    symlink(&skills, root.join("linked-dir")).unwrap();
+    symlink(parent.path().join("outside"), root.join("linked-dir")).unwrap();
     symlink(skills.join("SKILL.md"), root.join("linked-file")).unwrap();
     let root = root.to_str().unwrap();
     let provider = direct_local::LocalEnvironmentSource::new(root, root, None)
@@ -1237,6 +1237,22 @@ async fn host_files_are_explicit_but_skill_traversal_stays_inside_the_root() {
             .unwrap();
         assert!(read.to_string().contains("b3V0c2lkZQ"));
     }
+    let selector = Selector {
+        path: Some("linked-dir/example".into()),
+        ..Selector::default()
+    };
+    let id = view.outline().mounts[0].id;
+    let cancel = CancellationToken::new();
+    let (entries, _) = view
+        .list(selector.clone(), id, 0, 8, ReadScope::Mount, &cancel)
+        .await
+        .unwrap();
+    assert!(entries.iter().any(|entry| entry.path.ends_with("SKILL.md")));
+    assert!(
+        view.list(selector, id, 0, 8, ReadScope::Confined, &cancel)
+            .await
+            .is_err()
+    );
     for path in ["linked-file", ".", "..", "file/", "file/."] {
         assert!(
             call(

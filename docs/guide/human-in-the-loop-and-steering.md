@@ -13,7 +13,7 @@ Take a tool that publishes release notes. Keep the channel visible to the review
 
 ```rust
 use owlagent::{RunBindings, Tool};
-use owlagent::harness::tools::{PermissionMode, ReviewAction, ReviewRule, Risk, ToolReviewer};
+use owlagent::harness::tools::{PermissionMode, ReviewAction, ReviewRule, Risk, ModelToolReviewer};
 use serde_json::json;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ fn reviewed(tool: Tool) -> Tool {
 }
 
 fn reviewer(host: RunBindings<'_>) -> RunBindings<'_> {
-    host.with_tool_reviewer(ToolReviewer {
+    host.with_model_reviewer(ModelToolReviewer {
         task: Some("Publishing to a public channel needs review.".into()),
         timeout: Duration::from_secs(10),
         ..Default::default()
@@ -36,7 +36,7 @@ fn reviewer(host: RunBindings<'_>) -> RunBindings<'_> {
 }
 ```
 
-Use `.tool(reviewed(publish))` on the builder and `reviewer(bindings)` for this run. `ToolReviewer` uses an isolated request on the authorized model route. Here medium or higher risk asks a person; assessment failure denies the action. Choose `PermissionMode::Ask` when every call needs consent. Use `Deny` to block a tool by policy.
+Use `.tool(reviewed(publish))` on the builder and `reviewer(bindings)` for this run. `ModelToolReviewer` uses an isolated request on the authorized model route. Here medium or higher risk asks a person; assessment failure denies the action. Choose `PermissionMode::Ask` when every call needs consent. Use `Deny` to block a tool by policy.
 
 ## Pause at a committed boundary
 

@@ -1,7 +1,7 @@
 ---
 layout: home
 title: Rust agent SDK and harness
-description: Build a Rust coding assistant or multi-tenant agent service with typed tools, offline tests, checkpoint recovery, human review and live event streams.
+description: Build typed Rust agents with Capability 2.0, hosted tool execution, background compaction, Gemini Live, and resumable AG-UI display.
 markdownStyles: false
 ---
 

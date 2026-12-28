@@ -13,7 +13,7 @@ description: 评估敏感工具调用的风险，带审批记录恢复暂停批�
 
 ```rust
 use owlagent::{RunBindings, Tool};
-use owlagent::harness::tools::{PermissionMode, ReviewAction, ReviewRule, Risk, ToolReviewer};
+use owlagent::harness::tools::{PermissionMode, ReviewAction, ReviewRule, Risk, ModelToolReviewer};
 use serde_json::json;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ fn reviewed(tool: Tool) -> Tool {
 }
 
 fn reviewer(host: RunBindings<'_>) -> RunBindings<'_> {
-    host.with_tool_reviewer(ToolReviewer {
+    host.with_model_reviewer(ModelToolReviewer {
         task: Some("Publishing to a public channel needs review.".into()),
         timeout: Duration::from_secs(10),
         ..Default::default()
@@ -36,7 +36,7 @@ fn reviewer(host: RunBindings<'_>) -> RunBindings<'_> {
 }
 ```
 
-构建时使用 `.tool(reviewed(publish))`，运行时传入 `reviewer(bindings)`。`ToolReviewer` 在获准的模型路由上单独发出评估请求。这里中等及以上风险转人工，评估失败则拒绝执行。每次都要人工确认时选 `PermissionMode::Ask`，策略禁止的工具选 `Deny`。
+构建时使用 `.tool(reviewed(publish))`，运行时传入 `reviewer(bindings)`。`ModelToolReviewer` 在获准的模型路由上单独发出评估请求。这里中等及以上风险转人工，评估失败则拒绝执行。每次都要人工确认时选 `PermissionMode::Ask`，策略禁止的工具选 `Deny`。
 
 ## 在已提交的边界暂停
 

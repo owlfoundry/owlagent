@@ -131,15 +131,14 @@ use owlagent::harness::{
     realtime::{DesktopError, LiveDesktopConfig, LiveHandle, LiveSession},
     run::StreamTruncated,
 };
-use owlagent::model::realtime::RealtimeInput;
-use owlagent::{Agent, OpenAiRealtime, RunBindings, RunInput, RunResult, SafeFailure};
+use owlagent::{Agent, RealtimeInput, RealtimeModel, RunBindings, RunInput, RunResult, SafeFailure};
 use std::sync::Arc;
 
 fn start_session(
     agent: &Agent,
     bindings: RunBindings<'_>,
     input: RunInput,
-    model: Arc<OpenAiRealtime>,
+    model: Arc<dyn RealtimeModel>,
     config: LiveDesktopConfig,
 ) -> (LiveSession<String>, LiveHandle) {
     let session = agent.live(input, model).desktop(config).host(bindings);
@@ -170,6 +169,8 @@ fn offer_preview(
 Encode each audio chunk as little-endian mono PCM16 at 24 kHz; send `Commit` when the speaker finishes the turn and then call `create_response`. Stream output events when you need to render audio or transcripts. Call `handle.close()` on session exit and keep polling until you get the terminal result. With `stream-protocol`, render `owlagent.desktop.overlay` updates through [AG-UI](./stream-and-display).
 
 Use `normalized_1000` coordinates for Live Control. `observation_id: "live"` selects the confirmed native frame captured for that response. If input cleanup becomes uncertain, the session pauses new input. Confirm the original operation and release held inputs, then call `reconcile_input()` and `resume_control()` on the `DesktopController`. Wait for a new delivered native frame in that control epoch, or request a fresh `computer_observe`. If the original execution owner is gone, end the session and establish a new authorized share.
+
+Use `OpenAiRealtime` for OpenAI or bind `GoogleRealtime` with scoped credentials for Gemini Live (Google AI or Vertex AI). Both implement `RealtimeModel`, so the same session driver works with either. Commit input and admit each new response explicitly. `ResultDelivery::Unconfirmed` means Gemini Live sent a result without a provider acknowledgment; a reconnect does not resend that uncertain result. Bound resumption and truncation with `ReconnectPolicy` and `RealtimeTruncation` when configuring a direct `RealtimeSession`.
 
 ## Offer a desktop callback to CodeAct
 

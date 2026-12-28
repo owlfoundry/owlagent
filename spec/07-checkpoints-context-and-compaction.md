@@ -388,7 +388,7 @@ then allocates the remaining character budget to in-flight executions, steering 
 latest task, the latest task, its preceding assistant reply, recent tool and reply evidence, and
 older task pairs, in that order. Present the chosen excerpts in chronological order. The default
 budget is 24,000 characters, with a minimum of 2,048 and the patch's separate UTF-8 byte ceiling.
-A Host can opt into a private retained text file with lines of at most 1,000 characters. Preserve
+With `ContextRecoveryOptions`, a Host can choose the character budget and opt into a private retained text file with lines of at most 1,000 characters. Preserve
 pending inputs, explicit deferred boundaries and execution ownership. Quoted historical calls
 remain data. Report lost history independently of the recovery request.
 
