@@ -75,6 +75,7 @@ pub struct InstructionBlock {
 /// contributions without granting instruction authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextBlock {
+    pub(crate) volatile_binding: Option<String>,
     pub(crate) memory: Option<(crate::capability::memory::MemorySource, usize)>,
     pub key: String,
     pub kind: ContextGroup,
@@ -93,6 +94,7 @@ impl ContextBlock {
         Self {
             key: key.into(),
             memory: None,
+            volatile_binding: None,
             kind,
             placement: 0,
             content: content.into(),
@@ -177,6 +179,10 @@ pub(crate) struct ProjectionSelection {
     source_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) media_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    volatile: BTreeMap<usize, (String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) files: Vec<super::media::FileDecision>,
 }
 
 pub(super) struct RenderedProjection {
@@ -263,12 +269,30 @@ impl Snapshot {
         mode: ProjectionMode<'_>,
     ) -> Result<RenderedProjection, SafeFailure> {
         let entries = self.ordered_instructions()?;
-        let rendered: Vec<_> = self.data.iter().map(ContextBlock::render).collect();
+        let mut rendered: Vec<_> = self.data.iter().map(ContextBlock::render).collect();
+        let mut volatile = BTreeMap::new();
+        for (index, block) in self.data.iter().enumerate() {
+            if let Some(binding) = &block.volatile_binding {
+                let content = &mut rendered[index].2;
+                if let ProjectionMode::Resume(Some(saved)) = mode {
+                    let (_, original) = saved
+                        .volatile
+                        .get(&index)
+                        .filter(|(key, _)| key == binding)
+                        .ok_or_else(|| invalid("suspended_context_changed"))?;
+                    content.clone_from(original);
+                }
+                if content.len() > 64 * 1024 {
+                    return Err(invalid("volatile_context_limit"));
+                }
+                volatile.insert(index, (binding.clone(), content.clone()));
+            }
+        }
         let mut keep_instructions = vec![true; entries.len()];
         let mut keep_data = vec![true; rendered.len()];
         let source_digest = source_digest(&entries, &rendered)?;
         if let ProjectionMode::Resume(Some(saved)) = mode {
-            if saved.source_digest != source_digest {
+            if saved.source_digest != source_digest || saved.volatile != volatile {
                 return Err(invalid("suspended_context_changed"));
             }
             for index in &saved.omitted_instructions {
@@ -408,6 +432,8 @@ impl Snapshot {
                         omitted_data: omissions(&keep_data),
                         source_digest,
                         media_digest: None,
+                        volatile,
+                        files: Vec::new(),
                     },
                     instruction_indices,
                 });

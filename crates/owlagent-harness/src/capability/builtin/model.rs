@@ -45,7 +45,8 @@ struct Web {
     limits: RunLimits,
 }
 fn web_routes(v: &RunView<'_>, limits: &RunLimits) -> [Option<&'static str>; 2] {
-    if limits.allowed_hosts.is_some() {
+    if limits.allowed_hosts.is_some() || v.profile().route.origin.api_family == "anthropic-messages"
+    {
         return [None, None];
     }
     let caps = &v.profile().capabilities;
@@ -58,7 +59,9 @@ fn web_routes(v: &RunView<'_>, limits: &RunLimits) -> [Option<&'static str>; 2] 
             && v.native_allowed(kind)
     };
     [
-        ["web_search", "google_search"].into_iter().find(supported),
+        ["web_search", "web_search_preview", "google_search"]
+            .into_iter()
+            .find(supported),
         Some("url_context").filter(supported),
     ]
 }

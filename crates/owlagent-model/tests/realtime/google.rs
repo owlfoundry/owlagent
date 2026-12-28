@@ -400,6 +400,10 @@ async fn proactive_gla_resumes_by_handle_and_repairs_lost_call_inside_original_a
             break call;
         }
     };
+    assert!(matches!(
+        event(&mut session).await,
+        RealtimeEvent::FunctionBatchReady { .. }
+    ));
     received_call.send(()).unwrap();
     assert!(
         matches!(event(&mut session).await, RealtimeEvent::ToolCallsCancelled { calls } if calls == [call.clone()])
@@ -516,5 +520,63 @@ async fn stale_live_handle_uses_confirmed_seed_and_preserves_uncertain_input() {
     );
     assert_eq!(admission.calls(), 2);
     assert_eq!(session.close().await.unresolved_inputs, [receipt]);
+    server.await.unwrap();
+}
+#[tokio::test]
+async fn flushed_desktop_frames_advance_delivery_and_allow_confirmed_rotation() {
+    let listener = listen().await;
+    let (model, _) = bound(&listener, "google-gla", GoogleRealtimeOptions::default());
+    let server = tokio::spawn(async move {
+        let path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+        let mut old = accept(&listener, path, "x-goog-api-key").await;
+        receive(&mut old).await;
+        emit(&mut old, json!({"setupComplete":{}})).await;
+        for _ in 0..2 {
+            assert!(receive(&mut old).await["realtimeInput"]["video"].is_object());
+        }
+        emit(
+            &mut old,
+            json!({"sessionResumptionUpdate":{"resumable":true,"newHandle":"current"}}),
+        )
+        .await;
+        emit(&mut old, json!({"goAway":{"timeLeft":"1s"}})).await;
+        let mut new = accept(&listener, path, "x-goog-api-key").await;
+        assert_eq!(
+            receive(&mut new).await["setup"]["sessionResumption"]["handle"],
+            "current"
+        );
+        emit(&mut new, json!({"setupComplete":{}})).await;
+        let _ = next_text(&mut new).await;
+    });
+    let mut session = model
+        .connect(
+            tools_config(),
+            Arc::new(Admission::default()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let receipt = session
+            .handle()
+            .send_guarded_image(
+                "image/jpeg".into(),
+                Bytes::from_static(&[255, 216, 255, 217]),
+                |_, write| assert!(write()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event(&mut session).await,RealtimeEvent::InputAcknowledged(r) if r==receipt)
+        );
+    }
+    assert!(matches!(
+        event(&mut session).await,
+        RealtimeEvent::Reconnected {
+            state_restored: true
+        }
+    ));
+    assert_eq!(session.close().await.unresolved_inputs, []);
     server.await.unwrap();
 }

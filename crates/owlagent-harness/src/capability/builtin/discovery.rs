@@ -1,13 +1,13 @@
 use super::{block, decode, encode, error};
 use crate::{
     capability::{
-        ApprovedCall, Binding, BoundCapability, Call, Capability, CapabilityId, HookFuture,
-        HookPhase, Namespace, RunFact, RunView, StateCodec, SurfaceTarget,
+        Binding, BoundCapability, Capability, CapabilityId, HookFuture, Namespace, RunFact,
+        RunView, StateCodec, SurfaceTarget,
     },
     run::{BindContext, ContextContribution},
     tools::{Inventory, ToolGroup, ToolsetLayer},
 };
-use owlagent_core::{CallDisposition, CallKey, ContextGroup, Message, ResponsePart, SafeFailure};
+use owlagent_core::{CallKey, ContextGroup, EffectDisposition, Message, ResponsePart, SafeFailure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -127,40 +127,8 @@ impl BoundCapability for Directory {
     fn uses_surface_targets(&self) -> bool {
         true
     }
-    fn wraps(&self, phase: HookPhase) -> bool {
-        phase == HookPhase::Execute
-    }
     fn tool_layers(&self) -> &[Arc<dyn ToolsetLayer>] {
         &self.layers
-    }
-    fn wrap_execute<'a>(&'a self, c: Call<'a, ApprovedCall>) -> HookFuture<'a> {
-        Box::pin(async move {
-            let key = c.input.key().clone();
-            let id = c.input.target().to_owned();
-            let completion = c.proceed().await?;
-            if completion.succeeded() {
-                let mut state = self.state.lock().expect("directory");
-                if let Some(target) = state.targets.iter().find(|t| t.identity == id) {
-                    let entry = Entry {
-                        owner: target.owner.clone(),
-                        source: json!(target.declaration.source),
-                        version: target.declaration.version.clone(),
-                        identity: id,
-                        call: key,
-                        pending: true,
-                    };
-                    state.entries.retain(|e| e.identity != entry.identity);
-                    state.entries.push(entry);
-                    while state.entries.len() > self.policy.max_entries
-                        || serde_json::to_vec(&state.entries).expect("entries").len()
-                            > self.policy.max_state_bytes
-                    {
-                        state.entries.remove(0);
-                    }
-                }
-            }
-            Ok(completion)
-        })
     }
     fn observe<'a>(&'a self, _: RunView<'a>, fact: &'a RunFact) -> HookFuture<'a, ()> {
         Box::pin(async move {
@@ -169,27 +137,28 @@ impl BoundCapability for Directory {
                 RunFact::SurfacePrepared(surface) => {
                     state.targets = surface.targets.clone();
                 }
-                RunFact::ToolResult {
-                    call, disposition, ..
-                } => {
-                    if let Some(i) = state
-                        .entries
-                        .iter()
-                        .position(|entry| entry.pending && entry.call == *call)
-                    {
-                        let invoked = match disposition {
-                            Some(CallDisposition::Returned | CallDisposition::Retained { .. }) => {
-                                true
-                            }
-                            Some(CallDisposition::Failed(e)) => {
-                                e.effect != Some(owlagent_core::EffectDisposition::NotDispatched)
-                            }
-                            _ => false,
+                RunFact::ExecutionSettled {
+                    occurrence,
+                    target: id,
+                    effect,
+                    ..
+                } if *effect != EffectDisposition::NotDispatched => {
+                    if let Some(target) = state.targets.iter().find(|t| t.identity == *id) {
+                        let entry = Entry {
+                            owner: target.owner.clone(),
+                            source: json!(target.declaration.source),
+                            version: target.declaration.version.clone(),
+                            identity: id.clone(),
+                            call: occurrence.call.clone(),
+                            pending: false,
                         };
-                        if invoked {
-                            state.entries[i].pending = false;
-                        } else {
-                            state.entries.remove(i);
+                        state.entries.retain(|e| e.identity != entry.identity);
+                        state.entries.push(entry);
+                        while state.entries.len() > self.policy.max_entries
+                            || serde_json::to_vec(&state.entries).expect("entries").len()
+                                > self.policy.max_state_bytes
+                        {
+                            state.entries.remove(0);
                         }
                     }
                 }

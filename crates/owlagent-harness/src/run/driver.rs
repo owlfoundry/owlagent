@@ -449,6 +449,18 @@ impl RunDriver {
         &mut self,
         entered: &mut EnteredRun,
     ) -> Result<Option<AcceptedOutput>, SafeFailure> {
+        let chain = entered.live().chain.clone();
+        chain
+            .around(RunDraft { _sealed: () }, |_| {
+                Box::pin(self.drive_entered(entered)) as owlagent_core::BoxFuture<'_, _>
+            })
+            .await
+    }
+
+    async fn drive_entered(
+        &mut self,
+        entered: &mut EnteredRun,
+    ) -> Result<Option<AcceptedOutput>, SafeFailure> {
         #[cfg(feature = "realtime")]
         if let Some(start) = self.live_start.take() {
             if self.continuation.is_some()
@@ -461,10 +473,7 @@ impl RunDriver {
             }
             return self.live_steps(entered, start).await;
         }
-        let chain = entered.live().chain.clone();
-        chain
-            .around(RunDraft { _sealed: () }, |_| Box::pin(self.steps(entered)))
-            .await
+        self.steps(entered).await
     }
 
     async fn start_fresh(
@@ -1078,15 +1087,25 @@ impl RunDriver {
         if self.continuation.is_none() {
             self.process_history(run).await?;
         }
-        let (surface, requirement, accepted, issue_base) = chain
-            .around(RequestView::default(), |request| {
-                Box::pin(self.model_step(run, step, request))
-            })
-            .await?;
+        let mut compacted = false;
+        let (surface, requirement, accepted, issue_base) = loop {
+            if let Some(result) = chain
+                .around(RequestView::default(), |request| {
+                    Box::pin(self.model_step(run, step, request, compacted))
+                })
+                .await?
+            {
+                break result;
+            }
+            compacted = true;
+        };
         self.finish_step(run, &surface, &requirement, accepted, issue_base)
             .await
     }
-    async fn process_history(&mut self, run: &mut EnteredRun) -> Result<(), SafeFailure> {
+    pub(super) async fn process_history(
+        &mut self,
+        run: &mut EnteredRun,
+    ) -> Result<(), SafeFailure> {
         let live = run.live();
         let mut staged = None;
         let mut fold = None;
@@ -1100,7 +1119,7 @@ impl RunDriver {
             let next = staged.get_or_insert_with(|| self.history.clone());
             edit_text(next, &patch.edits)?;
             if let Some(prefix) = patch.fold
-                && fold.replace(prefix).is_some()
+                && fold.replace((prefix, layer.hooks.clone())).is_some()
             {
                 return Err(state_failure("conflicting_history_folds"));
             }
@@ -1116,14 +1135,23 @@ impl RunDriver {
             // Validate every owner namespace before publishing the edited history.
             run.flush_state()?;
             let original = std::mem::replace(&mut self.history, next);
-            if let Some(prefix) = fold
-                && let Err(error) = self.fold_prefix(run, prefix).await
-            {
-                self.history = original;
-                return Err(error);
+            if let Some((prefix, owner)) = fold {
+                let mut installed = false;
+                let commit = || {
+                    installed = true;
+                    owner.history_fold_applied();
+                };
+                if let Err(error) = self.fold_prefix(run, prefix, commit).await {
+                    // A failed observer cannot undo an already installed patch.
+                    if !installed {
+                        self.history = original;
+                    }
+                    return Err(error);
+                }
+            } else {
+                self.snapshot_step(run.live());
+                run.live().chain.observe(&RunFact::HistoryReplaced).await?;
             }
-            self.snapshot_step(run.live());
-            run.live().chain.observe(&RunFact::HistoryReplaced).await?;
         }
         Ok(())
     }
@@ -1136,20 +1164,24 @@ impl RunDriver {
         run: &mut EnteredRun,
         step: &StepFacts,
         request: RequestView,
+        compacted: bool,
     ) -> Result<
-        (
+        Option<(
             Arc<PreparedSurface>,
             OutputRequirement,
             GenerationEnd,
             usize,
-        ),
+        )>,
         StepFailure,
     > {
-        let PreparedStep {
-            surface,
+        let Some(PreparedStep {
+            mut surface,
             projection,
             baseline,
-        } = self.prepare(run, step, request).await?;
+        }) = self.prepare(run, step, request, compacted).await?
+        else {
+            return Ok(None);
+        };
         self.protect_request(run.live(), run.state(), step).await?;
         let mut binding = self.generation_binding(&run.live().model);
         let path = if let Some(restore) = self.continuation.take() {
@@ -1203,7 +1235,7 @@ impl RunDriver {
                     step.reason,
                     path,
                     PreparedStep {
-                        surface: &surface,
+                        surface: &mut surface,
                         projection,
                         baseline,
                     },
@@ -1278,7 +1310,7 @@ impl RunDriver {
             }
             outcome => outcome?,
         };
-        Ok((surface, requirement, accepted, issue_base))
+        Ok(Some((surface, requirement, accepted, issue_base)))
     }
 
     #[expect(
@@ -1483,7 +1515,14 @@ impl RunDriver {
             Some(FrontierEvidence::Interrupted { .. })
         ) {
             return self
-                .settle_batch(run, surface, parts, blocked)
+                .settle_batch(
+                    run,
+                    surface,
+                    parts,
+                    blocked,
+                    #[cfg(feature = "realtime")]
+                    &[],
+                )
                 .await
                 .map_err(StepFailure::Run);
         }
@@ -1576,7 +1615,7 @@ impl RunDriver {
             surface,
             baseline,
             mut projection,
-        }: PreparedStep<&PreparedSurface>,
+        }: PreparedStep<&mut Arc<PreparedSurface>>,
         cancel: &CancellationToken,
         #[cfg(feature = "otel")] parent_span: Option<&opentelemetry::Context>,
     ) -> Result<GenerationEnd, SafeFailure> {
@@ -1648,10 +1687,15 @@ impl RunDriver {
                 Some(owlagent_model::RecoveryProposal::Fallback { route }) => {
                     run.switch_route(&route)?;
                     self.snapshot_step(run.live());
+                    *surface = self.prepare_surface(run, &baseline.step).await?.0;
                     let live = run.live();
                     let mut snapshot = baseline.snapshot.clone();
+                    self.attach_surface(&mut snapshot, surface);
                     let mut options = baseline.options.clone();
-                    baseline.project(live, &mut snapshot, &mut options).await?;
+                    options.tools = surface.tools().to_vec();
+                    options.tools.extend(live.native_tools.clone());
+                    Self::project_request(&baseline.request, live, &mut snapshot, &mut options)
+                        .await?;
                     options.requested_id = live.model.selector.id.clone();
                     projection = self
                         .render_media(live, &snapshot, options, baseline.fallback.as_ref(), None)
@@ -2135,9 +2179,13 @@ impl RunDriver {
         run: &mut EnteredRun,
         step: &StepFacts,
         request: RequestView,
-    ) -> Result<PreparedStep, SafeFailure> {
+        compacted: bool,
+    ) -> Result<Option<PreparedStep>, SafeFailure> {
         let (surface, output, fallback) = self.prepare_surface(run, step).await?;
-        let mut snapshot = self.request_snapshot(run, step, &surface, true).await?;
+        let mut snapshot = self.request_snapshot(run, step, true).await?;
+        if compacted {
+            self.memory.discard_projection(&mut snapshot.data);
+        }
         let live = run.live();
         let mut tools = surface.tools().to_vec();
         tools.extend(live.native_tools.clone());
@@ -2150,12 +2198,14 @@ impl RunDriver {
             ..Default::default()
         };
         let baseline = Box::new(ProjectionBaseline {
+            step: step.clone(),
             snapshot: snapshot.clone(),
             request,
             options: options.clone(),
             fallback: fallback.clone(),
         });
-        baseline.project(live, &mut snapshot, &mut options).await?;
+        self.attach_surface(&mut snapshot, &surface);
+        Self::project_request(&baseline.request, live, &mut snapshot, &mut options).await?;
         let suspended = self.continuation.as_ref().map(|restore| {
             restore
                 .routes
@@ -2173,7 +2223,9 @@ impl RunDriver {
             .await
         {
             Err(error)
-                if error.code == "request_context_budget_exceeded" && suspended.is_none() =>
+                if error.code == "request_context_budget_exceeded"
+                    && suspended.is_none()
+                    && !compacted =>
             {
                 let Some(timeout) = live
                     .compaction
@@ -2183,17 +2235,15 @@ impl RunDriver {
                     return Err(error);
                 };
                 self.compact(run, Some(timeout), None).await?;
-                self.memory.discard_projection(&mut snapshot.data);
-                self.render_media(run.live(), &snapshot, options, fallback.as_ref(), None)
-                    .await?
+                return Ok(None);
             }
             result => result?,
         };
-        Ok(PreparedStep {
+        Ok(Some(PreparedStep {
             baseline,
             surface,
             projection,
-        })
+        }))
     }
 
     async fn render_media(
@@ -2216,11 +2266,18 @@ impl RunDriver {
         );
         let wire = projected.as_ref().unwrap_or(&canonical);
         let history = recovery::projected(wire).map_or(Cow::Borrowed(wire), Cow::Owned);
-        let media = self.project_media(live, history, suspended.is_some()).await;
+        let media = self
+            .project_media(
+                live,
+                history,
+                suspended.map(|s| s.as_ref().map_or(&[][..], |s| s.files.as_slice())),
+            )
+            .await;
         let result = media.and_then(|media| {
             if let Some(saved) = suspended
-                && saved.as_ref().and_then(|saved| saved.media_digest.as_ref())
+                && (saved.as_ref().and_then(|saved| saved.media_digest.as_ref())
                     != media.digest.as_ref()
+                    || saved.as_ref().is_some_and(|s| s.files != media.files))
             {
                 return Err(super::projection::invalid("suspended_media_changed"));
             }
@@ -2236,6 +2293,7 @@ impl RunDriver {
                 mode,
             )?;
             projection.selection.media_digest = media.digest;
+            projection.selection.files = media.files;
             Ok(projection)
         });
         self.history = canonical;
@@ -2246,7 +2304,6 @@ impl RunDriver {
         &mut self,
         run: &mut EnteredRun,
         step: &StepFacts,
-        surface: &PreparedSurface,
         include_memory: bool,
     ) -> Result<super::projection::Snapshot, SafeFailure> {
         use super::{
@@ -2260,7 +2317,6 @@ impl RunDriver {
             return Err(super::projection::invalid("request_context_denied"));
         }
         let mut contribution = run.context_contribution(!include_memory).await?;
-        contribution.data.extend(surface.definition_data());
         let live = run.live();
         let mut instructions = Vec::new();
         let mut required = |source, stable_id, text, position| {
@@ -2285,17 +2341,6 @@ impl RunDriver {
                 "definition".into(),
                 self.definition.instructions().into(),
                 i32::MIN,
-            );
-        }
-        for (index, instruction) in surface.instructions().iter().enumerate() {
-            let [Content::Text(text)] = instruction.content.as_slice() else {
-                unreachable!("surface emits text instructions")
-            };
-            required(
-                InstructionAuthority::Surface,
-                format!("surface:{index}"),
-                text.clone(),
-                i32::MIN + 1,
             );
         }
         let old = self
@@ -2329,8 +2374,6 @@ impl RunDriver {
             return Err(super::projection::invalid("required_skill_unavailable"));
         }
         instructions.extend(contribution.instructions);
-        contribution.data.sort_by_key(|block| block.placement);
-        self.memory.index(&contribution.data);
         Ok(Snapshot {
             instructions,
             data: contribution.data,
@@ -2338,7 +2381,41 @@ impl RunDriver {
         })
     }
 
-    fn project_messages(
+    /// Add route-owned guidance only after capturing the route-independent baseline.
+    pub(super) fn attach_surface(
+        &mut self,
+        snapshot: &mut super::projection::Snapshot,
+        surface: &PreparedSurface,
+    ) {
+        use super::{
+            ContextRetention, InstructionBlock, InstructionPlacement,
+            projection::InstructionAuthority,
+        };
+        for (index, instruction) in surface.instructions().iter().enumerate() {
+            let [Content::Text(text)] = instruction.content.as_slice() else {
+                unreachable!("surface emits text instructions")
+            };
+            snapshot.instructions.push((
+                InstructionAuthority::Surface,
+                InstructionBlock {
+                    stable_id: format!("surface:{index}"),
+                    text: text.clone(),
+                    placement: InstructionPlacement {
+                        position: i32::MIN + 1,
+                        exclusive: false,
+                    },
+                    role: None,
+                    stability: InstructionStability::Static,
+                    retention: ContextRetention::Required,
+                },
+            ));
+        }
+        snapshot.data.extend(surface.definition_data());
+        snapshot.data.sort_by_key(|block| block.placement);
+        self.memory.index(&snapshot.data);
+    }
+
+    pub(super) fn project_messages(
         &self,
         projection: &MessageProjection,
     ) -> Result<Option<CanonicalHistory>, SafeFailure> {
@@ -2670,6 +2747,7 @@ struct RestoringGeneration {
 }
 
 struct ProjectionBaseline {
+    step: StepFacts,
     snapshot: super::projection::Snapshot,
     request: RequestView,
     options: ProjectionOptions,
@@ -2786,9 +2864,9 @@ fn public_request_part(part: &RequestPart) -> Option<RequestPart> {
     }
 }
 
-impl ProjectionBaseline {
-    async fn project(
-        &self,
+impl RunDriver {
+    pub(super) async fn project_request(
+        request: &RequestView,
         live: &LiveRun,
         snapshot: &mut super::projection::Snapshot,
         options: &mut ProjectionOptions,
@@ -2806,8 +2884,8 @@ impl ProjectionBaseline {
             output: options.output.clone(),
             tool_choice: options.settings.tool_choice.clone(),
             profile: live.model.profile.clone(),
-            instructions: self.request.instructions.clone(),
-            messages: self.request.messages.clone(),
+            instructions: request.instructions.clone(),
+            messages: request.messages.clone(),
             settings: super::ModelSettingsPatch::default(),
         };
         for layer in &live.chain.layers {

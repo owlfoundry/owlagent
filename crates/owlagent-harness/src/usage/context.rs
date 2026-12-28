@@ -164,8 +164,12 @@ impl<'a> Occurrences<'a> {
             RequestPart::UserInput { content, .. } | RequestPart::RetryPrompt { content, .. } => {
                 (content, ContextGroup::Conversation, None)
             }
-            RequestPart::Continuation { context, .. } => {
-                (context, ContextGroup::RuntimeState, None)
+            RequestPart::Continuation {
+                context, reason, ..
+            } => {
+                let label = matches!(reason.as_str(), "compaction" | "context_recovery")
+                    .then(|| reason.clone());
+                (context, ContextGroup::RuntimeState, label)
             }
             RequestPart::ToolReturn(result) => {
                 let target = calls.get(&result.call);
@@ -402,6 +406,28 @@ mod tests {
     use super::*;
     use owlagent_core::{ResponseId, ToolReturnPart};
     use serde_json::json;
+
+    #[test]
+    fn continuations_attribute_only_named_history_transformations() {
+        let mut projection = Occurrences::default();
+        let parts = ["compaction", "context_recovery", "untrusted"].map(|reason| {
+            RequestPart::Continuation {
+                source: owlagent_core::ContinuationSource::Transformation,
+                reason: reason.into(),
+                context: vec![Content::Text("data".into())],
+                annotations: BTreeMap::new(),
+            }
+        });
+        for part in &parts {
+            projection
+                .request_part(part, None, &BTreeMap::new())
+                .unwrap();
+        }
+        let items = &projection.details.0[&ContextGroup::RuntimeState];
+        assert_eq!(items["compaction"].characters, 4);
+        assert_eq!(items["context_recovery"].characters, 4);
+        assert!(!items.contains_key("untrusted"));
+    }
 
     #[test]
     fn proxy_arguments_and_successful_memory_reads_are_attributed_separately() {

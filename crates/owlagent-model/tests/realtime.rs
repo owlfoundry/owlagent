@@ -2061,3 +2061,32 @@ async fn guarded_image_rejection_is_not_written_or_recorded_as_pending_input() {
     assert_eq!(session.close().await.unresolved_inputs, []);
     server.await.unwrap();
 }
+#[tokio::test]
+async fn manual_mode_accepts_only_requested_input_transcription() {
+    let listener = listen().await;
+    let model = model(&listener, limits());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener).await;
+        let update = recv(&mut ws, "session.update").await;
+        let input = &update["session"]["audio"]["input"];
+        assert_eq!(input["transcription"]["model"], "gpt-4o-mini-transcribe");
+        emit(
+            &mut ws,
+            json!({"type":"session.updated","session":{"audio":{"input":input}}}),
+        )
+        .await;
+        assert!(next_text(&mut ws).await.is_none());
+    });
+    let mut config = config();
+    config.input_transcription = true;
+    let session = model
+        .connect(
+            config,
+            Arc::new(Admission::default()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    session.close().await;
+    server.await.unwrap();
+}

@@ -698,22 +698,7 @@ impl Owner {
         }
     }
 
-    async fn reconnect_after(&mut self, failure: SafeFailure) -> Result<(), SafeFailure> {
-        if self.is_closing
-            || self.closing.is_cancelled()
-            || self.dropped.is_cancelled()
-            || !matches!(
-                failure.code.as_str(),
-                "realtime_socket_eof" | "realtime_read_failed" | "realtime_write_failed"
-            )
-            || self.reconnect.max_per_drop == 0
-            || self.reconnects >= self.reconnect.max_per_session
-        {
-            return Err(failure);
-        }
-        if let Some(notify) = &self.transport_reset {
-            notify(crate::realtime::RealtimeTransportReset::Disconnected);
-        }
+    fn interrupt_pending_items(&mut self) {
         self.stop_audio();
         if let Some(result) = self.result.take() {
             self.unresolved_results.push(result.evidence.clone());
@@ -730,6 +715,25 @@ impl Owner {
         if !calls.is_empty() {
             self.enqueue(RealtimeEvent::ToolCallsCancelled { calls }, None);
         }
+    }
+
+    async fn reconnect_after(&mut self, failure: SafeFailure) -> Result<(), SafeFailure> {
+        if self.is_closing
+            || self.closing.is_cancelled()
+            || self.dropped.is_cancelled()
+            || !matches!(
+                failure.code.as_str(),
+                "realtime_socket_eof" | "realtime_read_failed" | "realtime_write_failed"
+            )
+            || self.reconnect.max_per_drop == 0
+            || self.reconnects >= self.reconnect.max_per_session
+        {
+            return Err(failure);
+        }
+        if let Some(notify) = &self.transport_reset {
+            notify(crate::realtime::RealtimeTransportReset::Disconnected);
+        }
+        self.interrupt_pending_items();
         if let Some(active) = self.active.take() {
             active.suppressed.store(true, Ordering::Release);
             let evidence = active.guard.evidence().clone();
@@ -772,6 +776,7 @@ impl Owner {
                         &self.thread,
                         &self.update,
                         seed.as_deref().unwrap_or(&self.history),
+                        self.input_transcription,
                         &self.dropped,
                     )
                     .await
@@ -1458,7 +1463,7 @@ impl Owner {
             return Ok(());
         }
         match kind {
-            EventKind::SessionUpdated => return frame.assert_manual(),
+            EventKind::SessionUpdated => return frame.assert_manual(self.input_transcription),
             EventKind::SessionCreated => return Err(protocol("realtime_session_replaced")),
             EventKind::ItemAdded | EventKind::ItemDone => {
                 return self.item_ack(frame.item);

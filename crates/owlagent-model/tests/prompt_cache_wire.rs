@@ -99,7 +99,7 @@ fn profile(adapter: &str, family: &str, model_id: &str) -> ModelProfile {
             },
             native_tools: Support::Yes,
             output_tool: Support::Yes,
-            native_tool_kinds: Some(BTreeSet::from(["custom".into()])),
+            native_tool_kinds: Some(BTreeSet::from(["code_execution_20250522".into()])),
             output_limit: Some(2048),
             ..ModelCapabilities::default()
         },
@@ -808,9 +808,9 @@ async fn anthropic_slots_lookback_and_ttls_follow_wire_block_order() {
         let h = anthropic_tool_dialog(gap);
         let mut opts = plan("D1");
         opts.tools = vec![ToolDefinition::Native {
-            name: "deferred".into(),
-            options: json!({"defer_loading":true,"input_schema":{"type":"object"}}),
-            kind: "custom".into(),
+            name: "code_execution".into(),
+            options: json!({"defer_loading":true}),
+            kind: "code_execution_20250522".into(),
         }];
         if loadable {
             let mut regular = tool("lookup");

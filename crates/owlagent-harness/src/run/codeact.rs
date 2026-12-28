@@ -129,6 +129,7 @@ pub(super) struct CallbackRequest {
 }
 
 pub(super) struct CallbackCompletion {
+    pub(super) approved: crate::capability::ApprovedCall,
     pub(super) request: CallbackRequest,
     pub(super) policy: ReplyPolicy,
     pub(super) evidence: EffectEvidence,
@@ -733,13 +734,13 @@ impl RunDriver {
             PumpPhase::Finish,
             Box::pin(
                 live.chain
-                    .validate(&call.key, &target.identity, arguments, false, |args| {
+                    .validate_tool(&call, target, arguments, false, |args| {
                         self.prepare_call(
                             &nested_live,
                             target,
                             &call,
                             args,
-                            occurrence,
+                            occurrence.clone(),
                             true,
                             #[cfg(feature = "otel")]
                             tool.as_ref(),
@@ -777,18 +778,24 @@ impl RunDriver {
                 }
                 match Box::pin(live.chain.around(
                     crate::capability::ApprovedCall {
-                        call: call.key.clone(),
+                        occurrence,
                         target: target.identity.clone(),
                     },
-                    |_| self.admit_prepared(&nested_live, state, *invocation, Some(batch)),
+                    |approved| async {
+                        let wait = self
+                            .admit_prepared(&nested_live, state, *invocation, Some(batch))
+                            .await?;
+                        Ok((approved, wait))
+                    },
                 ))
                 .await
                 {
-                    Ok(wait) => Some(Box::pin(async move {
+                    Ok((approved, wait)) => Some(Box::pin(async move {
                         let (_, evidence) = wait.await;
                         #[cfg(feature = "otel")]
                         drop(tool);
                         CallbackCompletion {
+                            approved,
                             request,
                             policy,
                             evidence,
@@ -800,6 +807,13 @@ impl RunDriver {
                         None
                     }
                 }
+            }
+            Ok(PreparedCall::Reply(CallReply::Return(reply))) if matches!(&reply.disposition, CallDisposition::Skipped { reason } if reason == "validation_checkpoint") =>
+            {
+                request.finish(Ok(
+                    serde_json::json!({"status":"validation_checkpoint", "content":reply.content}),
+                ));
+                None
             }
             Ok(PreparedCall::Reply(reply)) => {
                 batch.complete_callback(request, &policy, &reply);

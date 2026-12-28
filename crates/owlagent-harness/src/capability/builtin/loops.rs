@@ -69,6 +69,9 @@ impl Streak {
     }
 }
 impl BoundCapability for Detector {
+    fn requires_driver_actions(&self) -> bool {
+        matches!(self.policy.action, LoopAction::Nudge)
+    }
     fn wraps(&self, _: HookPhase) -> bool {
         false
     }

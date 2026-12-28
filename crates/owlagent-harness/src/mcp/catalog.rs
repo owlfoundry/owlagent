@@ -238,6 +238,7 @@ impl BoundedPrefixToolset<'_> {
                 declaration.supports_object_refs = !policy.object_fields.is_empty();
                 declaration.max_dispatch_bytes =
                     Some(server.client.limits.max_frame_bytes.saturating_sub(1024));
+                declaration.max_result_bytes = server.client.limits.max_result_bytes;
                 declaration.retry_limit = 0;
                 declaration.release_after =
                     self.release.filter(|_| policy.object_fields.is_empty());

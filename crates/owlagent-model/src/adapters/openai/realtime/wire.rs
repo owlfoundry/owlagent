@@ -561,7 +561,7 @@ where
 }
 
 impl Frame<'_> {
-    pub(super) fn assert_manual(&self) -> Result<(), SafeFailure> {
+    pub(super) fn assert_manual(&self, expected_transcription: bool) -> Result<(), SafeFailure> {
         self.session
             .as_ref()
             .and_then(|session| session.audio.as_ref())
@@ -570,9 +570,16 @@ impl Frame<'_> {
                 input
                     .turn_detection
                     .is_some_and(|field| field.get() == "null")
-                    && input
-                        .transcription
-                        .is_none_or(|field| field.get() == "null")
+                    && if expected_transcription {
+                        input.transcription.is_some_and(|field| {
+                            serde_json::from_str::<Value>(field.get())
+                                .is_ok_and(|value| value["model"] == "gpt-4o-mini-transcribe")
+                        })
+                    } else {
+                        input
+                            .transcription
+                            .is_none_or(|field| field.get() == "null")
+                    }
             })
             .map(|_| ())
             .ok_or_else(|| protocol("realtime_manual_mode_unconfirmed"))

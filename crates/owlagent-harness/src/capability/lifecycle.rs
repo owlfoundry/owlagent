@@ -255,6 +255,14 @@ pub trait BoundCapability: Send + Sync + 'static {
     fn wrap_output<'a>(&'a self, c: OutputCall<'a>) -> OutputHookFuture<'a> {
         c.proceed()
     }
+    /// Set when this binding needs a new driver decision between model turns.
+    /// A Live connection cannot execute these actions against a fixed declaration.
+    fn requires_driver_actions(&self) -> bool {
+        false
+    }
+    /// Commit the pending fold proposed by this binding. Called only after installation,
+    /// before fallible history observers and checkpoint publication.
+    fn history_fold_applied(&self) {}
     fn process_history<'a>(&'a self, _v: RunView<'a>) -> HookFuture<'a, Option<HistoryPatch>> {
         Box::pin(std::future::ready(Ok(None)))
     }

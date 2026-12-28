@@ -62,9 +62,17 @@ impl<'a, I, O, E> Call<'a, I, O, E> {
 }
 /// An observation, not a provider response, grant or execution receipt.
 pub struct Completion {
+    phase: HookPhase,
     succeeded: bool,
 }
 impl Completion {
+    /// `Some(true)` means the driver accepted the invocation, not that the tool succeeded.
+    /// Observe `RunFact::ExecutionSettled` for the occurrence's actual disposition.
+    #[must_use]
+    pub fn admitted(&self) -> Option<bool> {
+        (self.phase == HookPhase::Execute).then_some(self.succeeded)
+    }
+    /// Success of this wrapper phase. Execute wraps admission only; see `Self::admitted`.
     #[must_use]
     pub fn succeeded(&self) -> bool {
         self.succeeded
@@ -84,7 +92,7 @@ pub struct RequestView {
     pub messages: MessageProjection,
 }
 /// Edits use canonical indices. Prefix omission runs after edits and only affects the wire request.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct MessageProjection {
     pub edits: Vec<TextEdit>,
     pub omit_prefix: usize,
@@ -130,13 +138,17 @@ impl ArgumentsDraft {
     }
 }
 pub struct ApprovedCall {
-    pub(crate) call: CallKey,
+    pub(crate) occurrence: owlagent_core::TargetOccurrence,
     pub(crate) target: String,
 }
 impl ApprovedCall {
     #[must_use]
     pub fn key(&self) -> &CallKey {
-        &self.call
+        &self.occurrence.call
+    }
+    #[must_use]
+    pub fn occurrence(&self) -> &owlagent_core::TargetOccurrence {
+        &self.occurrence
     }
     #[must_use]
     pub fn target(&self) -> &str {
@@ -162,6 +174,14 @@ pub enum RunFact {
         name: String,
         arguments_digest: String,
     },
+    /// One driver settlement per admitted invocation, including each nested callback.
+    ExecutionSettled {
+        occurrence: owlagent_core::TargetOccurrence,
+        target: String,
+        effect: owlagent_core::EffectDisposition,
+        disposition: Option<owlagent_core::CallDisposition>,
+    },
+    /// Canonical model-facing reply, shared by the entire outer call.
     ToolResult {
         call: CallKey,
         disposition: Option<owlagent_core::CallDisposition>,
@@ -194,7 +214,7 @@ pub struct PrefixFold {
     pub message_count: usize,
     pub summary: String,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TextEdit {
     pub message: usize,
     pub part: usize,
@@ -670,7 +690,7 @@ impl Chain {
         tokio::select! {
             biased;
             result = &mut terminal => {
-                if done.send(Completion { succeeded: result.is_ok() }).is_ok()
+                if done.send(Completion { phase: I::PHASE, succeeded: result.is_ok() }).is_ok()
                     && let Ok(Err(error)) = observe.await
                 {
                     if matches!(I::PHASE, HookPhase::Validate | HookPhase::Output) {

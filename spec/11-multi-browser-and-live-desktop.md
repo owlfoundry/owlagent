@@ -333,7 +333,10 @@ first-input memory recall nor consume between-step actions for an ordinary prima
 `open_screen_stream` captures at most one frame per second with a 1280-pixel longest edge and
 change suppression. Check the optional Host `frame_delivery` guard on every send. Track the last
 frame confirmed delivered on the current share and stream. Captured, skipped, rejected or
-uncertain frames cannot replace that basis. A delivery gap that makes the current basis
+uncertain frames cannot replace that basis. Gemini Live has no per-frame provider ACK. For a
+protected frame, the adapter confirms transport delivery on a successful guarded socket flush
+or a covering session-resumption update. This does not prove provider processing or model
+attention. A delivery gap that makes the current basis
 ambiguous suspends input until a fresh verified frame arrives.
 
 A response captures its control epoch, optional native share and optional confirmed frame basis.

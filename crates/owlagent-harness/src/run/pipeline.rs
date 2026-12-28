@@ -1319,9 +1319,12 @@ pub(super) fn failed_error(call: &CallKey, mut error: SafeFailure) -> CallReply 
     returned(call.clone(), CallDisposition::Failed(error))
 }
 
-#[cfg(feature = "browser")]
 fn result_annotations(result: &ToolResult) -> BTreeMap<String, Value> {
     match result {
+        ToolResult::Succeeded(Ok(content)) if matches!(content.as_slice(), [Content::Structured { role, .. }] if role == "owlagent.skill") => {
+            BTreeMap::from([("owlagent.cold_start".into(), Value::from("preserve"))])
+        }
+        #[cfg(feature = "browser")]
         ToolResult::Browser(output, _) => super::media::browser_geometry(output),
         _ => BTreeMap::new(),
     }
@@ -1336,11 +1339,7 @@ fn result(
     let succeeded = EffectDisposition::Terminal {
         outcome: TerminalEffectOutcome::Succeeded,
     };
-    #[cfg(feature = "browser")]
-    let annotations = result_annotations(&result);
-    #[cfg(not(feature = "browser"))]
-    let annotations = BTreeMap::new();
-    let mut annotations = annotations;
+    let mut annotations = result_annotations(&result);
     let (effect, mut disposition, content) = match result {
         #[cfg(feature = "browser")]
         ToolResult::Browser(output, max_result_bytes) => {

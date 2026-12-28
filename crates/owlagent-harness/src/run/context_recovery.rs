@@ -240,7 +240,7 @@ impl RecoveryHistory {
         let mut steer_budget = remaining / 3;
         let before_steer = steer_budget;
         for (index, fragment) in self.fragments.iter().enumerate().rev() {
-            if fragment.kind == Kind::Steer && latest.is_some_and(|latest| index > latest) {
+            if fragment.kind == Kind::Steer && latest.is_none_or(|latest| index > latest) {
                 add(
                     index + 1,
                     "\n## Steering\n",
@@ -251,29 +251,43 @@ impl RecoveryHistory {
             }
         }
         remaining -= before_steer - steer_budget;
+        let evidence = |index: usize, fragment: &Fragment| {
+            Some(index) != previous
+                && matches!(fragment.kind, Kind::Trace | Kind::Assistant)
+                && latest.is_none_or(|latest| index > latest || fragment.kind == Kind::Trace)
+        };
+        let reserve = if self
+            .fragments
+            .iter()
+            .enumerate()
+            .any(|(i, f)| evidence(i, f))
+        {
+            (remaining / 6).min(824)
+        } else {
+            0
+        };
+        let mut primary = remaining - reserve;
+        if let Some(index) = previous {
+            add(
+                index + 1,
+                "\n## Assistant preceding latest task\n",
+                &self.fragments[index].text,
+                (primary / 4).min(4_000),
+                &mut primary,
+            );
+        }
         if let Some(index) = latest {
             add(
                 index + 1,
                 "\n## Latest task\n",
                 &self.fragments[index].text,
                 usize::MAX,
-                &mut remaining,
+                &mut primary,
             );
         }
-        if let Some(index) = previous {
-            add(
-                index + 1,
-                "\n## Assistant preceding latest task\n",
-                &self.fragments[index].text,
-                4_000,
-                &mut remaining,
-            );
-        }
+        remaining = primary + reserve;
         for (index, fragment) in self.fragments.iter().enumerate().rev() {
-            if Some(index) != previous
-                && matches!(fragment.kind, Kind::Trace | Kind::Assistant)
-                && latest.is_none_or(|latest| index > latest || fragment.kind == Kind::Trace)
-            {
+            if evidence(index, fragment) {
                 add(
                     index + 1,
                     "\n## Recent evidence\n",
@@ -283,6 +297,19 @@ impl RecoveryHistory {
                 );
             }
         }
+        self.earlier_pairs(latest, previous, &mut remaining, add);
+        header.extend(selected.values().map(String::as_str));
+        header.push_str(RESUME);
+        header
+    }
+
+    fn earlier_pairs(
+        &self,
+        latest: Option<usize>,
+        previous: Option<usize>,
+        remaining: &mut usize,
+        mut add: impl FnMut(usize, &str, &str, usize, &mut usize),
+    ) {
         for (index, fragment) in self.fragments.iter().enumerate().rev() {
             if Some(index) != latest && fragment.kind == Kind::Task {
                 add(
@@ -290,7 +317,7 @@ impl RecoveryHistory {
                     "\n## Earlier task\n",
                     &fragment.text,
                     2_000,
-                    &mut remaining,
+                    remaining,
                 );
                 if let Some(reply) = self
                     .fragments
@@ -303,14 +330,11 @@ impl RecoveryHistory {
                         "\n## Earlier reply\n",
                         &reply.text,
                         2_000usize.saturating_sub(fragment.text.chars().count()),
-                        &mut remaining,
+                        remaining,
                     );
                 }
             }
         }
-        header.extend(selected.values().map(String::as_str));
-        header.push_str(RESUME);
-        header
     }
 }
 
@@ -338,4 +362,39 @@ fn clip(text: &str, max: usize) -> String {
     result.push_str(MARKER);
     result.extend(text.chars().skip(count - tail));
     result
+}
+#[test]
+fn bounded_recovery_reserves_context_and_keeps_unattributed_steering() {
+    let mut history = RecoveryHistory {
+        executions: String::new(),
+        fragments: vec![
+            Fragment {
+                kind: Kind::Assistant,
+                text: "prior answer".into(),
+            },
+            Fragment {
+                kind: Kind::Task,
+                text: "lengthy input".repeat(900),
+            },
+            Fragment {
+                kind: Kind::Trace,
+                text: "important evidence".into(),
+            },
+            Fragment {
+                kind: Kind::Steer,
+                text: "steer now".into(),
+            },
+        ],
+    };
+    let text = history.reconstruct(2048, None);
+    for expected in [
+        "prior answer",
+        "lengthy input",
+        "important evidence",
+        "steer now",
+    ] {
+        assert!(text.contains(expected));
+    }
+    history.fragments.remove(1);
+    assert!(history.reconstruct(2048, None).contains("steer now"));
 }

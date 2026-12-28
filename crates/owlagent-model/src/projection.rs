@@ -1267,7 +1267,10 @@ fn project_response(
                             .capabilities
                             .native_tool_kinds
                             .as_ref()
-                            .is_some_and(|set| set.contains(&call.kind))
+                            .is_some_and(|set| {
+                                set.iter()
+                                    .any(|kind| profile.matches_native_kind(kind, &call.kind))
+                            })
                 }
                 ResponsePart::NativeToolResult(_) => {
                     profile.capabilities.native_tools == Support::Yes

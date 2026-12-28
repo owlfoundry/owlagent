@@ -51,7 +51,7 @@ struct Active {
     thought: bool,
     usage: UsageAccumulator,
     raw_usage: GoogleUsage,
-    calls: BTreeMap<String, (LiveCall, String)>,
+    calls: BTreeMap<String, (LiveCall, String, CancellationToken)>,
     seen_calls: BTreeSet<String>,
     suppress: Arc<AtomicBool>,
     interrupted: bool,
@@ -141,6 +141,25 @@ impl Active {
         Ok(done)
     }
 
+    fn ready_batch(&self, events: &mut Vec<RealtimeEvent>) {
+        let calls: BTreeMap<_, _> = events
+            .iter()
+            .filter_map(|event| {
+                let RealtimeEvent::FunctionCall { call, .. } = event else {
+                    return None;
+                };
+                let (_, _, token) = self.calls.get(&call.provider_call_id)?;
+                Some((call.clone(), token.clone()))
+            })
+            .collect();
+        if !calls.is_empty() {
+            events.push(RealtimeEvent::FunctionBatchReady {
+                evidence: Box::new(self.guard.evidence().clone()),
+                calls,
+            });
+        }
+    }
+
     fn complete_parts(&self, part: &OutputPart, out: &mut Vec<RealtimeEvent>) {
         if !self.interrupted {
             if !self.text.is_empty() {
@@ -218,8 +237,10 @@ impl Active {
                     provider_call_id: id.to_owned(),
                     ordinal,
                 };
-                self.calls
-                    .insert(id.to_owned(), (call.clone(), name.to_owned()));
+                self.calls.insert(
+                    id.to_owned(),
+                    (call.clone(), name.to_owned(), CancellationToken::new()),
+                );
                 out.push(RealtimeEvent::FunctionCall {
                     call,
                     name: name.to_owned(),
@@ -231,7 +252,9 @@ impl Active {
             let ids = cancellation["ids"].as_array().ok_or_else(invalid)?;
             let mut cancelled_calls = Vec::new();
             for id in ids {
-                if let Some((call, _)) = self.calls.remove(id.as_str().ok_or_else(invalid)?) {
+                if let Some((call, _, token)) = self.calls.remove(id.as_str().ok_or_else(invalid)?)
+                {
+                    token.cancel();
                     cancelled_calls.push(call);
                 }
             }
@@ -419,7 +442,13 @@ impl Owner {
             .as_mut()
             .map_or_default(|active| std::mem::take(&mut active.calls));
         if !lost.is_empty() {
-            let calls = lost.values().map(|(call, _)| call.clone()).collect();
+            let calls = lost
+                .values()
+                .map(|(call, _, token)| {
+                    token.cancel();
+                    call.clone()
+                })
+                .collect();
             self.enqueue(RealtimeEvent::ToolCallsCancelled { calls }, None);
         }
         let mut retries = 0;
@@ -493,9 +522,9 @@ impl Owner {
         &mut self,
         socket: &mut Socket,
         active: &mut Active,
-        lost: &BTreeMap<String, (LiveCall, String)>,
+        lost: &BTreeMap<String, (LiveCall, String, CancellationToken)>,
     ) -> Result<(), SafeFailure> {
-        let repaired = lost.iter().map(|(id, (_, name))| json!({"id": id, "name": name, "response": {"error": "Tool execution was interrupted."}})).collect::<Vec<_>>();
+        let repaired = lost.iter().map(|(id, (_, name, _))| json!({"id": id, "name": name, "response": {"error": "Tool execution was interrupted."}})).collect::<Vec<_>>();
         let body = wire::encode(
             &json!({"toolResponse": {"functionResponses": repaired}}),
             self.limits.event_bytes,
@@ -581,6 +610,10 @@ impl Owner {
                     io.run(self.socket.flush())
                         .await?
                         .map_err(|_| protocol("google_live_connection_lost"))?;
+                    // Gemini has no per-item receipt. A guarded frame is delivered at flush;
+                    // a later resumption snapshot independently establishes resumability.
+                    self.inputs_on_wire.pop();
+                    self.enqueue(RealtimeEvent::InputAcknowledged(receipt.clone()), None);
                     let _ = reply.send(Ok(Some(receipt)));
                 } else {
                     let _ = reply.send(Ok(None));
@@ -831,10 +864,10 @@ impl Owner {
             )));
             return Ok(());
         };
-        let Some((known, name)) = active
+        let Some((known, name, _)) = active
             .calls
             .get(&call.provider_call_id)
-            .filter(|(known, _)| known == &call)
+            .filter(|(known, _, _)| known == &call)
         else {
             let _ = reply.send(ResultDelivery::NotSent(protocol(
                 "google_live_stale_tool_call",
@@ -952,6 +985,11 @@ impl Owner {
             .filter(|_| update["resumable"].as_bool() == Some(true))
             .map(str::to_owned);
         if self.active.is_none() && !self.activity_open {
+            if handle.is_some() {
+                for receipt in std::mem::take(&mut self.inputs_on_wire) {
+                    self.enqueue(RealtimeEvent::InputAcknowledged(receipt), None);
+                }
+            }
             self.resumption_current = handle.is_some();
             self.resumption = handle;
         } else if self
@@ -1012,6 +1050,8 @@ impl Owner {
         };
         if done {
             active.complete_parts(&part, &mut out);
+        } else if frame.get("toolCall").is_some() {
+            active.ready_batch(&mut out);
         }
         let suppressed = active.suppress.clone();
         if out.len().saturating_add(self.events.len()) > MAX_USAGE_RECORDS {
@@ -1058,7 +1098,10 @@ impl Owner {
     ) -> Result<(), SafeFailure> {
         let calls = std::mem::take(&mut active.calls)
             .into_values()
-            .map(|(call, _)| call)
+            .map(|(call, _, token)| {
+                token.cancel();
+                call
+            })
             .collect::<Vec<_>>();
         if !calls.is_empty() {
             self.enqueue(RealtimeEvent::ToolCallsCancelled { calls }, None);

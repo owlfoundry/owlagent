@@ -211,6 +211,13 @@ fn tools(prepared: &PreparedModelRequest, body: &mut Value) -> Result<(), SafeFa
                 kind,
                 options,
             } => {
+                // The wire name is fixed by the versioned server declaration. Encrypted
+                // search results and other server tools have no supported replay contract.
+                if !matches!(kind.as_str(), "code_execution_20250522" | "code_execution")
+                    || name != "code_execution"
+                {
+                    return Err(unsupported());
+                }
                 let mut definition = options.as_object().cloned().ok_or_else(unsupported)?;
                 if definition.contains_key("type")
                     || definition.contains_key("name")
@@ -218,7 +225,7 @@ fn tools(prepared: &PreparedModelRequest, body: &mut Value) -> Result<(), SafeFa
                 {
                     return Err(unsupported());
                 }
-                definition.insert("type".into(), json!(kind));
+                definition.insert("type".into(), json!("code_execution_20250522"));
                 definition.insert("name".into(), json!(name));
                 Value::Object(definition)
             }

@@ -1421,3 +1421,102 @@ async fn primary_chat_projects_only_a_count_of_distinct_skill_versions() {
     );
     assert!(!format!("{spans:?}").contains("private-catalog"));
 }
+
+#[tokio::test]
+async fn suspension_restores_runtime_and_file_decisions_without_another_reader_call() {
+    use owlagent_harness::{
+        capability::{
+            RuntimeContextCapability,
+            media::{
+                ContentFilter, FileMediaReader, FileUnderstanding, MediaKind, MediaProjection,
+            },
+        },
+        run::{EgressPolicy, ModelBinding},
+    };
+    use owlagent_model::{Support, testing::fixture_profile};
+    for with_reader in [false, true] {
+        let mut profile = fixture_profile();
+        profile.capabilities.media_bytes = Support::No;
+        let model = Arc::new(
+            ScriptedModel::from_steps([
+                vec![Step::Emit(ProviderEvent::Suspended(
+                    owlagent_model::SuspensionRequirements {
+                        predecessor: "prior".into(),
+                        continuation: "cookie".into(),
+                    },
+                ))],
+                turn(),
+            ])
+            .with_profile(profile),
+        );
+        let host = TestHost::new(model.clone());
+        let mut profile = fixture_profile();
+        profile.route.model_id = "reader".into();
+        profile.capabilities.media_bytes = Support::Yes;
+        profile.capabilities.image_mime = Some(["image/png".into()].into());
+        let reader = Arc::new(ScriptedModel::from_steps([turn()]).with_profile(profile));
+        let clock = Arc::new(AtomicUsize::default());
+        let agent = AgentBuilder::new("volatile")
+            .capability(RuntimeContextCapability {
+                clock: Arc::new(move || {
+                    time::OffsetDateTime::UNIX_EPOCH
+                        + time::Duration::seconds(
+                            i64::try_from(clock.fetch_add(1, Ordering::SeqCst)).unwrap(),
+                        )
+                }),
+                ..Default::default()
+            })
+            .unpriced()
+            .build()
+            .unwrap();
+        let bind = |bindings: owlagent_harness::run::RunBindings<'static>| {
+            let bindings = bindings.with_media_projection(MediaProjection {
+                file_understanding: Some(FileUnderstanding::default()),
+                content: ContentFilter {
+                    accepted_media: Some(std::collections::BTreeSet::new()),
+                    lossy: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            if with_reader {
+                bindings.with_file_media_understanding(
+                    MediaKind::Image,
+                    FileMediaReader {
+                        model: ModelBinding::new(reader.clone(), EgressPolicy::LocalOnly),
+                        authorize: Arc::new(|_, _| Some("tenant".into())),
+                    },
+                )
+            } else {
+                bindings
+            }
+        };
+        let mut task = input("describe");
+        task.content.push(Content::Image {
+            source: owlagent_core::MediaSource::Bytes(owlagent_core::BytesValue::Inline(
+                bytes::Bytes::from_static(b"image"),
+            )),
+            media_type: "image/png".into(),
+            detail: None,
+        });
+        let first = agent
+            .run(task)
+            .host(bind(host.checkpoint_bindings().0))
+            .await
+            .unwrap();
+        assert_eq!(first.outcome.disposition(), &RunDisposition::Suspended);
+        let cut = first.checkpoint.latest_candidate().unwrap();
+        let mut request = RestoreRequest::new(cut.clone());
+        request.resume_usage = true;
+        let result = agent
+            .resume(request)
+            .host(bind(host.successor_bindings(&cut).unwrap().0))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+        let received = model.received();
+        assert_eq!(received[0].0.history(), received[1].0.history());
+        assert_eq!(reader.received().len(), usize::from(with_reader));
+        assert_eq!(received[0].1.call_id, received[1].1.call_id);
+    }
+}

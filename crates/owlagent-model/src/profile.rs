@@ -118,6 +118,21 @@ pub struct ModelProfile {
 }
 
 impl ModelProfile {
+    /// Match a wire observation to a granted declaration on this provider family.
+    #[must_use]
+    pub fn matches_native_kind(&self, declaration: &str, observed: &str) -> bool {
+        declaration == observed
+            || matches!(
+                (self.route.origin.api_family.as_str(), declaration, observed),
+                ("responses", "web_search_preview", "web_search")
+                    | (
+                        "anthropic-messages",
+                        "code_execution_20250522",
+                        "code_execution"
+                    )
+            )
+    }
+
     /// Builds an effective profile from authoritative defaults and an exact model declaration.
     /// Endpoint and Host restrictions can subsequently narrow it.
     #[must_use]

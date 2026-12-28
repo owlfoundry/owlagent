@@ -296,7 +296,22 @@ impl Item {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileDecision {
+    binding: String,
+    description: Option<String>,
+}
+
+#[derive(Default)]
+struct FileDecisions<'a> {
+    saved: Option<&'a [FileDecision]>,
+    current: Vec<FileDecision>,
+    bytes: usize,
+}
+
 pub(super) struct MediaRequest<'a> {
+    pub(super) files: Vec<FileDecision>,
     pub(super) history: Cow<'a, CanonicalHistory>,
     pub(super) digest: Option<String>,
 }
@@ -310,7 +325,7 @@ impl RunDriver {
         &mut self,
         live: &LiveRun,
         history: Cow<'a, CanonicalHistory>,
-        resumed: bool,
+        saved: Option<&[FileDecision]>,
     ) -> Result<MediaRequest<'a>, SafeFailure> {
         let mut history = history;
         let mut edits_digest = Sha256::new();
@@ -319,6 +334,7 @@ impl RunDriver {
         validate_native_urls(&history, live.configuration.limits().allowed_hosts.as_ref())?;
         let Some(policy) = &live.media_projection else {
             return Ok(MediaRequest {
+                files: Vec::new(),
                 history,
                 digest: captured.then(|| hex::encode(edits_digest.finalize())),
             });
@@ -327,6 +343,10 @@ impl RunDriver {
             .map_err(|_| media_error("media_history_invalid"))?;
         self.project_cold(&mut history, policy, &mut edits_digest);
         let mut items = media_items(&history);
+        let mut decisions = FileDecisions {
+            saved,
+            ..Default::default()
+        };
         let mut attempted = 0;
         for item in items.iter_mut().rev() {
             let (mime, source) = item.mime_source();
@@ -366,11 +386,16 @@ impl RunDriver {
                         }
                         && (item.kind != MediaKind::Document || mime == "application/pdf")
                     {
-                        if resumed {
-                            return Err(media_error("suspended_media_reconstruction_required"));
-                        }
-                        self.read_file(live, item.kind, &mime, fallback, item.value.clone(), bytes)
-                            .await?
+                        self.read_file(
+                            live,
+                            item.kind,
+                            &mime,
+                            fallback,
+                            item.value.clone(),
+                            bytes,
+                            &mut decisions,
+                        )
+                        .await?
                     } else {
                         None
                     };
@@ -448,14 +473,15 @@ impl RunDriver {
         };
         apply_media(&mut history, items, images, live, policy, &mut edits_digest)?;
         Ok(MediaRequest {
+            files: decisions.current,
             history,
             digest: Some(hex::encode(edits_digest.finalize())),
         })
     }
 
     #[expect(
-        clippy::too_many_lines,
-        reason = "one auxiliary admission and reporting boundary"
+        clippy::too_many_arguments,
+        reason = "bind the exact file, policy and private recovery decision"
     )]
     async fn read_file(
         &mut self,
@@ -465,13 +491,12 @@ impl RunDriver {
         policy: &crate::capability::media::FileUnderstanding,
         content: Content,
         bytes: &Bytes,
+        decisions: &mut FileDecisions<'_>,
     ) -> Result<Option<String>, SafeFailure> {
         let intent = policy.intent.as_str();
         let Some(reader) = live.file_media_understanding.get(&kind) else {
             return Ok(None);
         };
-        #[cfg(feature = "otel")]
-        let media = self.otel_operation(crate::otel::Kind::Media, None);
         let hash = hex::encode(Sha256::digest(bytes));
         let disclosure = || {
             (reader.authorize)(
@@ -491,32 +516,48 @@ impl RunDriver {
         let identity = serde_json::to_vec(&(&hash, mime, intent, &reader.model.profile))
             .map_err(|_| media_error("media_reader_identity_invalid"))?;
         let key = (hex::encode(Sha256::digest(identity)), scope.clone());
+        let binding = hex::encode(Sha256::digest(
+            json!([key, policy.max_output_chars]).to_string(),
+        ));
+        let description = if let Some(saved) = decisions.saved {
+            saved
+                .get(decisions.current.len())
+                .filter(|decision| decision.binding == binding)
+                .ok_or_else(|| media_error("suspended_media_changed"))?
+                .description
+                .clone()
+        } else {
+            self.describe_file(live, reader, policy, content, key, &disclosure)
+                .await?
+        };
+        decisions.bytes += description.as_ref().map_or(0, String::len);
+        if decisions.current.len() >= 64 || decisions.bytes > 1024 * 1024 {
+            return Err(media_error("media_projection_limit"));
+        }
+        decisions.current.push(FileDecision {
+            binding,
+            description: description.clone(),
+        });
+        Ok(description)
+    }
+
+    async fn describe_file(
+        &mut self,
+        live: &LiveRun,
+        reader: &super::bindings::BoundReader,
+        policy: &crate::capability::media::FileUnderstanding,
+        content: Content,
+        key: (String, String),
+        disclosure: &(dyn Fn() -> Option<String> + Sync),
+    ) -> Result<Option<String>, SafeFailure> {
+        let intent = policy.intent.as_str();
+        let scope = key.1.clone();
+        #[cfg(feature = "otel")]
+        let media = self.otel_operation(crate::otel::Kind::Media, None);
         if let Some(hit) = self.media.descriptions.get(&key) {
             return Ok(Some(hit.clone()));
         }
-        let input = CanonicalHistory {
-            scope: live.identity.history.clone(),
-            messages: vec![Message::Request(ModelRequest {
-                parts: vec![RequestPart::UserInput {
-                    input: owlagent_core::InputKey {
-                        source: owlagent_core::InputSource::new("owlagent.media"),
-                        input_id: owlagent_core::InputId::new(uuid::Uuid::new_v4().to_string()),
-                    },
-                    content: vec![Content::Text(intent.into()), content],
-                    annotations: BTreeMap::new(),
-                }],
-                annotations: BTreeMap::new(),
-            })],
-        };
-        let prepared = owlagent_model::prepare(
-            &input,
-            &reader.model.profile,
-            ProjectionOptions {
-                requested_id: reader.model.selector.id.clone(),
-                ..Default::default()
-            },
-        );
-        let Ok(prepared) = prepared else {
+        let Some(prepared) = reader_request(live, reader, intent, content) else {
             return Ok(None);
         };
         let binding = self.generation_binding(&reader.model);
@@ -625,6 +666,37 @@ impl RunDriver {
         let changes = cold_changes(history, id, filter.max_string_chars);
         apply_changes(history, changes, digest);
     }
+}
+
+fn reader_request(
+    live: &LiveRun,
+    reader: &super::bindings::BoundReader,
+    intent: &str,
+    content: Content,
+) -> Option<owlagent_model::PreparedModelRequest> {
+    let input = CanonicalHistory {
+        scope: live.identity.history.clone(),
+        messages: vec![Message::Request(ModelRequest {
+            parts: vec![RequestPart::UserInput {
+                input: owlagent_core::InputKey {
+                    source: owlagent_core::InputSource::new("owlagent.media"),
+                    input_id: owlagent_core::InputId::new(uuid::Uuid::new_v4().to_string()),
+                },
+                content: vec![Content::Text(intent.into()), content],
+                annotations: BTreeMap::new(),
+            }],
+            annotations: BTreeMap::new(),
+        })],
+    };
+    owlagent_model::prepare(
+        &input,
+        &reader.model.profile,
+        ProjectionOptions {
+            requested_id: reader.model.selector.id.clone(),
+            ..Default::default()
+        },
+    )
+    .ok()
 }
 
 fn project_input_captures(history: &mut Cow<'_, CanonicalHistory>, digest: &mut Sha256) -> bool {

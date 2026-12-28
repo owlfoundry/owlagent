@@ -22,10 +22,11 @@ use owlagent_model::{
     GenerationAdmissionRequest, GenerationBinding, GenerationEvidence, GenerationLimits,
     NewGenerationReason, ResponseCandidate, StreamMetadata, ToolDefinition, Transport,
     realtime::{
-        InputReceipt, LiveCall, OutputMode, OutputPart, Playback, RealtimeBinding, RealtimeClose,
-        RealtimeConfig, RealtimeEvent, RealtimeHandle, RealtimeHistory, RealtimeHistoryRole,
-        RealtimeHistoryTurn, RealtimeInput, RealtimeModel, RealtimeResultImage, RealtimeSession,
-        RealtimeToolResult, ResponseEnd, ResponseOutcome, ResultDelivery, ResultSend,
+        InputReceipt, LiveCall, OutputMode, OutputPart, Playback, RealtimeAudioFormat,
+        RealtimeBinding, RealtimeClose, RealtimeConfig, RealtimeEvent, RealtimeHandle,
+        RealtimeHistory, RealtimeHistoryRole, RealtimeHistoryTurn, RealtimeInput, RealtimeModel,
+        RealtimeResultImage, RealtimeSession, RealtimeToolResult, RealtimeTruncation,
+        ReconnectPolicy, ResponseEnd, ResponseOutcome, ResultDelivery, ResultSend,
     },
 };
 use serde_json::{Value, json};
@@ -42,6 +43,7 @@ use super::{
     generation::{GenerationPurpose, usage_limit, valuation},
     step::{Entry, Exit},
 };
+use crate::capability::{MessageProjection, RequestView, StepDraft};
 use crate::{
     capability::CapabilityId,
     composition::AcceptedOutput,
@@ -256,6 +258,65 @@ impl<O> LiveSession<O> {
         self.handle.clone()
     }
 
+    /// Set the input audio format before polling the session.
+    ///
+    /// # Panics
+    /// Panics if the internal configuration lock was poisoned.
+    #[must_use]
+    pub fn with_input_audio(self, value: RealtimeAudioFormat) -> Self {
+        self.handle
+            .shared
+            .options
+            .lock()
+            .expect("live options")
+            .input_audio = Some(value);
+        self
+    }
+
+    /// Set the input transcription policy before polling the session.
+    ///
+    /// # Panics
+    /// Panics if the internal configuration lock was poisoned.
+    #[must_use]
+    pub fn with_input_transcription(self, value: bool) -> Self {
+        self.handle
+            .shared
+            .options
+            .lock()
+            .expect("live options")
+            .input_transcription = Some(value);
+        self
+    }
+
+    /// Set the context truncation policy before polling the session.
+    ///
+    /// # Panics
+    /// Panics if the internal configuration lock was poisoned.
+    #[must_use]
+    pub fn with_truncation(self, value: RealtimeTruncation) -> Self {
+        self.handle
+            .shared
+            .options
+            .lock()
+            .expect("live options")
+            .truncation = Some(value);
+        self
+    }
+
+    /// Set the reconnect policy before polling the session.
+    ///
+    /// # Panics
+    /// Panics if the internal configuration lock was poisoned.
+    #[must_use]
+    pub fn with_reconnect(self, value: ReconnectPolicy) -> Self {
+        self.handle
+            .shared
+            .options
+            .lock()
+            .expect("live options")
+            .reconnect = Some(value);
+        self
+    }
     /// Set the provider output before polling the session.
     ///
     /// # Panics
@@ -300,7 +361,17 @@ pub struct LiveHandle {
     close_evidence: watch::Receiver<Option<Arc<RealtimeClose>>>,
 }
 
+#[derive(Default)]
+pub(super) struct LiveOptions {
+    pub(super) input_audio: Option<RealtimeAudioFormat>,
+    pub(super) input_transcription: Option<bool>,
+    pub(super) truncation: Option<RealtimeTruncation>,
+    pub(super) reconnect: Option<ReconnectPolicy>,
+}
+
 struct LiveControl {
+    options: Mutex<LiveOptions>,
+    pending: Mutex<VecDeque<RealtimeEvent>>,
     desktop: Option<DesktopController>,
     closing: CancellationToken,
     current: Mutex<Option<Current>>,
@@ -472,14 +543,17 @@ pub(crate) struct LiveStart {
 }
 
 impl LiveStart {
-    pub(crate) fn new(
+    pub(super) fn new(
         model: Arc<dyn RealtimeModel>,
         desktop: Option<LiveDesktopConfig>,
+        options: LiveOptions,
     ) -> (Self, LiveHandle) {
         let (request, requests) = mpsc::channel(1);
         let (connected, read) = watch::channel(None);
         let (close_evidence, evidence) = watch::channel(None);
         let control = Arc::new(LiveControl {
+            options: Mutex::new(options),
+            pending: Mutex::default(),
             desktop: desktop.map(DesktopController::new),
             current: Mutex::new(None),
             closing: CancellationToken::new(),
@@ -573,6 +647,14 @@ struct FunctionCall {
     arguments: String,
 }
 
+enum LiveSegment<'a> {
+    Tools(
+        &'a GenerationEvidence,
+        &'a BTreeMap<LiveCall, CancellationToken>,
+    ),
+    Final(&'a ResponseOutcome),
+}
+
 struct Active {
     current: Current,
     binding: GenerationBinding,
@@ -602,6 +684,7 @@ struct LiveHooks {
 
 #[derive(PartialEq)]
 struct LiveDeclaration {
+    messages: MessageProjection,
     instructions: String,
     tools: Vec<ToolDefinition>,
 }
@@ -658,7 +741,7 @@ impl RunDriver {
                     &mut first,
                 )
                 .await;
-            let (mut session, declared) = match connected {
+            let (mut session, declared, initial_text) = match connected {
                 Ok(Some(connected)) => connected,
                 other => {
                     let disposition = other
@@ -674,7 +757,7 @@ impl RunDriver {
             let mut rounds = LiveRounds {
                 first: Some(first),
                 active: None,
-                initial_text: self.initial_text(start.initial_input.as_ref()),
+                initial_text,
                 summary_cursor: 0,
             };
             let handle = session.handle();
@@ -768,16 +851,29 @@ impl RunDriver {
         admission: Arc<LiveAdmission>,
         cancel: CancellationToken,
         first: &mut LiveHooks,
-    ) -> Result<Option<(RealtimeSession, LiveDeclaration)>, SafeFailure> {
+    ) -> Result<Option<(RealtimeSession, LiveDeclaration, VecDeque<String>)>, SafeFailure> {
         // Enter the first step before preparing its socket declaration. The actual manual
         // response prepares again within that step and must match the declared wire surface.
         enter_live_step(self, entered, first).await?;
+        self.process_history(entered).await?;
         let (_, declared) = self.prepare_live(entered, &first.step, start).await?;
         let mut config = RealtimeConfig::new(entered.live().identity.history.thread_id.clone());
+        {
+            let options = start.control.options.lock().expect("live options");
+            config.input_audio = options.input_audio;
+            config.input_transcription = options
+                .input_transcription
+                .unwrap_or(config.input_transcription);
+            config.truncation = options.truncation.unwrap_or(config.truncation);
+            config.reconnect = options.reconnect.unwrap_or(config.reconnect);
+        }
         config.instructions.clone_from(&declared.instructions);
         config.output = *start.control.output.lock().expect("live output mode");
         config.tools.clone_from(&declared.tools);
-        config.history = seed_history(&self.history.messages, start.initial_input.as_ref());
+        let projected = self.project_messages(&declared.messages)?;
+        let messages = &projected.as_ref().unwrap_or(&self.history).messages;
+        config.history = seed_history(messages, start.initial_input.as_ref());
+        let initial_text = Self::initial_text(messages, start.initial_input.as_ref());
         config.history_cursor = Some(start.history.clone());
         let control = start.control.clone();
         config.transport_reset = Some(Arc::new(move |reset| {
@@ -792,7 +888,7 @@ impl RunDriver {
             failure = interrupted(&self.cancellation, self.deadline) => return Err(failure),
             result = start.model.connect(config, admission, cancel) => result?,
         };
-        Ok(Some((session, declared)))
+        Ok(Some((session, declared, initial_text)))
     }
 
     fn live_hooks(&self) -> LiveHooks {
@@ -818,6 +914,42 @@ impl RunDriver {
         step: &StepFacts,
         start: &LiveStart,
     ) -> Result<(Arc<PreparedSurface>, LiveDeclaration), SafeFailure> {
+        let chain = entered.live().chain.clone();
+        if chain.driver_actions
+            && chain
+                .layers
+                .iter()
+                .any(|layer| layer.hooks.requires_driver_actions())
+        {
+            return Err(live_error("realtime_driver_action_unsupported"));
+        }
+        let declaration = chain
+            .around(
+                StepDraft {
+                    facts: step.clone(),
+                },
+                |_| async {
+                    chain
+                        .around(RequestView::default(), |request| {
+                            self.live_declaration(entered, step, start, request)
+                        })
+                        .await
+                },
+            )
+            .await?;
+        if !chain.drain_messages(&mut self.issues).is_empty() || self.has_required_cleanup(0) {
+            return Err(live_error("realtime_driver_action_unsupported"));
+        }
+        Ok(declaration)
+    }
+
+    async fn live_declaration(
+        &mut self,
+        entered: &mut EnteredRun,
+        step: &StepFacts,
+        start: &LiveStart,
+        request: RequestView,
+    ) -> Result<(Arc<PreparedSurface>, LiveDeclaration), SafeFailure> {
         let live = entered.live().clone();
         let desktop = start.control.desktop.as_ref();
         let extras = (desktop.is_some()
@@ -833,9 +965,19 @@ impl RunDriver {
         let (surface, _, _) = self
             .prepare_surface_with(entered, step, extras, true, desktop)
             .await?;
-        let snapshot = self
-            .request_snapshot(entered, step, &surface, false)
-            .await?;
+        let mut snapshot = self.request_snapshot(entered, step, false).await?;
+        self.attach_surface(&mut snapshot, &surface);
+        let mut options = owlagent_model::ProjectionOptions {
+            settings: live.settings.clone(),
+            tools: live.native_tools.clone(),
+            ..Default::default()
+        };
+        Self::project_request(&request, &live, &mut snapshot, &mut options).await?;
+        if !options.tools.is_empty()
+            || options.settings != owlagent_model::RequestSettings::default()
+        {
+            return Err(live_error("realtime_request_projection_unsupported"));
+        }
         let mut instructions = Vec::new();
         for (_, block) in snapshot.ordered_instructions()? {
             if block.role.is_some() {
@@ -896,6 +1038,7 @@ impl RunDriver {
         Ok((
             surface,
             LiveDeclaration {
+                messages: snapshot.messages,
                 instructions: instructions.join("\n\n"),
                 tools,
             },
@@ -939,16 +1082,18 @@ impl RunDriver {
             {
                 self.model_cleanup(error);
             }
-            chain.drain_messages(&mut self.issues);
+            if !chain.drain_messages(&mut self.issues).is_empty() {
+                self.model_cleanup(live_error("realtime_driver_action_unsupported"));
+            }
             if let Err(issue) = entered.commit_state() {
                 self.issues.push(*issue);
             }
         }
     }
 
-    fn initial_text(&self, input: Option<&InputKey>) -> VecDeque<String> {
+    fn initial_text(messages: &[Message], input: Option<&InputKey>) -> VecDeque<String> {
         input.map_or_else(VecDeque::new, |key| {
-            crate::checkpoint::compaction::request_parts(&self.history.messages)
+            crate::checkpoint::compaction::request_parts(messages)
                 .filter_map(|part| match part {
                     RequestPart::UserInput { input, content, .. } if input == key => Some(content),
                     _ => None,
@@ -1108,7 +1253,22 @@ impl RunDriver {
                     if let Some(response) = response { drive_io(session, &handle, &start.control, handle.interrupt(response, None)).await?; }
                     return Err(live_error("realtime_attempt_preempted"));
                 }
-                event = session.next() => match event {
+                event = next_event(session, &start.control) => match event {
+                    Some(RealtimeEvent::FunctionBatchReady { evidence, calls }) => {
+                        let response = active.as_mut().filter(|response| response.binding == evidence.binding)
+                            .ok_or_else(|| live_error("realtime_response_stale"))?;
+                        entered.set_realtime_response(Some(response.current.fence.clone()), response.current.desktop.clone());
+                        self.incorporate_live_input(&start.history, initial_text);
+                        let result = Box::pin(self.finish_live_response(entered, session, &handle, &start.control, response, LiveSegment::Tools(&evidence, &calls), declared)).await;
+                        entered.set_realtime_response(None, None);
+                        result?;
+                        self.steering.phase(Phase::Attempt { id: response.binding.attempt.clone(), cancel: response.current.steering.clone() });
+                    }
+                    Some(RealtimeEvent::ToolCallsCancelled { calls }) => {
+                        if let Some(response) = active {
+                            response.calls.retain(|call| !calls.contains(&call.call));
+                        }
+                    }
                     Some(RealtimeEvent::InputAcknowledged(receipt)) => {
                         if let Some(desktop) = &desktop { desktop.acknowledge(&receipt); }
                     }
@@ -1123,7 +1283,7 @@ impl RunDriver {
                         entered.set_realtime_response(Some(response.current.fence.clone()), response.current.desktop.clone());
                         let completed = outcome.end == ResponseEnd::Completed;
                         let cursor = self.incorporate_live_input(&start.history, initial_text);
-                        let result = Box::pin(self.finish_live_response(entered, session, &handle, &start.control, &mut response, *outcome, declared)).await;
+                        let result = Box::pin(self.finish_live_response(entered, session, &handle, &start.control, &mut response, LiveSegment::Final(&outcome), declared)).await;
                         entered.set_realtime_response(None, None);
                         let disposition = if result.is_ok() && (!completed || response.current.fence.is_cancelled()) {
                             RunDisposition::Cancelled
@@ -1334,22 +1494,48 @@ impl RunDriver {
         handle: &RealtimeHandle,
         control: &LiveControl,
         active: &mut Active,
-        outcome: ResponseOutcome,
+        segment: LiveSegment<'_>,
         declared: &LiveDeclaration,
     ) -> Result<(), SafeFailure> {
         let live = Arc::new(entered.live().clone());
         if handle.is_closing() {
             control.close();
         }
-        if outcome.end != ResponseEnd::Completed || active.current.fence.is_cancelled() {
+        if active.current.fence.is_cancelled() {
             return Ok(());
         }
+        // Each accepted message needs a unique CallKey namespace. Intermediate messages
+        // share the provider generation and carry no additional usage contribution.
+        let (id, evidence, fences) = match segment {
+            LiveSegment::Tools(evidence, calls) => (
+                ResponseId::new(uuid::Uuid::new_v4().to_string()),
+                evidence,
+                Some(calls),
+            ),
+            LiveSegment::Final(outcome) if outcome.end == ResponseEnd::Completed => {
+                (active.binding.response.clone(), &outcome.evidence, None)
+            }
+            LiveSegment::Final(_) => return Ok(()),
+        };
         active
             .calls
             .sort_unstable_by_key(|call| call.call.ordinal());
+        let terminal = fences.is_none();
+        let mut call_fences = Vec::new();
         let mut output = Vec::new();
         let mut normal = Vec::new();
         for call in std::mem::take(&mut active.calls) {
+            let revoked = if let Some(fences) = fences {
+                let Some(token) = fences.get(&call.call) else {
+                    continue;
+                };
+                if token.is_cancelled() {
+                    continue;
+                }
+                token.clone()
+            } else {
+                active.current.fence.clone()
+            };
             if !declared.tools.iter().any(|tool| tool.name() == call.name) {
                 return Err(live_error("realtime_tool_not_declared"));
             }
@@ -1358,11 +1544,11 @@ impl RunDriver {
                 .direct(&call.name)
                 .is_some_and(|target| target.candidate.tool.is_live_overlay())
             {
-                output.push((call, None));
+                output.push((call, None, revoked));
                 continue;
             }
             let key = CallKey {
-                response_id: active.binding.response.clone(),
+                response_id: id.clone(),
                 ordinal: u32::try_from(normal.len()).expect("bounded realtime calls"),
             };
             normal.push(ResponsePart::ToolCall(ToolCallPart {
@@ -1375,22 +1561,26 @@ impl RunDriver {
                 )),
                 annotations: BTreeMap::new(),
             }));
-            output.push((call, Some(key)));
+            call_fences.push(revoked.clone());
+            output.push((call, Some(key), revoked));
         }
         active.parts.extend(normal);
-        let evidence = &outcome.evidence;
         let candidate = ResponseCandidate {
             invalid_structured_output: false,
-            id: active.binding.response.clone(),
+            id,
             metadata: metadata(evidence),
             safe_detail: None,
-            finish_reason: if output.iter().any(|(_, key)| key.is_some()) {
+            finish_reason: if output.iter().any(|(_, key, _)| key.is_some()) {
                 FinishReason::ToolRequest
             } else {
                 FinishReason::Stop
             },
             parts: std::mem::take(&mut active.parts),
-            usage: evidence.usage.usage.clone(),
+            usage: if terminal {
+                evidence.usage.usage.clone()
+            } else {
+                owlagent_core::RequestUsage::default()
+            },
         };
         let facts = ModelResponseFacts {
             attempt: candidate.metadata.attempt.clone(),
@@ -1418,8 +1608,10 @@ impl RunDriver {
             !evidence.native_effects.is_empty(),
         );
         let disposition = self.disposition(accepted.as_ref().err());
-        self.exit_live_attempt(entered, &mut active.hooks, disposition)
-            .await;
+        if terminal {
+            self.exit_live_attempt(entered, &mut active.hooks, disposition)
+                .await;
+        }
         if accepted.is_err() {
             self.emit(
                 RunObservation::ModelResponse {
@@ -1455,7 +1647,13 @@ impl RunDriver {
         )
         .await;
         if !batch.slots().is_empty() {
-            let settle = self.settle_batch(entered, &active.surface, &candidate.parts, None);
+            let settle = self.settle_batch(
+                entered,
+                &active.surface,
+                &candidate.parts,
+                None,
+                &call_fences,
+            );
             if matches!(
                 Box::pin(drive_io(session, handle, control, settle)).await?,
                 StepEnd::Suspended
@@ -1468,7 +1666,10 @@ impl RunDriver {
         }
         let same_transport =
             || control.transport_epoch.load(Ordering::Acquire) == active.current.transport_epoch;
-        for (call, key) in output {
+        for (call, key, revoked) in output {
+            if revoked.is_cancelled() {
+                continue;
+            }
             if !same_transport() {
                 break;
             }
@@ -1494,7 +1695,10 @@ impl RunDriver {
             let desktop = active.current.desktop.clone();
             let environment = desktop_action.and_then(|_| desktop_environment(&live));
             let run = live.clone();
-            let model_current = move || !current.is_cancelled() && run.model_authorized();
+            let cancelled = revoked.clone();
+            let model_current = move || {
+                !cancelled.is_cancelled() && !current.is_cancelled() && run.model_authorized()
+            };
             let supplement_current = model_current.clone();
             let fence = active.current.fence.clone();
             match drive_io(
@@ -1522,6 +1726,7 @@ impl RunDriver {
             .await
             {
                 ResultDelivery::Confirmed(_) => (),
+                ResultDelivery::NotSent(_) if revoked.is_cancelled() => (),
                 ResultDelivery::NotSent(_) if !same_transport() => break,
                 ResultDelivery::NotSent(failure) => return Err(failure),
                 ResultDelivery::Unconfirmed(evidence) => {
@@ -1708,6 +1913,14 @@ fn metadata(evidence: &GenerationEvidence) -> StreamMetadata {
     }
 }
 
+async fn next_event(session: &mut RealtimeSession, control: &LiveControl) -> Option<RealtimeEvent> {
+    let pending = control.pending.lock().expect("live events").pop_front();
+    if pending.is_some() {
+        return pending;
+    }
+    session.next().await
+}
+
 // No successor response is admitted while a tool or its result settles. Continue polling the sole
 // event reader so unrelated item acknowledgements cannot backpressure the result's own ACK.
 async fn drive_io<T>(
@@ -1726,7 +1939,11 @@ async fn drive_io<T>(
             }
             event = session.next() => match event {
                 Some(RealtimeEvent::InputAcknowledged(receipt)) => if let Some(desktop) = &control.desktop { desktop.acknowledge(&receipt); },
-                Some(_) => (),
+                Some(event) => {
+                    // The provider may continue the turn as soon as it reads a result.
+                    let mut queue = control.pending.lock().expect("live events");
+                    if queue.len() < 1024 { queue.push_back(event); } else { control.close(); }
+                }
                 None => {
                     control.close();
                     return operation.await;

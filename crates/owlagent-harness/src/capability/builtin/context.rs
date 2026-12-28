@@ -11,6 +11,7 @@ use crate::{
 };
 use owlagent_core::{Content, ContextGroup, Message, RequestPart, SafeFailure};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -102,7 +103,31 @@ impl BoundCapability for Runtime {
                     }
                 }
             }
-            Ok(block("runtime", ContextGroup::RuntimeState, text))
+            // Bind the saved time/elapsed/usage snapshot to the current disclosure policy
+            // and authorized metadata. A successor must not revive removed metadata.
+            let metadata: BTreeMap<_, _> = c
+                .metadata_keys
+                .iter()
+                .map(|key| {
+                    (
+                        key,
+                        v.input::<RuntimeMetadata>()
+                            .and_then(|values| values.get(key)),
+                    )
+                })
+                .collect();
+            let binding = json!([
+                c.include_time,
+                c.include_elapsed,
+                c.include_usage,
+                c.max_bytes,
+                metadata
+            ]);
+            let mut contribution = block("runtime", ContextGroup::RuntimeState, text);
+            if let Some(data) = contribution.data.first_mut() {
+                data.volatile_binding = Some(hex::encode(Sha256::digest(binding.to_string())));
+            }
+            Ok(contribution)
         })
     }
 }

@@ -625,7 +625,8 @@ async fn screenshot_capture_is_visible_to_the_model_and_exports_original_bytes_t
     struct Image {
         image: String,
     }
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let expected = Arc::new(Mutex::new(String::new()));
+    let exported = expected.clone();
     let directory = tempfile::tempdir().unwrap();
     let server = subprocess_host(fixture_python(), directory.path(), false, "screenshot");
     let capability = McpCapability::new("fixture", "local").unwrap();
@@ -638,7 +639,8 @@ async fn screenshot_capture_is_visible_to_the_model_and_exports_original_bytes_t
         limits: ObjectLimits::default(),
     })
     .unwrap();
-    let export = ObjectExport::direct(Arc::new(store));
+    let mut export = ObjectExport::direct(Arc::new(store));
+    export.max_dispatch_bytes = 128 * 1024;
     let mut objects = ObjectStoreCapability::default();
     objects.capture_media = true;
     let mut declaration = ToolDeclaration::new("inspect", json!({"type":"object"}));
@@ -650,7 +652,7 @@ async fn screenshot_capture_is_visible_to_the_model_and_exports_original_bytes_t
         |value| serde_json::from_value(value).map_err(|_| super::failure("invalid_image")),
         Some(|args: &mut Image, visit| visit(&mut args.image)),
         move |args, _| {
-            assert_eq!(args.image, PNG);
+            assert_eq!(args.image, *exported.lock().unwrap());
             dispatched.store(true, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         },
@@ -665,7 +667,7 @@ async fn screenshot_capture_is_visible_to_the_model_and_exports_original_bytes_t
     let mut profile = fixture_profile();
     profile.capabilities.media_bytes = Support::Yes;
     profile.capabilities.image_mime = Some(BTreeSet::from(["image/png".into()]));
-    let model = FunctionModel::from_steps(|request, info| match info.turn {
+    let model = FunctionModel::from_steps(move |request, info| match info.turn {
         0 => argument_turn("local_native_tool", &json!({})),
         1 => {
             let Some(Message::Request(last)) = request.history().messages.last() else {
@@ -685,8 +687,9 @@ async fn screenshot_capture_is_visible_to_the_model_and_exports_original_bytes_t
             else {
                 panic!("unexpected screenshot: {reply:?}")
             };
-            assert!(!data.contains("private!") && !data.contains(PNG));
-            assert_eq!(base64::engine::general_purpose::STANDARD.encode(bytes), PNG);
+            assert!(!data.contains("private!") && !data.contains("iVBORw0K"));
+            assert!(bytes.len() > 64 * 1024 && bytes.starts_with(b"\x89PNG"));
+            *expected.lock().unwrap() = base64::engine::general_purpose::STANDARD.encode(bytes);
             argument_turn("inspect", &json!({"image":value["ref"]}))
         }
         _ => text("done"),

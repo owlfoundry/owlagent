@@ -354,6 +354,10 @@ flowchart LR
 | Rejected                               | Conflicting patch ID, unknown digest version or invalid replacement; retain history     |
 | Failed or cancelled before application | Keep the original history and report the cause                                          |
 
+After a successful history swap the driver emits `HistoryReplaced` and resets loop detection.
+When a local budget check triggers compaction, rebuild the request against the new history,
+including request-local edits addressed by canonical indices. The old indices are invalid.
+
 The driver reports application separately from summary completion. The Host retains the
 correlation and disposition through publication or retry, and retires a retained result only
 with durable selection evidence. Losing the acknowledgement requires checking the selected
@@ -374,8 +378,9 @@ unresolved admission evidence for reconciliation.
 ### Context recovery and item count
 
 A verified native context-window overflow starts a recovery scope for the current lineage and
-blocked primary decision. Try normal compaction first. If its own summary request also exceeds
-context, the driver can build one bounded, lossy continuation for that scope. An overflow from a
+blocked primary decision. Try normal compaction first. If no closed prefix exists, the summary
+request also exceeds context, or the primary still overflows after a successful summary, build
+one bounded, lossy continuation for that scope. An overflow from a
 superseded route, an estimate or an unrelated provider error cannot trigger it.
 
 The scope follows the decision through retries, route changes and Host takeover. Close it when
@@ -384,18 +389,18 @@ independent decision gets its own scope.
 
 Mark admitted task and steering inputs on their canonical parts. The mechanical rebuild performs
 no generation. It reserves the warning, retained evidence reference and resumption instructions,
-then allocates the remaining character budget to in-flight executions, steering newer than the
-latest task, the latest task, its preceding assistant reply, recent tool and reply evidence, and
-older task pairs, in that order. Present the chosen excerpts in chronological order. The default
+then budgets for in-flight executions and steering newer than the latest task. When task
+provenance is missing, keep eligible steering regardless of position. Reserve space for the
+preceding assistant reply and recent evidence before clipping a large latest task. Spend any
+remaining space on older task pairs. Present the chosen excerpts in chronological order. The default
 budget is 24,000 characters, with a minimum of 2,048 and the patch's separate UTF-8 byte ceiling.
 With `ContextRecoveryOptions`, a Host can choose the character budget and opt into a private retained text file with lines of at most 1,000 characters. Preserve
 pending inputs, explicit deferred boundaries and execution ownership. Quoted historical calls
 remain data. Report lost history independently of the recovery request.
 
 Persist the consumed reconstruction allowance with the replacement, under the same recovery
-scope across model attempts and authorized Host takeover. A subsequent verified overflow can try
-eligible normal compaction where allowed but cannot trigger another lossy rebuild for that
-scope. Report exhaustion when the bounded path fails. A warning and bounded diagnostics identify
+scope across model attempts and authorized Host takeover. A subsequent verified overflow after
+the lossy rebuild reports `context_recovery_exhausted`. A warning and bounded diagnostics identify
 recovery explicitly; successful model continuation does not erase the loss.
 
 A confirmed pre-stream HTTP 400 for top-level input-item count uses the single

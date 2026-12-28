@@ -90,6 +90,8 @@ A [Capability](./capabilities) can also supply a `BoundToolset` with `prepare(Ru
 
 Register `ToolExecutionCapability` on the Agent when the model should be able to inspect work owned by `LocalToolExecutionRuntime`. Attach the same runtime to Host bindings. Reuse it for Runs that need to observe retained work; bind the current effect gate, Thread ordering and the appropriate checkpoint policy separately.
 
+Call `Tool::with_release_after(wait)` to let the runtime take over a typed tool after its foreground wait. A receipt is not a completed result. `tool_execution_result` returns object references and marks omitted attachments. For MCP media, set `McpLimits.max_result_bytes` independently of the transport limits; it defaults to 256 KiB.
+
 ```rust
 use owlagent::{
     ExecutionAuthorizer, LocalExecutionLimits, LocalToolExecutionRuntime, RunBindings,

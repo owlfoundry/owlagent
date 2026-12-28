@@ -2813,3 +2813,61 @@ async fn google_completed_bad_json_is_preserved_but_cuts_remain_interrupted() {
         StreamDisposition::Interrupted { .. }
     ));
 }
+
+#[tokio::test]
+async fn anthropic_versioned_execution_maps_to_the_wire_name_and_search_fails_before_send() {
+    let mut frames = vec![
+        sse(&anth_start(json!({"input_tokens":3}))),
+        anth_block(
+            0,
+            json!({"type":"server_tool_use","id":"exec","name":"code_execution","input":{"code":"print(2)"}}),
+        ),
+        anth_stop(0),
+        anth_block(
+            1,
+            json!({"type":"code_execution_tool_result","tool_use_id":"exec","content":{"type":"code_execution_result","stdout":"2","stderr":"","return_code":0,"content":[]}}),
+        ),
+        anth_stop(1),
+    ];
+    frames.extend(anth_end("end_turn", json!({"output_tokens":2})));
+    let wire = Wire::new([Action::sse(frames)]).await;
+    let mut profile = profile();
+    profile.capabilities.native_tool_kinds =
+        Some(["code_execution_20250522".into(), "web_search".into()].into());
+    let model = AnthropicMessages::bind(
+        profile,
+        Some(&wire.http("")),
+        MessagesOptions::default(),
+        &policy(&wire),
+        TransportLimits::default(),
+        auth("x-api-key", "anthropic-test-secret"),
+    )
+    .unwrap();
+    let mut plan = options();
+    plan.tools.push(ToolDefinition::Native {
+        name: "web_search".into(),
+        kind: "web_search".into(),
+        options: json!({}),
+    });
+    assert!(run(&model, &dialog(), plan).await.is_err());
+    assert_eq!(wire.traffic().len(), 0);
+    let mut plan = options();
+    plan.tools.push(ToolDefinition::Native {
+        name: "code_execution".into(),
+        kind: "code_execution_20250522".into(),
+        options: json!({}),
+    });
+    let result = completed(run(&model, &dialog(), plan).await.unwrap());
+    let ResponsePart::NativeToolCall(call) = &result.parts[0] else {
+        panic!("missing execution")
+    };
+    assert!(
+        model
+            .profile()
+            .matches_native_kind("code_execution_20250522", &call.kind)
+    );
+    assert_eq!(
+        http(&wire, 0).json()["tools"][0]["type"],
+        "code_execution_20250522"
+    );
+}

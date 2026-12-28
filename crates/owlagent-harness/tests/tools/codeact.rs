@@ -511,6 +511,7 @@ async fn codeact_dispatches_direct_and_proxy_as_distinct_children_without_extra_
     let agent = builder()
         .output_text()
         .capability_arc(Arc::new(CodeActCapability::new([CodeActRunner::Inline])))
+        .capability(owlagent_harness::capability::builtin::ToolDiscoveryCapability::default())
         .tool(counting_tool(eligible("write"), &calls, true))
         .tool(counting_tool(member, &calls, true))
         .tool(approved_object_tool(object_calls.clone()))
@@ -550,6 +551,7 @@ async fn codeact_dispatches_direct_and_proxy_as_distinct_children_without_extra_
         "{:?}",
         result.outcome.disposition()
     );
+    assert_discovered_targets(&result);
     let entries = execution.ordering(&scope.thread_id).snapshot().entries;
     assert_eq!(entries.len(), 5);
     assert_eq!(decision_count.load(Ordering::SeqCst), 2);
@@ -2032,4 +2034,89 @@ async fn nested_approval_pumps_a_previous_independent_callback_to_its_reply() {
             }
         ));
     }
+}
+
+#[tokio::test]
+async fn callback_skill_checkpoint_returns_reading_guidance_without_dispatch() {
+    use owlagent_harness::{
+        capability::builtin::{SkillRule, SkillTrigger, SkillsCapability},
+        run::{EnvironmentSkillSource, RequestContext},
+    };
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".agents/skills/build");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("SKILL.md");
+    std::fs::write(&file, "Build carefully").unwrap();
+    let source = EnvironmentSkillSource::new("local", vec![]).with_content_digest(
+        owlagent_harness::environment::EnvironmentFileRef {
+            alias: "workspace".into(),
+            path: file
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+        },
+        Sha256::digest("Build carefully").into(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = builder()
+        .output_text()
+        .capability(CodeActCapability::new([CodeActRunner::Inline]))
+        .capability(SkillsCapability {
+            rules: vec![SkillRule {
+                trigger: SkillTrigger::Tool("write".into()),
+                skill: "build".into(),
+            }],
+        })
+        .tool(counting_tool(eligible("write"), &calls, true))
+        .build()
+        .unwrap();
+    let host = TestHost::new(model([
+        argument_turn("run_code", &inline(&json!([{"op":"assert_call", "name":"write", "args":{}, "pointer":"/content/0/text", "expected":"Read \"build\" with read_skill before retrying this operation."}]))),
+        argument_turn("read_skill", &json!({"name":"build"})),
+        argument_turn("run_code", &inline(&json!([{"op":"call", "name":"write"}]))),
+        text("finished"),
+    ])).with_execution(Arc::new(TestExecution::default()), false);
+    let bindings = host
+        .bindings()
+        .0
+        .with_workspace(root.path())
+        .unwrap()
+        .with_request_context(RequestContext {
+            environment_skills: vec![Arc::new(source)],
+            ..Default::default()
+        })
+        .with_codeact_runtime(Arc::new(Runtime::default()));
+    let result = agent.run(input()).host(bindings).await.unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(
+        disposition(&reply_group(&result, 0)[0]),
+        &CallDisposition::Returned
+    );
+    let group = reply_group(&result, 1);
+    let RequestPart::ToolReturn(read) = &group[0] else {
+        panic!("read skill")
+    };
+    assert_eq!(read.annotations["owlagent.cold_start"], "preserve");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn assert_discovered_targets(result: &RunResult<String>) {
+    let discovery = owlagent_harness::capability::builtin::ToolDiscoveryCapability::default();
+    let owlagent_core::BytesValue::Inline(state) =
+        &result.outcome.state().get(discovery.id()).unwrap().payload
+    else {
+        panic!("expected discovery state")
+    };
+    let entries: Vec<Value> = serde_json::from_slice(state).unwrap();
+    for target in ["write", "member", "save_object", "run_code"] {
+        assert!(
+            entries.iter().any(
+                |entry| entry["identity"].as_str().unwrap().ends_with(target)
+                    && entry["pending"] == false
+            ),
+            "{target}: {entries:?}"
+        );
+    }
+    assert_eq!(entries.len(), 4);
 }

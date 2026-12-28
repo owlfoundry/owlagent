@@ -564,6 +564,13 @@ pub enum RealtimeEvent {
         response: ResponseId,
         usage: Box<RequestUsage>,
     },
+    /// The preceding calls require replies inside this still-admitted turn.
+    /// Only `ResponseDone` terminates the turn and settles its usage.
+    FunctionBatchReady {
+        evidence: Box<GenerationEvidence>,
+        /// The adapter revokes each call immediately, even while the consumer is in a hook.
+        calls: std::collections::BTreeMap<LiveCall, CancellationToken>,
+    },
     ResponseDone(Box<ResponseOutcome>),
 }
 
@@ -591,6 +598,7 @@ impl fmt::Debug for RealtimeEvent {
             Self::FunctionCall { arguments, .. } => ("FunctionCall", arguments.len()),
             Self::InputAcknowledged(_) => return f.write_str("InputAcknowledged"),
             Self::ResponseStarted { .. } => return f.write_str("ResponseStarted"),
+            Self::FunctionBatchReady { .. } => return f.write_str("FunctionBatchReady"),
             Self::AudioDone(_) => return f.write_str("AudioDone"),
             Self::Usage { .. } => return f.write_str("Usage"),
             Self::ResponseDone(outcome) => {

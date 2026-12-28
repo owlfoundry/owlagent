@@ -302,8 +302,9 @@ results tagged `owlagent.cold_start = "preserve"`, including selected Skill read
 
 `FileUnderstanding` applies only to an explicit serving-profile rejection. It can inline up to
 64 KiB of unsupported text, or use `RunBindings.file_media_understanding` for images up to
-100 MiB and PDFs, audio or video up to 16 MiB. Consider at most four files per attempt, newest
-first. Bound each returned description to 16,384 characters and retain its source provenance.
+100 MiB and PDFs, audio or video up to 16 MiB. Process files newest first. The Host configures
+`max_files_per_request` (default four), `max_output_chars` (default 16,384 per description)
+and the reader's `intent`. Retain source provenance for each returned description.
 
 A reader uses a separate authorized route, never the serving Model or a compaction request.
 Apply [generation admission and accounting](14-usage-pricing-and-observability.md) to each

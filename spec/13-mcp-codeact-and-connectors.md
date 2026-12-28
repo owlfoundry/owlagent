@@ -193,6 +193,9 @@ inline byte content. The untrusted data envelope preserves each block's index in
 media list. [Object capture](12-memory-objects-and-media.md) can publish a reference to those
 bytes for authorized downstream tool fields. The model receives media subject to its serving profile.
 
+`McpLimits.max_result_bytes` bounds one compact JSON result before media extraction. It defaults
+to 256 KiB and accepts 1 byte through 16 MiB. Apply it to immediate results and task completion,
+including recovered observations. Frame and aggregate response limits apply independently.
 Enforce size and disclosure limits against the original result. Task settlement verifies the
 unaltered result fingerprint before projection. JSON-RPC faults reveal their safe code, not the
 remote error payload.
@@ -321,7 +324,9 @@ Before each attempt reserve callback count, bytes and concurrency and check the 
 limit. If the decision depends on pending callbacks, settle those reservations first. Apply the
 [ordinary tool pipeline](05-tools-permissions-and-deferred.md) with current authority, effective
 value checks and a distinct nested effect correlation. Only inline Host handlers may resolve
-approval or feedback. Unresolved deferral fails the callback inside the sandbox.
+approval or feedback. Unresolved deferral fails the callback inside the sandbox. A validation
+checkpoint instead returns bounded reading guidance without dispatching the target. The model
+can read the requested Skill and retry in a later turn.
 
 ### Settlement, retention and explicit values
 
