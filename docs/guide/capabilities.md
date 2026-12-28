@@ -1,5 +1,5 @@
 ---
-title: Compose Capability 2.0 policies in OwlAgent
+title: Compose capabilities and hooks in OwlAgent
 description: Use the built-in policy catalog, wrap one Run phase and narrow its tool inventory with the OwlAgent Rust facade.
 ---
 
@@ -82,7 +82,7 @@ Use `Ordering` only when a wrapper must sit outside or inside another capability
 
 Call `proceed()` exactly once for a successful handoff. Return `Err` to reject it. To skip a tool with guidance, set `ArgumentsDraft::checkpoint` and proceed. In `wrap_output`, prompted JSON and malformed native JSON arrive as `OutputCandidate::Text`. Repair the draft and clear `invalid_structured_output` for a repaired native document before proceeding. The driver still parses and validates the result.
 
-`wrap_execute` observes admission. `Completion::admitted()` does not mean the handler finished. Use `observe` with `RunFact::ExecutionSettled` for the target, effect and reply disposition, including retained work. For attempt and model events, use `AttemptStarted`, `AttemptFinished`, `ModelRequest` and `ModelResponse` instead of the removed v0.2 callbacks. Request a summary through `HandoffCapability`; `DriverAction::RequestHandoff` has been removed.
+`wrap_execute` wraps execution admission; `Completion::admitted()` records that the call was admitted. Handle `RunFact::ExecutionSettled` in `observe` to inspect the target, effect and reply disposition, including retained background work. Observe attempt and model lifecycle transitions through `AttemptStarted`, `AttemptFinished`, `ModelRequest` and `ModelResponse`, and request context handoff summaries through `HandoffCapability`.
 
 ## Narrow the tool surface
 

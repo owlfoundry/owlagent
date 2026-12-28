@@ -1,5 +1,5 @@
 ---
-title: 在 OwlAgent 中组合 Capability 2.0 策略
+title: 在 OwlAgent 中组合能力与钩子
 description: 使用 OwlAgent Rust 门面启用内置策略、包装运行阶段，并收窄模型可见的工具清单。
 ---
 
@@ -82,7 +82,7 @@ fn with_metrics() -> Result<Agent, BuildError> {
 
 成功交接需要调用一次 `proceed()`。要拒绝操作，返回 `Err`；要跳过工具并给出提示，设置 `ArgumentsDraft::checkpoint` 后继续传递。`wrap_output` 收到的提示式 JSON 和格式错误的原生 JSON 都是 `OutputCandidate::Text`。修复草稿后再继续传递；修复原生 JSON 时还要清除 `invalid_structured_output` 标记。驱动仍会解析并校验结果。
 
-`wrap_execute` 观察的是执行准入，`Completion::admitted()` 不表示处理函数已完成。通过 `observe` 接收 `RunFact::ExecutionSettled`，查看目标、执行影响和回复状态，包括已转为后台保留的工作。原有的 v0.2 尝试与模型回调已移除，改用 `AttemptStarted`、`AttemptFinished`、`ModelRequest` 和 `ModelResponse`。需要交接摘要时使用 `HandoffCapability`；`DriverAction::RequestHandoff` 已移除。
+`wrap_execute` 包装执行准入阶段，`Completion::admitted()` 记录调用已获准进入执行。通过 `observe` 接收 `RunFact::ExecutionSettled` 可查看目标、执行影响和回复状态，包括已转为后台保留的工作。通过 `AttemptStarted`、`AttemptFinished`、`ModelRequest` 和 `ModelResponse` 观测尝试与模型事件，并通过 `HandoffCapability` 请求交接摘要。
 
 ## 收窄工具范围
 

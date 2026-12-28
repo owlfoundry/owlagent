@@ -45,7 +45,7 @@ async fn repeat(binding: ModelBinding<'_>) -> Result<(), Box<dyn std::error::Err
 
 每次嵌入式运行都有独立的身份和历史记录。应用宿主可提供自定义绑定，并用 [`agent.resume(request).host(bindings)`](./host-runs) 从已提交的历史继续。文本输出和不计价是默认行为；需要计价时显式调用 `.pricing(...)`。
 
-[Capability 2.0](./capabilities) 为每次运行绑定钩子与服务。驱动器应用各项贡献后，冻结每个步骤的请求和工具清单。宿主可以为同一定义绑定[本地工具执行运行时](./tools-and-connectors#管理长时间运行的工具)和独立的[后台摘要模型](./compaction)。
+[能力](./capabilities)为每次运行绑定钩子与服务。驱动器应用各项贡献后，冻结每个步骤的请求和工具清单。宿主可以为同一定义绑定[本地工具执行运行时](./tools-and-connectors#管理长时间运行的工具)和独立的[后台摘要模型](./compaction)。
 
 ## 一次运行的生命周期
 

@@ -25,8 +25,7 @@ mod wal;
 const PREFIX: &str = "blob_";
 const RETIRED_PIN_WINDOW: usize = 4096;
 
-// Keep the existing manifest array format. Its order is now oldest release first;
-// legacy snapshots stored the set in lexicographic order and have no release times.
+// Serialized in the manifest as a JSON array ordered from oldest release to newest.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(from = "VecDeque<PinId>", into = "VecDeque<PinId>")]
 struct RetiredPins {

@@ -1,7 +1,7 @@
 ---
 layout: home
 title: Rust agent SDK and harness
-description: Build typed Rust agents with Capability 2.0, hosted tool execution, background compaction, Gemini Live, and resumable AG-UI display.
+description: Build typed Rust agents with composable capabilities, hosted tool execution, background compaction, Gemini Live, and resumable AG-UI display.
 markdownStyles: false
 ---
 

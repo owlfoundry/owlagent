@@ -80,7 +80,7 @@ The model crate projects resolved content, schemas and output requirements into 
 request. It never opens a Host object catalog or queries Harness history to interpret a string.
 Storage preserves scoped bytes; the EIP client exposes protocol capabilities independently of tools.
 
-The facade reexports the owning crate types directly. Its root includes the Capability 2.0 composition, tool inventory and local execution contracts. Its optional Envd, realtime and display types follow the feature table below. Specialized APIs remain available under the owning crate namespaces.
+The facade reexports the owning crate types directly. Its root includes capability composition, tool inventory and local execution contracts. Its optional Envd, realtime and display types follow the feature table below. Specialized APIs remain available under the owning crate namespaces.
 
 The stream crate observes public Harness items downstream. Harness execution, accounting and checkpoints
 work without an observer or a dependency on AG-UI.

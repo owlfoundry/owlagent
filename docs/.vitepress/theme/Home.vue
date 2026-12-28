@@ -9,7 +9,7 @@ const { zh = false } = defineProps<{ zh?: boolean }>();
 const guide = zh ? "/zh/guide/" : "/guide/";
 const install = "cargo add owlagent@0.3\ncargo add tokio --features rt,macros";
 const capabilities = [
-  ["capabilities", "Capability 2.0", "Capability 2.0", "Compose built-in policies, typed tools, and per-Run hooks in one Agent.", "在同一个智能体中组合内置策略、类型化工具和运行钩子。", "M7 4H4v16h3m10-16h3v16h-3M8 9l4-2 4 2v6l-4 2-4-2zM8 9l4 2 4-2m-4 2v6"],
+  ["capabilities", "Capabilities & hooks", "能力与钩子", "Compose built-in policies, typed tools, and per-Run hooks in one Agent.", "在同一个智能体中组合内置策略、类型化工具和运行钩子。", "M7 4H4v16h3m10-16h3v16h-3M8 9l4-2 4 2v6l-4 2-4-2zM8 9l4 2 4-2m-4 2v6"],
   ["models-and-testing", "Models & offline tests", "多供应商与离线测试", "Switch between OpenAI, Anthropic and Google. Inspect the same requests in local tests.", "切换 OpenAI、Anthropic 和 Google，在本地测试中逐条核对模型请求。", "M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"],
   ["human-in-the-loop-and-steering", "Checkpoints & steering", "检查点与即时引导", "Steer a generation in flight or resume from a committed checkpoint after approval.", "生成过程中随时补充指令。等待审批时保存检查点，获批后接着执行。", "M4 10a8 8 0 1 1 1 7M4 4v6h6m2-3v5l3 2"],
   ["environments", "Sandboxes & browser CDP", "多挂载沙箱与浏览器 CDP", "Route files across mounts and bind an authorized browser session for a task.", "按挂载别名读写文件，为当前任务绑定已授权的浏览器会话。", "M3 4h18v16H3zM3 9h18M7 6.5h.1M7 13l2 2-2 2m5 0h4"],
