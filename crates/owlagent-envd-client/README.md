@@ -32,6 +32,8 @@ when the Host authorizes publication. The client checks the transfer at handoff 
 compares the reported bytes and digest after commit. A mismatched commit reply
 retains its receipt without claiming that publication did not occur.
 
+Reverse WebSocket carriers apply binary backpressure with a bounded Ping/Pong window. Pong and control frames remain eligible while binary writes wait. Use `ReadySession::update_egress(&EgressUpdateParams)` to update policy on the authorized, revision-scoped Session and obtain `EgressStatus`.
+
 On a reverse WebSocket attachment, `Device::browser` manages the Device browser slot.
 Route the separate `a13n.cdp.v1` upgrade to `BrowserSlot::accept` on the original Device; the
 single-use token and authenticated `opening` state must both match before the Host gets a

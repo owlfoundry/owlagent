@@ -84,6 +84,32 @@ fn echo() -> Tool<()> {
 
 With tool discovery enabled, the model calls `describe_tool` to expand a large schema on demand. It supplies `group`, `name` and an RFC 6901 `pointer`, for example `/schema/properties/text`. Discovery works on a redacted copy. Follow child pointers for large containers; for long strings, return the previous `scope` and `next_offset` as `scope` and `offset`. Execution checks the grant for the original target.
 
+A [Capability](./capabilities) can also supply a `BoundToolset` with `prepare(RunView)` and apply `ToolsetLayer` policies to its inventory before the driver publishes the surface. `ToolDefinition` is the model-facing declaration; `Tool` and `ToolAdapter` register local execution and validation.
+
+## Own long-running tool work
+
+Register `ToolExecutionCapability` on the Agent when the model should be able to inspect work owned by `LocalToolExecutionRuntime`. Attach the same runtime to Host bindings. Reuse it for Runs that need to observe retained work; bind the current effect gate, Thread ordering and the appropriate checkpoint policy separately.
+
+```rust
+use owlagent::{
+    ExecutionAuthorizer, LocalExecutionLimits, LocalToolExecutionRuntime, RunBindings,
+    SafeFailure, ToolExecutionCapability,
+};
+use std::sync::Arc;
+
+async fn attach_runtime<'a>(
+    host: RunBindings<'a>,
+    controls: &ToolExecutionCapability,
+    authorize: Arc<ExecutionAuthorizer>,
+) -> Result<(RunBindings<'a>, LocalToolExecutionRuntime), SafeFailure> {
+    let runtime = LocalToolExecutionRuntime::in_memory(LocalExecutionLimits::default(), authorize)
+        .await?;
+    Ok((controls.attach(host, runtime.clone()), runtime))
+}
+```
+
+Use `BlobBackedExecutionRecordStore` with a private state blob store and a Host-owned record head to retain records across restarts. Results have a capacity and TTL. A record and a foreground release receipt establish ownership; they do not settle a still-running operation.
+
 ## Bind MCP and CodeAct independently
 
 Enable `mcp` for a remote tool server and `codeact` for a host-managed code runner. The combined example takes an MCP host and runtime that your application has already scoped. Register the same capability whose ID you bind:
@@ -117,6 +143,8 @@ fn connected(host: RunBindings<'_>, server: Arc<dyn McpHost>, runtime: Arc<dyn C
 ::: warning Authorizing a local MCP endpoint
 For approved loopback MCP, dedicate a run to that endpoint, intersect `RunLimits.allowed_hosts` with the approved hosts and apply `PrivateNetworkAccess::AllowLocal` at run scope. Preserve stricter tenant restrictions. Check redirects and resolved addresses on each hop.
 :::
+
+Configure `McpOnError::Fail` for required sources or `Skip` for optional connection and discovery failures. `McpHost::protocol` defaults to `McpProtocol::Current`; use `LegacyInitialize` only for an approved server that needs an older handshake. The Host's `DefinitionAuthority` governs which discovered definitions reach the model. Calling the target still requires the current tool grant.
 
 ## Route Web requests and connector calls
 

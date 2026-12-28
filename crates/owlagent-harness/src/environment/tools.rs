@@ -559,6 +559,15 @@ fn within_skill_roots(pinned: &Pinned, roots: &[super::EnvironmentFileRef]) -> b
     }
 }
 
+/// Selects the filesystem boundary for a typed read or directory listing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadScope {
+    /// Honor the mount's filesystem scope for an explicit tool operation.
+    Mount,
+    /// Stay within the mount root and refuse symlink traversal on Direct Local.
+    Confined,
+}
+
 impl Environment {
     /// Check current authority before projecting previously captured metadata or content.
     /// # Errors
@@ -591,7 +600,14 @@ impl Environment {
         cancel: &CancellationToken,
     ) -> Result<FileEntry> {
         let value = self
-            .metadata_page(selector, mount, Action::Stat, FileOperation::Stat, cancel)
+            .metadata_page(
+                selector,
+                mount,
+                Action::Stat,
+                FileOperation::Stat,
+                ReadScope::Mount,
+                cancel,
+            )
             .await?;
         serde_json::from_value(value).map_err(|_| EnvironmentError::Unrepresentable)
     }
@@ -604,6 +620,7 @@ impl Environment {
         selector: Selector,
         mount: super::MountId,
         limit: usize,
+        scope: ReadScope,
         cancel: &CancellationToken,
     ) -> Result<Bytes> {
         if selector.path.is_none() {
@@ -611,6 +628,7 @@ impl Environment {
         }
         let mut reviewed =
             EnvironmentCall::program(selector, limit).review_checked(self.clone(), Some(mount))?;
+        reviewed.check_read_scope(scope)?;
         reviewed.ready(cancel).await?;
         reviewed.capture_sessions()?;
         reviewed
@@ -620,6 +638,7 @@ impl Environment {
                 &OperationId::new(uuid::Uuid::new_v4().to_string()),
                 cancel.clone(),
                 || true,
+                scope == ReadScope::Confined,
             )
             .await
     }
@@ -633,6 +652,7 @@ impl Environment {
         mount: super::MountId,
         offset: usize,
         limit: usize,
+        scope: ReadScope,
         cancel: &CancellationToken,
     ) -> Result<(Vec<FileEntry>, bool)> {
         super::files::page_limit(limit)?;
@@ -646,6 +666,7 @@ impl Environment {
                     offset,
                     limit,
                 },
+                scope,
                 cancel,
             )
             .await?;
@@ -666,6 +687,7 @@ impl Environment {
         mount: super::MountId,
         action: Action,
         operation: FileOperation,
+        scope: ReadScope,
         cancel: &CancellationToken,
     ) -> Result<Value> {
         if selector.path.is_none() {
@@ -678,11 +700,12 @@ impl Environment {
             parameters: json!({}),
         }
         .review_checked(self.clone(), Some(mount))?;
+        reviewed.check_read_scope(scope)?;
         reviewed.ready(cancel).await?;
         reviewed.capture_sessions()?;
         let call = reviewed.pin(false)?;
         let route = call.pinned[0].route.clone();
-        let value = call.run(cancel.clone()).await?;
+        let value = call.run_with_read_scope(cancel.clone(), scope).await?;
         route.authorize()?;
         Ok(value)
     }
@@ -1471,6 +1494,20 @@ impl ReviewedOperation {
                 })
     }
 
+    fn check_read_scope(&self, scope: ReadScope) -> Result<()> {
+        if scope == ReadScope::Confined {
+            for ((_, selector), route) in self.roles.iter().zip(&self.routes) {
+                route.check_confined_operand(
+                    selector
+                        .path
+                        .as_deref()
+                        .ok_or(EnvironmentError::InvalidPath)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ready(&mut self, cancel: &CancellationToken) -> Result<()> {
         let hard_deadline =
             matches!(&self.operation, Operation::Shell(request) if request.hard_deadline.is_some());
@@ -2077,11 +2114,19 @@ impl PinnedCall {
         self.runtime.then(|| self.pinned[0].lease.clone())
     }
 
+    pub(super) async fn run(self, cancel: CancellationToken) -> Result<Value> {
+        self.run_with_read_scope(cancel, ReadScope::Mount).await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "keep the pinned provider dispatch branches together"
     )]
-    pub(super) async fn run(self, cancel: CancellationToken) -> Result<Value> {
+    async fn run_with_read_scope(
+        self,
+        cancel: CancellationToken,
+        scope: ReadScope,
+    ) -> Result<Value> {
         let first = &self.pinned[0];
         let execution = &first.lease.ready.execution;
         let (operation_id, authority) = self.effect.unwrap_or_else(|| {
@@ -2106,14 +2151,15 @@ impl PinnedCall {
                 unreachable!("typed adapters run before value projection")
             }
             Operation::File(operation) => {
-                let response = execution
-                    .files_for_owned(
-                        file_request(first, operation),
-                        cancel,
-                        &operation_id,
-                        authorize,
-                    )
-                    .await?;
+                let request = file_request(first, operation);
+                let response = match scope {
+                    ReadScope::Mount => {
+                        execution
+                            .files_for_owned(request, cancel, &operation_id, authorize)
+                            .await?
+                    }
+                    ReadScope::Confined => execution.files_scoped(request, cancel, effect).await?,
+                };
                 if first.route.action == Action::Patch
                     && matches!(response, FileResponse::Unchanged)
                 {

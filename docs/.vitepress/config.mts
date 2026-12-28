@@ -20,6 +20,7 @@ const guideGroups: { title: Label; pages: { slug: string; title: Label }[] }[] =
     title: { en: "Building agents", zh: "构建智能体" },
     pages: [
       { slug: "agents-and-outputs", title: { en: "Agents and outputs", zh: "智能体与输出" } },
+      { slug: "capabilities", title: { en: "Capabilities", zh: "能力" } },
       { slug: "tools-and-connectors", title: { en: "Tools and connectors", zh: "工具与连接器" } },
       { slug: "models-and-testing", title: { en: "Models and testing", zh: "模型与测试" } },
       { slug: "human-in-the-loop-and-steering", title: { en: "Human review and steering", zh: "人工审批与即时引导" } },
@@ -29,6 +30,7 @@ const guideGroups: { title: Label; pages: { slug: string; title: Label }[] }[] =
     title: { en: "Embedding & runtimes", zh: "宿主嵌入与运行时" },
     pages: [
       { slug: "host-runs", title: { en: "Host runs", zh: "宿主运行" } },
+      { slug: "compaction", title: { en: "Context and compaction", zh: "上下文与压缩" } },
       { slug: "environments", title: { en: "Environments", zh: "执行环境" } },
       { slug: "browser-and-realtime", title: { en: "Browser and Live Desktop", zh: "浏览器与实时桌面" } },
       { slug: "memory-objects-media", title: { en: "Memory, objects, and media", zh: "记忆、对象与媒体" } },

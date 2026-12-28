@@ -161,6 +161,8 @@ fn checkpoint<'a>(
 
 Keep a journal entry for each committed cut while it can still be reconciled. The current head may already have advanced. Expose `latest_candidate()` and its status for diagnostics; select recovery input from the Host's committed journal.
 
+For a local private blob backend, use `LocalDirStateBlobStore`: payloads share SHA-256 content addresses within one scope, while pins track which committed cuts still need those payloads. Keep the pin when publication is uncertain; release it after definite rejection or retirement. See [context and compaction](./compaction) for background history replacement.
+
 ## Admit input while the run is active
 
 Drive `agent.run(input).host(bindings).stream()` in the Run task. Clone `stream.steering()` into the input task. Offer an input with a stable submission ID and a `HandoffMode` such as `Queued` for the next legal request boundary. At acceptance, synchronously check the caller's current grant in memory. Pass this check as [`before_accept`](./human-in-the-loop-and-steering); keep the guard free of I/O and reentry into the run or steering handle. Store the acceptance receipt and use `delivery` with the original source and submission ID to show when the input reached a model request.

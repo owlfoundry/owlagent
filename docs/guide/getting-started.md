@@ -14,7 +14,7 @@ Start with a fixed reply, switch to a live model, then let the model call Rust c
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent@0.2 --features testing
+cargo add owlagent@0.3 --features testing
 cargo add tokio --features rt,macros
 ```
 

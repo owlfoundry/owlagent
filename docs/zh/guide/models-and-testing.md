@@ -85,7 +85,7 @@ fn tenant_model(profile: ModelProfile, url: &str, policy: &EndpointPolicy,
 
 ## 离线验证结果
 
-执行 `cargo add --dev owlagent@0.2 --features testing`，并为 Tokio 开启 `rt,macros`。把下面的测试放入 `tests/answer.rs`，执行 `cargo test --test answer`。
+执行 `cargo add --dev owlagent@0.3 --features testing`，并为 Tokio 开启 `rt,macros`。把下面的测试放入 `tests/answer.rs`，执行 `cargo test --test answer`。
 
 ```rust
 use owlagent::{Agent, ModelBinding, model::{EgressPolicy, testing::TestModel}};

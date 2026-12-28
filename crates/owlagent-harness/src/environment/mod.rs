@@ -45,7 +45,7 @@ pub use shell::{
     DiscoveredProcess, NativeExit, ProcessControl, ProcessObservation, ProcessOperation,
     ProcessResult, ProcessTreeCleanup, ShellRequest,
 };
-pub use tools::EnvironmentCapability;
+pub use tools::{EnvironmentCapability, ReadScope};
 
 pub(crate) use catalog::EnvironmentOwner;
 #[cfg(feature = "realtime")]

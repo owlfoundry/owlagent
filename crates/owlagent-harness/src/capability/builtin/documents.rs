@@ -4,7 +4,7 @@ use crate::{
         Binding, BoundCapability, Capability, CapabilityRequirements, HookFuture, HookPhase,
         ResourceRequirement, RunView, TypedCapabilityInput,
     },
-    environment::Selector,
+    environment::{ReadScope, Selector},
     run::BindContext,
     tools::{BoundToolset, ToolDeclaration, Toolset},
 };
@@ -169,9 +169,15 @@ impl BoundToolset for DocumentsCapability {
                                     path: a.path,
                                     ..Default::default()
                                 };
-                                env.read(selector, mount.id, limits.max_input_bytes, &cancel)
-                                    .await
-                                    .map_err(|_| denied())?
+                                env.read(
+                                    selector,
+                                    mount.id,
+                                    limits.max_input_bytes,
+                                    ReadScope::Mount,
+                                    &cancel,
+                                )
+                                .await
+                                .map_err(|_| denied())?
                             };
                             if bytes.len() > limits.max_input_bytes {
                                 return Err(error("document_input_limit"));

@@ -4,7 +4,9 @@ use crate::{
         Binding, BoundCapability, Capability, CapabilityRequirements, HookFuture, HookPhase,
         ResourceRequirement, RunView, TypedCapabilityInput,
     },
-    environment::{Action, Environment, EnvironmentFileRef, FileKind, MountId, Selector},
+    environment::{
+        Action, Environment, EnvironmentFileRef, FileKind, MountId, ReadScope, Selector,
+    },
     run::{BindContext, ContextContribution},
 };
 use owlagent_core::{Content, ContextGroup, Message, RequestPart, SafeFailure};
@@ -189,7 +191,13 @@ impl Guidance {
                 continue;
             }
             if let Ok(bytes) = env
-                .read(route.clone(), mount.id, limit, &v.child_token())
+                .read(
+                    route.clone(),
+                    mount.id,
+                    limit,
+                    ReadScope::Confined,
+                    &v.child_token(),
+                )
                 .await
                 && let Ok(content) = std::str::from_utf8(&bytes)
                 && !content.trim().is_empty()
@@ -313,6 +321,7 @@ impl Outline {
                     id,
                     offset,
                     remaining.min(256),
+                    ReadScope::Confined,
                     &v.child_token(),
                 )
                 .await

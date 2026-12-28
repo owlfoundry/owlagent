@@ -284,8 +284,9 @@ Enable `mcp` for `McpCapability` and bind an `McpHost` to discover and invoke to
 ## Model tools and structured output
 
 Register a static `Tool<D>` with `AgentBuilder::tool`, or contribute a fresh set from a
-Capability's `prepare_tools` callback using its entered `AgentContext` and immutable step facts. Register
-the provider schema with a typed local decoder and a handler. The decoder returns typed operands
+`BoundToolset::prepare` using the current `RunView`. `ToolsetLayer` can filter registrations,
+change their presentation, or reduce definition authority. Register the provider schema with a
+typed local decoder and a handler. The decoder returns typed operands
 and their effective JSON, including defaults, for authorization and checkpoint evidence. Tool
 identity comes from the original source and name (or the managed ID); presentation can rename or
 group a tool without changing its identity.
@@ -362,8 +363,8 @@ the receipt in history, and closing the runtime leaves accepted external records
 ## Request context, compaction, and forks
 
 Bind `RequestContext` with `RunBindings::with_request_context` to capture a request-local view.
-Entered Capabilities can contribute through `prepare_context`; the Harness assigns instruction
-ownership from the bound contributor. Trusted blocks declare placement, cache stability, and
+Bound Capabilities contribute through `BoundCapability::context`; the Harness assigns
+instruction ownership from the bound contributor. Trusted blocks declare placement, cache stability, and
 retention. Workspace outlines, file excerpts, working state, handoff, memory, and Skills render
 as data. They do not become instructions or accumulate in the canonical history. A budget can
 use a Host token estimator with an output reservation, or an independent character limit.
@@ -380,8 +381,8 @@ suffix, and records the installed frontier and patch basis in an idempotent rece
 catalog dependency matched to the Thread's ordering state defers the proposal until the exact
 runner has settled. Reconcile a lost cut acknowledgement using the original cut and patch receipt.
 
-To enable model summaries, bind `CompactionBinding::summary_timeout`, model admission, and a
-usage delta reporter. `RunUse::CompactionSummary` authorizes the dedicated text-only generation;
+For independently routed background summaries, bind a `CompactionOperator` with a
+`CompactionTarget`, model admission, and a usage reporter. Set the per-summary timeout on the operator. `RunUse::CompactionSummary` authorizes the dedicated text-only generation;
 its usage is reported separately from primary generations. A verified primary and summary
 window overflow can consume one lossy reconstruction for the blocked decision. The replacement
 and allowance share a cut; a bound sink must acknowledge the lossy `ReadyForModel` boundary

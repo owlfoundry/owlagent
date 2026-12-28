@@ -103,28 +103,34 @@ In the parent turn, call `delegate` with `name: "reader"` and the task. Include 
 
 A `SubagentOperator` implements `delegate`, `info`, `wait`, `steer`, `cancel`, and `resume`. It is the adapter between OwlAgent and your job store and scheduler. Implement admission in one transaction: authorize the caller and plan, claim the parent lineage and call key, persist the immutable request and execution identity, then schedule it. Returning `AdmissionOutcome::Accepted(receipt)` gives the parent a way to track the job. If the response is lost, resolve the same `Query::Admission` key before trying again. Changed operands under the same admission identity are a conflict.
 
-| Agent tool              | Inputs                               | How to act on the response                                                            |
-| ----------------------- | ------------------------------------ | ------------------------------------------------------------------------------------- |
-| `delegate_async`        | `name`, `task`                       | Keep the accepted execution identity and continue with independent work.              |
-| `subagent_info`         | `execution`                          | Read current status, available answer, and exact resumable cut.                       |
-| `subagent_wait`         | `execution`, `timeout_ms`            | Wait for a bounded interval, then decide from the returned status.                    |
-| `subagent_steer`        | `execution`, `text`, optional `mode` | Record input admission; observe delivery later.                                       |
-| `subagent_cancel`       | `execution`                          | Request cancellation and query for terminal state.                                    |
-| `resume_subagent_async` | `name`, `task`, `execution`, `cut`   | Check current authority and predecessor; admit a linked execution in the same Thread. |
+| Agent tool              | Inputs                                      | How to act on the response                                                            |
+| ----------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `delegate_async`        | `name`, `task`                              | Keep the accepted execution identity and continue with independent work.              |
+| `subagent_info`         | `execution` or `cursor`, `limit`, `status`  | Read one execution or a page of authorized child executions.                          |
+| `subagent_wait`         | `executions`, `timeout_ms`, optional `mode` | Observe up to 16 children until `any` or `all` settle or time runs out.               |
+| `subagent_steer`        | `execution`, `text`, optional `mode`        | Record input admission; observe delivery later.                                       |
+| `subagent_cancel`       | `execution`                                 | Request cancellation and query for terminal state.                                    |
+| `resume_subagent_async` | `name`, `task`, `execution`, `cut`          | Check current authority and predecessor; admit a linked execution in the same Thread. |
 
 Build the child `RunBindings` in the Host worker from its stored plan and fresh permissions; fence writes by the selected child writer epoch. When a child waits for approval, resume the existing execution with a fresh Run for its accepted feedback. Linked resume from an exact cut instead gets a new execution identity. In both cases, use [checkpoint recovery](./host-runs) and route parent cancellation independently from accepted background jobs.
 
 ```rust
-use owlagent::harness::subagents::{ExecutionInfo, ParentCall, SubagentOperator};
-use owlagent::{SafeFailure, core::ExecutionId};
+use owlagent::{
+    ExecutionId, ExecutionInfo, SafeFailure, SubagentOperator, SubagentWaitMode, WaitRequest,
+    harness::subagents::ParentCall,
+};
 use std::time::Duration;
 
 async fn check_child(
     operator: &dyn SubagentOperator,
     caller: ParentCall,
-    child: ExecutionId,
-) -> Result<ExecutionInfo, SafeFailure> {
-    operator.wait(caller, child, Duration::from_secs(2)).await
+    children: Vec<ExecutionId>,
+) -> Result<Vec<ExecutionInfo>, SafeFailure> {
+    operator.wait(caller, WaitRequest {
+        executions: children,
+        mode: SubagentWaitMode::Any,
+        budget: Duration::from_secs(2),
+    }).await
 }
 ```
 

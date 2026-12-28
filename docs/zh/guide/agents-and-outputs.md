@@ -41,6 +41,8 @@ async fn report(model: ModelBinding<'_>, repo: String)
 
 `build()` 固定定义。`.deps(value)` 为本次运行提供一份依赖，工具通过 `Arc<D>` 共享。需要本地默认值时，可注册 `.default_dependencies(|| Deps { repo: "owl".into() })`；单次调用传入的值优先。
 
+在同一个 builder 上注册[内置能力](./capabilities)，即可启用循环检测、工作状态，或在模型支持时自动选择结构化输出工具。
+
 ## 选择公开哪些结果
 
 | 构建方法                                | 结果类型 | JSON 公开视图 `result.public_view` |

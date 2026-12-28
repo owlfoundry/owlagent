@@ -89,6 +89,8 @@ fn agent() -> std::result::Result<Agent, owlagent::BuildError> {
 
 The local directory root scopes file tools; native Shell runs with the host account’s OS permissions. For untrusted commands, choose an isolated execution source with the required filesystem and network controls.
 
+`FilesystemScope::Directory` is the Direct Local default. Set `FilesystemScope::Host` only for a mount whose explicitly authorized native operations should resolve outside its working root. `Environment::read` and `Environment::list` take a `ReadScope`: automatic guidance and outlines use `Confined`, while explicit document conversion honors the mount with `Mount`. Shell working directories and automatic Skill discovery remain confined.
+
 ## Route reads and copy explicitly
 
 Relative file paths resolve inside the chosen mount, using its working directory. With the example above, `file_read` with `{"path":"notes.txt"}` uses `draft`; `{"alias":"worker","path":"notes.txt"}` selects `worker`. A single mount is its own default. With multiple mounts and no default, include the alias in each request. An explicit unknown alias produces a routing error.
@@ -169,6 +171,8 @@ fn envd_source(
 ```
 
 For Docker and E2B, use the respective `generation` constructor with the provider's reported identity. On reconnect, verify that identity before allowing an operation to continue. If ownership changed, let the Host bind a new authorized target and handle any outstanding old-owner receipt separately.
+
+Envd reverse WebSocket carriers apply outbound backpressure to binary transfers. Device control traffic remains eligible while the binary window is full. For a connected, authorized Session, use `ReadySession::update_egress` with `EgressUpdateParams` and read its `EgressStatus` to confirm the active policy.
 
 ## Load verified Skills from a mount
 

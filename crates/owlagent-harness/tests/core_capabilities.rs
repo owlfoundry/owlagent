@@ -929,6 +929,90 @@ async fn document_tools_receive_only_authorized_bytes_and_bound_the_result() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn host_mount_confines_automatic_context_but_allows_an_explicit_document() {
+    use owlagent_harness::environment::{
+        EnvironmentBinding, EnvironmentMount, EnvironmentSource, FilesystemScope, MountCatalog,
+        direct_local::LocalEnvironmentSource,
+    };
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(root.join("AGENTS.md"), "in-root guidance").unwrap();
+    fs::write(root.join("parent-segments.pdf"), "parent-segment content").unwrap();
+    fs::write(outside.join("private.pdf"), "outside document").unwrap();
+    symlink(&outside, root.join("linked")).unwrap();
+    let root = root.to_str().unwrap();
+    let source = LocalEnvironmentSource::new(root, root, None)
+        .unwrap()
+        .with_filesystem_scope(FilesystemScope::Host);
+    let descriptor = source.descriptor();
+    let catalog = MountCatalog::new(
+        [EnvironmentMount {
+            alias: "workspace".into(),
+            source: Arc::new(source),
+            ceiling: descriptor.actions,
+            working_directory: None,
+            binding: EnvironmentBinding {
+                target: descriptor.target,
+                configuration_revision: "fixture".into(),
+                authority_revision: "fixture".into(),
+                authority: Arc::new(|_| true),
+            },
+        }],
+        None,
+    )
+    .unwrap();
+    let documents = DocumentsCapability::default();
+    let agent = builder()
+        .capability(FileContextCapability {
+            paths: [
+                "../outside/private.pdf",
+                "linked/private.pdf",
+                "../workspace/parent-segments.pdf",
+            ]
+            .map(|path| EnvironmentFileRef {
+                alias: "workspace".into(),
+                path: path.into(),
+            })
+            .into(),
+            ..Default::default()
+        })
+        .capability(WorkspaceOutlineCapability {
+            max_depth: 2,
+            ..Default::default()
+        })
+        .capability(documents)
+        .build()
+        .unwrap();
+    let model = script([
+        tool("pdf_convert", &json!({"path":"linked/private.pdf"})),
+        done(),
+    ]);
+    let converter: Arc<dyn DocumentConverter> = Arc::new(Converter(Arc::default()));
+    let result = run(
+        &agent,
+        host(&model)
+            .bindings()
+            .0
+            .with_mounts(catalog)
+            .with_capability_input(&documents, converter),
+    )
+    .await;
+    let automatic = context(&model, 0);
+    assert!(automatic.contains("in-root guidance"), "{automatic}");
+    assert!(automatic.contains("/AGENTS.md"), "{automatic}");
+    assert!(!automatic.contains("private.pdf"), "{automatic}");
+    assert!(!automatic.contains("outside document"), "{automatic}");
+    assert!(!automatic.contains("parent-segment content"), "{automatic}");
+    assert!(returns(&result)[0].1.contains("outside document"));
+}
+
 #[path = "common/feedback.rs"]
 mod feedback;
 

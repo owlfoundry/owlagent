@@ -1,6 +1,6 @@
 # OwlAgent specification
 
-OwlAgent embeds one process-local `RunDriver` in a Rust Host that authorizes work and publishes continuations.
+OwlAgent embeds one process-local `RunDriver` in a Rust Host that authorizes work and publishes continuations. The `owlagent` facade exposes the composition and integration types defined by the owning crates.
 
 ## Chapter catalog
 

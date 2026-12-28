@@ -24,7 +24,7 @@ For an already authorized EIP v1 session with a CDP tunnel, select both features
 
 ```toml
 [dependencies]
-owlagent = { version = "0.2", default-features = false, features = ["browser", "envd-client"] }
+owlagent = { version = "0.3", default-features = false, features = ["browser", "envd-client"] }
 ```
 
 ```rust

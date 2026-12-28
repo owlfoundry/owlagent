@@ -89,6 +89,8 @@ fn agent() -> std::result::Result<Agent, owlagent::BuildError> {
 
 本地根目录限定文件工具的访问范围，原生 Shell 使用宿主账号的系统权限。执行不受信任的命令时，选择具备所需文件系统和网络隔离措施的执行源。
 
+Direct Local 默认使用 `FilesystemScope::Directory`。只有明确授权原生操作访问工作根目录之外的路径时，才给挂载设置 `FilesystemScope::Host`。`Environment::read` 和 `Environment::list` 接收 `ReadScope`：自动读取项目指引和目录结构使用 `Confined`，显式文档转换用 `Mount` 遵循挂载的范围。Shell 工作目录和自动技能发现始终受根目录限制。
+
 ## 路由读取与跨挂载复制
 
 相对路径在选中挂载的工作目录下解析。在上例中，`file_read` 的 `{"path":"notes.txt"}` 使用 `draft`，而 `{"alias":"worker","path":"notes.txt"}` 选中 `worker`。只有一个挂载时，它就是默认挂载；存在多个挂载且没有默认项时，每次请求都要指定别名。指定未知别名会返回路由错误。
@@ -169,6 +171,8 @@ fn envd_source(
 ```
 
 Docker 和 E2B 要把供应商报告的身份信息传给各自的 `generation` 构造函数。重连后，验证当前身份再继续操作。如果执行归属已经变化，由宿主绑定新获准目标，并单独处理旧执行方的未结回执。
+
+Envd 反向 WebSocket 对出站二进制传输施加背压。二进制窗口满时，设备控制消息仍可发送。会话连接并获授权后，向 `ReadySession::update_egress` 传入 `EgressUpdateParams`，根据返回的 `EgressStatus` 确认当前生效的出站策略。
 
 ## 从挂载加载经验证的技能
 

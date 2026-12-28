@@ -228,6 +228,10 @@ root and rejects symbolic links in an operand. The Host can explicitly select Ho
 native file tools. Absolute operands use native anchors and relative operands start in the
 mount's working directory. Explicit reads can follow symbolic links. Automatic context and
 Skill discovery always use the Directory scope, and shell working directories remain confined.
+`Environment::read` and `Environment::list` take `ReadScope::Confined` for automatic file context
+and outlines. Confined operations validate the original operand with Directory grammar and use the
+Directory provider path even on a Host mount. Explicit document tools use `ReadScope::Mount`;
+both modes retain the same mount-incarnation and current-grant checks.
 
 Mutations reject bare `.` and `..`, filesystem roots, ancestors of the configured root, and
 final symbolic-link targets. File writes and patches also reject a trailing separator or `/.`.

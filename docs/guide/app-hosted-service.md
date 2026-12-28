@@ -22,7 +22,7 @@ flowchart TD
 Start in your backend crate. The following modules use SQLx for PostgreSQL. Your service supplies the authenticated principal, tenant-scoped database access, model route, effect gate and private blob store.
 
 ```bash
-cargo add owlagent@0.2 --features prices-refresh,stream-protocol
+cargo add owlagent@0.3 --features prices-refresh,stream-protocol
 cargo add futures-util serde_json
 cargo add sqlx@0.8 --no-default-features --features postgres,runtime-tokio
 ```
@@ -36,7 +36,7 @@ use owlagent::{Agent, BuildError, CancellationToken, CheckpointBinding, ModelBin
 use owlagent::harness::{
     checkpoint::BoundaryKind,
     run::{BudgetLimits, HostConfiguration, RunAuthority, RunIdentity, RunLimits},
-    tools::{EffectGate, ThreadOrdering, ToolReviewer},
+    tools::{EffectGate, ThreadOrdering, ModelToolReviewer},
 };
 
 fn shared(publish: Tool) -> Result<Arc<Agent>, BuildError> {
@@ -72,7 +72,7 @@ fn bind<'a>(mut run: TenantRun, model: ModelBinding<'a>, prices: &PriceCache,
         })
         .with_cost_catalog(prices.current_catalog())
         .with_execution_guards(run.ordering, run.effects)
-        .with_tool_reviewer(ToolReviewer::default())
+        .with_model_reviewer(ModelToolReviewer::default())
         .with_checkpoint(run.checkpoint)
 }
 ```

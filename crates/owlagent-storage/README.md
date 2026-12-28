@@ -8,4 +8,6 @@ Database-free storage boundaries for OwlAgent. Hosts supply production persisten
 - `memory`: scoped file trees with versioned atomic mutations, and record stores with bounded search
 - `mem0` feature: optional HTTP adapters for Mem0 Platform and OSS record memory. The default build has no HTTP dependency.
 
+`LocalDirStateBlobStore` deduplicates payloads by SHA-256 within each scope. A pin journal tracks cut reachability independently of payload addresses. Retire pins only after the Host has settled or retired their cuts.
+
 See the [OwlAgent architecture](https://github.com/owlfoundry/owlagent/blob/main/spec/00-architecture-and-crate-boundaries.md) for crate ownership and implementation scope.

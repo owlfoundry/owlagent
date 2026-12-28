@@ -21,7 +21,7 @@ Run a deterministic agent without a provider account. Use stable Rust and add th
 ```bash
 cargo new hello-owl
 cd hello-owl
-cargo add owlagent@0.2 --no-default-features --features testing
+cargo add owlagent@0.3 --no-default-features --features testing
 cargo add tokio --features rt,macros
 ```
 
@@ -57,10 +57,10 @@ Run `cargo run`. The program prints `Hello from OwlAgent`. `TestModel` supplies 
 
 ## Why OwlAgent
 
-- **Reuse a definition across requests.** Build one typed `Agent`, then bind a principal, model, and scoped tools for each run. Choose OpenAI, Anthropic, Google, or your own model.
-- **Keep recovery in your application.** Commit checkpoints in your storage transaction. Reconcile an interrupted tool call against its original owner before retrying work.
-- **Choose where work runs.** Address local files or remote environments by alias. Grant a browser session independently of a file mount.
-- **Serve a separate view for each audience.** Filter AG-UI events and restore a display from its journal without calling the model again.
+- **Compose behavior with Capability 2.0.** Build one typed `Agent` with opt-in [Core Capabilities](https://owlagent-docs.owlfoundry.org/guide/capabilities), custom hooks, and tool layers. Bind a principal, model and scoped tools for each Run.
+- **Keep recovery in your application.** Commit checkpoints in your storage transaction, use SHA-256 content-addressed state blobs locally, and bind a separate model for background compaction. `LocalToolExecutionRuntime` owns transferable tools across foreground release.
+- **Choose where work runs.** Address local files or remote environments by alias. Envd reverse WebSockets apply outbound backpressure. Bind an authorized browser or desktop separately and use OpenAI Realtime or Gemini Live for duplex interaction.
+- **Serve a separate view for each audience.** Filter AG-UI events and restore a display from sealed snapshot pages and its journal without calling the model again.
 
 A Rust service, CLI or TUI agent, desktop assistant, or multi-agent workspace using OwlSpace Hosted Flow can embed both layers. The host supplies scoped bindings for each run and decides which checkpoint to commit.
 

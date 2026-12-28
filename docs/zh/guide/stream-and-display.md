@@ -145,6 +145,8 @@ fn reconnect(
 
 从 `n + 1` 开始读取后缀（初始状态从 `1` 开始），追到最新已提交位点，再无缝订阅新提交的帧。`DisplayFold` 会校验位点连续性。标识、回放证据或必需内容校验失败时，获取新的兼容快照，或从授权日志重建。可选内容已经不可用时，显示附件不可用。如果传输层有意重发快照位点对应的帧，把日志中的原始事件和关联传给 `watermark_frame`，由 `DisplayFold` 根据保留的证据核对是否为同一帧。
 
+长时间运行的界面可以调用 `DisplayFold::export_paged_snapshot`：多次导出复用不可变的封存页，只复制仍可修改的尾部。将 `PagedDisplaySnapshot` 与受众和日志切点一同保存，再用 `DisplayFold::from_paged_snapshot` 和相同的 `ResumeExpected` 校验恢复。传输层需要平铺格式时，用 `into_snapshot` 将其展开。
+
 ## 跨运行继续执行
 
 查看者重连用 `DisplayFold::resume`；延后执行通过 [`Agent::resume`](./host-runs) 使用新的宿主绑定继续。把待审批和待输入状态与宿主执行记录一起保存，单独接回这部分界面。普通前端工具轮次通过 `RunAgentInput.messages` 提交消息；仅等待供应商的运行由宿主的供应商集成继续。
