@@ -396,8 +396,11 @@ Inline Runs inherit their parent's `session.id` and `user.id`. A span link does 
 these attributes. Host-supplied root attributes cannot occupy `session.id`, `user.id`,
 `owlagent.*`, `langfuse.*`, or `gen_ai.*`. These identifiers are never metric dimensions.
 
-A dispatched generation records `gen_ai.operation.name = chat`, its requested model, the served
-model when known, and measured input and output token counts as `gen_ai.*` attributes. Only
+A dispatched generation records `gen_ai.operation.name = chat`, its requested model, the serving
+adapter as `gen_ai.provider.name` when known, and the served model when known. Measured input,
+output, cache-read and cache-write counts use `gen_ai.usage.input_tokens`,
+`gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, and
+`gen_ai.usage.cache_creation.input_tokens`, respectively. Only
 primary generation spans with nonempty projected Skill context record a bounded available-count
 attribute. Descriptions, source paths, and Skill contents do not enter this attribute.
 

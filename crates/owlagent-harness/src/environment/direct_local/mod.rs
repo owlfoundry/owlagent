@@ -30,7 +30,7 @@ pub struct NativeShell {
     pub argv: Vec<String>,
 }
 
-/// Native file addressing for an explicitly configured Direct Local source.
+/// Native filesystem scope for an explicitly configured Direct Local source.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilesystemScope {
@@ -137,7 +137,7 @@ impl LocalEnvironmentSource {
         })
     }
 
-    /// Use Host-native file addressing for explicit file tools. Automatic discovery remains rooted.
+    /// Use Host-native addresses for explicit file tools and shell working directories.
     #[must_use]
     pub const fn with_filesystem_scope(mut self, scope: FilesystemScope) -> Self {
         self.filesystem_scope = scope;
@@ -285,9 +285,13 @@ impl LocalExecution {
         };
         let root = self.root.clone();
         let cwd = request.cwd.clone();
-        let dir = tokio::task::spawn_blocking(move || root.directory(&cwd))
-            .await
-            .map_err(|_| EnvironmentError::Io)??;
+        let scope = self.config.filesystem_scope;
+        let dir = tokio::task::spawn_blocking(move || match scope {
+            FilesystemScope::Directory => root.directory(&cwd),
+            FilesystemScope::Host => root.host_directory(&cwd),
+        })
+        .await
+        .map_err(|_| EnvironmentError::Io)??;
         self.processes
             .start(shell, dir, request, cancel, authorized)
             .await

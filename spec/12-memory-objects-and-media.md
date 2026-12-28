@@ -34,8 +34,12 @@ truncated. Recovery skips sequences already in the manifest, discards an incompl
 and rejects a complete frame with an invalid checksum or invalid operation.
 
 An uncertain publication fences the owner with `OutcomeUnknown` until reopen. Releasing a pin
-retires it; all other pins keep their payloads. A sweep durably removes unpinned payloads from the
-index before unlinking their files. Power-loss ordering requires a local filesystem with durable
+retires it; all other pins keep their payloads. The local store preserves the last 4,096
+released pin IDs in release order across WAL replay and compaction. Within that window it rejects
+publication under a released ID; repeated releases succeed without refreshing an existing fence.
+The Host issues a globally unique ID for each cut and releases it only once no further publication
+can use it, including after the local window expires. A sweep durably removes unpinned payloads
+from the index before unlinking their files. Power-loss ordering requires a local filesystem with durable
 same-directory replacement and directory sync. On Windows, the reference store flushes published
 files and recovers from process interruption; it does not guarantee namespace durability across
 power loss. This local format requires a fresh namespace in place of the previous UUID-based

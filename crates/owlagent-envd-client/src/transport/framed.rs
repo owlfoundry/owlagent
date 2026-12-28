@@ -49,6 +49,7 @@ struct InFlightPing {
     sent_at: Instant,
     deadline: Option<Instant>,
     solo: bool,
+    data_bytes: usize,
 }
 
 struct MinRtt {
@@ -66,10 +67,14 @@ impl MinRtt {
         }
     }
 
-    fn observe(&mut self, now: Instant, rtt: Duration) {
-        self.window_min = self.window_min.min(rtt);
-        if rtt <= self.current || now - self.window_started >= MIN_RTT_WINDOW {
-            *self = Self::new(now, self.window_min);
+    fn observe(&mut self, now: Instant, rtt: Duration, solo: bool) {
+        if rtt <= self.current {
+            *self = Self::new(now, rtt);
+        } else if solo {
+            self.window_min = self.window_min.min(rtt);
+            if now - self.window_started >= MIN_RTT_WINDOW {
+                *self = Self::new(now, self.window_min);
+            }
         }
     }
 }
@@ -78,6 +83,8 @@ struct WsBackpressure {
     in_flight: VecDeque<InFlightPing>,
     window_batches: usize,
     batch_bytes: usize,
+    inflight_data_bytes: usize,
+    data_waiting_for_window: bool,
     sequence: u64,
     min_rtt: Option<MinRtt>,
 }
@@ -88,6 +95,8 @@ impl Default for WsBackpressure {
             in_flight: VecDeque::new(),
             window_batches: INITIAL_WINDOW_BATCHES,
             batch_bytes: 0,
+            inflight_data_bytes: 0,
+            data_waiting_for_window: false,
             sequence: 0,
             min_rtt: None,
         }
@@ -95,25 +104,38 @@ impl Default for WsBackpressure {
 }
 
 impl WsBackpressure {
+    fn window_bytes(&self) -> usize {
+        self.window_batches * DATA_BATCH_BYTES
+    }
+
     fn can_send_data(&self) -> bool {
-        self.in_flight.len() < self.window_batches
+        self.inflight_data_bytes + self.batch_bytes < self.window_bytes()
+    }
+
+    fn can_send_frame(&self, frame_bytes: usize) -> bool {
+        let outstanding = self.inflight_data_bytes + self.batch_bytes;
+        // A negotiated frame larger than the current window can go only by itself.
+        outstanding == 0 || outstanding + frame_bytes <= self.window_bytes()
     }
 
     fn next_ping(&mut self) -> Option<Bytes> {
-        if self.batch_bytes < DATA_BATCH_BYTES {
-            return None;
-        }
-        self.batch_bytes = 0;
+        (self.batch_bytes >= DATA_BATCH_BYTES).then(|| self.ping())
+    }
+
+    fn ping(&mut self) -> Bytes {
         self.sequence += 1;
-        Some(Bytes::copy_from_slice(&self.sequence.to_be_bytes()))
+        Bytes::copy_from_slice(&self.sequence.to_be_bytes())
     }
 
     fn sent_ping(&mut self, nonce: [u8; 8], now: Instant) {
+        let data_bytes = std::mem::take(&mut self.batch_bytes);
+        self.inflight_data_bytes += data_bytes;
         self.in_flight.push_back(InFlightPing {
             nonce,
             sent_at: now,
             deadline: None,
             solo: self.in_flight.is_empty(),
+            data_bytes,
         });
     }
 
@@ -128,18 +150,21 @@ impl WsBackpressure {
         let Some(index) = self.in_flight.iter().position(|ping| ping.nonce == nonce) else {
             return;
         };
-        let window_full = !self.can_send_data();
+        let window_full = !self.can_send_data() || self.data_waiting_for_window;
+        self.data_waiting_for_window = false;
         let ping = &self.in_flight[index];
         let rtt = now.saturating_duration_since(ping.sent_at);
         // Only the Pong's own Ping supplies an RTT; earlier Pings get a cumulative ACK.
-        if ping.solo {
-            if let Some(minimum) = &mut self.min_rtt {
-                minimum.observe(now, rtt);
-            } else {
-                self.min_rtt = Some(MinRtt::new(now, rtt));
-            }
+        if let Some(minimum) = &mut self.min_rtt {
+            minimum.observe(now, rtt, ping.solo);
+        } else {
+            self.min_rtt = Some(MinRtt::new(now, rtt));
         }
-        self.in_flight.drain(..=index);
+        self.inflight_data_bytes -= self
+            .in_flight
+            .drain(..=index)
+            .map(|ping| ping.data_bytes)
+            .sum::<usize>();
         if let Some(minimum) = &self.min_rtt {
             let queue_delay = rtt.saturating_sub(minimum.current);
             if queue_delay > SHRINK_QUEUE_DELAY {
@@ -354,19 +379,20 @@ impl State {
         {
             return Some(Outgoing::Unfenced(Wire::Ping(nonce)));
         }
-        let data_ready = self
-            .backpressure
-            .as_ref()
-            .is_none_or(WsBackpressure::can_send_data);
         for _ in ORDER {
             let class = ORDER[self.cursor];
             self.cursor = (self.cursor + 1) % ORDER.len();
             let frame = match class {
                 0..=3 => self.control[class].pop().map(Outgoing::Control),
-                _ if data_ready => self
-                    .next_data()
-                    .map(|body| Outgoing::Unfenced(Wire::Binary(body))),
-                _ => None,
+                _ => self.next_data().map_or_else(
+                    || {
+                        let pressure = self.backpressure.as_mut()?;
+                        // Fence a partial batch if the next frame would cross the byte budget.
+                        (pressure.data_waiting_for_window && pressure.batch_bytes != 0)
+                            .then(|| Outgoing::Unfenced(Wire::Ping(pressure.ping())))
+                    },
+                    |body| Some(Outgoing::Unfenced(Wire::Binary(body))),
+                ),
             };
             if frame.is_some() {
                 return frame;
@@ -432,6 +458,15 @@ impl State {
             let Some(entry) = self.transfers.get_mut(&selectors) else {
                 continue;
             };
+            if let Some(packet) = entry.outgoing.front()
+                && let Some(pressure) = &mut self.backpressure
+                && (!pressure.can_send_data() || !pressure.can_send_frame(packet.body.len()))
+            {
+                // Retry the same transfer when credit arrives, even if smaller frames queue behind it.
+                self.round_robin.push_front(selectors);
+                pressure.data_waiting_for_window = true;
+                return None;
+            }
             self.round_robin.push_back(selectors);
             if let Some(packet) = entry.outgoing.pop_front() {
                 if let Some(boundary) = packet.boundary {
@@ -1267,6 +1302,11 @@ mod tests {
         assert!(
             matches!(state.next(), Some(Outgoing::Unfenced(Wire::Ping(nonce))) if nonce == 1_u64.to_be_bytes()[..])
         );
+        state
+            .backpressure
+            .as_mut()
+            .unwrap()
+            .sent_ping(1_u64.to_be_bytes(), Instant::now());
         assert!(matches!(state.next(), Some(Outgoing::Control(_))));
         assert!(state.next().is_none());
     }
@@ -1323,22 +1363,24 @@ mod tests {
     }
 
     #[test]
-    fn only_solo_rtt_samples_update_the_baseline() {
+    fn coalesced_pongs_seed_and_lower_the_rtt_baseline_but_only_solo_pongs_raise_it() {
         let mut pressure = WsBackpressure::default();
         let start = Instant::now();
         let first = issue_ping(&mut pressure, start);
         let next = issue_ping(&mut pressure, start);
-        pressure.acknowledge(&next, start + Duration::from_millis(1));
+        let initial = Duration::from_millis(12);
+        pressure.acknowledge(&next, start + initial);
         assert!(pressure.in_flight.is_empty());
-        assert!(
-            pressure.min_rtt.is_none(),
-            "a cumulative Pong is not a sample for the drained solo Ping"
-        );
+        assert_eq!(pressure.inflight_data_bytes, 0);
+        assert_eq!(pressure.min_rtt.as_ref().unwrap().current, initial);
+        assert_eq!(pressure.window_batches, INITIAL_WINDOW_BATCHES + 1);
+
         let start = start + Duration::from_secs(1);
-        let seed = issue_ping(&mut pressure, start);
+        let _ = issue_ping(&mut pressure, start);
+        let next = issue_ping(&mut pressure, start);
         let fast = Duration::from_millis(10);
-        pressure.acknowledge(&seed, start + fast);
-        pressure.acknowledge(&first, start + fast);
+        pressure.acknowledge(&next, start + fast);
+        pressure.acknowledge(&first, start + Duration::from_millis(1));
         assert_eq!(pressure.min_rtt.as_ref().unwrap().current, fast);
 
         let now = start + MIN_RTT_WINDOW + Duration::from_secs(1);
@@ -1347,9 +1389,99 @@ mod tests {
         let slow = Duration::from_millis(50);
         pressure.acknowledge(&next, now + slow);
         assert_eq!(pressure.min_rtt.as_ref().unwrap().current, fast);
+        assert_eq!(pressure.window_batches, MIN_WINDOW_BATCHES);
         let solo = issue_ping(&mut pressure, now + slow);
         pressure.acknowledge(&solo, now + slow * 2);
         assert_eq!(pressure.min_rtt.as_ref().unwrap().current, slow);
+    }
+
+    #[test]
+    fn web_socket_window_accounts_for_frame_sizes_and_fences_partial_batches() {
+        let mut state = State {
+            backpressure: Some(WsBackpressure {
+                window_batches: MAX_WINDOW_BATCHES,
+                ..WsBackpressure::default()
+            }),
+            ..State::default()
+        };
+        let max = MAX_WINDOW_BATCHES * DATA_BATCH_BYTES;
+        let half_batch = DATA_BATCH_BYTES / 2;
+        let large = max - DATA_BATCH_BYTES;
+        let selectors = Selectors::new("session", "writer").unwrap();
+        state.round_robin.push_back(selectors.clone());
+        state.transfers.insert(
+            selectors.clone(),
+            Entry {
+                active: Arc::new(AtomicBool::new(true)),
+                limit: max,
+                wire: TransferState::new(selectors, Direction::ClientToServer),
+                incoming: VecDeque::new(),
+                outgoing: [large, 2 * DATA_BATCH_BYTES, half_batch, max]
+                    .into_iter()
+                    .map(|len| DataPacket {
+                        body: Bytes::from(vec![0; len]),
+                        boundary: None,
+                    })
+                    .collect(),
+                published: 0,
+                reset: Cleanup::Open,
+                failure: None,
+                dropped: false,
+            },
+        );
+        let now = Instant::now();
+        let data = |state: &mut State, expected: usize| {
+            let Some(Outgoing::Unfenced(Wire::Binary(frame))) = state.next() else {
+                panic!("expected next binary frame");
+            };
+            assert_eq!(frame.len(), expected);
+            let pressure = state.backpressure.as_mut().unwrap();
+            pressure.batch_bytes += frame.len();
+            assert!(pressure.batch_bytes + pressure.inflight_data_bytes <= max);
+        };
+        let ping = |state: &mut State| {
+            let Some(Outgoing::Unfenced(Wire::Ping(nonce))) = state.next() else {
+                panic!("expected a Ping fence");
+            };
+            let nonce = nonce[..].try_into().unwrap();
+            let pressure = state.backpressure.as_mut().unwrap();
+            pressure.sent_ping(nonce, now);
+            pressure.flushed_ping(nonce, now);
+            nonce
+        };
+
+        data(&mut state, large);
+        let first = ping(&mut state);
+        assert!(
+            state.next().is_none(),
+            "the next large frame would exceed 1 MiB"
+        );
+        state
+            .backpressure
+            .as_mut()
+            .unwrap()
+            .acknowledge(&first, now + Duration::from_millis(10));
+        data(&mut state, 2 * DATA_BATCH_BYTES);
+        let _ = ping(&mut state);
+        data(&mut state, half_batch);
+        let partial = ping(&mut state);
+        assert!(
+            state.next().is_none(),
+            "a full-size frame needs an empty byte window"
+        );
+        let pressure = state.backpressure.as_mut().unwrap();
+        assert_eq!(
+            pressure.inflight_data_bytes,
+            2 * DATA_BATCH_BYTES + half_batch
+        );
+        pressure.acknowledge(&partial, now + Duration::from_millis(10));
+        assert_eq!(pressure.inflight_data_bytes, 0);
+        data(&mut state, max);
+        let _ = ping(&mut state);
+        assert_eq!(
+            state.backpressure.as_ref().unwrap().inflight_data_bytes,
+            max
+        );
     }
 
     fn pending_keepalive(

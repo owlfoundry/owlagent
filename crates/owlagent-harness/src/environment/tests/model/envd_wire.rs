@@ -2449,3 +2449,88 @@ async fn loopback_discovers_windows_paths_and_forwards_a_shallow_offset_once() {
     assert_eq!(fixture.opened.load(SeqCst), 1);
     close(&owner).await;
 }
+
+#[tokio::test]
+async fn deferred_approval_resolves_envd_native_paths_after_activation() {
+    for discover_after_resume in [true, false] {
+        let fixture = Fixture::new(Scenario {
+            cwd: Cwd::Drive,
+            ..Scenario::default()
+        })
+        .await;
+        let catalog = |discover| {
+            let (mount, _) = fixture.envd_mount_with_native_paths(&[Action::Write], true, discover);
+            MountCatalog::new([mount], None).unwrap()
+        };
+        let gate = Arc::new(TestExecution::default());
+        let host = TestHost::new(model([
+            tool("file_write", &json!({"path":"file","text":"written"})),
+            text("done"),
+        ]))
+        .with_execution(gate.clone(), false);
+        host.checkpoints().set_deferred_incarnation("envd-fixture");
+        host.checkpoints()
+            .allow_deferred_environment_continuity(true);
+        let agent = agent(PermissionMode::Ask);
+        let result = agent
+            .run(input())
+            .overrides(overrides())
+            .host(
+                host.checkpoint_bindings()
+                    .0
+                    .replace_host_configuration(host_config())
+                    .bind_mounts(catalog(true))
+                    .0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Suspended);
+        assert_eq!(fixture.opened.load(SeqCst), 0);
+        let cut = head(&host, &result);
+        let saved = &cut.state().deferred.as_ref().unwrap().targets[0]
+            .environment
+            .as_ref()
+            .unwrap()
+            .roles[0];
+        assert_eq!(saved.style, None);
+        assert_eq!(saved.root, "");
+        assert_eq!(
+            saved.path,
+            Some(DurableOperand::UnresolvedNative {
+                operand: "file".into()
+            })
+        );
+
+        let result = agent
+            .resume(approved(&cut, None))
+            .overrides(overrides())
+            .host(
+                host.successor_bindings(&cut)
+                    .unwrap()
+                    .0
+                    .replace_host_configuration(host_config())
+                    .bind_mounts(catalog(discover_after_resume))
+                    .0,
+            )
+            .await
+            .unwrap();
+        if !discover_after_resume {
+            assert_eq!(failed(&result), "deferred_environment_changed");
+            assert_eq!(host.checkpoints().deferred_claims(), 0);
+            assert_eq!(fixture.opened.load(SeqCst), 0);
+            assert_eq!(fixture.requests("file.open_writer"), [] as [Value; 0]);
+            continue;
+        }
+        assert_eq!(result.output.as_deref(), Some("done"));
+        assert_eq!(host.checkpoints().deferred_claims(), 1);
+        assert_eq!(fixture.opened.load(SeqCst), 1);
+        let writer = fixture.requests("file.open_writer");
+        assert_eq!(writer.len(), 1);
+        assert_eq!(
+            writer[0]["params"]["path"]["path"],
+            "/C:/native/default/file"
+        );
+        assert_eq!(fixture.requests("file.commit_writer").len(), 1);
+        assert_eq!(gate.gate_records().len(), 1);
+    }
+}

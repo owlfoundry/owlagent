@@ -285,6 +285,13 @@ impl AcpRunStream {
             .as_str()
             .or(prior.map(|_| bridge::MCP_ENVELOPE_NAME));
         if peer_name != Some(bridge::MCP_ENVELOPE_NAME) {
+            if let Some(target) = peer_name
+                .and_then(|name| bridge::strip_host_tool_prefix(server, name))
+                .filter(|name| !name.is_empty())
+            {
+                value["name"] = target.into();
+                value["hostTool"] = true.into();
+            }
             return Some((key, None));
         }
         let raw = &update["rawInput"];

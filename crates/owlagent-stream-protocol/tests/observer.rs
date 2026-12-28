@@ -785,8 +785,8 @@ fn tool_results_keep_mixed_media_in_order_and_only_supplement_images() {
         disposition: CallDisposition::Returned,
         content: vec![
             Content::Text("before".into()),
-            object("obj_pdf", "application/pdf", "report.pdf"),
-            object("obj_image", "image/png", "chart.png"),
+            object("obj_pdf", " Application/PDF ; charset=utf-8", "report.pdf"),
+            object("obj_image", "IMAGE/PNG", "chart.png"),
             Content::Audio {
                 media_type: "audio/wav".into(),
                 source: MediaSource::Url("https://private.test/recording".into()),
@@ -822,8 +822,8 @@ fn tool_results_keep_mixed_media_in_order_and_only_supplement_images() {
     schema::assert_event(supplement);
     let wire = serde_json::to_value(result).unwrap();
     let parts = wire["content"].as_array().unwrap();
-    let pdf = json!({"object_ref":"owlagent-object://obj_pdf", "kind":"document", "media_type":"application/pdf", "display_name":"report.pdf"});
-    let image = json!({"object_ref":"owlagent-object://obj_image", "kind":"image", "media_type":"image/png", "display_name":"chart.png"});
+    let pdf = json!({"object_ref":"owlagent-object://obj_pdf", "kind":"document", "media_type":" Application/PDF ; charset=utf-8", "display_name":"report.pdf"});
+    let image = json!({"object_ref":"owlagent-object://obj_image", "kind":"image", "media_type":"IMAGE/PNG", "display_name":"chart.png"});
     assert_eq!(parts.len(), 6);
     assert_eq!(parts[0]["text"], "before");
     assert_eq!(parts[1]["metadata"]["owlagent.object_ref"], pdf);
@@ -882,7 +882,7 @@ fn acp_host_envelopes_keep_one_row_through_status_only_updates() {
         schema::assert_event(frame);
         value.clone()
     };
-    let envelope = |id: &str, server: &str| json!({"sessionUpdate":"tool_call", "toolCallId":id, "name":"call_mcp_tool", "rawInput":{"ServerName":server,"ToolName":"read_file","Arguments":{"path":"note.txt"}}});
+    let envelope = |id: &str, server: &str| json!({"sessionUpdate":"tool_call", "toolCallId":id, "name":"call_mcp_tool", "rawInput":{"ServerName":server,"ToolName":"mcp__owl-host__read_file","Arguments":{"path":"note.txt"}}});
     let opener = project("root", envelope("one", "owl-host"));
     assert_eq!(opener["name"], "read_file");
     assert_eq!(opener["hostTool"], true);
@@ -916,6 +916,19 @@ fn acp_host_envelopes_keep_one_row_through_status_only_updates() {
     );
     assert_eq!(direct["name"], "mcp__third__read_file");
     assert_eq!(direct.get("hostTool"), None);
+    assert_eq!(direct.get("rawInput"), None);
+    for (id, name) in [
+        ("native", "mcp__owl-host__read_file"),
+        ("slash", "owl-host/read_file"),
+    ] {
+        let direct = project(
+            "root",
+            json!({"sessionUpdate":"tool_call", "toolCallId":id, "name":name, "rawInput":{"private":true}}),
+        );
+        assert_eq!(direct["name"], "read_file");
+        assert_eq!(direct["hostTool"], true);
+        assert_eq!(direct.get("rawInput"), None);
+    }
 
     let late = project(
         "root",

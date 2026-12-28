@@ -535,12 +535,14 @@ impl DispatchStart {
 pub(crate) struct GenerationAttributes {
     pub(crate) requested: Option<String>,
     pub(crate) served: Option<String>,
+    provider: Option<String>,
     pub(crate) usage: owlagent_core::Usage,
     pub(crate) skills: u32,
 }
 
 impl GenerationAttributes {
     pub(crate) fn evidence(&mut self, evidence: &owlagent_model::GenerationEvidence) {
+        self.provider = valid_session_id(&evidence.binding.route.origin.adapter).map(str::to_owned);
         self.served = evidence
             .served_id
             .as_deref()
@@ -576,6 +578,7 @@ impl Operations {
                 identity_attributes(self.session_id.as_deref(), self.user_id.as_deref());
             attributes.push(KeyValue::new("gen_ai.operation.name", "chat"));
             for (key, value) in [
+                ("gen_ai.provider.name", &generation.provider),
                 ("gen_ai.request.model", &generation.requested),
                 ("gen_ai.response.model", &generation.served),
             ] {
@@ -586,6 +589,14 @@ impl Operations {
             for (key, value) in [
                 ("gen_ai.usage.input_tokens", generation.usage.input_tokens),
                 ("gen_ai.usage.output_tokens", generation.usage.output_tokens),
+                (
+                    "gen_ai.usage.cache_read.input_tokens",
+                    generation.usage.cache_read_tokens,
+                ),
+                (
+                    "gen_ai.usage.cache_creation.input_tokens",
+                    generation.usage.cache_write_tokens,
+                ),
                 (
                     "gen_ai.usage.reasoning.output_tokens",
                     generation.usage.reasoning_tokens,

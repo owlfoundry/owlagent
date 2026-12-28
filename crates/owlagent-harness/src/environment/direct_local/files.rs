@@ -41,6 +41,14 @@ impl LocalFiles {
         Ok(path)
     }
 
+    pub(super) fn host_directory(&self, input: &str) -> Result<PathBuf> {
+        let (path, meta) = self.host_path(input, false, false)?;
+        if !meta.is_some_and(|meta| meta.is_dir()) {
+            return Err(EnvironmentError::InvalidPath);
+        }
+        Ok(path)
+    }
+
     fn checked(&self, input: &str, new: bool) -> Result<(PathBuf, Option<Metadata>)> {
         let path = AbsolutePath::parse(PathStyle::NATIVE, input)?;
         let parts = path
@@ -136,7 +144,7 @@ impl LocalFiles {
                 destination,
                 recursive,
             } => {
-                self.not_root(&path)?;
+                self.not_root(&path, scope)?;
                 let (destination, present) = lookup(&destination, true)?;
                 if present.is_some() {
                     return Err(EnvironmentError::Conflict);
@@ -152,7 +160,7 @@ impl LocalFiles {
                 })
             }
             FileOperation::Remove { recursive } => {
-                self.not_root(&path)?;
+                self.not_root(&path, scope)?;
                 let tree = prepare_tree(&path, cancel, recursive, meta.as_ref())?;
                 for (index, (path, metadata)) in tree.into_iter().rev().enumerate() {
                     check_effect(cancel, authorized).map_err(|error| {
@@ -188,12 +196,22 @@ impl LocalFiles {
         mutation: bool,
         create: bool,
     ) -> Result<(PathBuf, Option<Metadata>)> {
+        if mutation && PathStyle::NATIVE.ends_in_dot_segment(input) {
+            return Err(EnvironmentError::InvalidPath);
+        }
         let absolute = AbsolutePath::parse_host(PathStyle::NATIVE, input)?;
-        let path = PathBuf::from(absolute.to_string());
+        let mut path = PathBuf::from(absolute.to_string());
         let found = if mutation {
             if absolute.is_root() || self.root.suffix(&absolute).is_some() {
                 return Err(EnvironmentError::Denied);
             }
+            // Resolve the parent with the OS, then inspect the final entry without
+            // following a symlink (including when the input has a trailing separator).
+            let name = path.file_name().ok_or(EnvironmentError::InvalidPath)?;
+            let parent = path.parent().ok_or(EnvironmentError::InvalidPath)?;
+            path = fs::canonicalize(parent)
+                .map_err(|e| io_error(&e))?
+                .join(name);
             let found = checked_metadata(&path);
             if let Ok(metadata) = &found
                 && metadata.is_dir()
@@ -206,17 +224,23 @@ impl LocalFiles {
             fs::metadata(&path).map_err(|e| io_error(&e))
         };
         match found {
+            Ok(meta) if absolute.directory_required() && !meta.is_dir() => {
+                Err(EnvironmentError::InvalidPath)
+            }
             Ok(meta) => Ok((path, Some(meta))),
-            Err(EnvironmentError::NotFound) if create => Ok((path, None)),
+            Err(EnvironmentError::NotFound) if create && !absolute.directory_required() => {
+                Ok((path, None))
+            }
             Err(error) => Err(error),
         }
     }
 
-    fn not_root(&self, path: &Path) -> Result<()> {
-        if AbsolutePath::parse(
-            PathStyle::NATIVE,
-            path.to_str().ok_or(EnvironmentError::Unrepresentable)?,
-        )? == self.root
+    fn not_root(&self, path: &Path, scope: FilesystemScope) -> Result<()> {
+        if scope == FilesystemScope::Directory
+            && AbsolutePath::parse(
+                PathStyle::NATIVE,
+                path.to_str().ok_or(EnvironmentError::Unrepresentable)?,
+            )? == self.root
         {
             return Err(EnvironmentError::Denied);
         }
@@ -299,6 +323,7 @@ fn is_link(metadata: &Metadata) -> bool {
 fn io_error(error: &io::Error) -> EnvironmentError {
     match error.kind() {
         io::ErrorKind::NotFound => EnvironmentError::NotFound,
+        io::ErrorKind::NotADirectory => EnvironmentError::InvalidPath,
         io::ErrorKind::AlreadyExists => EnvironmentError::Conflict,
         io::ErrorKind::PermissionDenied => EnvironmentError::Denied,
         _ => EnvironmentError::Io,

@@ -1399,9 +1399,13 @@ impl DurableOperand {
 
 impl DurableRole {
     fn same_binding(&self, current: &Self, allow_unresolved: bool) -> bool {
+        // A lazy native binding can discover its style without changing its configured root.
+        let became_ready = self.style.is_none() && self.root.is_empty() && current.style.is_some();
         self.action == current.action
             && self.alias == current.alias
-            && (self.style == current.style || (allow_unresolved && current.style.is_none()))
+            && (self.style == current.style
+                || became_ready
+                || (allow_unresolved && current.style.is_none()))
             && self.root == current.root
             && self.working_directory_identity == current.working_directory_identity
             && self.target == current.target
@@ -1913,7 +1917,7 @@ async fn stat_exact(
     let FileResponse::Stat(file) = response else {
         return Err(EnvironmentError::Stale);
     };
-    let path = super::AbsolutePath::parse(stat.route.live_style()?, &file.path)?;
+    let path = stat.route.parse_result_path(&file.path)?;
     if stat.route.native.as_ref() != Some(&path) {
         return Err(EnvironmentError::Stale);
     }
@@ -2389,15 +2393,10 @@ fn file_request(route: &Pinned, operation: FileOperation) -> FileRequest {
 }
 
 fn project_file(route: &Pinned, response: FileResponse) -> Result<Value> {
-    let project = |native: &str| Environment::project(&route.route, native);
+    let project = |native: &str| Environment::project(&route.route, native, false);
     let mut value = match response {
         FileResponse::Stat(mut entry) => {
-            let actual = super::path::AbsolutePath::parse(route.route.live_style()?, &entry.path)
-                .map_err(|_| EnvironmentError::Unrepresentable)?;
-            if route.route.native.as_ref() != Some(&actual) {
-                return Err(EnvironmentError::Unrepresentable);
-            }
-            entry.path = project(&entry.path)?;
+            entry.path = Environment::project(&route.route, &entry.path, true)?;
             json!(entry)
         }
         FileResponse::Bytes {

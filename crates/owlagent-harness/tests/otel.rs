@@ -594,7 +594,7 @@ async fn lazy_poll_and_synchronous_bind_failure_keep_explicit_parent() {
 }
 
 #[tokio::test]
-async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
+async fn tracing_reports_provider_first_chunk_and_final_usage() {
     for (reasoning, output) in [
         (None, 5),
         (Some(0), 5),
@@ -615,8 +615,10 @@ async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
                 usage: RequestUsage {
                     counts: Usage {
                         reasoning_tokens: reasoning,
-                        input_tokens: Some(0),
+                        input_tokens: Some(20),
                         output_tokens: Some(output),
+                        cache_read_tokens: Some(7),
+                        cache_write_tokens: Some(0),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -650,16 +652,19 @@ async fn tracing_only_reports_atomic_first_chunk_and_final_reasoning_count() {
         assert_eq!(run.outcome.disposition(), &RunDisposition::Completed);
         let spans = exporter.get_finished_spans().unwrap();
         let chat = span_named(&spans, "gen_ai.chat");
-        assert_eq!(
-            attr(chat, "session.id"),
-            Some(&Attribute::from("host-trace-session"))
-        );
         for (name, value) in [
+            ("session.id", Attribute::from("host-trace-session")),
             ("user.id", Attribute::from("trusted-user")),
             ("gen_ai.operation.name", Attribute::from("chat")),
             ("gen_ai.request.model", Attribute::from("test-model")),
             ("gen_ai.response.model", Attribute::from("test-model")),
-            ("gen_ai.usage.input_tokens", Attribute::I64(0)),
+            ("gen_ai.provider.name", Attribute::from("testing")),
+            ("gen_ai.usage.input_tokens", Attribute::I64(20)),
+            ("gen_ai.usage.cache_read.input_tokens", Attribute::I64(7)),
+            (
+                "gen_ai.usage.cache_creation.input_tokens",
+                Attribute::I64(0),
+            ),
         ] {
             assert_eq!(attr(chat, name), Some(&value), "attribute {name}");
         }

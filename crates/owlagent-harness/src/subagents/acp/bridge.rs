@@ -103,6 +103,18 @@ fn empty_arguments() -> Value {
 
 pub const MCP_ENVELOPE_NAME: &str = "call_mcp_tool";
 
+/// Strip a namespace only when it identifies the configured Host MCP server.
+#[must_use]
+pub fn strip_host_tool_prefix<'a>(host_server: &str, name: &'a str) -> Option<&'a str> {
+    if host_server.is_empty() {
+        return None;
+    }
+    name.strip_prefix("mcp__")
+        .and_then(|name| name.strip_prefix(host_server))
+        .and_then(|name| name.strip_prefix("__"))
+        .or_else(|| name.strip_prefix(host_server)?.strip_prefix('/'))
+}
+
 /// Recognize a peer's wrapper for this Host's MCP server for observation correlation.
 /// The observation is not dispatch evidence and supplies no authority to call the tool.
 #[must_use]
@@ -122,7 +134,8 @@ pub fn unwrap_host_tool<'a>(
         .get("ToolName")?
         .as_str()
         .filter(|name| !name.is_empty())?;
-    Some((name, input.get("Arguments")))
+    let name = strip_host_tool_prefix(host_server, name).unwrap_or(name);
+    (!name.is_empty()).then(|| (name, input.get("Arguments")))
 }
 
 /// In-process authority for calls from a trusted bridge carrier. The prepared
