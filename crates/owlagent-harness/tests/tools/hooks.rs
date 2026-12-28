@@ -147,7 +147,8 @@ async fn post_validate_stops_dispatch_but_post_execute_preserves_the_receipt() {
         let hooks = if execute {
             Hooks::new().wrap_execute(|call| {
                 Box::pin(async move {
-                    call.proceed().await?;
+                    assert_eq!(call.input.key(), &call.input.occurrence().call);
+                    assert_eq!(call.proceed().await?.admitted(), Some(true));
                     Err(failure("late_rejection"))
                 })
             })
@@ -320,6 +321,7 @@ async fn embedded_actions_consume_loop_facts_without_a_sink_and_can_be_disabled(
         assert_eq!(calls[0].1, "invoke");
         assert_eq!(calls[0].2, calls[1].2);
         for (key, _, _) in calls {
+            assert!(events.iter().any(|event|matches!(event,RunFact::ExecutionSettled {occurrence, target, disposition: Some(CallDisposition::Returned), ..} if &occurrence.call == key && target == "tool/native/invoke")));
             assert!(events.iter().any(|event|matches!(event,RunFact::ToolResult{call,disposition:Some(CallDisposition::Returned),..} if call==key)));
         }
     }

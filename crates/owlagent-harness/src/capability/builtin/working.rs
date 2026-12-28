@@ -436,24 +436,19 @@ impl BoundCapability for Handoff {
             Ok(ContextContribution::default())
         })
     }
+    fn requires_driver_actions(&self) -> bool {
+        true
+    }
+    fn history_fold_applied(&self) {
+        *self.pending.lock().expect("handoff") = None;
+    }
     fn process_history<'a>(&'a self, v: RunView<'a>) -> HookFuture<'a, Option<HistoryPatch>> {
         Box::pin(async move {
-            let Some(summary) = self.pending.lock().expect("handoff").take() else {
+            let pending = self.pending.lock().expect("handoff");
+            let Some(summary) = pending.as_ref() else {
                 return Ok(None);
             };
-            let messages = &v.history().messages;
-            let batch = messages
-                .iter()
-                .rposition(|m| matches!(m, Message::Response(_)))
-                .unwrap_or(0);
-            let end = messages[..batch]
-                .iter()
-                .rposition(|m| {
-                    matches!(m, Message::Request(r) if r.parts.iter().any(|p| {
-                        matches!(p, RequestPart::RetryPrompt { call: None, .. })
-                    }))
-                })
-                .unwrap_or(batch);
+            let (end, _) = crate::run::compaction::protected_suffix(&v.history().messages);
             Ok((end > 0).then_some(HistoryPatch {
                 fold: Some(PrefixFold {
                     message_count: end,

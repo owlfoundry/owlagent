@@ -757,10 +757,12 @@ impl RunDriver {
                 summarized: false,
             })
             .clone();
-        if scope.summarized || scope.lossy_consumed {
+        if scope.lossy_consumed {
             return Err(error("context_recovery_exhausted"));
         }
-        if let Some(patch) = self.join_background_compaction(&live, true).await? {
+        if !scope.summarized
+            && let Some(patch) = self.join_background_compaction(&live, true).await?
+        {
             let mut summarized = scope.clone();
             summarized.summarized = true;
             if matches!(
@@ -771,7 +773,36 @@ impl RunDriver {
                 return Ok(NewGenerationReason::Recovery);
             }
         }
-        self.compact(run, Some(timeout), Some(scope)).await?;
+        if !scope.summarized {
+            match self.compact(run, Some(timeout), Some(scope.clone())).await {
+                Ok(()) => {
+                    self.steering.phase(crate::steering::Phase::BetweenSteps);
+                    return Ok(NewGenerationReason::Recovery);
+                }
+                Err(error) if error.code == "context_compaction_no_prefix" => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let (state, incorporated) = self.cut_state(&live, run.state(), Frontier::Interrupted)?;
+        let projected = recovery::projected(&state.history);
+        let messages = &projected.as_ref().unwrap_or(&state.history).messages;
+        let patch = recovery_patch(
+            &live,
+            &state,
+            &incorporated,
+            messages,
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .await?;
+        self.install_recovery(
+            run,
+            &patch,
+            Some(RecoveryScope {
+                lossy_consumed: true,
+                ..scope
+            }),
+        )
+        .await?;
         self.steering.phase(crate::steering::Phase::BetweenSteps);
         Ok(NewGenerationReason::Recovery)
     }
@@ -780,6 +811,7 @@ impl RunDriver {
         &mut self,
         run: &mut EnteredRun,
         fold: crate::capability::PrefixFold,
+        on_applied: impl FnOnce() + Send,
     ) -> Result<(), SafeFailure> {
         if self.history_evidence.is_some()
             || self.deferred.is_some()
@@ -797,13 +829,14 @@ impl RunDriver {
         )
         .ok_or_else(|| state_failure("invalid_history_patch"))?;
         patch.replacement.summary = fold.summary;
-        self.install_fold(run, patch).await
+        self.install_fold(run, patch, on_applied).await
     }
 
     async fn install_fold(
         &mut self,
         run: &mut EnteredRun,
         mut patch: CompactionPatch,
+        on_applied: impl FnOnce() + Send,
     ) -> Result<(), SafeFailure> {
         patch
             .replacement
@@ -813,7 +846,7 @@ impl RunDriver {
             .replacement
             .response_sources
             .clone_from(&patch.dependencies.responses);
-        match self.apply_patch(run, &patch, None).await? {
+        match self.apply_patch_then(run, &patch, None, on_applied).await? {
             PatchDisposition::Applied(_) => Ok(()),
             _ => Err(error("context_compaction_not_applied")),
         }
@@ -863,7 +896,7 @@ impl RunDriver {
                 return Ok(());
             }
             proposal.replacement.summary = text.chars().take(2048).collect();
-            return self.install_fold(run, proposal).await;
+            return self.install_fold(run, proposal, || {}).await;
         };
         authorize_summary(live, &state.execution, &proposal)?;
         let prefix = &messages[..proposal.prefix_count];
@@ -915,9 +948,18 @@ impl RunDriver {
                 .clone_from(&proposal.dependencies.responses);
         }
         if let Some(recovery) = &mut recovery {
-            recovery.summarized = true;
+            recovery.summarized = !lossy;
         }
-        match self.apply_patch(run, &proposal, recovery).await? {
+        self.install_recovery(run, &proposal, recovery).await
+    }
+
+    async fn install_recovery(
+        &mut self,
+        run: &mut EnteredRun,
+        proposal: &CompactionPatch,
+        recovery: Option<RecoveryScope>,
+    ) -> Result<(), SafeFailure> {
+        match self.apply_patch(run, proposal, recovery).await? {
             PatchDisposition::Applied(_) => Ok(()),
             PatchDisposition::Deferred => Err(error("context_compaction_runner_busy")),
             _ => Err(error("context_compaction_not_applied")),
@@ -966,8 +1008,11 @@ impl RunDriver {
         } else {
             PatchDisposition::Rejected
         };
+        let mut commit = Ok(());
         if matches!(disposition, PatchDisposition::Applied(_)) {
-            on_applied();
+            commit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_applied))
+                .map_err(|_| state_failure("history_fold_commit_failed"));
+            self.snapshot_step(live);
         }
         self.emit(
             RunObservation::PatchDisposition {
@@ -982,6 +1027,12 @@ impl RunDriver {
         {
             self.emit(loss_observation(receipt), true).await;
         }
+        if matches!(disposition, PatchDisposition::Applied(_)) {
+            live.chain
+                .observe(&crate::capability::RunFact::HistoryReplaced)
+                .await?;
+        }
+        commit?;
         Ok(disposition)
     }
 
@@ -1201,7 +1252,7 @@ pub(crate) fn capture_prefix(
         })
 }
 
-fn protected_suffix(messages: &[Message]) -> (usize, Option<usize>) {
+pub(crate) fn protected_suffix(messages: &[Message]) -> (usize, Option<usize>) {
     let semantic = messages.iter().rposition(|message| {
         matches!(message, Message::Request(request) if request.parts.iter().any(|part| matches!(part, RequestPart::UserInput { .. })))
     });
@@ -1224,7 +1275,7 @@ fn protected_suffix(messages: &[Message]) -> (usize, Option<usize>) {
                 .iter()
                 .any(|part| matches!(part, RequestPart::RetryPrompt { call: None, .. }))
             {
-                correction = Some(index);
+                correction = Some(batch.filter(|b| *b + 1 == index).unwrap_or(index));
             }
         }
     }

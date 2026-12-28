@@ -600,3 +600,165 @@ async fn continuation_compares_the_actual_routes_even_when_the_provider_projecti
         }
     }
 }
+
+use owlagent_harness::tools::{
+    EffectEvidence, EffectGate, EffectIntent, EffectPermit, GateDecision,
+};
+use owlagent_harness::tools::{
+    ExecutionControl, ExecutionStatus, LocalExecutionLimits, LocalToolExecutionRuntime,
+    ToolExecutionCapability, ToolExecutionRuntime,
+};
+use std::time::{Duration, Instant};
+// The TestExecution gate fences its own runtime leases. This gate serves the local runtime.
+struct LocalGate;
+impl EffectGate for LocalGate {
+    fn before_effect<'a>(
+        &'a self,
+        intent: &'a EffectIntent,
+    ) -> BoxFuture<'a, Result<GateDecision, SafeFailure>> {
+        Box::pin(async move {
+            Ok(GateDecision::Permit(EffectPermit::issue(
+                intent.clone(),
+                Instant::now() + Duration::from_secs(5),
+                || true,
+            )))
+        })
+    }
+    fn record<'a>(
+        &'a self,
+        _: &'a EffectIntent,
+        _: EffectEvidence,
+    ) -> BoxFuture<'a, Result<(), SafeFailure>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn reconcile<'a>(
+        &'a self,
+        _: &'a RunIdentity,
+        _: &'a EffectIntent,
+    ) -> BoxFuture<'a, Result<EffectEvidence, SafeFailure>> {
+        Box::pin(async { Err(failure("unexpected_reconciliation")) })
+    }
+}
+
+#[tokio::test]
+async fn typed_background_tool_retains_object_metadata_and_omits_binary_data() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let tool = export_tool(&release);
+    let capability = Arc::new(ToolExecutionCapability::default());
+    let agent = builder()
+        .output_text()
+        .capability_arc(capability.clone())
+        .tool(tool)
+        .build()
+        .unwrap();
+    let runtime = LocalToolExecutionRuntime::in_memory(
+        LocalExecutionLimits::default(),
+        Arc::new(|_, _, _| true),
+    )
+    .await
+    .unwrap();
+    let gate = Arc::new(TestExecution::default());
+    let host = TestHost::new(model([no_args("export"), text("released")]))
+        .with_execution(gate.clone(), false);
+    let bindings = capability.attach(
+        host.checkpoint_bindings()
+            .0
+            .with_effect_gate(Arc::new(LocalGate)),
+        runtime.clone(),
+    );
+    let caller = bindings.identity().clone();
+    let result = tokio::time::timeout(Duration::from_secs(5), agent.run(input()).host(bindings))
+        .await
+        .unwrap()
+        .unwrap();
+    let replies = reply_group(&result, 0);
+    let CallDisposition::Retained { execution_id } = disposition(&replies[0]) else {
+        panic!("expected a receipt: {replies:?}")
+    };
+    release.notify_one();
+    let control = ExecutionControl {
+        caller,
+        execution: execution_id.clone(),
+    };
+    assert_eq!(
+        runtime
+            .wait(&control, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap(),
+        ExecutionStatus::Succeeded
+    );
+    let host = TestHost::new(model([
+        argument_turn("tool_execution_result", &json!({"execution": execution_id})),
+        text("read"),
+    ]))
+    .with_execution(gate, false);
+    let result = agent
+        .run(input())
+        .host(capability.attach(
+            host.thread_bindings(&control.caller.history).0,
+            runtime.clone(),
+        ))
+        .await
+        .unwrap();
+    let replies = reply_group(&result, 0);
+    let RequestPart::ToolReturn(reply) = &replies[0] else {
+        panic!("control result")
+    };
+    let [Content::Structured { value, .. }] = reply.content.as_slice() else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(
+        value["content"][0],
+        json!({"object_ref":{"catalog_id":"files","object_id":"report"},"display_name":"report.png","media_type":"image/png"})
+    );
+    assert!(value["content"][1]["omitted"].is_string());
+    assert!(!value.to_string().contains("private"));
+    assert!(
+        runtime
+            .retire(Instant::now() + Duration::from_secs(5))
+            .await
+    );
+}
+
+#[test]
+fn inconsistent_transfer_declarations_are_rejected_at_registration() {
+    for transferable in [true, false] {
+        let mut declaration = ToolDeclaration::new("inconsistent", json!({"type":"object"}));
+        declaration.transferable = transferable;
+        declaration.release_after = (!transferable).then_some(std::time::Duration::ZERO);
+        assert!(
+            builder()
+                .tool(counting_tool(declaration, &Arc::default(), true))
+                .build()
+                .is_err()
+        );
+    }
+}
+
+fn export_tool(release: &Arc<tokio::sync::Notify>) -> Tool<()> {
+    let wait = release.clone();
+    Tool::no_args("export", "Export an object", move || {
+        let wait = wait.clone();
+        async move {
+            wait.notified().await;
+            vec![
+                Content::Object {
+                    reference: owlagent_core::ObjectRef {
+                        catalog_id: "files".into(),
+                        object_id: "report".into(),
+                    },
+                    media_type: Some("image/png".into()),
+                    display_name: Some("report.png".into()),
+                },
+                Content::Image {
+                    media_type: "image/png".into(),
+                    source: owlagent_core::MediaSource::Url(
+                        "https://example.invalid/private".into(),
+                    ),
+                    detail: None,
+                },
+            ]
+        }
+    })
+    .with_release_after(Duration::ZERO)
+}

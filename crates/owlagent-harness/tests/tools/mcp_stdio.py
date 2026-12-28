@@ -1,6 +1,8 @@
 """Local process fixture for the MCP stdio transport."""
 
+import base64
 import hashlib
+import zlib
 import json
 from pathlib import Path
 import subprocess
@@ -92,9 +94,14 @@ with Path("wire.ndjson").open("w", encoding="utf-8", buffering=1) as wire:
             if MODE != "legacy":
                 result.update(CACHE)
             if MODE == "screenshot":
+                # A valid PNG with a large ancillary text chunk exceeds the generic 64 KiB limit.
+                png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+                text = b"Comment\0" + b"x" * 65536
+                chunk = len(text).to_bytes(4, "big") + b"tEXt" + text + zlib.crc32(b"tEXt" + text).to_bytes(4, "big")
+                data = base64.b64encode(png[:-12] + chunk + png[-12:]).decode()
                 result["content"] += [
                     {"type": "image", "mimeType": "image/png", "data": "private!", "annotations": {"audience": ["user"]}},
-                    {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+                    {"type": "image", "mimeType": "image/png", "data": data},
                 ]
         elif method == "tools/call" and MODE == "rpc_error":
             error = {"code": -32000, "message": "hidden-rpc-message", "data": "hidden-rpc-data"}

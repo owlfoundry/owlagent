@@ -1160,7 +1160,7 @@ fn native_matches(
             ResponsePart::NativeToolCall(call) => {
                 let offered = request.tools().iter().any(|tool| {
                     matches!(tool,
-                    owlagent_model::ToolDefinition::Native { kind, .. } if *kind == call.kind)
+                    owlagent_model::ToolDefinition::Native { kind, .. } if request.profile().matches_native_kind(kind, &call.kind))
                 });
                 let observed = effects.next().is_some_and(|effect| {
                     effect.key == call.key

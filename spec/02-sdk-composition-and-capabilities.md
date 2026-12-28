@@ -248,6 +248,12 @@ input and a consuming `Next`. Polling the innermost continuation hands the propo
 driver. Returning before handoff short-circuits the operation. Dropping the waiter after handoff
 stops observation; the driver still settles the operation and unwinds entered owners. A completion
 reports success or failure without transferring a permit, receipt or mutable driver reference.
+`wrap_execute` covers admission. `Completion::admitted` reports the handoff; it does not mean
+that a handler ran or succeeded. `RunFact::ExecutionSettled` reports the target, occurrence,
+effect and reply disposition for each admitted invocation, including nested CodeAct callbacks.
+`ToolResult` describes the canonical reply to the outer call. A retained disposition closes the
+foreground wait without claiming that the work finished.
+
 An explicit error after `proceed` rejects argument or output validation. For scopes that already
 handed off dispatch or settlement, retain the evidence and report the error as a cleanup issue.
 
@@ -310,6 +316,8 @@ publication rules apply to application-defined and built-in capabilities.
 - `WorkingStateCapability` owns tasks, dependencies and notes. Its tools commit valid updates
   together; context omits reminders already covered by the latest replies. `HandoffCapability`
   advertises window pressure and queues a structured summary for the next settled prefix fold.
+  The driver protects the complete call and reply group around a correction. Only the owner
+  of an installed fold receives `history_fold_applied`, before history observers run.
   This operation changes history, independently of steering or a change of execution owner.
 - `SkillsCapability` requests the authorized skill catalog before tool preparation. `read_skill`
   selects an exact catalog reference, verifies the revision and limits, and checks read authority

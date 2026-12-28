@@ -90,6 +90,7 @@ pub struct LiveRunBuilder<D, O, I = RunInput> {
     run: RunBuilder<D, O, I>,
     model: Arc<dyn owlagent_model::realtime::RealtimeModel>,
     desktop: Option<crate::realtime::LiveDesktopConfig>,
+    options: super::realtime::LiveOptions,
 }
 
 #[cfg(feature = "realtime")]
@@ -103,6 +104,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
             run: RunBuilder::new(definition, input),
             model,
             desktop: None,
+            options: super::realtime::LiveOptions::default(),
         }
     }
 
@@ -124,6 +126,7 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
             },
             model: self.model,
             desktop: self.desktop,
+            options: self.options,
         }
     }
 }
@@ -140,6 +143,25 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync, I> LiveRunBuilder<D, O, I> {
         self
     }
 
+    pub fn input_audio(mut self, value: owlagent_model::realtime::RealtimeAudioFormat) -> Self {
+        self.options.input_audio = Some(value);
+        self
+    }
+
+    pub fn input_transcription(mut self, value: bool) -> Self {
+        self.options.input_transcription = Some(value);
+        self
+    }
+
+    pub fn truncation(mut self, value: owlagent_model::realtime::RealtimeTruncation) -> Self {
+        self.options.truncation = Some(value);
+        self
+    }
+
+    pub fn reconnect(mut self, value: owlagent_model::realtime::ReconnectPolicy) -> Self {
+        self.options.reconnect = Some(value);
+        self
+    }
     pub fn desktop(mut self, config: crate::realtime::LiveDesktopConfig) -> Self {
         self.desktop = Some(config);
         self
@@ -149,7 +171,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync, I> LiveRunBuilder<D, O, I> {
 #[cfg(feature = "realtime")]
 impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O, RestoreRequest> {
     pub fn host(self, bindings: RunBindings<'_>) -> crate::realtime::LiveSession<O> {
-        let (start, handle) = super::realtime::LiveStart::new(self.model, self.desktop);
+        let (start, handle) =
+            super::realtime::LiveStart::new(self.model, self.desktop, self.options);
         let invocation = self.run.bind(bindings, |request| {
             RunStart::RealtimeRestore(request, start)
         });
@@ -160,7 +183,8 @@ impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O, RestoreReq
 #[cfg(feature = "realtime")]
 impl<D: Any + Send + Sync, O: Any + Send + Sync> LiveRunBuilder<D, O> {
     pub fn host(self, bindings: RunBindings<'_>) -> crate::realtime::LiveSession<O> {
-        let (start, handle) = super::realtime::LiveStart::new(self.model, self.desktop);
+        let (start, handle) =
+            super::realtime::LiveStart::new(self.model, self.desktop, self.options);
         let invocation = self
             .run
             .bind(bindings, |input| RunStart::Realtime(input, start));

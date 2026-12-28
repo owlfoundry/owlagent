@@ -47,6 +47,8 @@ pub const PROTOCOL_VERSION: &str = "2026-07-28";
 pub struct McpLimits {
     pub max_frame_bytes: usize,
     pub max_response_bytes: usize,
+    /// Compact JSON bytes in one tool result, before media extraction.
+    pub max_result_bytes: usize,
     pub max_redirects: usize,
     pub max_pages: usize,
     pub max_entries: usize,
@@ -61,6 +63,7 @@ impl Default for McpLimits {
         Self {
             max_frame_bytes: 256 * 1024,
             max_response_bytes: 1024 * 1024,
+            max_result_bytes: 256 * 1024,
             max_redirects: 3,
             max_pages: 8,
             max_entries: 128,
@@ -631,6 +634,7 @@ impl McpLimits {
     fn valid(&self) -> bool {
         (1024..=16 * 1024 * 1024).contains(&self.max_frame_bytes)
             && (self.max_frame_bytes..=64 * 1024 * 1024).contains(&self.max_response_bytes)
+            && (1..=16 * 1024 * 1024).contains(&self.max_result_bytes)
             && self.max_redirects <= 10
             && (1..=32).contains(&self.max_pages)
             && (1..=1024).contains(&self.max_entries)

@@ -150,6 +150,11 @@ not prove non-dispatch. Cancellation of a settled execution returns its terminal
 
 ### Foreground wait and steering
 
+`Tool::with_release_after` marks a typed local tool transferable and sets its foreground wait.
+A registration must specify transfer eligibility and its wait together. `tool_execution_result`
+returns authorized object references, media types and display names; it marks omitted attachments
+without embedding their bytes or private locators.
+
 Automatic wait expiry, provider-specific foreground wait policy, and immediate steering can
 release a supported wait. None are execution deadlines. The release transition races with real
 result availability: one outcome closes the foreground call, and the other cannot rewrite it. A

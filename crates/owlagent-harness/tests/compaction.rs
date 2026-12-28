@@ -2471,3 +2471,118 @@ async fn finishing_does_not_wait_for_the_soft_watermark_worker() {
         assert!(!matches!(result.outcome.disposition(), RunDisposition::Failed(error) if error.code == "run_deadline_elapsed"));
     }).await.unwrap();
 }
+#[tokio::test]
+async fn a_native_rejection_without_a_prefix_or_after_a_successful_summary_gets_one_lossy_rebuild()
+{
+    for has_prefix in [false, true] {
+        let mut turns = vec![overflow()];
+        if has_prefix {
+            turns.extend([turn("brief"), overflow()]);
+        }
+        turns.push(turn("recovered"));
+        let model = Arc::new(ScriptedModel::from_steps(turns));
+        let host = TestHost::new(model.clone());
+        let result = if has_prefix {
+            let (state, manifest) = fixture_state("after-summary", None);
+            let source = publish(&host, state, manifest).await;
+            agent()
+                .resume(request(source.clone(), "latest"))
+                .host(
+                    host.successor_bindings(&source)
+                        .unwrap()
+                        .0
+                        .with_compaction(summary()),
+                )
+                .await
+                .unwrap()
+        } else {
+            agent()
+                .run("latest")
+                .host(host.checkpoint_bindings().0.with_compaction(summary()))
+                .await
+                .unwrap()
+        };
+        assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+        let sent = model.received();
+        assert_eq!(sent.len(), if has_prefix { 4 } else { 2 });
+        let text = serde_json::to_string(sent.last().unwrap().0.history()).unwrap();
+        assert!(text.contains("Latest task") && text.contains("latest"));
+    }
+}
+
+#[tokio::test]
+async fn preflight_compaction_rebuilds_canonical_edits_after_history_replacement() {
+    use owlagent_harness::capability::RunFact;
+    struct Reproject(CapabilityId, Arc<AtomicUsize>);
+    impl Capability for Reproject {
+        fn id(&self) -> &CapabilityId {
+            &self.0
+        }
+        fn bind(self: Arc<Self>, _: BindContext<'_>) -> Result<Binding, SafeFailure> {
+            Ok(Binding::default().with_hooks(self))
+        }
+    }
+    impl BoundCapability for Reproject {
+        fn observe<'a>(&'a self, _: RunView<'a>, fact: &'a RunFact) -> HookFuture<'a, ()> {
+            if matches!(fact, RunFact::HistoryReplaced) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(ready(Ok(())))
+        }
+        fn wrap_model<'a>(&'a self, mut call: Call<'a, RequestView>) -> HookFuture<'a> {
+            let history = call.view.history();
+            let message = history.messages.len() - 1;
+            let Message::Request(request) = &history.messages[message] else {
+                panic!("request")
+            };
+            let part = request
+                .parts
+                .iter()
+                .position(|p| matches!(p, RequestPart::UserInput { .. }))
+                .unwrap();
+            call.input.messages.edits.push(TextEdit {
+                message,
+                part,
+                content: 0,
+                expected: "private latest".into(),
+                replacement: "projected latest".into(),
+            });
+            call.proceed()
+        }
+    }
+    let model = Arc::new(ScriptedModel::from_steps([
+        turn("compact summary"),
+        turn("ok"),
+    ]));
+    let host = TestHost::new(model.clone());
+    let (state, manifest) = fixture_state("reproject-edits", None);
+    let cut = publish(&host, state, manifest).await;
+    let bindings = host
+        .successor_bindings(&cut)
+        .unwrap()
+        .0
+        .with_compaction(summary())
+        .with_request_context(RequestContext {
+            budget: Some(owlagent_harness::run::ContextBudget::Characters { input_limit: 500 }),
+            ..Default::default()
+        });
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let agent = AgentBuilder::new("compaction")
+        .output(OutputContract::text())
+        .capability(Reproject(CapabilityId::new("request-edits"), swaps.clone()))
+        .unpriced()
+        .build()
+        .unwrap();
+    let result = agent
+        .resume(request(cut, "private latest"))
+        .host(bindings)
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(swaps.load(Ordering::SeqCst), 1);
+    let sent = model.received();
+    let Some(Message::Request(request)) = sent[1].0.history().messages.last() else {
+        panic!("missing latest input")
+    };
+    assert!(request.parts.iter().any(|part| matches!(part, RequestPart::UserInput {content,..} if content == &[Content::Text("projected latest".into())])));
+}

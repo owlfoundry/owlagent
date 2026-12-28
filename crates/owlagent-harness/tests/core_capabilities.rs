@@ -1183,3 +1183,116 @@ async fn repeated_skill_checkpoints_do_not_consume_corrections_or_dispatch() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn fallback_rebuilds_local_and_native_web_tools_in_both_directions() {
+    for native_primary in [true, false] {
+        use owlagent_harness::run::{EgressPolicy, ModelBinding, ModelRequirements};
+        use owlagent_model::{DispatchDisposition, DispatchError, Rejection, testing::Turn};
+
+        let mut primary = fixture_profile();
+        primary.capabilities.native_tools = Support::Yes;
+        primary.capabilities.native_tool_kinds = Some(["web_search".into()].into());
+        let mut backup = primary.clone();
+        backup.route.model_id = "backup".into();
+        backup.route.origin.model = Some("backup".into());
+        let local = if native_primary {
+            &mut backup
+        } else {
+            &mut primary
+        };
+        local.capabilities.native_tool_kinds = None;
+        local.capabilities.native_tools = Support::No;
+        let provider: Arc<dyn WebProvider> = Arc::new(LocalWeb(Arc::default()));
+        let first = Arc::new(
+            ScriptedModel::new([Turn::Reject(DispatchError::new(
+                SafeFailure::new(ErrorKind::ModelOrTransport, "unavailable", "Rejected"),
+                DispatchDisposition::Rejected(Rejection::Availability),
+            ))])
+            .with_profile(primary),
+        );
+        let serving = Arc::new(ScriptedModel::from_steps([done()]).with_profile(backup));
+        let fallback = ModelBinding::new(serving.clone(), EgressPolicy::LocalOnly);
+        let agent = builder()
+            .model_requirements(ModelRequirements {
+                allowed_overrides: [fallback.default_selector()].into(),
+                ..Default::default()
+            })
+            .capability(WebCapability)
+            .build()
+            .unwrap();
+        run(
+            &agent,
+            host(&first)
+                .bindings()
+                .0
+                .with_fallback_model(fallback)
+                .allow_native_tool("web_search")
+                .with_capability_input(&WebCapability, provider),
+        )
+        .await;
+        for (model, native) in [(first, native_primary), (serving, !native_primary)] {
+            let requests = model.received();
+            let tools: Vec<_> = requests[0]
+                .0
+                .tools()
+                .iter()
+                .filter(|t| t.name() == "web_search")
+                .collect();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(matches!(tools[0], ToolDefinition::Native { .. }), native);
+        }
+    }
+}
+#[tokio::test]
+async fn handoff_after_loop_nudge_preserves_call_reply_and_consumes_installed_summary() {
+    let model = script([
+        tool("note_read", &json!({"key":"x"})),
+        tool("note_read", &json!({"key":"y"})),
+        tool("handoff", &json!({"summary":"switch approach"})),
+        done(),
+    ]);
+    let agent = builder()
+        .capability(WorkingStateCapability)
+        .capability(DetectLoopsCapability {
+            threshold: 2,
+            action: LoopAction::Nudge,
+        })
+        .capability(HandoffCapability::default())
+        .build()
+        .unwrap();
+    let result = run(&agent, host(&model).checkpoint_bindings().0).await;
+    let cut = result.checkpoint.latest_candidate().unwrap();
+    let history = serde_json::to_string(&cut.state().history).unwrap();
+    assert!(history.contains("switch approach") && history.contains("Change approach"));
+    assert!(state(&result, &HandoffCapability::default()).is_null());
+    assert_eq!(cut.state().retired.len(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_unreplayable_search_never_suppresses_the_local_provider() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn WebProvider> = Arc::new(LocalWeb(hits.clone()));
+    let mut profile = fixture_profile();
+    profile.route.origin.api_family = "anthropic-messages".into();
+    profile.capabilities.native_tools = Support::Yes;
+    profile.capabilities.native_tool_kinds = Some(["web_search".into()].into());
+    let model = Arc::new(
+        ScriptedModel::from_steps([tool("web_search", &json!({"query":"sample"})), done()])
+            .with_profile(profile),
+    );
+    let agent = builder().capability(WebCapability).build().unwrap();
+    run(
+        &agent,
+        host(&model)
+            .bindings()
+            .0
+            .with_capability_input(&WebCapability, provider)
+            .allow_native_tool("web_search"),
+    )
+    .await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(model.received()[0].0.tools(),[ToolDefinition::Function {name,..}] if name=="web_search")
+    );
+}

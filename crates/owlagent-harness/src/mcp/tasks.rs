@@ -968,9 +968,7 @@ impl ToolCompletion {
                 outcome: TerminalEffectOutcome::Succeeded,
             }
         };
-        if !permits(&self.value)
-            || crate::json_size::compact_bytes(&self.value, cap.saturating_sub(1024)).is_none()
-        {
+        if !permits(&self.value) || crate::json_size::compact_bytes(&self.value, cap).is_none() {
             return failed(call, "mcp_result_unavailable", effect);
         }
         let Ok((result, mut media)) = model_result(self.value) else {
@@ -1410,7 +1408,7 @@ pub async fn await_original_task(
                     journal: Some(journal),
                     call,
                     grant: &|| true,
-                    max_result: 64 * 1024,
+                    max_result: server.client.limits.max_result_bytes,
                     disclosure: &|_| true,
                     release: None,
                 }

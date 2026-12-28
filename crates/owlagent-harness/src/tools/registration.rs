@@ -463,6 +463,14 @@ impl<D: Any + Send + Sync> Tool<D> {
         tool
     }
 
+    /// Allow an attached execution runtime to retain this operation after the foreground wait.
+    #[must_use]
+    pub fn with_release_after(mut self, wait: Duration) -> Self {
+        self.erased.declaration.transferable = true;
+        self.erased.declaration.release_after = Some(wait);
+        self
+    }
+
     /// Stable implementation contract used to rebind a deferred invocation.
     #[must_use]
     pub fn version(mut self, version: impl Into<String>) -> Self {
@@ -712,7 +720,10 @@ impl RegisteredTool {
             Some(TypedSchemaError::Invalid) => return Err(binding("invalid_tool_registration")),
             None => (),
         }
-        if !d.schema.is_object() || d.supports_object_refs && !self.fields {
+        if !d.schema.is_object()
+            || d.supports_object_refs && !self.fields
+            || d.transferable != d.release_after.is_some()
+        {
             return Err(binding("invalid_tool_registration"));
         }
         if let Some((contract, _)) = self.external_contract()

@@ -3325,3 +3325,177 @@ async fn malformed_native_json_is_a_candidate_only_after_successful_completion()
         }
     }
 }
+
+#[tokio::test]
+async fn hosted_search_and_mcp_list_replay_the_exact_server_items_once() {
+    let output = json!([
+        {"type":"tool_search_call","execution":"server","call_id":null,"status":"completed","arguments":{"paths":["crm"]}},
+        {"type":"tool_search_output","execution":"server","call_id":null,"status":"completed","tools":[]},
+        {"type":"mcp_list_tools","id":"list1","server_label":"files","tools":[]}
+    ]);
+    let mut end = completed();
+    end["response"]["output"] = output.clone();
+    let mut frames = vec![sse(&created())];
+    for (i, item) in output.as_array().unwrap().iter().enumerate() {
+        frames.push(sse(
+            &json!({"type":"response.output_item.done","output_index":i,"item":item}),
+        ));
+    }
+    frames.push(sse(&end));
+    let wire = Wire::new([Action::sse(frames), simple()]).await;
+    let mut profile = profile("requested");
+    profile.capabilities.native_tool_kinds = Some(["tool_search".into(), "mcp".into()].into());
+    let model = OpenAiResponses::bind(
+        profile,
+        &wire.http("/gateway/responses"),
+        ResponsesOptions::default(),
+        &policy(),
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    let result = model
+        .stream(
+            request(model.profile(), 1),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let StreamDisposition::Completed(candidate) = result.disposition else {
+        panic!("incomplete response")
+    };
+    assert_eq!(result.evidence.native_effects.len(), 2);
+    assert!(
+        result
+            .evidence
+            .native_effects
+            .iter()
+            .all(|effect| effect.result_observed)
+    );
+    let [
+        ResponsePart::NativeToolCall(call),
+        ResponsePart::NativeToolResult(reply),
+        ResponsePart::NativeToolCall(list),
+        ResponsePart::NativeToolResult(_),
+    ] = candidate.parts.as_slice()
+    else {
+        panic!("missing native pairs")
+    };
+    assert_eq!(call.key, reply.call_key);
+    assert_eq!(reply.payload, output[1]);
+    assert_eq!(list.kind, "mcp");
+    let mut history = history();
+    history.messages.push(accepted_response(
+        candidate.id.as_str(),
+        Some("resp_1"),
+        candidate.parts,
+    ));
+    let opts = ProjectionOptions {
+        replay: ReplayRequirements {
+            response_origins: BTreeMap::from([(
+                candidate.id,
+                model.profile().route.origin.clone(),
+            )]),
+            ..Default::default()
+        },
+        ..options()
+    };
+    let outcome = model
+        .stream(
+            request_with(model.profile(), 2, &history, opts),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        outcome.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    assert_eq!(http_requests(&wire)[1].json()["input"], output);
+}
+
+#[tokio::test]
+async fn responses_versioned_web_search_is_scoped_and_client_search_never_dispatches() {
+    let wire = Wire::new([simple()]).await;
+    let mut profile = profile("requested");
+    profile.capabilities.native_tool_kinds = Some(
+        [
+            "web_search_preview".into(),
+            "tool_search".into(),
+            "mcp".into(),
+        ]
+        .into(),
+    );
+    let model = OpenAiResponses::bind(
+        profile,
+        &wire.http("/gateway/responses"),
+        ResponsesOptions::default(),
+        &policy(),
+        TransportLimits::default(),
+        auth(),
+    )
+    .unwrap();
+    assert!(
+        model
+            .profile()
+            .matches_native_kind("web_search_preview", "web_search")
+    );
+    assert!(
+        !model
+            .profile()
+            .matches_native_kind("code_execution_20250522", "code_execution")
+    );
+    for (kind, config) in [
+        ("tool_search", json!({"execution":"client"})),
+        ("mcp", json!({"require_approval":"always"})),
+    ] {
+        let mut plan = options();
+        plan.tools.push(ToolDefinition::Native {
+            name: kind.into(),
+            kind: kind.into(),
+            options: config,
+        });
+        let admission = Admission::default();
+        assert!(
+            model
+                .stream(
+                    request_with(model.profile(), 1, &history(), plan),
+                    &admission,
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(http_requests(&wire).len(), 0);
+    }
+    let mut plan = options();
+    plan.tools.push(ToolDefinition::Native {
+        name: "web_search_preview".into(),
+        kind: "web_search_preview".into(),
+        options: json!({}),
+    });
+    let outcome = model
+        .stream(
+            request_with(model.profile(), 2, &history(), plan),
+            &Admission::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        outcome.disposition,
+        StreamDisposition::Completed(_)
+    ));
+    assert_eq!(
+        http_requests(&wire)[0].json()["tools"][0]["type"],
+        "web_search_preview"
+    );
+}

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use owlagent_core::{CallKey, PartRange, ResponseId};
+use owlagent_core::{BytesValue, CallKey, Content, MediaSource, PartRange, ResponseId};
 use serde_json::Value;
 
 use crate::{
@@ -456,9 +457,9 @@ impl ResponsesDecoder {
             return Err(protocol("openai_duplicate_item_id"));
         }
         let native = match kind {
-            "message" | "reasoning" | "function_call" => None,
-            _ if is_native(kind) => {
-                let tool = kind.strip_suffix("_call").ok_or_else(invalid)?;
+            "message" | "reasoning" | "function_call" | "tool_search_output" => None,
+            _ if native_kind(kind).is_some() => {
+                let tool = native_kind(kind).ok_or_else(invalid)?;
                 let observed = NativeEffectEvidence {
                     key: CallKey {
                         response_id: self.response.clone(),
@@ -508,8 +509,15 @@ impl ResponsesDecoder {
         closure: Closure,
         events: &mut Events,
     ) -> DecodeResult {
-        let id = nonempty(raw, "id")?;
         let kind = field(raw, "type")?;
+        let synthetic;
+        let id = if matches!(kind, "tool_search_call" | "tool_search_output") && raw["id"].is_null()
+        {
+            synthetic = format!("hosted-search:{index}");
+            &synthetic
+        } else {
+            nonempty(raw, "id")?
+        };
         self.ensure_item(index, id, kind, events)?;
         let done = matches!(closure, Closure::Explicit | Closure::Complete);
         let exact_done = done && raw.get("status").is_none_or(|value| value == "completed");
@@ -538,10 +546,11 @@ impl ResponsesDecoder {
         match kind {
             "message" | "reasoning" => self.message_item(index, raw, closure, events)?,
             "function_call" => self.function_item(index, raw, closure, events)?,
+            "tool_search_output" => self.search_output(index, raw, closure, events)?,
             _ => self.native_item(index, raw, closure, events)?,
         }
         let item = self.items.get_mut(&index).ok_or_else(invalid)?;
-        if !is_native(kind) && exact_done {
+        if native_kind(kind).is_none() && exact_done {
             item.complete = true;
         }
         if done {
@@ -700,6 +709,52 @@ impl ResponsesDecoder {
         Ok(())
     }
 
+    fn search_output(
+        &mut self,
+        index: usize,
+        raw: &Value,
+        closure: Closure,
+        events: &mut Events,
+    ) -> DecodeResult {
+        if closure == Closure::Added
+            || closure == Closure::Incomplete
+            || self.items[&index].complete
+        {
+            return Ok(());
+        }
+        if !raw["tools"].is_array() || !server_search(raw) {
+            return Err(invalid());
+        }
+        // Hosted searches normally have null call IDs. Match in output order, never
+        // fabricate a result from a completed call without its distinct output item.
+        let native = self
+            .items
+            .range_mut(..index)
+            .find_map(|(_, item)| {
+                let native = item.native.as_mut()?;
+                let call = native.completed.as_ref()?;
+                (item.kind == "tool_search_call"
+                    && !native.observed.result_observed
+                    && call["call_id"] == raw["call_id"])
+                    .then_some(native)
+            })
+            .ok_or_else(invalid)?;
+        let part = self.state.start(
+            PartKind::NativeResult {
+                call: native.part,
+                provider_call_id: native.observed.provider_call_id.clone(),
+            },
+            events,
+        )?;
+        events.push_back(ProviderEvent::PartEnd {
+            id: part,
+            value: Some(PartValue::Json(raw.clone())),
+        });
+        native.observed.result_observed = true;
+        self.frame_native.push(native.observed.clone());
+        Ok(())
+    }
+
     fn native_item(
         &mut self,
         index: usize,
@@ -709,8 +764,17 @@ impl ResponsesDecoder {
     ) -> DecodeResult {
         let item = self.items.get_mut(&index).ok_or_else(invalid)?;
         let native = item.native.as_mut().ok_or_else(invalid)?;
-        if closure == Closure::Added || raw["status"] != "completed" {
+        if closure == Closure::Added
+            || closure == Closure::Incomplete && raw["status"] != "completed"
+        {
             return Ok(());
+        }
+        if item.kind == "tool_search_call" && !server_search(raw)
+            || item.kind == "mcp_list_tools" && !raw["tools"].is_array()
+            || raw["status"] != "completed"
+                && !matches!(item.kind.as_str(), "mcp_list_tools" | "mcp_call")
+        {
+            return Err(invalid());
         }
         if let Some(previous) = &native.completed {
             if !same_snapshot(previous, raw) {
@@ -718,11 +782,25 @@ impl ResponsesDecoder {
             }
             return Ok(());
         }
-        let payload = PartValue::Json(raw.clone());
+        let image = (item.kind == "image_generation_call")
+            .then(|| generated_image(raw))
+            .transpose()?;
+        let mut payload = raw.clone();
+        if image.is_some() {
+            payload
+                .as_object_mut()
+                .ok_or_else(invalid)?
+                .remove("result");
+        }
         events.push_back(ProviderEvent::PartEnd {
             id: native.part,
-            value: Some(payload.clone()),
+            value: Some(PartValue::Json(raw.clone())),
         });
+        native.completed = Some(raw.clone());
+        item.complete = true;
+        if item.kind == "tool_search_call" {
+            return Ok(());
+        }
         let part = self.state.start(
             PartKind::NativeResult {
                 call: native.part,
@@ -732,12 +810,17 @@ impl ResponsesDecoder {
         )?;
         events.push_back(ProviderEvent::PartEnd {
             id: part,
-            value: Some(payload),
+            value: Some(PartValue::Json(payload)),
         });
+        if let Some(image) = image {
+            let id = self.state.start(PartKind::Media, events)?;
+            events.push_back(ProviderEvent::PartEnd {
+                id,
+                value: Some(PartValue::Content(image)),
+            });
+        }
         native.observed.result_observed = true;
         self.frame_native.push(native.observed.clone());
-        native.completed = Some(raw.clone());
-        item.complete = true;
         Ok(())
     }
 }
@@ -774,6 +857,13 @@ fn same_snapshot(left: &Value, right: &Value) -> bool {
         "outputs",
         "code",
         "container_id",
+        "result",
+        "output_format",
+        "tools",
+        "execution",
+        "server_label",
+        "output",
+        "error",
     ]) || !same_status
     {
         return false;
@@ -811,18 +901,44 @@ fn valid_response_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-fn is_native(kind: &str) -> bool {
-    matches!(
-        kind,
-        "web_search_call"
-            | "file_search_call"
-            | "code_interpreter_call"
-            | "tool_search_call"
-            | "mcp_call"
-            | "mcp_list_tools"
-            | "computer_call"
-            | "image_generation_call"
-    )
+pub(super) fn native_kind(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "web_search_call" => "web_search",
+        "file_search_call" => "file_search",
+        "code_interpreter_call" => "code_interpreter",
+        "tool_search_call" => "tool_search",
+        "mcp_call" | "mcp_list_tools" => "mcp",
+        "image_generation_call" => "image_generation",
+        _ => return None,
+    })
+}
+
+pub(super) fn server_search(item: &Value) -> bool {
+    item.get("execution").is_none_or(|mode| mode == "server")
+        && (item["call_id"].is_null() || item["call_id"].as_str().is_some_and(|id| !id.is_empty()))
+}
+
+fn generated_image(item: &Value) -> DecodeResult<Content> {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    let encoded = field(item, "result")?;
+    if encoded.is_empty() || encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
+        return Err(invalid());
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+    if bytes.len() > MAX_BYTES {
+        return Err(invalid());
+    }
+    let mime = match item.get("output_format").and_then(Value::as_str) {
+        Some("jpeg" | "jpg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("png") | None => "image/png",
+        _ => return Err(invalid()),
+    };
+    Ok(Content::Image {
+        media_type: mime.into(),
+        source: MediaSource::Bytes(BytesValue::Inline(Bytes::from(bytes))),
+        detail: None,
+    })
 }
 
 fn text_field(kind: FragmentKind) -> &'static str {

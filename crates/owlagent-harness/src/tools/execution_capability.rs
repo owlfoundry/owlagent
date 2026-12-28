@@ -209,7 +209,13 @@ fn result(result: RetainedResult) -> Value {
             // Attachments require a separate authorized retrieval; do not embed stored payloads.
             let content: Vec<_> = content
                 .iter()
-                .filter(|item| matches!(item, Content::Text { .. } | Content::Structured { .. }))
+                .map(|item| match item {
+                    Content::Text(_) | Content::Structured { .. } | Content::Speech { .. } => json!(item),
+                    Content::Object { reference, media_type, display_name } => json!({
+                        "object_ref": reference, "media_type": media_type, "display_name": display_name
+                    }),
+                    _ => json!({"omitted":"Attachment omitted; retrieve it separately with authorization."}),
+                })
                 .collect();
             json!({"status":"ready","disposition":disposition,"content":content})
         }

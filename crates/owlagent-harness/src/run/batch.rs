@@ -36,6 +36,7 @@ use crate::{
 };
 
 struct Completion {
+    approved: crate::capability::ApprovedCall,
     slot: UnansweredCall,
     policy: ReplyPolicy,
     position: u64,
@@ -48,6 +49,7 @@ type Pending = FuturesUnordered<BoxFuture<'static, Completion>>;
 #[derive(Default)]
 pub(super) struct FunctionState {
     pending: Pending,
+    settlements: Vec<crate::capability::RunFact>,
     #[cfg(feature = "codeact")]
     codeact: CodeActBatch,
     pub(super) codeact_output: Option<Arc<CodeActOutput>>,
@@ -159,6 +161,7 @@ impl RunDriver {
         surface: &Arc<PreparedSurface>,
         parts: &[ResponsePart],
         blocked: Option<SafeFailure>,
+        #[cfg(feature = "realtime")] call_fences: &[owlagent_model::CancellationToken],
     ) -> Result<StepEnd, SafeFailure> {
         let live = &run.live().clone();
         let mut functions = Vec::new();
@@ -178,6 +181,14 @@ impl RunDriver {
         };
         let mut deferred_wait = None;
         for call in functions {
+            #[cfg(feature = "realtime")]
+            if let Some(token) = call_fences.get(call.key.ordinal as usize) {
+                if token.is_cancelled() {
+                    self.settle_reply(skipped(&call.key))?;
+                    continue;
+                }
+                run.set_realtime_call(token.clone());
+            }
             if !live.chain.layers.is_empty() && state.stopped.is_none() {
                 state.stopped = live
                     .chain
@@ -679,13 +690,19 @@ impl RunDriver {
             }
             PreparedCall::Invoke(invocation) => {
                 let capabilities = run.state();
+                let occurrence = match &invocation.effect.owner {
+                    EffectOwner::Tool { occurrence, .. } | EffectOwner::External { occurrence } => {
+                        occurrence.clone()
+                    }
+                    _ => return Err(unresolved_effect()),
+                };
                 live.chain
                     .around(
                         crate::capability::ApprovedCall {
-                            call: call.key.clone(),
+                            occurrence,
                             target: target.identity.clone(),
                         },
-                        |_| async {
+                        |approved| async {
                             let wait = self
                                 .admit_prepared(live, capabilities, *invocation, Some(state))
                                 .await?;
@@ -700,6 +717,7 @@ impl RunDriver {
                                 #[cfg(feature = "otel")]
                                 drop(tool);
                                 Completion {
+                                    approved,
                                     slot,
                                     policy,
                                     position,
@@ -745,6 +763,13 @@ impl RunDriver {
             BatchUntil::<std::future::Pending<()>>::Drained,
         )
         .await?;
+        // Settle under the driver, outside the effect pump. An observer cannot delay a
+        // callback needed by its own enclosing runner or prevent a sibling from settling.
+        for fact in std::mem::take(&mut state.settlements) {
+            if let Err(error) = run.live().chain.observe(&fact).await {
+                state.stop(error);
+            }
+        }
         #[cfg(feature = "browser")]
         while let Ok(observation) = self.browser_observations.1.try_recv() {
             self.emit_browser_observation(observation);
@@ -923,6 +948,23 @@ pub(super) fn reply_policy(target: &Target) -> ReplyPolicy {
 }
 
 impl FunctionState {
+    fn record_settlement(
+        &mut self,
+        approved: crate::capability::ApprovedCall,
+        effect: EffectDisposition,
+        reply: Option<&CallReply>,
+    ) {
+        self.settlements
+            .push(crate::capability::RunFact::ExecutionSettled {
+                occurrence: approved.occurrence,
+                target: approved.target,
+                effect,
+                disposition: match reply {
+                    Some(CallReply::Return(reply)) => Some(reply.disposition.clone()),
+                    _ => None,
+                },
+            });
+    }
     #[cfg(feature = "browser")]
     pub(super) fn browser_frontiers(&mut self) -> super::browser_effect::Requests {
         self.browser_frontiers
@@ -978,10 +1020,12 @@ impl FunctionState {
     #[cfg(feature = "codeact")]
     fn observe_callback(&mut self, completed: super::codeact::CallbackCompletion) {
         let super::codeact::CallbackCompletion {
+            approved,
             request,
             policy,
             evidence,
         } = completed;
+        self.record_settlement(approved, evidence.disposition, evidence.reply.as_deref());
         request.observe_effect(
             evidence.disposition,
             input_frozen(evidence.reply.as_deref()),
@@ -1085,6 +1129,7 @@ impl FunctionState {
         completed: Completion,
     ) {
         let Completion {
+            approved,
             slot,
             policy,
             position,
@@ -1156,6 +1201,7 @@ impl FunctionState {
         } else {
             self.fold_reply(corrections, &policy, reply)
         };
+        self.record_settlement(approved, evidence.disposition, Some(&reply));
         self.replies.push((reply, unknown));
     }
 
@@ -1283,7 +1329,7 @@ fn ack(call: &CallKey, settlement: OutputSettlement) -> CallReply {
     returned(call.clone(), CallDisposition::Output(settlement))
 }
 impl crate::capability::chain::Chain {
-    async fn validate_tool<F: Future<Output = Result<PreparedCall, SafeFailure>>>(
+    pub(super) async fn validate_tool<F: Future<Output = Result<PreparedCall, SafeFailure>>>(
         &self,
         call: &ToolCallPart,
         target: &Target,

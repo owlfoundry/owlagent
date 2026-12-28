@@ -90,6 +90,8 @@ fn echo() -> Tool<()> {
 
 如果模型需要查看 `LocalToolExecutionRuntime` 接管的工作，就在智能体上注册 `ToolExecutionCapability`，并将同一个运行时绑定到宿主。需要查看已保留工作时，在后续运行中复用它。当前副作用许可、会话执行顺序和检查点策略仍由宿主分别绑定。
 
+为类型化工具调用 `Tool::with_release_after(wait)`，让运行时在前台等待到期后继续执行。回执只表示工作已被接管。`tool_execution_result` 返回对象引用，并标注省略的附件。MCP 媒体结果的大小上限由 `McpLimits.max_result_bytes` 单独控制，默认 256 KiB，传输层的限制仍然生效。
+
 ```rust
 use owlagent::{
     ExecutionAuthorizer, LocalExecutionLimits, LocalToolExecutionRuntime, RunBindings,

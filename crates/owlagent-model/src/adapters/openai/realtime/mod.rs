@@ -149,7 +149,13 @@ impl OpenAiRealtime {
         }
         .encode(limits.event_bytes)?;
         let socket = self
-            .open_socket(&config.thread, &update, &config.history, &cancel)
+            .open_socket(
+                &config.thread,
+                &update,
+                &config.history,
+                config.input_transcription,
+                &cancel,
+            )
             .await?;
         Ok(owner::start(
             socket,
@@ -167,6 +173,7 @@ impl OpenAiRealtime {
         thread: &ThreadId,
         update: &str,
         history: &[RealtimeHistoryTurn],
+        input_transcription: bool,
         cancel: &CancellationToken,
     ) -> Result<Socket, SafeFailure> {
         let limits = self.endpoint.limits;
@@ -180,7 +187,7 @@ impl OpenAiRealtime {
             let frame = decode(&text)?;
             match frame.kind {
                 wire::EventKind::SessionUpdated => {
-                    frame.assert_manual()?;
+                    frame.assert_manual(input_transcription)?;
                     break;
                 }
                 wire::EventKind::Error => return Err(protocol("realtime_provider_error")),

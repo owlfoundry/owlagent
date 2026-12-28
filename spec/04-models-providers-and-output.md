@@ -70,7 +70,18 @@ thinking, parallel tool use, tool choice and maximum output tokens. Function dec
 strictness and deferred loading. A deferred function needs an active `deferral` setting supported
 by the serving profile. A native tool also requires a Host grant for its kind. The driver
 matches native calls to offered kinds, serving origin, call keys, provider IDs and observed results
-before resolving effect evidence.
+before resolving effect evidence. Responses matches `web_search_preview` to `web_search_call`;
+Anthropic Messages matches `code_execution_20250522` to `code_execution`. These aliases apply
+only to the declaring provider family. Anthropic search results require private replay, so use a
+bound local search provider or reject a direct native search declaration before dispatch.
+On fallback, rebuild the local functions, definition data, guidance and native declarations
+from the serving route before projecting the same attempt.
+
+Responses replays hosted `tool_search_call` and `tool_search_output` together and preserves
+`mcp_list_tools` as a single provider item. Client-side search, computer control and MCP
+approval exchanges require a separate protocol and are rejected before dispatch. Completed
+image generation retains the provider item for replay and exposes the bounded decoded image
+to the Host saver without resending it as a second output item.
 
 Start with provider defaults and apply the explicit model profile. Endpoint restrictions and Host
 constraints can only narrow the result: intersect supported sets, take the smallest applicable
@@ -314,6 +325,9 @@ request. The adapter sends a full projection only when it is independently valid
 explicit locator or a required unavailable predecessor fails clearly. Request-local instructions and
 local input-token estimates do not change retained-prefix proof or WebSocket lane identity. A
 suspended generation still binds its complete projection, including request-local instructions.
+Private suspension state retains bounded volatile runtime context and file description or
+omission decisions. Restore rechecks current metadata policy, reader identity and disclosure,
+then verifies the reconstructed request digest without another reader generation.
 
 A failed handshake before dispatch can use an allowed fallback. An explicit WebSocket request
 remains on WebSocket. A binding may prefer WebSocket with HTTP fallback when the request leaves
@@ -452,6 +466,16 @@ report local acceptance separately from provider acknowledgement.
 Playback position is an estimate. Live tool calls require current preparation, authority and
 execution ownership. The Harness can project alias names and defaults from its scoped Environment
 catalog; arbitrary retrieved context does not become instructions.
+
+Live enters the same Run wrapper as ordinary generation. Step and request wrappers prepare
+the socket declaration, projected history and initial input. Reject incompatible settings,
+native tools and declared between-turn actions before opening the socket. The Host selects
+input audio, transcription, truncation and reconnect policy before polling the session.
+
+`FunctionBatchReady` closes a batch of calls inside an active turn. The Harness settles each
+batch in its own canonical response namespace, without new admission or duplicate usage.
+Cancellation revokes each pending call before dispatch or result delivery. `ResponseDone`
+closes the turn and settles its generation.
 
 OpenAI Realtime sends a tool result and its optional linked visual context as separate items.
 Both require provider acknowledgment for `Confirmed`. Gemini Live sends tool images in the

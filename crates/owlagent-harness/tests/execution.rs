@@ -2223,3 +2223,89 @@ async fn an_unsavable_image_leaves_no_model_or_saver_reconciliation_on_restore()
     assert_eq!(model.received().len(), 2);
     assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn responses_sse_publishes_the_final_native_image_once() {
+    use owlagent_model::{
+        Support,
+        adapters::{
+            EndpointPolicy, StaticApiKey, TransportLimits,
+            openai::{OpenAiResponses, ResponsesOptions},
+        },
+        testing::fixture_profile,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![0; 8192];
+        let mut n = 0;
+        while !String::from_utf8_lossy(&bytes[..n]).contains("image_generation") {
+            let read = socket.read(&mut bytes[n..]).await.unwrap();
+            assert_ne!(read, 0, "missing image declaration");
+            n += read;
+        }
+        let image = json!({"type":"image_generation_call","id":"img1","status":"completed","result":"dGVzdCBpbWFnZSBwYXlsb2Fk","output_format":"png"});
+        let mut body = String::new();
+        for frame in [
+            json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":image}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[image,{"type":"message","id":"m1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"drawn"}]}],"usage":{"input_tokens":4,"output_tokens":2}}}),
+        ] {
+            use std::fmt::Write as _;
+            writeln!(body, "data: {frame}\n").unwrap();
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let mut profile = fixture_profile();
+    profile.route.origin.adapter = "openai".into();
+    profile.route.origin.api_family = "responses".into();
+    profile.route.origin.account = Some("fixture".into());
+    profile.capabilities.http = Support::Yes;
+    profile.capabilities.native_tools = Support::Yes;
+    profile.capabilities.native_tool_kinds = Some(["image_generation".into()].into());
+    let model = OpenAiResponses::bind(
+        profile,
+        &url,
+        ResponsesOptions::default(),
+        &EndpointPolicy {
+            allow_loopback_cleartext: true,
+            private_network_access: owlagent_core::PrivateNetworkAccess::AllowLocal,
+            ..Default::default()
+        },
+        TransportLimits::default(),
+        Arc::new(
+            StaticApiKey::new("fixture-key")
+                .unwrap()
+                .with_account("fixture"),
+        ),
+    )
+    .unwrap();
+    let host = TestHost::new(Arc::new(model))
+        .with_local_network()
+        .with_execution(Arc::new(TestExecution::default()), false);
+    let sink = Arc::new(ImageSink::default());
+    let agent = AgentBuilder::new("images")
+        .capability(owlagent_harness::capability::NativeImageGenerationCapability)
+        .unpriced()
+        .build()
+        .unwrap();
+    let result = agent
+        .run(input("draw"))
+        .host(
+            host.checkpoint_bindings()
+                .0
+                .allow_native_tool("image_generation")
+                .with_native_image_saver(sink.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.disposition(), &RunDisposition::Completed);
+    assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
+    server.await.unwrap();
+}

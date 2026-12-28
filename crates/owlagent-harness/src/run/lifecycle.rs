@@ -470,6 +470,8 @@ impl BindPlan {
             #[cfg(feature = "realtime")]
             realtime_fence: None,
             #[cfg(feature = "realtime")]
+            realtime_call: None,
+            #[cfg(feature = "realtime")]
             realtime_desktop: None,
             configuration,
             authority: bindings.authority,
@@ -790,11 +792,16 @@ impl EnteredRun {
         &self.0.live
     }
     #[cfg(feature = "realtime")]
+    pub(super) fn set_realtime_call(&mut self, token: CancellationToken) {
+        self.0.live.realtime_call = Some(token);
+    }
+    #[cfg(feature = "realtime")]
     pub(super) fn set_realtime_response(
         &mut self,
         fence: Option<CancellationToken>,
         desktop: Option<crate::realtime::desktop::ControlScope>,
     ) {
+        self.0.live.realtime_call = None;
         self.0.live.realtime_fence = fence;
         self.0.live.realtime_desktop = desktop;
     }

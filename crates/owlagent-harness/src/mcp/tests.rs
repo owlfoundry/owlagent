@@ -669,7 +669,7 @@ async fn task_server(listener: TcpListener, cancel: CancellationToken) -> Vec<St
             }
             "tasks/get" => {
                 let mut task = snapshot(start, 4, "completed");
-                task["result"] = json!({"isError":true,"content":[{"type":"text","text":"fixture business error"}]});
+                task["result"] = json!({"isError":true,"content":[{"type":"text","text":"fixture business error".repeat(3500)}]});
                 task
             }
             _ => panic!("unexpected request {method} at {stage}"),
@@ -844,6 +844,9 @@ async fn original_task_recovers_after_owner_loss_without_replaying_call_or_uncer
         EffectDisposition::Terminal {
             outcome: TerminalEffectOutcome::Failed
         }
+    );
+    assert!(
+        matches!(result.reply.as_deref(), Some(owlagent_core::CallReply::Return(reply)) if matches!(&reply.content[..], [owlagent_core::Content::Text(text)] if text.len() > 64 * 1024))
     );
     assert_eq!(*journal.terminal.lock().unwrap(), Some(true));
     let stored = journal.record.lock().unwrap().clone().unwrap();
