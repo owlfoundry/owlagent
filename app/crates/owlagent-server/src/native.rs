@@ -181,6 +181,7 @@ pub async fn project_skills(
     config: &Config,
     thread: &Thread,
     agent: &AgentConfig,
+    workspace: Option<&[String]>,
 ) -> Result<Vec<Arc<EnvironmentSkillSource>>> {
     if !matches!(
         thread.config.environment_profile_id.as_str(),
@@ -193,14 +194,19 @@ pub async fn project_skills(
     {
         return Ok(Vec::new());
     }
-    let Some(project) = thread
+    let roots = if let Some(workspace) = workspace {
+        workspace.to_vec()
+    } else if !thread.config.workspace_roots.is_empty() {
+        thread.config.workspace_roots.clone()
+    } else if let Some(project) = thread
         .project_id
         .as_ref()
         .and_then(|id| config.projects.iter().find(|p| &p.project_id == id))
-    else {
+    {
+        project.roots.clone()
+    } else {
         return Ok(Vec::new());
     };
-    let roots = project.roots.clone();
     let rules = agent.skill_rules.clone();
     tokio::task::spawn_blocking(move || {
         let addresses = roots

@@ -25,11 +25,15 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/config/sources/{*path}", get(read).put(put).delete(remove))
         .route("/projects/resolve-cwd", post(resolve))
+        .route("/projects/workspace", post(workspace))
         .route("/selectors", get(selectors))
+        .route("/auth/model-status", get(model_auth_status))
 }
 #[derive(Deserialize)]
 struct SelectorScope {
     project_id: Option<String>,
+    #[serde(default)]
+    global: bool,
 }
 
 async fn selectors(
@@ -38,7 +42,13 @@ async fn selectors(
 ) -> ApiResult<Json<Selectors>> {
     let c = app.config.borrow().clone();
     let root = &c.resolved.root;
-    let project_id = scope.project_id.or_else(|| root.defaults.project.clone());
+    let project_id = scope.project_id.or_else(|| {
+        if scope.global {
+            None
+        } else {
+            root.defaults.project.clone()
+        }
+    });
     let project = project_id.as_ref().and_then(|id| root.projects.get(id));
     let default_agent = project
         .and_then(|p| p.agent.as_deref())
@@ -52,6 +62,7 @@ async fn selectors(
     let mcp_servers = crate::mcp::summaries(&app, &c, project_id, true).await?;
     Ok(Json(Selectors {
         default_model_id,
+        default_agent_id: Some(default_agent.to_owned()),
         default_environment_profile_id: Some(
             project
                 .and_then(|p| p.environment_profile.as_ref())
@@ -97,16 +108,54 @@ async fn selectors(
         browsers: app.browsers.keys().into_iter().map(String::from).collect(),
     }))
 }
-async fn resolve(State(app): State<Shared>, Json(r): Json<ResolveCwd>) -> Json<Option<Project>> {
-    Json(
-        app.config
-            .borrow()
-            .projects
-            .iter()
-            .find(|p| p.roots.first() == Some(&r.cwd))
-            .cloned(),
-    )
+async fn resolve(
+    State(app): State<Shared>,
+    Json(r): Json<ResolveCwd>,
+) -> ApiResult<Json<Option<Project>>> {
+    let cwd = FsPath::new(&r.cwd);
+    let canonical = cwd.canonicalize().ok();
+    let config = app.config.borrow();
+    let mut matches = config.projects.iter().filter(|p| {
+        p.roots.first().is_some_and(|root| {
+            FsPath::new(root) == cwd
+                || canonical.as_ref().is_some_and(|cwd| {
+                    FsPath::new(root)
+                        .canonicalize()
+                        .as_ref()
+                        .is_ok_and(|root| root == cwd)
+                })
+        })
+    });
+    let first = matches.next().cloned();
+    require(matches.next().is_none(), Code::UNPROCESSABLE_ENTITY)?;
+    Ok(Json(first))
 }
+#[derive(Deserialize)]
+struct ModelAuthQuery {
+    model: String,
+}
+
+async fn model_auth_status(
+    State(app): State<Shared>,
+    Query(query): Query<ModelAuthQuery>,
+) -> Json<owlagent_protocol::ModelAuthStatus> {
+    use owlagent_protocol::ModelAuthStatus;
+    let config = app.config.borrow();
+    let root = &config.resolved.root;
+    Json(match root.route(&query.model) {
+        Ok((id, _, _)) if app.credentials.provider_ready(id, &root.providers[id]) => {
+            ModelAuthStatus::Authenticated
+        }
+        Ok(_) => ModelAuthStatus::Unauthenticated,
+        Err(_) if query.model == "default" => ModelAuthStatus::Unauthenticated,
+        Err(_) => ModelAuthStatus::Unknown,
+    })
+}
+
+async fn workspace(Json(roots): Json<Vec<String>>) -> ApiResult<Json<Vec<String>>> {
+    Ok(Json(crate::acp_scope::workspace(roots)?))
+}
+
 fn ext(name: &str) -> Option<&str> {
     FsPath::new(name).extension()?.to_str()
 }

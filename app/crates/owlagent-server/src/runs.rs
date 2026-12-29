@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode as Code,
+    http::{HeaderMap, StatusCode as Code},
     routing::{get, post},
 };
 use futures_util::StreamExt;
@@ -73,6 +73,7 @@ pub fn routes() -> Router<Shared> {
 #[derive(Default)]
 pub struct RunSupervisor {
     live: Mutex<HashMap<String, Live>>,
+    admissions: Mutex<HashMap<String, CancellationToken>>,
     pub draft_gate: tokio::sync::Mutex<()>,
 }
 #[derive(Clone)]
@@ -127,22 +128,28 @@ impl RunSupervisor {
 struct RunFilter {
     #[serde(default)]
     active: bool,
+    run_id: Option<String>,
 }
 async fn list(
     State(app): State<Shared>,
     Query(filter): Query<RunFilter>,
 ) -> ApiResult<Json<Vec<Run>>> {
+    if let Some(id) = &filter.run_id {
+        let pending = app.runs.admissions.lock().unwrap().get(id).cloned();
+        if let Some(pending) = pending {
+            pending.cancelled().await;
+        }
+    }
     Ok(Json(
         app.db
             .read(move |db| {
-                let mut q = db.prepare(if filter.active {
-                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json FROM
-                     runs WHERE ended_at IS NULL ORDER BY started_at DESC"
-                } else {
-                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json FROM
-                     runs ORDER BY started_at DESC LIMIT 200"
-                })?;
-                Ok(q.query_map([], |r| {
+                let mut q = db.prepare(
+                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id, goal_json FROM runs
+                     WHERE (?1 IS NULL OR run_id=?1) AND (NOT ?2 OR ended_at IS NULL)
+                     ORDER BY started_at DESC LIMIT ?3",
+                )?;
+                let limit = if filter.active { -1 } else { 200 };
+                Ok(q.query_map(params![filter.run_id, filter.active, limit], |r| {
                     Ok(Run {
                         run_id: r.get(0)?,
                         thread_id: r.get(1)?,
@@ -177,7 +184,7 @@ async fn input(app: &Shared, id: String, input_id: String, parts: Vec<Value>) ->
                         root.join("threads").join(&id).join("attachments").join(att),
                     )?;
                     size += bytes.len();
-                    require(size <= 10 * 1024 * 1024, Code::PAYLOAD_TOO_LARGE)?;
+                    require(size <= 20 * 1024 * 1024, Code::PAYLOAD_TOO_LARGE)?;
                     let media_type = part["media_type"]
                         .as_str()
                         .unwrap_or("application/octet-stream")
@@ -193,7 +200,7 @@ async fn input(app: &Shared, id: String, input_id: String, parts: Vec<Value>) ->
                         Content::Document {
                             media_type,
                             source,
-                            display_name: None,
+                            display_name: part["name"].as_str().map(str::to_owned),
                         }
                     });
                 } else {
@@ -204,9 +211,28 @@ async fn input(app: &Shared, id: String, input_id: String, parts: Vec<Value>) ->
         })
         .await
 }
+fn reserved_run(headers: &HeaderMap) -> Result<Option<String>> {
+    let Some(header) = headers.get(owlagent_protocol::RUN_RESERVATION_HEADER) else {
+        return Ok(None);
+    };
+    let value = header.to_str().map_err(|_| fail(Code::BAD_REQUEST))?;
+    let suffix = value
+        .strip_prefix("run_")
+        .ok_or_else(|| fail(Code::BAD_REQUEST))?;
+    require(
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        Code::BAD_REQUEST,
+    )?;
+    Ok(Some(value.to_owned()))
+}
+
 async fn start(
     State(app): State<Shared>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(start): Json<StartRun>,
 ) -> ApiResult<(Code, Json<Run>)> {
     require(
@@ -218,6 +244,17 @@ async fn start(
         start.max_iterations.is_none() || start.mode.as_deref() == Some("goal"),
         Code::BAD_REQUEST,
     )?;
+    let workspace_roots = start
+        .workspace_roots_override
+        .map(crate::acp_scope::workspace)
+        .transpose()?;
+    require(
+        start
+            .system_prompt_append
+            .as_ref()
+            .is_none_or(|s| !s.trim().is_empty() && s.len() <= 64 * 1024),
+        Code::UNPROCESSABLE_ENTITY,
+    )?;
     let prompt = input(&app, id.clone(), new_id("input"), start.parts.clone()).await?;
     let goal = if start.mode.as_deref() == Some("goal") {
         Some(goal::start(input_text(&prompt), start.max_iterations)?)
@@ -227,8 +264,12 @@ async fn start(
     let key = id.clone();
     let mailbox = app.db.read(move |db| thread_bus::pending(db, &key)).await?;
     let plan = Offer {
+        run_id: reserved_run(&headers)?,
         prompt: Some(prompt),
         patch: start.config_patch,
+        workspace_roots,
+        system_prompt_append: start.system_prompt_append,
+        acp_ancestry: start.acp_ancestry,
         model: start.run_model_id.clone(),
         draft: start.consume_draft_revision,
         authored: Some(AuthoredInput {
@@ -325,6 +366,7 @@ struct AuthoredInput {
 async fn approve(
     State(app): State<Shared>,
     Path((id, run)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(a): Json<Approval>,
 ) -> ApiResult<Json<Run>> {
     if let Some(Live {
@@ -340,6 +382,7 @@ async fn approve(
         ));
     }
     let plan = Offer {
+        run_id: reserved_run(&headers)?,
         recovery: None,
         prompt: None,
         patch: None,
@@ -371,6 +414,10 @@ pub fn start_child(
 
 #[derive(Default)]
 struct Offer {
+    run_id: Option<String>,
+    acp_ancestry: Option<Vec<String>>,
+    workspace_roots: Option<Vec<String>>,
+    system_prompt_append: Option<String>,
     recovery: Option<String>,
     prompt: Option<RunInput>,
     patch: Option<ConfigPatch>,
@@ -388,6 +435,9 @@ struct Offer {
     goal: Option<owlagent_protocol::GoalView>,
 }
 struct Prepared {
+    acp_ancestry: Option<Vec<String>>,
+    workspace_roots: Option<Vec<String>>,
+    system_prompt_append: Option<String>,
     snapshot: crate::config::Config,
     thread: Thread,
     selection: PublicationSelection,
@@ -412,6 +462,7 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
         )
     });
     let root = app.root.clone();
+    let reserved = offer.run_id.clone();
     let snapshot = offer
         .snapshot
         .clone()
@@ -436,6 +487,9 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
             model: None,
             approval: None,
             expected_composition: None,
+            acp_ancestry: None,
+            workspace_roots: None,
+            system_prompt_append: None,
             closing: false,
             limits: Some(admission.limits.clone()),
             rebind_bytes: None,
@@ -450,6 +504,7 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
         .as_ref()
         .map(|admission| admission.limits.clone());
     let recovery = offer.recovery.clone();
+    let goal_continuation = offer.automatic && offer.goal.is_some();
     let closing = matches!(
         offer.approval.as_ref().map(|(_, a)| &a.decision),
         Some(Decision::Cancel)
@@ -503,30 +558,38 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
             let parent = approval.as_ref().map(|a| &a.0).or(recovery.as_ref());
             let mut model = None;
             let mut expected_composition = None;
+            let mut scope_hash = None;
             if let Some(parent) = parent {
-                let hash: String = conn
-                    .query_row(
-                        "SELECT composition_digest
-                         FROM runs
-                         WHERE thread_id=? AND run_id=? AND latest_cut_id=?",
-                        params![id, parent, thread.selected_cut_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| fail(Code::CONFLICT))?;
+                expected_composition = Some(conn.query_row(
+                    "SELECT composition_digest FROM runs WHERE thread_id=? AND run_id=? AND latest_cut_id=?",
+                    params![id, parent, thread.selected_cut_id], |r| r.get::<_, String>(0),
+                ).optional()?.ok_or_else(|| fail(Code::CONFLICT))?);
+                scope_hash.clone_from(&expected_composition);
+            } else if goal_continuation {
+                scope_hash = conn.query_row(
+                    "SELECT r.composition_digest FROM threads t JOIN runs r ON r.run_id=t.last_completed_run_id
+                     WHERE t.thread_id=? AND r.goal_json IS NOT NULL AND r.status='completed'",
+                    [&id], |r| r.get(0),
+                ).optional()?;
+            }
+            let mut workspace_roots = None;
+            let mut system_prompt_append = None;
+            let mut acp_ancestry = None;
+            if let Some(hash) = scope_hash {
                 let raw = std::fs::read(root.join(format!("cas/compositions/{hash}.json")))?;
                 ensure!(checkpoint::hash(&raw) == hash, "composition digest");
-                model = serde_json::from_slice::<Value>(&raw)?["model_id"]
-                    .as_str()
-                    .map(str::to_owned);
-                expected_composition = Some(hash);
+                let composition: Value = serde_json::from_slice(&raw)?;
+                if expected_composition.is_some() { model = composition["model_id"].as_str().map(str::to_owned); }
+                workspace_roots = serde_json::from_value(composition["workspace_roots_override"].clone())?;
+                system_prompt_append = composition["system_prompt_append"].as_str().map(str::to_owned);
+                acp_ancestry = serde_json::from_value(composition["acp_ancestry"].clone())?;
             }
             let selection = PublicationSelection {
                 scope: HistoryScope {
                     thread_id: ThreadId::new(&id),
                     lineage_id: LineageId::new(lineage),
                 },
-                writer_run: RunId::new(new_id("run")),
+                writer_run: RunId::new(reserved.unwrap_or_else(|| new_id("run"))),
                 predecessor_cut_id: thread.selected_cut_id.as_ref().map(CutId::new),
                 base_revision,
                 writer_epoch: thread.writer_epoch + 1,
@@ -539,6 +602,9 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
                 model,
                 approval,
                 expected_composition,
+                acp_ancestry,
+                workspace_roots,
+                system_prompt_append,
                 closing,
                 limits,
                 rebind_bytes: None,
@@ -547,6 +613,31 @@ async fn prepare(app: &Shared, id: String, offer: &Offer) -> Result<Prepared> {
         .await?;
     if let Some(patch) = &offer.patch {
         p.thread.config = threads::preview_config(&p.snapshot.resolved.root, &p.thread, patch)?;
+    }
+    if let Some(roots) = &offer.workspace_roots {
+        require(
+            p.thread.role == owlagent_protocol::ThreadRole::Ordinary && !p.thread.archived,
+            Code::CONFLICT,
+        )?;
+        require(
+            p.thread
+                .config
+                .workspace_roots
+                .first()
+                .is_none_or(|cwd| Some(cwd) == roots.first()),
+            Code::UNPROCESSABLE_ENTITY,
+        )?;
+        p.workspace_roots = Some(roots.clone());
+    }
+    p.acp_ancestry = p.acp_ancestry.or_else(|| offer.acp_ancestry.clone());
+    p.system_prompt_append = p
+        .system_prompt_append
+        .or_else(|| offer.system_prompt_append.clone());
+    if p.workspace_roots.is_some() {
+        crate::acp_scope::environment(
+            p.thread.config.agent_runtime == AgentRuntime::Acp,
+            &p.thread.config.environment_profile_id,
+        )?;
     }
     Ok(p)
 }
@@ -563,6 +654,9 @@ fn restore(cut: Arc<CheckpointCandidate>, offer: &mut Offer, run: &str) -> Resul
             .ok_or_else(|| fail(Code::CONFLICT))?;
         require(d.accepted.is_none(), Code::CONFLICT)?;
         let mut entries = Vec::new();
+        if let Decision::Batch(choices) = &a.decision {
+            require(choices.len() == d.targets.len(), Code::UNPROCESSABLE_ENTITY)?;
+        }
         for target in &d.targets {
             let expired = target.request.expires_at <= time::OffsetDateTime::now_utc();
             let feedback = match (&a.decision, &target.request.kind) {
@@ -573,6 +667,19 @@ fn restore(cut: Arc<CheckpointCandidate>, offer: &mut Offer, run: &str) -> Resul
                     DeferredFeedback::Approval(ApprovalDecision::Approve {
                         authorized_override: None,
                         decision_ref: run.into(),
+                    })
+                }
+                (Decision::Batch(choices), DeferredRequestKind::Approval(_)) => {
+                    let allow = choices
+                        .get(&target.request.request_id)
+                        .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?;
+                    DeferredFeedback::Approval(if *allow {
+                        ApprovalDecision::Approve {
+                            authorized_override: None,
+                            decision_ref: run.into(),
+                        }
+                    } else {
+                        ApprovalDecision::Deny
                     })
                 }
                 (Decision::Deny, DeferredRequestKind::Approval(_)) => {
@@ -853,6 +960,12 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
     if !mcp_config.is_empty() {
         composition["mcp"] = json!(mcp_config);
     }
+    if let Some(roots) = &p.workspace_roots {
+        composition["workspace_roots_override"] = json!(roots);
+    }
+    if let Some(append) = &p.system_prompt_append {
+        composition["system_prompt_append"] = json!(append);
+    }
     let raw = serde_json::to_vec(&composition)?;
     let data_root = app.root.clone();
     let composition =
@@ -866,7 +979,12 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
     )?;
     let mounts = app
         .envd
-        .mounts(app.db.clone(), &snapshot, &p.thread)
+        .mounts(
+            app.db.clone(),
+            &snapshot,
+            &p.thread,
+            p.workspace_roots.as_deref(),
+        )
         .await?;
     let file_memory = crate::native::file_memory(
         &app.root,
@@ -880,7 +998,9 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
         agent,
         snapshot.resolved.root.models.get(model_id),
     )?;
-    context.environment_skills = crate::native::project_skills(&snapshot, &p.thread, agent).await?;
+    context.environment_skills =
+        crate::native::project_skills(&snapshot, &p.thread, agent, p.workspace_roots.as_deref())
+            .await?;
     let record_memory = crate::native::record_memory(
         app,
         &snapshot.resolved.root.capabilities,
@@ -986,7 +1106,10 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
             allowed_overrides,
             ..Default::default()
         })
-        .instructions(&agent.instructions);
+        .instructions(p.system_prompt_append.as_ref().map_or_else(
+            || agent.instructions.clone(),
+            |append| format!("{}\n\n{}", agent.instructions, append),
+        ));
     macro_rules! enable {
         ($field:ident, $capability:expr) => {
             if patch.and_then(|p| p.$field).unwrap_or(capabilities.$field) {
@@ -1247,8 +1370,26 @@ async fn bind(app: &Shared, p: &mut Prepared, offer: &mut Offer) -> Result<Bound
     })
 }
 async fn spawn(app: Shared, id: String, offer: Offer) -> Result<Run> {
-    // Losing the HTTP request after SQLite admission must not drop the only driver.
-    app.tasks.spawn(admit(app.clone(), id, offer)).await?
+    // Register the exact reservation before detaching admission, so an observation
+    // after loss of the HTTP response cannot race a still-binding writer.
+    let Some(run_id) = offer.run_id.clone() else {
+        return app.tasks.spawn(admit(app.clone(), id, offer)).await?;
+    };
+    let done = CancellationToken::new();
+    {
+        let mut pending = app.runs.admissions.lock().unwrap();
+        require(!pending.contains_key(&run_id), Code::CONFLICT)?;
+        pending.insert(run_id.clone(), done.clone());
+    }
+    let state = app.clone();
+    app.tasks
+        .spawn(async move {
+            let _done = done.drop_guard();
+            let result = Box::pin(admit(state.clone(), id, offer)).await;
+            state.runs.admissions.lock().unwrap().remove(&run_id);
+            result
+        })
+        .await?
 }
 fn input_text(input: &RunInput) -> Option<String> {
     let parts: Vec<_> = input
@@ -1358,7 +1499,15 @@ async fn admit_acp(
         Code::CONFLICT,
     )?;
     let _guard = app.acp.lock(&id).await;
-    let plan = acp::Plan::prepare(&app, &prepared.snapshot, &prepared.thread).await?;
+    let plan = acp::Plan::prepare_scoped(
+        &app,
+        &prepared.snapshot,
+        &prepared.thread,
+        prepared.workspace_roots.as_deref(),
+        prepared.system_prompt_append.as_deref(),
+        prepared.acp_ancestry.as_deref().unwrap_or_default(),
+    )
+    .await?;
     let mut content = acp::content(offer.prompt.take().ok_or_else(|| fail(Code::BAD_REQUEST))?)?;
     let mut guidance = vec![];
     let allow_silent = offer.automatic && offer.goal.is_none();
@@ -1391,7 +1540,9 @@ async fn admit_acp(
     }
     let raw = serde_json::to_vec(
         &json!({"runtime":"acp", "generation":prepared.snapshot.status.generation,
-        "config":prepared.thread.config,"project_id":prepared.thread.project_id}),
+        "config":prepared.thread.config,"project_id":prepared.thread.project_id,
+        "workspace_roots_override":prepared.workspace_roots,"system_prompt_append":prepared.system_prompt_append,
+        "acp_ancestry":prepared.acp_ancestry}),
     )?;
     let root = app.root.clone();
     let composition =
@@ -1610,6 +1761,9 @@ async fn reserve(
                         && current.selected_cut_id == prepared.thread.selected_cut_id,
                     Code::CONFLICT,
                 )?;
+                if offer.workspace_roots.is_some() {
+                    require(current.role == owlagent_protocol::ThreadRole::Ordinary && !current.archived, Code::CONFLICT)?;
+                }
                 if let Some(old) = offer.retry.as_deref() {
                     require(current.retryable_run_id.as_deref() == Some(old), Code::CONFLICT)?;
                 }
@@ -1916,10 +2070,15 @@ async fn settle(
 pub(crate) async fn cancel(
     State(app): State<Shared>,
     Path((id, run)): Path<(String, String)>,
-) -> ApiResult<Code> {
+    headers: HeaderMap,
+) -> ApiResult<(Code, Json<owlagent_protocol::CancelRun>)> {
+    let reserved = reserved_run(&headers)?;
     if let Some(live) = app.runs.active(&id, &run) {
         live.cancel.cancel();
-        return Ok(Code::ACCEPTED);
+        return Ok((
+            Code::ACCEPTED,
+            Json(owlagent_protocol::CancelRun { successor: None }),
+        ));
     }
     let key = id.clone();
     let prior = run.clone();
@@ -1944,16 +2103,22 @@ pub(crate) async fn cancel(
             .ok_or_else(|| fail(Code::CONFLICT))
         })
         .await?;
-    spawn(
+    let successor = spawn(
         app,
         id,
         Offer {
+            run_id: reserved,
             approval: Some((run, pending)),
             ..Offer::default()
         },
     )
     .await?;
-    Ok(Code::ACCEPTED)
+    Ok((
+        Code::ACCEPTED,
+        Json(owlagent_protocol::CancelRun {
+            successor: Some(successor),
+        }),
+    ))
 }
 pub fn native_steering(app: &Shared, id: &str, run: &str) -> bool {
     app.runs

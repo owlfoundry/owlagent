@@ -12,7 +12,7 @@ pub fn prompt(text: String) -> StartRun {
         run_model_id: None,
         mode: None,
         max_iterations: None,
-        consume_draft_revision: None,
+        ..StartRun::default()
     }
 }
 
@@ -51,6 +51,7 @@ pub async fn run(
     } else {
         client
             .create(&CreateThread {
+                workspace: None,
                 title: None,
                 project_id: project,
             })

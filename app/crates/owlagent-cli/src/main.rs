@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use std::io::IsTerminal;
 
+mod acp;
 mod auth;
 mod tui;
 mod turn;
@@ -43,6 +44,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve Agent Client Protocol over stdio using the shared daemon.
+    Acp {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        unattended: bool,
+    },
     /// Stream one turn, leaving the shared daemon running.
     #[command(visible_alias = "exec")]
     Run {
@@ -344,6 +352,16 @@ async fn run(args: Cli) -> Result<()> {
         )
         .await;
     }
+    if matches!(args.command, Some(Command::Acp { .. })) {
+        anyhow::ensure!(
+            args.thread.is_none() && args.project.is_none(),
+            "acp does not accept --thread or --project"
+        );
+        if args.remote.is_none() {
+            let target = owlagent_server::acp_scope::root_id(&install.root)?;
+            owlagent_server::acp_scope::check_recursion(Some(&target))?;
+        }
+    }
     let local = Local {
         config: install.config,
         root: install.root,
@@ -419,6 +437,12 @@ async fn dispatch(
         return tui::launch(client, thread, project, remote).await;
     };
     match command {
+        Command::Acp { agent, unattended } => {
+            owlagent_server::acp_scope::check_recursion(
+                client.status.acp_instance_root.as_deref(),
+            )?;
+            acp::serve(client, agent, unattended).await?;
+        }
         Command::Run {
             prompt,
             json,
@@ -536,6 +560,7 @@ async fn dispatch(
             serde_json::to_string(
                 &client
                     .create(&CreateThread {
+                        workspace: None,
                         title,
                         project_id: project_id.or(project)
                     })

@@ -43,10 +43,63 @@ impl Client {
     pub async fn projects(&self) -> Result<Vec<Project>> {
         read(self.endpoint(Method::GET, &["projects"])?).await
     }
+    pub async fn workspace(&self, roots: &[String]) -> Result<Vec<String>> {
+        read(
+            self.endpoint(Method::POST, &["projects", "workspace"])?
+                .json(roots),
+        )
+        .await
+    }
     pub async fn resolve_cwd(&self, cwd: &str) -> Result<Option<Project>> {
         read(
             self.endpoint(Method::POST, &["projects", "resolve-cwd"])?
                 .json(&ResolveCwd { cwd: cwd.into() }),
+        )
+        .await
+    }
+    pub async fn thread_page(
+        &self,
+        before: Option<&str>,
+        archived: bool,
+        include_archived: bool,
+        limit: usize,
+    ) -> Result<Vec<Thread>> {
+        read(
+            self.endpoint(Method::GET, &["threads"])?
+                .query(&[("before", before)])
+                .query(&[
+                    ("archived", archived),
+                    ("include_archived", include_archived),
+                ])
+                .query(&[("limit", limit)]),
+        )
+        .await
+    }
+    pub async fn upload_attachment(
+        &self,
+        id: &str,
+        data: Vec<u8>,
+    ) -> Result<owlagent_protocol::Attachment> {
+        read(
+            self.endpoint(Method::POST, &["threads", id, "attachments"])?
+                .body(data),
+        )
+        .await
+    }
+    pub async fn model_auth_status(
+        &self,
+        model: &str,
+    ) -> Result<owlagent_protocol::ModelAuthStatus> {
+        read(
+            self.endpoint(Method::GET, &["auth", "model-status"])?
+                .query(&[("model", model)]),
+        )
+        .await
+    }
+    pub async fn global_selectors(&self) -> Result<Selectors> {
+        read(
+            self.endpoint(Method::GET, &["selectors"])?
+                .query(&[("global", true)]),
         )
         .await
     }
@@ -75,6 +128,17 @@ impl Client {
     }
     pub async fn probe_agent(&self, id: &str) -> Result<AcpProbe> {
         read(self.endpoint(Method::POST, &["agents", id, "acp", "probe"])?).await
+    }
+    pub async fn setup_acp_session(
+        &self,
+        thread: &str,
+        setup: &owlagent_protocol::AcpSessionSetup,
+    ) -> Result<AcpOptions> {
+        read(
+            self.endpoint(Method::POST, &["threads", thread, "acp", "session"])?
+                .json(setup),
+        )
+        .await
     }
     pub async fn acp_options(&self, thread: &str) -> Result<AcpOptions> {
         read(self.endpoint(Method::GET, &["threads", thread, "acp", "options"])?).await
@@ -171,8 +235,47 @@ impl Client {
         )
         .await
     }
+    pub async fn patch_session_config(&self, id: &str, patch: &ConfigPatch) -> Result<Thread> {
+        read(
+            self.endpoint(Method::PATCH, &["threads", id, "config"])?
+                .query(&[("workspace_session", true)])
+                .json(patch),
+        )
+        .await
+    }
     pub async fn fork(&self, thread: &Thread) -> Result<Thread> {
-        self.fenced(thread, "fork").await
+        self.fork_request(thread, None, None, None).await
+    }
+    pub async fn fork_session(
+        &self,
+        thread: &Thread,
+        workspace: owlagent_protocol::SessionWorkspace,
+        system_prompt_append: Option<String>,
+        acp_ancestry: Option<Vec<String>>,
+    ) -> Result<Thread> {
+        self.fork_request(thread, Some(workspace), system_prompt_append, acp_ancestry)
+            .await
+    }
+    async fn fork_request(
+        &self,
+        thread: &Thread,
+        workspace: Option<owlagent_protocol::SessionWorkspace>,
+        system_prompt_append: Option<String>,
+        acp_ancestry: Option<Vec<String>>,
+    ) -> Result<Thread> {
+        read(
+            self.endpoint(Method::POST, &["threads", &thread.thread_id, "fork"])?
+                .json(&owlagent_protocol::ForkThread {
+                    head: HeadFence {
+                        expected_cut_id: thread.selected_cut_id.clone(),
+                        writer_epoch: thread.writer_epoch,
+                    },
+                    workspace,
+                    system_prompt_append,
+                    acp_ancestry,
+                }),
+        )
+        .await
     }
     pub async fn clear_context(&self, thread: &Thread) -> Result<Thread> {
         self.fenced(thread, "clear-context").await
@@ -192,6 +295,14 @@ impl Client {
             self.endpoint(Method::GET, &["threads", id, "display"])?
                 .query(&[("before", before)])
                 .query(&[("view", "conversation")]),
+        )
+        .await
+    }
+    pub async fn display_replay(&self, id: &str, before: Option<u64>) -> Result<DisplayWindow> {
+        read(
+            self.endpoint(Method::GET, &["threads", id, "display"])?
+                .query(&[("before", before)])
+                .query(&[("view", "conversation"), ("limit", "5")]),
         )
         .await
     }
@@ -234,6 +345,48 @@ impl Client {
     }
     pub async fn cancel(&self, run: &Run) -> Result<()> {
         submit(self.operation(run, "cancel")?).await
+    }
+    pub async fn cancel_owned(
+        &self,
+        run: &Run,
+        successor: &str,
+    ) -> Result<owlagent_protocol::CancelRun> {
+        read(
+            self.operation(run, "cancel")?
+                .header(owlagent_protocol::RUN_RESERVATION_HEADER, successor),
+        )
+        .await
+    }
+    pub async fn approve_owned(
+        &self,
+        run: &Run,
+        approval: &Approval,
+        successor: &str,
+    ) -> Result<Run> {
+        read(
+            self.operation(run, "approvals")?
+                .header(owlagent_protocol::RUN_RESERVATION_HEADER, successor)
+                .json(approval),
+        )
+        .await
+    }
+    pub async fn admit_owned(&self, thread: &str, input: &StartRun, run_id: &str) -> Result<Run> {
+        read(
+            self.endpoint(Method::POST, &["threads", thread, "runs"])?
+                .header(owlagent_protocol::RUN_RESERVATION_HEADER, run_id)
+                .json(input),
+        )
+        .await
+    }
+    pub async fn lookup_run(&self, thread: &str, run_id: &str) -> Result<Option<Run>> {
+        let runs: Vec<Run> = read(
+            self.endpoint(Method::GET, &["runs"])?
+                .query(&[("run_id", run_id)]),
+        )
+        .await?;
+        Ok(runs
+            .into_iter()
+            .find(|run| run.thread_id == thread && run.run_id == run_id))
     }
     pub async fn approve(&self, run: &Run, approval: &Approval) -> Result<Run> {
         read(self.operation(run, "approvals")?.json(approval)).await
@@ -407,6 +560,7 @@ impl Client {
             owlagent_protocol::SidePrompt {
                 question,
                 request_id: None,
+                acp_ancestry: None,
             },
         )
         .await

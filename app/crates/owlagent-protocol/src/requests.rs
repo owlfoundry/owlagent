@@ -8,6 +8,8 @@ pub struct ThreadConfig {
     #[serde(default)]
     pub agent_runtime: AgentRuntime,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_roots: Vec<String>,
     pub default_model_id: Option<String>,
     pub environment_profile_id: String,
     pub browser_bindings: Vec<String>,
@@ -55,6 +57,14 @@ pub struct HeadFence {
     pub writer_epoch: u64,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
+pub struct ForkThread {
+    #[serde(flatten)]
+    pub head: HeadFence,
+    pub workspace: Option<crate::SessionWorkspace>,
+    pub system_prompt_append: Option<String>,
+    pub acp_ancestry: Option<Vec<String>>,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct Lookup {
     pub thread_ids: Vec<String>,
 }
@@ -99,6 +109,7 @@ pub enum Decision {
     Deny,
     Cancel,
     Answer(Value),
+    Batch(BTreeMap<String, bool>),
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct DraftUpdate {

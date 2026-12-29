@@ -191,7 +191,7 @@ impl Install {
     }
 }
 
-fn normalize_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf> {
     match fs::canonicalize(path) {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

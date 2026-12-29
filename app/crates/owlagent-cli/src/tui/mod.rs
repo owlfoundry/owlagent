@@ -271,6 +271,7 @@ async fn run(
                     let prompt = owlagent_protocol::SidePrompt {
                         question,
                         request_id: Some(request_id.clone()),
+                        acp_ancestry: None,
                     };
                     let job = jobs.spawn(async move {
                         if let Err(error) = side_turn(&client, &id, prompt, request, &send).await {
@@ -410,6 +411,7 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         }
         Effect::New(project_id) => match client
             .create(&CreateThread {
+                workspace: None,
                 project_id,
                 title: None,
             })
@@ -421,6 +423,7 @@ async fn perform(client: Client, effect: Effect, generation: u64) -> Result<Acti
         Effect::NewConfigured(project_id, kind, id) => {
             let t = client
                 .create(&CreateThread {
+                    workspace: None,
                     project_id,
                     title: None,
                 })

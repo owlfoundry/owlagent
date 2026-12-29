@@ -145,6 +145,7 @@ pub struct SidePrompt {
     pub question: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    pub acp_ancestry: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]

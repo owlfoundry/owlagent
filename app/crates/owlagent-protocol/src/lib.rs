@@ -17,6 +17,8 @@ mod update;
 pub mod worker;
 pub use update::*;
 pub const VERSION: u32 = 1;
+/// Reserve an exact Run ID before sending a state-changing request.
+pub const RUN_RESERVATION_HEADER: &str = "x-owlagent-run-id";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RuntimeFile {
@@ -49,6 +51,8 @@ pub enum BindMode {
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct Status {
     pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_instance_root: Option<String>,
     pub protocol_version: u32,
     pub binary_version: String,
     pub bind_mode: BindMode,
@@ -80,11 +84,22 @@ pub struct Project {
     pub roots: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateThread {
     pub title: Option<String>,
     pub project_id: Option<String>,
+    pub workspace: Option<SessionWorkspace>,
+}
+
+/// A host-local workspace and its initial choices, committed with the Thread.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionWorkspace {
+    pub roots: Vec<String>,
+    pub agent_id: Option<String>,
+    pub environment_profile_id: Option<String>,
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -136,6 +151,11 @@ pub struct Run {
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
+pub struct CancelRun {
+    pub successor: Option<Run>,
+}
+
+#[derive(Default, Serialize, Deserialize, ToSchema)]
 pub struct StartRun {
     pub parts: Vec<Value>,
     pub config_patch: Option<ConfigPatch>,
@@ -143,6 +163,9 @@ pub struct StartRun {
     pub mode: Option<String>,
     pub max_iterations: Option<u32>,
     pub consume_draft_revision: Option<u64>,
+    pub workspace_roots_override: Option<Vec<String>>,
+    pub system_prompt_append: Option<String>,
+    pub acp_ancestry: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -290,7 +313,7 @@ fn config() {}
 #[utoipa::path(get, path = "/api/v1/projects", responses((status = 200, body = [Project])))]
 fn projects() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(get, path = "/api/v1/threads", params(("archived" = Option<bool>, Query), ("project_id" = Option<String>, Query), ("q" = Option<String>, Query), ("sort" = Option<String>, Query), ("before" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = [Thread])))]
+#[utoipa::path(get, path = "/api/v1/threads", params(("archived" = Option<bool>, Query), ("include_archived" = Option<bool>, Query), ("project_id" = Option<String>, Query), ("q" = Option<String>, Query), ("sort" = Option<String>, Query), ("before" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = [Thread])))]
 fn threads() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(post, path = "/api/v1/threads", request_body = CreateThread, responses((status = 201, body = Thread)))]
@@ -299,10 +322,10 @@ fn create() {}
 #[utoipa::path(get, path = "/api/v1/threads/{id}", params(("id" = String, Path)), responses((status = 200, body = Thread), (status = 404)))]
 fn thread() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(get, path = "/api/v1/runs", params(("active" = Option<bool>, Query)), responses((status = 200, body = [Run])))]
+#[utoipa::path(get, path = "/api/v1/runs", params(("active" = Option<bool>, Query), ("run_id" = Option<String>, Query)), responses((status = 200, body = [Run])))]
 fn runs() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(post, path = "/api/v1/threads/{id}/runs", params(("id" = String, Path)), request_body = StartRun, responses((status = 202, body = Run), (status = 409), (status = 422)))]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/runs", params(("id" = String, Path), ("x-owlagent-run-id" = Option<String>, Header)), request_body = StartRun, responses((status = 202, body = Run), (status = 409), (status = 422)))]
 fn start() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
@@ -333,7 +356,7 @@ fn remove_source() {}
 #[utoipa::path(
     get,
     path = "/api/v1/selectors",
-    params(("project_id" = Option<String>, Query)),
+    params(("project_id" = Option<String>, Query), ("global" = Option<bool>, Query)),
     responses((status = 200, body = Selectors), (status = 404))
 )]
 fn selectors() {}
@@ -342,9 +365,17 @@ fn selectors() {}
     post,
     path = "/api/v1/projects/resolve-cwd",
     request_body = ResolveCwd,
-    responses((status = 200, body = Option<Project>), (status = 409))
+    responses((status = 200, body = Option<Project>), (status = 409), (status = 422))
 )]
 fn resolve_cwd() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/projects/workspace", request_body = [String],
+    responses((status = 200, body = [String]), (status = 422)))]
+fn workspace() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(get, path = "/api/v1/auth/model-status", params(("model" = String, Query)),
+    responses((status = 200, body = ModelAuthStatus)))]
+fn model_auth_status() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
@@ -374,7 +405,7 @@ fn metadata() {}
 #[utoipa::path(
     patch,
     path = "/api/v1/threads/{id}/config",
-    params(("id" = String, Path)),
+    params(("id" = String, Path), ("workspace_session" = Option<bool>, Query)),
     request_body = ConfigPatch,
     responses((status = 200, body = Thread), (status = 409))
 )]
@@ -384,8 +415,8 @@ fn configure() {}
     post,
     path = "/api/v1/threads/{id}/fork",
     params(("id" = String, Path)),
-    request_body = HeadFence,
-    responses((status = 201, body = Thread), (status = 409))
+    request_body = ForkThread,
+    responses((status = 201, body = Thread), (status = 404), (status = 409), (status = 422), (status = 502))
 )]
 fn fork() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
@@ -443,15 +474,15 @@ fn steer() {}
 #[utoipa::path(
     post,
     path = "/api/v1/threads/{id}/runs/{run_id}/cancel",
-    params(("id" = String, Path), ("run_id" = String, Path)),
-    responses((status = 202), (status = 409))
+    params(("id" = String, Path), ("run_id" = String, Path), ("x-owlagent-run-id" = Option<String>, Header)),
+    responses((status = 202, body = CancelRun), (status = 409))
 )]
 fn cancel_run() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(
     post,
     path = "/api/v1/threads/{id}/runs/{run_id}/approvals",
-    params(("id" = String, Path), ("run_id" = String, Path)),
+    params(("id" = String, Path), ("run_id" = String, Path), ("x-owlagent-run-id" = Option<String>, Header)),
     request_body = Approval,
     responses((status = 200, body = Run), (status = 409))
 )]
@@ -734,6 +765,10 @@ fn acp_options() {}
     responses((status = 200, body = AcpOptions), (status = 404), (status = 409), (status = 422), (status = 502)))]
 fn update_acp_options() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
+#[utoipa::path(post, path = "/api/v1/threads/{id}/acp/session", params(("id" = String, Path)), request_body = AcpSessionSetup,
+    responses((status = 200, body = AcpOptions), (status = 404), (status = 409), (status = 422), (status = 502)))]
+fn setup_acp_session() {}
+#[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(get, path = "/api/v1/mcp", params(("project_id" = Option<String>, Query)),
     responses((status = 200, body = [McpServer]), (status = 404)))]
 fn mcp_servers() {}
@@ -909,6 +944,8 @@ fn side_delete() {}
         remove_source,
         selectors,
         resolve_cwd,
+        workspace,
+        model_auth_status,
         lookup,
         remove_thread,
         metadata,
@@ -959,6 +996,7 @@ fn side_delete() {}
         acp_probe,
         acp_options,
         update_acp_options,
+        setup_acp_session,
         mcp_servers,
         project_mcp_servers,
         probe_mcp,

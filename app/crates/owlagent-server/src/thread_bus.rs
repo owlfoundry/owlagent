@@ -129,6 +129,7 @@ impl ThreadBus {
         let (created, message) = threads::create_root(
             app,
             CreateThread {
+                workspace: None,
                 title,
                 project_id: None,
             },
@@ -309,7 +310,8 @@ impl ThreadBus {
             if !explicit
                 && !thread.auto_followup
                 && next_goal.is_none()
-                && messages.iter().all(|m| m.kind == "lifecycle")
+                && (!thread.config.workspace_roots.is_empty()
+                    || messages.iter().all(|m| m.kind == "lifecycle"))
             {
                 return Ok(queued);
             }

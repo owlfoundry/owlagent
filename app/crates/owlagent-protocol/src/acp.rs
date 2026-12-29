@@ -58,3 +58,15 @@ pub struct AcpOptionsUpdate {
     pub expected_config_version: u64,
     pub options: BTreeMap<String, AcpOptionValue>,
 }
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcpSessionSetup {
+    pub expected_config_version: u64,
+    pub config_patch: Option<crate::ConfigPatch>,
+    pub workspace_roots: Vec<String>,
+    pub system_prompt_append: Option<String>,
+    pub acp_ancestry: Option<Vec<String>>,
+    #[serde(default)]
+    pub options: BTreeMap<String, AcpOptionValue>,
+}

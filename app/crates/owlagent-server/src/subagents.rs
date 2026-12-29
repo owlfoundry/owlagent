@@ -636,9 +636,13 @@ impl SubagentOperator for Operator {
             }
             let target = (info.receipt.thread.as_str().into(), run);
             Ok(
-                if runs::cancel(State(self.app.clone()), Path(target))
-                    .await
-                    .is_ok()
+                if runs::cancel(
+                    State(self.app.clone()),
+                    Path(target),
+                    axum::http::HeaderMap::new(),
+                )
+                .await
+                .is_ok()
                 {
                     CancelAck::Requested
                 } else {

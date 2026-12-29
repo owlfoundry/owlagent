@@ -2,6 +2,7 @@
 mod acp;
 mod acp_approval;
 mod acp_bridge;
+pub mod acp_scope;
 mod acp_side_fork;
 mod browser;
 mod checkpoint;
@@ -261,6 +262,7 @@ fn discovery(
 ) -> Result<(Status, RuntimeFile)> {
     let status = Status {
         instance_id: format!("inst_{}", Uuid::new_v4().simple()),
+        acp_instance_root: None,
         protocol_version: VERSION,
         binary_version: env!("CARGO_PKG_VERSION").into(),
         bind_mode: if child {

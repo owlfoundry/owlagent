@@ -2,6 +2,8 @@
 
 All surfaces attach through the [application protocol](04-http-ws-and-multi-surface-sync.md). Multiple clients can observe the same Thread, submit steering and compete for a revision-fenced approval. The TUI never subscribes to shared draft state. The approval dock displays ACP permission labels and Native question choices. A blocking Native question uses a separate answer editor, preserving the unsent prompt. The embedded WebUI removes the login fragment immediately and exchanges its key for an HTTP-only session. Cache hashed assets immutably; revalidate the HTML shell.
 
+Editors and other ACP clients attach through [inbound ACP](08-inbound-acp.md).
+
 ## Terminal attachment
 
 `owlagent` opens an alternate screen when both stdin and stdout are terminals. `--project` selects a Project, `--thread` attaches to a Thread and `--remote` selects a server origin. Local startup resolves the current directory when neither selector is supplied. Without a terminal, the bare command prints help.

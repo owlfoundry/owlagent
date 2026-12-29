@@ -507,6 +507,7 @@ async fn cancelling_side_releases_the_slot_before_a_replacement_request() {
             owlagent_protocol::SidePrompt {
                 question: "hold this side turn".into(),
                 request_id: Some(original_id.clone()),
+                acp_ancestry: None,
             },
         )
         .await
@@ -528,6 +529,7 @@ async fn cancelling_side_releases_the_slot_before_a_replacement_request() {
             owlagent_protocol::SidePrompt {
                 question: "a POST arriving after its own cancellation".into(),
                 request_id: Some(unrelated_id),
+                acp_ancestry: None,
             }
         )
         .await

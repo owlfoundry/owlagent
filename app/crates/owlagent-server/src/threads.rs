@@ -54,7 +54,7 @@ pub(crate) const SELECT: &str = "SELECT thread_id, title, project_id, metadata_v
            AND coalesce(json_extract(r.safe_failure_json,'$.code'), '') NOT IN ('configuration', 'invalid_configuration')
            THEN r.run_id END FROM runs r WHERE r.thread_id=threads.thread_id ORDER BY r.rowid DESC LIMIT 1),
     (SELECT r.goal_json FROM runs r WHERE r.thread_id=threads.thread_id
-        AND r.history_revision=threads.history_revision ORDER BY r.rowid DESC LIMIT 1)
+        AND r.history_revision=threads.history_revision ORDER BY r.rowid DESC LIMIT 1), mounts_json
     FROM threads JOIN
     thread_configs USING(thread_id)";
 pub(crate) fn json_field<T: DeserializeOwned>(
@@ -99,6 +99,7 @@ pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
             browser_bindings: json_field(r, 13, "[]")?,
             mcp_servers: json_field(r, 18, "null")?,
             acp_options: json_field(r, 19, "{}")?,
+            workspace_roots: json_field(r, 27, "[]")?,
         },
         touched_at: r.get(14)?,
         latest_input_excerpt: r.get(15)?,
@@ -164,6 +165,28 @@ fn idle_tree(db: &Connection, id: &str) -> Result<()> {
     require(!active, Code::CONFLICT)
 }
 
+pub(crate) fn copy_workspace(
+    tx: &Transaction,
+    source: &str,
+    dest: &str,
+    roots: &[String],
+) -> Result<()> {
+    let time = now()?;
+    tx.execute(
+        "INSERT INTO threads(thread_id,lineage_id,kind,title,auto_followup,created_at,updated_at,activity_at,touched_at)
+         SELECT ?1,?2,'root',title,0,?3,?3,?3,?3 FROM threads WHERE thread_id=?4",
+        params![dest, new_id("lineage"), time, source],
+    )?;
+    tx.execute(
+        "INSERT INTO thread_configs(thread_id,project_id,agent_runtime,agent_id,default_model_id,environment_profile_id,
+         working_directory_mode,mounts_json,mcp_servers_json,acp_options_json,browser_bindings_json)
+         SELECT ?1,project_id,agent_runtime,agent_id,default_model_id,environment_profile_id,working_directory_mode,?2,
+         mcp_servers_json,acp_options_json,browser_bindings_json FROM thread_configs WHERE thread_id=?3",
+        params![dest, serde_json::to_string(roots)?, source],
+    )?;
+    Ok(())
+}
+
 pub fn fenced(c: &Connection, id: &str, f: &HeadFence) -> Result<Thread> {
     let t = find(c, id)?;
     idle(c, id)?;
@@ -178,6 +201,8 @@ struct Filter {
     project_id: Option<String>,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    include_archived: bool,
     q: Option<String>,
     sort: Option<String>,
     before: Option<String>,
@@ -197,7 +222,7 @@ async fn list(
         app.db
             .read(move |db| {
                 let mut query = db.prepare(&format!(
-                    "{SELECT} WHERE kind='root' AND archived=?1 AND (?2 IS NULL OR
+                    "{SELECT} WHERE kind='root' AND (archived=?1 OR ?6) AND (?2 IS NULL OR
                      project_id=?2) AND (?3 IS NULL OR instr(lower(coalesce(title, '')||'
                      '||coalesce(latest_input_excerpt, '')), lower(?3))>0) AND (?4 IS NULL OR
                      ({order}, thread_id)<(SELECT {order}, thread_id FROM threads WHERE
@@ -210,7 +235,8 @@ async fn list(
                             filter.project_id,
                             filter.q,
                             filter.before,
-                            filter.limit.unwrap_or(100).clamp(1, 200)
+                            filter.limit.unwrap_or(100).clamp(1, 200),
+                            filter.include_archived
                         ],
                         row,
                     )?
@@ -255,6 +281,10 @@ pub(crate) struct Spawn {
     pub task: Option<String>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "commit configuration and root metadata in one transaction"
+)]
 pub(crate) async fn create_root(
     app: &Shared,
     input: CreateThread,
@@ -273,7 +303,13 @@ pub(crate) async fn create_root(
                 )?;
                 Some(owner.project_id.ok_or_else(|| fail(Code::CONFLICT))?)
             } else {
-                input.project_id.or_else(|| cfg.defaults.project.clone())
+                input.project_id.or_else(|| {
+                    input
+                        .workspace
+                        .is_none()
+                        .then(|| cfg.defaults.project.clone())
+                        .flatten()
+                })
             };
             let project = project_id
                 .as_ref()
@@ -286,6 +322,7 @@ pub(crate) async fn create_root(
             let agent = spawn
                 .as_ref()
                 .and_then(|spawn| spawn.agent.as_ref())
+                .or_else(|| input.workspace.as_ref().and_then(|s| s.agent_id.as_ref()))
                 .or_else(|| project.and_then(|p| p.agent.as_ref()))
                 .unwrap_or(&cfg.defaults.agent);
             let runtime = runtime_name(
@@ -294,16 +331,36 @@ pub(crate) async fn create_root(
                     .ok_or_else(|| fail(Code::UNPROCESSABLE_ENTITY))?
                     .runtime(),
             );
-            let model = project.and_then(|p| p.model.clone());
-            let environment = project
-                .and_then(|p| p.environment_profile.as_ref())
+            let model = input
+                .workspace
+                .as_ref()
+                .and_then(|s| s.model_id.clone())
+                .or_else(|| project.and_then(|p| p.model.clone()));
+            let environment = input
+                .workspace
+                .as_ref()
+                .and_then(|s| s.environment_profile_id.as_ref())
+                .or_else(|| project.and_then(|p| p.environment_profile.as_ref()))
                 .unwrap_or(&cfg.defaults.environment_profile);
+            let roots = if let Some(workspace) = &input.workspace {
+                crate::acp_scope::environment(runtime == "acp", environment)?;
+                require(
+                    workspace
+                        .model_id
+                        .as_ref()
+                        .is_none_or(|model| runtime == "native" && cfg.route(model).is_ok()),
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
+                crate::acp_scope::workspace(workspace.roots.clone())?
+            } else {
+                Vec::new()
+            };
             let id = new_id("thread");
             let owner = spawn.as_ref().filter(|s| s.worker).map(|s| &s.source);
             tx.execute(
                 "INSERT INTO threads(thread_id, lineage_id, kind, title, created_at,
-             updated_at, activity_at, touched_at, role, coordinator_thread_id)
-             VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4, ?5, ?6)",
+             updated_at, activity_at, touched_at, role, coordinator_thread_id, auto_followup)
+             VALUES(?1, ?2, 'root', ?3, ?4, ?4, ?4, ?4, ?5, ?6, ?7)",
                 params![
                     id,
                     new_id("lineage"),
@@ -314,13 +371,22 @@ pub(crate) async fn create_root(
                     } else {
                         "ordinary"
                     },
-                    owner.map(|s| &s.thread)
+                    owner.map(|s| &s.thread),
+                    roots.is_empty()
                 ],
             )?;
             tx.execute(
                 "INSERT INTO thread_configs(thread_id, project_id, agent_runtime, agent_id,
-             environment_profile_id, default_model_id) VALUES(?, ?, ?, ?, ?, ?)",
-                params![id, project_id, runtime, agent, environment, model],
+             environment_profile_id, default_model_id, mounts_json) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    id,
+                    project_id,
+                    runtime,
+                    agent,
+                    environment,
+                    model,
+                    serde_json::to_string(&roots)?
+                ],
             )?;
             // An independent chat's first prompt has neutral attribution.
             let message = spawn
@@ -476,6 +542,12 @@ pub fn preview_config(
             || crate::acp::local_profile(&config.environment_profile_id),
         Code::UNPROCESSABLE_ENTITY,
     )?;
+    if !config.workspace_roots.is_empty() {
+        crate::acp_scope::environment(
+            config.agent_runtime == AgentRuntime::Acp,
+            &config.environment_profile_id,
+        )?;
+    }
     Ok(config)
 }
 
@@ -517,9 +589,39 @@ pub fn patch_config(tx: &Transaction, id: &str, expected: u64, next: &ThreadConf
     )?;
     require(n == 1, Code::CONFLICT)
 }
+#[derive(Deserialize)]
+struct ConfigScope {
+    #[serde(default)]
+    workspace_session: bool,
+}
+
+/// A pre-prompt peer association is not conversation history. Rebind only if
+/// no work has been dispatched and no inherited or current history exists.
+pub(crate) fn workspace_rebind(
+    db: &Connection,
+    previous: &Thread,
+    next: &ThreadConfig,
+) -> Result<bool> {
+    let changed = previous.config.agent_runtime != next.agent_runtime
+        || (next.agent_runtime == AgentRuntime::Acp && previous.config.agent_id != next.agent_id);
+    if changed {
+        let retained: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND history_revision=?2 AND dispatched=1)
+             OR (?2>0 AND EXISTS(SELECT 1 FROM acp_sessions WHERE thread_id=?1))",
+            params![previous.thread_id, previous.history_revision], |r| r.get(0),
+        )?;
+        require(
+            previous.selected_cut_id.is_none() && !retained,
+            Code::CONFLICT,
+        )?;
+    }
+    Ok(changed)
+}
+
 async fn config(
     State(app): State<Shared>,
     Path(id): Path<String>,
+    Query(scope): Query<ConfigScope>,
     Json(m): Json<ConfigPatch>,
 ) -> ApiResult<Json<Thread>> {
     let _guard = app.acp.lock(&id).await;
@@ -530,11 +632,30 @@ async fn config(
         .write(move |tx| {
             let thread = find(tx, &id)?;
             let next = preview_config(&snapshot.resolved.root, &thread, &m)?;
-            crate::acp::preserve_association(tx, &root, &snapshot, &thread, &next)?;
+            if scope.workspace_session {
+                idle(tx, &id)?;
+                require(
+                    thread.role == ThreadRole::Ordinary && !thread.archived,
+                    Code::NOT_FOUND,
+                )?;
+                require(
+                    next.agent_runtime == AgentRuntime::Native,
+                    Code::UNPROCESSABLE_ENTITY,
+                )?;
+                crate::acp_scope::environment(false, &next.environment_profile_id)?;
+                if workspace_rebind(tx, &thread, &next)? {
+                    tx.execute("DELETE FROM acp_sessions WHERE thread_id=?", [&id])?;
+                }
+            } else {
+                crate::acp::preserve_association(tx, &root, &snapshot, &thread, &next)?;
+            }
             patch_config(tx, &id, m.expected_config_version, &next)?;
             find(tx, &id)
         })
         .await?;
+    if scope.workspace_session {
+        app.acp.invalidate(&t.thread_id).await;
+    }
     app.hub.invalidate("thread", &t.thread_id);
     Ok(Json(t))
 }

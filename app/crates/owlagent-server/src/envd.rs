@@ -124,10 +124,17 @@ impl LocalEnvdManager {
         db: Db,
         config: &crate::config::Config,
         t: &Thread,
+        workspace_roots: Option<&[String]>,
     ) -> Result<Option<MountCatalog>> {
         let profile = t.config.environment_profile_id.as_str();
         let root = &config.resolved.root;
         if matches!(profile, "local" | "default") {
+            if let Some(roots) = workspace_roots.or_else(|| {
+                (!t.config.workspace_roots.is_empty())
+                    .then_some(t.config.workspace_roots.as_slice())
+            }) {
+                return self.direct_mounts(profile, roots);
+            }
             let roots = match &t.project_id {
                 Some(id) => config
                     .projects
