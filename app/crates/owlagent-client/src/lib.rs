@@ -6,7 +6,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
@@ -209,6 +208,11 @@ impl Local {
     }
 
     fn spawn(&self) -> Result<()> {
+        #[cfg(not(windows))]
+        use std::process::{Command, Stdio};
+        #[cfg(windows)]
+        use windows_spawn::{Command, CreationFlags, SpawnOptions, Stdio};
+
         let mut command = Command::new(&self.executable);
         command
             .args(["server", "--daemon-child", "--config"])
@@ -223,13 +227,18 @@ impl Local {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000 | 0x0000_0008 | 0x0000_0200);
+            // Limit inheritance to the three NUL handles. Redirecting stdio alone
+            // lets the daemon keep the CLI's original pipe writers open past exit.
+            let flags = CreationFlags::NO_WINDOW | CreationFlags::NEW_PROCESS_GROUP;
+            command.spawn_with(SpawnOptions::new().creation_flags(flags))?;
         }
-        let mut child = command.spawn()?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+        #[cfg(not(windows))]
+        {
+            let mut child = command.spawn()?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
         Ok(())
     }
 

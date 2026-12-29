@@ -8,12 +8,34 @@ use reqwest::Client;
 use serde_json::json;
 use std::{
     fs,
-    path::Path,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
     time::Duration,
 };
+use tokio::{process::Command, runtime::Builder, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
+
 const BIN: &str = env!("CARGO_BIN_EXE_owlagent");
+const CLI_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn cli_test<F: Future<Output = ()> + Send + 'static>(case: impl FnOnce(PathBuf) -> F) {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let result = runtime.block_on(async {
+        let result = tokio::spawn(case(tmp.path().to_owned())).await;
+        if result.is_err() && tmp.path().join("data/runtime.json").exists() {
+            // A failed EOF assertion can leave a healthy detached daemon behind.
+            let mut stop = cli(tmp.path(), &["daemon", "stop"]);
+            let _ = timeout(CLI_TIMEOUT, stop.status()).await;
+        }
+        result
+    });
+    // Windows pipe reads use blocking threads. A leaked writer must not make
+    // runtime teardown wait forever after the command deadline expires.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result.unwrap();
+}
+
 fn cli(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(BIN);
     c.env_remove("OWLAGENT_API_KEY")
@@ -22,13 +44,21 @@ fn cli(dir: &Path, args: &[&str]) -> Command {
         .arg("--config")
         .arg(dir.join("owlagent.yaml"))
         .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
     c
 }
 
-fn run(dir: &Path, args: &[&str]) -> Vec<u8> {
-    let out = cli(dir, args).output().unwrap();
+async fn output(dir: &Path, args: &[&str]) -> Output {
+    // Command::output captures both pipes. Require EOF while the daemon is live.
+    timeout(CLI_TIMEOUT, cli(dir, args).output())
+        .await
+        .unwrap_or_else(|_| panic!("{args:?} timed out waiting for exit or pipe EOF"))
+        .unwrap()
+}
+
+async fn run(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let out = output(dir, args).await;
     assert!(
         out.status.success(),
         "{}",
@@ -39,47 +69,42 @@ fn run(dir: &Path, args: &[&str]) -> Vec<u8> {
 
 #[test]
 fn eight_clients_share_one_instance_and_restart_keeps_threads() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let children: Vec<_> = (0..8)
-        .map(|_| cli(dir, &["daemon", "status"]).spawn().unwrap())
-        .collect();
-    let statuses: Vec<Status> = children
-        .into_iter()
-        .map(|child| {
-            let out = child.wait_with_output().unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice(&out.stdout).unwrap()
-        })
-        .collect();
-    let file: RuntimeFile =
-        serde_json::from_slice(&fs::read(dir.join("data/runtime.json")).unwrap()).unwrap();
-    assert!(statuses.iter().all(|s| s.instance_id == file.instance_id));
-    let thread: Thread =
-        serde_json::from_slice(&run(dir, &["threads", "create", "--title", "a title"])).unwrap();
-    let next: Status = serde_json::from_slice(&run(dir, &["daemon", "restart"])).unwrap();
-    assert_ne!(next.instance_id, file.instance_id);
-    let saved: Vec<Thread> = serde_json::from_slice(&run(dir, &["threads", "list"])).unwrap();
-    run(dir, &["daemon", "stop"]);
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].thread_id, thread.thread_id);
-    assert_eq!(saved[0].title.as_deref(), Some("a title"));
-    assert!(!dir.join("data/runtime.json").exists());
-    assert!(dir.join("data/daemon.lock").exists());
+    cli_test(async |dir| {
+        let mut clients = JoinSet::new();
+        for _ in 0..8 {
+            let dir = dir.clone();
+            clients.spawn(async move {
+                serde_json::from_slice::<Status>(&run(&dir, &["daemon", "status"]).await).unwrap()
+            });
+        }
+        let statuses = clients.join_all().await;
+        let file: RuntimeFile =
+            serde_json::from_slice(&fs::read(dir.join("data/runtime.json")).unwrap()).unwrap();
+        assert!(statuses.iter().all(|s| s.instance_id == file.instance_id));
+        let thread: Thread =
+            serde_json::from_slice(&run(&dir, &["threads", "create", "--title", "a title"]).await)
+                .unwrap();
+        let next: Status =
+            serde_json::from_slice(&run(&dir, &["daemon", "restart"]).await).unwrap();
+        assert_ne!(next.instance_id, file.instance_id);
+        let saved: Vec<Thread> =
+            serde_json::from_slice(&run(&dir, &["threads", "list"]).await).unwrap();
+        run(&dir, &["daemon", "stop"]).await;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].thread_id, thread.thread_id);
+        assert_eq!(saved[0].title.as_deref(), Some("a title"));
+        assert!(!dir.join("data/runtime.json").exists());
+        assert!(dir.join("data/daemon.lock").exists());
+    });
 }
 
 #[test]
 fn wildcard_needs_explicit_secret() {
-    let tmp = tempfile::tempdir().unwrap();
-    let out = cli(tmp.path(), &["server", "--host", "0.0.0.0", "--port", "0"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("API key"));
+    cli_test(async |dir| {
+        let out = output(&dir, &["server", "--host", "0.0.0.0", "--port", "0"]).await;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("API key"));
+    });
 }
 
 async fn start(dir: &Path) -> (RuntimeFile, tokio::task::JoinHandle<anyhow::Result<()>>) {
