@@ -17,11 +17,22 @@ pub struct Local {
     pub key_file: Option<PathBuf>,
 }
 
+mod api;
+mod realtime;
+pub use realtime::RealtimeSession;
+
+#[derive(Clone)]
 pub struct Client {
     http: Http,
+    target: tokio::sync::watch::Sender<Endpoint>,
+    runtime: Option<PathBuf>,
+    /// Status sampled at attachment, also the identity fence for shutdown.
+    pub status: Status,
+}
+#[derive(Clone)]
+struct Endpoint {
     url: String,
     key: String,
-    pub status: Status,
 }
 
 fn http() -> Result<Http> {
@@ -29,12 +40,16 @@ fn http() -> Result<Http> {
         .no_proxy()
         .redirect(Policy::none())
         .http1_only()
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(30))
         .build()?)
 }
 
 fn request(http: &Http, url: &str, key: &str, method: Method, path: &str) -> RequestBuilder {
     let req = http.request(method, format!("{url}/api/v1/{path}"));
+    authorize(req, url, key)
+}
+
+fn authorize(req: RequestBuilder, url: &str, key: &str) -> RequestBuilder {
     if key.is_empty() {
         req.header("Origin", url).header("X-OwlAgent-Csrf", "1")
     } else {
@@ -77,6 +92,7 @@ impl Client {
     async fn connect(url: String, key: String) -> Result<Self> {
         let http = http()?;
         let status = request(&http, &url, &key, Method::GET, "status")
+            .timeout(Duration::from_secs(2))
             .send()
             .await?
             .error_for_status()?
@@ -84,14 +100,15 @@ impl Client {
             .await?;
         Ok(Self {
             http,
-            url,
-            key,
+            target: tokio::sync::watch::Sender::new(Endpoint { url, key }),
+            runtime: None,
             status,
         })
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        request(&self.http, &self.url, &self.key, method, path)
+        let target = self.target.borrow();
+        request(&self.http, &target.url, &target.key, method, path)
     }
 
     /// # Errors
@@ -110,13 +127,24 @@ impl Client {
     /// # Errors
     /// Returns the transport or response error.
     pub async fn threads(&self) -> Result<Vec<Thread>> {
-        Ok(self
-            .request(Method::GET, "threads")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let mut threads = Vec::<Thread>::new();
+        loop {
+            let before = threads.last().map(|t| t.thread_id.as_str());
+            let page: Vec<Thread> = self
+                .request(Method::GET, "threads")
+                .query(&[("before", before)])
+                .query(&[("limit", 200)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let last = page.len() < 200;
+            threads.extend(page);
+            if last {
+                return Ok(threads);
+            }
+        }
     }
 
     /// # Errors
@@ -180,12 +208,12 @@ async fn lock(file: &Path, until: Instant) -> Result<Flight> {
     }
 }
 
-impl Local {
-    async fn probe(&self) -> Result<Option<Client>> {
-        let Some(file) = discovery(&self.root.join("runtime.json"))? else {
+impl Client {
+    async fn probe(path: &Path) -> Result<Option<Self>> {
+        let Some(file) = discovery(path)? else {
             return Ok(None);
         };
-        let client = match Client::connect(file.url, file.api_key).await {
+        let mut client = match Self::connect(file.url, file.api_key).await {
             Ok(c) => c,
             Err(e)
                 if e.downcast_ref::<reqwest::Error>()
@@ -204,7 +232,13 @@ impl Local {
                 && client.status.binary_version == file.binary_version,
             "inconsistent discovery response"
         );
+        client.runtime = Some(path.to_owned());
         Ok(Some(client))
+    }
+}
+impl Local {
+    async fn probe(&self) -> Result<Option<Client>> {
+        Client::probe(&self.root.join("runtime.json")).await
     }
 
     fn spawn(&self) -> Result<()> {

@@ -4,7 +4,9 @@ use serde_json::Value;
 use utoipa::{OpenApi, ToSchema};
 
 mod requests;
+mod responses;
 pub use requests::*;
+pub use responses::*;
 pub mod worker;
 pub const VERSION: u32 = 1;
 
@@ -260,7 +262,7 @@ fn create() {}
 #[utoipa::path(get, path = "/api/v1/threads/{id}", params(("id" = String, Path)), responses((status = 200, body = Thread), (status = 404)))]
 fn thread() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
-#[utoipa::path(get, path = "/api/v1/runs", responses((status = 200, body = [Run])))]
+#[utoipa::path(get, path = "/api/v1/runs", params(("active" = Option<bool>, Query)), responses((status = 200, body = [Run])))]
 fn runs() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]
 #[utoipa::path(post, path = "/api/v1/threads/{id}/runs", params(("id" = String, Path)), request_body = StartRun, responses((status = 202, body = Run), (status = 409), (status = 422)))]
@@ -294,7 +296,7 @@ fn remove_source() {}
 #[utoipa::path(
     get,
     path = "/api/v1/selectors",
-    responses((status = 200, body = Value))
+    responses((status = 200, body = Selectors))
 )]
 fn selectors() {}
 #[expect(dead_code, reason = "OpenAPI operation declaration")]

@@ -13,19 +13,26 @@ use axum::{
 };
 use owlagent::{
     HistoryScope, RunEvent, RunId,
+    harness::run::RunObservation,
     stream_protocol::{
         AguiObserver,
         correlation::CallAssociation,
         display::{
-            DisplayFold, DisplayIdentity, FrameCorrelation, FramePosition, SealedDisplayPage,
+            DisplayFold, DisplayIdentity, FIELD_CHARS, FrameCorrelation, FramePosition,
+            SealedDisplayPage,
         },
-        wire::Event,
+        wire::{BaseEvent, Event, TextMessageRole},
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path as FsPath};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path as FsPath,
+    sync::{Arc, Mutex},
+};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
@@ -33,7 +40,12 @@ pub fn routes() -> Router<Shared> {
         .route("/threads/{id}/display/pages/{digest}", get(page))
 }
 type Calls = BTreeMap<String, (CallAssociation, String)>;
+// The SDK exposes a receipt, not its text. The synchronous admission guard
+// stages each accepted input until its ordered observation is drained.
+pub type SteeringText = Arc<Mutex<BTreeMap<u64, String>>>;
 pub struct Projection {
+    initial: Option<String>,
+    pub steering: SteeringText,
     observer: AguiObserver,
     fold: DisplayFold,
     thread: String,
@@ -48,6 +60,7 @@ impl Projection {
         scope: &HistoryScope,
         run: &RunId,
         prior: Option<String>,
+        initial: Option<String>,
     ) -> Result<Self> {
         let calls: Calls = if let Some(prior) = prior {
             app.db
@@ -76,6 +89,8 @@ impl Projection {
             retention_version: "1".into(),
         });
         Ok(Self {
+            initial,
+            steering: SteeringText::default(),
             thread: scope.thread_id.as_str().into(),
             run: run.as_str().into(),
             observer,
@@ -95,11 +110,31 @@ impl Projection {
         self.observer.finish()?;
         Ok(())
     }
+    fn user_input(&mut self, event: &RunEvent<String>) -> Option<String> {
+        match event {
+            RunEvent::Observation {
+                observation: RunObservation::RunStarted,
+                ..
+            } => self.initial.take(),
+            RunEvent::Observation {
+                observation: RunObservation::SteeringAccepted(receipt),
+                ..
+            } => self.steering.lock().unwrap().remove(&receipt.position),
+            _ => None,
+        }
+    }
     pub async fn observe(&mut self, app: &Shared, event: &mut RunEvent<String>) -> Result<()> {
-        let batch = self.observer.observe(event)?;
+        let mut batch = self.observer.observe(event)?;
+        if let Some(text) = self.user_input(event) {
+            append_user(&mut batch.durable, &self.run, &text, self.position);
+        }
         let from = self.position;
         let mut updates = vec![];
-        for event in batch.durable {
+        for mut event in batch.durable {
+            // Make AG-UI's implicit assistant role explicit for wire consumers.
+            if let Event::TextMessageStart { role, .. } = &mut event {
+                role.get_or_insert(TextMessageRole::Assistant);
+            }
             let mut correlation = FrameCorrelation::default();
             match &event {
                 Event::ToolCallStart {
@@ -255,6 +290,40 @@ impl Projection {
         Ok(())
     }
 }
+// The SDK omits oversized inline fields. Keep consecutive, individually valid
+// AG-UI messages rather than losing the entire prompt above the field limit.
+fn append_user(events: &mut Vec<Event>, run: &str, text: &str, position: u64) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest
+            .char_indices()
+            .nth(FIELD_CHARS)
+            .map_or(rest.len(), |(i, _)| i);
+        let (part, suffix) = rest.split_at(end);
+        rest = suffix;
+        let message_id = format!("user:{run}:{position}:{}", events.len());
+        events.extend([
+            Event::TextMessageStart {
+                header: BaseEvent::default(),
+                subagent_run_id: None,
+                message_id: message_id.clone(),
+                role: Some(TextMessageRole::User),
+                name: None,
+            },
+            Event::TextMessageContent {
+                header: BaseEvent::default(),
+                subagent_run_id: None,
+                message_id: message_id.clone(),
+                delta: part.to_owned(),
+            },
+            Event::TextMessageEnd {
+                header: BaseEvent::default(),
+                subagent_run_id: None,
+                message_id,
+            },
+        ]);
+    }
+}
 fn frame(run: &str, pos: u64, event: &Value, patch: &Value) -> Value {
     json!({"op":"focus.frame","run_id":run,"position":{"durable":pos},"event":event,"patch":patch,"watermark":pos})
 }
@@ -348,10 +417,39 @@ async fn window(
                     }
                     list.push(h);
                 }
-                Ok(json!({"runs":list,"before":before}))
+                let context_percent =
+                    if w.view.as_deref() == Some("conversation") && w.before.is_none() {
+                        context_percent(db, &root, &id)?
+                    } else {
+                        None
+                    };
+                Ok(json!({"runs":list,"before":before, "context_percent":context_percent}))
             })
             .await?,
     ))
+}
+// Total run usage double-counts repeated context. Use only the last primary request.
+fn context_percent(db: &Connection, root: &FsPath, id: &str) -> Result<Option<u64>> {
+    let digest: Option<String> = db.query_row(
+        "SELECT selected_checkpoint_digest FROM threads WHERE thread_id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    let Some(digest) = digest else {
+        return Ok(None);
+    };
+    let cut = crate::checkpoint::load(root, &digest)?;
+    let limit = cut.state().model_profile.capabilities.context_limit;
+    let input = cut
+        .usage_snapshot()
+        .records
+        .iter()
+        .rev()
+        .find(|r| r.source == owlagent::core::ModelUsageSource::Primary)
+        .and_then(|r| r.usage.counts.input_tokens);
+    Ok(input
+        .zip(limit)
+        .and_then(|(tokens, window)| tokens.saturating_mul(100).checked_div(window)))
 }
 fn write_pages(root: &FsPath, pages: &[std::sync::Arc<SealedDisplayPage>]) -> Result<()> {
     let base = root.join("cas/display_pages");
@@ -444,4 +542,24 @@ fn sealed_pages_round_trip_by_sdk_digest_and_reject_corruption() -> Result<()> {
     )?;
     assert!(read_page(root.path(), digest).is_err());
     Ok(())
+}
+
+#[test]
+fn long_user_input_stays_inside_the_sdk_inline_limit_without_loss() {
+    let text = "界".repeat(FIELD_CHARS + 1);
+    let mut events = Vec::new();
+    append_user(&mut events, "run", &text, 0);
+    assert_eq!(events.len(), 6);
+    let parts: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::TextMessageContent {
+                message_id, delta, ..
+            } => Some((message_id, delta.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_ne!(parts[0].0, parts[1].0);
+    assert_eq!(parts[0].1.chars().count(), FIELD_CHARS);
+    assert_eq!([parts[0].1, parts[1].1].concat(), text);
 }

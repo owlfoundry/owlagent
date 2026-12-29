@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode as Code,
     routing::{get, post},
 };
@@ -64,6 +64,7 @@ pub struct RunSupervisor {
 struct Live {
     run: String,
     steering: SteeringHandle,
+    steering_text: crate::display::SteeringText,
     cancel: CancellationToken,
 }
 impl RunSupervisor {
@@ -93,14 +94,25 @@ impl RunSupervisor {
             .cloned()
     }
 }
-async fn list(State(app): State<Shared>) -> ApiResult<Json<Vec<Run>>> {
+#[derive(serde::Deserialize)]
+struct RunFilter {
+    #[serde(default)]
+    active: bool,
+}
+async fn list(
+    State(app): State<Shared>,
+    Query(filter): Query<RunFilter>,
+) -> ApiResult<Json<Vec<Run>>> {
     Ok(Json(
         app.db
-            .read(|db| {
-                let mut q = db.prepare(
+            .read(move |db| {
+                let mut q = db.prepare(if filter.active {
                     "SELECT run_id, thread_id, status, approval_revision, latest_cut_id FROM
-                     runs ORDER BY started_at DESC LIMIT 200",
-                )?;
+                     runs WHERE ended_at IS NULL ORDER BY started_at DESC"
+                } else {
+                    "SELECT run_id, thread_id, status, approval_revision, latest_cut_id FROM
+                     runs ORDER BY started_at DESC LIMIT 200"
+                })?;
                 Ok(q.query_map([], |r| {
                     Ok(Run {
                         run_id: r.get(0)?,
@@ -482,17 +494,13 @@ async fn bind(app: &Shared, p: &Prepared, offer: &mut Offer) -> Result<Bound> {
         agent.is_some() || conf.agent_id == "default",
         Code::UNPROCESSABLE_ENTITY,
     )?;
-    let defaults = tree.get("root").unwrap_or(&Value::Null);
     let a = agent.unwrap_or(&Value::Null);
     let model_id = offer
         .model
         .as_deref()
         .or(p.model.as_deref())
         .or(conf.default_model_id.as_deref())
-        .or_else(|| a["model"].as_str())
-        .or_else(|| a["model_id"].as_str())
-        .or_else(|| defaults["defaults"]["model"].as_str())
-        .unwrap_or("default");
+        .unwrap_or_else(|| snapshot.default_model(&conf.agent_id));
     let model = tree
         .get(&format!("models/{model_id}"))
         .unwrap_or(&Value::Null);
@@ -569,17 +577,23 @@ async fn spawn(app: Shared, id: String, offer: Offer) -> Result<Run> {
     // Losing the HTTP request after SQLite admission must not drop the only driver.
     app.tasks.spawn(admit(app.clone(), id, offer)).await?
 }
+fn input_text(input: &RunInput) -> Option<String> {
+    let parts: Vec<_> = input
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
 async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     let prepared = prepare(&app, id.clone(), &offer).await?;
-    let excerpt = offer.prompt.as_ref().and_then(|p| {
-        p.content.iter().find_map(|c| {
-            if let Content::Text(v) = c {
-                Some(v.chars().take(240).collect::<String>())
-            } else {
-                None
-            }
-        })
-    });
+    let initial = offer.prompt.as_ref().and_then(input_text);
+    let excerpt = initial
+        .as_ref()
+        .map(|text| text.chars().take(240).collect());
     let Bound {
         stream,
         composition,
@@ -587,19 +601,27 @@ async fn admit(app: Shared, id: String, mut offer: Offer) -> Result<Run> {
     } = bind(&app, &prepared, &mut offer).await?;
     let s = &prepared.selection;
     let run = s.writer_run.as_str().to_owned();
+    let old = prepared.approval.as_ref().map(|a| a.0.clone());
+    let previous = old.clone().or_else(|| offer.recovery.clone());
+    let projection = Projection::new(&app, &s.scope, &s.writer_run, previous, initial).await?;
     let live = Live {
         run: run.clone(),
         steering: stream.steering(),
+        steering_text: projection.steering.clone(),
         cancel: cancel.clone(),
     };
-    let old = prepared.approval.as_ref().map(|a| a.0.clone());
-    let previous = old.clone().or_else(|| offer.recovery.clone());
-    let projection = Projection::new(&app, &s.scope, &s.writer_run, previous).await?;
     if let Err(e) = reserve(&app, prepared, live, offer, composition, excerpt).await {
         app.runs.remove(&id, &run);
         return Err(e);
     }
     app.hub.invalidate("run", &id);
+    // Focus owns the active slot even before the first model response.
+    app.hub.focus(
+        &id,
+        json!({"op":"focus.approval_state", "run_id":run,
+            "status":"running", "latest_cut_id":null, "approval_revision":0,
+            "pending_approvals":[], "pending_interactions":[]}),
+    );
     let key = id.clone();
     let rid = run.clone();
     let state = app.clone();
@@ -941,6 +963,44 @@ async fn steer(
     Ok(Json(receipt))
 }
 
+async fn accept_steering(
+    live: Live,
+    prompt: RunInput,
+    submission: &str,
+    mode: SteerMode,
+) -> Result<Value> {
+    let text = input_text(&prompt);
+    let offer = SteeringAdmission {
+        input: prompt,
+        submission_id: SubmissionId::new(submission),
+        mode: match mode {
+            SteerMode::BestEffortPreempt => HandoffMode::BestEffortPreempt,
+            SteerMode::Queued => HandoffMode::Queued,
+        },
+    };
+    let receipt = live
+        .steering
+        .submit(
+            offer,
+            SteeringOptions {
+                cancellation: live.cancel,
+                ..Default::default()
+            },
+            |record| {
+                if let Some(text) = text {
+                    live.steering_text
+                        .lock()
+                        .unwrap()
+                        .insert(record.receipt.position, text);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|_| fail(Code::CONFLICT))?;
+    Ok(json!(receipt))
+}
+
 async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value> {
     let digest = checkpoint::hash(&serde_json::to_vec(&s)?);
     let prompt = input(app, id.clone(), s.input_id, s.parts).await?;
@@ -995,27 +1055,7 @@ async fn submit(app: &Shared, id: String, run: String, s: Steer) -> Result<Value
         .runs
         .active(&id, &run)
         .ok_or_else(|| fail(Code::CONFLICT))?;
-    let offer = SteeringAdmission {
-        input: prompt,
-        submission_id: SubmissionId::new(&s.submission_id),
-        mode: match s.mode {
-            SteerMode::BestEffortPreempt => HandoffMode::BestEffortPreempt,
-            SteerMode::Queued => HandoffMode::Queued,
-        },
-    };
-    let receipt = live
-        .steering
-        .submit(
-            offer,
-            SteeringOptions {
-                cancellation: live.cancel,
-                ..Default::default()
-            },
-            |_| Ok(()),
-        )
-        .await
-        .map_err(|_| fail(Code::CONFLICT))?;
-    let value = json!(receipt);
+    let value = accept_steering(live, prompt, &s.submission_id, s.mode).await?;
     let raw = value.to_string();
     let hub = app.hub.clone();
     app.db

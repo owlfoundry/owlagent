@@ -39,6 +39,7 @@ hyper-util = { version = "0.1", features = ["service", "tokio"] }
 nix.workspace = true
 
 [dev-dependencies]
+owlagent-client = { path = "../owlagent-client" }
 tempfile.workspace = true
 reqwest.workspace = true
 owlagent = { workspace = true, features = ["testing"] }

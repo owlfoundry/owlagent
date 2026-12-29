@@ -5,6 +5,9 @@ use owlagent::model::{
     FinishReason, PartKind, PartValue, ProviderEvent,
     testing::{ScriptedModel, Step, StepBarrier},
 };
+use owlagent::stream_protocol::display::{ItemList, ItemPatch};
+use owlagent_client::{Client as AppClient, RealtimeSession};
+use owlagent_protocol::{DraftUpdate, Frame, Position};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
@@ -142,6 +145,7 @@ async fn segment(ws: &mut Socket, status: &str) -> (Vec<Value>, Value) {
         let v = recv(ws).await;
         match v["op"].as_str() {
             Some("focus.frame") => frames.push(v),
+            Some("focus.approval_state") if v["status"] == "running" => (),
             Some("focus.approval_state") => {
                 assert_eq!(v["status"], status, "{v} {frames:?}");
                 assert!(
@@ -177,16 +181,87 @@ fn done() -> Vec<Step> {
     )
 }
 
+async fn next_non_invalidation(ws: &mut RealtimeSession) -> Frame {
+    loop {
+        match ws.recv().await.unwrap() {
+            Frame::Invalidation { .. } => (),
+            frame => return frame,
+        }
+    }
+}
+async fn attach(client: &AppClient, id: &str) -> RealtimeSession {
+    let mut ws = client.realtime().await.unwrap();
+    ws.focus(Some(id)).unwrap();
+    assert!(matches!(
+        next_non_invalidation(&mut ws).await,
+        Frame::SummaryOpen { .. }
+    ));
+    assert!(
+        matches!(next_non_invalidation(&mut ws).await, Frame::Snapshot { thread, .. } if thread.thread_id == id)
+    );
+    assert!(matches!(
+        next_non_invalidation(&mut ws).await,
+        Frame::Ready { .. }
+    ));
+    ws
+}
+async fn live_segment(ws: &mut RealtimeSession, status: &str) -> (Vec<Value>, Value, Value) {
+    let mut frames = vec![];
+    let mut replica = ItemList::default();
+    let mut cleared = false;
+    loop {
+        let frame = ws.recv_terminal().await.unwrap();
+        match &frame {
+            Frame::Event {
+                position: Position::Durable(pos),
+                patch,
+                ..
+            } => {
+                assert_eq!(*pos, frames.len() as u64 + 1);
+                if let Some(patch) = patch {
+                    serde_json::from_value::<ItemPatch>(patch.clone())
+                        .unwrap()
+                        .apply(&mut replica)
+                        .unwrap();
+                }
+                frames.push(json!(frame));
+            }
+            Frame::ApprovalState {
+                status,
+                pending_approvals,
+                ..
+            } if status == "running" => {
+                assert!(frames.is_empty() && pending_approvals.is_empty());
+                cleared = true;
+            }
+            Frame::ApprovalState { status: actual, .. } => {
+                assert_eq!(actual, status);
+                assert!(cleared);
+                assert_ne!(replica.items(), []);
+                return (frames, json!(frame), json!(replica.items()));
+            }
+            Frame::Invalidation { kind, .. } => assert_ne!(kind, "draft"),
+            Frame::Event {
+                position: Position::Transient,
+                ..
+            } => (),
+            _ => panic!("unexpected terminal frame: {}", json!(frame)),
+        }
+    }
+}
+
 #[tokio::test]
 async fn coattached_steering_and_approval_have_one_durable_effect() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("agents")).unwrap();
+    timeout(LIMIT, Box::pin(coattached())).await.unwrap();
+}
+async fn steerable_server(dir: &Path) -> (Server, Arc<ScriptedModel>, StepBarrier) {
+    fs::create_dir(dir.join("agents")).unwrap();
     fs::write(
-        dir.path().join("agents/default.yaml"),
+        dir.join("agents/default.yaml"),
         "tool_permissions:\n  tool/native/note_write: ask\n",
     )
     .unwrap();
-    let (mut barrier, wait) = StepBarrier::pair();
+    let (barrier, wait) = StepBarrier::pair();
     let tool = turn(
         PartKind::FunctionCall {
             name: "note_write".into(),
@@ -199,26 +274,54 @@ async fn coattached_steering_and_approval_have_one_durable_effect() {
         vec![Step::Pause(wait)],
         tool,
         done(),
+        done(),
     ]));
     let provider = model.clone();
-    let server = Server::start(dir.path(), move |root| {
+    let server = Server::start(dir, move |root| {
         let registry = CredentialRegistry::open(root)?;
         *registry.fixture.lock().unwrap() = Some(provider);
         Ok(registry)
     })
     .await;
+    (server, model, barrier)
+}
+fn draft(base_revision: u64) -> DraftUpdate {
+    DraftUpdate {
+        base_revision,
+        draft_text: "first".into(),
+        attachment_ids: vec![],
+        client_id: "web".into(),
+    }
+}
+async fn conflict(b: &mut RealtimeSession, id: &str) {
+    b.update_draft(format!("thread:{id}"), draft(0)).unwrap();
+    assert!(matches!(
+        next_non_invalidation(b).await,
+        Frame::DraftChanged { revision: 1, .. }
+    ));
+    b.update_draft(format!("thread:{id}"), draft(0)).unwrap();
+    assert!(matches!(
+        next_non_invalidation(b).await,
+        Frame::DraftError { status: 409, .. }
+    ));
+}
+async fn coattached() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, model, mut barrier) = steerable_server(dir.path()).await;
     let t = data(server.post("threads", &json!({}))).await;
     let id = t["thread_id"].as_str().unwrap();
     let path = format!("threads/{id}");
-    let (mut a, mut b) = tokio::join!(server.focus(id), server.focus(id));
-    let draft = json!({"op":"draft.update","scope_key":format!("thread:{id}"),"base_revision":0,"draft_text":"first","client_id":"A","attachment_ids":[]});
-    send(&mut a, draft.clone()).await;
-    assert_eq!(until(&mut b, "draft.changed").await["revision"], 1);
-    send(&mut b, draft).await;
-    assert_eq!(until(&mut b, "draft.error").await["status"], 409);
+    let client = AppClient::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let (mut a, mut b) = tokio::join!(attach(&client, id), attach(&client, id));
+    // Queue an unrelated summary invalidation ahead of the first draft acknowledgement.
+    data(server.post("threads", &json!({}))).await;
+    conflict(&mut b, id).await;
+    let prompt = "durable text ".repeat(40);
     let run = data(server.post(
         &format!("{path}/runs"),
-        &json!({"parts":["first"],"consume_draft_revision":1}),
+        &json!({"parts":[prompt],"consume_draft_revision":1}),
     ))
     .await;
     assert_eq!(data(server.get("drafts")).await, json!([]));
@@ -229,9 +332,17 @@ async fn coattached_steering_and_approval_have_one_durable_effect() {
     let run_path = format!("{path}/runs/{}", run["run_id"].as_str().unwrap());
     timeout(LIMIT, barrier.arrived()).await.unwrap().unwrap();
     let steer = json!({"mode":"best_effort_preempt","submission_id":"s1","input_id":"i1","parts":["change direction"],"consume_draft_revision":2});
-    let receipt = data(server.post(&format!("{run_path}/steer"), &steer)).await;
-    let first = segment(&mut a, "waiting_approval").await;
-    assert_eq!(first, segment(&mut b, "waiting_approval").await);
+    let receipt = json!(
+        client
+            .steer(
+                &serde_json::from_value(run.clone()).unwrap(),
+                &serde_json::from_value(steer.clone()).unwrap()
+            )
+            .await
+            .unwrap()
+    );
+    let first = live_segment(&mut a, "waiting_approval").await;
+    assert_eq!(first, live_segment(&mut b, "waiting_approval").await);
     assert!(!barrier.release());
     assert_eq!(
         receipt,
@@ -241,7 +352,16 @@ async fn coattached_steering_and_approval_have_one_durable_effect() {
         data(server.get(&format!("drafts/thread:{id}"))).await["revision"],
         3
     );
-    let (frames, slot) = first;
+    let (frames, slot, items) = first;
+    assert_eq!(
+        client.display(id, None).await.unwrap().runs[0].items,
+        *items.as_array().unwrap()
+    );
+    b.update_draft(format!("thread:{id}"), draft(3)).unwrap();
+    assert!(matches!(
+        next_non_invalidation(&mut b).await,
+        Frame::DraftChanged { revision: 4, .. }
+    ));
     assert_eq!(slot["pending_approvals"].as_array().unwrap().len(), 1);
     let decision = json!({"expected_cut_id":slot["latest_cut_id"],"expected_approval_revision":slot["approval_revision"],"decision":"approve"});
     let decide = || {
@@ -253,21 +373,28 @@ async fn coattached_steering_and_approval_have_one_durable_effect() {
     let mut codes = [r1.unwrap().status().as_u16(), r2.unwrap().status().as_u16()];
     codes.sort_unstable();
     assert_eq!(codes, [200, 409]);
-    let second = segment(&mut a, "completed").await;
-    assert_eq!(second, segment(&mut b, "completed").await);
+    let second = live_segment(&mut a, "completed").await;
+    assert_eq!(second, live_segment(&mut b, "completed").await);
     assert_ne!(second.1["run_id"], slot["run_id"]);
     assert_eq!(model.received().len(), 3);
     let work = data(server.get(&format!("{path}/work"))).await;
     assert!(work.to_string().contains("clay"), "{work}");
-    send(&mut b,json!({"op":"subscribe","stream":"focus","channel":"focus","thread_id":id,"after":frames[0]["resume_cursor"]})).await;
-    until(&mut b, "focus.reset").await;
-    send(&mut b,json!({"op":"subscribe","stream":"focus","channel":"focus","thread_id":id,"after":second.0[0]["resume_cursor"]})).await;
-    for frame in &second.0[1..] {
-        assert_eq!(&until(&mut b, "focus.frame").await, frame);
-    }
     assert_eq!(
-        until(&mut b, "focus.ready").await["resume_cursor"],
-        second.0.last().unwrap()["resume_cursor"]
+        data(server.get(&format!("drafts/thread:{id}"))).await["draft_text"],
+        "first"
+    );
+    assert!(client.active_runs().await.unwrap().is_empty());
+    replay(&server, id, &frames, &second.0).await;
+    data(server.post(&format!("{path}/runs"), &json!({"parts":["next turn"]}))).await;
+    let third = live_segment(&mut a, "completed").await;
+    assert_eq!(third, live_segment(&mut b, "completed").await);
+    a.shutdown().await;
+    b.shutdown().await;
+    assert_turn_history(&client, id, &prompt).await;
+    assert!(
+        third.0.iter().any(
+            |f| f["event"]["type"] == "TEXT_MESSAGE_START" && f["event"]["role"] == "assistant"
+        )
     );
     let head = data(server.get(&path)).await;
     let fence =
@@ -275,6 +402,39 @@ async fn coattached_steering_and_approval_have_one_durable_effect() {
     let fork = data(server.post(&format!("{path}/fork"), &fence)).await;
     assert_ne!(fork["thread_id"], id);
     server.stop().await;
+}
+async fn assert_turn_history(client: &AppClient, id: &str, prompt: &str) {
+    let window = client.display(id, None).await.unwrap();
+    let users: Vec<Vec<_>> = window
+        .runs
+        .iter()
+        .rev()
+        .map(|segment| {
+            segment
+                .items
+                .iter()
+                .filter(|item| item["shape"]["role"] == "user")
+                .map(|item| item["data"]["content"]["value"].as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        users,
+        [vec![prompt, "change direction"], vec![], vec!["next turn"]]
+    );
+}
+async fn replay(server: &Server, id: &str, frames: &[Value], second: &[Value]) {
+    let mut b = server.ws("realtime/ws").await;
+    send(&mut b,json!({"op":"subscribe","stream":"focus","channel":"focus-1","thread_id":id,"after":frames[0]["resume_cursor"]})).await;
+    until(&mut b, "focus.reset").await;
+    send(&mut b,json!({"op":"subscribe","stream":"focus","channel":"focus-1","thread_id":id,"after":second[0]["resume_cursor"]})).await;
+    for frame in &second[1..] {
+        assert_eq!(&until(&mut b, "focus.frame").await, frame);
+    }
+    assert_eq!(
+        until(&mut b, "focus.ready").await["resume_cursor"],
+        second.last().unwrap()["resume_cursor"]
+    );
 }
 mod accounts;
 impl Server {
@@ -480,6 +640,75 @@ async fn metadata_and_config_have_independent_fences_and_attachments_are_private
             .unwrap()
             .status(),
         413
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn local_restart_rediscovers_the_endpoint_for_ws_and_http_clones() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), CredentialRegistry::open).await;
+    let local = owlagent_client::Local {
+        root: dir.path().join("data"),
+        config: dir.path().join("owlagent.yaml"),
+        executable: std::env::current_exe().unwrap(),
+        key_file: None,
+    };
+    let client = local.attach(false).await.unwrap();
+    let http = client.clone();
+    let t = data(server.post("threads", &json!({}))).await;
+    let id = t["thread_id"].as_str().unwrap();
+    let mut ws = attach(&client, id).await;
+    let mut reconnecting = ws.reconnecting();
+    server.stop().await;
+    timeout(LIMIT, reconnecting.wait_for(|busy| *busy))
+        .await
+        .unwrap()
+        .unwrap();
+    let next = Server::start(dir.path(), CredentialRegistry::open).await;
+    timeout(LIMIT, async {
+        loop {
+            if let Frame::Ready { .. } = ws.recv_terminal().await.unwrap() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!*reconnecting.borrow());
+    assert_eq!(http.thread(id).await.unwrap().thread_id, id);
+    assert!(http.webui_url().unwrap().starts_with(&next.file.url));
+    ws.shutdown().await;
+    next.stop().await;
+}
+
+#[tokio::test]
+async fn selectors_resolve_default_and_per_agent_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("models")).unwrap();
+    fs::create_dir(root.join("agents")).unwrap();
+    fs::write(root.join("owlagent.yaml"), "defaults:\n  model: main\n").unwrap();
+    fs::write(root.join("models/main.yaml"), "model: primary-model\n").unwrap();
+    fs::write(
+        root.join("models/other.yaml"),
+        "model_id: secondary-model\n",
+    )
+    .unwrap();
+    fs::write(root.join("agents/alternate.yaml"), "model_id: other\n").unwrap();
+    let server = Server::start(root, CredentialRegistry::open).await;
+    let client = AppClient::remote(&server.file.url, server.file.api_key.clone())
+        .await
+        .unwrap();
+    let selectors = client.selectors().await.unwrap();
+    assert_eq!(selectors.default_model_id.as_deref(), Some("main"));
+    assert_eq!(selectors.model_names["main"], "primary-model");
+    assert_eq!(selectors.agent_models["alternate"], "other");
+    assert_eq!(selectors.model_names["other"], "secondary-model");
+    let thread = data(server.post("threads", &json!({}))).await;
+    assert_eq!(
+        thread["config"]["environment_profile_id"],
+        json!(selectors.default_environment_profile_id)
     );
     server.stop().await;
 }

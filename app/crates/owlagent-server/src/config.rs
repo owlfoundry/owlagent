@@ -35,6 +35,20 @@ pub struct Config {
     pub projects: Vec<Project>,
 }
 
+impl Config {
+    pub fn default_model(&self, agent_id: &str) -> &str {
+        let agent = self
+            .tree
+            .get(&format!("agents/{agent_id}"))
+            .unwrap_or(&Value::Null);
+        agent["model"]
+            .as_str()
+            .or_else(|| agent["model_id"].as_str())
+            .or_else(|| self.tree.get("root")?["defaults"]["model"].as_str())
+            .unwrap_or("default")
+    }
+}
+
 fn source(path: &Path) -> Result<Value> {
     text_source(path, &fs::read_to_string(path)?)
 }
